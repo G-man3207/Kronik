@@ -132,8 +132,7 @@ fn render_mode(r: &PrivacyModeResponse, rerun: &str) -> String {
 }
 
 fn status(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/privacy")?;
-    ctx.show(&body, |s: PrivacyStatus| {
+    ctx.get_show("/v1/privacy", |s: PrivacyStatus| {
         let mut out = String::new();
         field(
             &mut out,
