@@ -97,29 +97,20 @@ impl Failure {
     /// The error JSON. A missing hint becomes the code's default, as
     /// [`ApiError::new`] does.
     fn api_error(self) -> ApiError {
-        self.into_error(false)
+        let error = ApiError::new(self.code, self.message);
+        match self.hint {
+            Some(hint) => error.with_hint(hint),
+            None => error,
+        }
     }
 
     /// The human form. A message that already starts with its code (the
     /// import check keeps that prefix in JSON) is not printed twice.
-    fn human_error(self) -> ApiError {
-        self.into_error(true)
-    }
-
-    fn into_error(self, human: bool) -> ApiError {
-        let code = self.code;
-        let mut message = self.message;
-        if human {
-            let prefix = format!("{code}: ");
-            if let Some(rest) = message.strip_prefix(&prefix) {
-                message = rest.to_owned();
-            }
+    fn human_error(mut self) -> ApiError {
+        if let Some(rest) = self.message.strip_prefix(&format!("{}: ", self.code)) {
+            self.message = rest.to_owned();
         }
-        let mut error = ApiError::new(code, message);
-        if let Some(hint) = self.hint {
-            error = error.with_hint(hint);
-        }
-        error
+        self.api_error()
     }
 }
 

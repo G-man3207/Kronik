@@ -150,12 +150,6 @@ pub fn output(built: &Built) -> Result<BuildOutput, Failure> {
     })
 }
 
-/// Builds the project in `dir` and returns the path of its component; see
-/// [`component`].
-pub fn run(dir: &Path, force: bool, entry: Option<&str>) -> Result<PathBuf, Failure> {
-    component(dir, force, entry).map(|b| b.path)
-}
-
 /// Builds the project in `dir`. One build runs at a time per project (tests
 /// may start several at once). Progress goes to stderr: `kronik test-host`
 /// answers on stdout. `entry` builds another TypeScript entry than
@@ -287,20 +281,8 @@ fn typescript(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
     let input = hasher.finalize().to_hex().to_string();
 
     let out = dir.join("dist").join(format!("{name}.wasm"));
-    if !force
-        && let Ok(previous) = std::fs::read(&out)
-        && custom_section(&previous, INPUT_SECTION).as_deref() == Some(input.as_bytes())
-    {
-        eprintln!(
-            "  inputs unchanged since the last build (input b3:{}), kept the component",
-            &input[..12]
-        );
-        check_imports(&previous)?;
-        summary(&out, &previous);
-        return Ok(Built {
-            path: out,
-            cached: true,
-        });
+    if let Some(kept) = cached(&out, &input, force)? {
+        return Ok(kept);
     }
 
     check_node()?;
@@ -336,15 +318,7 @@ fn typescript(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
         )
         .map(drop)
     })?;
-    let mut bytes = std::fs::read(&built)?;
-    check_imports(&bytes)?;
-    append_custom_section(&mut bytes, INPUT_SECTION, input.as_bytes());
-    write_output(&out, &bytes)?;
-    summary(&out, &bytes);
-    Ok(Built {
-        path: out,
-        cached: false,
-    })
+    finish(out, std::fs::read(&built)?, &input)
 }
 
 /// Node.js is on PATH and at least [`MIN_NODE`]. tsc and jco need it, and
@@ -508,6 +482,44 @@ pub(super) fn check_imports(bytes: &[u8]) -> Result<(), Failure> {
     }
     eprintln!("  imports: {}, all within the allowlist", imports.len());
     Ok(())
+}
+
+/// The component at `out`, kept, when `force` is off and it was built
+/// from `input`: its imports are checked and its summary printed again.
+pub(super) fn cached(out: &Path, input: &str, force: bool) -> Result<Option<Built>, Failure> {
+    if force {
+        return Ok(None);
+    }
+    match std::fs::read(out) {
+        Ok(previous)
+            if custom_section(&previous, INPUT_SECTION).as_deref() == Some(input.as_bytes()) =>
+        {
+            eprintln!(
+                "  inputs unchanged since the last build (input b3:{}), kept the component",
+                &input[..12]
+            );
+            check_imports(&previous)?;
+            summary(out, &previous);
+            Ok(Some(Built {
+                path: out.to_path_buf(),
+                cached: true,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Checks the new component `bytes`, records `input` in it and writes it
+/// to `out`.
+pub(super) fn finish(out: PathBuf, mut bytes: Vec<u8>, input: &str) -> Result<Built, Failure> {
+    check_imports(&bytes)?;
+    append_custom_section(&mut bytes, INPUT_SECTION, input.as_bytes());
+    write_output(&out, &bytes)?;
+    summary(&out, &bytes);
+    Ok(Built {
+        path: out,
+        cached: false,
+    })
 }
 
 pub(super) fn summary(out: &Path, bytes: &[u8]) {

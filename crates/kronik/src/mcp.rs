@@ -38,15 +38,11 @@ const MAX_REQUEST: usize = kronik_api::server::MAX_REQUEST;
 /// host only fills the `Host` header.
 const ENDPOINT: &str = "http://localhost/mcp";
 
-/// Arguments of `kronik mcp`.
-#[derive(Debug, clap::Args)]
-pub struct McpArgs {}
-
 /// Serves MCP on stdin and stdout until the client closes stdin. Takes
 /// `--socket` and `--token` from the global client options; `--url`, and
 /// `$KRONIK_URL` without `--socket`, are refused, since a remote daemon
 /// serves MCP itself.
-pub fn run(_args: McpArgs, global: &crate::cli::Global) -> ExitCode {
+pub fn run(global: &crate::cli::Global) -> ExitCode {
     let env_url =
         global.socket.is_none() && std::env::var("KRONIK_URL").is_ok_and(|u| !u.trim().is_empty());
     if global.url.is_some() || env_url {
