@@ -15,3 +15,16 @@ wait_healthy() {
     tail -n 40 "$2" >&2 || true
     exit 1
 }
+
+# expect WHAT WANT GOT: print "ok: WHAT = GOT", or fail the script unless
+# GOT is WANT.
+expect() {
+    if [ "$2" != "$3" ]; then
+        echo "FAIL: $1: want '$2', got '$3'" >&2
+        exit 1
+    fi
+    echo "ok: $1 = $3"
+}
+
+# json EXPR: print the Python expression EXPR of d, the JSON on standard input.
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }

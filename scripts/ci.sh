@@ -637,13 +637,8 @@ if [ "$#" -eq 0 ]; then
 fi
 
 for step in "$@"; do
-    case "$step" in
-        fmt | clippy | keyhelper | hygiene | test | docs | book | examples | ui | ts | sdks | dst | deny | musl | foreign | s3 | identity | action) ;;
-        *)
-            echo "error: unknown step '$step'; expected fmt, clippy, keyhelper, hygiene, test, docs, book, examples, ui, ts, sdks, dst, deny, musl, foreign, s3, identity or action" >&2
-            exit 2
-            ;;
-    esac
+    declare -F "step_$step" >/dev/null ||
+        { echo "error: unknown step '$step'; the steps are listed at the top of scripts/ci.sh" >&2; exit 2; }
     echo "==> $step"
     "step_$step"
 done
