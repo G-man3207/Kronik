@@ -141,6 +141,8 @@ impl Keystore {
     }
 
     /// A second connection explicitly reuses the SAME owner and publisher.
+    /// Production opens one connection per store; this is for tests that need a
+    /// second connection sharing the same owner, `OwnedStore` and DATA publisher.
     pub fn reopen_owned(&self) -> Result<Arc<Self>, PrivacyError> {
         let Custody::Owned(original) = &self.custody else {
             return Err(PublicationError::Unowned.into());
