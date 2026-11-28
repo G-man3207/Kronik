@@ -1602,10 +1602,7 @@ pub fn shell_quote(s: &str) -> String {
 /// output.
 pub(crate) fn next(cmds: &[String]) -> String {
     let mut out = String::new();
-    for (i, cmd) in cmds.iter().enumerate() {
-        let label = if i == 0 { "Next" } else { "" };
-        let _ = writeln!(out, "{label:<8} {cmd}");
-    }
+    field8(&mut out, "Next", cmds);
     out
 }
 
@@ -1625,7 +1622,7 @@ pub(crate) fn field(out: &mut String, label: &str, values: &[String], empty: &st
 }
 
 /// A top-level field in the `Next` column layout.
-fn field8(out: &mut String, label: &str, values: &[String]) {
+pub(crate) fn field8(out: &mut String, label: &str, values: &[String]) {
     for (i, v) in values.iter().enumerate() {
         let label = if i == 0 { label } else { "" };
         let _ = writeln!(out, "{label:<8} {v}");

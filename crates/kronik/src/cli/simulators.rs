@@ -12,7 +12,7 @@ use kronik_core::http::percent_encode;
 use kronik_fork::stubs::StubRule;
 
 use super::render::{next, shell_quote, table};
-use super::{Ctx, Error, Mutation, read_file, reason};
+use super::{Ctx, Error, Mutation, read_file, read_text, reason};
 
 #[derive(Debug, Subcommand)]
 pub enum StubsCommand {
@@ -67,8 +67,7 @@ fn bad(path: &Path, e: impl std::fmt::Display) -> Error {
 /// The request a rules file stands for; the contract path is relative to
 /// the file.
 pub(super) fn read_rules(path: &Path) -> Result<SimulatorsSetRequest, Error> {
-    let text = read_file(path, "the simulator rules file")?;
-    let text = String::from_utf8(text).map_err(|_| bad(path, "not UTF-8 text"))?;
+    let text = read_text(path, "the simulator rules file")?;
     let f: RulesFile = toml::from_str(&text).map_err(|e| bad(path, e))?;
     let contract = match f.contract {
         None => None,
