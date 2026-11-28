@@ -576,6 +576,31 @@ pub(crate) fn page() -> String {
     out
 }
 
+/// Every visible leaf command under `cmd` that `keep` accepts, as
+/// `actors list`.
+pub(super) fn leaves(
+    cmd: &clap::Command,
+    prefix: &str,
+    keep: &dyn Fn(&clap::Command) -> bool,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for sub in cmd.get_subcommands() {
+        if sub.is_hide_set() || sub.get_name() == "help" {
+            continue;
+        }
+        let name = if prefix.is_empty() {
+            sub.get_name().to_owned()
+        } else {
+            format!("{prefix} {}", sub.get_name())
+        };
+        if sub.has_subcommands() {
+            leaves(sub, &name, keep, out);
+        } else if keep(sub) {
+            out.insert(name);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -584,29 +609,10 @@ mod tests {
 
     use super::*;
 
-    /// Every leaf command of the binary, as `actors list`.
-    fn leaves(cmd: &clap::Command, prefix: &str, out: &mut BTreeSet<String>) {
-        for sub in cmd.get_subcommands() {
-            if sub.is_hide_set() || sub.get_name() == "help" {
-                continue;
-            }
-            let name = if prefix.is_empty() {
-                sub.get_name().to_owned()
-            } else {
-                format!("{prefix} {}", sub.get_name())
-            };
-            if sub.has_subcommands() {
-                leaves(sub, &name, out);
-            } else {
-                out.insert(name);
-            }
-        }
-    }
-
     #[test]
     fn every_command_has_its_json_output_listed() {
         let mut commands = BTreeSet::new();
-        leaves(&crate::Cli::command(), "", &mut commands);
+        leaves(&crate::Cli::command(), "", &|_| true, &mut commands);
         // Host initialization is a flag mode with its own JSON result.
         commands.insert("serve --init".into());
         let listed: BTreeSet<String> = COMMANDS.iter().map(|(c, _)| (*c).to_owned()).collect();
