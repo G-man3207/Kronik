@@ -121,11 +121,12 @@ impl ServeArgs {
     /// `serve` that binds nothing, so it runs before the daemon starts.
     pub(crate) fn init_args(
         &self,
+        matches: &clap::ArgMatches,
     ) -> Option<(crate::init::InitArgs, Option<&Path>, Option<&Path>)> {
         self.init.init.then(|| {
             let mut init = self.init.clone();
             init.rootless = self.rootless;
-            init.overrides = Box::new(self.init_overrides());
+            init.overrides = Box::new(self.init_overrides(matches));
             (
                 init,
                 self.config.as_deref(),
@@ -134,18 +135,6 @@ impl ServeArgs {
                 // reach init, which reads it once instead of re-reading it.
                 self.master_key_file.as_deref(),
             )
-        })
-    }
-
-    /// Whether this process's command line spells `name` (`--name VALUE` or
-    /// `--name=VALUE`): what `--init` persists is what the operator wrote, not
-    /// what an `env =` attribute supplied.
-    fn flag_given(name: &str) -> bool {
-        std::env::args().skip(1).any(|argument| {
-            argument == name
-                || argument
-                    .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('='))
         })
     }
 
@@ -168,36 +157,20 @@ impl ServeArgs {
     /// [`Self::overrides`], but only the flags this command line spells: the
     /// installed unit does not inherit the installer's environment, so a
     /// value that came only from there is not the service's to keep.
-    fn init_overrides(&self) -> Overrides {
+    fn init_overrides(&self, matches: &clap::ArgMatches) -> Overrides {
+        let given =
+            |id: &str| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
         let all = self.overrides();
         Overrides {
-            data_dir: Self::flag_given("--data-dir")
-                .then_some(all.data_dir)
-                .flatten(),
-            api_socket: Self::flag_given("--api-socket")
-                .then_some(all.api_socket)
-                .flatten(),
-            http_listen: Self::flag_given("--http-listen")
-                .then_some(all.http_listen)
-                .flatten(),
-            admin_listen: Self::flag_given("--admin-listen")
-                .then_some(all.admin_listen)
-                .flatten(),
-            api_listen: Self::flag_given("--api-listen")
-                .then_some(all.api_listen)
-                .flatten(),
-            gateway_timeout: Self::flag_given("--gateway-timeout-ms")
-                .then_some(all.gateway_timeout)
-                .flatten(),
-            master_key_file: Self::flag_given("--master-key-file")
-                .then_some(all.master_key_file)
-                .flatten(),
-            disk_reserve: Self::flag_given("--disk-reserve")
-                .then_some(all.disk_reserve)
-                .flatten(),
-            otel_endpoint: Self::flag_given("--otel-endpoint")
-                .then_some(all.otel_endpoint)
-                .flatten(),
+            data_dir: all.data_dir.filter(|_| given("data_dir")),
+            api_socket: all.api_socket.filter(|_| given("api_socket")),
+            http_listen: all.http_listen.filter(|_| given("http_listen")),
+            admin_listen: all.admin_listen.filter(|_| given("admin_listen")),
+            api_listen: all.api_listen.filter(|_| given("api_listen")),
+            gateway_timeout: all.gateway_timeout.filter(|_| given("gateway_timeout_ms")),
+            master_key_file: all.master_key_file.filter(|_| given("master_key_file")),
+            disk_reserve: all.disk_reserve.filter(|_| given("disk_reserve")),
+            otel_endpoint: all.otel_endpoint.filter(|_| given("otel_endpoint")),
         }
     }
 
@@ -1365,7 +1338,7 @@ fn default_concurrency() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser as _;
+    use clap::{CommandFactory as _, FromArgMatches as _, Parser as _};
     use tracing::Level;
 
     #[derive(clap::Parser)]
@@ -1393,21 +1366,60 @@ mod tests {
 
     #[test]
     fn init_forwards_the_selected_file_key_without_reloading_it() {
-        let args = Serve::parse_from([
+        let matches = Serve::command().get_matches_from([
             "kronik",
             "--init",
             "--config",
             "/fixture/kronik.toml",
             "--master-key-file",
             "/fixture/selected-master.key",
-        ])
-        .args;
-        let (_, config, selected_key) = args.init_args().unwrap();
+        ]);
+        let args = Serve::from_arg_matches(&matches).unwrap().args;
+        let (_, config, selected_key) = args.init_args(&matches).unwrap();
         assert_eq!(config, Some(std::path::Path::new("/fixture/kronik.toml")));
         assert_eq!(
             selected_key,
             Some(std::path::Path::new("/fixture/selected-master.key"))
         );
+    }
+
+    /// `--init` keeps each of the nine overrides the command line gives; a
+    /// misspelled id would panic in `value_source` or leave a field `None`.
+    #[test]
+    fn init_keeps_every_override_the_command_line_gives() {
+        let matches = Serve::command().get_matches_from([
+            "kronik",
+            "--init",
+            "--data-dir=/fixture/data",
+            "--api-socket",
+            "/fixture/api.sock",
+            "--http-listen",
+            "127.0.0.1:8080",
+            "--admin-listen",
+            "127.0.0.1:8081",
+            "--api-listen",
+            "127.0.0.1:8082",
+            "--gateway-timeout-ms",
+            "5000",
+            "--master-key-file",
+            "/fixture/master.key",
+            "--disk-reserve",
+            "1GiB",
+            "--otel-endpoint",
+            "http://127.0.0.1:4318",
+        ]);
+        let args = Serve::from_arg_matches(&matches).unwrap().args;
+        let (init, _, _) = args.init_args(&matches).unwrap();
+        let o = &init.overrides;
+        assert!(o.data_dir.is_some());
+        assert!(o.api_socket.is_some());
+        assert!(o.http_listen.is_some());
+        assert!(o.admin_listen.is_some());
+        assert!(o.api_listen.is_some());
+        assert!(o.gateway_timeout.is_some());
+        assert!(o.master_key_file.is_some());
+        assert!(o.disk_reserve.is_some());
+        assert!(o.otel_endpoint.is_some());
     }
 
     #[test]
@@ -1458,8 +1470,9 @@ mod tests {
         let parse = |argv: &[&str]| Serve::try_parse_from([&["kronik"], argv].concat());
         assert!(!parse(&[]).unwrap().args.rootless);
         assert!(parse(&["--rootless"]).unwrap().args.rootless);
-        let init = parse(&["--init", "--rootless"]).unwrap().args;
-        let (init_args, _, _) = init.init_args().unwrap();
+        let matches = Serve::command().get_matches_from(["kronik", "--init", "--rootless"]);
+        let init = Serve::from_arg_matches(&matches).unwrap().args;
+        let (init_args, _, _) = init.init_args(&matches).unwrap();
         assert!(init_args.rootless && !init_args.root);
         assert!(parse(&["--init", "--root", "--rootless"]).is_err());
         // --root without --init stays refused, as before.
