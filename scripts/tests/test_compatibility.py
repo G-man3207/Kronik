@@ -1,5 +1,8 @@
 """Frozen inventory boundary tests; public-binary replay is a separate exercised check."""
+import argparse
+import contextlib
 import copy
+import io
 import json
 from pathlib import Path
 import runpy
@@ -7,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -236,6 +240,54 @@ class ContractLineageTest(unittest.TestCase):
         api["producer_git_blob"], api["edit"] = "a" * 40, "invented"
         with self.assertRaisesRegex(VERIFY["Violation"], "declares no edit"):
             VERIFY["contract_lineage"](cases, FIXTURES)
+
+
+class ComponentsStartTest(unittest.TestCase):
+    """What the components check prints about its daemon's start."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.work = Path(self.temporary.name) / "components"
+        self.case = VERIFY["load_index"](FIXTURES / "releases.json")[-1]
+
+    def check(self, failure=None):
+        """check_components with a daemon that writes one log line, starts
+        or raises `failure`, and stops the check at its first API call."""
+        class Daemon:
+            proc = None
+
+            def __init__(self, bin, data, sock, port, log, healthy_timeout):
+                self.log = open(log, "ab")
+                self.log.write(b"the daemon's last line\n")
+                self.log.flush()
+
+            def start(self, env):
+                if failure:
+                    raise failure
+                return 1.234, 7
+
+            def api(self, method, path, body=None, timeout=60):
+                raise VERIFY["Violation"]("stopped after the start")
+
+        stderr = io.StringIO()
+        args = argparse.Namespace(binary=Path("kronik"), port=47831)
+        with mock.patch.dict(VERIFY["check_components"].__globals__, Daemon=Daemon), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(VERIFY["Violation"]) as raised:
+            VERIFY["check_components"](args, self.case, FIXTURES, self.work)
+        return raised.exception, stderr.getvalue()
+
+    def test_a_healthy_start_prints_its_seconds(self):
+        error, output = self.check()
+        self.assertEqual("stopped after the start", str(error))
+        self.assertTrue(output.startswith("compatibility verification: the daemon was healthy after 1.2 s\n"), output)
+
+    def test_a_failed_start_prints_the_log_tail_and_still_fails(self):
+        failure = VERIFY["Violation"]("the daemon was not healthy within 30 s")
+        error, output = self.check(failure)
+        self.assertIs(failure, error)
+        self.assertNotIn("healthy after", output)
+        self.assertIn("the daemon's last line", output)
 
 
 class OriginalRootIdentityTest(unittest.TestCase):
