@@ -41,10 +41,10 @@ pub fn run(args: TestHostArgs) -> Result<(), Failure> {
     let mut components = Vec::new();
     if let Some(dir) = &args.dir {
         if args.entry.is_empty() {
-            components.push(super::build::run(dir, false, None)?);
+            components.push(super::build::component(dir, false, None)?.path);
         }
         for entry in &args.entry {
-            components.push(super::build::run(dir, false, Some(entry))?);
+            components.push(super::build::component(dir, false, Some(entry))?.path);
         }
     }
     components.extend(args.wasm);

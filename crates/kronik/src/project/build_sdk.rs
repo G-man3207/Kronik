@@ -13,10 +13,7 @@ use std::process::Command;
 use kronik_runtime::KRONIK_VERSION;
 
 use super::Failure;
-use super::build::{
-    Built, INPUT_SECTION, append_custom_section, check_imports, custom_section, hash_tree,
-    sdk_world, step, summary, tool, write_output,
-};
+use super::build::{Built, cached, finish, hash_tree, sdk_world, step, tool};
 
 pub const COMPONENTIZE_PY: &str = "0.25.1";
 pub const TINYGO: &str = "0.43.0";
@@ -161,20 +158,8 @@ impl Job<'_> {
         }
         let input = hasher.finalize().to_hex().to_string();
         let out = self.dir.join("dist").join(format!("{}.wasm", self.name));
-        if !force
-            && let Ok(previous) = std::fs::read(&out)
-            && custom_section(&previous, INPUT_SECTION).as_deref() == Some(input.as_bytes())
-        {
-            eprintln!(
-                "  inputs unchanged since the last build (input b3:{}), kept the component",
-                &input[..12]
-            );
-            check_imports(&previous)?;
-            summary(&out, &previous);
-            return Ok(Built {
-                path: out,
-                cached: true,
-            });
+        if let Some(kept) = cached(&out, &input, force)? {
+            return Ok(kept);
         }
         let work = self.dir.join(".kronik");
         let raw = work.join(format!("{}.raw.wasm", self.name));
@@ -190,15 +175,7 @@ impl Job<'_> {
             )
             .map(drop)
         })?;
-        let mut bytes = std::fs::read(&virt)?;
-        check_imports(&bytes)?;
-        append_custom_section(&mut bytes, INPUT_SECTION, input.as_bytes());
-        write_output(&out, &bytes)?;
-        summary(&out, &bytes);
-        Ok(Built {
-            path: out,
-            cached: false,
-        })
+        finish(out, std::fs::read(&virt)?, &input)
     }
 }
 
