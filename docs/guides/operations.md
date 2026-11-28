@@ -665,7 +665,8 @@ Outbound enrollment with a fleet controller (M29, [ADR
 than `url`. The controller cannot replace the CA, identity or scopes in a
 reply: they are pinned here and in the durable enrollment plan. While the
 table is absent, `kronik fleet status` answers `configured: false` and
-`kronik fleet enroll` and `kronik fleet revoke` answer `UNAVAILABLE`.
+`kronik fleet enroll` and `kronik fleet revoke` answer `UNAVAILABLE`. M29 is
+not accepted yet, so these keys may still change.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -697,7 +698,8 @@ Operational event webhooks (M30, [ADR
 0106](../adr/0106-operational-events.md)). They deliver the same committed
 records as `GET /v1/events` and `kronik events tail`, through the M28
 follower and cursor. The feed itself is served without entries: `webhook`
-defaults to `[]`, which configures no delivery.
+defaults to `[]`, which configures no delivery. M30 is not accepted yet, so
+these keys may still change.
 
 | Key | Default | Meaning |
 |---|---|---|
