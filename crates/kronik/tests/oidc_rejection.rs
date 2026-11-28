@@ -13,13 +13,11 @@ mod common;
 #[path = "../../kronik-api/tests/common/oidc_provider.rs"]
 mod oidc_provider;
 
-use std::io::Write;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{command, read_answer};
+use common::{Daemon, command};
 use serde_json::{Value, json};
 
 /// Modes the fixture can mint, and that the callback must reject. `signature`
@@ -38,13 +36,10 @@ const REJECTED: [&str; 9] = [
     "jku",
 ];
 
-struct Daemon {
-    child: Option<Child>,
-    dir: PathBuf,
-    socket: PathBuf,
-}
-
 impl Daemon {
+    /// `kronik serve` in `dir` with TLS and `provider` as the OIDC issuer,
+    /// its admin listener on `admin`: the port the provider redirects to,
+    /// which `Daemon::command`'s `--admin-listen` flag would override.
     fn start(dir: &Path, provider: &oidc_provider::OwnedOidc, admin: &str) -> Daemon {
         let data = dir.join("data");
         let socket = dir.join("api.sock");
@@ -66,78 +61,15 @@ impl Daemon {
             ),
         )
         .unwrap();
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("serve.log"))
-            .unwrap();
-        let child = command()
+        let mut serve = command();
+        serve
             .arg("serve")
             .arg("--config")
             .arg(&config)
             .env("KRONIK_ADMIN_LISTEN", admin)
             .env("KRONIK_LOG", "warn")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let daemon = Daemon {
-            child: Some(child),
-            dir: dir.to_path_buf(),
-            socket,
-        };
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while daemon.try_api("GET", "/v1/health", &Value::Null).is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "kronik serve did not start:\n{}",
-                daemon.log()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        daemon
-    }
-
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("serve.log")).unwrap_or_default()
-    }
-
-    fn try_api(&self, method: &str, path: &str, body: &Value) -> Option<(u16, Value)> {
-        let mut stream = UnixStream::connect(&self.socket).ok()?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
-        let body = if body.is_null() {
-            String::new()
-        } else {
-            body.to_string()
-        };
-        write!(
-            stream,
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .ok()?;
-        let answer = read_answer(stream);
-        Some((answer.status, serde_json::from_slice(&answer.body).ok()?))
-    }
-
-    fn api(&self, method: &str, path: &str, body: &Value) -> Value {
-        let (status, value) = self
-            .try_api(method, path, body)
-            .unwrap_or_else(|| panic!("{method} {path} failed:\n{}", self.log()));
-        assert_eq!(status, 200, "{method} {path}: {value}\n{}", self.log());
-        value
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+            .stdout(Stdio::null());
+        Daemon::spawn(dir, serve)
     }
 }
 
@@ -177,12 +109,12 @@ fn admitted() -> (oidc_provider::OwnedOidc, tempfile::TempDir, Daemon) {
     daemon.api(
         "POST",
         "/v1/tokens",
-        &json!({"name": "ui-reviewer", "scopes": ["read"], "reason": "map the fixture subject"}),
+        json!({"name": "ui-reviewer", "scopes": ["read"], "reason": "map the fixture subject"}),
     );
     let admitted = daemon.api(
         "PUT",
         "/v1/auth/config",
-        &json!({
+        json!({
             "config": provider.profile("ui-reviewer"),
             "reason": "admit the fixture issuer",
             "dry_run": false
