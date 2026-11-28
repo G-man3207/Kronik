@@ -497,8 +497,7 @@ fn create(ctx: &Ctx, a: ForkCreateArgs) -> Result<ExitCode, Error> {
 }
 
 fn list(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/forks")?;
-    ctx.show(&body, |r: ForksResponse| {
+    ctx.get_show("/v1/forks", |r: ForksResponse| {
         let Some(first) = r.forks.first() else {
             let mut out = String::from("No forks.\n");
             out.push_str(&next(&[
@@ -664,8 +663,7 @@ pub fn diff(ctx: &Ctx, c: DiffCommand) -> Result<ExitCode, Error> {
         ctx.print_raw(&body);
         return Ok(ExitCode::SUCCESS);
     }
-    let body = ctx.get(&format!("{}/diff", fork_path(&name)))?;
-    ctx.show(&body, |d: Diff| {
+    ctx.get_show(&format!("{}/diff", fork_path(&name)), |d: Diff| {
         let mut out = diff_header(&d);
         out.push_str(&diff_block(&d));
         out.push_str(&next(&[format!(
@@ -1038,40 +1036,37 @@ fn follow_hint(e: Error, id: &str) -> Error {
 
 pub fn proposals(ctx: &Ctx, c: ProposalsCommand) -> Result<ExitCode, Error> {
     match c {
-        ProposalsCommand::List => {
-            let body = ctx.get("/v1/proposals")?;
-            ctx.show(&body, |r: ProposalsResponse| {
-                let Some(first) = r.proposals.first() else {
-                    let mut out = String::from("No proposals.\n");
-                    out.push_str(&next(
-                        &["kronik propose <wasm> --reason \"...\"".to_owned()],
-                    ));
-                    return out;
-                };
-                let rows = r
-                    .proposals
-                    .iter()
-                    .map(|p| {
-                        vec![
-                            p.id.clone(),
-                            p.status.clone(),
-                            text(&p.policy["outcome"]),
-                            p.verified_through_lsn.to_string(),
-                            kinds(&p.kinds),
-                        ]
-                    })
-                    .collect();
-                let mut out = table(
-                    &["PROPOSAL", "STATUS", "POLICY", "VERIFIED THROUGH", "CODE"],
-                    rows,
-                );
-                out.push_str(&next(&[format!(
-                    "kronik proposals show {}",
-                    shell_quote(&first.id)
-                )]));
-                out
-            })
-        }
+        ProposalsCommand::List => ctx.get_show("/v1/proposals", |r: ProposalsResponse| {
+            let Some(first) = r.proposals.first() else {
+                let mut out = String::from("No proposals.\n");
+                out.push_str(&next(
+                    &["kronik propose <wasm> --reason \"...\"".to_owned()],
+                ));
+                return out;
+            };
+            let rows = r
+                .proposals
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.id.clone(),
+                        p.status.clone(),
+                        text(&p.policy["outcome"]),
+                        p.verified_through_lsn.to_string(),
+                        kinds(&p.kinds),
+                    ]
+                })
+                .collect();
+            let mut out = table(
+                &["PROPOSAL", "STATUS", "POLICY", "VERIFIED THROUGH", "CODE"],
+                rows,
+            );
+            out.push_str(&next(&[format!(
+                "kronik proposals show {}",
+                shell_quote(&first.id)
+            )]));
+            out
+        }),
         ProposalsCommand::Show { id } => status(ctx, &id),
     }
 }
@@ -1929,38 +1924,35 @@ fn watch_exit(w: &WatchInfo) -> ExitCode {
 
 pub fn watches(ctx: &Ctx, c: WatchesCommand) -> Result<ExitCode, Error> {
     match c {
-        WatchesCommand::List => {
-            let body = ctx.get("/v1/watches")?;
-            ctx.show(&body, |r: WatchesResponse| {
-                if r.watches.is_empty() {
-                    return format!(
-                        "No watches\n{}",
-                        next(&["kronik watch <epoch> --for 10m --reason \"...\"".to_owned()])
-                    );
-                }
-                let rows = r
-                    .watches
-                    .iter()
-                    .map(|w| {
-                        vec![
-                            w.id.clone(),
-                            w.epoch.to_string(),
-                            units::duration(w.for_ms),
-                            w.status.clone(),
-                            w.triggered
-                                .iter()
-                                .map(|t| match t.reason.strip_prefix(EVAL_ERROR) {
-                                    Some(_) => format!("{} (error)", t.guard),
-                                    None => format!("{} ({})", t.guard, t.outcome),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        ]
-                    })
-                    .collect();
-                table(&["ID", "EPOCH", "FOR", "STATUS", "FIRED"], rows)
-            })
-        }
+        WatchesCommand::List => ctx.get_show("/v1/watches", |r: WatchesResponse| {
+            if r.watches.is_empty() {
+                return format!(
+                    "No watches\n{}",
+                    next(&["kronik watch <epoch> --for 10m --reason \"...\"".to_owned()])
+                );
+            }
+            let rows = r
+                .watches
+                .iter()
+                .map(|w| {
+                    vec![
+                        w.id.clone(),
+                        w.epoch.to_string(),
+                        units::duration(w.for_ms),
+                        w.status.clone(),
+                        w.triggered
+                            .iter()
+                            .map(|t| match t.reason.strip_prefix(EVAL_ERROR) {
+                                Some(_) => format!("{} (error)", t.guard),
+                                None => format!("{} ({})", t.guard, t.outcome),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ]
+                })
+                .collect();
+            table(&["ID", "EPOCH", "FOR", "STATUS", "FIRED"], rows)
+        }),
         WatchesCommand::Show { id } => {
             let body = ctx.get(&format!("/v1/watches/{id}"))?;
             if ctx.json {
@@ -2088,40 +2080,37 @@ fn switch_fields(out: &mut String, d: &SwitchInfo) {
 
 pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
     match c {
-        PolicyCommand::Show => {
-            let body = ctx.get("/v1/policy")?;
-            ctx.show(&body, |r: PolicyResponse| {
-                let mut out = if r.default {
-                    String::from("The default policy rules (no policy has been set):\n\n")
-                } else {
-                    format!("The policy rules set at epoch {}:\n\n", r.epoch)
-                };
-                out.push_str(&r.rules_toml);
-                if !r.rules_toml.ends_with('\n') {
-                    out.push('\n');
-                }
+        PolicyCommand::Show => ctx.get_show("/v1/policy", |r: PolicyResponse| {
+            let mut out = if r.default {
+                String::from("The default policy rules (no policy has been set):\n\n")
+            } else {
+                format!("The policy rules set at epoch {}:\n\n", r.epoch)
+            };
+            out.push_str(&r.rules_toml);
+            if !r.rules_toml.ends_with('\n') {
                 out.push('\n');
-                // The guards in force, also when the file does not name them.
-                if r.default_guards {
-                    out.push_str("The default guards apply (the policy has no `guard` key):\n\n");
-                    for g in &r.guards {
-                        // Debug quoting: a TOML basic string for this text.
-                        let _ = writeln!(
-                            out,
-                            "[[guard]]\nname = {:?}\nwhen = {:?}\naction = {:?}\n",
-                            g.name, g.when, g.action
-                        );
-                    }
-                } else if r.guards.is_empty() {
-                    out.push_str("No guards: `kronik watch` measures and does not act.\n\n");
+            }
+            out.push('\n');
+            // The guards in force, also when the file does not name them.
+            if r.default_guards {
+                out.push_str("The default guards apply (the policy has no `guard` key):\n\n");
+                for g in &r.guards {
+                    // Debug quoting: a TOML basic string for this text.
+                    let _ = writeln!(
+                        out,
+                        "[[guard]]\nname = {:?}\nwhen = {:?}\naction = {:?}\n",
+                        g.name, g.when, g.action
+                    );
                 }
-                out.push_str(&next(&[
-                    "kronik policy test <proposal> --rules <rules.toml>".to_owned(),
-                    "kronik policy set <rules.toml> --reason \"...\"".to_owned(),
-                ]));
-                out
-            })
-        }
+            } else if r.guards.is_empty() {
+                out.push_str("No guards: `kronik watch` measures and does not act.\n\n");
+            }
+            out.push_str(&next(&[
+                "kronik policy test <proposal> --rules <rules.toml>".to_owned(),
+                "kronik policy set <rules.toml> --reason \"...\"".to_owned(),
+            ]));
+            out
+        }),
         PolicyCommand::Set { file, mutation } => {
             let reason = reason(&mutation)?;
             let rules = read_text(&file, "the rules file")?;

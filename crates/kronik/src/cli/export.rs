@@ -82,8 +82,7 @@ fn rewind(ctx: &Ctx, stream: &str, to: u64, m: Mutation) -> Result<ExitCode, Err
 }
 
 fn status(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/export")?;
-    ctx.show(&body, |r: ExportStatusResponse| render(&r))
+    ctx.get_show("/v1/export", |r: ExportStatusResponse| render(&r))
 }
 
 fn render(r: &ExportStatusResponse) -> String {
