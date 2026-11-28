@@ -255,10 +255,7 @@ fn send_message(
         } else {
             content_type
         },
-        body: Some(pb::Sealable {
-            subject,
-            value: Some(pb::sealable::Value::Plain(body)),
-        }),
+        body: Some(pb::Sealable::new_plain(subject, body)),
         blobs: Vec::new(),
         retained_compensation_source: None,
     }
@@ -2601,12 +2598,10 @@ pub(crate) fn hide_request_line(t: &mut pb::TurnRecord) {
         _ => return,
     };
     let sealed = || {
-        Some(pb::Sealable {
-            subject: None,
-            value: Some(pb::sealable::Value::Plain(
-                kronik_proto::http::SEALED.as_bytes().to_vec(),
-            )),
-        })
+        Some(pb::Sealable::new_plain(
+            None,
+            kronik_proto::http::SEALED.as_bytes().to_vec(),
+        ))
     };
     h.path.clear();
     h.query.clear();
@@ -2745,10 +2740,7 @@ mod tests {
         );
         let message = pb::outcome::Output::Reply(pb::Message {
             name: "done".into(),
-            body: Some(pb::Sealable {
-                subject: None,
-                value: Some(pb::sealable::Value::Plain(b"ok".to_vec())),
-            }),
+            body: Some(pb::Sealable::new_plain(None, b"ok")),
             blobs: vec![blob(1), blob(2)],
             ..Default::default()
         });
@@ -2780,17 +2772,15 @@ mod tests {
     fn request_lines_show_method_host_and_path_only() {
         let effect = |kind: &str, url: &str| pb::EffectRecord {
             kind: kind.into(),
-            request: Some(pb::Sealable {
-                subject: None,
-                value: Some(pb::sealable::Value::Plain(
-                    pb::HttpEffectRequest {
-                        method: "POST".into(),
-                        url: url.into(),
-                        ..Default::default()
-                    }
-                    .encode_to_vec(),
-                )),
-            }),
+            request: Some(pb::Sealable::new_plain(
+                None,
+                pb::HttpEffectRequest {
+                    method: "POST".into(),
+                    url: url.into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )),
             ..Default::default()
         };
         let line = |kind, url| request_line(&effect(kind, url));
@@ -2813,10 +2803,7 @@ mod tests {
     fn credentials_read_redacted_without_pii_read() {
         let header = |name: &str| pb::Header {
             name: name.into(),
-            value: Some(pb::Sealable {
-                subject: None,
-                value: Some(pb::sealable::Value::Plain(b"s3cret".to_vec())),
-            }),
+            value: Some(pb::Sealable::new_plain(None, b"s3cret")),
         };
         let names = [
             "Authorization",
@@ -2868,10 +2855,7 @@ mod connection_turn_json_tests {
     const CONN: &str = "c-0123456789abcdef0123456789abcdef";
 
     fn plain(subject: Option<&str>, v: &[u8]) -> Option<pb::Sealable> {
-        Some(pb::Sealable {
-            subject: subject.map(String::from),
-            value: Some(pb::sealable::Value::Plain(v.to_vec())),
-        })
+        Some(pb::Sealable::new_plain(subject.map(String::from), v))
     }
 
     fn turn(event: pb::connection_input::Event) -> pb::TurnRecord {

@@ -165,13 +165,11 @@ fn verified_identity_value(
         issuer: &'a str,
         subject: &'a str,
     }
-    Ok(pb::Sealable {
-        subject: Some(owner.to_owned()),
-        value: Some(pb::sealable::Value::Plain(
-            serde_json::to_vec(&Payload { issuer, subject })
-                .map_err(|_| crate::internal("cannot encode verified identity"))?,
-        )),
-    })
+    Ok(pb::Sealable::new_plain(
+        Some(owner.to_owned()),
+        serde_json::to_vec(&Payload { issuer, subject })
+            .map_err(|_| crate::internal("cannot encode verified identity"))?,
+    ))
 }
 
 /// Only authenticated historical evidence, never the current browser profile.
@@ -1978,12 +1976,10 @@ mod tests {
         let mut rebound = value.clone();
         rebound.subject = Some(other.clone());
         assert!(open_verified_identity(&sealer, &rebound, &other).is_err());
-        let mut forged = pb::Sealable {
-            subject: Some(owner.clone()),
-            value: Some(pb::sealable::Value::Plain(
-                br#"{"issuer":"https://issuer","subject":"other-subject"}"#.to_vec(),
-            )),
-        };
+        let mut forged = pb::Sealable::new_plain(
+            Some(owner.clone()),
+            br#"{"issuer":"https://issuer","subject":"other-subject"}"#,
+        );
         assert!(open_verified_identity(&sealer, &forged, &owner).is_err());
         sealer
             .reseal_value(

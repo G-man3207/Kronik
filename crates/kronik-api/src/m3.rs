@@ -1133,13 +1133,10 @@ mod tests {
             )
             .unwrap();
         let owner = format!("oidc:{}", kronik_core::ids::hex(&hash));
-        let plain = pb::Sealable {
-            subject: Some(owner.clone()),
-            value: Some(pb::sealable::Value::Plain(
-                serde_json::to_vec(&serde_json::json!({"issuer":issuer,"subject":subject}))
-                    .unwrap(),
-            )),
-        };
+        let plain = pb::Sealable::new_plain(
+            Some(owner.clone()),
+            serde_json::to_vec(&serde_json::json!({"issuer":issuer,"subject":subject})).unwrap(),
+        );
         let mut sealed = plain.clone();
         sealer
             .reseal_value(&mut sealed, None, &|b| b.fill(11), 1)
@@ -1191,12 +1188,10 @@ mod tests {
             value.ciphertext[0] ^= 1;
         }
         assert!(project_approval_identity(&sealer, Some(&corrupt), &owner, true).is_err());
-        let mut spoof = pb::Sealable {
-            subject: Some(owner.clone()),
-            value: Some(pb::sealable::Value::Plain(
-                br#"{"issuer":"https://attacker.example","subject":"reviewer"}"#.to_vec(),
-            )),
-        };
+        let mut spoof = pb::Sealable::new_plain(
+            Some(owner.clone()),
+            br#"{"issuer":"https://attacker.example","subject":"reviewer"}"#,
+        );
         sealer
             .reseal_value(&mut spoof, None, &|b| b.fill(12), 2)
             .unwrap();
