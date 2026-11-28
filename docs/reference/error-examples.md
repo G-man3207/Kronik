@@ -720,14 +720,12 @@ installation rather than a deployment epoch or proposal id.
 kronik watches list
 ```
 
-## M23 source-contract additions
+## M23 external-secret errors
 
-These six codes follow the current authoritative error catalog. They
-are not claims that the `d9b946f2` proof binary or published v0.3.0 implements
-the new source, nor that these failures were induced here. The M23 CLI
-commands and backend setup require the integrated artifact described in the
-[CLI](cli.md) and [API examples](api-examples.md). Final error-catalog
-generation and actual help/remediation checks must use that artifact.
+These six codes are in the error catalog since `v0.5.0` (M23 B2-B6). The
+failures shown were not induced against a real provider here; the
+[CLI](cli.md) and [API examples](api-examples.md) describe the commands and
+the backend setup.
 
 ## KEY_HELPER_FAILED
 

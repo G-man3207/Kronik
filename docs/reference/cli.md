@@ -1259,12 +1259,10 @@ Deleted secret stripe-key: 1 version
 Next     kronik secret list
 ```
 
-## M23 external-secret CLI additions: source contract
+## M23 external-secret CLI commands
 
-The following five commands match the current M23 source declarations, not
-availability in the `d9b946f2` proof binary or published v0.3.0. The final
-integrated binary must pass the real help/surface check before availability is
-claimed. See the [API examples](api-examples.md) for the owned `demo-env`
+The following five commands are in the binary since `v0.5.0` (M23 B2-B6).
+See the [API examples](api-examples.md) for the owned `demo-env`
 backend configuration, permitted dummy environment reference and startup
 snapshot semantics. The link, unlink and refresh mutations require a nonblank
 reason; a dry run does not commit them.
