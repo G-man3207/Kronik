@@ -17,7 +17,7 @@ mod upgrade;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use kronik_runtime::{ENGINE_VERSION, KRONIK_VERSION, WASMTIME_VERSION};
 
 /// Printed by `kronik --version`: the Kronik, Wasmtime and engine versions.
@@ -71,7 +71,11 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.format(&mut Cli::command()).exit(),
+    };
     let refused = match &cli.command {
         Command::Serve(_) | Command::Mcp | Command::Client(_) => None,
         Command::Init(_) => cli.client.refuse_remote("init"),
@@ -97,7 +101,10 @@ fn main() -> ExitCode {
         }
         Command::Client(command) => return cli::run(command, &cli.client),
     };
-    if let Some((init, config, master_key_file)) = args.init_args() {
+    if let Some((init, config, master_key_file)) = matches
+        .subcommand_matches("serve")
+        .and_then(|serve| args.init_args(serve))
+    {
         if let Some(exit) = cli.client.refuse_remote("serve --init") {
             return exit;
         }
