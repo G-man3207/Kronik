@@ -753,6 +753,8 @@ impl SecretStore {
     }
 
     /// An independent connection under the SAME original file owner and DATA state.
+    /// Production opens one connection per store; this is for tests that need a
+    /// second connection sharing the same owner, identity and DATA state.
     pub fn reopen_owned(&self) -> Result<std::sync::Arc<Self>, PrivacyError> {
         let SecretStoreCustody::Owned(owned) = &self.custody else {
             return Err(PrivacyError::SecretStoreUnowned);

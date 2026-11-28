@@ -852,10 +852,14 @@ the redacted history and unchanged encrypted row. It does not pin marker wording
 ### 6.3 Original-owner mutable stores and private readers
 
 Live file-backed secret and subject-key stores retain the original
-`DataOwnership` directory-lock resource. Independent connections use
-`reopen_owned`, sharing that same owner and DATA publisher; neither a new path
-lookup nor a second directory lock creates currentness. The keystore publisher
-selects only `keystore.db`. Secret-file mutations use the existing cache's
+`DataOwnership` directory-lock resource. Production opens one connection per
+store: `SecretStore::open_owned` and `Keystore::open_owned`, once per node.
+`reopen_owned` exists for tests that need a second connection of the same
+store. It shares the held owner, file identity and DATA state (for the
+keystore, the same `OwnedStore` and DATA publisher) and refuses a replaced
+file; neither a new path lookup nor a second directory lock creates
+currentness. The keystore publisher selects only `keystore.db`. Secret-file
+mutations use the existing cache's
 separate physical-name mutation interval, installed before the store is exposed.
 Memory and actual read-only connections are distinct modes, not live owners.
 Raw mutable-connection constructors/imports and the arbitrary public secret
