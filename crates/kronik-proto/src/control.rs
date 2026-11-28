@@ -682,27 +682,6 @@ pub fn validate_metadata_webhook_replay_event(event: &pb::AuditEvent) -> Result<
     metadata_webhook_replay_details(&event.details).map(|_| ())
 }
 
-/// Structural provenance only. The private initialization producer must bind the
-/// adoption audit to its actual already-admitted initialization operation.
-/// Archive/current purpose is interpreted by the materializer, never as authority here.
-pub fn validate_native_authority_origin(
-    origin: &pb::NativeAuthorityOrigin,
-) -> Result<(), DecodeError> {
-    if let Some(source) = &origin.source {
-        source.validate()?;
-        if source.shard.is_some() {
-            return Err(invalid("NativeAuthorityOrigin.source"));
-        }
-    }
-    if origin
-        .adoption_audit
-        .as_ref()
-        .is_none_or(|audit| audit.token_id.is_empty())
-    {
-        return Err(invalid("NativeAuthorityOrigin.adoption_audit"));
-    }
-    Ok(())
-}
 pub fn validate_event(event: &pb::AuditEvent) -> Result<(), DecodeError> {
     if event.audit.is_none() || event.action.is_empty() {
         return Err(invalid("AuditEvent.audit"));
