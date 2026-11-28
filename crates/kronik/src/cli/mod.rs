@@ -998,6 +998,16 @@ impl Ctx {
         Ok(ExitCode::SUCCESS)
     }
 
+    /// `GET target`, shown as [`Self::show`] does.
+    fn get_show<T: DeserializeOwned>(
+        &self,
+        target: &str,
+        render: impl FnOnce(T) -> String,
+    ) -> Result<ExitCode, Error> {
+        let body = self.get(target)?;
+        self.show(&body, render)
+    }
+
     /// Reports an error: the error JSON on stdout with `--json`, otherwise
     /// code, message, hint and docs on stderr. As under `Next`, when the
     /// command was given `--url` and the hint names a command, a reminder
@@ -1265,8 +1275,9 @@ pub enum DeploymentsCommand {
 }
 
 fn deployments(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/deployments")?;
-    ctx.show(&body, |r: DeploymentsResponse| render::deployments(&r))
+    ctx.get_show("/v1/deployments", |r: DeploymentsResponse| {
+        render::deployments(&r)
+    })
 }
 
 fn deploy(ctx: &Ctx, a: DeployArgs) -> Result<ExitCode, Error> {
@@ -1383,8 +1394,10 @@ fn send(ctx: &Ctx, a: SendArgs) -> Result<ExitCode, Error> {
 }
 
 fn trace(ctx: &Ctx, turn_id: &str) -> Result<ExitCode, Error> {
-    let body = ctx.get(&format!("/v1/turns/{}/trace", percent_encode(turn_id)))?;
-    ctx.show(&body, |r: TraceResponse| render::trace(&r))
+    ctx.get_show(
+        &format!("/v1/turns/{}/trace", percent_encode(turn_id)),
+        |r: TraceResponse| render::trace(&r),
+    )
 }
 
 fn actors(ctx: &Ctx, a: ListActorsArgs) -> Result<ExitCode, Error> {
@@ -1410,8 +1423,9 @@ fn actors(ctx: &Ctx, a: ListActorsArgs) -> Result<ExitCode, Error> {
 
 fn inspect(ctx: &Ctx, actor: &str) -> Result<ExitCode, Error> {
     let actor = actor_ref(actor)?;
-    let body = ctx.get(&actor_path(&actor))?;
-    ctx.show(&body, |r: InspectResponse| render::inspect(&r))
+    ctx.get_show(&actor_path(&actor), |r: InspectResponse| {
+        render::inspect(&r)
+    })
 }
 
 fn history(ctx: &Ctx, a: HistoryArgs) -> Result<ExitCode, Error> {
@@ -1469,8 +1483,10 @@ fn connections_list(
 }
 
 fn connection_inspect(ctx: &Ctx, id: &str) -> Result<ExitCode, Error> {
-    let body = ctx.get(&format!("/v1/connections/{}", percent_encode(id)))?;
-    ctx.show(&body, |c: Connection| render::connection(&c))
+    ctx.get_show(
+        &format!("/v1/connections/{}", percent_encode(id)),
+        |c: Connection| render::connection(&c),
+    )
 }
 
 fn connection_close(
@@ -1505,10 +1521,10 @@ fn orphans(ctx: &Ctx, all: bool) -> Result<ExitCode, Error> {
 
 fn timers(ctx: &Ctx, actor: &str) -> Result<ExitCode, Error> {
     let actor = actor_ref(actor)?;
-    let body = ctx.get(&format!("{}/timers", actor_path(&actor)))?;
-    ctx.show(&body, |r: TimersResponse| {
-        render::timers(&actor.to_string(), &r)
-    })
+    ctx.get_show(
+        &format!("{}/timers", actor_path(&actor)),
+        |r: TimersResponse| render::timers(&actor.to_string(), &r),
+    )
 }
 
 fn dead_letters(ctx: &Ctx, after: Option<String>, limit: Option<u32>) -> Result<ExitCode, Error> {
@@ -1609,8 +1625,10 @@ fn revoke(ctx: &Ctx, a: RevokeArgs) -> Result<ExitCode, Error> {
 }
 
 fn grants(ctx: &Ctx, kind: Option<String>) -> Result<ExitCode, Error> {
-    let body = ctx.get(&format!("/v1/grants{}", query(&[("kind", kind)])))?;
-    ctx.show(&body, |r: GrantsResponse| render::grants(&r))
+    ctx.get_show(
+        &format!("/v1/grants{}", query(&[("kind", kind)])),
+        |r: GrantsResponse| render::grants(&r),
+    )
 }
 
 fn limits_set(ctx: &Ctx, a: LimitsSetArgs) -> Result<ExitCode, Error> {
@@ -1693,8 +1711,10 @@ fn limits_set(ctx: &Ctx, a: LimitsSetArgs) -> Result<ExitCode, Error> {
 }
 
 fn limits_show(ctx: &Ctx, kind: Option<String>) -> Result<ExitCode, Error> {
-    let body = ctx.get(&format!("/v1/limits{}", query(&[("kind", kind)])))?;
-    ctx.show(&body, |r: LimitsListResponse| render::limits(&r))
+    ctx.get_show(
+        &format!("/v1/limits{}", query(&[("kind", kind)])),
+        |r: LimitsListResponse| render::limits(&r),
+    )
 }
 
 fn secret_path(name: &str) -> String {
@@ -1727,8 +1747,7 @@ fn secret_set(ctx: &Ctx, name: &str, mutation: Mutation) -> Result<ExitCode, Err
 }
 
 fn secrets(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/secrets")?;
-    ctx.show(&body, |r: SecretsResponse| render::secrets(&r))
+    ctx.get_show("/v1/secrets", |r: SecretsResponse| render::secrets(&r))
 }
 
 fn secret_delete(ctx: &Ctx, name: &str, mutation: Mutation) -> Result<ExitCode, Error> {
@@ -1816,17 +1835,17 @@ fn secret_refresh(ctx: &Ctx, name: &str, mutation: Mutation) -> Result<ExitCode,
 }
 
 fn secret_history(ctx: &Ctx, name: &str) -> Result<ExitCode, Error> {
-    let body = ctx.get(&format!("{}/history", secret_path(name)))?;
-    ctx.show(&body, |response: SecretHistoryResponse| {
-        render::secret_history(&response)
-    })
+    ctx.get_show(
+        &format!("{}/history", secret_path(name)),
+        |response: SecretHistoryResponse| render::secret_history(&response),
+    )
 }
 
 fn secret_backends(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/secrets/backends")?;
-    ctx.show(&body, |response: SecretBackendsResponse| {
-        render::secret_backends(&response)
-    })
+    ctx.get_show(
+        "/v1/secrets/backends",
+        |response: SecretBackendsResponse| render::secret_backends(&response),
+    )
 }
 
 /// Reads a secret's value from stdin, never from the command line: one line

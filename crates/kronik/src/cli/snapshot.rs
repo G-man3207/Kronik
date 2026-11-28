@@ -95,8 +95,7 @@ pub(super) fn integrity(ctx: &Ctx, a: IntegrityArgs) -> Result<ExitCode, Error> 
 }
 
 fn list(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/snapshots")?;
-    ctx.show(&body, |r: SnapshotsResponse| render_list(&r))
+    ctx.get_show("/v1/snapshots", |r: SnapshotsResponse| render_list(&r))
 }
 
 fn create(ctx: &Ctx, a: CreateArgs) -> Result<ExitCode, Error> {

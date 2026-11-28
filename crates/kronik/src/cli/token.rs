@@ -83,8 +83,7 @@ fn create(
 }
 
 fn list(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/tokens")?;
-    ctx.show(&body, |r: TokensResponse| render_list(&r))
+    ctx.get_show("/v1/tokens", |r: TokensResponse| render_list(&r))
 }
 
 fn revoke(ctx: &Ctx, name: &str, mutation: &Mutation) -> Result<ExitCode, Error> {

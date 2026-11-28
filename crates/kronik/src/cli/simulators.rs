@@ -167,8 +167,7 @@ fn describe(r: &SimulatorsSetRequest) -> String {
 
 pub(super) fn simulators(ctx: &Ctx, command: SimulatorsCommand) -> Result<ExitCode, Error> {
     let SimulatorsCommand::List = command;
-    let body = ctx.get("/v1/simulators")?;
-    ctx.show(&body, |r: SimulatorsResponse| render_list(&r))
+    ctx.get_show("/v1/simulators", |r: SimulatorsResponse| render_list(&r))
 }
 
 fn render_list(r: &SimulatorsResponse) -> String {
