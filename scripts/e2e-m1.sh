@@ -61,16 +61,7 @@ stop() {
 }
 trap stop EXIT
 
-expect() { # expect <what> <want> <got>
-    if [ "$2" != "$3" ]; then
-        echo "FAIL: $1: want '$2', got '$3'" >&2
-        exit 1
-    fi
-    echo "ok: $1 = $3"
-}
-
 api() { curl -s --unix-socket "$sock" "$@"; }
-json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 deploy() { # deploy <component>: prints the deployed kind
     python3 -c "import base64,json,sys; print(json.dumps({'wasm_base64': base64.b64encode(open(sys.argv[1],'rb').read()).decode(), 'reason': 'e2e deploy'}))" "$1" >"$dir/deploy.json"
     api -X POST -d @"$dir/deploy.json" http://kronik/v1/deployments | json 'd["deployment"]["kind"]'
