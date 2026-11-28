@@ -277,12 +277,9 @@ the actual preview, retention/gap status and authorization before choosing a
 real durable rewind. Do not change event identity to hide duplicate delivery.
 
 
-## M23 external-secret additions: source contract, not old-binary proof
+## M23 external-secret examples
 
-These five examples follow the current M23 implementation's actual API
-handlers and request types. They are **not supported by the `d9b946f2` proof binary or
-published v0.3.0**. The integrated binary, regenerated OpenAPI and runtime
-provider/recovery proofs must agree before these become an available contract.
+These five examples are available since `v0.5.0` (M23 B2-B6).
 Documentation parsing below is not evidence that an external provider works.
 
 For an owned fixture only, the product configuration accepts this environment
