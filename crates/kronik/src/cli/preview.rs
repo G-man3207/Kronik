@@ -128,8 +128,7 @@ fn details(out: &mut String, p: &PreviewInfo) {
 }
 
 fn list(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/previews")?;
-    ctx.show(&body, |r: PreviewsResponse| {
+    ctx.get_show("/v1/previews", |r: PreviewsResponse| {
         let mut out = String::new();
         let Some(first) = r.previews.first() else {
             out.push_str("No previews.\n");

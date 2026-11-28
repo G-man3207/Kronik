@@ -471,8 +471,7 @@ fn render_added(r: &ForeignAddResponse, rerun: &str) -> String {
 }
 
 fn list(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/foreign")?;
-    ctx.show(&body, |r: ForeignListResponse| render_list(&r))
+    ctx.get_show("/v1/foreign", |r: ForeignListResponse| render_list(&r))
 }
 
 fn render_list(r: &ForeignListResponse) -> String {
@@ -544,8 +543,7 @@ fn logs(ctx: &Ctx, name: &str, tail: Option<u32>) -> Result<ExitCode, Error> {
     if let Some(t) = tail {
         let _ = write!(target, "?tail={t}");
     }
-    let body = ctx.get(&target)?;
-    ctx.show(&body, |r: ForeignLogsResponse| {
+    ctx.get_show(&target, |r: ForeignLogsResponse| {
         let mut out = String::new();
         if r.truncated {
             out.push_str("(earlier lines omitted)\n");

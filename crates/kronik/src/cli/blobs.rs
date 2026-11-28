@@ -96,8 +96,7 @@ fn segment(hash: &str) -> String {
 }
 
 fn status(ctx: &Ctx) -> Result<ExitCode, Error> {
-    let body = ctx.get("/v1/blobs")?;
-    ctx.show(&body, |r: BlobsStatusResponse| render_status(&r))
+    ctx.get_show("/v1/blobs", |r: BlobsStatusResponse| render_status(&r))
 }
 
 fn render_status(r: &BlobsStatusResponse) -> String {
@@ -311,8 +310,7 @@ fn list(ctx: &Ctx, a: ListArgs) -> Result<ExitCode, Error> {
             ("limit", a.limit.map(|l| l.to_string())),
         ])
     );
-    let body = ctx.get(&path)?;
-    ctx.show(&body, |r: ActorBlobsResponse| render_list(&a.actor, &r))
+    ctx.get_show(&path, |r: ActorBlobsResponse| render_list(&a.actor, &r))
 }
 
 fn render_list(actor: &str, r: &ActorBlobsResponse) -> String {
