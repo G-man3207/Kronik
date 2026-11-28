@@ -486,6 +486,27 @@ impl Daemon {
             .unwrap_or_else(|| panic!("API {method} {path} failed: {}", self.log()))
     }
 
+    /// One request as `token` (when given) that must answer 200. A 503
+    /// SECRET_UNAVAILABLE, the fail-closed secret-coverage window after a
+    /// secret change (ADR 0108), is retried every 50 ms, up to 600 times
+    /// (30 s), as the CLI does. Panics with the log when there is no answer.
+    pub fn api_as(&self, method: &str, path: &str, body: Value, token: Option<&str>) -> Value {
+        for _ in 0..600 {
+            let (status, v) = try_api(&self.socket(), method, path, &body, token)
+                .unwrap_or_else(|| panic!("{method} {path} failed: {}", self.log()));
+            if status == 200 {
+                return v;
+            }
+            assert!(
+                v["error"]["code"] == "SECRET_UNAVAILABLE",
+                "{method} {path}: {status} {v}\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{method} {path} stayed SECRET_UNAVAILABLE: {}", self.log());
+    }
+
     /// Polls `f` every 50 ms, up to 1800 times (90 s, secret_backends.rs's
     /// bound); panics with `what` and the log if it never holds.
     pub fn wait_until(&self, what: &str, f: impl Fn(&Daemon) -> bool) {

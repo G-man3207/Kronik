@@ -11,131 +11,42 @@
 
 mod common;
 
-use common::files_containing;
+use common::{Daemon, files_containing};
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 
 const GUESTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests");
 
-struct Daemon {
-    dir: PathBuf,
-    child: Option<Child>,
-    http: String,
-}
-
 impl Daemon {
+    /// `kronik serve` in `dir`; the gateway trusts 127.0.0.1 as a proxy
+    /// and takes each request's subject from `x-user-id`.
     fn start(dir: &Path) -> Daemon {
-        let config = dir.join("kronik.toml");
-        std::fs::write(
-            &config,
-            format!(
-                "[server]\ndata_dir = {:?}\n\n[gateway]\ntrusted_proxies = [\"127.0.0.1\"]\n\n[privacy]\nsubject_from = \"header:x-user-id\"\n",
-                dir.join("data")
+        Daemon::spawn(
+            dir,
+            Daemon::command(
+                env!("CARGO_BIN_EXE_kronik"),
+                dir,
+                Some(
+                    "[gateway]\ntrusted_proxies = [\"127.0.0.1\"]\n\n\
+                     [privacy]\nsubject_from = \"header:x-user-id\"\n",
+                ),
             ),
         )
-        .unwrap();
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("serve.log"))
-            .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_kronik"))
-            .arg("serve")
-            .env("KRONIK_DISK_RESERVE", "0B")
-            .arg("--config")
-            .arg(&config)
-            .args([
-                "--http-listen",
-                "127.0.0.1:0",
-                "--admin-listen",
-                "127.0.0.1:0",
-                "--api-socket",
-            ])
-            .arg(dir.join("api.sock"))
-            .env("KRONIK_LOG", "info")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let mut d = Daemon {
-            dir: dir.to_path_buf(),
-            child: Some(child),
-            http: String::new(),
-        };
-        for _ in 0..800 {
-            if let Some((200, v)) = d.try_api("GET", "/v1/health", Value::Null, None) {
-                d.http = v["http_listen"].as_str().unwrap().to_owned();
-                return d;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("daemon did not start: {}", d.serve_log());
-    }
-
-    fn serve_log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("serve.log")).unwrap_or_default()
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(c.id().to_string())
-                .status();
-            let _ = c.wait();
-        }
-    }
-
-    fn try_api(
-        &self,
-        method: &str,
-        path: &str,
-        body: Value,
-        token: Option<&str>,
-    ) -> Option<(u16, Value)> {
-        common::try_api(&self.dir.join("api.sock"), method, path, &body, token)
-    }
-
-    fn api_as(&self, method: &str, path: &str, body: Value, token: Option<&str>) -> Value {
-        // A request can land in the documented fail-closed secret-coverage
-        // window (ADR 0108): the daemon answers 503 SECRET_UNAVAILABLE while
-        // its certificate is retired, and the hint says to retry after
-        // complete coverage is restored. The window closes in milliseconds;
-        // await it here (bounded, as the CLI does) instead of racing it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            let (s, v) = self
-                .try_api(method, path, body.clone(), token)
-                .unwrap_or_else(|| panic!("API {method} {path} failed: {}", self.serve_log()));
-            if s == 200 {
-                return v;
-            }
-            let retriable = v["error"]["code"] == "SECRET_UNAVAILABLE";
-            assert!(
-                retriable && std::time::Instant::now() < deadline,
-                "{method} {path}: {v}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
-    fn api(&self, method: &str, path: &str, body: Value) -> Value {
-        self.api_as(method, path, body, None)
     }
 
     fn send(&self, actor: &str, name: &str, text: &str, subject: Option<&str>) -> Value {
-        self.api(
+        self.api_as(
             "POST",
             &format!("/v1/actors/{actor}/messages"),
             json!({"name": name, "text": text, "subject": subject, "reason": "privacy test"}),
+            None,
         )
     }
 
@@ -173,12 +84,6 @@ impl Daemon {
     }
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 /// Every byte of the log segments.
 fn log_bytes(dir: &Path) -> Vec<u8> {
     let mut out = Vec::new();
@@ -204,10 +109,11 @@ fn write_value<'a>(turn: &'a Value, key: &str) -> &'a Value {
 fn deploy(d: &Daemon, wasm: &str) {
     let b64 = base64::engine::general_purpose::STANDARD
         .encode(std::fs::read(Path::new(GUESTS).join(wasm)).unwrap());
-    d.api(
+    d.api_as(
         "POST",
         "/v1/deployments",
         json!({"wasm_base64": b64, "reason": "privacy test"}),
+        None,
     );
 }
 
@@ -224,14 +130,15 @@ fn privacy_mode_end_to_end() {
     // The fork point after the configuration and before the first turn. A
     // fresh log now starts with a SecretVersion record and a startup
     // AuditEvent, so the deployments are not at lsn 1-2.
-    let setup = d.api("GET", "/v1/health", Value::Null)["applied_lsn"]
+    let setup = d.api_as("GET", "/v1/health", Value::Null, None)["applied_lsn"]
         .as_u64()
         .unwrap();
     // A token without pii:read sees sealed values as placeholders.
-    let reader = d.api(
+    let reader = d.api_as(
         "POST",
         "/v1/tokens",
         json!({"name": "reader", "scopes": ["read", "fork"], "reason": "privacy test"}),
+        None,
     )["secret"]
         .as_str()
         .unwrap()
@@ -256,10 +163,11 @@ fn privacy_mode_end_to_end() {
     );
 
     // ---- on: tagged values are sealed in the log and in state.db.
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
     assert_eq!(d.post("/counter/g/increment", "user:3"), "2");
     assert_eq!(d.post("/counter/g/increment", "user:3"), "3");
@@ -281,7 +189,7 @@ fn privacy_mode_end_to_end() {
         with_pii[0].1,
         "personal",
         "{with_pii:?} {:?}",
-        d.api("GET", "/v1/actors/counter/on", Value::Null)
+        d.api_as("GET", "/v1/actors/counter/on", Value::Null, None)
     );
     assert_eq!(without[0].1, "[sealed]", "{without:?}");
     assert_eq!(without[1].1, "[sealed]");
@@ -299,18 +207,20 @@ fn privacy_mode_end_to_end() {
 
     // Identity replay over sealed history: production is unsealed for the
     // fork, so the same code gives an empty diff.
-    let fork = d.api(
+    let fork = d.api_as(
         "POST",
         "/v1/forks",
         json!({"at": setup, "reason": "privacy test: identity"}),
+        None,
     )["fork"]["name"]
         .as_str()
         .unwrap()
         .to_owned();
-    let v = d.api(
+    let v = d.api_as(
         "POST",
         &format!("/v1/forks/{fork}/replay"),
         json!({"mode": "both", "reason": "privacy test: identity"}),
+        None,
     );
     assert_eq!(
         v["summary"]["changed"], false,
@@ -319,10 +229,11 @@ fn privacy_mode_end_to_end() {
     assert!(v["summary"]["exact"].as_u64().is_some());
 
     // ---- erase user:1.
-    let e = d.api(
+    let e = d.api_as(
         "POST",
         "/v1/privacy/erase",
         json!({"subject": "user:1", "reason": "privacy test: right to erasure"}),
+        None,
     );
     assert_eq!(e["key_version"], 1, "{e}");
     assert!(
@@ -342,7 +253,7 @@ fn privacy_mode_end_to_end() {
         "also personal"
     );
     // history, which shows no values, marks the write [erased].
-    let h = d.api("GET", "/v1/actors/counter/on/history", Value::Null);
+    let h = d.api_as("GET", "/v1/actors/counter/on/history", Value::Null, None);
     let writes: Vec<(String, bool)> = h["turns"]
         .as_array()
         .unwrap()
@@ -365,7 +276,7 @@ fn privacy_mode_end_to_end() {
 
     // A rebuild from the log equals the live state: user:1's changesets
     // can't be unsealed and are skipped, the erasure is replayed.
-    d.stop();
+    d.term();
     let branch = dir.join("data/branches/main");
     std::fs::remove_dir_all(branch.join("sql")).unwrap();
     for f in ["state.db", "state.db-wal", "state.db-shm"] {
@@ -382,24 +293,26 @@ fn privacy_mode_end_to_end() {
     assert_eq!(st.len(), 1, "{st:?}");
 
     // ---- a --no-pii fork replays with pseudonyms and marks pii-masked.
-    let fork = d.api(
+    let fork = d.api_as(
         "POST",
         "/v1/forks",
         json!({"at": setup, "no_pii": true, "reason": "privacy test"}),
+        None,
     )["fork"]["name"]
         .as_str()
         .unwrap()
         .to_owned();
-    let v = d.api(
+    let v = d.api_as(
         "POST",
         &format!("/v1/forks/{fork}/replay"),
         json!({"mode": "isolated", "reason": "privacy test"}),
+        None,
     );
     assert!(
         v["summary"]["pii_masked"].as_u64().unwrap_or(0) >= 1,
         "no pii-masked turns: {v}"
     );
-    let diff = d.api("GET", &format!("/v1/forks/{fork}/diff"), Value::Null);
+    let diff = d.api_as("GET", &format!("/v1/forks/{fork}/diff"), Value::Null, None);
     let text = diff.to_string();
     // Values with a subject (state, bodies, SQL rows) are redacted in every
     // diff; the fork's guests ran on pseudonyms, so nothing real is there.
@@ -417,7 +330,7 @@ fn privacy_mode_end_to_end() {
 
 /// The body of a GET on the API socket, as text.
 fn api_text(d: &Daemon, path: &str, token: Option<&str>) -> String {
-    let mut s = UnixStream::connect(d.dir.join("api.sock")).unwrap();
+    let mut s = UnixStream::connect(d.socket()).unwrap();
     let auth = token.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
     write!(
         s,
@@ -434,7 +347,7 @@ fn api_text(d: &Daemon, path: &str, token: Option<&str>) -> String {
 fn cli_as(d: &Daemon, token: &str, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_kronik"))
         .arg("--socket")
-        .arg(d.dir.join("api.sock"))
+        .arg(d.socket())
         .args(args)
         .env_remove("KRONIK_API_SOCKET")
         .env("KRONIK_TOKEN", token)
@@ -456,7 +369,7 @@ fn mcp_get_diff(d: &Daemon, token: &str, proposal: &str) -> String {
 fn mcp_call(d: &Daemon, token: &str, tool: &str, arguments: Value) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kronik"))
         .arg("--socket")
-        .arg(d.dir.join("api.sock"))
+        .arg(d.socket())
         .arg("mcp")
         .env_remove("KRONIK_API_SOCKET")
         .env("KRONIK_TOKEN", token)
@@ -523,20 +436,23 @@ fn a_subjects_effect_values_stay_sealed_in_proposals() {
     let d = Daemon::start(dir);
     deploy(&d, "counter.wasm");
     deploy(&d, "notes.wasm");
-    d.api(
+    d.api_as(
         "POST",
         "/v1/grants",
         json!({"kind": "counter", "capability": "http:127.0.0.1", "reason": "privacy test"}),
+        None,
     );
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
-    let agent = d.api(
+    let agent = d.api_as(
         "POST",
         "/v1/tokens",
         json!({"name": "agent", "scopes": ["read", "fork", "propose"], "reason": "privacy test"}),
+        None,
     )["secret"]
         .as_str()
         .unwrap()
@@ -641,7 +557,8 @@ fn a_subjects_effect_values_stay_sealed_in_proposals() {
         ] {
             // An ordinary fork's turns need pii:read altogether (H7).
             if turn == &fork_turn {
-                let (status, v) = d.try_api("GET", &path, Value::Null, Some(&agent)).unwrap();
+                let (status, v) =
+                    common::try_api(&d.socket(), "GET", &path, &Value::Null, Some(&agent)).unwrap();
                 assert_eq!(v["error"]["code"], "SCOPE_MISSING", "{path}: {status} {v}");
                 continue;
             }
@@ -709,15 +626,17 @@ fn a_subjects_request_line_and_saved_replies_stay_theirs() {
     let d = Daemon::start(dir);
     deploy(&d, "counter.wasm");
     deploy(&d, "notes.wasm");
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
-    let reader = d.api(
+    let reader = d.api_as(
         "POST",
         "/v1/tokens",
         json!({"name": "reader", "scopes": ["read", "fork", "propose"], "reason": "privacy test"}),
+        None,
     )["secret"]
         .as_str()
         .unwrap()
@@ -827,10 +746,11 @@ fn a_subjects_request_line_and_saved_replies_stay_theirs() {
 
 /// A token named `name` with `scopes`.
 fn token(d: &Daemon, name: &str, scopes: &[&str]) -> String {
-    d.api(
+    d.api_as(
         "POST",
         "/v1/tokens",
         json!({"name": name, "scopes": scopes, "reason": "privacy test"}),
+        None,
     )["secret"]
         .as_str()
         .unwrap()
@@ -852,14 +772,15 @@ fn subjects_and_ordinary_forks_need_pii_read() {
     let dir = tmp.path();
     let d = Daemon::start(dir);
     deploy(&d, "counter.wasm");
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
     let reader = token(&d, "reader", &["read", "fork", "propose"]);
     assert_eq!(d.post("/counter/g/increment", SUBJECT), "1");
-    let h = d.api("GET", "/v1/actors/counter/g/history", Value::Null);
+    let h = d.api_as("GET", "/v1/actors/counter/g/history", Value::Null, None);
     let turn_id = h["turns"][0]["turn_id"].as_str().unwrap().to_owned();
     // pii:read sees the subject.
     assert_eq!(d.state("counter/g", None)[0].2, SUBJECT);
@@ -868,10 +789,11 @@ fn subjects_and_ordinary_forks_need_pii_read() {
 
     let step2 = base64::engine::general_purpose::STANDARD
         .encode(std::fs::read(Path::new(GUESTS).join("counter-step2.wasm")).unwrap());
-    let proposal = d.api(
+    let proposal = d.api_as(
         "POST",
         "/v1/proposals",
         json!({"wasm_base64": [step2], "reason": "privacy test"}),
+        None,
     )["proposal"]["id"]
         .as_str()
         .unwrap()
@@ -916,19 +838,21 @@ fn subjects_and_ordinary_forks_need_pii_read() {
     }
 
     // An ordinary fork: pii:read only.
-    let fork = d.api(
+    let fork = d.api_as(
         "POST",
         "/v1/forks",
         json!({"at": "now", "reason": "privacy test"}),
+        None,
     )["fork"]["name"]
         .as_str()
         .unwrap()
         .to_owned();
     let send = |fork: &str, token: Option<&str>| {
-        d.try_api(
+        common::try_api(
+            &d.socket(),
             "POST",
             &format!("/v1/forks/{fork}/actors/counter/g/messages"),
-            json!({"name": "increment", "subject": SUBJECT, "reason": "privacy test"}),
+            &json!({"name": "increment", "subject": SUBJECT, "reason": "privacy test"}),
             token,
         )
         .unwrap()
@@ -943,9 +867,10 @@ fn subjects_and_ordinary_forks_need_pii_read() {
         format!("/v1/turns/{fork_turn}"),
         format!("/v1/turns/{fork_turn}/trace"),
     ] {
-        let (_, v) = d.try_api("GET", &path, Value::Null, Some(&reader)).unwrap();
+        let (_, v) =
+            common::try_api(&d.socket(), "GET", &path, &Value::Null, Some(&reader)).unwrap();
         assert_eq!(v["error"]["code"], "SCOPE_MISSING", "{path}: {v}");
-        let (status, v) = d.try_api("GET", &path, Value::Null, None).unwrap();
+        let (status, v) = common::try_api(&d.socket(), "GET", &path, &Value::Null, None).unwrap();
         assert_eq!(status, 200, "{path}: {v}");
     }
     let mcp = mcp_call(
@@ -986,10 +911,11 @@ fn no_pii_forks_show_no_sql_rows() {
     let dir = tmp.path();
     let d = Daemon::start(dir);
     deploy(&d, "notes.wasm");
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
     d.send("notes/n", "add", ROW, Some("user:1"));
     let agent = token(&d, "agent", &["read", "fork", "propose"]);
@@ -1093,10 +1019,11 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
     let mut d = Daemon::start(dir);
     deploy(&d, "counter.wasm");
     deploy(&d, "notes.wasm");
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
     const NOTE1: &str = "SECRETNOTE-u1-zq81";
     const NOTE2: &str = "SECRETNOTE-u2-zq81";
@@ -1109,14 +1036,17 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
     d.send("counter/c2", "note", STATE2, Some("user:2"));
     // Dead letters: a failing message of each subject.
     for (actor, text, subject) in [("c1", DEAD1, "user:1"), ("c2", "dead-u2", "user:2")] {
-        let _ = d.try_api(
+        let _ = common::try_api(
+            &d.socket(),
             "POST",
             &format!("/v1/actors/counter/{actor}/messages"),
-            json!({"name": "fail", "text": text, "subject": subject, "reason": "privacy test"}),
+            &json!({"name": "fail", "text": text, "subject": subject, "reason": "privacy test"}),
             None,
         );
     }
-    let dead = d.api("GET", "/v1/dead-letters", Value::Null).to_string();
+    let dead = d
+        .api_as("GET", "/v1/dead-letters", Value::Null, None)
+        .to_string();
     assert!(
         dead.contains("counter/c1") && dead.contains("counter/c2"),
         "{dead}"
@@ -1136,10 +1066,11 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
         "the scan finds the SQL row before the erasure"
     );
 
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/erase",
         json!({"subject": "user:1", "reason": "privacy test: nothing left"}),
+        None,
     );
     let leaks = |data: &Path| {
         let mut leaks = Vec::new();
@@ -1168,7 +1099,9 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
         !again.contains(NOTE1) && again.contains(NOTE2),
         "the saved response came back: {again}"
     );
-    let dead = d.api("GET", "/v1/dead-letters", Value::Null).to_string();
+    let dead = d
+        .api_as("GET", "/v1/dead-letters", Value::Null, None)
+        .to_string();
     assert!(
         !dead.contains("counter/c1") && dead.contains("counter/c2"),
         "{dead}"
@@ -1186,7 +1119,7 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
     assert!(d.state("counter/c1", None).is_empty());
 
     // A rebuild from the log leaves nothing either.
-    d.stop();
+    d.term();
     let branch = data.join("branches/main");
     std::fs::remove_dir_all(branch.join("sql")).unwrap();
     for f in ["state.db", "state.db-wal", "state.db-shm"] {
@@ -1200,7 +1133,9 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
         .to_owned();
     assert_eq!(rebuilt, listed, "the rebuilt database differs");
     assert_eq!(d.state("counter/c2", None)[0].1, STATE2);
-    let dead = d.api("GET", "/v1/dead-letters", Value::Null).to_string();
+    let dead = d
+        .api_as("GET", "/v1/dead-letters", Value::Null, None)
+        .to_string();
     assert!(
         !dead.contains("counter/c1") && dead.contains("counter/c2"),
         "{dead}"
@@ -1212,7 +1147,7 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
 /// Four requests of user:1 with a secret in the query; returns the LSN
 /// before them (a fork's `at`).
 fn carol_requests(d: &Daemon) -> u64 {
-    let at = d.api("GET", "/v1/health", Value::Null)["applied_lsn"]
+    let at = d.api_as("GET", "/v1/health", Value::Null, None)["applied_lsn"]
         .as_u64()
         .unwrap();
     for i in 1..=4 {
@@ -1234,10 +1169,11 @@ fn privacy_on(prefix: &str) -> (tempfile::TempDir, Daemon) {
         .unwrap();
     let d = Daemon::start(tmp.path());
     deploy(&d, "counter.wasm");
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
     (tmp, d)
 }
@@ -1380,7 +1316,12 @@ fn summaries_show_a_sealed_path_only_with_pii_read() {
         summary("counter/plain", Some(&reader)),
         "POST /counter/plain/increment"
     );
-    let h = d.api("GET", "/v1/actors/counter/carol-key/history", Value::Null);
+    let h = d.api_as(
+        "GET",
+        "/v1/actors/counter/carol-key/history",
+        Value::Null,
+        None,
+    );
     let turn = h["turns"][0]["turn_id"].as_str().unwrap();
     let trace = |token| api_text(&d, &format!("/v1/turns/{turn}/trace"), token);
     assert!(trace(None).contains("POST /counter/carol-key/increment"));
@@ -1517,14 +1458,14 @@ fn a_diff_with_pii_masked_turns_needs_an_approval() {
         command.contains("# 8 pii-masked turns were not verified"),
         "{asked}"
     );
-    let (status, refused) = d
-        .try_api(
-            "POST",
-            &format!("/v1/proposals/{id}/promote"),
-            json!({"reason": "privacy test"}),
-            None,
-        )
-        .unwrap();
+    let (status, refused) = common::try_api(
+        &d.socket(),
+        "POST",
+        &format!("/v1/proposals/{id}/promote"),
+        &json!({"reason": "privacy test"}),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         refused["error"]["code"], "APPROVAL_REQUIRED",
         "{status} {refused}"
@@ -1542,10 +1483,11 @@ fn a_diff_with_pii_masked_turns_needs_an_approval() {
     assert_eq!(real["policy"]["outcome"], "deny", "{real}");
     let rule =
         "[[rule]]\nname = \"masked\"\nwhen = \"diff.summary.pii_masked > 0\"\naction = \"deny\"\n";
-    let tested = d.api(
+    let tested = d.api_as(
         "POST",
         "/v1/policy/test",
         json!({"proposal": real["id"], "rules_toml": rule}),
+        None,
     );
     assert_eq!(
         (&tested["outcome"], &tested["errors"]),
@@ -1584,12 +1526,12 @@ fn identical_turns_on_pseudonyms_of_changed_code_need_an_approval() {
     let (_tmp, d) = privacy_on("kronik-m8-unverified-");
     let agent = token(&d, "agent", &["read", "fork", "propose"]);
     assert_eq!(d.post("/counter/t/increment", "user:1"), "1");
-    let at = d.api("GET", "/v1/health", Value::Null)["applied_lsn"]
+    let at = d.api_as("GET", "/v1/health", Value::Null, None)["applied_lsn"]
         .as_u64()
         .unwrap();
     d.send("counter/t", "schedule", "1 get", None);
     let fired = (0..200).any(|_| {
-        let h = d.api("GET", "/v1/actors/counter/t/history", Value::Null);
+        let h = d.api_as("GET", "/v1/actors/counter/t/history", Value::Null, None);
         if h["turns"].as_array().is_some_and(|t| t.len() >= 3) {
             return true;
         }
@@ -1661,15 +1603,17 @@ fn the_diff_summary_shows_no_bodies_values_or_url_paths() {
     let dir = tmp.path();
     let d = Daemon::start(dir);
     deploy(&d, "counter.wasm");
-    d.api(
+    d.api_as(
         "POST",
         "/v1/grants",
         json!({"kind": "counter", "capability": "http:127.0.0.1", "reason": "privacy test"}),
+        None,
     );
-    d.api(
+    d.api_as(
         "POST",
         "/v1/privacy/mode",
         json!({"mode": "on", "reason": "privacy test"}),
+        None,
     );
     let target = common::http_target("127.0.0.1", "pong").0;
     let pay = |body: &str| format!("POST http://{target}/v1/pay\n\n{body}");
@@ -1694,10 +1638,11 @@ fn the_diff_summary_shows_no_bodies_values_or_url_paths() {
         &format!("POST http://{target}/v1/customers/{EMAIL}/notify\n\nhello"),
         Some("user:alice"),
     );
-    let reader = d.api(
+    let reader = d.api_as(
         "POST",
         "/v1/tokens",
         json!({"name": "reader", "scopes": ["read"], "reason": "privacy test"}),
+        None,
     )["secret"]
         .as_str()
         .unwrap()
@@ -1705,10 +1650,11 @@ fn the_diff_summary_shows_no_bodies_values_or_url_paths() {
 
     let wasm = base64::engine::general_purpose::STANDARD
         .encode(std::fs::read(Path::new(GUESTS).join("counter-body-v2.wasm")).unwrap());
-    let v = d.api(
+    let v = d.api_as(
         "POST",
         "/v1/proposals",
         json!({"wasm_base64": [wasm], "reason": "privacy test"}),
+        None,
     );
     let id = v["proposal"]["id"].as_str().unwrap().to_owned();
     let full = api_text(&d, &format!("/v1/proposals/{id}/diff?format=md"), None);
@@ -1764,32 +1710,31 @@ fn a_rollback_via_replay_needs_pii_read() {
     deploy(&d, "counter.wasm");
     deploy(&d, "counter-step2.wasm");
     d.send("counter/a", "increment", "", None);
-    let epoch = d.api("GET", "/v1/deployments", Value::Null)["deployments"]
+    let epoch = d.api_as("GET", "/v1/deployments", Value::Null, None)["deployments"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|x| x["epoch"].as_u64())
         .max()
         .unwrap();
-    let agent = d.api(
+    let agent = d.api_as(
         "POST",
         "/v1/tokens",
         json!({"name": "agent", "scopes": ["read", "fork", "propose"], "reason": "privacy test"}),
+        None,
     )["secret"]
         .as_str()
         .unwrap()
         .to_owned();
     let path = format!("/v1/deployments/{epoch}/rebase");
     let body = json!({"reason": "privacy test", "dry_run": true});
-    let (status, v) = d
-        .try_api("POST", &path, body.clone(), Some(&agent))
-        .unwrap();
+    let (status, v) = common::try_api(&d.socket(), "POST", &path, &body, Some(&agent)).unwrap();
     assert_eq!(
         (status, v["error"]["code"].as_str()),
         (403, Some("SCOPE_MISSING")),
         "{v}"
     );
     assert!(v.to_string().contains("pii:read"), "{v}");
-    let (status, v) = d.try_api("POST", &path, body, None).unwrap();
+    let (status, v) = common::try_api(&d.socket(), "POST", &path, &body, None).unwrap();
     assert_eq!(status, 200, "{v}");
 }
