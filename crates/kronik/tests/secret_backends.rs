@@ -1784,26 +1784,9 @@ fn retrying_with_the_same_key_after_the_outage_sends_the_request_at_most_once() 
     assert_closed_when_quiet(&l.d, "a repeated key after the outage");
 }
 
-#[test]
-fn a_timer_that_meets_the_outage_does_not_wait_for_a_restart() {
-    let Linked { d, bao, dir } = after_a_restart_with_the_backend_down("idempotency-keyed").0;
-    let (status, v) = d.call(
-        "POST",
-        "/v1/actors/counter/h/messages",
-        json!({"name": "schedule", "text": "300 hmac\nstripe\npayload", "reason": "timer"}),
-    );
-    println!("schedule: {status} {}", v["reply"]["text"]);
-    std::thread::sleep(Duration::from_secs(3));
-    bao.set_mode(Mode::Up);
-    std::thread::sleep(Duration::from_secs(8));
-    assert_eq!(
-        open_turns(dir.path()),
-        0,
-        "the timer's turn is still open 8 s after the backend returned"
-    );
-    // The timer did fire, met the outage, and ended as a failed turn (a dead
-    // letter) that names it, instead of waiting for the next start.
-    let timer_turns: Vec<pb::TurnRecord> = log_records(dir.path())
+/// The `TurnRecord`s of timer inputs in the log under `dir`.
+fn timer_turn_records(dir: &Path) -> Vec<pb::TurnRecord> {
+    log_records(dir)
         .into_iter()
         .filter_map(|r| match r {
             Record::TurnRecord(t)
@@ -1816,7 +1799,33 @@ fn a_timer_that_meets_the_outage_does_not_wait_for_a_restart() {
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_timer_that_meets_the_outage_does_not_wait_for_a_restart() {
+    let Linked { d, bao, dir } = after_a_restart_with_the_backend_down("idempotency-keyed").0;
+    let (status, v) = d.call(
+        "POST",
+        "/v1/actors/counter/h/messages",
+        json!({"name": "schedule", "text": "300 hmac\nstripe\npayload", "reason": "timer"}),
+    );
+    println!("schedule: {status} {}", v["reply"]["text"]);
+    // The timer fires after 300 ms and meets the outage: its turn ends while
+    // the backend is still down.
+    d.wait_until("the timer's turn to end during the outage", |_| {
+        timer_turn_records(dir.path()).len() == 1
+    });
+    bao.set_mode(Mode::Up);
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(
+        open_turns(dir.path()),
+        0,
+        "the timer's turn is still open 8 s after the backend returned"
+    );
+    // The timer did fire, met the outage, and ended as a failed turn (a dead
+    // letter) that names it, instead of waiting for the next start.
+    let timer_turns = timer_turn_records(dir.path());
     assert_eq!(timer_turns.len(), 1, "{timer_turns:?}");
     let outcome = timer_turns[0].outcome.as_ref().unwrap();
     assert_eq!(outcome.kind, pb::OutcomeKind::Failed as i32, "{outcome:?}");
