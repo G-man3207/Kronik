@@ -52,7 +52,10 @@ Member producer:
   `MetadataWebhookKeyChange`, `MetadataWebhookReplay` and their `kronik-proto`
   validators), `SourcePos::Metadata`, and the event schema's `metadata` source
   and `adoption` field stay: they are the format a Member must produce. The
-  last commit with the pipeline is `58d82501`.
+  last commit with the pipeline is `58d82501`. The `NativeAuthorityOrigin`
+  message, the pipeline's sidecar, and its `validate_native_authority_origin`
+  validator were removed later (#805), since no record has a field of that
+  type; the last commit that contains them is `3f42dd3f`.
 - #332: remove `TokenStore::for_member` and the member-only metadata types and
   methods; `TokenStore.inner` stops being an `Option`.
 - #334: remove the enrollment and control hashes with their accessors, and
