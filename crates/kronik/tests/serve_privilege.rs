@@ -16,75 +16,25 @@
 mod common;
 
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::{command, free_port};
+use common::Daemon;
 
 /// `kronik serve` with every path in `dir`.
 fn serve(dir: &Path, extra: &[&str]) -> Command {
-    let mut c = command();
-    c.arg("serve")
-        .arg("--data-dir")
-        .arg(dir.join("data"))
-        .args(["--http-listen", &format!("127.0.0.1:{}", free_port())])
-        .args(["--admin-listen", &format!("127.0.0.1:{}", free_port())])
-        .arg("--api-socket")
-        .arg(dir.join("api.sock"))
-        .args(extra);
+    let mut c = Daemon::command(env!("CARGO_BIN_EXE_kronik"), dir, None);
+    c.args(extra);
     c
-}
-
-/// A running daemon, killed when dropped.
-struct Daemon {
-    child: Child,
-    dir: std::path::PathBuf,
 }
 
 impl Daemon {
     fn start(dir: &Path, extra: &[&str]) -> Daemon {
-        let log = std::fs::File::create(dir.join("serve.log")).unwrap();
-        let child = serve(dir, extra)
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let daemon = Daemon {
-            child,
-            dir: dir.to_owned(),
-        };
-        let socket = dir.join("api.sock");
-        let up = (0..600).any(|_| {
-            let ok = command()
-                .arg("--socket")
-                .arg(&socket)
-                .args(["--json", "actors", "list"])
-                .output()
-                .unwrap()
-                .status
-                .success();
-            if !ok {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            ok
-        });
-        assert!(up, "kronik serve did not start:\n{}", daemon.log());
-        daemon
+        Daemon::spawn(dir, serve(dir, extra))
     }
 
     fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("serve.log")).unwrap_or_default()
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.as_ref().unwrap().id()
     }
 }
 
