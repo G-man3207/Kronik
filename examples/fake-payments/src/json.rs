@@ -1,7 +1,9 @@
 //! A small JSON parser and string quoting, std only. Enough for request
 //! bodies (flat objects) and the service's own state file (objects and
 //! arrays of flat objects). Numbers are kept as their source text so integers
-//! are never rounded through `f64`.
+//! are never rounded through `f64`. `tools/loadgen` includes this file
+//! through `#[path]` for its chat mode's frames and resync bodies, so keep it
+//! std only.
 
 /// A parsed JSON value. Object members keep their order.
 #[derive(Debug, Clone, PartialEq)]
