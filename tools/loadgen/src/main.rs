@@ -28,6 +28,8 @@
 //! `loadgen chat ...` runs WebSocket chat clients instead (M24; see chat.rs).
 
 mod chat;
+// fake-payments' JSON parser and quoting (std only, like the rest of loadgen).
+#[path = "../../../examples/fake-payments/src/json.rs"]
 mod json;
 mod ws;
 
@@ -531,25 +533,6 @@ fn worker(a: &Args, w: usize, start: Instant, measure_from: Instant, end: Instan
     local
 }
 
-fn json_string(value: &str) -> String {
-    let mut out = String::from("\"");
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c <= '\u{1f}' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().is_some_and(|a| a == "chat") {
@@ -622,7 +605,7 @@ fn main() {
         ms(g.latencies.max_ns),
         g.first_error
             .as_ref()
-            .map_or("null".to_string(), |e| json_string(e)),
+            .map_or("null".to_string(), |e| json::quote(e)),
     );
     if g.errors > 0 {
         std::process::exit(1);
@@ -774,6 +757,6 @@ mod tests {
             2
         );
         assert_eq!(missed_slots(end, from, end, interval), 0);
-        assert_eq!(json_string("bad\u{1b}\"\\\n"), "\"bad\\u001b\\\"\\\\\\n\"");
+        assert_eq!(json::quote("bad\u{1b}\"\\\n"), "\"bad\\u001b\\\"\\\\\\n\"");
     }
 }
