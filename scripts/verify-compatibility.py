@@ -311,7 +311,10 @@ def check_components(args, case, root, work):
     supported_package = contracts.wit_package((source_root / "wit/kronik-actor.wit").read_text())
     component_modes = []
     try:
-        daemon.start(env)
+        # A failed start raises Violation, and corpus.close below prints the
+        # end of components.log then.
+        seconds, _ = daemon.start(env)
+        print(f"compatibility verification: the daemon was healthy after {seconds:.1f} s", file=sys.stderr)
         for component in case["components"]:
             before = corpus.checked_api(daemon, "GET", "/v1/deployments")
             status, response = deploy_component(command + ["deploy", str(fixture_file(root, component["path"])), "--reason", corpus.REASON],
