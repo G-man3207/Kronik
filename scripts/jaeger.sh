@@ -22,19 +22,16 @@ fi
 
 image=${KRONIK_JAEGER_IMAGE:-jaegertracing/jaeger:2.22.0@sha256:836b967b5abcf1f7758066aa6b348619267a2f1459f72d472840570f9bd88a17}
 name="kronik-jaeger-$$-$RANDOM"
-free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-otlp_port=$(free_port)
-query_port=$(free_port)
 
 docker run -d --rm --name "$name" \
-    -p "127.0.0.1:$otlp_port:4318" -p "127.0.0.1:$query_port:16686" \
+    -p 127.0.0.1::4318 -p 127.0.0.1::16686 \
     "$image" >/dev/null
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
-otlp="http://127.0.0.1:$otlp_port"
-query="http://127.0.0.1:$query_port"
+otlp="http://$(docker port "$name" 4318/tcp)"
+query="http://$(docker port "$name" 16686/tcp)"
 for _ in $(seq 1 150); do
     curl -fsS "$query/api/v3/services" >/dev/null 2>&1 &&
         curl -sS -o /dev/null "$otlp/v1/traces" 2>/dev/null && break

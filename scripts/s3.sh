@@ -28,16 +28,15 @@ fi
 
 image=${KRONIK_S3_IMAGE:-motoserver/moto@sha256:59a1965d845249b04def37a0e2565f9cc6c44543cb89b68e90f28f344b3b0d1a}
 name="kronik-s3-$$-$RANDOM"
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 user=kronik
 secret="kronik-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
 bucket=kronik-test
 
-docker run -d --rm --name "$name" -p "127.0.0.1:$port:5000" "$image" >/dev/null
+docker run -d --rm --name "$name" -p 127.0.0.1::5000 "$image" >/dev/null
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-endpoint="http://127.0.0.1:$port"
+endpoint="http://$(docker port "$name" 5000/tcp)"
 for _ in $(seq 1 100); do
     curl -fsS "$endpoint/" >/dev/null 2>&1 && break
     sleep 0.2
