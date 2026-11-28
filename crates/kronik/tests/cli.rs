@@ -2038,9 +2038,14 @@ fn watch_rolls_back_a_failing_build_against_a_daemon() {
             )
         }
     });
+    // The watch exists before the failing turns are sent.
+    d.wait_until("the watch to start", |d| {
+        d.api("GET", "/v1/watches", Value::Null)["watches"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty())
+    });
     // 25 failing turns after the deployment: the default error-rate-up
     // guard needs 20 turns and 3 failures.
-    std::thread::sleep(Duration::from_secs(1));
     for _ in 0..25 {
         send("get");
     }
