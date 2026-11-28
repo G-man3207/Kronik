@@ -2,6 +2,7 @@
 //! promote, rollback and policy, against the endpoints of
 //! docs/design/m3-fork.md §9.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use kronik_api::types::{
 };
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::http::percent_encode;
+use kronik_fork::diff::{Diff, Summary};
 use kronik_fork::stubs::StubRule;
 use kronik_fork::watch::EVAL_ERROR;
 use serde_json::Value;
@@ -604,7 +606,7 @@ fn delete(ctx: &Ctx, fork: &str, m: &Mutation) -> Result<ExitCode, Error> {
 }
 
 /// The JSON diff of a fork or a proposal, for human output.
-fn fetch_diff(ctx: &Ctx, name: &str) -> Result<Value, Error> {
+fn fetch_diff(ctx: &Ctx, name: &str) -> Result<Diff, Error> {
     let body = ctx.get(&format!("{}/diff", fork_path(name)))?;
     ctx.decode(&body)
 }
@@ -663,7 +665,7 @@ pub fn diff(ctx: &Ctx, c: DiffCommand) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
     let body = ctx.get(&format!("{}/diff", fork_path(&name)))?;
-    ctx.show(&body, |d: Value| {
+    ctx.show(&body, |d: Diff| {
         let mut out = diff_header(&d);
         out.push_str(&diff_block(&d));
         out.push_str(&next(&[format!(
@@ -1076,7 +1078,7 @@ pub fn proposals(ctx: &Ctx, c: ProposalsCommand) -> Result<ExitCode, Error> {
 
 /// A proposal: its code, the diff in short, the policy and what to do
 /// next, which depends on its status and the policy outcome.
-fn proposal_report(p: &ProposalInfo, diff: &Value) -> String {
+fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
     let mut out = String::new();
     let changes = code_changes(diff);
     let first = changes.first().cloned().unwrap_or_default();
@@ -1124,36 +1126,26 @@ fn proposal_report(p: &ProposalInfo, diff: &Value) -> String {
 }
 
 /// `kind  before -> after` per changed kind, from the diff's `code`.
-fn code_changes(diff: &Value) -> Vec<String> {
-    let before = diff["code"]["before"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let after = diff["code"]["after"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    after
+fn code_changes(diff: &Diff) -> Vec<String> {
+    diff.code
+        .after
         .iter()
         .filter_map(|a| {
-            let kind = text(&a["kind"]);
-            let old = match before.iter().find(|b| b["kind"] == a["kind"]) {
-                Some(b) if b["code_hash"] == a["code_hash"] => return None,
-                Some(b) => text(&b["code_hash"]),
-                None => "(new)".to_owned(),
+            let old = match diff.code.before.iter().find(|b| b.kind == a.kind) {
+                Some(b) if b.code_hash == a.code_hash => return None,
+                Some(b) => b.code_hash.as_str(),
+                None => "(new)",
             };
-            Some(format!("{kind}   {old} -> {}", text(&a["code_hash"])))
+            Some(format!("{}   {old} -> {}", a.kind, a.code_hash))
         })
         .collect()
 }
 
 /// The header of `diff show`: the fork, the window and the code.
-fn diff_header(d: &Value) -> String {
+fn diff_header(d: &Diff) -> String {
     let mut out = format!(
         "Diff of fork {}: main lsn {} to {}\n",
-        text(&d["fork"]),
-        int(&d["base"]["from_lsn"]),
-        int(&d["base"]["to_lsn"])
+        d.fork, d.base.from_lsn, d.base.to_lsn
     );
     for c in code_changes(d) {
         let _ = writeln!(out, "  {c}");
@@ -1162,38 +1154,34 @@ fn diff_header(d: &Value) -> String {
 }
 
 /// ` (contract 2, fail-closed 1)`: synthetic answers per simulator (M12).
-fn by_simulator(v: &Value) -> String {
-    match v.as_object() {
-        Some(m) if !m.is_empty() => {
-            let parts: Vec<String> = m.iter().map(|(k, n)| format!("{k} {}", int(n))).collect();
-            format!(" ({})", parts.join(", "))
-        }
-        _ => String::new(),
+fn by_simulator(m: &BTreeMap<String, u64>) -> String {
+    if m.is_empty() {
+        return String::new();
     }
+    let parts: Vec<String> = m.iter().map(|(k, n)| format!("{k} {n}")).collect();
+    format!(" ({})", parts.join(", "))
 }
 
 /// The behavior diff in short, like the brief's `kronik propose` sample.
-fn diff_block(d: &Value) -> String {
-    let s = &d["summary"];
+fn diff_block(d: &Diff) -> String {
+    let s = &d.summary;
     let mut out = String::new();
 
     // Each actor kind on its own (M9): the kinds whose code or behavior
     // changed.
-    let kinds: Vec<String> = array(&d["kinds"])
+    let kinds: Vec<String> = d
+        .kinds
         .iter()
-        .filter(|k| {
-            k["code"] != "unchanged"
-                || int(&k["divergent_turns"]) + int(&k["errors"]["introduced"]) > 0
-        })
+        .filter(|k| k.code != "unchanged" || k.divergent_turns + k.errors.introduced > 0)
         .map(|k| {
             format!(
                 "{} ({} code): {} divergent {}, {} {} introduced",
-                text(&k["kind"]),
-                text(&k["code"]),
-                int(&k["divergent_turns"]),
-                plural(int(&k["divergent_turns"]), "turn"),
-                int(&k["errors"]["introduced"]),
-                plural(int(&k["errors"]["introduced"]), "error")
+                k.kind,
+                k.code,
+                k.divergent_turns,
+                plural(k.divergent_turns, "turn"),
+                k.errors.introduced,
+                plural(k.errors.introduced, "error")
             )
         })
         .collect();
@@ -1201,28 +1189,27 @@ fn diff_block(d: &Value) -> String {
         field(&mut out, "Kinds", &kinds, "");
     }
 
-    let origins = int(&s["origins"]);
-    let consequences = int(&s["consequences"]);
     let mut causes = vec![format!(
-        "{origins} {}, {consequences} {}",
-        plural(origins, "origin"),
-        plural(consequences, "consequence")
+        "{} {}, {} {}",
+        s.origins,
+        plural(s.origins, "origin"),
+        s.consequences,
+        plural(s.consequences, "consequence")
     )];
-    for c in array(&d["causes"]).iter().take(3) {
+    for c in d.causes.iter().take(3) {
         causes.push(format!(
             "{} on {}: {} {} ({} roots)",
-            text(&c["kind"]),
-            text(&c["input"]),
-            int(&c["origins"]),
-            plural(int(&c["origins"]), "origin"),
-            int(&c["root_inputs"])
+            c.kind,
+            c.input,
+            c.origins,
+            plural(c.origins, "origin"),
+            c.root_inputs
         ));
     }
     field(&mut out, "Causes", &causes, "");
 
-    let r = &d["responses"];
-    let unchanged = int(&r["unchanged"]);
-    let changed = int(&r["changed"]);
+    let unchanged = d.responses.unchanged;
+    let changed = d.responses.changed;
     let responses = if unchanged + changed == 0 {
         "no HTTP root inputs".to_owned()
     } else {
@@ -1233,22 +1220,14 @@ fn diff_block(d: &Value) -> String {
     };
     field(&mut out, "Responses", &[responses], "");
 
-    let e = &d["effects"];
+    let e = &d.effects;
     let mut effects = vec![format!(
         "{} changed, {} added, {} removed",
-        int(&e["changed"]),
-        int(&e["added"]),
-        int(&e["removed"])
+        e.changed, e.added, e.removed
     )];
     let mut targets: Vec<(String, u64)> = Vec::new();
-    for item in array(&e["items"]) {
-        let target = format!(
-            "{} {} {}{}",
-            text(&item["kind"]),
-            text(&item["method"]),
-            text(&item["host"]),
-            text(&item["route"])
-        );
+    for item in &e.items {
+        let target = format!("{} {} {}{}", item.kind, item.method, item.host, item.route);
         match targets.iter_mut().find(|(t, _)| *t == target) {
             Some((_, n)) => *n += 1,
             None => targets.push((target, 1)),
@@ -1263,13 +1242,15 @@ fn diff_block(d: &Value) -> String {
     field(&mut out, "Effects", &effects, "");
 
     let mut actors: Vec<String> = Vec::new();
-    for entry in array(&d["state"]["isolated"])
+    for a in d
+        .state
+        .isolated
         .iter()
-        .chain(array(&d["state"]["continuous"]).iter())
+        .map(|e| &e.actor)
+        .chain(d.state.continuous.iter().map(|e| &e.actor))
     {
-        let a = text(&entry["actor"]);
-        if !actors.contains(&a) {
-            actors.push(a);
+        if !actors.contains(a) {
+            actors.push(a.clone());
         }
     }
     let mut state = vec![format!(
@@ -1277,7 +1258,7 @@ fn diff_block(d: &Value) -> String {
         actors.len(),
         plural(actors.len() as u64, "actor")
     )];
-    let cumulative = int(&d["cumulative"]["actors_changed"]);
+    let cumulative = d.cumulative.actors_changed;
     if cumulative > 0 {
         state.push(format!(
             "{cumulative} {} drifting over the window (cumulative)",
@@ -1286,101 +1267,96 @@ fn diff_block(d: &Value) -> String {
     }
     field(&mut out, "State", &state, "");
 
-    let er = &d["errors"];
+    let er = &d.errors;
     let mut errors = format!(
         "{} introduced, {} fixed, {} new orphaned calls",
-        int(&er["introduced"]),
-        int(&er["fixed"]),
-        int(&er["new_orphans"])
+        er.introduced, er.fixed, er.new_orphans
     );
-    if int(&er["outcome_unknown"]) > 0 {
-        let _ = write!(errors, ", {} outcome unknown", int(&er["outcome_unknown"]));
+    if er.outcome_unknown > 0 {
+        let _ = write!(errors, ", {} outcome unknown", er.outcome_unknown);
     }
     field(&mut out, "Errors", &[errors], "");
-    pii_masked_field(&mut out, s, d["options"]["no_pii"].as_bool());
+    pii_masked_field(&mut out, s, Some(d.options.no_pii));
 
-    let res = &d["resources"];
     field(
         &mut out,
         "Resources",
         &[format!(
             "fuel p99 {}, memory p99 {}",
-            percent(&res["fuel_p99_change"]),
-            percent(&res["memory_p99_change"])
+            percent(d.resources.fuel_p99_change),
+            percent(d.resources.memory_p99_change)
         )],
         "",
     );
 
-    let live = int(&s["live"]);
-    let forked = |v: &Value| match int(&v["forked"]) {
+    let forked = |n: u64| match n {
         0 => String::new(),
         n => format!(", {n} forked"),
     };
     let mut grounding = vec![format!(
         "{} exact, {} approximate, {} synthetic{}{}{} (confidence {})",
-        int(&s["exact"]),
-        int(&s["approximate"]),
-        int(&s["synthetic"]),
-        by_simulator(&s["synthetic_by"]),
-        if live > 0 {
-            format!(", {live} live")
+        s.exact,
+        s.approximate,
+        s.synthetic,
+        by_simulator(&s.synthetic_by),
+        if s.live > 0 {
+            format!(", {} live", s.live)
         } else {
             String::new()
         },
-        forked(s),
-        ratio(&s["confidence"])
+        forked(s.forked),
+        ratio(s.confidence)
     )];
-    for g in array(&d["grounding"]) {
-        if int(&g["approximate"]) + int(&g["synthetic"]) + int(&g["forked"]) > 0 {
+    for g in &d.grounding {
+        if g.approximate + g.synthetic + g.forked > 0 {
             grounding.push(format!(
                 "{} {} {}: {} exact, {} approximate, {} synthetic{}{}",
-                text(&g["host"]),
-                text(&g["method"]),
-                text(&g["route"]),
-                int(&g["exact"]),
-                int(&g["approximate"]),
-                int(&g["synthetic"]),
-                by_simulator(&g["synthetic_by"]),
-                forked(&g)
+                g.host,
+                g.method,
+                g.route,
+                g.exact,
+                g.approximate,
+                g.synthetic,
+                by_simulator(&g.synthetic_by),
+                forked(g.forked)
             ));
         }
     }
     field(&mut out, "Grounding", &grounding, "");
     // Copies of foreign actors (M14).
-    let foreign: Vec<String> = array(&d["options"]["foreign"])
+    let foreign: Vec<String> = d
+        .options
+        .foreign
         .iter()
-        .filter_map(|f| serde_json::from_value::<kronik_fork::diff::ForeignFork>(f.clone()).ok())
-        .map(|f| format!("{}: {}", f.name, kronik_fork::markdown::foreign_line(&f)))
+        .map(|f| format!("{}: {}", f.name, kronik_fork::markdown::foreign_line(f)))
         .collect();
     if !foreign.is_empty() {
         field(&mut out, "Foreign", &foreign, "");
     }
     // Stub rules answered effects without a recording (synthetic).
-    let stubs: Vec<String> = array(&d["options"]["stubs"])
+    let stubs: Vec<String> = d
+        .options
+        .stubs
         .iter()
         .map(|r| {
-            let answer = match r["error"].as_str() {
-                Some(e) => e.to_owned(),
-                None => r["status"].as_u64().unwrap_or(200).to_string(),
-            };
             format!(
-                "{} {} -> {answer}",
-                r["method"].as_str().unwrap_or("any"),
-                text(&r["url_prefix"])
+                "{} {} -> {}",
+                r.method.as_deref().unwrap_or("any"),
+                r.url_prefix,
+                r.error.clone().unwrap_or_else(|| r.status.to_string())
             )
         })
         .collect();
     if !stubs.is_empty() {
         field(&mut out, "Stubs", &stubs, "");
     }
-    if s["sample"].as_f64().is_some_and(|x| x < 1.0) {
+    if s.sample < 1.0 {
         field(
             &mut out,
             "Sample",
             &[format!(
                 "{} of {} root inputs replayed in isolated mode",
-                int(&s["replayed"]),
-                int(&s["root_inputs"])
+                s.replayed, s.root_inputs
             )],
             "",
         );
@@ -1389,22 +1365,22 @@ fn diff_block(d: &Value) -> String {
 }
 
 /// The summary lines of a dry-run proposal, which has no stored diff.
-fn summary_lines(out: &mut String, s: &Value) {
+/// `ProposalInfo::summary` is untyped JSON; the daemon stores a
+/// `diff::Summary` in it, and one that does not parse (a daemon of another
+/// version) prints zeros.
+fn summary_lines(out: &mut String, summary: &Value) {
+    let s = serde_json::from_value::<Summary>(summary.clone()).unwrap_or_default();
     field(
         out,
         "Replayed",
         &[format!(
             "{} of {} root inputs, {} divergent turns ({} origins, {} consequences)",
-            int(&s["replayed"]),
-            int(&s["root_inputs"]),
-            int(&s["divergent_turns"]),
-            int(&s["origins"]),
-            int(&s["consequences"])
+            s.replayed, s.root_inputs, s.divergent_turns, s.origins, s.consequences
         )],
         "",
     );
     // `forked` (M14) only when a copy answered, so older output is unchanged.
-    let forked = match int(&s["forked"]) {
+    let forked = match s.forked {
         0 => String::new(),
         n => format!(", {n} forked"),
     };
@@ -1413,14 +1389,14 @@ fn summary_lines(out: &mut String, s: &Value) {
         "Grounding",
         &[format!(
             "{} exact, {} approximate, {} synthetic{forked} (confidence {})",
-            int(&s["exact"]),
-            int(&s["approximate"]),
-            int(&s["synthetic"]),
-            ratio(&s["confidence"])
+            s.exact,
+            s.approximate,
+            s.synthetic,
+            ratio(s.confidence)
         )],
         "",
     );
-    pii_masked_field(out, s, None);
+    pii_masked_field(out, &s, None);
 }
 
 /// The turns the replay could not verify. `Unverifiable` counts those that
@@ -1433,8 +1409,8 @@ fn summary_lines(out: &mut String, s: &Value) {
 /// fork, or when the fork is not known (a dry run's summary), the summary
 /// does not tell the two apart: with erased data in the window, the second
 /// line names both. Either needs the policy's approval (ADR 0031).
-fn pii_masked_field(out: &mut String, s: &Value, no_pii: Option<bool>) {
-    let unverifiable = int(&s["unverifiable"]);
+fn pii_masked_field(out: &mut String, s: &Summary, no_pii: Option<bool>) {
+    let unverifiable = s.unverifiable;
     if unverifiable > 0 {
         let line = match unverifiable {
             1 => "1 turn met erased data and was not verified".to_owned(),
@@ -1442,8 +1418,8 @@ fn pii_masked_field(out: &mut String, s: &Value, no_pii: Option<bool>) {
         };
         field(out, "Unverifiable", &[line], "");
     }
-    let identical = int(&s["pii_unverified"]);
-    let masked = int(&s["pii_masked"]) + identical;
+    let identical = s.pii_unverified;
+    let masked = s.pii_masked + identical;
     if masked == 0 || no_pii == Some(false) {
         return;
     }
@@ -1685,23 +1661,19 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
     );
     out.push('\n');
     out.push_str(&diff_block(&diff));
-    let items: Vec<String> = array(&diff["irreversible"]["items"])
+    let irreversible = diff.irreversible.unwrap_or_default();
+    let items: Vec<String> = irreversible
+        .items
         .iter()
         .take(10)
         .map(|e| {
             format!(
                 "{} {} {}{} ({}, {}) in {}",
-                text(&e["kind"]),
-                text(&e["method"]),
-                text(&e["host"]),
-                text(&e["route"]),
-                text(&e["status"]),
-                text(&e["delivery"]),
-                text(&e["turn_prod"])
+                e.kind, e.method, e.host, e.route, e.status, e.delivery, e.turn_prod
             )
         })
         .collect();
-    let count = int(&diff["irreversible"]["count"]);
+    let count = irreversible.count;
     let mut lines = vec![format!(
         "{count} external {} of the rolled-back code the old code would not have made (cannot be undone)",
         plural(count, "effect")
@@ -2241,16 +2213,16 @@ fn array(v: &Value) -> Vec<Value> {
 
 /// A change as a signed percentage, e.g. `+3.1%`; one that rounds to zero
 /// is `0.0%`, never `-0.0%`.
-fn percent(v: &Value) -> String {
-    match format!("{:+.1}", v.as_f64().unwrap_or_default() * 100.0).as_str() {
+fn percent(v: f64) -> String {
+    match format!("{:+.1}", v * 100.0).as_str() {
         "+0.0" | "-0.0" => "0.0%".to_owned(),
         s => format!("{s}%"),
     }
 }
 
 /// A ratio with two decimals, e.g. `0.99`.
-fn ratio(v: &Value) -> String {
-    format!("{:.2}", v.as_f64().unwrap_or(1.0))
+fn ratio(v: f64) -> String {
+    format!("{v:.2}")
 }
 
 fn plural(n: u64, word: &str) -> String {
@@ -2307,7 +2279,7 @@ mod tests {
         );
     }
 
-    fn fixture(name: &str) -> Value {
+    fn fixture(name: &str) -> Diff {
         let path = format!(
             "{}/../../docs/design/fixtures/{name}.json",
             env!("CARGO_MANIFEST_DIR")
@@ -2387,12 +2359,17 @@ mod tests {
     /// some.
     #[test]
     fn turns_that_met_erased_data_are_unverifiable_not_pseudonymous() {
-        let shown = |summary: Value, no_pii: Option<bool>| {
+        let shown = |summary: Summary, no_pii: Option<bool>| {
             let mut out = String::new();
             pii_masked_field(&mut out, &summary, no_pii);
             out
         };
-        let erased = json!({"pii_masked": 9, "pii_unverified": 0, "unverifiable": 9});
+        let erased = Summary {
+            pii_masked: 9,
+            pii_unverified: 0,
+            unverifiable: 9,
+            ..Summary::default()
+        };
         assert_eq!(
             shown(erased.clone(), Some(false)),
             "  Unverifiable  9 turns met erased data and were not verified\n"
@@ -2407,7 +2384,12 @@ mod tests {
         // A `--no-pii` fork without erased data: as before.
         assert_eq!(
             shown(
-                json!({"pii_masked": 8, "pii_unverified": 0, "unverifiable": 0}),
+                Summary {
+                    pii_masked: 8,
+                    pii_unverified: 0,
+                    unverifiable: 0,
+                    ..Summary::default()
+                },
                 Some(true)
             ),
             "  PII-masked    8 turns ran on pseudonyms and could not be verified; re-run with a \
@@ -2415,7 +2397,12 @@ mod tests {
         );
         assert_eq!(
             shown(
-                json!({"pii_masked": 5, "pii_unverified": 2, "unverifiable": 1}),
+                Summary {
+                    pii_masked: 5,
+                    pii_unverified: 2,
+                    unverifiable: 1,
+                    ..Summary::default()
+                },
                 Some(true)
             ),
             "  Unverifiable  1 turn met erased data and was not verified\n  PII-masked    7 \
@@ -2426,7 +2413,12 @@ mod tests {
         // Nothing masked, nothing unverifiable: no line.
         assert_eq!(
             shown(
-                json!({"pii_masked": 0, "pii_unverified": 0, "unverifiable": 0}),
+                Summary {
+                    pii_masked: 0,
+                    pii_unverified: 0,
+                    unverifiable: 0,
+                    ..Summary::default()
+                },
                 None
             ),
             ""
@@ -2436,11 +2428,11 @@ mod tests {
     #[test]
     fn a_change_that_rounds_to_zero_has_no_sign() {
         // Walk 3: 2 420 074 fuel at p99 against 2 420 306 printed -0.0%.
-        assert_eq!(percent(&json!(-232.0 / 2_420_306.0)), "0.0%");
-        assert_eq!(percent(&json!(0.0)), "0.0%");
-        assert_eq!(percent(&json!(0.0004)), "0.0%");
-        assert_eq!(percent(&json!(0.554)), "+55.4%");
-        assert_eq!(percent(&json!(-0.031)), "-3.1%");
+        assert_eq!(percent(-232.0 / 2_420_306.0), "0.0%");
+        assert_eq!(percent(0.0), "0.0%");
+        assert_eq!(percent(0.0004), "0.0%");
+        assert_eq!(percent(0.554), "+55.4%");
+        assert_eq!(percent(-0.031), "-3.1%");
     }
 
     #[test]
