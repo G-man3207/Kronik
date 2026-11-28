@@ -48,9 +48,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::json::Json;
+use crate::Histogram;
+use crate::json::{self, Value};
 use crate::ws::{Client, Message, Rng};
-use crate::{Histogram, json_string};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -59,6 +59,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const RESYNC_CAP: u64 = 16 << 20;
 /// Per client thread: the stacks of 1,000 clients stay small.
 const STACK: usize = 256 * 1024;
+
+/// A non-negative integer of a frame, a resync body or a report.
+fn uint(v: &Value) -> Option<u64> {
+    v.as_i64().and_then(|n| u64::try_from(n).ok())
+}
 
 #[derive(Clone, Debug)]
 pub struct ChatArgs {
@@ -280,13 +285,11 @@ impl Session<'_> {
         loop {
             match conn.read(deadline)? {
                 Some(Message::Text(text)) => {
-                    let v = Json::parse(&text).map_err(|e| format!("frame is not JSON: {e}"))?;
-                    match v.get("type").and_then(Json::as_str) {
+                    let v = json::parse(&text).map_err(|e| format!("frame is not JSON: {e}"))?;
+                    match v.get("type").and_then(Value::as_str) {
                         Some("welcome") => {
-                            let last = v
-                                .get("last")
-                                .and_then(Json::as_u64)
-                                .ok_or("welcome without last")?;
+                            let last =
+                                v.get("last").and_then(uint).ok_or("welcome without last")?;
                             self.conn = Some(conn);
                             return Ok(last);
                         }
@@ -313,7 +316,7 @@ impl Session<'_> {
         let id = format!("{:08x}.{}.{}.{sent_us}", self.run, self.index, self.n);
         let frame = format!(
             "{{\"type\":\"say\",\"text\":{},\"id\":\"{id}\"}}",
-            json_string(&self.text)
+            json::quote(&self.text)
         );
         match conn.send_text(&frame) {
             Ok(()) => self.r.sent += 1,
@@ -322,13 +325,13 @@ impl Session<'_> {
     }
 
     fn on_text(&mut self, text: &str) {
-        let v = match Json::parse(text) {
+        let v = match json::parse(text) {
             Ok(v) => v,
             Err(e) => return self.r.error(format!("frame is not JSON: {e}")),
         };
-        match v.get("type").and_then(Json::as_str) {
-            Some("message") => match v.get("seq").and_then(Json::as_u64) {
-                Some(seq) => self.account(seq, v.get("id").and_then(Json::as_str), true),
+        match v.get("type").and_then(Value::as_str) {
+            Some("message") => match v.get("seq").and_then(uint) {
+                Some(seq) => self.account(seq, v.get("id").and_then(Value::as_str), true),
                 None => self.r.error("message without seq"),
             },
             Some("welcome") => self.r.error("a second welcome on one connection"),
@@ -407,21 +410,21 @@ impl Session<'_> {
                 return Err(format!("resync answered HTTP {status}"));
             }
             let text = String::from_utf8(body).map_err(|_| "resync body is not UTF-8")?;
-            let v = Json::parse(&text).map_err(|e| format!("resync body is not JSON: {e}"))?;
+            let v = json::parse(&text).map_err(|e| format!("resync body is not JSON: {e}"))?;
             let messages = v
                 .get("messages")
-                .and_then(Json::as_array)
+                .and_then(Value::as_array)
                 .ok_or("resync body without a messages array")?;
             let before = self.next;
             for m in messages {
                 let seq = m
                     .get("seq")
-                    .and_then(Json::as_u64)
+                    .and_then(uint)
                     .ok_or("resync message without seq")?;
                 if seq > upto {
                     break;
                 }
-                self.account(seq, m.get("id").and_then(Json::as_str), false);
+                self.account(seq, m.get("id").and_then(Value::as_str), false);
             }
             if self.next == before {
                 break;
@@ -769,7 +772,7 @@ fn summarize(
             why,
             "{}\"{code}\":{}",
             if i > 0 { "," } else { "" },
-            json_string(reason)
+            json::quote(reason)
         );
     }
     let json = format!(
@@ -802,7 +805,7 @@ fn summarize(
         elapsed.as_secs_f64(),
         first_error
             .as_deref()
-            .map_or("null".to_string(), json_string),
+            .map_or("null".to_string(), json::quote),
     );
     Report { ok, json }
 }
@@ -974,18 +977,18 @@ mod tests {
                 buf.drain(..used);
                 match opcode {
                     1 => {
-                        let v = Json::parse(std::str::from_utf8(&payload).unwrap()).unwrap();
-                        if v.get("type").and_then(Json::as_str) != Some("say") {
+                        let v = json::parse(std::str::from_utf8(&payload).unwrap()).unwrap();
+                        if v.get("type").and_then(Value::as_str) != Some("say") {
                             continue;
                         }
-                        let id = v.get("id").and_then(Json::as_str).unwrap_or("").to_owned();
+                        let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                         let mut rooms = rooms.lock().unwrap();
                         let room = rooms.entry(room_key.clone()).or_default();
                         room.last += 1;
                         let seq = room.last;
                         let msg = format!(
                             "{{\"type\":\"message\",\"seq\":{seq},\"user\":\"x\",\"text\":\"t\",\"ts\":0,\"id\":{}}}",
-                            json_string(&id)
+                            json::quote(&id)
                         );
                         room.history.push((seq, msg.clone()));
                         let frame = server_frame(1, msg.as_bytes());
@@ -1050,12 +1053,12 @@ mod tests {
     }
 
     /// The report's JSON, and a counter from it.
-    fn counters(report: &Report) -> (Json, impl Fn(&str) -> u64) {
-        let json = Json::parse(&report.json).unwrap();
+    fn counters(report: &Report) -> (Value, impl Fn(&str) -> u64) {
+        let json = json::parse(&report.json).unwrap();
         let j = json.clone();
         (json, move |name: &str| {
             j.get(name)
-                .and_then(Json::as_u64)
+                .and_then(uint)
                 .unwrap_or_else(|| panic!("no counter {name}"))
         })
     }
@@ -1066,7 +1069,7 @@ mod tests {
         let report = run(&args(mock.addr, &[]));
         assert!(report.ok, "{}", report.json);
         let (json, n) = counters(&report);
-        assert_eq!(json.get("ok"), Some(&Json::Bool(true)));
+        assert_eq!(json.get("ok"), Some(&Value::Bool(true)));
         assert_eq!(n("connected"), 6);
         assert!(n("sent") > 0);
         assert_eq!(n("echoed"), n("sent"));
@@ -1117,7 +1120,7 @@ mod tests {
         let (json, n) = counters(&report);
         assert_eq!(n("unexpected_closes"), 6, "{}", report.json);
         let codes = json.get("close_codes").unwrap();
-        assert_eq!(codes.get("1012").and_then(Json::as_u64), Some(6));
+        assert_eq!(codes.get("1012").and_then(uint), Some(6));
     }
 
     #[test]
@@ -1139,15 +1142,18 @@ mod tests {
         assert_eq!(n("gaps") + n("duplicates") + n("tail_lost"), 0);
         assert_eq!(n("deliveries"), n("deliveries_expected"));
         let codes = json.get("close_codes").unwrap();
-        assert_eq!(codes.get("1012").and_then(Json::as_u64), Some(6));
-        assert_eq!(codes.get("1006").and_then(Json::as_u64), Some(6));
+        assert_eq!(codes.get("1012").and_then(uint), Some(6));
+        assert_eq!(codes.get("1006").and_then(uint), Some(6));
         let reasons = json.get("close_reasons").unwrap();
         assert_eq!(
-            reasons.get("1012").and_then(Json::as_str),
+            reasons.get("1012").and_then(Value::as_str),
             Some("kronik: restart")
         );
         // The first retry waits 0.25 to 0.75 s.
-        let max = json.get("reconnect_max_ms").and_then(Json::as_f64).unwrap();
+        let Some(Value::Number(max)) = json.get("reconnect_max_ms") else {
+            panic!("no reconnect_max_ms");
+        };
+        let max: f64 = max.parse().unwrap();
         assert!((200.0..3000.0).contains(&max), "{max}");
     }
 
