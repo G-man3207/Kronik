@@ -25,8 +25,10 @@ use kronik_fork::stubs::StubRule;
 use kronik_fork::watch::EVAL_ERROR;
 use serde_json::Value;
 
-use super::render::{clip, field, next, shell_quote, table};
-use super::{Ctx, Error, Mutation, arg_value, read_file, reason, required_reason, units};
+use super::render::{clip, field, field8, next, shell_quote, table};
+use super::{
+    Ctx, Error, Mutation, arg_value, read_file, read_text, reason, required_reason, units,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum ForkCommand {
@@ -142,13 +144,7 @@ struct StubFile {
 /// The rules of a `--stub` file: TOML when it ends in `.toml`, else JSON
 /// (an array of rules, the API's shape).
 fn read_stubs(path: &Path) -> Result<Vec<StubRule>, Error> {
-    let text = read_file(path, "the stub rules file")?;
-    let text = String::from_utf8(text).map_err(|_| {
-        ApiError::new(
-            ErrorCode::BadRequest,
-            format!("{} is not UTF-8 text", path.display()),
-        )
-    })?;
+    let text = read_text(path, "the stub rules file")?;
     let bad = |e: String| {
         Error::from(
             ApiError::new(
@@ -1023,17 +1019,7 @@ fn brief(e: &Error) -> String {
 /// The error that ended `propose`'s wait for its own job, which runs on in
 /// the daemon: the proposal's id and how to follow it.
 fn follow_hint(e: Error, id: &str) -> Error {
-    let e = match e {
-        Error::Local(e) => e,
-        Error::Remote { status, body } => {
-            serde_json::from_slice::<ApiError>(&body).unwrap_or_else(|_| {
-                ApiError::new(
-                    ErrorCode::Unavailable,
-                    format!("the API answered HTTP {status} without a Kronik error"),
-                )
-            })
-        }
-    };
+    let e = e.api_error();
     ApiError::new(
         e.code,
         format!(
@@ -1507,10 +1493,7 @@ fn policy_lines(out: &mut String, policy: &Value) {
             text(&e["message"])
         ));
     }
-    for (i, l) in lines.iter().enumerate() {
-        let label = if i == 0 { "Policy" } else { "" };
-        let _ = writeln!(out, "{label:<8} {l}");
-    }
+    field8(out, "Policy", &lines);
 }
 
 /// A policy action as the brief prints it, e.g. APPROVAL REQUIRED.
@@ -1944,14 +1927,13 @@ fn secret_coverage_window(error: &Error) -> Option<ApiError> {
 
 /// The failure that ends `watch`'s follow loop for a non-transient error.
 fn watch_follow_error(error: Error, id: &str) -> Error {
-    let message = match &error {
-        Error::Local(error) => error.message.clone(),
-        Error::Remote { status, .. } => format!("the API answered HTTP {status}"),
-    };
     Error::from(
         ApiError::new(
             ErrorCode::Unavailable,
-            format!("watch {id} started, but following it failed: {message}"),
+            format!(
+                "watch {id} started, but following it failed: {}",
+                brief(&error)
+            ),
         )
         .with_hint(format!(
             "It runs on in the daemon; see it with: kronik watches show {id}"
@@ -2170,7 +2152,7 @@ pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
         }
         PolicyCommand::Set { file, mutation } => {
             let reason = reason(&mutation)?;
-            let rules = read_rules(&file)?;
+            let rules = read_text(&file, "the rules file")?;
             let body = ctx.send_json(
                 "PUT",
                 "/v1/policy",
@@ -2202,7 +2184,10 @@ pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
             })
         }
         PolicyCommand::Test { proposal, rules } => {
-            let rules_toml = rules.as_deref().map(read_rules).transpose()?;
+            let rules_toml = rules
+                .as_deref()
+                .map(|f| read_text(f, "the rules file"))
+                .transpose()?;
             let body = ctx.post(
                 "/v1/policy/test",
                 &PolicyTestRequest {
@@ -2232,17 +2217,6 @@ pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
             })
         }
     }
-}
-
-fn read_rules(path: &Path) -> Result<String, Error> {
-    String::from_utf8(read_file(path, "the rules file")?).map_err(|_| {
-        ApiError::new(
-            ErrorCode::BadRequest,
-            format!("{} is not UTF-8 text", path.display()),
-        )
-        .with_hint("Policy rules are a TOML file.")
-        .into()
-    })
 }
 
 /// Code hashes per kind, e.g. `counter b3:…`.

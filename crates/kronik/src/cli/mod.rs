@@ -752,6 +752,19 @@ impl From<ApiError> for Error {
     }
 }
 
+impl Error {
+    /// The API's error this stands for; a daemon answer that is not a
+    /// Kronik error is [`foreign_answer`].
+    fn api_error(&self) -> ApiError {
+        match self {
+            Error::Local(e) => e.clone(),
+            Error::Remote { status, body } => {
+                serde_json::from_slice(body).unwrap_or_else(|_| foreign_answer(*status, body))
+            }
+        }
+    }
+}
+
 struct Ctx {
     /// The API, or why the options and the configuration do not give one.
     endpoint: Result<http::Endpoint, ApiError>,
@@ -1033,13 +1046,7 @@ fn error_json(e: &Error) -> Vec<u8> {
 /// as [`error_json`] prints, so an answer that is not the API's is
 /// `UNAVAILABLE` with its hint in both (#41).
 fn error_text(e: &Error) -> String {
-    match e {
-        Error::Local(e) => render::error(e),
-        Error::Remote { status, body } => match serde_json::from_slice::<ApiError>(body) {
-            Ok(e) => render::error(&e),
-            Err(_) => render::error(&foreign_answer(*status, body)),
-        },
-    }
+    render::error(&e.api_error())
 }
 
 /// How much of an answer that is not the API's goes into the error message.
@@ -1049,14 +1056,10 @@ const FOREIGN_EXCERPT_CHARS: usize = 200;
 /// an empty body): `UNAVAILABLE`, with the start of the body on one line.
 fn foreign_answer(status: u16, body: &[u8]) -> ApiError {
     let text = String::from_utf8_lossy(body);
-    let mut excerpt = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if excerpt.chars().count() > FOREIGN_EXCERPT_CHARS {
-        excerpt = excerpt
-            .chars()
-            .take(FOREIGN_EXCERPT_CHARS)
-            .collect::<String>()
-            + "...";
-    }
+    let excerpt = render::clip(
+        &text.split_whitespace().collect::<Vec<_>>().join(" "),
+        FOREIGN_EXCERPT_CHARS,
+    );
     let message = if excerpt.is_empty() {
         format!("the API answered HTTP {status} without a Kronik error")
     } else {
@@ -1172,6 +1175,17 @@ fn read_file(path: &Path, what: &str) -> Result<Vec<u8>, Error> {
             format!("cannot read {what} {}: {e}", path.display()),
         )
         .with_hint("Check the path.")
+        .into()
+    })
+}
+
+/// [`read_file`] as UTF-8 text.
+fn read_text(path: &Path, what: &str) -> Result<String, Error> {
+    String::from_utf8(read_file(path, what)?).map_err(|_| {
+        ApiError::new(
+            ErrorCode::BadRequest,
+            format!("{} is not UTF-8 text", path.display()),
+        )
         .into()
     })
 }
@@ -2028,7 +2042,12 @@ mod tests {
             status: 504,
             body: "x".repeat(10_000).into_bytes(),
         };
-        assert!(error_text(&long).lines().next().unwrap().len() < 300);
+        let first = error_text(&long);
+        let first = first.lines().next().unwrap();
+        assert!(
+            first.ends_with(&format!(": {}…", "x".repeat(FOREIGN_EXCERPT_CHARS - 1))),
+            "{first}"
+        );
         let empty = Error::Remote {
             status: 503,
             body: Vec::new(),
