@@ -42,15 +42,7 @@ stop() {
 }
 trap stop EXIT
 
-expect() { # expect <what> <want> <got>
-    if [ "$2" != "$3" ]; then
-        echo "FAIL: $1: want '$2', got '$3'" >&2
-        exit 1
-    fi
-    echo "ok: $1 = $3"
-}
 api() { curl -s --unix-socket "$sock" "$@"; }
-json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 post_api() { # post_api <path> <json>
     api -X "${3:-POST}" -H 'content-type: application/json' -d "$2" "http://kronik$1"
 }
