@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kronik_blob::{BlobMeta, BlobStore, NoKeys, Space, StoreConfig, SweepOptions};
+use kronik_blob::{BlobMeta, BlobStore, Mutation, NoKeys, Space, StoreConfig, SweepOptions};
 use kronik_core::authority::AuthLease;
 use kronik_core::ids::{ActorRef, Lsn};
 use kronik_proto::log::v1 as pb;
@@ -254,13 +254,15 @@ impl BlobWorkload {
         StoreConfig {
             reserve: RESERVE,
             lease_ttl: Duration::from_secs(30),
-            mutation_skip_ensure_durable: self.mutation == Some(BlobMutation::SkipEnsureDurable),
-            mutation_sweep_ignores_leases: self.mutation == Some(BlobMutation::SweepIgnoresLeases),
-            mutation_sweep_ignores_touches: self.mutation
-                == Some(BlobMutation::SweepIgnoresTouches),
-            mutation_erasure_keeps_files: self.mutation == Some(BlobMutation::ErasureKeepsFiles),
-            mutation_sweep_ignores_erasures: self.mutation
-                == Some(BlobMutation::SweepIgnoresErasures),
+            mutation: match self.mutation {
+                Some(BlobMutation::SkipEnsureDurable) => Some(Mutation::SkipEnsureDurable),
+                Some(BlobMutation::SweepIgnoresLeases) => Some(Mutation::SweepIgnoresLeases),
+                Some(BlobMutation::SweepIgnoresTouches) => Some(Mutation::SweepIgnoresTouches),
+                Some(BlobMutation::ErasureKeepsFiles) => Some(Mutation::ErasureKeepsFiles),
+                Some(BlobMutation::SweepIgnoresErasures) => Some(Mutation::SweepIgnoresErasures),
+                // The node's mutation: `blobs_config` passes it.
+                Some(BlobMutation::SweepIgnoresTimers) | None => None,
+            },
         }
     }
 
