@@ -339,9 +339,11 @@ master)` of every key row and erasure row. Subject ids are therefore hidden
 too. `Keystore::restore_staged` imports it into the stage that
 `DataOwnership::begin_keystore_restore` opened, and `kronik restore` installs
 that staged file by rename using the same exclusive data-directory owner and
-shared negative publication as all other mutable handles. `reopen_owned()`
-shares that owner; private memory and actual read-only connections are distinct
-modes, not file-owner substitutes.
+shared negative publication as all other mutable handles. Production opens
+one keystore connection per node. `reopen_owned()` exists for tests that need a
+second connection sharing that owner, its `OwnedStore` and DATA publisher;
+private memory and actual read-only connections are distinct modes, not
+file-owner substitutes.
 
 The M6 shipper uploads a backup after keystore changes (debounced, at most
 once a minute) and daily, as `keystore/<wall_ms>.bin`. It deletes backups
