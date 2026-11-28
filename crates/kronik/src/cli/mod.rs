@@ -2179,30 +2179,17 @@ mod tests {
     /// `actors list`. `replay` carries its own `--reason` without a dry run
     /// and `restore`, `upgrade check` and `serve` take only `--dry-run`, so
     /// both flags together mean the command takes Mutation (I12).
-    fn mutation_leaves(cmd: &clap::Command, prefix: &str, out: &mut BTreeSet<String>) {
-        for sub in cmd.get_subcommands() {
-            if sub.is_hide_set() || sub.get_name() == "help" {
-                continue;
-            }
-            let name = if prefix.is_empty() {
-                sub.get_name().to_owned()
-            } else {
-                format!("{prefix} {}", sub.get_name())
-            };
-            if sub.has_subcommands() {
-                mutation_leaves(sub, &name, out);
-            } else {
-                let takes = |flag: &str| sub.get_arguments().any(|a| a.get_long() == Some(flag));
-                if takes("reason") && takes("dry-run") {
-                    out.insert(name);
-                }
-            }
-        }
-    }
-
     fn mutations() -> BTreeSet<String> {
+        let takes = |sub: &clap::Command, flag: &str| {
+            sub.get_arguments().any(|a| a.get_long() == Some(flag))
+        };
         let mut commands = BTreeSet::new();
-        mutation_leaves(&crate::Cli::command(), "", &mut commands);
+        super::schemas::leaves(
+            &crate::Cli::command(),
+            "",
+            &|sub| takes(sub, "reason") && takes(sub, "dry-run"),
+            &mut commands,
+        );
         commands
     }
 
