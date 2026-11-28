@@ -16,23 +16,16 @@ mod common;
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::process::Stdio;
 
 use blob_fixtures::{pattern, pattern_sum};
-use common::{Answer, read_answer};
+use common::{Answer, Daemon, read_answer};
 use kronik_api::openapi::TURN_SCHEMA;
 use serde_json::{Value, json};
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
 const TURN_URL: &str = "file:///kronik/docs/reference/turn.schema.json";
-
-struct Daemon {
-    dir: PathBuf,
-    child: Child,
-    http: String,
-}
 
 impl Answer {
     fn text(&self) -> String {
@@ -44,90 +37,21 @@ impl Daemon {
     /// A daemon on ports of its own, whose HTTP requests take their subject
     /// from `x-user-id`.
     fn start(dir: &Path) -> Daemon {
-        let config = dir.join("kronik.toml");
-        std::fs::write(
-            &config,
-            format!(
-                "[server]\ndata_dir = {:?}\n\n[gateway]\ntrusted_proxies = [\"127.0.0.1\"]\n\n[privacy]\nsubject_from = \"header:x-user-id\"\n",
-                dir.join("data")
+        let mut serve = Daemon::command(
+            env!("CARGO_BIN_EXE_kronik"),
+            dir,
+            Some(
+                "[gateway]\ntrusted_proxies = [\"127.0.0.1\"]\n\n\
+                 [privacy]\nsubject_from = \"header:x-user-id\"\n",
             ),
-        )
-        .unwrap();
-        let log = std::fs::File::create(dir.join("serve.log")).unwrap();
-        let child = common::command()
-            .arg("serve")
-            .arg("--config")
-            .arg(&config)
-            .args([
-                "--http-listen",
-                "127.0.0.1:0",
-                "--admin-listen",
-                "127.0.0.1:0",
-                "--api-socket",
-            ])
-            .arg(dir.join("api.sock"))
-            .env("KRONIK_LOG", "warn")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let mut d = Daemon {
-            dir: dir.to_path_buf(),
-            child,
-            http: String::new(),
-        };
-        for _ in 0..1200 {
-            if let Some((200, v)) = d.try_api("GET", "/v1/health", Value::Null, None) {
-                d.http = v["http_listen"].as_str().unwrap().to_owned();
-                return d;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("kronik serve did not start: {}", d.log());
-    }
-
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("serve.log")).unwrap_or_default()
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.dir.join("api.sock")
-    }
-
-    fn try_api(
-        &self,
-        method: &str,
-        path: &str,
-        body: Value,
-        token: Option<&str>,
-    ) -> Option<(u16, Value)> {
-        common::try_api(&self.socket(), method, path, &body, token)
-    }
-
-    /// An API request that must answer 200. A request can meet the
-    /// fail-closed secret-coverage window after a change (ADR 0108), which
-    /// closes in milliseconds: 503 SECRET_UNAVAILABLE is waited out.
-    fn api(&self, method: &str, path: &str, body: Value, token: Option<&str>) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let (status, v) = self
-                .try_api(method, path, body.clone(), token)
-                .unwrap_or_else(|| panic!("{method} {path} failed: {}", self.log()));
-            if status == 200 {
-                return v;
-            }
-            assert!(
-                v["error"]["code"] == "SECRET_UNAVAILABLE" && Instant::now() < deadline,
-                "{method} {path}: {status} {v}\n{}",
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        );
+        serve.env("KRONIK_LOG", "warn");
+        Daemon::spawn(dir, serve)
     }
 
     /// An operator's message to `actor`: its turn (`kronik send`'s answer).
     fn send(&self, actor: &str, name: &str) -> Value {
-        self.api(
+        self.api_as(
             "POST",
             &format!("/v1/actors/{actor}/messages"),
             json!({"name": name, "reason": "blob replies"}),
@@ -168,13 +92,6 @@ impl Daemon {
     }
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// The blob of the `call` operation's answer `reply blob <hash> <size>`,
 /// with ` retained` after it when `keep=1` retained it.
 fn reply_blob(answer: &str, retained: bool) -> (String, u64) {
@@ -195,7 +112,7 @@ fn reply_blob(answer: &str, retained: bool) -> (String, u64) {
 fn deploy(d: &Daemon) {
     let wasm = std::fs::read(MEDIA).unwrap();
     use base64::Engine as _;
-    d.api(
+    d.api_as(
         "POST",
         "/v1/deployments",
         json!({
@@ -227,7 +144,7 @@ fn a_call_answered_with_a_blob_the_callee_wrote() {
     let tmp = tempfile::tempdir().unwrap();
     let d = Daemon::start(tmp.path());
     deploy(&d);
-    let setup = d.api("GET", "/v1/health", Value::Null, None)["applied_lsn"]
+    let setup = d.api_as("GET", "/v1/health", Value::Null, None)["applied_lsn"]
         .as_u64()
         .unwrap();
     // From an HTTP turn, at 100 000 bytes and at 1 000, which is below
@@ -244,17 +161,17 @@ fn a_call_answered_with_a_blob_the_callee_wrote() {
     assert_eq!(turn["outcome"]["kind"], "committed", "{turn}");
     let (held, _) = reply_blob(turn["reply"]["text"].as_str().unwrap(), true);
     assert_eq!(held, kept, "the same bytes: the same blob");
-    let actor = d.api("GET", "/v1/actors/media/m", Value::Null, None);
+    let actor = d.api_as("GET", "/v1/actors/media/m", Value::Null, None);
     assert_eq!(actor["blobs"]["held"], 1, "{actor}");
     let turn = d.send("media/m", "held-sum");
     assert_eq!(turn["reply"]["text"], pattern_sum(1000), "{turn}");
 
-    let plan = d.api("GET", "/v1/blobs/gc?verify=true", Value::Null, None);
+    let plan = d.api_as("GET", "/v1/blobs/gc?verify=true", Value::Null, None);
     assert_eq!(plan["drift"], json!([]), "{plan}");
     let log = d.log();
     assert!(!log.contains("input not processed"), "{log}");
 
-    let fork = d.api(
+    let fork = d.api_as(
         "POST",
         "/v1/forks",
         json!({"at": setup, "reason": "blob replies"}),
@@ -263,13 +180,13 @@ fn a_call_answered_with_a_blob_the_callee_wrote() {
         .as_str()
         .unwrap()
         .to_owned();
-    d.api(
+    d.api_as(
         "POST",
         &format!("/v1/forks/{fork}/replay"),
         json!({"reason": "blob replies"}),
         None,
     );
-    let diff = d.api("GET", &format!("/v1/forks/{fork}/diff"), Value::Null, None);
+    let diff = d.api_as("GET", &format!("/v1/forks/{fork}/diff"), Value::Null, None);
     assert_eq!(diff["summary"]["changed"], false, "{diff}");
     assert!(diff["summary"]["replayed"].as_u64() >= Some(5), "{diff}");
 }
@@ -323,7 +240,7 @@ fn the_turn_json_shows_an_answers_blob() {
     assert_eq!(r.status, 200, "{}\n{}", r.text(), d.log());
     assert!(r.body == pattern(100_000), "the answer is the blob's bytes");
     let id = r.header("kronik-turn-id").unwrap().to_owned();
-    let reader = d.api(
+    let reader = d.api_as(
         "POST",
         "/v1/tokens",
         json!({"name": "reader", "scopes": ["read"], "reason": "blob replies"}),
@@ -335,7 +252,7 @@ fn the_turn_json_shows_an_answers_blob() {
     let (schemas, schema) = turn_schema();
     let path = format!("/v1/turns/{id}");
     let shown = |token: Option<&str>| {
-        let t = d.api("GET", &path, Value::Null, token);
+        let t = d.api_as("GET", &path, Value::Null, token);
         if let Err(e) = schemas.validate(&t, schema) {
             panic!("the turn does not match its schema: {e:#}\n{t:#}");
         }
