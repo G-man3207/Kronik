@@ -33,7 +33,7 @@ use kronik_core::ids::hex;
 use kronik_core::sync::lock;
 
 use crate::format::{HEADER_LEN, Header};
-use crate::{BlobError, BlobId, BlobStore, Space};
+use crate::{BlobError, BlobId, BlobStore, Mutation, Space};
 
 /// What keeps the blobs of a space, shard by shard.
 pub trait Roots: Send {
@@ -128,7 +128,7 @@ impl BlobStore {
         // first is skipped as touched, one named before is leased at the
         // second or referenced by a record the roots read later.
         let start = self.touch_seq.load(Ordering::Acquire);
-        let leased_at_start = if self.mutation_sweep_ignores_leases {
+        let leased_at_start = if self.mutation == Some(Mutation::SweepIgnoresLeases) {
             BTreeSet::new()
         } else {
             self.leases().leased()
@@ -171,7 +171,7 @@ impl BlobStore {
                     continue;
                 }
                 let erased = options.erased_now
-                    && !self.mutation_sweep_ignores_erasures
+                    && self.mutation != Some(Mutation::SweepIgnoresErasures)
                     && !options.dry_run
                     && header_subject(&*file)
                         .await
@@ -198,12 +198,13 @@ impl BlobStore {
                     continue;
                 }
                 let _claim = dir.claim.lock().await;
-                let touched = !self.mutation_sweep_ignores_touches
+                let touched = self.mutation != Some(Mutation::SweepIgnoresTouches)
                     && lock(&dir.gens)
                         .touched
                         .get(&name)
                         .is_some_and(|seq| *seq > start);
-                let leased = !self.mutation_sweep_ignores_leases && self.leases().is_leased(&id);
+                let leased = self.mutation != Some(Mutation::SweepIgnoresLeases)
+                    && self.leases().is_leased(&id);
                 if touched || leased {
                     continue;
                 }

@@ -30,6 +30,25 @@ pub enum Space {
     Scratch(PathBuf),
 }
 
+/// A deliberate bug for the simulator's mutation testing of the harness
+/// (`kronik-sim`'s `BlobMutation`); never set outside the simulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mutation {
+    /// [`BlobStore::ensure_durable`] returns without syncing.
+    SkipEnsureDurable,
+    /// A sweep deletes what a lease keeps.
+    SweepIgnoresLeases,
+    /// A sweep deletes what was named or claimed after it began.
+    SweepIgnoresTouches,
+    /// [`BlobStore::delete_erased`] deletes nothing.
+    ErasureKeepsFiles,
+    /// A sweep ignores [`SweepOptions::erased_now`], so an erased
+    /// subject's loose files stay.
+    ///
+    /// [`SweepOptions::erased_now`]: crate::SweepOptions::erased_now
+    SweepIgnoresErasures,
+}
+
 /// Store settings.
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -38,25 +57,8 @@ pub struct StoreConfig {
     pub reserve: u64,
     /// `[blobs] lease_ttl`.
     pub lease_ttl: Duration,
-    /// Deliberate bug (mutation testing of the harness); never set outside
-    /// the simulator: [`BlobStore::ensure_durable`] returns without syncing.
-    pub mutation_skip_ensure_durable: bool,
-    /// Deliberate bug (mutation testing of the harness); never set outside
-    /// the simulator: a sweep deletes what a lease keeps.
-    pub mutation_sweep_ignores_leases: bool,
-    /// Deliberate bug (mutation testing of the harness); never set outside
-    /// the simulator: a sweep deletes what was named or claimed after it
-    /// began.
-    pub mutation_sweep_ignores_touches: bool,
-    /// Deliberate bug (mutation testing of the harness); never set outside
-    /// the simulator: [`BlobStore::delete_erased`] deletes nothing.
-    pub mutation_erasure_keeps_files: bool,
-    /// Deliberate bug (mutation testing of the harness); never set outside
-    /// the simulator: a sweep ignores [`SweepOptions::erased_now`], so an
-    /// erased subject's loose files stay.
-    ///
-    /// [`SweepOptions::erased_now`]: crate::SweepOptions::erased_now
-    pub mutation_sweep_ignores_erasures: bool,
+    /// The harness's deliberate bug, if any (never outside the simulator).
+    pub mutation: Option<Mutation>,
 }
 
 impl Default for StoreConfig {
@@ -64,11 +66,7 @@ impl Default for StoreConfig {
         StoreConfig {
             reserve: 0,
             lease_ttl: Duration::from_secs(300),
-            mutation_skip_ensure_durable: false,
-            mutation_sweep_ignores_leases: false,
-            mutation_sweep_ignores_touches: false,
-            mutation_erasure_keeps_files: false,
-            mutation_sweep_ignores_erasures: false,
+            mutation: None,
         }
     }
 }
@@ -159,12 +157,8 @@ pub struct BlobStore {
     pub(crate) sweep: crate::sweep::SweepState,
     /// The writers that have not ended ([`BlobStore::live_writers`]).
     writers: Arc<Writers>,
-    /// The harness's mutations ([`StoreConfig`]).
-    pub(crate) mutation_skip_ensure_durable: bool,
-    pub(crate) mutation_sweep_ignores_leases: bool,
-    pub(crate) mutation_sweep_ignores_touches: bool,
-    pub(crate) mutation_erasure_keeps_files: bool,
-    pub(crate) mutation_sweep_ignores_erasures: bool,
+    /// The harness's mutation ([`StoreConfig::mutation`]).
+    pub(crate) mutation: Option<Mutation>,
 }
 
 fn shard_dirs(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
@@ -193,11 +187,7 @@ impl BlobStore {
             touch_seq: AtomicU64::new(0),
             sweep: crate::sweep::SweepState::default(),
             writers: Arc::new(Writers::default()),
-            mutation_skip_ensure_durable: cfg.mutation_skip_ensure_durable,
-            mutation_sweep_ignores_leases: cfg.mutation_sweep_ignores_leases,
-            mutation_sweep_ignores_touches: cfg.mutation_sweep_ignores_touches,
-            mutation_erasure_keeps_files: cfg.mutation_erasure_keeps_files,
-            mutation_sweep_ignores_erasures: cfg.mutation_sweep_ignores_erasures,
+            mutation: cfg.mutation,
         });
         store.prepare(&Space::Main).await?;
         Ok(store)
@@ -595,7 +585,7 @@ impl BlobStore {
     /// synced yet, shared between concurrent callers (ADR 0117 §4.3). Call it
     /// before appending a record that references the blobs.
     pub async fn ensure_durable(&self, space: &Space, ids: &[BlobId]) -> Result<(), BlobError> {
-        if self.mutation_skip_ensure_durable {
+        if self.mutation == Some(Mutation::SkipEnsureDurable) {
             return Ok(());
         }
         let mut need: BTreeMap<PathBuf, u64> = BTreeMap::new();
