@@ -89,10 +89,7 @@ mod tests {
     #[test]
     fn plain_values_show_as_recorded_and_sealed_ones_need_pii_read() {
         let sealer = Sealer::plain();
-        let plain = pb::Sealable {
-            subject: Some("user:1".into()),
-            value: Some(pb::sealable::Value::Plain(b"alice".to_vec())),
-        };
+        let plain = pb::Sealable::new_plain(Some("user:1".into()), b"alice");
         assert_eq!(
             render_sealable(&plain, &sealer, false),
             Rendered::Value(b"alice".to_vec())

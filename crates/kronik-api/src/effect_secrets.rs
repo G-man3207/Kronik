@@ -146,10 +146,7 @@ mod tests {
     fn effect(kind: &str, request: Vec<u8>) -> pb::EffectRecord {
         pb::EffectRecord {
             kind: kind.into(),
-            request: Some(pb::Sealable {
-                subject: None,
-                value: Some(pb::sealable::Value::Plain(request)),
-            }),
+            request: Some(pb::Sealable::new_plain(None, request)),
             ..Default::default()
         }
     }
@@ -379,12 +376,13 @@ mod tests {
         let sealer = kronik_privacy::sealer::Sealer::new(keystore);
         sealer.set_on(true);
 
-        let mut request = pb::Sealable {
-            subject: Some("user:1".into()),
-            value: Some(pb::sealable::Value::Plain(http_request(vec![
-                secret_header("authorization", reference("stripe-key", 3, STRIPE_HASH)),
-            ]))),
-        };
+        let mut request = pb::Sealable::new_plain(
+            Some("user:1".into()),
+            http_request(vec![secret_header(
+                "authorization",
+                reference("stripe-key", 3, STRIPE_HASH),
+            )]),
+        );
         sealer
             .seal_value(&mut request, &|b: &mut [u8]| b.fill(3), 1)
             .unwrap();

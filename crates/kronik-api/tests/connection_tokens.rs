@@ -49,10 +49,7 @@ async fn call(api: &Api, method: &str, path: &str, body: Value, reader: bool) ->
 /// Tagged with the request's subject, as `privacy.subject_from` tags every
 /// header and the body of a request (m8-privacy §11).
 fn tagged(v: &[u8]) -> Option<pb::Sealable> {
-    Some(pb::Sealable {
-        subject: Some("user:ada".into()),
-        value: Some(pb::sealable::Value::Plain(v.to_vec())),
-    })
+    Some(pb::Sealable::new_plain(Some("user:ada".into()), v))
 }
 
 /// Every file under `dir` that holds `needle`.
