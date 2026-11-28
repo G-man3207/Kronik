@@ -122,14 +122,13 @@ document/schema checks remain required: this checker does not replace them or
 exercise every endpoint's runtime behavior. Final API/WIT integration must
 rerun it against the actual integrated binary and source.
 
-## API additions: source contract, not current availability
+## Fleet and event operations (M29-M30, not accepted)
 
-The following examples match the fleet implementation's actual request types and
-dispatch sources. They are **not available in the committed `d9b946f2`
-baseline or the published v0.3.0 binary**. They apply only after that feature
-is integrated, its actual binary passes runtime proof, and its generated
-OpenAPI agrees. These examples do not claim M29/M30 acceptance or independently
-verify the controller, streaming authority or webhook delivery.
+These operations are in the binary since `v0.4.1`. M29 (fleet control) and M30
+(operational events and webhooks) are not accepted milestones (see the wiki's
+Project status), so their requests and responses may still change. These
+examples do not claim M29/M30 acceptance or independently verify the
+controller, streaming authority or webhook delivery.
 
 Use a configured owned fixture. A preview is not permission to send a real
 one-time enrollment credential to an example URL. For shell request examples,
