@@ -190,10 +190,7 @@ async fn connections_are_listed_and_inspected() {
             &ada,
             pb::Frame {
                 kind: pb::frame::Kind::Text as i32,
-                data: Some(pb::Sealable {
-                    subject: None,
-                    value: Some(pb::sealable::Value::Plain(b"echo hi".to_vec())),
-                }),
+                data: Some(pb::Sealable::new_plain(None, b"echo hi")),
                 ..Default::default()
             },
         )

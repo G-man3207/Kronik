@@ -893,10 +893,7 @@ mod tests {
     use super::*;
 
     fn plain(bytes: &[u8]) -> Option<pb::Sealable> {
-        Some(pb::Sealable {
-            subject: None,
-            value: Some(pb::sealable::Value::Plain(bytes.to_vec())),
-        })
+        Some(pb::Sealable::new_plain(None, bytes))
     }
 
     fn decoded(value: &Value) -> Vec<u8> {
@@ -1474,10 +1471,10 @@ mod tests {
     }
 
     fn tagged(bytes: &[u8]) -> Option<pb::Sealable> {
-        Some(pb::Sealable {
-            subject: Some(format!("user:{SECRET}")),
-            value: Some(pb::sealable::Value::Plain(bytes.to_vec())),
-        })
+        Some(pb::Sealable::new_plain(
+            Some(format!("user:{SECRET}")),
+            bytes,
+        ))
     }
 
     /// `Api::turn` and `fork_turn_json` both render with `turn_json` and
