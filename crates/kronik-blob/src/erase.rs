@@ -10,7 +10,7 @@ use std::io;
 use kronik_core::env::OpenMode;
 use kronik_core::ids::hex;
 
-use crate::{BlobError, BlobId, BlobStore, Space};
+use crate::{BlobError, BlobId, BlobStore, Mutation, Space};
 
 impl BlobStore {
     /// Deletes the files of `ids` in `space`, under each shard's claim lock
@@ -23,7 +23,7 @@ impl BlobStore {
         space: &Space,
         ids: &[BlobId],
     ) -> Result<(u64, u64), BlobError> {
-        if self.mutation_erasure_keeps_files {
+        if self.mutation == Some(Mutation::ErasureKeepsFiles) {
             return Ok((0, 0));
         }
         let mut by_shard: BTreeMap<String, Vec<&BlobId>> = BTreeMap::new();
