@@ -58,18 +58,7 @@ impl std::fmt::Display for EventSource {
 
 impl EventSource {
     fn matches(self, position: SourcePos) -> bool {
-        match (self, position) {
-            (Self::Native, SourcePos::Actor { shard: None, .. }) => true,
-            (
-                Self::Actor(expected),
-                SourcePos::Actor {
-                    shard: Some(actual),
-                    ..
-                },
-            ) => expected == actual,
-            (Self::Metadata, SourcePos::Metadata { .. }) => true,
-            _ => false,
-        }
+        kronik_fleet::events::domain(position) == self.to_string()
     }
 }
 
