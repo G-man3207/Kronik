@@ -741,60 +741,6 @@ fn metadata_approval_read_domain_checks_all_fields_without_changing_native_recor
     assert!(kronik_proto::validate_proposal_approval(&invalid).is_err());
 }
 
-#[test]
-fn native_origin_message_is_data_only_and_field10_is_not_an_old_reader_write_fence() {
-    use prost::Message as _;
-    // Existing approved future carrier: action, known original audit, then NativeAuthorityOrigin field10.
-    // This reader deliberately does NOT attach field10; decoding is not permission to emit/import it.
-    let text = "0a0d6f70657261746f722e6e6f7465221c0a0e746f6b656e3a6f726967696e616c12086f726967696e616c18075231122f0a0a756e69783a7569643d30121f6e617469766520617574686f7269747920696e697469616c697a6174696f6e1801";
-    let wire = unhex(text);
-    let Record::AuditEvent(old) = Record::decode(kronik_proto::kind::AUDIT_EVENT, &wire).unwrap()
-    else {
-        panic!("actual old-layout Record40 decoder")
-    };
-    let expected = pb::AuditEvent {
-        action: "operator.note".into(),
-        audit: Some(pb::Audit {
-            token_id: "token:original".into(),
-            reason: "original".into(),
-            wall_time_ms: 7,
-        }),
-        ..Default::default()
-    };
-    assert_eq!(old, expected);
-    assert_ne!(
-        old.encode_to_vec(),
-        wire,
-        "the actual old reader silently drops field10; it is NOT a compatibility fence"
-    );
-    let mut origin = pb::NativeAuthorityOrigin {
-        source: Some(pb::ActorSource {
-            shard: None,
-            lsn: 37,
-            branch: "actual-native".into(),
-        }),
-        adoption_audit: Some(pb::Audit {
-            token_id: "unix:uid=0".into(),
-            reason: "actual initialization operator".into(),
-            wall_time_ms: 23,
-        }),
-        current_projection: true,
-    };
-    let exact = origin.encode_to_vec();
-    let decoded = pb::NativeAuthorityOrigin::decode(exact.as_slice()).unwrap();
-    kronik_proto::control::validate_native_authority_origin(&decoded).unwrap();
-    assert_eq!(decoded, origin);
-    for shard in [0, 7] {
-        origin.source.as_mut().unwrap().shard = Some(shard);
-        assert!(kronik_proto::control::validate_native_authority_origin(&origin).is_err());
-    }
-    origin.source = None; // Explicit historical unknown, never Native source zero or the adoption index.
-    kronik_proto::control::validate_native_authority_origin(&origin).unwrap();
-    origin.adoption_audit = None;
-    assert!(kronik_proto::control::validate_native_authority_origin(&origin).is_err());
-    // This fixture performs no Log append, metadata apply or activation.
-}
-
 /// `Limits.fingerprint_exclude_headers` and `fingerprint_exclude_query`
 /// (fields 11 and 12, ADR 0134). A record without them decodes with both
 /// unset, which keeps a kind's lists.

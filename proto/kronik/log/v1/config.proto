@@ -308,18 +308,6 @@ message StubRuleSpec {
   string error = 6;
 }
 
-// Original native provenance is independent of the new metadata adoption receipt.
-// Presence explicitly preserves historical unknown source/audit; it is accepted
-// only by the proof-bound, already-admitted native initialization continuation.
-message NativeAuthorityOrigin {
-  // When known this is the actual unsharded native frame and its namespace.
-  ActorSource source = 1;
-  // The actual initialization operator, never a fabricated original issuer.
-  Audit adoption_audit = 2;
-  // Archive records never materialize current authority. This explicit flag is
-  // set only for the exact current snapshot from the verified native capture.
-  bool current_projection = 3;
-}
 // A mutation whose effect is not a log record of its own (secrets, tokens,
 // forks and proposals, snapshots, reseal): written after it succeeded, so
 // that the log is the complete audit trail (M28, ADR 0083). Applying it
