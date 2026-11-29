@@ -63,7 +63,9 @@ impl Daemon {
     }
 
     /// Deploys `media`, with fuel for megabytes of byte-at-a-time work, room
-    /// for large responses and uploads, and `http:127.0.0.1`.
+    /// for large responses and uploads, time for a gigabyte fetch on two
+    /// CPUs (about the default 10 s there, #994: the criterion is memory, not
+    /// speed), and `http:127.0.0.1`.
     fn media(&self) {
         let wasm = base64::engine::general_purpose::STANDARD.encode(media_wasm());
         self.api(
@@ -79,6 +81,7 @@ impl Daemon {
                 "fuel": 40_000_000_000u64,
                 "upload_bytes": 2u64 << 30,
                 "effect_response_bytes": 2u64 << 30,
+                "effect_timeout_ms": 600_000,
                 "reason": "M25 acceptance",
             }),
         );
