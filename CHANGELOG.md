@@ -5,6 +5,13 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- The hourly retention pass holds the store lock for its index deletes only
+  when one is due: a segment went, an ingress key is past its TTL, or a saved
+  call outcome is below the history floor (#162, #196). The delete of causal
+  tree rows runs only after a segment went. Development builds since v0.5.0
+  also indexed those rows by LSN; that index was as large as the table, every
+  snapshot copied it, and the delete was no faster with it. It is dropped on
+  open, and no release had it (#981, ADR 0165).
 - A node that ships takes a snapshot after each `kronik secret set`. A
   built-in secret's value reaches the bucket only inside a snapshot, so
   before, a node restored from a bucket after its source was lost could lack
