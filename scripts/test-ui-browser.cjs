@@ -1129,6 +1129,7 @@ async function main() {
   const pendingBody = Buffer.from(JSON.stringify({reason: 'Synthetic denied approval after original body capture', dry_run: false}));
   let bodyAdmission = false;
   let tokenRevocation = false;
+  let revocation = Promise.resolve();
   const deniedBodyStatus = await new Promise((resolve, reject) => {
     const endpoint = new URL(origin);
     const request = https.request({hostname: endpoint.hostname, port: endpoint.port, family: 4, ca,
@@ -1141,17 +1142,21 @@ async function main() {
     request.on('error', () => reject(new Error('original-body-wait-transport')));
     request.once('continue', () => {
       bodyAdmission = true;
-      (async () => {
+      revocation = (async () => {
         const revoke = await transport('http://localhost/v1/tokens/ui-revoked/revoke', {
           socketPath: config.socket, method: 'POST', headers: {'Content-Type': 'application/json'},
           data: {reason: 'Synthetic original token revocation while admitted HTTP body is pending', dry_run: false}});
         check(revoke.status === 200, 'ordinary-bound-token-revoked');
         tokenRevocation = true;
         request.end(pendingBody);
-      })().catch(error => { request.destroy(); reject(error); });
+      })();
+      revocation.catch(error => { request.destroy(); reject(error); });
     });
     request.flushHeaders();
   });
+  // The revocation cancels the pending request's authority, so the server
+  // answers it 401 at once: that answer can arrive before the revoke call's.
+  await revocation;
   observations.body_wait = {continue_observed: bodyAdmission, token_revocation_observed: tokenRevocation,
     actual_status: deniedBodyStatus, expected_status: 401};
   check(bodyAdmission && tokenRevocation && deniedBodyStatus === 401,
