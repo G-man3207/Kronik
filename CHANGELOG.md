@@ -5,6 +5,10 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- `curve25519-dalek` moves to 5.1.0 (RUSTSEC-2026-0620, through
+  `ed25519-dalek`). The advisory concerns the AVX-512 backend, which Kronik's
+  builds never select: none enables the AVX-512 target features or sets
+  `curve25519_dalek_backend` (#992).
 - The hourly retention pass holds the store lock for its index deletes only
   when one is due: a segment went, an ingress key is past its TTL, or a saved
   call outcome is below the history floor (#162, #196). The delete of causal
