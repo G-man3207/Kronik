@@ -1796,7 +1796,10 @@ file's size and BLAKE3 hash. The daemon takes one:
   something changed since the last one;
 - when it stops on SIGTERM or Ctrl-C (`systemctl stop` and `restart`
   included), unless nothing happened since the newest snapshot;
-- when you ask: `kronik snapshot create --reason "..."`.
+- when you ask: `kronik snapshot create --reason "..."`;
+- after `kronik secret set`, when the node ships (`[ship] enabled`): a
+  built-in secret's value reaches the bucket only inside a snapshot (see
+  [Shipping to object storage](#shipping-to-object-storage)).
 
 `kronik snapshot list` shows them, newest first. `kronik integrity` prints
 the applied LSN, the state hash and a hash of the log, which is how a
@@ -1951,7 +1954,19 @@ restore, and an earlier one answers `PROPOSAL_NOT_FOUND`. Deployments and
 approvals are log records and are restored, each approval with the hash of
 the diff it was given for (`diff_hash`). File/env sources need the
 original master key before restore; KMS sources install the shipped
-wrapped key and unwrap it using the supplied configuration. In a checkout,
+wrapped key and unwrap it using the supplied configuration.
+
+A built-in secret's value is in the bucket only inside a snapshot: the log
+records each version's name, number and keyed hash, never the value. So a
+node that ships takes a snapshot after each `kronik secret set`, and the
+shipper sends it within a round (10 s). If the source machine is lost
+before then, the restored node's log records a version whose value it does
+not have. Every read that scrubs then answers 503 `SECRET_UNAVAILABLE`, and
+the daemon log repeats `secret rebuild failed` with `failed_version` naming
+the version, `on file: the retained file value cannot be read`. Neither
+`secret set` nor `secret delete` repairs that (#979; a repair is #980), so
+after changing a secret on a node you may have to restore, check that
+`ship.json` lists a snapshot taken after the change. In a checkout,
 `demo/vps-restore.sh` does this with two data directories and one bucket
 (`scripts/s3.sh demo/vps-restore.sh` uses a local S3 server, moto's, in
 Docker).

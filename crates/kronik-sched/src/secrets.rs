@@ -2341,6 +2341,7 @@ impl Node {
                 }
             };
             let row = node.finish_secret(admitted, true).await?;
+            node.after_secret_change();
             let stamp = runtime.finish_owned_file_change(&row).await?;
             runtime.cache.clear_negative(&scope);
             runtime
