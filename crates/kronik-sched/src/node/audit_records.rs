@@ -377,7 +377,7 @@ impl Node {
     pub(super) fn control_audit_record(
         &self,
         operation: pb::audit_event::Operation,
-        mut audit: pb::Audit,
+        audit: pb::Audit,
     ) -> Result<Record, ApiError> {
         self.check_alive()?;
         // An operator reason requires a certified inventory: an unreadable
@@ -385,7 +385,41 @@ impl Node {
         // the rebuild window before taking their locks.
         let secrets = self.secret_values()?;
         let patterns = crate::effects::secret_patterns(&secrets);
-        audit.reason = crate::scrub::for_log(&audit.reason, Some(&patterns));
+        self.control_audit_record_scrubbed(operation, audit, Some(&patterns))
+    }
+
+    /// The control record of a fixed system producer, the installation
+    /// identity: like [`Node::record_system_audit_event`] it keeps recording
+    /// while the inventory cannot be read, with its reason withheld (#962).
+    pub(super) fn system_control_audit_record(
+        &self,
+        operation: pb::audit_event::Operation,
+        audit: pb::Audit,
+    ) -> Result<Record, ApiError> {
+        self.check_alive()?;
+        let secrets = match self.secret_values() {
+            Ok(values) => Some(values),
+            Err(error) => {
+                tracing::warn!(
+                    code = %error.code,
+                    "scrub inventory unreadable; recording the system control record with its reason withheld"
+                );
+                None
+            }
+        };
+        let patterns = secrets
+            .as_ref()
+            .map(|values| crate::effects::secret_patterns(values));
+        self.control_audit_record_scrubbed(operation, audit, patterns.as_deref())
+    }
+
+    fn control_audit_record_scrubbed(
+        &self,
+        operation: pb::audit_event::Operation,
+        mut audit: pb::Audit,
+        patterns: Option<&crate::scrub::Secrets<'_>>,
+    ) -> Result<Record, ApiError> {
+        audit.reason = crate::scrub::for_log(&audit.reason, patterns);
         let event = pb::AuditEvent {
             action: operation.action().into(),
             target: operation.target().into(),
