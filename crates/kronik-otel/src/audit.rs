@@ -647,24 +647,7 @@ fn projected_lines(
             ));
         }
         Record::Limits(l) => {
-            let mut details = obj(json!({"kind": l.kind}));
-            for (name, v) in [
-                ("fuel", l.fuel),
-                ("memory_bytes", l.memory_bytes),
-                ("message_bytes", l.message_bytes),
-                ("state_value_bytes", l.state_value_bytes),
-                ("sql_bytes_per_actor", l.sql_bytes_per_actor),
-                ("effect_timeout_ms", l.effect_timeout_ms),
-                ("effect_response_bytes", l.effect_response_bytes),
-                ("blob_threshold_bytes", l.blob_threshold_bytes),
-                ("upload_bytes", l.upload_bytes),
-                ("blob_bytes_per_actor", l.blob_bytes_per_actor),
-                ("effect_bytes_per_turn", l.effect_bytes_per_turn),
-            ] {
-                if let Some(v) = v {
-                    details.insert(name.into(), v.into());
-                }
-            }
+            let details = limits_details(l);
             out.push(line(
                 "limits",
                 "limits",
@@ -821,18 +804,7 @@ fn projected_lines(
             }
         }
         Record::SecretVersion(version) => {
-            let (phase, action) = match pb::secret_version::Phase::try_from(version.phase) {
-                Ok(pb::secret_version::Phase::Reserved) => ("reserved", "secret.version.reserved"),
-                Ok(pb::secret_version::Phase::Active) => ("active", "secret.version"),
-                Ok(pb::secret_version::Phase::Failed) => ("failed", "secret.version.failed"),
-                Ok(pb::secret_version::Phase::Fence) => ("fence", "secret.range"),
-                _ => return Err(corruption(LogError::Corrupt("invalid secret phase".into()))),
-            };
-            let details = obj(json!({"name":version.name, "version":version.version,
-                "version_hash":hex(&version.version_hash), "hash_revision":version.hash_revision,
-                "backend":version.backend, "source_version":version.source_version,
-                "ref":version.r#ref, "binding":version.binding, "link_generation":version.link_generation,
-                "canonical_ref":version.canonical_ref, "deleted":version.deleted, "phase":phase}));
+            let (action, details) = secret_version_details(version)?;
             out.push(line(
                 "secret_version",
                 action,
@@ -861,89 +833,7 @@ fn projected_lines(
                 ));
             }
         }
-        Record::AuditEvent(a) => {
-            if let Some(operation) = &a.operation {
-                let details = operation_details(operation)?;
-                let epoch = match operation {
-                    pb::audit_event::Operation::FleetState(state) => Some(state.epoch),
-                    _ => None,
-                };
-                out.push(line(
-                    "audit_event",
-                    operation.action(),
-                    a.audit.as_ref(),
-                    epoch,
-                    details,
-                ));
-            } else if matches!(positions, Some(AuditPositions::MetadataGap { .. })) {
-                let (stream, from_index, through_index) =
-                    kronik_proto::control::metadata_audit_gap_details(&a.details).map_err(
-                        |_| corruption(LogError::Corrupt("invalid metadata gap schema".into())),
-                    )?;
-                out.push(line(
-                    "audit_event",
-                    "audit.gap",
-                    a.audit.as_ref(),
-                    None,
-                    obj(json!({"namespace":"metadata", "stream":stream,
-                        "from_index":from_index, "through_index":through_index})),
-                ));
-            } else if metadata_key_change(a) {
-                let (from_version, to_version) =
-                    kronik_proto::control::metadata_webhook_key_change_details(&a.details)
-                        .map_err(|_| {
-                            corruption(LogError::Corrupt(
-                                "invalid metadata signing-key schema".into(),
-                            ))
-                        })?;
-                out.push(line(
-                    "audit_event",
-                    "audit.config",
-                    a.audit.as_ref(),
-                    None,
-                    obj(json!({"change":"webhook.signing_key", "source":"metadata",
-                        "from_version":from_version, "to_version":to_version, "target":a.target})),
-                ));
-            } else if metadata_replay(a) {
-                let position = kronik_proto::control::metadata_webhook_replay_details(&a.details)
-                    .map_err(|_| {
-                    corruption(LogError::Corrupt("invalid metadata replay schema".into()))
-                })?;
-                out.push(line(
-                    "audit_event",
-                    "events.webhook.replay",
-                    a.audit.as_ref(),
-                    None,
-                    obj(json!({"source":"metadata", "position":position, "target":a.target})),
-                ));
-            } else {
-                let mut details = Map::new();
-                for (k, v) in &a.details {
-                    if let Some(value) = positions.and_then(|positions| positions.value(k)) {
-                        details.insert(k.clone(), value.into());
-                        continue;
-                    }
-                    let v = v.as_str();
-                    // fork.send names its actor plain (kronik-api m3.rs).
-                    if k == "actor" {
-                        let (kind, key) = v.split_once('/').unwrap_or((v, ""));
-                        if let Some(key) = ctx.keys.export(kind, key) {
-                            details.insert(k.clone(), format!("{kind}/{key}").into());
-                        }
-                        continue;
-                    }
-                    details.insert(k.clone(), v.into());
-                }
-                details.insert("target".into(), a.target.clone().into());
-                out.push(line(
-                    "audit_event",
-                    &a.action,
-                    a.audit.as_ref(),
-                    None,
-                    details,
-                ));
-            }
-        }
+        Record::AuditEvent(a) => audit_event_lines(a, positions, ctx, &line, &mut out)?,
         Record::TurnRecord(t) => turn_lines(t, ctx, &line, &mut out)?,
         Record::TurnBegin(_)
         | Record::EffectResult(_)
@@ -954,13 +844,159 @@ fn projected_lines(
         return Ok(out);
     }
     let hash = hash()?;
-    for l in &mut out {
+    finish_lines(&mut out, &hash, ctx.secrets, positions);
+
+    Ok(out)
+}
+
+/// The lines of an `AuditEvent`: a typed operation, a metadata gap, a
+/// metadata signing-key change, a metadata replay, or the generic details.
+fn audit_event_lines(
+    a: &pb::AuditEvent,
+    positions: Option<AuditPositions>,
+    ctx: &Ctx,
+    line: &LineFn,
+    out: &mut Vec<Line>,
+) -> Result<(), ApiError> {
+    if let Some(operation) = &a.operation {
+        let details = operation_details(operation)?;
+        let epoch = match operation {
+            pb::audit_event::Operation::FleetState(state) => Some(state.epoch),
+            _ => None,
+        };
+        out.push(line(
+            "audit_event",
+            operation.action(),
+            a.audit.as_ref(),
+            epoch,
+            details,
+        ));
+    } else if matches!(positions, Some(AuditPositions::MetadataGap { .. })) {
+        let (stream, from_index, through_index) =
+            kronik_proto::control::metadata_audit_gap_details(&a.details)
+                .map_err(|_| corruption(LogError::Corrupt("invalid metadata gap schema".into())))?;
+        out.push(line(
+            "audit_event",
+            "audit.gap",
+            a.audit.as_ref(),
+            None,
+            obj(json!({"namespace":"metadata", "stream":stream,
+                "from_index":from_index, "through_index":through_index})),
+        ));
+    } else if metadata_key_change(a) {
+        let (from_version, to_version) =
+            kronik_proto::control::metadata_webhook_key_change_details(&a.details).map_err(
+                |_| {
+                    corruption(LogError::Corrupt(
+                        "invalid metadata signing-key schema".into(),
+                    ))
+                },
+            )?;
+        out.push(line(
+            "audit_event",
+            "audit.config",
+            a.audit.as_ref(),
+            None,
+            obj(json!({"change":"webhook.signing_key", "source":"metadata",
+                "from_version":from_version, "to_version":to_version, "target":a.target})),
+        ));
+    } else if metadata_replay(a) {
+        let position = kronik_proto::control::metadata_webhook_replay_details(&a.details)
+            .map_err(|_| corruption(LogError::Corrupt("invalid metadata replay schema".into())))?;
+        out.push(line(
+            "audit_event",
+            "events.webhook.replay",
+            a.audit.as_ref(),
+            None,
+            obj(json!({"source":"metadata", "position":position, "target":a.target})),
+        ));
+    } else {
+        let mut details = Map::new();
+        for (k, v) in &a.details {
+            if let Some(value) = positions.and_then(|positions| positions.value(k)) {
+                details.insert(k.clone(), value.into());
+                continue;
+            }
+            let v = v.as_str();
+            // fork.send names its actor plain (kronik-api m3.rs).
+            if k == "actor" {
+                let (kind, key) = v.split_once('/').unwrap_or((v, ""));
+                if let Some(key) = ctx.keys.export(kind, key) {
+                    details.insert(k.clone(), format!("{kind}/{key}").into());
+                }
+                continue;
+            }
+            details.insert(k.clone(), v.into());
+        }
+        details.insert("target".into(), a.target.clone().into());
+        out.push(line(
+            "audit_event",
+            &a.action,
+            a.audit.as_ref(),
+            None,
+            details,
+        ));
+    }
+    Ok(())
+}
+
+/// The action and details of a `SecretVersion` line.
+fn secret_version_details(
+    version: &pb::SecretVersion,
+) -> Result<(&'static str, Map<String, Value>), ApiError> {
+    let (phase, action) = match pb::secret_version::Phase::try_from(version.phase) {
+        Ok(pb::secret_version::Phase::Reserved) => ("reserved", "secret.version.reserved"),
+        Ok(pb::secret_version::Phase::Active) => ("active", "secret.version"),
+        Ok(pb::secret_version::Phase::Failed) => ("failed", "secret.version.failed"),
+        Ok(pb::secret_version::Phase::Fence) => ("fence", "secret.range"),
+        _ => return Err(corruption(LogError::Corrupt("invalid secret phase".into()))),
+    };
+    let details = obj(json!({"name":version.name, "version":version.version,
+        "version_hash":hex(&version.version_hash), "hash_revision":version.hash_revision,
+        "backend":version.backend, "source_version":version.source_version,
+        "ref":version.r#ref, "binding":version.binding, "link_generation":version.link_generation,
+        "canonical_ref":version.canonical_ref, "deleted":version.deleted, "phase":phase}));
+    Ok((action, details))
+}
+
+/// The details of a `Limits` line: only the limits the record sets.
+fn limits_details(l: &pb::Limits) -> Map<String, Value> {
+    let mut details = obj(json!({"kind": l.kind}));
+    for (name, v) in [
+        ("fuel", l.fuel),
+        ("memory_bytes", l.memory_bytes),
+        ("message_bytes", l.message_bytes),
+        ("state_value_bytes", l.state_value_bytes),
+        ("sql_bytes_per_actor", l.sql_bytes_per_actor),
+        ("effect_timeout_ms", l.effect_timeout_ms),
+        ("effect_response_bytes", l.effect_response_bytes),
+        ("blob_threshold_bytes", l.blob_threshold_bytes),
+        ("upload_bytes", l.upload_bytes),
+        ("blob_bytes_per_actor", l.blob_bytes_per_actor),
+        ("effect_bytes_per_turn", l.effect_bytes_per_turn),
+    ] {
+        if let Some(v) = v {
+            details.insert(name.into(), v.into());
+        }
+    }
+    details
+}
+
+/// Scrubs every line's string details, truncates its reason to
+/// `REASON_MAX` bytes and gives it the record's hash.
+fn finish_lines(
+    out: &mut [Line],
+    hash: &str,
+    secrets: &[(&str, &[u8])],
+    positions: Option<AuditPositions>,
+) {
+    for l in out {
         // ADR 0082/0083: every string detail is scrubbed, including secret
         // versions, secret links, typed operations, and metadata signing-key,
         // replay, and coverage-gap maps. Validated positions, epochs, and
         // digest spellings stay intact. A scrub that cannot run withholds the
         // string; export preparation stalls when the inventory cannot be loaded.
-        scrub_details(&mut l.details, ctx.secrets, positions);
+        scrub_details(&mut l.details, secrets, positions);
         if l.reason.len() > REASON_MAX {
             let mut cut = REASON_MAX;
             while !l.reason.is_char_boundary(cut) {
@@ -969,10 +1005,8 @@ fn projected_lines(
             l.reason.truncate(cut);
             l.reason_truncated = true;
         }
-        l.record_hash.clone_from(&hash);
+        l.record_hash = hash.to_owned();
     }
-
-    Ok(out)
 }
 
 fn operation_details(
