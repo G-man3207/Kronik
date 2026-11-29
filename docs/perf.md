@@ -291,7 +291,7 @@ applies each fork turn on its own, inside a bulk replay, through
 `StateDb::apply_rows`. That function asked whether `open_turns` or
 `open_effects` held a row with `query_row`, which prepares its statement
 outside the statement cache, so every turn compiled it again. The probe now
-takes a cached statement (`crates/kronik-store/src/db.rs`), and a test counts
+takes a cached statement (`crates/kronik-store/src/db/catchup.rs`), and a test counts
 the statements a bulk replay compiles turn by turn. The probe dates from v0.1,
 so it is not the regression since v0.1. The savepoint around each apply is
 still compiled each time, as before.
