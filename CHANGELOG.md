@@ -5,6 +5,14 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- Data that v0.3.0 or older wrote certifies its secret inventory after the
+  upgrade while a snapshot from those versions is still retained: the log
+  vouches for such a snapshot, as it already did for the log itself (ADR
+  0164). Under v0.4.x and v0.5, ten reads such as `history` and `audit show`
+  answered 503 `SECRET_UNAVAILABLE`, `deployments list` withheld every reason,
+  and `snapshot create` waited about 7 s, until retention had deleted the last
+  such snapshot. The released-compatibility check of v0.1.0 and v0.3.0 data
+  passes again (#965).
 - The introduction, the architecture page, the guides and the runbooks are on
   the [wiki](https://github.com/G-man3207/Kronik/wiki). The checkout keeps
   the documents that tools read or check (`docs/AGENT_GUIDE.md`, the error

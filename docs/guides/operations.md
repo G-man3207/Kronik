@@ -1827,9 +1827,7 @@ the pass would otherwise delete, the daemon says so (see [an open turn that
 keeps the log](#an-open-turn-that-keeps-the-log)). Before it deletes, it
 records on every actor database that has not changed for longer than the
 window that the database is complete through the snapshot, so that the
-next start does not look for a log that has been deleted. After an upgrade
-from v0.3.0 or older, `snapshots_kept` also decides how long some reads
-answer 503: see [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older).
+next start does not look for a log that has been deleted.
 
 When a proposal's `--window` reaches back before the oldest point still
 kept, or before the history window, the fork starts at the oldest point it
@@ -2369,14 +2367,11 @@ showed no change, and a key-backed effect gave its recorded result.
 
 ### Upgrading from v0.3.0 or older
 
-This is a known defect, not intended behavior. A code change for it is being
-considered, and it may change this section. It concerns data directories that
-v0.3.0 or older wrote. It was checked with the data directories of v0.3.0 and
-v0.1.0 under `tests/compatibility/` and, for a log that had been compacted, with
-a data directory that the published v0.3.0 binary wrote for the purpose, using a
-build of `kronik 0.4.1-dev` and the published v0.4.0 binary, which behaves the
-same. The data directory of v0.4.0 upgraded without it. Each point says what was
-checked.
+Data directories that v0.3.0 or older wrote need the points below. They were
+checked with the data directories of v0.3.0 and v0.1.0 under
+`tests/compatibility/`: the check and going back with a build of `kronik
+0.4.1-dev` and the published v0.4.0 binary, the start with a release build of
+`kronik 0.6.0-dev`. Each point says what was checked.
 
 **Before you upgrade.** Make the backup that [the upgrade
 runbook](https://github.com/G-man3207/Kronik/wiki/Upgrade) asks for, and keep it for as long as you may
@@ -2429,150 +2424,45 @@ going back after a refused start is safe. Start the new binary only after the
 check has passed.
 
 **What happens.** After a passing check the start succeeds and records the
-upgrade. From then on, for as long as it was watched (two minutes at a time, and
-across one restart):
+upgrade. A snapshot that v0.3.0 or older wrote has no `secret_versions` table,
+the version ledger (the snapshots in the v0.3.0 and v0.1.0 data lack it). The
+node certifies such a snapshot from the log, which it reads anyway before it
+scrubs: the snapshot is the state after the log's records up to its LSN, and
+each record that used a secret names the version it used (ADR 0164). On copies
+of both data directories, with a release build:
 
-- The start is slower. The node tries to certify the secret inventory 50 times,
-  about 13 ms apart, and logs each try as `startup secret inventory
-  certification retry … SECRET_UNAVAILABLE`. Health answered after 0.8 s instead
-  of 0.1 s in the debug build that was used.
-- `kronik history`, `actors inspect`, `grants list`, `dead-letters list`, `token
-  list`, `audit show`, `trace`, `proposals list`, `foreign list` and `secret
-  history` answer 503 `SECRET_UNAVAILABLE`. Those ten were run. Reading a turn
-  by id, which [the section on external
-  backends](#secrets-that-an-external-backend-no-longer-serves) also lists, was
-  not.
-- `kronik deployments list` answers, but every REASON reads `[withheld: secrets
-  could not be loaded]`.
-- Sending messages and running turns work, and so do `actors list`, `secret
-  list`, `secret backends`, `limits show`, `keys status`, `policy show`,
-  `snapshot list`, `integrity` and the health check. `kronik upgrade check` run
-  against the running node still passes.
-- `kronik secret backends` shows `false` in the INVENTORY COMPLETE column.
-- `kronik snapshot create`, `token create`, `fork create` and `replay` each took
-  about 7 s (7.0 to 7.1 s) and wrote between 560 and 660 `secret rebuild failed`
-  lines to the log. What makes them wait was not examined. Each of ten reads
-  that answered 503, one a second, wrote one such line, and a node that nobody
-  asked anything wrote one about every 8 s. The log never shows `secret
-  inventory certified`.
-- A restart changed nothing. Neither did the way the key was given (the
-  environment variable and a key file were both tried).
+- The node was healthy after 0.14 s, and the log showed `secret inventory
+  certified from=1 through=20 records=20`, with no `certification retry` and
+  no `secret rebuild failed` line. After a restart it was healthy after 0.07 s
+  and certified again.
+- `kronik history`, `actors inspect`, `grants list`, `dead-letters list`,
+  `token list`, `audit show`, `proposals list`, `foreign list`, `secret
+  history` and `deployments list` answered, with every reason shown.
+- `kronik snapshot create`, `token create` and `fork create` took 0.01 to
+  0.03 s.
 
-The error is the generic one. Its hint, "Check `kronik doctor`, the secret
-backend and access to retained versions", does not point at this cause: no
-external backend is involved.
+v0.4.x and v0.5 refused such a snapshot. For as long as retention kept one,
+those reads answered 503 `SECRET_UNAVAILABLE`, `deployments list` withheld
+every reason, and `snapshot create`, `token create`, `fork create` and `replay`
+waited about 7 s each. [The guide of
+v0.5.0](https://github.com/G-man3207/Kronik/blob/v0.5.0/docs/guides/operations.md#upgrading-from-v030-or-older)
+describes what was measured then and how retention ended it.
 
-**How it arises.** The views remove secret values from what they show, so the
-node certifies the inventory of the secret versions it retains before it answers
-a read that needs scrubbing. For that it reads every retained snapshot. A
-snapshot that v0.3.0 or older wrote has no `secret_versions` table, the version
-ledger (the snapshots in the v0.3.0 and v0.1.0 data lack it; those in the v0.4.0
-data and the ones the new binary wrote have it). The node cannot certify an
-inventory with such a snapshot in it, so it fails closed. `kronik --json
-snapshot list` shows which engine wrote each snapshot (`engine_version`).
-
-**What ends it.** The node certifies, and the reads answer 200 without a
-restart, as soon as retention has deleted the last snapshot that v0.3.0 or older
-wrote. Retention runs after each snapshot. It keeps the newest `snapshots_kept`
-(48 by default) and, when the log no longer starts at LSN 1, also the oldest
-snapshot that the log still continues from, because a replay of the log begins
-there; see [Snapshots and retention](#snapshots-and-retention). (This paragraph
-and the measurements below describe v0.4.x. From v0.5 retention also keeps the
-window's base, the newest snapshot from before the history window, and until
-one exists the oldest snapshot in its place: when that is a v0.3.0 snapshot,
-neither way below deletes it, and it goes when a newer snapshot has aged out of
-the history window, about one `history` of activity after the upgrade.) So the start of
-the log decides which of two cases a node is in. `kronik integrity` prints it as
-`Log first LSN` (`log_first_lsn` in `--json`), for example `Log first LSN 1` on
-the v0.3.0 and v0.1.0 data of the compatibility tests and `Log first LSN 57` on
-the compacted copy described below.
-
-*The log starts at LSN 1.* This is a young node, or one whose log is younger
-than `[retention] history`. Nothing is kept beyond the newest `snapshots_kept`,
-so the wait is 48 snapshots of activity, not 48 hours. A snapshot is taken only
-when something was applied since the last one: at most every `snapshot_interval`
-(60 minutes), at a shutdown, or on request. A node that changes every hour needs
-about 48 hours, one that changes once a day needs 48 days, and one that never
-changes does not get there.
-
-Two ways to end it earlier were run on copies of the v0.3.0 and v0.1.0 data.
-Both use only documented settings and commands. Neither is a recommendation, and
-both delete restore points.
-
-1. Keep one snapshot. Set, in `kronik.toml`,
-
-   ```toml
-   [retention]
-   snapshots_kept = 1
-   ```
-
-   restart the daemon, and run `kronik snapshot create --reason "..."` once.
-   After the restart the reads still answered 503. The create returned in 0.06 s
-   on the v0.3.0 data and in 0.4 s on the v0.1.0 data. Retention then deleted
-   every older snapshot, so that the copy held only the one just taken; the log
-   showed `secret inventory certified` (`from=1 through=24 records=24`,
-   `elapsed_ms=2` and `20`) 6 ms and 56 ms after the `snapshot taken` line, and
-   the first read after the command answered 200. Then put the setting back
-   (remove the two lines) and restart. While it is 1, every later snapshot, the
-   one at each shutdown included, deletes all but the newest. After that restart
-   the node certified at start and the reads answered 200.
-
-   Consequence: every older snapshot is gone, and with it every restore point
-   and every base for a fork, replay or proposal before the newest snapshot.
-   With `[ship]` on, snapshots that retention deletes locally are deleted from
-   the bucket too, as [the section on shipping](#shipping-to-object-storage)
-   says; that was not tried here. On the compatibility data, whose log starts at
-   LSN 1, `kronik fork create --at 22` still worked afterwards.
-
-2. Make 48 snapshots. A round was one `kronik send` to an actor (an `increment`
-   of the counter actor in the compatibility data, so that something had
-   changed) and one `kronik snapshot create --reason "..."`. 47 rounds were
-   followed by 503 on `history` and the 48th by 200. That snapshot made
-   retention delete the old one: the copy then held 48 snapshots, the oldest
-   from round 1, and the log showed `secret inventory certified from=1
-   through=165 records=165` (`elapsed_ms=39`). The 48 rounds took 352 s on the
-   v0.3.0 data with the build used for this section, and about 354 s on the
-   v0.3.0 and on the v0.1.0 data with the build before it, most of it the 7 s
-   that each `snapshot create` waited in this state.
-
-   Consequence: 48 more turns in the history of the actor you send to, 48
-   snapshots on disk (each a copy of the whole state, about 172 KiB here), and
-   whatever retention deletes beyond the newest 48, the old snapshot included.
-   Do not run it on data whose history must not change.
-
-*The log starts later.* This is a node whose log has been compacted, which with
-the default `[retention] history = "7d"` is any node that has served for longer
-than that. **Neither way above helps.** Both were run on a copy of a data
-directory that the published v0.3.0 binary had written and compacted itself,
-with small log segments and a very short history: `Log first LSN 57`, ten
-snapshots from v0.3.0. `kronik upgrade check` passed (23 root
-inputs, 23 turns) and the first start answered 503. With `snapshots_kept = 1`
-and one `snapshot create`, retention deleted every snapshot but two, the new one
-and the v0.3.0 snapshot at LSN 64, the oldest that the log continues from; the
-reads still answered 503, also after the restart that put the setting back.
-After 52 rounds of `kronik send` and `snapshot create` (48 are enough where the
-log starts at LSN 1) every read still answered 503: the copy held 49 snapshots,
-the newest 48 and the one at LSN 64, and the log still started at LSN 57. The 52
-rounds took 385 s and the log got 32,596 `secret rebuild failed` lines.
-
-What ends it there is the log itself: retention deletes the old snapshot when
-compaction has moved the start of the log past the newest snapshot that v0.3.0
-or older wrote, and 48 newer snapshots exist. Compaction deletes only closed
-segments that are older than `[retention] history` and covered by a newer
-snapshot, and the age is measured in logical time, so it needs new turns. On a
-node that keeps working that is about one retention window after the node
-stopped under v0.3.0 (7 days with the defaults); on a node that does nothing it
-does not happen. This follows from the retention rule above and from the code;
-no node was observed for a whole retention window. Waiting costs nothing beyond
-what retention deletes anyway.
+**When the node cannot certify.** The log stands in for the missing ledger only
+while it still holds the records in question. A node whose ledger was imported
+from v0.3.0 or older cannot certify its inventory once its log no longer starts
+at LSN 1 (`kronik integrity` prints `Log first LSN`), if a `secret-reveal`
+grant or a foreign actor's secret was ever configured on it: the records that
+showed which versions reached an actor are gone. Every read that scrubs then
+answers 503 `SECRET_UNAVAILABLE`, and every operator mutation that carries a
+reason is refused with it. Without such a grant the node certifies whatever the
+start of its log. This follows from the code; it was not measured.
 
 **What was not tried.** KMS key sources, sealed (privacy-mode) values, secrets
 linked to an external backend, `[ship]`, and a check that finds a behavior
-change (`ENGINE_UPGRADE_DIVERGED`). Waiting out a real retention window. A node
-that has run v0.3.0 for days with its default snapshots, and states larger than
-a few hundred KiB; every timing here comes from a debug build on small states.
-Other values of `snapshots_kept`, deleting snapshot directories by hand, v0.2.0
-(never published) and development builds.
+change (`ENGINE_UPGRADE_DIVERGED`). A data directory whose log was compacted
+before the upgrade, and states larger than a few hundred KiB; every timing here
+comes from small states. v0.2.0 (never published) and development builds.
 
 ## Foreign actors
 
@@ -2801,7 +2691,7 @@ operator meets:
 | `ENGINE_VERSION_MISMATCH` | A new binary started against data written by another engine, without a passing check | Run `kronik upgrade check --window 6h`, or start the recorded engine version. For data from v0.3.0 or older read [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older) first |
 | `UNAUTHENTICATED`, `SCOPE_MISSING`, `TOKEN_NOT_FOUND` | A bearer token is missing, lacks the scope, or was revoked | `kronik token list`, `kronik token create --name <name> --scopes <scope>,... --reason ...`, on the socket as root or a member of `kronik` |
 | `SECRET_NOT_FOUND` | An effect uses a secret that isn't set, or was deleted | `kronik secret set <name> --reason ...` |
-| `SECRET_UNAVAILABLE` | A read answered 503 while the secret inventory was needed, or an effect failed inside a turn because its secret could not be fetched | For a read after a restart: the provider no longer serves a version that Kronik recorded and holds no copy of, or a name with a `secret-reveal` grant whose provider does not answer, see [Secrets that an external backend no longer serves](#secrets-that-an-external-backend-no-longer-serves). For a read after an upgrade of data written by v0.3.0 or older: a snapshot from those versions is still retained, [a known defect](#upgrading-from-v030-or-older). Or the rebuild of the inventory takes longer than `[secrets] refresh` and the daemon logs that it did not install its certificate: raise `refresh` above the `elapsed_ms` of the `secret inventory certified` line ([`[secrets]`](#secrets)). For an effect: the backend did not answer in time or refused, see [A turn whose effect cannot get its secret](#a-turn-whose-effect-cannot-get-its-secret) |
+| `SECRET_UNAVAILABLE` | A read answered 503 while the secret inventory was needed, or an effect failed inside a turn because its secret could not be fetched | For a read after a restart: the provider no longer serves a version that Kronik recorded and holds no copy of, or a name with a `secret-reveal` grant whose provider does not answer, see [Secrets that an external backend no longer serves](#secrets-that-an-external-backend-no-longer-serves). For data written by v0.3.0 or older whose log no longer starts at LSN 1: see [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older). Or the rebuild of the inventory takes longer than `[secrets] refresh` and the daemon logs that it did not install its certificate: raise `refresh` above the `elapsed_ms` of the `secret inventory certified` line ([`[secrets]`](#secrets)). For an effect: the backend did not answer in time or refused, see [A turn whose effect cannot get its secret](#a-turn-whose-effect-cannot-get-its-secret) |
 | `SECRET_VERSION_GONE` | A turn needed a secret version that its provider no longer serves, for example the re-run of a `secret.reveal` after the version was destroyed | The turn is recorded as failed before the guest runs, and no other version's value is used, nor the version's scrub-only copy, which is for scrubbing only. See [the same section](#secrets-that-an-external-backend-no-longer-serves) |
 | `RUNSC_MISSING`, `KVM_UNAVAILABLE`, `RUNC_MISSING`, `FOREIGN_UNAVAILABLE` | Foreign actors can't run | `kronik doctor` names the cause; see [Foreign actors](#foreign-actors) |
 | `IMAGE_INVALID` | `kronik foreign add` got an image it can't verify or unpack | Check the reference; private images need a local layout |
