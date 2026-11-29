@@ -5,6 +5,11 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- The `kronik` crate's tests run their client commands with an empty
+  `KRONIK_CONFIG`. A command without one reads `/etc/kronik/kronik.toml`
+  when it exists, so on a machine with an installed node the M26 restore
+  test restored with that node's master key and failed with
+  `MASTER_KEY_MISMATCH` (#993).
 - The M25 acceptance test gives the `media` kind a 10-minute effect timeout:
   at the VPS sizes, a 1 GB fetch on two CPUs takes about the default 10 s,
   and the test failed on its speed, with v0.5.0 too, although the criterion
