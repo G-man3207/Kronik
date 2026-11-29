@@ -3560,9 +3560,19 @@ impl Node {
             runtime.cache.register(row.clone());
         }
         let reveal_names = secret_reveal_names(&records);
+        // The legacy log's records are the only evidence of which legacy
+        // versions reached an actor. A log that no longer starts at LSN 1 has
+        // lost some of them, unless a certification read them before: then
+        // the watermark covers every record before the first (#968).
+        let legacy_read = first == Some(1)
+            || first
+                .zip(watermark.as_ref())
+                .is_some_and(|(first, watermark)| {
+                    watermark.certified_through_lsn.saturating_add(1) >= first
+                });
         if !reveal_names.is_empty()
             && self.secret_format_floor().await? == Some(LEGACY_SECRET_VERSION_MAX)
-            && first != Some(1)
+            && !legacy_read
         {
             return Err(unavailable());
         }
