@@ -16,14 +16,16 @@
 # (scripts/build-examples-py-go.sh; M15).
 #
 # Usage: [M1_GUESTS=test|examples|ts|py|go] [KRONIK_BIN=path] scripts/acceptance-m1.sh [WORKDIR] [PORT] [N]
-# Defaults: /var/tmp/kronik-m1 (a real disk, not tmpfs), port 47812, N 10000,
-# KRONIK_BIN target/release/kronik.
+# Defaults: /var/tmp/kronik-m1 (a real disk, not tmpfs), port 17812, N 10000,
+# KRONIK_BIN target/release/kronik. The port is below the kernel's ephemeral
+# range: the kill -9 phases' clients retry while the daemon is down, and a
+# retry inside the range can be handed the port itself and hold it (#983).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 . scripts/lib.sh
 
 dir="${1:-/var/tmp/kronik-m1}"
-port="${2:-47812}"
+port="${2:-17812}"
 n="${3:-10000}"
 bin="${KRONIK_BIN:-target/release/kronik}"
 guests="${M1_GUESTS:-test}"

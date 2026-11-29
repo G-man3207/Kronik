@@ -288,6 +288,14 @@ release still parses; unknown keys are errors.
 | `admin_listen` | `"127.0.0.1:9464"` | With TLS: embedded `/ui/`, same-origin public `/v1`, `/metrics` and `/healthz`, using the gateway certificate. Plain loopback HTTP serves only metrics/health. A bind failure is fatal when OIDC is configured; otherwise the daemon warns and runs without this listener | `--admin-listen`, `KRONIK_ADMIN_LISTEN` |
 | `api_listen` | none (off) | The JSON API and MCP over TCP, where every request needs a bearer token (`kronik token`). Without TLS only a loopback address is accepted, so tokens never cross a network in the clear; with TLS the API uses the gateway's certificate. A remote CLI (CI, the [GitHub Action](https://github.com/G-man3207/Kronik/wiki/GitHub-Action)) reaches it with `--url https://<name>:<port>` or `KRONIK_URL`, and `KRONIK_TOKEN` | `--api-listen`, `KRONIK_API_LISTEN` |
 
+Keep each listener's port below the kernel's ephemeral range
+(`net.ipv4.ip_local_port_range`, 32768 to 60999 by default), as the
+defaults are. A client on the same host that reconnects while the daemon
+restarts, such as a reverse proxy, can be handed a port inside the range as
+its own source port, and connect to itself. The restarted daemon then fails
+with `Address in use` until that connection and its `TIME_WAIT` are gone,
+up to a minute later.
+
 ### [tls]
 
 | Key | Default | Meaning |
