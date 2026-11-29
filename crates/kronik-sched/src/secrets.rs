@@ -3483,8 +3483,12 @@ impl Node {
         for row in self.secret_rows(None).await? {
             required.insert((row.name.clone(), row.version), row);
         }
-        self.retained_snapshot_secrets(&mut required, &mut records)
-            .await?;
+        self.retained_snapshot_secrets(
+            floor == LEGACY_SECRET_VERSION_MAX,
+            &mut required,
+            &mut records,
+        )
+        .await?;
         // Modern values cannot enter state or snapshots without this durable ledger.
         // Legacy effect references supply missing-row evidence before any disclosure.
         let first = self
@@ -3818,8 +3822,11 @@ impl Node {
         Ok(())
     }
 
+    /// The ledger rows and config records of the retained snapshots.
+    /// `legacy`: the ledger was imported from a store older than v0.4.
     async fn retained_snapshot_secrets(
         &self,
+        legacy: bool,
         required: &mut BTreeMap<(String, u64), pb::SecretVersion>,
         records: &mut Vec<Record>,
     ) -> Result<(), ApiError> {
@@ -3856,18 +3863,24 @@ impl Node {
             let (rows, config) = self.env.blocking("secret-snapshot-inventory", move || -> Result<_, ApiError> {
                 let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| unavailable())?;
                 let modern: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='secret_versions')", [], |row| row.get(0)).map_err(|_| unavailable())?;
-                // A legacy snapshot can contain revealed bytes whose metadata has
-                // been lost. It cannot be certified by a current-only inventory.
-                if !modern { return Err(unavailable()); }
-                let mut statement = connection.prepare("SELECT record FROM secret_versions ORDER BY name, version").map_err(|_| unavailable())?;
-                let mut cursor = statement.query([]).map_err(|_| unavailable())?;
+                // A snapshot from before v0.4 has no ledger. It is the state
+                // after the log's records up to its LSN, so the references
+                // the log scan checks vouch for what it can hold, as they do
+                // for the legacy log, whose rule below also covers its config
+                // (ADR 0164). In a store that was never a legacy one, a
+                // snapshot without a ledger has lost it.
+                if !modern && !legacy { return Err(unavailable()); }
                 let mut rows = Vec::new();
-                while let Some(row) = cursor.next().map_err(|_| unavailable())? {
-                    if rows.len() >= MAX_INVENTORY_VALUES { return Err(unavailable()); }
-                    let bytes: Vec<u8> = row.get(0).map_err(|_| unavailable())?;
-                    let record = pb::SecretVersion::decode(bytes.as_slice()).map_err(|_| unavailable())?;
-                    Record::SecretVersion(record.clone()).validate().map_err(|_| unavailable())?;
-                    rows.push(record);
+                if modern {
+                    let mut statement = connection.prepare("SELECT record FROM secret_versions ORDER BY name, version").map_err(|_| unavailable())?;
+                    let mut cursor = statement.query([]).map_err(|_| unavailable())?;
+                    while let Some(row) = cursor.next().map_err(|_| unavailable())? {
+                        if rows.len() >= MAX_INVENTORY_VALUES { return Err(unavailable()); }
+                        let bytes: Vec<u8> = row.get(0).map_err(|_| unavailable())?;
+                        let record = pb::SecretVersion::decode(bytes.as_slice()).map_err(|_| unavailable())?;
+                        Record::SecretVersion(record.clone()).validate().map_err(|_| unavailable())?;
+                        rows.push(record);
+                    }
                 }
                 let mut statement = connection.prepare("SELECT kind, record FROM config_records ORDER BY lsn").map_err(|_| unavailable())?;
                 let mut cursor = statement.query([]).map_err(|_| unavailable())?;
