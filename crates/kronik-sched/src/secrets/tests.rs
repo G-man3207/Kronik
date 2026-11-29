@@ -2101,6 +2101,11 @@ async fn cancelled_fetch_retains_singleflight_until_old_generation_publication_f
                     published.get_or_insert(committed.lsn);
                 }
                 Record::SecretLink(link) if link.name == "token" && link.generation == 2 => {
+                    // A link withholds its reason (#964).
+                    assert_eq!(
+                        link.audit.as_ref().unwrap().reason,
+                        crate::scrub::WITHHELD
+                    );
                     relinked.get_or_insert(committed.lsn);
                 }
                 _ => {}
