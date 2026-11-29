@@ -979,6 +979,14 @@ struct FetchGrant {
     grant: Grant,
 }
 
+/// The headers `TurnFx::fetch` records, the secret values it sends and a
+/// failure found while resolving them.
+struct FetchHeaders {
+    headers: Vec<pb::HttpEffectHeader>,
+    wire_secrets: Vec<(String, Arc<Zeroizing<Vec<u8>>>)>,
+    failure: Option<(pb::EffectStatus, String)>,
+}
+
 pub(crate) struct TurnFx {
     node: Arc<Node>,
     spec: TurnSpec,
@@ -1391,105 +1399,18 @@ impl TurnFx {
             .unwrap_or_else(|| Delivery::default_for(&req.method));
         let unsafe_unrecorded =
             self.rerun() && delivery == Delivery::Unsafe && self.recorded_raw(ordinal).is_none();
-        let mut failure = None;
-        let mut headers: Vec<pb::HttpEffectHeader> = Vec::new();
-        let mut wire_secrets: Vec<(String, Arc<Zeroizing<Vec<u8>>>)> = Vec::new();
-        for (name, value) in &req.headers {
-            if name.eq_ignore_ascii_case("idempotency-key") {
-                continue;
-            }
-            let value = match value {
-                FetchHeader::Text(text) => pb::http_effect_header::Value::Text(text.clone()),
-                FetchHeader::Secret {
-                    name: secret,
-                    template,
-                } => {
-                    let recorded_ref = recorded_req
-                        .as_ref()
-                        .map(|request| saved_header_reference(request, headers.len(), name, secret))
-                        .transpose()?
-                        .flatten();
-                    let mut reference = match recorded_ref {
-                        Some(reference) => header_reference(reference, template),
-                        None => pb::SecretRef {
-                            name: secret.clone(),
-                            template: template.clone(),
-                            ..Default::default()
-                        },
-                    };
-                    if recorded_ref.is_some() && !reference.is_unresolved() {
-                        // Scrub-only bytes normalize an ALREADY recorded
-                        // identity; they NEVER enter wire_secrets or authorize
-                        // a fresh effect, resend, reveal, or fork.
-                        let cache = self
-                            .node
-                            .secret_cache()
-                            .ok_or(GateError::Prerequisite(ErrorCode::SecretUnavailable))?;
-                        let bytes = cache.scrub_reference(&reference).map_err(|error| {
-                            if error.code == ErrorCode::SecretUnavailable {
-                                GateError::Prerequisite(error.code)
-                            } else {
-                                GateError::Host(error.code.as_str().into())
-                            }
-                        })?;
-                        self.remember_secret(&reference, bytes);
-                    }
-                    if !reference.is_unresolved() {
-                        reference
-                            .resolved_version()
-                            .map_err(|error| GateError::Host(error.to_string()))?;
-                    } else if self
-                        .recorded_raw(ordinal)
-                        .is_some_and(|record| record.status == pb::EffectStatus::Ok as i32)
-                    {
-                        return Err(GateError::Host(
-                            "A successful recorded HTTP effect has an unresolved secret".into(),
-                        ));
-                    }
-                    if recorded_req.is_none() && !unsafe_unrecorded && failure.is_none() {
-                        if let Some(previous) =
-                            headers.iter().find_map(|header| match &header.value {
-                                Some(pb::http_effect_header::Value::Secret(previous))
-                                    if previous.name == *secret =>
-                                {
-                                    Some(previous)
-                                }
-                                _ => None,
-                            })
-                        {
-                            reference = header_reference(previous, template);
-                        } else {
-                            match self.new_secret_value(secret).await? {
-                                NewSecret::Found(value) => {
-                                    reference = secret_ref(value.meta, template.clone())?;
-                                    let bytes = Arc::new(Zeroizing::new(value.value));
-                                    self.remember_secret(&reference, bytes.clone());
-                                    wire_secrets.push((secret.clone(), bytes));
-                                }
-                                NewSecret::Missing => {
-                                    failure = Some((
-                                        pb::EffectStatus::Denied,
-                                        ErrorCode::SecretNotFound.as_str().to_owned(),
-                                    ))
-                                }
-                                // Recorded like a network error: nothing was sent.
-                                NewSecret::Unavailable => {
-                                    failure = Some((
-                                        pb::EffectStatus::Network,
-                                        ErrorCode::SecretUnavailable.as_str().to_owned(),
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                    pb::http_effect_header::Value::Secret(reference)
-                }
-            };
-            headers.push(pb::HttpEffectHeader {
-                name: name.clone(),
-                value: Some(value),
-            });
-        }
+        let FetchHeaders {
+            headers,
+            mut wire_secrets,
+            mut failure,
+        } = self
+            .fetch_headers(
+                ordinal,
+                &req.headers,
+                recorded_req.as_ref(),
+                unsafe_unrecorded,
+            )
+            .await?;
         // A body the turn may not use is a denied effect (M25 §7.2): its
         // request is recorded without the reference, which no record may
         // list as the turn's. Blob request bodies arrive with slice B7.
@@ -2109,6 +2030,120 @@ impl TurnFx {
             cap_target,
             grant,
         }))
+    }
+
+    /// The recorded form of each requested header and, for a new effect, the
+    /// current value of each secret it sends.
+    async fn fetch_headers(
+        &self,
+        ordinal: u32,
+        requested: &[(String, FetchHeader)],
+        recorded_req: Option<&pb::HttpEffectRequest>,
+        unsafe_unrecorded: bool,
+    ) -> Result<FetchHeaders, GateError> {
+        let mut failure = None;
+        let mut headers: Vec<pb::HttpEffectHeader> = Vec::new();
+        let mut wire_secrets: Vec<(String, Arc<Zeroizing<Vec<u8>>>)> = Vec::new();
+        for (name, value) in requested {
+            if name.eq_ignore_ascii_case("idempotency-key") {
+                continue;
+            }
+            let value = match value {
+                FetchHeader::Text(text) => pb::http_effect_header::Value::Text(text.clone()),
+                FetchHeader::Secret {
+                    name: secret,
+                    template,
+                } => {
+                    let recorded_ref = recorded_req
+                        .map(|request| saved_header_reference(request, headers.len(), name, secret))
+                        .transpose()?
+                        .flatten();
+                    let mut reference = match recorded_ref {
+                        Some(reference) => header_reference(reference, template),
+                        None => pb::SecretRef {
+                            name: secret.clone(),
+                            template: template.clone(),
+                            ..Default::default()
+                        },
+                    };
+                    if recorded_ref.is_some() && !reference.is_unresolved() {
+                        // Scrub-only bytes normalize an ALREADY recorded
+                        // identity; they NEVER enter wire_secrets or authorize
+                        // a fresh effect, resend, reveal, or fork.
+                        let cache = self
+                            .node
+                            .secret_cache()
+                            .ok_or(GateError::Prerequisite(ErrorCode::SecretUnavailable))?;
+                        let bytes = cache.scrub_reference(&reference).map_err(|error| {
+                            if error.code == ErrorCode::SecretUnavailable {
+                                GateError::Prerequisite(error.code)
+                            } else {
+                                GateError::Host(error.code.as_str().into())
+                            }
+                        })?;
+                        self.remember_secret(&reference, bytes);
+                    }
+                    if !reference.is_unresolved() {
+                        reference
+                            .resolved_version()
+                            .map_err(|error| GateError::Host(error.to_string()))?;
+                    } else if self
+                        .recorded_raw(ordinal)
+                        .is_some_and(|record| record.status == pb::EffectStatus::Ok as i32)
+                    {
+                        return Err(GateError::Host(
+                            "A successful recorded HTTP effect has an unresolved secret".into(),
+                        ));
+                    }
+                    if recorded_req.is_none() && !unsafe_unrecorded && failure.is_none() {
+                        if let Some(previous) =
+                            headers.iter().find_map(|header| match &header.value {
+                                Some(pb::http_effect_header::Value::Secret(previous))
+                                    if previous.name == *secret =>
+                                {
+                                    Some(previous)
+                                }
+                                _ => None,
+                            })
+                        {
+                            reference = header_reference(previous, template);
+                        } else {
+                            match self.new_secret_value(secret).await? {
+                                NewSecret::Found(value) => {
+                                    reference = secret_ref(value.meta, template.clone())?;
+                                    let bytes = Arc::new(Zeroizing::new(value.value));
+                                    self.remember_secret(&reference, bytes.clone());
+                                    wire_secrets.push((secret.clone(), bytes));
+                                }
+                                NewSecret::Missing => {
+                                    failure = Some((
+                                        pb::EffectStatus::Denied,
+                                        ErrorCode::SecretNotFound.as_str().to_owned(),
+                                    ))
+                                }
+                                // Recorded like a network error: nothing was sent.
+                                NewSecret::Unavailable => {
+                                    failure = Some((
+                                        pb::EffectStatus::Network,
+                                        ErrorCode::SecretUnavailable.as_str().to_owned(),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    pb::http_effect_header::Value::Secret(reference)
+                }
+            };
+            headers.push(pb::HttpEffectHeader {
+                name: name.clone(),
+                value: Some(value),
+            });
+        }
+        Ok(FetchHeaders {
+            headers,
+            wire_secrets,
+            failure,
+        })
     }
 
     /// A successful call's compensation, which a failed turn records and
