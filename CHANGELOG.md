@@ -4,7 +4,48 @@ All notable changes to Kronik are recorded here. The project is pre-alpha; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
-## Unreleased
+## v0.6.0 — 2026-11-29
+
+The "Visibility" release (M27 of the build brief; M28 shipped in v0.4.0):
+the admin web interface is accepted on a single node, and the release
+hardens privacy, erasure, forks, durability and performance. Log format v1
+gains no record kind; one record carries a value that v0.5.0 cannot read (a
+call whose answer an erasure tombstoned, ADR 0124). The actor WIT stays
+`kronik:actor@0.1.1`; API `/v1` gains no operation and three fields (`blobs`
+on `TurnSummary`, `TraceNode` and `TraceRoot`).
+
+- **The admin web interface (M27):** its acceptance runner passes every
+  check with the release binary: the interface calls only operations in the
+  OpenAPI document, a reviewer signs in with OIDC and approves a proposal
+  whose `Approval` carries the verified identity, the diff view withholds
+  personal data without `pii:read`, and the WCAG 2.2 AA checks pass. The
+  cluster status view shows a standalone node until the cluster track (M16)
+  exists. Mutations start as dry runs, survive a refresh, and keep the
+  session on a refusal that is not an authentication failure.
+- **Security:** Wasmtime 50.0.3 and `curve25519-dalek` 5.1.0 for their
+  advisories; the fetch gate refuses an explicit port and a cleartext secret
+  header beyond loopback (#269); `[privacy] subject_from` needs a trusted
+  proxy (ADR 0155); the turn API scrubs secrets from connection fields; a
+  turn's host-side buffers are bounded (ADR 0149).
+- **Privacy and erasure:** erasure through indexes instead of scans, also
+  of SQL rows that share a foreign key and of tables whose names need
+  quoting, and after a round trip through v0.5.0 (#1005); reseal of failed
+  connection frames; a fork seals with the provenance of what it writes and
+  waits for an erasure in flight.
+- **Forks, proposals and replay:** a fork's live allowlist sends only
+  `replay-safe` GETs; approvals and sampled promotes stay bound to what was
+  reviewed; a fork's replay finds a recorded secret header as a rerun does.
+- **Performance:** replay and apply reuse their prepared statements, so
+  isolated replay is 3 to 5 times faster (#611); recording a metric
+  allocates nothing (#273); the gateway matches routes outside its cache
+  lock (#272); the code cache drops code that no deployment names (#274).
+- **Durability and storage:** restore and the startup install of a
+  snapshot make their files durable before they replace anything; a restore
+  installs the newest snapshot the bucket's log reaches; a node that ships
+  snapshots after each `kronik secret set` (#979); retention's index work
+  takes the store lock only when due (ADR 0165).
+
+
 - A start that records an engine upgrade fills the subject indexes again
   before it runs a turn: `sql_subjects`, which names the SQL actors that
   hold a subject's rows, and the `subject` of queued timers and mailbox
@@ -98,10 +139,10 @@ until the v1.0 compatibility promise takes effect.
 - An `improve-codebase-architecture` agent skill scans the codebase for
   deepening opportunities and reports them as an HTML page.
 - Engine updated to Wasmtime 50.0.3 (RUSTSEC-2026-0566 through 0573 and
-  RUSTSEC-2026-0587), with the same features and configuration. The engine is
-  now `kronik-0.6.0-dev+wasmtime-50.0.3`; data written by an earlier engine
-  still needs a passing `kronik upgrade check` before the new daemon serves it
-  (ADR 0001). `url` moves to 2.5.9 (RUSTSEC-2026-0592).
+  RUSTSEC-2026-0587), with the same features and configuration; data written
+  by an earlier engine still needs a passing `kronik upgrade check` before
+  the new daemon serves it (ADR 0001). `url` moves to 2.5.9
+  (RUSTSEC-2026-0592).
 - A pre-commit hook runs formatting, the determinism hygiene and `cargo deny`.
   `npm ci` at the repository root installs the pinned Husky that points Git
   at it (ADR 0163). `git commit --no-verify` skips the hook. Hosted CI is
@@ -501,6 +542,20 @@ until the v1.0 compatibility promise takes effect.
   step fails. Before, a power loss right after a successful check could
   take the report, and the next start refused until the check ran again
   (#315).
+
+The engine is now `kronik-0.6.0+wasmtime-50.0.3` (was
+`kronik-0.5.0+wasmtime-50.0.1`). Data written by any earlier release needs a
+passing `kronik upgrade check` with this binary before the first start;
+without one the start stops with `ENGINE_VERSION_MISMATCH`, and a passing
+start appends one `engine.upgrade` record. The check refuses a
+`[privacy] subject_from` without `[gateway] trusted_proxies`, but it does
+not catch a fetch that the gate now denies (an explicit port, or a secret
+header over `http`, beyond loopback): look for those before upgrading.
+Going back to v0.5.0 needs its own check and works only until the log holds
+a call whose answer an erasure tombstoned: the operations guide's
+"Upgrading from v0.5.0" has the details, including the backup to take
+before the restart.
+
 
 ## v0.5.0 — 2026-11-15
 

@@ -11,8 +11,8 @@ reviewed as a behavior diff before it goes live.
 The runtime is one `kronik` binary. It runs actors: Wasm components with
 key-value state and their own SQLite database, written in TypeScript, Rust,
 Python or Go, or Linux programs from OCI images. The CLI, the JSON API and
-the MCP server are the interfaces. The embedded admin UI is partial and
-unreleased.
+the MCP server are the interfaces, and an embedded admin web interface where
+a reviewer signs in with OIDC to read a diff and approve it.
 
 [Website](https://www.kronik.se/) ·
 [Documentation](https://github.com/G-man3207/Kronik/wiki) ·
@@ -28,7 +28,7 @@ unreleased.
 On Linux (x86_64 or aarch64), the latest release:
 
 ```sh
-curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.5.0/install.sh | sh
+curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.6.0/install.sh | sh
 kronik doctor
 ```
 
@@ -69,18 +69,18 @@ builds an mdBook from `docs/`.
 
 ## Status
 
-The latest release is **v0.5.0** (15 November 2026,
-[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.5.0)):
-WebSocket and SSE connections, streaming bodies and blob storage, external
-secret backends, and the opt-in nonroot and microVM levels. Earlier attested
-releases are **v0.4.1** and **v0.4.0**. The historical **v0.3.0** and
+The latest release is **v0.6.0** (29 November 2026,
+[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.6.0)):
+the admin web interface, accepted on a single node, and fixes to privacy,
+erasure, forks, durability and performance. Earlier attested releases are
+**v0.5.0**, **v0.4.1** and **v0.4.0**. The historical **v0.3.0** and
 **v0.1.0** remain unsigned, and current consumers refuse their unsigned
-artifacts. `v0.5.0` ships static musl binaries for x86_64 and aarch64 with
+artifacts. `v0.6.0` ships static musl binaries for x86_64 and aarch64 with
 `install.sh`, checksums, CycloneDX SBOMs and two-build byte-equality
 evidence.
 
-`main` is the unreleased `0.6.0-dev` line. The [changelog](CHANGELOG.md)
-lists what changed since `v0.5.0`. As of `v0.5.0`, 140 of the 196 criteria
+`main` is the unreleased `0.7.0-dev` line. The [changelog](CHANGELOG.md)
+lists what changed since `v0.6.0`. As of `v0.6.0`, 140 of the 196 criteria
 in the [build brief](https://github.com/G-man3207/Kronik/wiki/Build-Brief)
 are implemented. The
 [compliance audit](https://github.com/G-man3207/Kronik/wiki/Compliance-audit)
@@ -88,14 +88,16 @@ maps each one, and the
 [project status](https://github.com/G-man3207/Kronik/wiki/Project-status)
 page tracks the milestones and the known gaps.
 
-Kronik is single-node. The cluster (M16–M19) is not implemented. The WASI
-0.3 remainder (M22), and the UI, fleet and hardening tracks (M27 and
-M29–M34), are partial or absent. Some checks ran against pinned emulators
-and disposable hosted runners, not production: ACME against Pebble, key and
-secret backends against emulators, blob shipping against directory buckets
-and a local S3 server, and the nonroot and microVM levels on GitHub-hosted
-Ubuntu 24.04 runners. There has been no independent external security
-review, production pilot or three-node soak.
+Kronik is single-node. The cluster (M16–M19) is not implemented, so the
+admin web interface (M27) shows a standalone node where its cluster view
+would be, and its browser acceptance runs by hand, not in a workflow. The
+WASI 0.3 remainder (M22) and the fleet and hardening tracks (M29–M34) are
+partial or absent. Some checks ran against pinned emulators and disposable
+hosted runners, not production: ACME against Pebble, key and secret backends
+against emulators, blob shipping against directory buckets and a local S3
+server, and the nonroot and microVM levels on GitHub-hosted Ubuntu 24.04
+runners. There has been no independent external security review, production
+pilot or three-node soak.
 
 ## Development
 
