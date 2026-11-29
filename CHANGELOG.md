@@ -5,6 +5,13 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- The operations guide and `kronik explain SECRET_UNAVAILABLE` say that a
+  read that removes secret values answers 503 `SECRET_UNAVAILABLE` while the
+  periodic rebuild of the secret inventory runs: every 70% to 90% of
+  `[secrets] refresh`, for the rebuild's `elapsed_ms`, also on a node without
+  secrets. v0.5.0 does the same. Retry such a read; a mutation waits for the
+  rebuild instead. The M24 load acceptance retries it now: one run failed its
+  room-history check on it (#990, #991).
 - `curve25519-dalek` moves to 5.1.0 (RUSTSEC-2026-0620, through
   `ed25519-dalek`). The advisory concerns the AVX-512 backend, which Kronik's
   builds never select: none enables the AVX-512 target features or sets
