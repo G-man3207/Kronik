@@ -13,11 +13,11 @@ use kronik_core::error::ErrorCode;
 use kronik_core::ids::{ActorRef, TurnId};
 use kronik_core::sync::lock;
 use kronik_effects::http::{
-    CompiledScrubber, ScrubError, fingerprint as legacy_http_fingerprint, fingerprint_v2,
+    CompiledScrubber, ScrubError, Target, fingerprint as legacy_http_fingerprint, fingerprint_v2,
     is_loopback, parse_request_url, prepared_version,
 };
 use kronik_effects::simulator::{EffectRequest, RecordedMatch, ReplayContext};
-use kronik_effects::{Config, Delivery, KindLimits};
+use kronik_effects::{Config, Delivery, Grant, KindLimits};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_runtime::{
@@ -971,6 +971,14 @@ enum NewSecret {
     Unavailable,
 }
 
+/// What `TurnFx::fetch` uses once its target is granted.
+struct FetchGrant {
+    foreign: bool,
+    kind: &'static str,
+    cap_target: String,
+    grant: Grant,
+}
+
 pub(crate) struct TurnFx {
     node: Arc<Node>,
     spec: TurnSpec,
@@ -1340,80 +1348,15 @@ impl TurnFx {
                 return Ok(FetchOutcome::Denied(error));
             }
         };
-        // foreign:// reaches a foreign actor (docs/design/m7-foreign.md §8):
-        // the same pipeline as http.fetch with its own kind, capability and
-        // transport.
-        let foreign = target.scheme == "foreign";
-        let kind = if foreign {
-            "foreign.http"
-        } else {
-            "http.fetch"
+        let FetchGrant {
+            foreign,
+            kind,
+            cap_target,
+            grant,
+        } = match self.authorize_fetch(ordinal, &target, &req.headers)? {
+            Ok(granted) => granted,
+            Err(error) => return Ok(FetchOutcome::Denied(error)),
         };
-        let cap_target = if foreign {
-            format!("foreign:{}", target.host)
-        } else {
-            format!("http:{}", target.host)
-        };
-        let grant = if foreign {
-            self.spec.config.grant(self.kind(), &cap_target).cloned()
-        } else {
-            self.spec
-                .config
-                .http_grant(self.kind(), &target.host)
-                .cloned()
-        };
-        let Some(grant) = grant else {
-            let named = if foreign {
-                cap_target.clone()
-            } else {
-                format!(
-                    "http:{}",
-                    kronik_effects::config::http_capability_host(&target.host)
-                )
-            };
-            let e = not_granted(&named);
-            let withheld = if foreign {
-                "foreign:[withheld]"
-            } else {
-                "http:[withheld]"
-            };
-            self.note(self.denied(ordinal, kind, withheld.into(), e.clone()))?;
-            return Ok(FetchOutcome::Denied(e));
-        };
-        if foreign && self.spec.config.foreign(&target.host).is_none() {
-            let e = ErrorCode::ForeignNotFound.as_str().to_owned();
-            self.note(self.denied(ordinal, kind, "foreign:[withheld]".into(), e.clone()))?;
-            return Ok(FetchOutcome::Denied(e));
-        }
-        // #269: the capability names only the host, so the gate refuses
-        // what it cannot express: an explicit port, and a secret header
-        // over cleartext http, loopback excepted.
-        if !foreign
-            && let Some(error) = scheme_or_port_refusal(
-                &target.scheme,
-                &target.host,
-                target.port,
-                req.headers
-                    .iter()
-                    .any(|(_, value)| matches!(value, FetchHeader::Secret { .. })),
-            )
-        {
-            self.note(self.denied(ordinal, kind, cap_target.clone(), error.clone()))?;
-            return Ok(FetchOutcome::Denied(error));
-        }
-        for (header, value) in &req.headers {
-            if header.eq_ignore_ascii_case("idempotency-key") {
-                continue;
-            }
-            if let FetchHeader::Secret { name, .. } = value {
-                let cap = format!("secret:{name}");
-                if self.spec.config.grant(self.kind(), &cap).is_none() {
-                    let error = not_granted(&cap);
-                    self.note(self.denied(ordinal, kind, cap, error.clone()))?;
-                    return Ok(FetchOutcome::Denied(error));
-                }
-            }
-        }
         // Legacy missing-secret denials had no request, and never went on the wire.
         if let Some(record) = self.recorded_raw(ordinal)
             && record.kind == kind
@@ -2076,6 +2019,96 @@ impl TurnFx {
         };
         self.record(rec).await?;
         Ok(outcome)
+    }
+
+    /// The capability checks of `fetch` for a parsed target. `Ok(Err(error))`:
+    /// the effect was denied and noted, and `fetch` answers `Denied(error)`.
+    fn authorize_fetch(
+        &self,
+        ordinal: u32,
+        target: &Target,
+        requested: &[(String, FetchHeader)],
+    ) -> Result<Result<FetchGrant, String>, GateError> {
+        // foreign:// reaches a foreign actor (docs/design/m7-foreign.md §8):
+        // the same pipeline as http.fetch with its own kind, capability and
+        // transport.
+        let foreign = target.scheme == "foreign";
+        let kind = if foreign {
+            "foreign.http"
+        } else {
+            "http.fetch"
+        };
+        let cap_target = if foreign {
+            format!("foreign:{}", target.host)
+        } else {
+            format!("http:{}", target.host)
+        };
+        let grant = if foreign {
+            self.spec.config.grant(self.kind(), &cap_target).cloned()
+        } else {
+            self.spec
+                .config
+                .http_grant(self.kind(), &target.host)
+                .cloned()
+        };
+        let Some(grant) = grant else {
+            let named = if foreign {
+                cap_target.clone()
+            } else {
+                format!(
+                    "http:{}",
+                    kronik_effects::config::http_capability_host(&target.host)
+                )
+            };
+            let e = not_granted(&named);
+            let withheld = if foreign {
+                "foreign:[withheld]"
+            } else {
+                "http:[withheld]"
+            };
+            self.note(self.denied(ordinal, kind, withheld.into(), e.clone()))?;
+            return Ok(Err(e));
+        };
+        if foreign && self.spec.config.foreign(&target.host).is_none() {
+            let e = ErrorCode::ForeignNotFound.as_str().to_owned();
+            self.note(self.denied(ordinal, kind, "foreign:[withheld]".into(), e.clone()))?;
+            return Ok(Err(e));
+        }
+        // #269: the capability names only the host, so the gate refuses
+        // what it cannot express: an explicit port, and a secret header
+        // over cleartext http, loopback excepted.
+        if !foreign
+            && let Some(error) = scheme_or_port_refusal(
+                &target.scheme,
+                &target.host,
+                target.port,
+                requested
+                    .iter()
+                    .any(|(_, value)| matches!(value, FetchHeader::Secret { .. })),
+            )
+        {
+            self.note(self.denied(ordinal, kind, cap_target.clone(), error.clone()))?;
+            return Ok(Err(error));
+        }
+        for (header, value) in requested {
+            if header.eq_ignore_ascii_case("idempotency-key") {
+                continue;
+            }
+            if let FetchHeader::Secret { name, .. } = value {
+                let cap = format!("secret:{name}");
+                if self.spec.config.grant(self.kind(), &cap).is_none() {
+                    let error = not_granted(&cap);
+                    self.note(self.denied(ordinal, kind, cap, error.clone()))?;
+                    return Ok(Err(error));
+                }
+            }
+        }
+        Ok(Ok(FetchGrant {
+            foreign,
+            kind,
+            cap_target,
+            grant,
+        }))
     }
 
     /// A successful call's compensation, which a failed turn records and
