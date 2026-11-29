@@ -290,6 +290,17 @@ Idempotency-Key: fixture-retry-1
 Content-Length: 0
 ```
 
+## HTTP_PORT_REFUSED
+
+A fixture actor fetches a URL with an explicit port, such as
+`https://api.example.com:8443/rates`. A capability names a host and never a
+port, so no grant covers another port of that host. Fetch the default port, or
+give the service on the other port a host name of its own and grant that name.
+
+```sh
+kronik grant fetcher http:rates.example.com --reason "allow the fixture rates service by its own name"
+```
+
 ## IDEMPOTENCY_IN_FLIGHT
 
 Repeat a fixture idempotency key while its original turn remains in flight.
@@ -751,6 +762,17 @@ create a new source.
 
 ```sh
 kronik --socket /owned/fixture/api.sock secret backends
+```
+
+## SECRET_CLEARTEXT_REFUSED
+
+A fixture actor sends a secret header (`{{secret:NAME}}`) to a cleartext
+`http://` URL beyond loopback. Change the actor to call the service's `https`
+URL and propose that version, so that it is verified against recorded traffic
+before it replaces the running one. A loopback sidecar may keep `http`.
+
+```sh
+kronik propose fixture-https.wasm --window 1h --reason "send the fixture API key over https only"
 ```
 
 ## SECRET_EXTERNAL
