@@ -710,8 +710,8 @@ at most 2.9 MiB.
 The Definition of done asks for a crash test of 1 000 `kill -9` cycles and
 for DST over 10 000 seeds plus a long run of at least 1 000 000 steps,
 all without violations. `.github/workflows/nightly.yml` is started by hand
-and runs these checks, the retention crash test and the runbook drills with
-the commands below. It does not run on a schedule.
+and runs these checks, the retention crash test, the runbook drills and the
+acceptance scripts at the end of the list with the commands below. It does not run on a schedule.
 
 ### Method
 
@@ -787,6 +787,15 @@ the commands below. It does not run on a schedule.
   writes `WORKDIR/proof.json`, which the job keeps as an artifact. The file
   target proves the format flow, not off-host availability, cross-node
   revocation or cluster node loss; the proof records those limits.
+- **ACME against Pebble:** the `acme-pebble` job runs
+  `scripts/e2e-acme-pebble.sh target/release/kronik` with
+  `KRONIK_PEBBLE_CACHE` in the runner's temporary directory. The gateway
+  gets a certificate from Pebble by TLS-ALPN-01 and `*.preview.kronik.test`
+  by DNS-01 through the hook, which must not see `KRONIK_MASTER_KEY`, and
+  after a restart it serves both from its cache without a new order
+  ([ADR 0009](adr/0009-acme-instant-acme.md),
+  [ADR 0026](adr/0026-dns01-exec-hook.md)). Pebble is a test CA: this is
+  not a run against a public certificate authority.
 
 ### Results (development machine, 2026-10-25)
 
