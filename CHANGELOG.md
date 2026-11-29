@@ -5,6 +5,13 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- A fork's replay finds the recorded version of a secret header by the same
+  rule as a rerun on the node: the header at the same position for the oldest
+  recordings, otherwise any recorded header with that secret. A recording that
+  holds one secret in two headers at different versions is refused as
+  ambiguous. Before, a fork took the first header with exactly the same name,
+  so it could use another version than a rerun, or treat a secret sent under a
+  renamed header as never recorded (#883).
 - A node whose secrets were imported from v0.3.0 or older, with a
   `secret-reveal` grant or a foreign actor's secret, keeps certifying its
   secret inventory after retention compacts its log, when a certification had
