@@ -83,7 +83,6 @@ CREATE TABLE IF NOT EXISTS approvals (
 CREATE INDEX IF NOT EXISTS approvals_proposal ON approvals (proposal_id);
 CREATE TABLE IF NOT EXISTS trees (
   root TEXT NOT NULL, lsn INTEGER NOT NULL, PRIMARY KEY (root, lsn)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS trees_lsn ON trees (lsn);
 CREATE TABLE IF NOT EXISTS segments (
   start INTEGER PRIMARY KEY, last_lsn INTEGER NOT NULL, last_time_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS erasures (
@@ -330,7 +329,8 @@ fn rerun_unavailable_key(branch: &str, execution_id: &str) -> String {
 
 /// Deletes [`StateDb::compact`] runs under the store lock, and the probes
 /// that decide whether the hourly pass must run them. Tests explain these,
-/// so a scan cannot return unnoticed (#162, #196).
+/// so a scan cannot return unnoticed (#162, #196). The `trees` delete is the
+/// exception: it scans, and runs only when a segment went (#981).
 const COMPACT_TREES: &str = "DELETE FROM trees WHERE lsn < ?1";
 const COMPACT_INGRESS: &str = "DELETE FROM ingress_keys WHERE logical_time_ms < ?1";
 const COMPACT_DELIVERIES: &str = "DELETE FROM deliveries WHERE lsn < ?1";
@@ -354,6 +354,10 @@ impl StateDb {
             "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; PRAGMA secure_delete = ON;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        // Development builds after v0.5.0 indexed `trees` by LSN (#162). The
+        // index was as large as the table, so every snapshot copied it, and
+        // retention's delete was no faster with it; no release had it (#981).
+        conn.execute_batch("DROP INDEX IF EXISTS trees_lsn;")?;
         conn.execute_batch(blobs::SCHEMA)?;
         blobs::migrate(&conn)?;
         // M8: `kv.sealed` says whether `value` is an encoded `Sealed`
@@ -628,10 +632,6 @@ impl StateDb {
                  DROP TABLE trees_stage;",
             )?;
         }
-        // A rebuild of `trees` drops `trees_lsn`. Retention's delete by LSN
-        // needs it (#162).
-        self.conn
-            .execute_batch("CREATE INDEX IF NOT EXISTS trees_lsn ON trees (lsn);")?;
         let _ = self.conn.cache_flush();
         self.restore_journal()?;
         crate::snapshot::remove_bulk_marker(std::path::Path::new(&path))
@@ -1551,7 +1551,13 @@ impl StateDb {
     /// `first_lsn` (their segments are gone), ingress keys older than
     /// `ingress_before_ms`, and saved call outcomes below the history floor.
     /// A delivery an open turn began before stays, so a re-run can still
-    /// find the saved answer (ADR 0120, ADR 0157). The deletes search (#162, #196).
+    /// find the saved answer (ADR 0120, ADR 0157). The deletes search (#162, #196),
+    /// except the one of `trees`, which runs only when a `segments` row goes.
+    /// `trees` is ordered by its random root, so a time range is scattered
+    /// over the whole table either way; an index on its LSN was as large as
+    /// the table and made the delete no faster (#981). A row a crash leaves
+    /// below `first_lsn` goes with the next segment and meanwhile joins no
+    /// `turn_index` row, so `tree` does not return it.
     pub fn compact(&mut self, first_lsn: Lsn, ingress_before_ms: u64) -> Result<(), StoreError> {
         let deliveries_before = self.delivery_delete_before(first_lsn)?;
         let tx = self.conn.savepoint()?;
@@ -1559,16 +1565,18 @@ impl StateDb {
             "DELETE FROM turn_index WHERE lsn < ?1",
             params![i(first_lsn)],
         )?;
-        tx.execute(COMPACT_TREES, params![i(first_lsn)])?;
+        let segments_went = tx.execute(
+            "DELETE FROM segments WHERE last_lsn < ?1",
+            params![i(first_lsn)],
+        )? > 0;
+        if segments_went {
+            tx.execute(COMPACT_TREES, params![i(first_lsn)])?;
+        }
         // M24: closed connections whose close is below the retention base
         // (ADR 0114, amended); turns never read them, so this changes no
         // turn's outcome, and the live `connections` stay.
         tx.execute(
             "DELETE FROM connection_history WHERE closed_lsn < ?1",
-            params![i(first_lsn)],
-        )?;
-        tx.execute(
-            "DELETE FROM segments WHERE last_lsn < ?1",
             params![i(first_lsn)],
         )?;
         tx.execute(COMPACT_INGRESS, params![i(ingress_before_ms)])?;
@@ -4764,13 +4772,12 @@ mod tests {
         crate::assert_search(&db.conn, super::TIMER_SUBJECT_PROBE, "user:1");
         crate::assert_search(&db.conn, super::MAILBOX_SUBJECT_PROBE, "user:1");
     }
-    /// Issue #162: the retention deletes search, and they delete only the
-    /// rows below the bound.
+    /// Issue #162: the retention deletes search (except the one of `trees`,
+    /// #981), and they delete only the rows below the bound.
     #[test]
     fn compaction_range_deletes_search_and_keep_newer_rows() {
         let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
         for sql in [
-            super::COMPACT_TREES,
             super::COMPACT_INGRESS,
             super::COMPACT_DELIVERIES,
             super::INGRESS_BEFORE,
@@ -4782,6 +4789,7 @@ mod tests {
         db.conn
             .execute_batch(
                 "INSERT INTO trees (root, lsn) VALUES ('a', 1), ('a', 5), ('b', 9);
+                 INSERT INTO segments (start, last_lsn, last_time_ms) VALUES (1, 4, 0);
                  INSERT INTO ingress_keys
                    (kind, key, idem_key, request_hash, lsn, logical_time_ms, outcome)
                  VALUES ('counter', 'a', 'old', x'', 1, 10, x''),
@@ -4822,6 +4830,41 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(kept, ["new".to_owned()]);
+    }
+
+    /// Issue #981: the `trees` delete scans, so a compaction runs it only when
+    /// a `segments` row goes: not for an expired ingress key alone, and once
+    /// a segment went, also after a crash left its rows (the row stays until
+    /// a compaction commits).
+    #[test]
+    fn compaction_deletes_trees_only_when_a_segment_went() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO trees (root, lsn) VALUES ('a', 1), ('a', 5), ('b', 9);
+                 INSERT INTO segments (start, last_lsn, last_time_ms) VALUES (5, 9, 0);",
+            )
+            .unwrap();
+        let lsns = |db: &StateDb| -> Vec<i64> {
+            db.conn
+                .prepare("SELECT lsn FROM trees ORDER BY lsn")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        db.compact(5, 0).unwrap();
+        assert_eq!(lsns(&db), [1, 5, 9], "no segment went");
+        db.conn
+            .execute(
+                "INSERT INTO segments (start, last_lsn, last_time_ms) VALUES (1, 4, 0)",
+                [],
+            )
+            .unwrap();
+        db.compact(5, 0).unwrap();
+        assert_eq!(lsns(&db), [5, 9]);
+        assert_eq!(db.segments().unwrap(), [(5, 9, 0)]);
     }
 
     /// Issue #196: deliveries below the floor go, except one an open turn
@@ -4904,7 +4947,8 @@ mod tests {
         }
     }
 
-    /// An existing database gains the compaction indexes on open.
+    /// An existing database gains the compaction indexes on open, and loses
+    /// the `trees_lsn` a development build created (#981).
     #[test]
     fn open_adds_compaction_indexes() {
         let dir = tempfile::tempdir().unwrap();
@@ -4912,39 +4956,24 @@ mod tests {
         {
             let db = StateDb::open(Connection::open(&path).unwrap()).unwrap();
             db.conn
-                .execute_batch("DROP INDEX trees_lsn; DROP INDEX ingress_keys_time;")
+                .execute_batch(
+                    "CREATE INDEX trees_lsn ON trees (lsn); DROP INDEX ingress_keys_time;",
+                )
                 .unwrap();
         }
         let db = StateDb::open(Connection::open(&path).unwrap()).unwrap();
-        for sql in [
-            super::COMPACT_TREES,
-            super::COMPACT_INGRESS,
-            super::INGRESS_BEFORE,
-        ] {
+        for sql in [super::COMPACT_INGRESS, super::INGRESS_BEFORE] {
             crate::assert_search(&db.conn, sql, 1);
         }
-    }
-
-    /// Replacing `trees` during catch-up drops `trees_lsn`; the index is
-    /// created again before the applier resumes.
-    #[test]
-    fn bulk_replay_rebuild_keeps_the_trees_lsn_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut db = StateDb::open(Connection::open(dir.path().join("state.db")).unwrap()).unwrap();
-        db.begin_bulk_replay().unwrap();
-        let records = [
-            committed(1, begin("e1", "r1", http_input())),
-            committed(2, turn("e1", "r1", http_input())),
-        ];
-        let rows = CatchupRows::of(&records, 0).unwrap().expect("simple http");
-        db.apply_rows(rows).unwrap();
-        db.end_bulk_replay().unwrap();
-        let n: i64 = db
+        let trees_lsn: i64 = db
             .conn
-            .query_row("SELECT count(*) FROM trees", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'trees_lsn'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(n, 1, "the rebuild had a row to copy");
-        crate::assert_search(&db.conn, super::COMPACT_TREES, 1);
+        assert_eq!(trees_lsn, 0);
     }
 
     fn timer_fire(id: u64, due: u64) -> Option<pb::Input> {
