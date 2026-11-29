@@ -1331,7 +1331,8 @@ fn a_crash_rerun_with_a_different_send_now_frame_traps_and_is_not_written_again(
             "{diverge}: the frame was written again: {results:?}"
         );
         assert_eq!(send_now_request(&results[0]).data, b"tok 0".to_vec());
-        assert!(
+        // The log has the TurnRecord before the applier has applied it (#985).
+        p.until("the re-run's open turn to close", || {
             !p.node
                 .store()
                 .db()
@@ -1339,7 +1340,7 @@ fn a_crash_rerun_with_a_different_send_now_frame_traps_and_is_not_written_again(
                 .unwrap()
                 .iter()
                 .any(|row| row.execution_id == execution_id)
-        );
+        });
         // The crashed client is gone with that process. This hub does not
         // hold the connection, so a re-run has no client to write a frame to.
         assert!(
