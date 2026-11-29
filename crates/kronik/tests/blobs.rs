@@ -229,12 +229,14 @@ fn objects_named(data: &Path, id: &str) -> Vec<PathBuf> {
     out
 }
 
-/// `kronik` with `args`, without the settings the environment could add.
+/// `kronik` with `args`, without the settings the environment could add:
+/// an empty `KRONIK_CONFIG`, not an installed node's
+/// `/etc/kronik/kronik.toml` and its master key (#993).
 fn kronik(args: &[&str]) -> Output {
     Command::new(kronik_bin())
         .args(args)
         .env_remove("KRONIK_TOKEN")
-        .env_remove("KRONIK_CONFIG")
+        .env("KRONIK_CONFIG", "/dev/null")
         .env_remove("KRONIK_DATA_DIR")
         .env_remove("KRONIK_MASTER_KEY_FILE")
         .stdin(Stdio::null())

@@ -40,12 +40,15 @@ pub const SETTINGS_ENV: [&str; 14] = [
 ];
 
 /// `kronik` without the developer's settings, with no disk reserve (the
-/// tests' file system may have less than the reserve) and stdin null.
+/// tests' file system may have less than the reserve) and stdin null. An
+/// empty `KRONIK_CONFIG`, because a command without one reads an installed
+/// node's `/etc/kronik/kronik.toml` (#993); `--config` still wins.
 pub fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kronik"));
     for var in SETTINGS_ENV {
         command.env_remove(var);
     }
+    command.env("KRONIK_CONFIG", "/dev/null");
     command.env("KRONIK_DISK_RESERVE", "0B");
     command.stdin(Stdio::null());
     command
