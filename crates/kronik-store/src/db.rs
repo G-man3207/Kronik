@@ -2261,132 +2261,150 @@ fn apply_turn(
     }
 
     if committed {
-        let mut set = tx.prepare_cached(
-            "INSERT INTO kv (kind, key, k, value, subject, lsn, sealed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-             ON CONFLICT (kind, key, k) DO UPDATE SET value = excluded.value, \
-             subject = excluded.subject, lsn = excluded.lsn, sealed = excluded.sealed",
-        )?;
-        let mut del =
-            tx.prepare_cached("DELETE FROM kv WHERE kind = ?1 AND key = ?2 AND k = ?3")?;
-        for w in &t.writes {
-            if w.op == pb::StateOp::Set as i32 {
-                let v = w
-                    .value
-                    .as_ref()
-                    .ok_or_else(|| corrupt("state write without value"))?;
-                let (bytes, sealed) = match &v.value {
-                    Some(pb::sealable::Value::Plain(b)) => (b.clone(), false),
-                    Some(pb::sealable::Value::Sealed(s)) => (s.encode_to_vec(), true),
-                    None => return Err(corrupt("state write with empty value")),
-                };
-                set.execute(params![kind, key, w.key, bytes, v.subject, lsn, sealed])?;
-            } else {
-                del.execute(params![kind, key, w.key])?;
-            }
-        }
-        let parent_key = t
-            .causal_key
-            .as_ref()
-            .ok_or_else(|| corrupt("turn record without causal key"))?;
-        let sender = kronik_core::ids::ActorRef::from_pb(actor);
-        for m in &t.messages {
-            let input = message_input(pb::MessageSource::Actor, actor, m, t.logical_time_ms, "");
-            let causal = kronik_core::causal::child(parent_key, &sender, m.ordinal);
-            mailbox_insert(tx, m, lsn, &input, &causal)?;
-        }
-        let mut schedule = tx.prepare_cached(
-            "INSERT OR REPLACE INTO timers \
-             (kind, key, timer_id, due_ms, msg, causal, lsn, subject) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        let mut cancel =
-            tx.prepare_cached("DELETE FROM timers WHERE kind = ?1 AND key = ?2 AND timer_id = ?3")?;
-        for op in &t.timers {
-            if op.kind == pb::TimerOpKind::Schedule as i32 {
-                let msg = op
-                    .msg
-                    .as_ref()
-                    .ok_or_else(|| corrupt("timer without message"))?;
-                let causal = kronik_core::causal::child(parent_key, &sender, op.ordinal);
-                schedule.execute(params![
-                    kind,
-                    key,
-                    op.timer_id as i64,
-                    i(op.due_ms),
-                    msg.encode_to_vec(),
-                    causal.encode_to_vec(),
-                    lsn,
-                    message_subject(msg)
-                ])?;
-                blobs::pin_timer(tx, kind, key, op.timer_id as i64, msg, lsn)?;
-            } else {
-                cancel.execute(params![kind, key, op.timer_id as i64])?;
-                blobs::unpin_timer(tx, kind, key, op.timer_id as i64, lsn)?;
-            }
-        }
+        apply_committed_turn(tx, lsn, kind, key, actor, t)?;
     } else {
-        // A failed turn: every call whose callee committed becomes an orphan
-        // until its compensation succeeds, and that compensation is
-        // delivered. A call that timed out (#30) is such a call once its
-        // callee's turn commits, which the callee may do before this record
-        // or after it: before, it is decided here from `deliveries`; after,
-        // the call waits in `timed_out_calls`, its compensation held in the
-        // mailbox, until the callee's turn is applied
-        // ([`resolve_timed_out_call`]).
-        let parent_key = t
-            .causal_key
-            .as_ref()
-            .ok_or_else(|| corrupt("turn record without causal key"))?;
-        let caller = kronik_core::ids::ActorRef::from_pb(actor);
-        // The compensations of timed-out calls whose callee's turn failed:
-        // nothing changed, so there is nothing to compensate.
-        let mut dropped = std::collections::BTreeSet::new();
-        for e in &t.effects {
-            let timed_out = e.timed_out_call();
-            if !timed_out && !e.successful_call() {
-                continue;
-            }
-            // Routing never reads user data: the callee is the plain target
-            // (`actor:<kind>/<key>`) and the call's message id derives from
-            // the causal key. The payloads may be sealed (privacy mode) or
-            // unreadable; the callee's turn id is then unknown.
-            let Some(to) = e
-                .target
-                .strip_prefix("actor:")
-                .and_then(|t| kronik_core::ids::ActorRef::parse(t).ok())
-            else {
-                // Not a call this node can route; nothing to compensate.
-                continue;
+        apply_failed_turn(tx, lsn, kind, key, actor, t)?;
+    }
+
+    apply_turn_input(tx, lsn, kind, key, t, outcome, committed)?;
+    if !skip_open {
+        tx.prepare_cached("DELETE FROM open_turns WHERE execution_id = ?1")?
+            .execute([&t.execution_id])?;
+        tx.prepare_cached("DELETE FROM open_effects WHERE execution_id = ?1")?
+            .execute([&t.execution_id])?;
+    }
+    Ok(())
+}
+
+/// The rows a committed turn writes: its state writes, its messages and
+/// its timer operations.
+fn apply_committed_turn(
+    tx: &Connection,
+    lsn: i64,
+    kind: &str,
+    key: &str,
+    actor: &pb::ActorRef,
+    t: &pb::TurnRecord,
+) -> Result<(), StoreError> {
+    let mut set = tx.prepare_cached(
+        "INSERT INTO kv (kind, key, k, value, subject, lsn, sealed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT (kind, key, k) DO UPDATE SET value = excluded.value, \
+         subject = excluded.subject, lsn = excluded.lsn, sealed = excluded.sealed",
+    )?;
+    let mut del = tx.prepare_cached("DELETE FROM kv WHERE kind = ?1 AND key = ?2 AND k = ?3")?;
+    for w in &t.writes {
+        if w.op == pb::StateOp::Set as i32 {
+            let v = w
+                .value
+                .as_ref()
+                .ok_or_else(|| corrupt("state write without value"))?;
+            let (bytes, sealed) = match &v.value {
+                Some(pb::sealable::Value::Plain(b)) => (b.clone(), false),
+                Some(pb::sealable::Value::Sealed(s)) => (s.encode_to_vec(), true),
+                None => return Err(corrupt("state write with empty value")),
             };
-            let call_message_id = kronik_core::causal::message_id(parent_key, e.ordinal);
-            let compensation = t
-                .compensations
-                .iter()
-                .find(|m| m.ordinal == e.ordinal)
-                .map(|m| m.message_id.clone());
-            let callee_turn = if timed_out {
-                match call_committed(tx, &call_message_id)? {
-                    // Decided now: an orphan; its compensation is delivered by
-                    // whoever wrote this record (`released_lsn`).
-                    Some(true) => {
-                        if compensation.is_some() {
-                            timed_out_call_insert(
-                                tx,
-                                &call_message_id,
-                                kind,
-                                key,
-                                lsn,
-                                compensation.as_deref(),
-                                Some(lsn),
-                            )?;
-                        }
-                        String::new()
-                    }
-                    Some(false) => {
-                        dropped.insert(e.ordinal);
-                        continue;
-                    }
-                    None => {
+            set.execute(params![kind, key, w.key, bytes, v.subject, lsn, sealed])?;
+        } else {
+            del.execute(params![kind, key, w.key])?;
+        }
+    }
+    let parent_key = t
+        .causal_key
+        .as_ref()
+        .ok_or_else(|| corrupt("turn record without causal key"))?;
+    let sender = kronik_core::ids::ActorRef::from_pb(actor);
+    for m in &t.messages {
+        let input = message_input(pb::MessageSource::Actor, actor, m, t.logical_time_ms, "");
+        let causal = kronik_core::causal::child(parent_key, &sender, m.ordinal);
+        mailbox_insert(tx, m, lsn, &input, &causal)?;
+    }
+    let mut schedule = tx.prepare_cached(
+        "INSERT OR REPLACE INTO timers \
+         (kind, key, timer_id, due_ms, msg, causal, lsn, subject) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    let mut cancel =
+        tx.prepare_cached("DELETE FROM timers WHERE kind = ?1 AND key = ?2 AND timer_id = ?3")?;
+    for op in &t.timers {
+        if op.kind == pb::TimerOpKind::Schedule as i32 {
+            let msg = op
+                .msg
+                .as_ref()
+                .ok_or_else(|| corrupt("timer without message"))?;
+            let causal = kronik_core::causal::child(parent_key, &sender, op.ordinal);
+            schedule.execute(params![
+                kind,
+                key,
+                op.timer_id as i64,
+                i(op.due_ms),
+                msg.encode_to_vec(),
+                causal.encode_to_vec(),
+                lsn,
+                message_subject(msg)
+            ])?;
+            blobs::pin_timer(tx, kind, key, op.timer_id as i64, msg, lsn)?;
+        } else {
+            cancel.execute(params![kind, key, op.timer_id as i64])?;
+            blobs::unpin_timer(tx, kind, key, op.timer_id as i64, lsn)?;
+        }
+    }
+    Ok(())
+}
+
+/// The orphans, timed-out calls and compensations of a failed turn.
+fn apply_failed_turn(
+    tx: &Connection,
+    lsn: i64,
+    kind: &str,
+    key: &str,
+    actor: &pb::ActorRef,
+    t: &pb::TurnRecord,
+) -> Result<(), StoreError> {
+    // A failed turn: every call whose callee committed becomes an orphan
+    // until its compensation succeeds, and that compensation is
+    // delivered. A call that timed out (#30) is such a call once its
+    // callee's turn commits, which the callee may do before this record
+    // or after it: before, it is decided here from `deliveries`; after,
+    // the call waits in `timed_out_calls`, its compensation held in the
+    // mailbox, until the callee's turn is applied
+    // ([`resolve_timed_out_call`]).
+    let parent_key = t
+        .causal_key
+        .as_ref()
+        .ok_or_else(|| corrupt("turn record without causal key"))?;
+    let caller = kronik_core::ids::ActorRef::from_pb(actor);
+    // The compensations of timed-out calls whose callee's turn failed:
+    // nothing changed, so there is nothing to compensate.
+    let mut dropped = std::collections::BTreeSet::new();
+    for e in &t.effects {
+        let timed_out = e.timed_out_call();
+        if !timed_out && !e.successful_call() {
+            continue;
+        }
+        // Routing never reads user data: the callee is the plain target
+        // (`actor:<kind>/<key>`) and the call's message id derives from
+        // the causal key. The payloads may be sealed (privacy mode) or
+        // unreadable; the callee's turn id is then unknown.
+        let Some(to) = e
+            .target
+            .strip_prefix("actor:")
+            .and_then(|t| kronik_core::ids::ActorRef::parse(t).ok())
+        else {
+            // Not a call this node can route; nothing to compensate.
+            continue;
+        };
+        let call_message_id = kronik_core::causal::message_id(parent_key, e.ordinal);
+        let compensation = t
+            .compensations
+            .iter()
+            .find(|m| m.ordinal == e.ordinal)
+            .map(|m| m.message_id.clone());
+        let callee_turn = if timed_out {
+            match call_committed(tx, &call_message_id)? {
+                // Decided now: an orphan; its compensation is delivered by
+                // whoever wrote this record (`released_lsn`).
+                Some(true) => {
+                    if compensation.is_some() {
                         timed_out_call_insert(
                             tx,
                             &call_message_id,
@@ -2394,69 +2412,99 @@ fn apply_turn(
                             key,
                             lsn,
                             compensation.as_deref(),
-                            None,
+                            Some(lsn),
                         )?;
-                        continue;
                     }
+                    String::new()
                 }
-            } else {
-                let turn_id = pb::CallEffectResponse::decode(
-                    e.response
-                        .as_ref()
-                        .and_then(pb::Sealable::plain)
-                        .unwrap_or_default(),
-                )
-                .map(|r| r.turn_id)
-                .unwrap_or_default();
-                // An erased answer carries no response body, but its
-                // committed callee is the effect's source (ADR 0124).
-                if !turn_id.is_empty() {
-                    turn_id
-                } else {
-                    e.callee_source
-                        .as_ref()
-                        .map(|source| {
-                            kronik_core::ids::TurnId {
-                                branch: source.branch.clone(),
-                                lsn: source.lsn,
-                            }
-                            .to_string()
-                        })
-                        .unwrap_or_default()
+                Some(false) => {
+                    dropped.insert(e.ordinal);
+                    continue;
                 }
-            };
-            orphan_insert(
-                tx,
-                &call_message_id,
-                &to,
-                &callee_turn,
-                kind,
-                key,
-                lsn,
-                compensation.as_deref(),
-            )?;
-        }
-        for m in &t.compensations {
-            if dropped.contains(&m.ordinal) {
-                continue;
+                None => {
+                    timed_out_call_insert(
+                        tx,
+                        &call_message_id,
+                        kind,
+                        key,
+                        lsn,
+                        compensation.as_deref(),
+                        None,
+                    )?;
+                    continue;
+                }
             }
-            let to =
-                m.to.as_ref()
-                    .ok_or_else(|| corrupt("compensation without target"))?;
-            let callee = kronik_core::ids::ActorRef::from_pb(to);
-            let compensates = kronik_core::causal::message_id(parent_key, m.ordinal);
-            let input = message_input(
-                pb::MessageSource::Compensation,
-                actor,
-                m,
-                t.logical_time_ms,
-                &compensates,
-            );
-            let causal = kronik_core::causal::compensation(parent_key, &caller, m.ordinal, &callee);
-            mailbox_insert(tx, m, lsn, &input, &causal)?;
-        }
+        } else {
+            let turn_id = pb::CallEffectResponse::decode(
+                e.response
+                    .as_ref()
+                    .and_then(pb::Sealable::plain)
+                    .unwrap_or_default(),
+            )
+            .map(|r| r.turn_id)
+            .unwrap_or_default();
+            // An erased answer carries no response body, but its
+            // committed callee is the effect's source (ADR 0124).
+            if !turn_id.is_empty() {
+                turn_id
+            } else {
+                e.callee_source
+                    .as_ref()
+                    .map(|source| {
+                        kronik_core::ids::TurnId {
+                            branch: source.branch.clone(),
+                            lsn: source.lsn,
+                        }
+                        .to_string()
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        orphan_insert(
+            tx,
+            &call_message_id,
+            &to,
+            &callee_turn,
+            kind,
+            key,
+            lsn,
+            compensation.as_deref(),
+        )?;
     }
+    for m in &t.compensations {
+        if dropped.contains(&m.ordinal) {
+            continue;
+        }
+        let to =
+            m.to.as_ref()
+                .ok_or_else(|| corrupt("compensation without target"))?;
+        let callee = kronik_core::ids::ActorRef::from_pb(to);
+        let compensates = kronik_core::causal::message_id(parent_key, m.ordinal);
+        let input = message_input(
+            pb::MessageSource::Compensation,
+            actor,
+            m,
+            t.logical_time_ms,
+            &compensates,
+        );
+        let causal = kronik_core::causal::compensation(parent_key, &caller, m.ordinal, &callee);
+        mailbox_insert(tx, m, lsn, &input, &causal)?;
+    }
+    Ok(())
+}
 
+/// What the turn's input consumes or saves: its connection, the queued
+/// message or timer it ran, its delivery, dead letter or idempotent
+/// response.
+fn apply_turn_input(
+    tx: &Connection,
+    lsn: i64,
+    kind: &str,
+    key: &str,
+    t: &pb::TurnRecord,
+    outcome: &pb::Outcome,
+    committed: bool,
+) -> Result<(), StoreError> {
     let input = t
         .input
         .as_ref()
@@ -2561,12 +2609,6 @@ fn apply_turn(
             ])?;
         }
         _ => {}
-    }
-    if !skip_open {
-        tx.prepare_cached("DELETE FROM open_turns WHERE execution_id = ?1")?
-            .execute([&t.execution_id])?;
-        tx.prepare_cached("DELETE FROM open_effects WHERE execution_id = ?1")?
-            .execute([&t.execution_id])?;
     }
     Ok(())
 }
