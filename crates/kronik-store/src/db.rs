@@ -370,7 +370,7 @@ impl StateDb {
         if !has_sealed {
             conn.execute_batch("ALTER TABLE kv ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0")?;
         }
-        add_queued_subjects(&conn)?;
+        add_queued_subjects(&conn, false)?;
         add_subject_columns(&conn)?;
         ensure_subject_indexes(&conn)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
@@ -2090,6 +2090,13 @@ impl StateDb {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Sets `subject` on the queued timers and mailbox rows that have none,
+    /// from their bodies: rows that a release without the column queued
+    /// after this one had filled it (#1005).
+    pub(crate) fn refill_queued_subjects(&self) -> Result<(), StoreError> {
+        add_queued_subjects(&self.conn, true)
+    }
+
     pub(crate) fn sql_subjects_ready(&self) -> Result<bool, StoreError> {
         Ok(self
             .conn
@@ -3172,9 +3179,12 @@ const SQL_SUBJECT_CLEAR: &str = "DELETE FROM sql_subjects WHERE subject = ?1";
 /// `timers.subject` and `mailbox.subject` name the queued body's subject so
 /// an erasure tombstones that subject's rows. Added on open to a database
 /// from before the column; not part of the state hash (the body already is).
-fn add_queued_subjects(conn: &Connection) -> Result<(), StoreError> {
+/// `refill`: also where the column exists, for the rows without a subject
+/// that a release without the column queued since (#1005).
+fn add_queued_subjects(conn: &Connection, refill: bool) -> Result<(), StoreError> {
     add_queued_subject(
         conn,
+        refill,
         "timers",
         "SELECT kind, key, timer_id, msg FROM timers",
         "UPDATE timers SET subject = ?4 WHERE kind = ?1 AND key = ?2 AND timer_id = ?3",
@@ -3186,6 +3196,7 @@ fn add_queued_subjects(conn: &Connection) -> Result<(), StoreError> {
     )?;
     add_queued_subject(
         conn,
+        refill,
         "mailbox",
         "SELECT message_id, input FROM mailbox",
         "UPDATE mailbox SET subject = ?2 WHERE message_id = ?1",
@@ -3199,6 +3210,7 @@ fn add_queued_subjects(conn: &Connection) -> Result<(), StoreError> {
 
 fn add_queued_subject(
     conn: &Connection,
+    refill: bool,
     table: &str,
     select: &str,
     update: &str,
@@ -3210,12 +3222,15 @@ fn add_queued_subject(
         [table],
         |r| r.get(0),
     )?;
-    if has {
+    if has && !refill {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN subject TEXT;"))?;
-    backfill(&tx, select, update, keys, subject)?;
+    if !has {
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN subject TEXT;"))?;
+    }
+    let select = format!("{select} WHERE subject IS NULL");
+    backfill(&tx, &select, update, keys, subject)?;
     tx.commit()?;
     Ok(())
 }

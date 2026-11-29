@@ -987,3 +987,107 @@ fn a_cross_subject_reference_does_not_append_an_erasure() {
         assert!(node.sealer().erasures().unwrap().is_empty());
     });
 }
+
+/// Issue #1005: an older release that served this data in between (going
+/// back to v0.5.0 and upgrading again) writes neither subject index. The
+/// start that records the engine upgrade fills both again, so an erasure
+/// deletes the SQL row that release wrote in an actor that had none of the
+/// subject's rows, and tombstones the timer body it queued in the clear.
+#[test]
+fn an_erasure_reaches_what_an_older_release_wrote_in_between() {
+    const OLDER: &str = "kronik-0.5.0+wasmtime-50.0.1";
+    const MARKER: &[u8] = b"PLAIN-older-timer";
+    let dir = tempfile::tempdir().unwrap();
+    let (state, notes) = fk_runtime().block_on(async {
+        let node = counter_node(dir.path()).await;
+        let authority = node.local_operator_authority().unwrap();
+        load_fk(
+            &node,
+            &["CREATE TABLE notes (id INTEGER PRIMARY KEY, _subject TEXT)"],
+            &[],
+        )
+        .await;
+        node.send(
+            ActorRef::parse("counter/t").unwrap(),
+            message(
+                "schedule",
+                "3600000 increment\nPLAIN-older-timer",
+                Some("user:1"),
+            ),
+            audit(),
+            false,
+            authority,
+        )
+        .await
+        .unwrap();
+        let state = node.store().db().conn().path().unwrap().to_owned();
+        let notes = {
+            let db = node.store().sql.get("notes/n").unwrap();
+            let actor = db.lock().unwrap();
+            actor.conn.path().unwrap().to_owned()
+        };
+        (state, notes)
+    });
+    // What the older release left: a row of user:1 in notes/n, which had
+    // none, so no `sql_subjects` row; the timer without `subject`, as its
+    // INSERT OR REPLACE writes one; its engine as the last one.
+    rusqlite::Connection::open(&notes)
+        .unwrap()
+        .execute("INSERT INTO notes (_subject) VALUES ('user:1')", [])
+        .unwrap();
+    let db = rusqlite::Connection::open(&state).unwrap();
+    let timers = db
+        .execute("UPDATE timers SET subject = NULL WHERE key = 't'", [])
+        .unwrap();
+    assert_eq!(timers, 1, "the timer was not queued");
+    db.execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES ('engine_version', ?1)",
+        [OLDER],
+    )
+    .unwrap();
+    drop(db);
+    crate::upgrade::UpgradeReport {
+        schema: crate::upgrade::REPORT_SCHEMA.into(),
+        from_engine: OLDER.into(),
+        to_engine: kronik_runtime::ENGINE_VERSION.into(),
+        window_ms: 3_600_000,
+        fork_lsn: 0,
+        checked_through_lsn: 0,
+        root_inputs: 0,
+        turns: 0,
+        diff_hash: "b3:00".into(),
+        unverifiable: 0,
+        passed: true,
+        checked_wall_ms: 1,
+    }
+    .write(dir.path())
+    .unwrap();
+    fk_runtime().block_on(async {
+        let node = crate::start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            dir.path(),
+            NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        let authority = node.local_operator_authority().unwrap();
+        node.erase_subject("user:1", audit(), false, authority)
+            .await
+            .unwrap();
+        assert_eq!(node.fatal(), None);
+        assert!(
+            fk_subjects(&node, "notes").is_empty(),
+            "the older release's SQL row survived the erasure"
+        );
+        let msg: Vec<u8> = node
+            .store()
+            .db()
+            .conn()
+            .query_row("SELECT msg FROM timers WHERE key = 't'", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            !msg.windows(MARKER.len()).any(|w| w == MARKER),
+            "the older release's timer body kept its plaintext"
+        );
+    });
+}
