@@ -188,6 +188,32 @@ sys.exit(1 if bad else 0)
 PY
     # The workflow must run all default steps, including multi-step calls.
     python3 scripts/check-ci-steps.py
+    # Every commit in the history is authored and committed as the project
+    # (AGENTS.md). GitHub's merge button and `gh pr merge` record the person
+    # who merges. The error names the commit, never the identity: hosted CI
+    # logs are public. A shallow clone checks only the commits it has.
+    git log --format='%h%x1f%an <%ae>%x1f%cn <%ce>%x1f%(trailers:only,unfold)%x1e' HEAD | python3 -c '
+import sys
+project = "Kronik Maintainers <maintainers@users.noreply.github.com>"
+bad = []
+for rec in sys.stdin.read().split("\x1e"):
+    if not rec.strip():
+        continue
+    commit, author, committer, trailers = rec.strip("\n").split("\x1f")
+    if author != project:
+        bad.append(commit + ": the author is not the project identity")
+    if committer != project:
+        bad.append(commit + ": the committer is not the project identity")
+    for trailer in trailers.splitlines():
+        key, _, value = trailer.partition(":")
+        if key.lower().endswith("-by") and value.strip() != project:
+            bad.append(commit + ": its " + key + " trailer names someone else")
+for b in bad:
+    print("error: " + b, file=sys.stderr)
+if bad:
+    print("error: rewrite the history as AGENTS.md describes", file=sys.stderr)
+sys.exit(1 if bad else 0)
+'
 }
 
 # The OIDC tests run the pinned Python runtime of CONTRIBUTING.md and fail
