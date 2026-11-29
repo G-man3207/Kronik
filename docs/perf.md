@@ -796,6 +796,13 @@ acceptance scripts at the end of the list with the commands below. It does not r
   ([ADR 0009](adr/0009-acme-instant-acme.md),
   [ADR 0026](adr/0026-dns01-exec-hook.md)). Pebble is a test CA: this is
   not a run against a public certificate authority.
+- **M3 acceptance:** the `acceptance-m3` job runs `scripts/build-examples.sh`
+  and then `scripts/acceptance-m3.sh`: the replay and proposal tests with the
+  ignored 10 000-request identity replay, the M3 API tests,
+  `demo/verify-change.sh` with the example actors and with the test guests,
+  and the replay speed workload. A hosted runner's replay speed is not the
+  brief's measurement (#611); the job fails only on a failed test, a failed
+  demo or a non-empty identity diff.
 
 ### Results (development machine, 2026-10-25)
 
