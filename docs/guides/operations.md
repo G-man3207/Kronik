@@ -2310,6 +2310,90 @@ v0.3.0 or older](#upgrading-from-v030-or-older)). A restore from a bucket that
 an older binary shipped also needs the check before the restored directory's
 first start.
 
+### Upgrading from v0.5.0
+
+v0.6.0 changes the engine from `kronik-0.5.0+wasmtime-50.0.1` to
+`kronik-0.6.0+wasmtime-50.0.3`: Wasmtime moves to 50.0.3 for its security
+fixes. So the data of v0.5.0 needs the procedure above: `kronik upgrade
+check` with the new binary, then the restart. It was checked with a
+`0.6.0-dev` build on the v0.5.0 data directory of the compatibility corpus
+(`tests/compatibility/v0.5.0`), with the verification that `scripts/ci.sh
+ts` runs on every released corpus: the check passed with 32 root inputs and
+35 turns, none of them unverifiable; the daemon started on the directory
+with the log's hash and the state hash of v0.5.0 unchanged, and isolated
+and continuous replays of the same root inputs showed no change.
+
+It was also drilled on a test host. The v0.5.0 release binary ran as the
+root service with privacy mode on, and served counters with idempotency
+keys, an actor's SQL database, a retained blob, a room with an open
+WebSocket, pending timers, a dead letter and a subject that was then erased.
+A `0.6.0-dev` build's check passed with 302 turns, none of them
+unverifiable. After the restart the node served within a second. The open
+WebSocket closed with `1012` (`kronik: restart`), a retried idempotency key
+got its saved response without a new turn, and a fork at the last LSN
+before the upgrade replayed on the new engine. A timer that v0.5.0 had
+scheduled three hours earlier fired after the upgrade.
+
+- **The configuration.** A `kronik.toml` of v0.5.0 stays valid, with one
+  exception. `[privacy] subject_from` is refused when `[gateway]
+  trusted_proxies` is empty or absent
+  ([ADR 0155](../adr/0155-subject-from-requires-a-trusted-proxy.md)),
+  because an empty list let any client choose the subject and replay that
+  subject's saved response. The check catches it before the restart: it
+  exits 1 with `BAD_REQUEST` and a message that names the fix (list the
+  authenticating proxy's address as it connects, or unset `subject_from`),
+  and `kronik doctor` fails its `config` check. No section or key is new.
+- **The fetch gate** ([#269](https://github.com/G-man3207/Kronik/issues/269)).
+  An `http:` grant names only a host. Beyond loopback, a fetch to a URL with
+  an explicit port is now denied `HTTP_PORT_REFUSED`, and a secret header on
+  a cleartext `http` URL is denied `SECRET_CLEARTEXT_REFUSED`. The check
+  does not catch this, because it serves the recorded fetches of its window
+  from their recording. This was drilled: v0.5.0 recorded three fetches to
+  a non-loopback address with an explicit port, the check passed (3 root
+  inputs, 3 turns, none of them unverifiable), and after the restart the
+  same fetch was denied. A turn that is still open when you restart, and so
+  runs again, is also denied. Before you upgrade, look for such fetches in
+  your actors' code (`kronik history` shows each recorded effect's URL),
+  and serve those services on their scheme's default port. A grant that
+  names a port (`http:example.com:8443`) was accepted by v0.5.0 and never
+  matched a fetch, because the gate compares the host without its port. It
+  stays in force and still matches nothing; `kronik revoke` removes it, and
+  a new one is refused with `BAD_REQUEST`. This was checked with the v0.5.0
+  release binary and a `0.6.0-dev` build.
+- **The components.** The actor WIT stays `kronik:actor@0.1.1`, so
+  components run unchanged.
+- **Going back.** v0.5.0 takes the data back only through its own `kronik
+  upgrade check`, and only while the log holds nothing it cannot read. This
+  was drilled on the same host after the upgrade: v0.5.0's check passed with
+  484 turns, none of them unverifiable, the v0.5.0 daemon served within a
+  second with the counters, the SQL database, the retained blob and the room
+  as the new release had left them; after its own check (525 turns) the new
+  release took the data over again. Its start indexes the subjects of what
+  v0.5.0 wrote in between, so that an erasure also reaches those rows
+  ([#1005](https://github.com/G-man3207/Kronik/issues/1005)). v0.5.0 cannot
+  read one record that v0.6.0 writes: a call whose callee committed but
+  whose answer an erasure replaced with its tombstone ([ADR
+  0124](../adr/0124-an-erased-answer-keeps-the-callees-commit.md)). The
+  record carries `observed_callee_status`, which v0.5.0's validation refuses
+  ("requires a withheld committed callee outcome"). v0.5.0 decodes every
+  turn of the log when it opens it, so while a retained segment holds such a
+  record, its check and its start stop with `STORAGE_CORRUPT`. The record is
+  newer, not damaged. Only an erasure that meets a call in flight writes
+  one. Going back then means restoring the backup that [the upgrade
+  runbook](https://github.com/G-man3207/Kronik/wiki/Upgrade) asks for. On
+  its first start, v0.6.0 also changes `state.db`: a generated `owner`
+  column on `timers`, `ingress_keys` and `dead_letters`, a `subject` column
+  on `timers` and `mailbox`, a `sql_subjects` table and indexes. v0.5.0
+  works with them in place: in the drill it wrote an idempotency key (and
+  answered its retry from the saved response), a dead letter and a timer
+  that fired, and v0.6.0 kept all three when it took the data over again.
+- **The backup for going back** must be one that v0.6.0 does not write
+  into. Make it and restore it as for v0.4.1 below: create a snapshot
+  right before the restart, wait until it is `shipped`, and copy the
+  bucket's prefix. To go back, restore that copy with v0.5.0's `kronik
+  restore --from <the copy> --force`, on a `[ship] url` that v0.6.0 has not
+  written. The copy is the same privacy liability as described there.
+
 ### Upgrading from v0.4.1
 
 v0.5.0 changes the engine from `kronik-0.4.1+wasmtime-50.0.1` to
