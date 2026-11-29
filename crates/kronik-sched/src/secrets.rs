@@ -1895,7 +1895,10 @@ impl Node {
             _rebuilds: rebuilds,
         })
     }
-    fn secret_audit(&self, audit: &pb::Audit) -> Result<pb::Audit, ApiError> {
+    /// The audit of a secret mutation. A caller that withholds the reason
+    /// whatever the inventory holds (a link) needs no inventory for it
+    /// (#964).
+    fn secret_audit(&self, audit: &pb::Audit, withhold: bool) -> Result<pb::Audit, ApiError> {
         if audit.reason.trim().is_empty() {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
@@ -1903,6 +1906,10 @@ impl Node {
             ));
         }
         let mut audit = audit.clone();
+        if withhold {
+            audit.reason = crate::scrub::for_log(&audit.reason, None);
+            return Ok(audit);
+        }
         // An operator reason requires a certified inventory: an unreadable
         // one refuses the mutation (#268). Callers have waited out the
         // rebuild window before taking their locks.
@@ -2377,7 +2384,7 @@ impl Node {
                 ));
             }
             let scope = Scope::config(&name, &config);
-            let audit = node.secret_audit(&audit)?;
+            let audit = node.secret_audit(&audit, false)?;
             let rows = node.secret_rows(Some(&name)).await?;
             let current = rows
                 .iter()
@@ -2536,10 +2543,7 @@ impl Node {
             let deploy = node.lock_deploy_authorized(&auth).await?;
             let _guard = runtime.name_lock(&name).lock_owned().await;
             auth.check()?;
-            let mut audit = node.secret_audit(&audit)?;
-            if destination.is_some() {
-                audit.reason = crate::scrub::for_log(&audit.reason, None);
-            }
+            let audit = node.secret_audit(&audit, destination.is_some())?;
             let config = node.config_now();
             let old = config.secret_link(&name);
             let generation = old
@@ -2633,7 +2637,7 @@ impl Node {
         owned(self, move |node| async move {
             let runtime = node.runtime()?;
             let _guard = runtime.name_lock(&name).lock_owned().await;
-            let mut audit = node.secret_audit(&audit)?;
+            let mut audit = node.secret_audit(&audit, false)?;
             let scope = Scope::config(&name, &node.config_now());
             if scope.backend != "file" {
                 audit.reason = crate::scrub::for_log(&audit.reason, None);
