@@ -33,6 +33,10 @@ step_fmt() {
 
 step_clippy() {
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    # The isolation drivers are `test = false`, which --all-targets skips, and
+    # they compile the binary's own sources; only the `isolation` workflow
+    # builds them otherwise.
+    cargo clippy --locked -p kronik --test isolation_fixture --test rootless_boundary -- -D warnings
 }
 
 # The optional GNU/Linux PKCS#11 key helper is a separate binary behind the
