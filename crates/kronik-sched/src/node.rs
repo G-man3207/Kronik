@@ -2162,6 +2162,212 @@ impl Node {
         if let Some(f) = self.fatal() {
             return Err(ApiError::new(ErrorCode::Unavailable, f));
         }
+        if let Some(answered) = self.check_new_input(actor, &input, rerun.as_ref())? {
+            return Ok(answered);
+        }
+        if let Some(hold) = &self.cfg.test_hold_switch {
+            hold.arrived.fetch_add(1, Ordering::SeqCst);
+        }
+        let (kind, mut epoch) = self.start_code(&actor.kind, &origin).await?;
+        let Some(mut kind) = kind else {
+            let message = format!("no deployed kind {:?}", actor.kind);
+            // What the failed record holds of an erased subject is its
+            // tombstone, never plaintext sealed again (crate::erasure).
+            self.tombstone_predating(&mut input, rerun.as_mut(), born);
+            // An open turn is closed under its own execution id, or its
+            // open_turns row would outlive the failure and the next start
+            // would run it again (and it would keep the log from compaction).
+            return match rerun {
+                Some(r) => {
+                    self.close_open_turn(
+                        r.begin,
+                        r.recorded,
+                        ErrorCode::ActorNotFound,
+                        message,
+                        true,
+                        born,
+                    )
+                    .await
+                }
+                None => {
+                    self.record_unrun(
+                        actor,
+                        None,
+                        epoch,
+                        input,
+                        key,
+                        parent_time,
+                        ErrorCode::ActorNotFound,
+                        message,
+                        origin.clone(),
+                        born,
+                    )
+                    .await
+                }
+            };
+        };
+        // The turn's own provenance, taken before its input is checked: an
+        // erasure that begins after the check finds everything the turn holds
+        // predating it (crate::erasure). The turn counts for `privacy status`
+        // while it runs.
+        let turn_born = self.born_now();
+        let _running = self.running_turn(turn_born);
+        // The guest gets plaintext; an input of an erased subject can't run
+        // (docs/design/m8-privacy.md §5), and neither can one holding a value,
+        // plain or sealed, of a subject erased since the input came in (§6.8):
+        // a re-run's recorded effects count as its input, also those that
+        // hold an erased value already (`recorded_erased`): a wait for them
+        // would never end.
+        let refused = self.refusal(&mut input, &mut rerun, born);
+        if let Some((code, message)) = refused {
+            self.tombstone_predating(&mut input, rerun.as_mut(), born);
+            return match rerun {
+                Some(r) => {
+                    self.close_open_turn(r.begin, r.recorded, code, message, true, born)
+                        .await
+                }
+                None => {
+                    self.record_unrun(
+                        actor,
+                        Some(&kind),
+                        epoch,
+                        input,
+                        key,
+                        parent_time,
+                        code,
+                        message,
+                        origin.clone(),
+                        born,
+                    )
+                    .await
+                }
+            };
+        }
+        // What the turn records, sends and calls with is sealed against its
+        // own provenance from here on (crate::erasure).
+        let born = turn_born;
+        if let Some(r) = rerun {
+            let (version, migrate) = match &input.kind {
+                Some(pb::input::Kind::Migrate(m)) => (m.to_schema_version, true),
+                // The recorded code's schema version, not the current kind's:
+                // a switch may have raised it since the turn began.
+                _ => (
+                    self.schema_of(&r.begin.code_hash)?
+                        .unwrap_or(kind.version.schema_version)
+                        .max(self.actor_schema_version(actor)?),
+                    false,
+                ),
+            };
+            return self
+                .run_turn(
+                    actor,
+                    &kind,
+                    input,
+                    key,
+                    parent_time,
+                    subject,
+                    version,
+                    migrate,
+                    epoch,
+                    Some(r),
+                    origin.clone(),
+                    born,
+                )
+                .await;
+        }
+        let mut target = kind
+            .version
+            .schema_version
+            .max(self.actor_schema_version(actor)?);
+        // A migrate turn runs first when the code's schema version is ahead of
+        // the actor's. If a switch swapped the code meanwhile, the input's
+        // turn takes the new code (and migrates again if it must), so it
+        // never starts with code older than the switch.
+        loop {
+            let from = self.actor_schema_version(actor)?;
+            if target <= from {
+                break;
+            }
+            let migrate = pb::Input {
+                kind: Some(pb::input::Kind::Migrate(pb::MigrateInput {
+                    from_schema_version: from,
+                    to_schema_version: target,
+                })),
+            };
+            let r = self
+                .run_turn(
+                    actor,
+                    &kind,
+                    migrate,
+                    causal::migrate(&key, actor),
+                    parent_time,
+                    None,
+                    target,
+                    true,
+                    epoch,
+                    None,
+                    origin.clone(),
+                    born,
+                )
+                .await?;
+            if !r.committed() {
+                return self
+                    .record_unrun(
+                        actor,
+                        Some(&kind),
+                        epoch,
+                        input,
+                        key,
+                        parent_time,
+                        ErrorCode::TurnFailed,
+                        format!(
+                            "migration to schema version {target} failed in turn {}",
+                            r.turn_id
+                        ),
+                        origin.clone(),
+                        born,
+                    )
+                    .await;
+            }
+            let (now, at) = self.start_code(&actor.kind, &origin).await?;
+            epoch = at;
+            match now {
+                Some(now) if now.hash != kind.hash => {
+                    kind = now;
+                    target = kind
+                        .version
+                        .schema_version
+                        .max(self.actor_schema_version(actor)?);
+                }
+                _ => break,
+            }
+        }
+        self.run_turn(
+            actor,
+            &kind,
+            input,
+            key,
+            parent_time,
+            subject,
+            target,
+            false,
+            epoch,
+            None,
+            origin,
+            born,
+        )
+        .await
+    }
+
+    /// A new input that must not run: a call already answered (its saved
+    /// outcome), a message already delivered, a resend whose dead letter is
+    /// gone, or a timer no longer pending. `None`: the input may run.
+    fn check_new_input(
+        &self,
+        actor: &ActorRef,
+        input: &pb::Input,
+        rerun: Option<&Rerun>,
+    ) -> Result<Option<TurnResult>, ApiError> {
         let branch = self.cfg.branch.clone();
         match &input.kind {
             Some(pb::input::Kind::Message(m)) if rerun.is_none() => {
@@ -2175,11 +2381,11 @@ impl Node {
                     // For its caller: a value of an erased subject is the
                     // erasure's tombstone, as in a live answer.
                     self.unseal_response(&mut outcome);
-                    return Ok(TurnResult {
+                    return Ok(Some(TurnResult {
                         turn_id: TurnId { branch, lsn },
                         outcome,
                         scrubbed_with: None,
-                    });
+                    }));
                 }
                 if matches!(
                     pb::MessageSource::try_from(m.source),
@@ -2239,62 +2445,20 @@ impl Node {
             }
             _ => {}
         }
-        if let Some(hold) = &self.cfg.test_hold_switch {
-            hold.arrived.fetch_add(1, Ordering::SeqCst);
-        }
-        let (kind, mut epoch) = self.start_code(&actor.kind, &origin).await?;
-        let Some(mut kind) = kind else {
-            let message = format!("no deployed kind {:?}", actor.kind);
-            // What the failed record holds of an erased subject is its
-            // tombstone, never plaintext sealed again (crate::erasure).
-            self.tombstone_predating(&mut input, rerun.as_mut(), born);
-            // An open turn is closed under its own execution id, or its
-            // open_turns row would outlive the failure and the next start
-            // would run it again (and it would keep the log from compaction).
-            return match rerun {
-                Some(r) => {
-                    self.close_open_turn(
-                        r.begin,
-                        r.recorded,
-                        ErrorCode::ActorNotFound,
-                        message,
-                        true,
-                        born,
-                    )
-                    .await
-                }
-                None => {
-                    self.record_unrun(
-                        actor,
-                        None,
-                        epoch,
-                        input,
-                        key,
-                        parent_time,
-                        ErrorCode::ActorNotFound,
-                        message,
-                        origin.clone(),
-                        born,
-                    )
-                    .await
-                }
-            };
-        };
-        // The turn's own provenance, taken before its input is checked: an
-        // erasure that begins after the check finds everything the turn holds
-        // predating it (crate::erasure). The turn counts for `privacy status`
-        // while it runs.
-        let turn_born = self.born_now();
-        let _running = self.running_turn(turn_born);
-        // The guest gets plaintext; an input of an erased subject can't run
-        // (docs/design/m8-privacy.md §5), and neither can one holding a value,
-        // plain or sealed, of a subject erased since the input came in (§6.8):
-        // a re-run's recorded effects count as its input, also those that
-        // hold an erased value already (`recorded_erased`): a wait for them
-        // would never end.
-        let refused = match self.check_input(&input) {
+        Ok(None)
+    }
+
+    /// Why an input cannot run: it is unreadable, or it or a result its
+    /// re-run recorded holds a value of an erased subject. `None`: it can.
+    fn refusal(
+        &self,
+        input: &mut pb::Input,
+        rerun: &mut Option<Rerun>,
+        born: Born,
+    ) -> Option<(ErrorCode, String)> {
+        match self.check_input(input) {
             Err(e) => Some(Node::unreadable_input(&e)),
-            Ok(()) if self.predates_erasure(&mut input, rerun.as_mut(), born) => Some((
+            Ok(()) if self.predates_erasure(input, rerun.as_mut(), born) => Some((
                 ErrorCode::SubjectErased,
                 "the input belongs to an erased subject".to_owned(),
             )),
@@ -2309,147 +2473,17 @@ impl Node {
                 ))
             }
             Ok(()) => None,
-        };
-        if let Some((code, message)) = refused {
-            self.tombstone_predating(&mut input, rerun.as_mut(), born);
-            return match rerun {
-                Some(r) => {
-                    self.close_open_turn(r.begin, r.recorded, code, message, true, born)
-                        .await
-                }
-                None => {
-                    self.record_unrun(
-                        actor,
-                        Some(&kind),
-                        epoch,
-                        input,
-                        key,
-                        parent_time,
-                        code,
-                        message,
-                        origin.clone(),
-                        born,
-                    )
-                    .await
-                }
-            };
         }
-        // What the turn records, sends and calls with is sealed against its
-        // own provenance from here on (crate::erasure).
-        let born = turn_born;
-        let actor_version = || -> Result<u32, ApiError> {
-            Ok(self
-                .store
-                .db()
-                .actor(&actor.kind, &actor.key)
-                .map_err(store_err)?
-                .map_or(0, |a| a.schema_version))
-        };
-        if let Some(r) = rerun {
-            let (version, migrate) = match &input.kind {
-                Some(pb::input::Kind::Migrate(m)) => (m.to_schema_version, true),
-                // The recorded code's schema version, not the current kind's:
-                // a switch may have raised it since the turn began.
-                _ => (
-                    self.schema_of(&r.begin.code_hash)?
-                        .unwrap_or(kind.version.schema_version)
-                        .max(actor_version()?),
-                    false,
-                ),
-            };
-            return self
-                .run_turn(
-                    actor,
-                    &kind,
-                    input,
-                    key,
-                    parent_time,
-                    subject,
-                    version,
-                    migrate,
-                    epoch,
-                    Some(r),
-                    origin.clone(),
-                    born,
-                )
-                .await;
-        }
-        let mut target = kind.version.schema_version.max(actor_version()?);
-        // A migrate turn runs first when the code's schema version is ahead of
-        // the actor's. If a switch swapped the code meanwhile, the input's
-        // turn takes the new code (and migrates again if it must), so it
-        // never starts with code older than the switch.
-        loop {
-            let from = actor_version()?;
-            if target <= from {
-                break;
-            }
-            let migrate = pb::Input {
-                kind: Some(pb::input::Kind::Migrate(pb::MigrateInput {
-                    from_schema_version: from,
-                    to_schema_version: target,
-                })),
-            };
-            let r = self
-                .run_turn(
-                    actor,
-                    &kind,
-                    migrate,
-                    causal::migrate(&key, actor),
-                    parent_time,
-                    None,
-                    target,
-                    true,
-                    epoch,
-                    None,
-                    origin.clone(),
-                    born,
-                )
-                .await?;
-            if !r.committed() {
-                return self
-                    .record_unrun(
-                        actor,
-                        Some(&kind),
-                        epoch,
-                        input,
-                        key,
-                        parent_time,
-                        ErrorCode::TurnFailed,
-                        format!(
-                            "migration to schema version {target} failed in turn {}",
-                            r.turn_id
-                        ),
-                        origin.clone(),
-                        born,
-                    )
-                    .await;
-            }
-            let (now, at) = self.start_code(&actor.kind, &origin).await?;
-            epoch = at;
-            match now {
-                Some(now) if now.hash != kind.hash => {
-                    kind = now;
-                    target = kind.version.schema_version.max(actor_version()?);
-                }
-                _ => break,
-            }
-        }
-        self.run_turn(
-            actor,
-            &kind,
-            input,
-            key,
-            parent_time,
-            subject,
-            target,
-            false,
-            epoch,
-            None,
-            origin,
-            born,
-        )
-        .await
+    }
+
+    /// The schema version of `actor`'s state; 0 for an actor without a row.
+    fn actor_schema_version(&self, actor: &ActorRef) -> Result<u32, ApiError> {
+        Ok(self
+            .store
+            .db()
+            .actor(&actor.kind, &actor.key)
+            .map_err(store_err)?
+            .map_or(0, |a| a.schema_version))
     }
 
     /// A turn's code and configuration epoch, taken together under the
