@@ -1466,49 +1466,15 @@ impl TurnFx {
             };
             (matcher, legacy)
         };
-        if let Some((source, plain_fp)) = legacy {
-            let saved = self
-                .recorded_raw(ordinal)
-                .ok_or_else(|| GateError::Host("The legacy result is missing".into()))?;
-            let source_plain = legacy_http_fingerprint(source)
-                .map_err(|_| GateError::Host("The legacy request fingerprint is invalid".into()))?;
-            let source_subject = saved
-                .request
-                .as_ref()
-                .and_then(|payload| payload.subject.as_deref());
-            let source_keyed = self
-                .node
-                .sealer()
-                .effect_fingerprint(source_subject, source_plain.clone());
-            if saved.fingerprint != source_plain && saved.fingerprint != source_keyed {
-                return Err(GateError::Host(
-                    "The legacy result fingerprint is invalid".into(),
-                ));
-            }
-            // Retained inventory may contain values not known to the old
-            // writer. A different normalization is not proof of a different
-            // request and must never authorize a resend or a hash alias.
-            if plain_fp != source_plain {
-                return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
-            }
-            let fingerprint = self
-                .node
-                .sealer()
-                .effect_fingerprint(subject.as_deref(), plain_fp.clone());
-            let expected = EffectRequest {
+        if let Some(legacy) = legacy {
+            return self.replay_legacy_fetch(
                 ordinal,
-                kind: kind.into(),
-                target: cap_target.clone(),
-                fingerprint,
-                http: None,
-            };
-            let record = self
-                .recorded_keyed(&expected, &plain_fp)?
-                .ok_or_else(|| GateError::Host("The verified legacy result is missing".into()))?;
-            let record = legacy_http_disclosure(record, source, &matcher)?;
-            let outcome = outcome_of_fetch(&record);
-            self.push_recorded(record);
-            return outcome;
+                kind,
+                &cap_target,
+                subject.as_deref(),
+                legacy,
+                &matcher,
+            );
         }
         let body = std::mem::take(&mut request.body);
         let mut recorded = pb::HttpEffectRequest {
@@ -2144,6 +2110,61 @@ impl TurnFx {
             wire_secrets,
             failure,
         })
+    }
+
+    /// The re-run of an HTTP effect recorded with fingerprint version 0:
+    /// verifies the saved fingerprint and returns the recorded result.
+    fn replay_legacy_fetch(
+        &self,
+        ordinal: u32,
+        kind: &str,
+        cap_target: &str,
+        subject: Option<&str>,
+        (source, plain_fp): (&pb::HttpEffectRequest, Vec<u8>),
+        matcher: &CompiledScrubber<'_>,
+    ) -> Result<FetchOutcome, GateError> {
+        let saved = self
+            .recorded_raw(ordinal)
+            .ok_or_else(|| GateError::Host("The legacy result is missing".into()))?;
+        let source_plain = legacy_http_fingerprint(source)
+            .map_err(|_| GateError::Host("The legacy request fingerprint is invalid".into()))?;
+        let source_subject = saved
+            .request
+            .as_ref()
+            .and_then(|payload| payload.subject.as_deref());
+        let source_keyed = self
+            .node
+            .sealer()
+            .effect_fingerprint(source_subject, source_plain.clone());
+        if saved.fingerprint != source_plain && saved.fingerprint != source_keyed {
+            return Err(GateError::Host(
+                "The legacy result fingerprint is invalid".into(),
+            ));
+        }
+        // Retained inventory may contain values not known to the old
+        // writer. A different normalization is not proof of a different
+        // request and must never authorize a resend or a hash alias.
+        if plain_fp != source_plain {
+            return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
+        }
+        let fingerprint = self
+            .node
+            .sealer()
+            .effect_fingerprint(subject, plain_fp.clone());
+        let expected = EffectRequest {
+            ordinal,
+            kind: kind.into(),
+            target: cap_target.to_owned(),
+            fingerprint,
+            http: None,
+        };
+        let record = self
+            .recorded_keyed(&expected, &plain_fp)?
+            .ok_or_else(|| GateError::Host("The verified legacy result is missing".into()))?;
+        let record = legacy_http_disclosure(record, source, matcher)?;
+        let outcome = outcome_of_fetch(&record);
+        self.push_recorded(record);
+        outcome
     }
 
     /// A successful call's compensation, which a failed turn records and
