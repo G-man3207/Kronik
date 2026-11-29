@@ -686,13 +686,19 @@ fn write_at(bytes: &mut CowBytes, offset: u64, src: &[u8], private: &Option<Arc<
     if end > bytes.size {
         bytes.size = end;
     }
-    for (i, byte) in src.iter().enumerate() {
-        let at = offset + i as u64;
+    // One page at a time: a page the cursor has not written yet starts as a
+    // copy of the image, then takes this write's bytes (#975).
+    let base = bytes.base.as_deref();
+    let dirty = &mut bytes.dirty;
+    let mut done = 0;
+    while done < src.len() {
+        let at = offset + done as u64;
         let page = at / COW_PAGE;
         let within = (at % COW_PAGE) as usize;
-        if let std::collections::hash_map::Entry::Vacant(slot) = bytes.dirty.entry(page) {
+        let n = (COW_PAGE as usize - within).min(src.len() - done);
+        let buf = dirty.entry(page).or_insert_with(|| {
             let mut buf = Box::new([0u8; COW_PAGE as usize]);
-            if let Some(base) = &bytes.base {
+            if let Some(base) = base {
                 let start = (page * COW_PAGE) as usize;
                 if start < base.len() {
                     let n = (base.len() - start).min(COW_PAGE as usize);
@@ -702,25 +708,36 @@ fn write_at(bytes: &mut CowBytes, offset: u64, src: &[u8], private: &Option<Arc<
             if let Some(counter) = private {
                 counter.fetch_add(COW_PAGE, Ordering::Relaxed);
             }
-            slot.insert(buf);
-        }
-        if let Some(buf) = bytes.dirty.get_mut(&page) {
-            buf[within] = *byte;
-        }
+            buf
+        });
+        buf[within..within + n].copy_from_slice(&src[done..done + n]);
+        done += n;
     }
 }
 
-fn byte_at(bytes: &CowBytes, offset: u64) -> u8 {
-    let page = offset / COW_PAGE;
-    let within = (offset % COW_PAGE) as usize;
-    if let Some(buf) = bytes.dirty.get(&page) {
-        return buf[within];
+/// Fills `out` from `offset`, one page at a time: the cursor's copy of a page
+/// it wrote, otherwise the image, and zero past the image's end (#975).
+fn read_at(bytes: &CowBytes, offset: u64, out: &mut [u8]) {
+    let mut done = 0;
+    while done < out.len() {
+        let at = offset + done as u64;
+        let page = at / COW_PAGE;
+        let within = (at % COW_PAGE) as usize;
+        let n = (COW_PAGE as usize - within).min(out.len() - done);
+        let dst = &mut out[done..done + n];
+        if let Some(buf) = bytes.dirty.get(&page) {
+            dst.copy_from_slice(&buf[within..within + n]);
+        } else {
+            let base = bytes.base.as_deref().unwrap_or(&[]);
+            let start = usize::try_from(at).unwrap_or(usize::MAX);
+            let have = base.len().saturating_sub(start).min(n);
+            if have > 0 {
+                dst[..have].copy_from_slice(&base[start..start + have]);
+            }
+            dst[have..].fill(0);
+        }
+        done += n;
     }
-    bytes
-        .base
-        .as_ref()
-        .and_then(|base| base.get(offset as usize).copied())
-        .unwrap_or(0)
 }
 
 unsafe extern "C" fn cow_close(file: *mut ffi::sqlite3_file) -> c_int {
@@ -756,9 +773,7 @@ unsafe extern "C" fn cow_read(
     }
     let have = (bytes.size - offset) as usize;
     let n = amt.min(have);
-    for (i, slot) in out.iter_mut().enumerate().take(n) {
-        *slot = byte_at(&bytes, offset + i as u64);
-    }
+    read_at(&bytes, offset, &mut out[..n]);
     if n < amt {
         out[n..].fill(0);
         return ffi::SQLITE_IOERR_SHORT_READ;
@@ -790,18 +805,22 @@ unsafe extern "C" fn cow_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlit
         return ffi::SQLITE_IOERR;
     }
     let inner = unsafe { &*(*file.cast::<CowFile>()).inner };
-    let mut bytes = lock(&inner.bytes);
-    bytes.size = size as u64;
+    truncate_at(&mut lock(&inner.bytes), size as u64, &inner.private);
+    ffi::SQLITE_OK
+}
+
+/// Sets the size and drops the cursor's copies of the pages past it.
+fn truncate_at(bytes: &mut CowBytes, size: u64, private: &Option<Arc<AtomicU64>>) {
+    bytes.size = size;
     let keep = bytes.size.div_ceil(COW_PAGE);
     let before = bytes.dirty.len();
     bytes.dirty.retain(|page, _| *page < keep);
     let dropped = before.saturating_sub(bytes.dirty.len()) as u64;
     if dropped > 0
-        && let Some(counter) = &inner.private
+        && let Some(counter) = private
     {
         counter.fetch_sub(dropped * COW_PAGE, Ordering::Relaxed);
     }
-    ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn cow_sync(_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
@@ -1052,4 +1071,114 @@ pub(crate) fn arm_cow_vfs(name: &str) -> Result<(), String> {
         install_cow_methods(vfs);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cow_tests {
+    use super::*;
+
+    /// The byte-at-a-time read this module had before #975: the reference.
+    fn reference_byte_at(bytes: &CowBytes, offset: u64) -> u8 {
+        let page = offset / COW_PAGE;
+        let within = (offset % COW_PAGE) as usize;
+        if let Some(buf) = bytes.dirty.get(&page) {
+            return buf[within];
+        }
+        bytes
+            .base
+            .as_ref()
+            .and_then(|base| base.get(offset as usize).copied())
+            .unwrap_or(0)
+    }
+
+    /// The byte-at-a-time write this module had before #975: the reference.
+    fn reference_write_at(
+        bytes: &mut CowBytes,
+        offset: u64,
+        src: &[u8],
+        private: &Option<Arc<AtomicU64>>,
+    ) {
+        let end = offset + src.len() as u64;
+        if end > bytes.size {
+            bytes.size = end;
+        }
+        for (i, byte) in src.iter().enumerate() {
+            let at = offset + i as u64;
+            let page = at / COW_PAGE;
+            let within = (at % COW_PAGE) as usize;
+            if let std::collections::hash_map::Entry::Vacant(slot) = bytes.dirty.entry(page) {
+                let mut buf = Box::new([0u8; COW_PAGE as usize]);
+                if let Some(base) = &bytes.base {
+                    let start = (page * COW_PAGE) as usize;
+                    if start < base.len() {
+                        let n = (base.len() - start).min(COW_PAGE as usize);
+                        buf[..n].copy_from_slice(&base[start..start + n]);
+                    }
+                }
+                if let Some(counter) = private {
+                    counter.fetch_add(COW_PAGE, Ordering::Relaxed);
+                }
+                slot.insert(buf);
+            }
+            if let Some(buf) = bytes.dirty.get_mut(&page) {
+                buf[within] = *byte;
+            }
+        }
+    }
+
+    /// Unaligned writes, truncations and reads at random give the bytes and
+    /// the private-byte count of the byte-at-a-time functions (#975).
+    #[test]
+    fn page_wise_reads_and_writes_match_the_byte_wise_reference() {
+        let image: Arc<[u8]> = (0..3 * COW_PAGE + 123).map(|i| (i % 251) as u8).collect();
+        let fresh = || CowBytes {
+            base: Some(image.clone()),
+            dirty: HashMap::new(),
+            size: image.len() as u64,
+        };
+        let (mut fast, mut slow) = (fresh(), fresh());
+        let fast_private = Some(Arc::new(AtomicU64::new(0)));
+        let slow_private = Some(Arc::new(AtomicU64::new(0)));
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for step in 0..1_500u64 {
+            let offset = next(6 * COW_PAGE);
+            let len = next(3 * COW_PAGE) as usize + 1;
+            match next(5) {
+                0 | 1 => {
+                    let src: Vec<u8> = (0..len as u64).map(|i| (step + i) as u8).collect();
+                    write_at(&mut fast, offset, &src, &fast_private);
+                    reference_write_at(&mut slow, offset, &src, &slow_private);
+                }
+                2 => {
+                    truncate_at(&mut fast, offset, &fast_private);
+                    truncate_at(&mut slow, offset, &slow_private);
+                }
+                _ => {}
+            }
+            assert_eq!(fast.size, slow.size, "step {step}");
+            let n = len.min(fast.size.saturating_sub(offset) as usize);
+            let mut out = vec![0xA5; n];
+            read_at(&fast, offset, &mut out);
+            let expected: Vec<u8> = (0..n as u64)
+                .map(|i| reference_byte_at(&slow, offset + i))
+                .collect();
+            assert_eq!(out, expected, "step {step}: {n} bytes at {offset}");
+        }
+        let count = |private: &Option<Arc<AtomicU64>>| {
+            private
+                .as_ref()
+                .map(|counter| counter.load(Ordering::Relaxed))
+        };
+        assert_eq!(count(&fast_private), count(&slow_private));
+        assert_eq!(
+            count(&fast_private),
+            Some(fast.dirty.len() as u64 * COW_PAGE)
+        );
+    }
 }
