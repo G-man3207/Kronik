@@ -16,7 +16,8 @@
 # variant first, unless NO_BUILD=1. scripts/acceptance_m24.py runs the
 # command: the environment sets the scale (a small machine runs a reduced
 # shape, such as CLIENTS=100 ROOMS=5 SECONDS=60), the ports (PORT, default
-# 47510, and ADMIN_PORT, 47511) and the work directory, and it writes
+# 17510, and ADMIN_PORT, 17511, below the kernel's ephemeral range: see
+# acceptance_m24.py) and the work directory, and it writes
 # WORKDIR/report.json. Criterion 1's reference run is on the 2-vCPU test VPS.
 # Needs python3, cargo and Node.js 22.20 or later.
 set -euo pipefail
