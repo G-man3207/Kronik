@@ -3579,138 +3579,16 @@ impl Node {
         }
         let revision = lock(&runtime.cache.state).revision;
         for row in required.values().filter(|row| active(row)) {
-            if row.deleted && row.version_hash.is_empty() {
-                continue;
-            }
-            let key = (row.name.clone(), row.version);
-            if lock(&runtime.cache.state).values.contains_key(&key) {
-                continue;
-            }
-            if cached_only {
-                return Err(unavailable());
-            }
-            let scope = Scope::row(row);
-            if !runtime.cache.trusted(&scope) {
-                return Err(unavailable());
-            }
-            let mut from_backend = false;
-            let bytes = if row.backend == "file" {
-                let physical = row
-                    .source_version
-                    .parse::<u64>()
-                    .map_err(|_| unavailable())?;
-                if physical.to_string() != row.source_version {
-                    return Err(unavailable());
-                }
-                match runtime.retained_file_bytes(&row.name, physical).await {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        runtime.note_failed_row(row, "the retained file value cannot be read");
-                        return Err(error);
-                    }
-                }
-            } else if let Some(copy) = runtime.scrub_copy(row).await {
-                // The version's scrub-only copy (ADR 0142): the backend is not
-                // asked, and need not serve the version any more. It is held
-                // for scrubbing only, never as an operational value.
-                copy
-            } else {
-                from_backend = true;
-                let fetched = runtime
-                    .fetched(&scope, Some(&row.source_version), original.clone())
-                    .await
-                    .map_err(|error| {
-                        runtime.note_failed_row(row, error);
-                        runtime
-                            .cache
-                            .failure_version(&scope, Some(&row.source_version), error);
-                        unavailable()
-                    })?;
-                runtime
-                    .validate(&scope, &fetched, Some(&row.source_version))
-                    .map_err(|_| {
-                        runtime.note_failed_row(row, "the fetched value failed its checks");
-                        unavailable()
-                    })?;
-                fetched.value
-            };
-            if runtime
-                .file
-                .version_hash(&row.name, row.version, &bytes)
-                .map_err(|_| unavailable())?
-                != row.version_hash
-            {
-                runtime.note_failed_row(row, "the value does not match the recorded version hash");
-                return Err(unavailable());
-            }
-            if from_backend {
-                runtime.keep_scrub_copy(row, &bytes).await;
-            }
-            runtime.cache.insert(row, Arc::new(bytes), false, None)?;
+            certify_required_value(runtime, row, cached_only, &original).await?;
         }
         let file_rows = runtime.file_rows().await?;
         if let Some(prior) = &prior
-            && (file_rows.len() != prior.file_rows.len()
-                || file_rows
-                    .iter()
-                    .zip(&prior.file_rows)
-                    .any(|(current, prior)| {
-                        current.meta.name != prior.meta.name
-                            || current.meta.version != prior.meta.version
-                            || current.meta.version_hash != prior.meta.version_hash
-                            || current.deletion_applied_wall_ms.is_some()
-                                != prior.deletion_applied_wall_ms.is_some()
-                    }))
+            && file_rows_changed(&file_rows, &prior.file_rows)
         {
             return Err(unavailable());
         }
         for stored in &file_rows {
-            let cached = {
-                let state = lock(&runtime.cache.state);
-                state
-                    .scrub_file
-                    .get(&(stored.meta.name.clone(), stored.meta.version))
-                    .cloned()
-                    .or_else(|| {
-                        state
-                            .registry
-                            .iter()
-                            .filter(|(_, row)| {
-                                row.backend == "file"
-                                    && row.name == stored.meta.name
-                                    && row.source_version == stored.meta.version.to_string()
-                            })
-                            .find_map(|(key, _)| {
-                                state.values.get(key).map(|held| held.bytes.clone())
-                            })
-                    })
-            };
-            let covered = cached.is_some();
-            if cached_only {
-                if !covered {
-                    return Err(unavailable());
-                }
-                continue;
-            }
-            let bytes = match cached {
-                Some(bytes) => bytes,
-                None => Arc::new(
-                    runtime
-                        .retained_file_bytes(&stored.meta.name, stored.meta.version)
-                        .await?,
-                ),
-            };
-            if runtime
-                .file
-                .version_hash(&stored.meta.name, stored.meta.version, &bytes)
-                .map_err(|_| unavailable())?
-                != stored.meta.version_hash
-            {
-                return Err(unavailable());
-            }
-            if !covered {
-                runtime.cache.insert_scrub_file(&stored.meta, bytes)?;
-            }
+            certify_file_row(runtime, stored, cached_only).await?;
         }
         runtime
             .reconcile_native_file_changes(&file_changes, &required)
@@ -4320,6 +4198,151 @@ fn linked_secret_catalogues(
         }
     }
     catalogues
+}
+
+/// Puts one active required version's value in the cache, from the file
+/// backend, its scrub-only copy or the backend, after checking its hash.
+async fn certify_required_value(
+    runtime: &SecretRuntime,
+    row: &pb::SecretVersion,
+    cached_only: bool,
+    original: &AuthLease,
+) -> Result<(), ApiError> {
+    if row.deleted && row.version_hash.is_empty() {
+        return Ok(());
+    }
+    let key = (row.name.clone(), row.version);
+    if lock(&runtime.cache.state).values.contains_key(&key) {
+        return Ok(());
+    }
+    if cached_only {
+        return Err(unavailable());
+    }
+    let scope = Scope::row(row);
+    if !runtime.cache.trusted(&scope) {
+        return Err(unavailable());
+    }
+    let mut from_backend = false;
+    let bytes = if row.backend == "file" {
+        let physical = row
+            .source_version
+            .parse::<u64>()
+            .map_err(|_| unavailable())?;
+        if physical.to_string() != row.source_version {
+            return Err(unavailable());
+        }
+        match runtime.retained_file_bytes(&row.name, physical).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                runtime.note_failed_row(row, "the retained file value cannot be read");
+                return Err(error);
+            }
+        }
+    } else if let Some(copy) = runtime.scrub_copy(row).await {
+        // The version's scrub-only copy (ADR 0142): the backend is not
+        // asked, and need not serve the version any more. It is held
+        // for scrubbing only, never as an operational value.
+        copy
+    } else {
+        from_backend = true;
+        let fetched = runtime
+            .fetched(&scope, Some(&row.source_version), original.clone())
+            .await
+            .map_err(|error| {
+                runtime.note_failed_row(row, error);
+                runtime
+                    .cache
+                    .failure_version(&scope, Some(&row.source_version), error);
+                unavailable()
+            })?;
+        runtime
+            .validate(&scope, &fetched, Some(&row.source_version))
+            .map_err(|_| {
+                runtime.note_failed_row(row, "the fetched value failed its checks");
+                unavailable()
+            })?;
+        fetched.value
+    };
+    if runtime
+        .file
+        .version_hash(&row.name, row.version, &bytes)
+        .map_err(|_| unavailable())?
+        != row.version_hash
+    {
+        runtime.note_failed_row(row, "the value does not match the recorded version hash");
+        return Err(unavailable());
+    }
+    if from_backend {
+        runtime.keep_scrub_copy(row, &bytes).await;
+    }
+    runtime.cache.insert(row, Arc::new(bytes), false, None)?;
+    Ok(())
+}
+
+/// Whether the file rows differ from the ones the prior capture saw.
+fn file_rows_changed(current: &[SecretRowMeta], prior: &[SecretRowMeta]) -> bool {
+    current.len() != prior.len()
+        || current.iter().zip(prior).any(|(current, prior)| {
+            current.meta.name != prior.meta.name
+                || current.meta.version != prior.meta.version
+                || current.meta.version_hash != prior.meta.version_hash
+                || current.deletion_applied_wall_ms.is_some()
+                    != prior.deletion_applied_wall_ms.is_some()
+        })
+}
+
+/// Checks one stored file row against its version hash and puts it in
+/// the scrub-only file corpus when it is not covered yet.
+async fn certify_file_row(
+    runtime: &SecretRuntime,
+    stored: &SecretRowMeta,
+    cached_only: bool,
+) -> Result<(), ApiError> {
+    let cached = {
+        let state = lock(&runtime.cache.state);
+        state
+            .scrub_file
+            .get(&(stored.meta.name.clone(), stored.meta.version))
+            .cloned()
+            .or_else(|| {
+                state
+                    .registry
+                    .iter()
+                    .filter(|(_, row)| {
+                        row.backend == "file"
+                            && row.name == stored.meta.name
+                            && row.source_version == stored.meta.version.to_string()
+                    })
+                    .find_map(|(key, _)| state.values.get(key).map(|held| held.bytes.clone()))
+            })
+    };
+    let covered = cached.is_some();
+    if cached_only {
+        if !covered {
+            return Err(unavailable());
+        }
+        return Ok(());
+    }
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => Arc::new(
+            runtime
+                .retained_file_bytes(&stored.meta.name, stored.meta.version)
+                .await?,
+        ),
+    };
+    if runtime
+        .file
+        .version_hash(&stored.meta.name, stored.meta.version, &bytes)
+        .map_err(|_| unavailable())?
+        != stored.meta.version_hash
+    {
+        return Err(unavailable());
+    }
+    if !covered {
+        runtime.cache.insert_scrub_file(&stored.meta, bytes)?;
+    }
+    Ok(())
 }
 
 /// When the secret cycle begins its next pass after one that left a
