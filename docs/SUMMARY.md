@@ -163,3 +163,4 @@
 - [ADR 0162: Member-only seams wait for a Member runtime](adr/0162-member-seams-wait-for-a-member-runtime.md)
 - [ADR 0163: A pre-commit hook, and duplicate crates fail cargo-deny](adr/0163-commit-hook-and-duplicate-crates.md)
 - [ADR 0164: Snapshots from before v0.4 are certified from the log](adr/0164-legacy-snapshots-certified-from-the-log.md)
+- [ADR 0165: Causal trees without an LSN index](adr/0165-causal-trees-without-an-lsn-index.md)
