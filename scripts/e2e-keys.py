@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 
 sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # e2e-github-flow.py loads this file through runpy.run_path, which leaves scripts/ off sys.path
 from kronikd import artifact, command, docker_image, unix_api, wait_for, write  # noqa: E402
 
 IMAGES = {
