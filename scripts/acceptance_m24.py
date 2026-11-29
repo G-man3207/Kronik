@@ -59,6 +59,7 @@ class Node:
         config.write_text(text)
         self.dir = workdir
         self.port = port
+        self.secret_retries = 0
         self.daemon = Daemon(
             env("KRONIK_BIN", str(ROOT / "target/release/kronik")),
             str(workdir / "data"),
@@ -81,7 +82,19 @@ class Node:
             self.daemon.stop()
 
     def ok(self, method, path, body=None, timeout=60):
-        status, answer = self.daemon.api(method, path, body, timeout=timeout)
+        # A read that removes secret values answers 503 SECRET_UNAVAILABLE
+        # while the node rebuilds its secret inventory, every few minutes for
+        # the rebuild's length (#990): retry it, as the hint says, for at most
+        # 30 s. A mutation is never repeated.
+        deadline = time.monotonic() + 30
+        while True:
+            status, answer = self.daemon.api(method, path, body, timeout=timeout)
+            rebuilding = (status == 503 and isinstance(answer, dict)
+                          and answer.get("error", {}).get("code") == "SECRET_UNAVAILABLE")
+            if method != "GET" or not rebuilding or time.monotonic() >= deadline:
+                break
+            self.secret_retries += 1
+            time.sleep(0.25)
         if status != 200:
             raise Violation(f"{method} {path}: {status} {answer}")
         return answer
@@ -261,7 +274,7 @@ def load():
     finally:
         reap(lg)
         daemon.stop()
-    return finish(d, report)
+    return finish(d, report, daemon)
 
 
 def replay():
@@ -307,7 +320,7 @@ def replay():
         check(report, False, f"error: {e}")
     finally:
         daemon.stop()
-    return finish(d, report)
+    return finish(d, report, daemon)
 
 
 def restart():
@@ -359,10 +372,11 @@ def restart():
     finally:
         reap(lg)
         daemon.stop()
-    return finish(d, report)
+    return finish(d, report, daemon)
 
 
-def finish(d, report):
+def finish(d, report, node):
+    report["secret_unavailable_retries"] = node.secret_retries
     report["ok"] = not report.get("failed")
     (d / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     for c in report.get("checks", []):
