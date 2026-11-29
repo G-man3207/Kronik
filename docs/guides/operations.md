@@ -2449,14 +2449,24 @@ v0.5.0](https://github.com/G-man3207/Kronik/blob/v0.5.0/docs/guides/operations.m
 describes what was measured then and how retention ended it.
 
 **When the node cannot certify.** The log stands in for the missing ledger only
-while it still holds the records in question. A node whose ledger was imported
-from v0.3.0 or older cannot certify its inventory once its log no longer starts
-at LSN 1 (`kronik integrity` prints `Log first LSN`), if a `secret-reveal`
-grant or a foreign actor's secret was ever configured on it: the records that
-showed which versions reached an actor are gone. Every read that scrubs then
+while the node can account for its records. This concerns a node whose ledger
+was imported from v0.3.0 or older and on which a `secret-reveal` grant or a
+foreign actor's secret was ever configured. Such a node certifies while its log
+still starts at LSN 1 (`kronik integrity` prints `Log first LSN`). Once
+retention has compacted the log, it certifies if a finished certification had
+read the records that retention removed: each one notes how far it read in
+`secret-coverage.json` in the data directory, so a node that certified before
+the records were removed keeps certifying. Otherwise the records that showed
+which versions reached an actor are gone, and the node cannot certify. That is
+the case when the log was compacted before the node first certified under
+v0.4.1 or later, when `secret-coverage.json` was deleted, when certification
+kept failing (for example while an external backend was unreachable) until
+retention had removed records past the last finished certification, and on a
+restored node, since the file is never shipped. Every read that scrubs then
 answers 503 `SECRET_UNAVAILABLE`, and every operator mutation that carries a
 reason is refused with it. Without such a grant the node certifies whatever the
-start of its log. This follows from the code; it was not measured.
+start of its log. A test checks both outcomes on such a store (ADR 0164,
+amendment of 2026-11-29); on an installation it was not measured.
 
 **What was not tried.** KMS key sources, sealed (privacy-mode) values, secrets
 linked to an external backend, `[ship]`, and a check that finds a behavior
