@@ -803,6 +803,11 @@ acceptance scripts at the end of the list with the commands below. It does not r
   and the replay speed workload. A hosted runner's replay speed is not the
   brief's measurement (#611); the job fails only on a failed test, a failed
   demo or a non-empty identity diff.
+- **M10 hold:** the `m10-hold` job runs `scripts/acceptance-m10-hold.sh`,
+  which runs `a_proposal_outlives_its_client_and_wait_shows_progress` with
+  `KRONIK_TEST_HOLD_SECS=1800`: a replay held for 30 minutes survives the CLI
+  that started it, and `kronik proposal wait` stays attached until the hold
+  ends (M10 criterion 2, [m10-remote.md](design/m10-remote.md)).
 
 ### Results (development machine, 2026-10-25)
 
