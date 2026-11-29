@@ -59,7 +59,10 @@ hook runs `scripts/ci.sh fmt hygiene deny`. It needs `cargo-deny` on `PATH`,
 as the deny step does. `git commit --no-verify` skips the hook. The hook is
 local: GitHub still does not start CI on a pull request
 ([ADR 0110](docs/adr/0110-manual-github-workflows.md),
-[ADR 0163](docs/adr/0163-commit-hook-and-duplicate-crates.md)).
+[ADR 0163](docs/adr/0163-commit-hook-and-duplicate-crates.md)). It runs only
+in the checkout where `npm ci` ran: a linked worktree (`git worktree add`) has
+no `.husky/_`, so Git finds no hook there and commits without one. Run
+`scripts/ci.sh fmt hygiene deny` yourself before committing in one.
 
 `scripts/ci.sh` exits non-zero if any step fails. The M20 and M21 isolation
 checks are explicit and are not CI steps: they need root, runsc, systemd 255
@@ -196,6 +199,11 @@ or pull request does not spend hosted-runner minutes. Run `scripts/ci.sh`
 locally, and start the GitHub workflow by hand when a hosted run is needed.
 The Release workflow was already manual. See
 [ADR 0110](docs/adr/0110-manual-github-workflows.md).
+
+A pull request's description lists the `scripts/ci.sh` steps that were run
+and their results. Before each release, a maintainer runs `ci.yml` on the
+commit to be tagged, and the wiki's Project status page records the date and
+commit of the last green hosted run (ADR 0110, amendment of 2026-11-29).
 
 CI runs the steps of `scripts/ci.sh` in parallel jobs, each step once: fmt,
 clippy, hygiene, docs, book and deny; test; dst; musl; foreign; s3; examples, ts,

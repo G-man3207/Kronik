@@ -107,8 +107,11 @@ scripts/ci.sh clippy test    # selected steps
 
 It needs rustup, which installs the toolchain pinned in `rust-toolchain.toml`,
 and `cargo-deny`. `npm ci` at the repository root installs a Husky pre-commit
-hook that runs `scripts/ci.sh fmt hygiene deny` (ADR 0163). Hosted CI stays
-manual. Some steps need more:
+hook that runs `scripts/ci.sh fmt hygiene deny` (ADR 0163); a linked worktree
+has no hook, so run those steps there before committing. Hosted CI stays
+manual: list the steps you ran and their results in the pull request, and a
+maintainer runs `ci.yml` on the commit to be tagged before each release
+(ADR 0110). Some steps need more:
 
 - `test` needs the pinned Python runtime of the OIDC tests, prepared as
   `CONTRIBUTING.md` describes, in `KRONIK_TEST_PYTHON`. The step checks it
