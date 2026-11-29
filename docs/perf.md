@@ -30,12 +30,12 @@ helps.
 
 ## Machines
 
-| | development machine | test VPS | test machine (v0.5.0) |
-| --- | --- | --- | --- |
-| CPU | AMD EPYC 9354P, 8 vCPU | Intel Xeon Skylake, 2 vCPU | Intel Xeon Skylake, 4 vCPU (a KVM guest) |
-| Memory | 31 GB | 4 GB | 7.6 GiB |
-| OS | Debian 13 | Debian 13, no `/dev/kvm` | Ubuntu 22.04, Linux 5.15, no `/dev/kvm` |
-| 4 KiB `O_DSYNC` write | 1.08 ms | 0.85 ms | 1.07 to 1.23 ms |
+| | development machine | test VPS | test machine (since v0.5.0) | gate machine (v0.6.0) |
+| --- | --- | --- | --- | --- |
+| CPU | AMD EPYC 9354P, 8 vCPU | Intel Xeon Skylake, 2 vCPU | Intel Xeon Skylake, 4 vCPU (a KVM guest) | AMD EPYC Genoa, 4 vCPU (a KVM guest) |
+| Memory | 31 GB | 4 GB | 7.6 GiB | 7.6 GiB |
+| OS | Debian 13 | Debian 13, no `/dev/kvm` | Ubuntu 22.04, Linux 5.15, no `/dev/kvm` | Debian 13, Linux 6.12, no `/dev/kvm` |
+| 4 KiB `O_DSYNC` write | 1.08 ms | 0.85 ms | 1.07 to 1.23 ms | 0.37 to 0.40 ms |
 
 The v0.5.0 runs on the test machine stand in for the 2-vCPU test VPS: the
 daemon runs in a systemd scope confined to two of its CPUs and 4 GiB
@@ -705,6 +705,31 @@ frame at a time: the peak grew no more than for 100 MB. An earlier run on
 the test machine with a glibc 2.35 build of the same work grew the peak by
 at most 2.9 MiB.
 
+### Results with v0.6.0's candidate (2026-11-29)
+
+The VPS sizes on the test machine, with everything confined to two CPUs and
+4 GiB as `scripts/acceptance-m25.sh --confine` does. The daemon was a
+`0.6.0-dev` candidate built as the release builds it (`main` at `f26279cc`,
+SHA-256 `c833fa0f1b1983d26d1b2feda92039779f4364ee41b058183f1d7b14c44d03ef`),
+and the test binary was built for musl from `main` with #994. In two runs
+all four tests passed, in 33 s each. The larger size of each grew the peak
+RSS by:
+
+| What | Size | Run 1 | Run 2 |
+| --- | --- | ---: | ---: |
+| Upload | 300 MB | +0.5 MiB | +0.6 MiB |
+| Fetch | 40 MB | +0.3 MiB | +0.3 MiB |
+| Response | 1 GB | +0.2 MiB | +1.0 MiB |
+
+Before #994 the 1 GB response failed on this machine with the v0.5.0
+release binary and with the candidate. The test's media actor fetches the
+gigabyte in one effect, which on two CPUs takes about the default 10 s
+`effect_timeout`, so the fetch ended with `timeout`. With everything
+confined, both binaries failed three runs of three. With only the daemon
+confined and the client on the other two CPUs, v0.5.0 failed one run of
+two and the candidate none. The criterion is memory, not speed, so the
+test now gives that actor 600 s.
+
 ## Nightly checks (Definition of done)
 
 The Definition of done asks for a crash test of 1 000 `kill -9` cycles and
@@ -1032,6 +1057,57 @@ The run directories (the driver's log, `report.json` with every sample, the
 daemon's log and configuration, `vmstat` and `iostat`, and metric scrapes
 every 30 s) are kept with the project's release evidence, outside the
 repository.
+
+### Results with v0.6.0's candidates (2026-11-29)
+
+The published v0.5.0 binary
+(`d8995ed9b7219dcb4ae1d7932c111a56ff3fd9d4e9e255555f25d356eebfc215`) and
+two `0.6.0-dev` candidates built as the release builds it, on the test
+machine confined as above, with the driver's defaults, the daemon's default
+concurrency (16 turns at once on two CPUs,
+[ADR 0140](adr/0140-default-concurrency-follows-the-cpus.md)) and 10-minute
+steady phases. The first candidate was `main` at `1995c76a`
+(`50f7a919dfa235b7b5fc1718a8104c578b1421878125c1d6dbc73f5cc288469d`); the
+second was `main` at `f26279cc`
+(`c833fa0f1b1983d26d1b2feda92039779f4364ee41b058183f1d7b14c44d03ef`).
+`tools/loadgen` and `chat-ts` were built from the candidate's sources. Every
+run had 1,000 connections open in the steady phase and none after the close,
+no gap, duplicate, loss or unexpected close, and no dead letter. The daemon
+used about 1.3 of its two CPUs.
+
+| Binary | Deliveries | p50 / p99 / max | `VmHWM` | `VmRSS` growth | Result |
+| --- | ---: | --- | ---: | ---: | --- |
+| v0.5.0 | 1,200,680 | 29.4 / 151.0 / 470 ms | 494 MiB | +3.0 % | passes |
+| first candidate | 1,199,660 | 27.8 / 134.2 / 539 ms | 476 MiB | +2.3 % | passes |
+| v0.5.0 | 1,199,540 | 29.4 / 188.7 / 1,543 ms | 496 MiB | +2.6 % | fails the history check (below) |
+| first candidate | 1,200,400 | 28.8 / 222.3 / 1,810 ms | 473 MiB | +2.2 % | passes |
+| second candidate | 1,199,680 | 28.8 / 247.5 / 1,412 ms | 474 MiB | -0.6 % | passes |
+| second candidate | 1,200,400 | 28.8 / 243.3 / 1,709 ms | 476 MiB | +2.7 % | passes |
+| first candidate | 1,200,220 | 29.4 / 155.2 / 1,550 ms | 471 MiB | +1.9 % | passes |
+| second candidate | 1,200,980 | 28.8 / 255.9 / 2,372 ms | 479 MiB | +1.8 % | fails the p99 (255.9 ms) |
+| second candidate | 1,200,420 | 28.3 / 146.8 / 766 ms | 475 MiB | -0.7 % | passes |
+| first candidate | 1,201,560 | 29.4 / 318.8 / 2,181 ms | 478 MiB | -0.3 % | fails the p99 (318.8 ms) |
+
+The last four rows ran one after another, in the order first, second,
+second, first candidate, with one driver for both: the harness of `main` at
+`2a734237` and the same `tools/loadgen` and `chat-ts`, which no commit
+between the candidates changed.
+
+On this machine the p99 is close to the criterion's 250 ms, and it varies
+more from run to run than between the candidates: 134 to 319 ms over the
+candidates' eight runs, while the p50 stayed at 27.8 to 29.4 ms in every
+run. Two of those runs missed the criterion, one with each candidate (318.8
+and 255.9 ms). v0.5.0's two runs had 151.0 and 188.7 ms, too few to tell
+whether its tail differs. The maximum was 0.5 to 1.5 s with v0.5.0 and 0.5
+to 2.4 s with the candidates.
+
+The second v0.5.0 run failed only on reading the sample room's history. The
+read answered 503 `SECRET_UNAVAILABLE`, which every node answers to such a
+read while it rebuilds its secret inventory, every few minutes for the
+rebuild's length ([#990](https://github.com/G-man3207/Kronik/issues/990)).
+The driver now retries such a read for up to 30 s and counts the retries in
+its report (`secret_unavailable_retries`, #991). Every run from the fifth
+row on used it, and none of them needed a retry.
 
 ## The default turn concurrency (ADR 0140)
 
@@ -1512,6 +1588,36 @@ complete unchanged single-node replay at 5.350388559264805x, and a snapshot in
 page has different workload settings and is not compared to the historical
 pair.
 
+
+### Between-release gate, v0.5.0 against v0.6.0's candidate (2026-11-29)
+
+`scripts/benchmark-single-node.py` ran the published v0.5.0 binary
+(`d8995ed9…`) and the second `0.6.0-dev` candidate (`c833fa0f…`, see the
+M24 results) on the gate machine, alternating v0.5.0, candidate, v0.5.0,
+candidate. They used the same counter guest and generator, with profile
+`single-node-public`: 64 clients, 256 keys, 10 s per row after 2 s of
+warm-up, three repetitions, 2,000 gateway requests/s, and replay mode `both`
+with three threads. No request failed. Both pairs passed
+`scripts/check-performance.py`:
+
+| Measurement | v0.5.0, a / b | Candidate, a / b | Change, a / b |
+| --- | ---: | ---: | ---: |
+| Committed counter turns/s | 6,004.6 / 5,823.0 | 6,169.4 / 6,137.9 | +2.7 % / +5.4 % |
+| Gateway p99, ms | 20.45 / 20.97 | 19.92 / 20.45 | -2.6 % / -2.5 % |
+| Single-node replay ratio | 1.518 / 1.325 | 2.217 / 2.178 | +46.1 % / +64.4 % |
+| Snapshot creation, ms | 114.44 / 114.47 | 114.45 / 114.50 | +0.0 % / +0.0 % |
+
+Replay is faster because applying a record no longer compiles its SQL again
+(#611). The comparator also flags this machine's noise: v0.5.0's first run
+against its second fails the replay row (-12.7 %), so one pair can fail
+that row with no change at all. The gate was not rerun until green, and the
+threshold was not relaxed.
+
+The first candidate (`1995c76a`) failed the snapshot row on a second gate
+machine of the same type, by +43.9 % and +44.0 %. The `trees_lsn` index
+(#162) had grown the snapshot from 31.75 to 44.51 MB, at the same 3.6 ms
+per MB. [ADR 0165](adr/0165-causal-trees-without-an-lsn-index.md) dropped it
+(#981), and the second candidate's snapshot row is v0.5.0's.
 
 ### Adoption boundary and latest semantic tests
 
