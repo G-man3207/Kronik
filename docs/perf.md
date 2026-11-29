@@ -206,7 +206,7 @@ What changed:
 
 #402 removed the shortcut. Each continuous and both run now rebuilds
 production's store from the index before the diff, as a proposal does. The
-"before" rows are `bbc00dfb` (main before #402); the rest are this change. The
+"before" rows are `13fcca95` (main before #402); the rest are this change. The
 development machine has eight vCPUs, so these runs confine the whole release
 process to two of them (`taskset -c 0,1`), as the test VPS has two. 12 000
 requests at 200 req/s, 60.0 s production window, both-mode diff empty in every
@@ -240,7 +240,7 @@ v0.5.0, the process runs in a scope confined to two of its CPUs and 4 GiB
 --workers 2`), release, 12 000 requests at 200 req/s, 60.01 s production
 window, diff empty in every run. "v0.1" is `ac93821c`, the code the
 2026-10-26 VPS rows measured (its continuous and both runs still take the
-shortcut); "main" is `d0069063`; "#611" is the statement cache.
+shortcut); "main" is `3acea904`; "#611" is the statement cache.
 
 | Run | Binary | Load | Isolated | Continuous | Both |
 | --- | --- | --- | --- | --- | --- |
@@ -298,7 +298,7 @@ still compiled each time, as before.
 
 `replay_speed --workers 2`, release, the whole process confined to two CPUs
 (`taskset -c 0,1`), 12 000 requests at 200 req/s, 60.0 s production window,
-both-mode diff empty in every run. "before" is `8a9c678e` (main with the
+both-mode diff empty in every run. "before" is `90ed77b9` (main with the
 statement cache); "after" is this change. Each pair ran back to back. The
 load is the 1-minute value before each run and includes other work on the
 machine; that work disturbed "before" run 1, whose isolated replay took twice
@@ -709,7 +709,7 @@ at most 2.9 MiB.
 
 The VPS sizes on the test machine, with everything confined to two CPUs and
 4 GiB as `scripts/acceptance-m25.sh --confine` does. The daemon was a
-`0.6.0-dev` candidate built as the release builds it (`main` at `f26279cc`,
+`0.6.0-dev` candidate built as the release builds it (`main` at `1d86959f`,
 SHA-256 `c833fa0f1b1983d26d1b2feda92039779f4364ee41b058183f1d7b14c44d03ef`),
 and the test binary was built for musl from `main` with #994. In two runs
 all four tests passed, in 33 s each. The larger size of each grew the peak
@@ -1066,9 +1066,9 @@ two `0.6.0-dev` candidates built as the release builds it, on the test
 machine confined as above, with the driver's defaults, the daemon's default
 concurrency (16 turns at once on two CPUs,
 [ADR 0140](adr/0140-default-concurrency-follows-the-cpus.md)) and 10-minute
-steady phases. The first candidate was `main` at `1995c76a`
+steady phases. The first candidate was `main` at `ee3e046f`
 (`50f7a919dfa235b7b5fc1718a8104c578b1421878125c1d6dbc73f5cc288469d`); the
-second was `main` at `f26279cc`
+second was `main` at `1d86959f`
 (`c833fa0f1b1983d26d1b2feda92039779f4364ee41b058183f1d7b14c44d03ef`).
 `tools/loadgen` and `chat-ts` were built from the candidate's sources. Every
 run had 1,000 connections open in the steady phase and none after the close,
@@ -1090,7 +1090,7 @@ used about 1.3 of its two CPUs.
 
 The last four rows ran one after another, in the order first, second,
 second, first candidate, with one driver for both: the harness of `main` at
-`2a734237` and the same `tools/loadgen` and `chat-ts`, which no commit
+`66c31533` and the same `tools/loadgen` and `chat-ts`, which no commit
 between the candidates changed.
 
 On this machine the p99 is close to the criterion's 250 ms, and it varies
@@ -1300,7 +1300,7 @@ use.
   once, with the time each thread took per recording.
 - M24 criterion 1 as in [Long-lived connections
   (M24)](#long-lived-connections-m24), from glibc release builds of `main`
-  at `2652e47e` and of the same commit with the change, a run of each
+  at `997e3807` and of the same commit with the change, a run of each
   build in turn. On the development machine, with other workloads running,
   the daemon and the load generator ran in one systemd scope confined to
   four of its eight CPUs (so the daemon's default concurrency was 32) with
@@ -1613,7 +1613,7 @@ against its second fails the replay row (-12.7 %), so one pair can fail
 that row with no change at all. The gate was not rerun until green, and the
 threshold was not relaxed.
 
-The first candidate (`1995c76a`) failed the snapshot row on a second gate
+The first candidate (`ee3e046f`) failed the snapshot row on a second gate
 machine of the same type, by +43.9 % and +44.0 %. The `trees_lsn` index
 (#162) had grown the snapshot from 31.75 to 44.51 MB, at the same 3.6 ms
 per MB. [ADR 0165](adr/0165-causal-trees-without-an-lsn-index.md) dropped it
