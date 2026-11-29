@@ -1401,7 +1401,7 @@ impl TurnFx {
             self.rerun() && delivery == Delivery::Unsafe && self.recorded_raw(ordinal).is_none();
         let FetchHeaders {
             headers,
-            mut wire_secrets,
+            wire_secrets,
             mut failure,
         } = self
             .fetch_headers(
@@ -1587,52 +1587,9 @@ impl TurnFx {
                 .acquire(self.node.env.clock.as_ref(), &key, rate)
                 .await;
         }
-        // The values of secrets taken from the recording are needed on the
-        // wire again (replay-safe or idempotency-keyed re-execution).
-        for h in &request.headers {
-            if let Some(pb::http_effect_header::Value::Secret(s)) = &h.value
-                && !wire_secrets.iter().any(|(name, _)| *name == s.name)
-            {
-                let version = s
-                    .resolved_version()
-                    .map_err(|e| GateError::Host(e.to_string()))?;
-                let Some(v) = self.secret_value(&s.name, Some(version)).await? else {
-                    return Err(GateError::Prerequisite(ErrorCode::SecretVersionGone));
-                };
-                if v.meta.version_hash != s.version_hash {
-                    return Err(GateError::Prerequisite(ErrorCode::SecretVersionGone));
-                }
-                let bytes = Arc::new(Zeroizing::new(v.value));
-                self.remember_secret(s, bytes.clone());
-                wire_secrets.push((s.name.clone(), bytes));
-            }
-        }
-        let mut wire_headers: Vec<(String, String)> = Vec::new();
-        for h in &request.headers {
-            match &h.value {
-                Some(pb::http_effect_header::Value::Text(t)) => {
-                    wire_headers.push((h.name.clone(), t.clone()))
-                }
-                Some(pb::http_effect_header::Value::Secret(s)) => {
-                    if let Some((_, value)) = wire_secrets.iter().find(|(name, _)| *name == s.name)
-                    {
-                        let value = std::str::from_utf8(value).map_err(|_| {
-                            GateError::Host(
-                                "The credential cannot be used as an HTTP text header".into(),
-                            )
-                        })?;
-                        let rendered = if s.template.contains("{}") {
-                            s.template.replace("{}", value)
-                        } else {
-                            value.to_owned()
-                        };
-                        wire_headers.push((h.name.clone(), rendered));
-                    }
-                }
-                None => {}
-            }
-        }
-        wire_headers.push(("idempotency-key".into(), idem));
+        let wire_headers = self
+            .fetch_wire_headers(&request.headers, wire_secrets, idem)
+            .await?;
         let started = self.node.env.clock.monotonic();
         rec.offset_us = started.saturating_sub(self.spec.started).as_micros() as u64;
         // The response may take what is left of the turn's record after
@@ -2165,6 +2122,64 @@ impl TurnFx {
         let outcome = outcome_of_fetch(&record);
         self.push_recorded(record);
         outcome
+    }
+
+    /// The headers `fetch` sends: each recorded header with the values of its
+    /// secrets, resolved again at their recorded version when they come from
+    /// the recording, and the idempotency key last.
+    async fn fetch_wire_headers(
+        &self,
+        headers: &[pb::HttpEffectHeader],
+        mut wire_secrets: Vec<(String, Arc<Zeroizing<Vec<u8>>>)>,
+        idem: String,
+    ) -> Result<Vec<(String, String)>, GateError> {
+        // The values of secrets taken from the recording are needed on the
+        // wire again (replay-safe or idempotency-keyed re-execution).
+        for h in headers {
+            if let Some(pb::http_effect_header::Value::Secret(s)) = &h.value
+                && !wire_secrets.iter().any(|(name, _)| *name == s.name)
+            {
+                let version = s
+                    .resolved_version()
+                    .map_err(|e| GateError::Host(e.to_string()))?;
+                let Some(v) = self.secret_value(&s.name, Some(version)).await? else {
+                    return Err(GateError::Prerequisite(ErrorCode::SecretVersionGone));
+                };
+                if v.meta.version_hash != s.version_hash {
+                    return Err(GateError::Prerequisite(ErrorCode::SecretVersionGone));
+                }
+                let bytes = Arc::new(Zeroizing::new(v.value));
+                self.remember_secret(s, bytes.clone());
+                wire_secrets.push((s.name.clone(), bytes));
+            }
+        }
+        let mut wire_headers: Vec<(String, String)> = Vec::new();
+        for h in headers {
+            match &h.value {
+                Some(pb::http_effect_header::Value::Text(t)) => {
+                    wire_headers.push((h.name.clone(), t.clone()))
+                }
+                Some(pb::http_effect_header::Value::Secret(s)) => {
+                    if let Some((_, value)) = wire_secrets.iter().find(|(name, _)| *name == s.name)
+                    {
+                        let value = std::str::from_utf8(value).map_err(|_| {
+                            GateError::Host(
+                                "The credential cannot be used as an HTTP text header".into(),
+                            )
+                        })?;
+                        let rendered = if s.template.contains("{}") {
+                            s.template.replace("{}", value)
+                        } else {
+                            value.to_owned()
+                        };
+                        wire_headers.push((h.name.clone(), rendered));
+                    }
+                }
+                None => {}
+            }
+        }
+        wire_headers.push(("idempotency-key".into(), idem));
+        Ok(wire_headers)
     }
 
     /// A successful call's compensation, which a failed turn records and
