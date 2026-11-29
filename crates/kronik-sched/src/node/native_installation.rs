@@ -14,6 +14,10 @@ impl Node {
         operation
             .validate()
             .map_err(|error| ApiError::new(ErrorCode::BadRequest, error.to_string()))?;
+        // The record's reason is scrubbed against a certified inventory, which
+        // a first start may still be building (#957): wait before the lock,
+        // as the other control records do.
+        self.wait_out_rebuild_window().await;
         let held = self.lock_deploy_authorized(&authority).await?;
         let node = self.arc()?;
         let task = self.env.spawn("installation-identity", async move {
@@ -143,6 +147,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reasons, [audit(&node).reason]);
+    }
+
+    /// The first start records the identity while the secret cycle may still
+    /// be certifying the inventory: it waits that out instead of failing the
+    /// start with `SECRET_UNAVAILABLE` (#957).
+    #[tokio::test]
+    async fn the_installation_identity_waits_out_a_rebuild_window() {
+        let data = tempfile::tempdir().unwrap();
+        let node = crate::start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            data.path(),
+            NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        node.env()
+            .timeout(Duration::from_secs(60), node.secret_cycle_settled())
+            .await
+            .unwrap();
+        let window = node.hold_secret_rebuild_window().await.unwrap();
+        let mut record = {
+            let node = node.clone();
+            node.env()
+                .clone()
+                .spawn("installation-identity-test", async move {
+                    node.record_installation_identity(pb::InstallationIdentity {
+                        installation: "test".into(),
+                    })
+                    .await
+                })
+        };
+        assert!(
+            node.env()
+                .timeout(Duration::from_millis(300), &mut record)
+                .await
+                .is_err(),
+            "the installation identity did not wait for the inventory"
+        );
+        drop(window);
+        record.await.unwrap().unwrap();
+        assert!(
+            node.control_operation(ControlKind::Installation)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
