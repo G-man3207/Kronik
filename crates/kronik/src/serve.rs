@@ -635,6 +635,7 @@ fn node_config(
             snapshot_interval: config.retention.snapshot_interval.0,
             snapshots_kept: config.retention.snapshots_kept as usize,
             history: config.retention.history.0,
+            snapshot_secret_changes: config.ship.enabled,
         }),
         ingress_ttl: config.gateway.idempotency_ttl.0,
         segment_max_bytes: Some(config.log.segment_max_mb * 1024 * 1024),

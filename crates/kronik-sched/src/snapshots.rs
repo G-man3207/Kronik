@@ -27,6 +27,10 @@ pub struct StorageConfig {
     pub snapshots_kept: usize,
     /// `retention.history` (default 7 d).
     pub history: Duration,
+    /// A snapshot after each `kronik secret set`: on when the node ships
+    /// (`[ship] enabled`), because a built-in secret's value reaches the
+    /// bucket only inside a snapshot (#979).
+    pub snapshot_secret_changes: bool,
 }
 
 impl StorageConfig {
@@ -36,6 +40,7 @@ impl StorageConfig {
             snapshot_interval: Duration::from_secs(3600),
             snapshots_kept: 48,
             history: Duration::from_secs(7 * 86_400),
+            snapshot_secret_changes: false,
         }
     }
 }
@@ -985,6 +990,29 @@ impl Node {
             });
         }
         Ok(())
+    }
+
+    /// When the node ships, a snapshot in the background after a built-in
+    /// secret's new version is committed. The value reaches the bucket only
+    /// inside a snapshot, and a node restored from a bucket without it
+    /// fails every read that scrubs (#979). A failure is logged; the next
+    /// snapshot carries the value then.
+    pub(crate) fn after_secret_change(&self) {
+        if !self
+            .cfg
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.snapshot_secret_changes)
+        {
+            return;
+        }
+        if let Some(node) = self.me() {
+            self.env.spawn("secret-snapshot", async move {
+                if let Err(e) = node.snapshot_if_changed("secret").await {
+                    tracing::warn!(error = %e.message, "the snapshot after a secret change failed");
+                }
+            });
+        }
     }
 
     async fn erasure_snapshot(&self, erasure_lsn: Lsn) -> Result<(), ApiError> {

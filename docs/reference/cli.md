@@ -1217,7 +1217,8 @@ value that is text, so `echo "$VALUE" |` works too; other bytes are kept
 exactly. Names are up to 64 of `a-z`, `0-9`, `_`, `.` and `-`, starting
 with a letter or a digit. The value is never shown, by this command or any
 other; the log and the API know a secret by its name and a keyed hash of
-each version.
+each version. On a node that ships, the daemon then takes a snapshot in the
+background, because the value reaches the bucket only inside one (#979).
 
 ```text
 $ printf %s "$VALUE" | kronik secret set stripe-key --reason "payments"

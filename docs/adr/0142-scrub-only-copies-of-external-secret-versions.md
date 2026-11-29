@@ -130,3 +130,39 @@ to keep encrypted, scrub-only copies of the recorded versions.
   version a callee holds, a restart answers `actors inspect` and `history`
   with 200 and the placeholder, the backend is not asked for that version,
   and neither value is in plaintext in `keys/` or the snapshot.
+
+## Amendment 2026-11-29: a snapshot after `secret set` on a node that ships
+
+Point 6 says that a built-in secret set after the newest shipped snapshot has
+its value only on the source machine. A destroyed-VPS drill showed what
+follows on the restored node (#979). Its log records the version, the
+scrub inventory needs the value, and no backend can serve it. So every read
+that scrubs answers 503 `SECRET_UNAVAILABLE` for good, and neither
+`secret set` nor `secret delete` changes that. With the default
+`snapshot_interval`, that is any version set in the last hour before the
+loss.
+
+Decision: when `[ship]` is enabled, a successful `kronik secret set` takes a
+snapshot in the background, as an erasure does (`Node::after_secret_change`).
+The shipper sends it in its next round, so the bucket holds the value
+seconds after the change. If that snapshot fails, the failure is logged and
+the next snapshot carries the value. A node that does not ship takes no
+extra snapshot, because the live `secrets.db` is all it needs.
+
+Consequences:
+
+- The window shrinks from up to `snapshot_interval` to the snapshot's time
+  plus about a shipping round. A loss within it still leaves the restored
+  node in the state above. The operations guide says so and tells the
+  operator to check `ship.json` after a change; #980 is the repair.
+- A burst of `secret set` takes a snapshot for each change that something
+  followed. Retention thins snapshots as before (`snapshots_kept`, one a day
+  in the window), so a burst replaces older snapshots in the newest slots.
+- Linked secrets are unchanged: a restored node fetches a version without a
+  copy from its backend once, as point 6 says.
+- Verified by `a_secret_set_on_a_node_that_ships_reaches_the_bucket_in_a_snapshot`
+  (`crates/kronik/tests/master_key.rs`). A node that ships sets a secret
+  after its newest shipped snapshot, a snapshot that holds the change
+  reaches the bucket without a request, and after a `kill -9`, a node
+  restored from the bucket computes the new version's HMAC and answers the
+  reads that scrub.
