@@ -89,7 +89,8 @@ environment, masked; `read,propose` for `propose` and `verify`,
   running, `--async` (criterion 2). A default run holds for
   `KRONIK_TEST_HOLD_SECS` seconds (0), so it does not prove the duration.
   The 30-minute proof, with `proposal wait` still attached, is not a
-  `scripts/ci.sh` step. Run `scripts/acceptance-m10-hold.sh`, which sets
+  `scripts/ci.sh` step; the nightly workflow's `m10-hold` job runs it.
+  Locally, run `scripts/acceptance-m10-hold.sh`, which sets
   the hold to 1800 seconds and runs `KRONIK_TEST_HOLD_SECS=1800 cargo test --locked -p kronik --test remote a_proposal_outlives_its_client_and_wait_shows_progress -- --exact`.
   The test fails if the job is reaped, a token expires, or `proposal wait`
   gives up before that hold ends.
