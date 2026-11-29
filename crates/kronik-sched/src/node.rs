@@ -745,40 +745,15 @@ impl Node {
         } = parts;
         let publication = Arc::new(Mutex::new(()));
         let lifecycle = Arc::new(crate::native_execution::Lifecycle::new(ownership));
-        let secret_runtime = match &secrets {
-            Some(file) => {
-                let backends = kronik_privacy::secret_backend::config::Backends::new(
-                    &env,
-                    &config.secret_settings,
-                    key_source.as_ref().map(|source| source.master()),
-                )
-                .await
-                .map_err(StartError::SecretConfig)?;
-                Some(
-                    crate::secrets::SecretRuntime::new(
-                        env.clone(),
-                        file.clone(),
-                        backends,
-                        config.secret_settings.clone(),
-                        publication.clone(),
-                        &lifecycle,
-                    )
-                    .map_err(|error| StartError::Corrupt(error.to_string()))?,
-                )
-            }
-            None => {
-                config
-                    .secret_settings
-                    .check()
-                    .map_err(StartError::SecretConfig)?;
-                if !config.secret_settings.backends.is_empty() {
-                    return Err(StartError::SecretConfig(
-                        "Secret backends require the loaded encrypted secret store".into(),
-                    ));
-                }
-                None
-            }
-        };
+        let secret_runtime = Self::start_secret_runtime(
+            &env,
+            &config.secret_settings,
+            secrets.as_ref(),
+            key_source.as_ref(),
+            &publication,
+            &lifecycle,
+        )
+        .await?;
         let sealer = sealer.unwrap_or_else(|| Arc::new(Sealer::plain()));
         // The store opens sealed SQL changesets while it replays the log
         // (docs/design/m8-privacy.md §4).
@@ -850,24 +825,7 @@ impl Node {
         }
         // Data written by another engine needs a passing `kronik upgrade
         // check` first (docs/design/m6-storage.md §7).
-        let (recorded, epoch_now) = {
-            let db = store.db();
-            (db.engine_version()?, db.config_epoch()?)
-        };
-        let upgrade = match &config.storage {
-            Some(s) => match crate::upgrade::gate(
-                &s.data_dir,
-                recorded.as_deref(),
-                kronik_runtime::ENGINE_VERSION,
-                epoch_now,
-                env.clock.wall_ms(),
-            ) {
-                crate::upgrade::Gate::Same => None,
-                crate::upgrade::Gate::Upgrade(u) => Some(u),
-                crate::upgrade::Gate::Refuse(m) => return Err(StartError::EngineMismatch(m)),
-            },
-            None => None,
-        };
+        let upgrade = Self::upgrade_at_start(&env, &config, &store)?;
 
         let (hwm, epoch, kind_rows, mailbox, config_records, open_turns, timers, erasures) = {
             let db = store.db();
@@ -890,18 +848,7 @@ impl Node {
         // between the two steps; recover_erasures commits the record below):
         // until then, every value of the subject that was read back predates
         // its erasure (crate::erasure).
-        let unrecorded: Vec<(String, u32)> = sealer
-            .erasures()
-            .map_err(|e| StartError::Erasure(format!("keystore: {e}")))?
-            .into_iter()
-            .filter(|k| {
-                !erasures.iter().any(|(subject, version, _)| {
-                    *subject == k.subject && *version >= k.last_version
-                })
-            })
-            .map(|k| (k.subject, k.last_version))
-            .collect();
-        let erasure_marks = crate::erasure::Marks::load(erasures, unrecorded);
+        let erasure_marks = Self::erasure_marks_at_start(&sealer, erasures)?;
         let mut history = ConfigHistory::default().with_sql_default(config.sql_bytes_per_actor);
         for (_, r) in config_records {
             history.push(r);
@@ -1098,25 +1045,7 @@ impl Node {
         // Bounded: the closed segments are applied already at this point, and
         // a start must never hang on the fix (an applier that died without a
         // fatal state would never get there).
-        if node.sealer.keystore().is_some() {
-            let fixed = match node
-                .env
-                .timeout(RESEAL_FIX_AT_START, node.finish_reseal_fixes())
-                .await
-            {
-                Ok(fixed) => fixed.map_err(|e| e.message),
-                Err(_) => Err(format!(
-                    "the closed segments were not applied within {RESEAL_FIX_AT_START:?}"
-                )),
-            };
-            if let Err(error) = fixed {
-                tracing::error!(
-                    %error,
-                    "fixing state.db for a resealed segment failed: the reseal, and every \
-                     erasure, stay pending in privacy status until a reseal pass fixes it"
-                );
-            }
-        }
+        node.fix_reseals_at_start().await;
         // The files of erased blobs that a stop left behind (M26 §9.3).
         node.delete_erased_blobs_logged().await;
         // And the files of erased subjects that no record references, which
@@ -1276,6 +1205,122 @@ impl Node {
         );
         startup.0 = None;
         Ok(node)
+    }
+
+    /// The secret runtime of a node with a secret store. Without one, the
+    /// secret settings must check and name no backend.
+    async fn start_secret_runtime(
+        env: &Env,
+        settings: &kronik_privacy::secret_backend::config::Settings,
+        secrets: Option<&Arc<SecretStore>>,
+        key_source: Option<&Arc<kronik_privacy::key_source::KeySource>>,
+        publication: &Arc<Mutex<()>>,
+        lifecycle: &Arc<crate::native_execution::Lifecycle>,
+    ) -> Result<Option<Arc<crate::secrets::SecretRuntime>>, StartError> {
+        Ok(match secrets {
+            Some(file) => {
+                let backends = kronik_privacy::secret_backend::config::Backends::new(
+                    env,
+                    settings,
+                    key_source.map(|source| source.master()),
+                )
+                .await
+                .map_err(StartError::SecretConfig)?;
+                Some(
+                    crate::secrets::SecretRuntime::new(
+                        env.clone(),
+                        file.clone(),
+                        backends,
+                        settings.clone(),
+                        publication.clone(),
+                        lifecycle,
+                    )
+                    .map_err(|error| StartError::Corrupt(error.to_string()))?,
+                )
+            }
+            None => {
+                settings.check().map_err(StartError::SecretConfig)?;
+                if !settings.backends.is_empty() {
+                    return Err(StartError::SecretConfig(
+                        "Secret backends require the loaded encrypted secret store".into(),
+                    ));
+                }
+                None
+            }
+        })
+    }
+
+    /// The engine upgrade this start records: `Some` when another engine
+    /// wrote the data and a passing `kronik upgrade check` allows this one;
+    /// an error when it does not.
+    fn upgrade_at_start(
+        env: &Env,
+        config: &NodeConfig,
+        store: &Store,
+    ) -> Result<Option<pb::EngineUpgrade>, StartError> {
+        let (recorded, epoch_now) = {
+            let db = store.db();
+            (db.engine_version()?, db.config_epoch()?)
+        };
+        Ok(match &config.storage {
+            Some(s) => match crate::upgrade::gate(
+                &s.data_dir,
+                recorded.as_deref(),
+                kronik_runtime::ENGINE_VERSION,
+                epoch_now,
+                env.clock.wall_ms(),
+            ) {
+                crate::upgrade::Gate::Same => None,
+                crate::upgrade::Gate::Upgrade(u) => Some(u),
+                crate::upgrade::Gate::Refuse(m) => return Err(StartError::EngineMismatch(m)),
+            },
+            None => None,
+        })
+    }
+
+    /// The erasure marks at start: the recorded erasures and those the
+    /// keystore made without a record yet.
+    fn erasure_marks_at_start(
+        sealer: &Sealer,
+        erasures: Vec<(String, u32, Lsn)>,
+    ) -> Result<crate::erasure::Marks, StartError> {
+        let unrecorded: Vec<(String, u32)> = sealer
+            .erasures()
+            .map_err(|e| StartError::Erasure(format!("keystore: {e}")))?
+            .into_iter()
+            .filter(|k| {
+                !erasures.iter().any(|(subject, version, _)| {
+                    *subject == k.subject && *version >= k.last_version
+                })
+            })
+            .map(|k| (k.subject, k.last_version))
+            .collect();
+        Ok(crate::erasure::Marks::load(erasures, unrecorded))
+    }
+
+    /// Fixes state.db for a reseal that stopped half done, within
+    /// `RESEAL_FIX_AT_START`. A failure is logged and leaves the reseal
+    /// pending.
+    async fn fix_reseals_at_start(&self) {
+        if self.sealer.keystore().is_some() {
+            let fixed = match self
+                .env
+                .timeout(RESEAL_FIX_AT_START, self.finish_reseal_fixes())
+                .await
+            {
+                Ok(fixed) => fixed.map_err(|e| e.message),
+                Err(_) => Err(format!(
+                    "the closed segments were not applied within {RESEAL_FIX_AT_START:?}"
+                )),
+            };
+            if let Err(error) = fixed {
+                tracing::error!(
+                    %error,
+                    "fixing state.db for a resealed segment failed: the reseal, and every \
+                     erasure, stay pending in privacy status until a reseal pass fixes it"
+                );
+            }
+        }
     }
 
     pub fn branch(&self) -> &str {
