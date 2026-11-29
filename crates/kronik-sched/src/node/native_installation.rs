@@ -41,7 +41,7 @@ impl Node {
                     reason: "initialize installation identity".into(),
                     wall_time_ms: node.env.clock.wall_ms(),
                 };
-                let record = node.control_audit_record(operation, audit)?;
+                let record = node.system_control_audit_record(operation, audit)?;
                 let lsn = node.commit_authorized(record, authority).await?;
                 Ok(SourcePos::Actor { shard: None, lsn })
             }
@@ -192,6 +192,61 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A first start whose inventory cannot be certified still records the
+    /// installation identity, a fixed system record, with its reason
+    /// withheld (#962). Here a snapshot whose `state.db` lost its secret
+    /// ledger, in a store that was never a legacy one, keeps the inventory
+    /// uncertified.
+    #[test]
+    fn the_installation_identity_withholds_its_reason_when_the_inventory_cannot_be_certified() {
+        let data = tempfile::tempdir().unwrap();
+        let start = || async {
+            crate::start_local(
+                Env::real(tokio::runtime::Handle::current()),
+                data.path(),
+                NodeConfig::default(),
+            )
+            .await
+            .unwrap()
+        };
+        let lsn = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let node = start().await;
+            let authority = node.local_operator_authority().unwrap();
+            node.snapshot("test", authority).await.unwrap().lsn
+        });
+        let snapshot = crate::snapshots::snapshots_dir(data.path(), "main")
+            .join(format!("{lsn:020}"))
+            .join("state.db");
+        rusqlite::Connection::open(snapshot)
+            .unwrap()
+            .execute_batch("DROP TABLE secret_versions")
+            .unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let node = start().await;
+            assert!(node.secret_values().is_err(), "the inventory was certified");
+            let SourcePos::Actor { lsn, .. } = node
+                .record_installation_identity(pb::InstallationIdentity {
+                    installation: "test".into(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("a native record has an actor position")
+            };
+            let mut reasons = Vec::new();
+            node.reader()
+                .read(lsn, lsn, |c| {
+                    if let Record::AuditEvent(event) = c.record {
+                        reasons.push(event.audit.unwrap().reason);
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(reasons, [crate::scrub::WITHHELD]);
+        });
     }
 
     #[tokio::test]
