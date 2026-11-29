@@ -5,6 +5,10 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- The M25 acceptance test gives the `media` kind a 10-minute effect timeout:
+  at the VPS sizes, a 1 GB fetch on two CPUs takes about the default 10 s,
+  and the test failed on its speed, with v0.5.0 too, although the criterion
+  is constant memory (#994).
 - The operations guide and `kronik explain SECRET_UNAVAILABLE` say that a
   read that removes secret values answers 503 `SECRET_UNAVAILABLE` while the
   periodic rebuild of the secret inventory runs: every 70% to 90% of
