@@ -481,6 +481,18 @@ fn retention_deletes_old_segments_a_snapshot_covers() {
     let before = kronik_log::segment_starts(&log_dir).unwrap();
     assert!(before.len() > 3, "{before:?}");
     assert_eq!(before[0], 1);
+    let trees_below = |p: &Proc, lsn: i64| -> i64 {
+        p.node
+            .store()
+            .db()
+            .conn()
+            .query_row("SELECT count(*) FROM trees WHERE lsn < ?1", [lsn], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let trees = trees_below(&p, i64::MAX);
+    assert!(trees > 0, "the turns have causal trees");
     // Without a snapshot nothing is deleted.
     let storage = StorageConfig {
         history: std::time::Duration::ZERO,
@@ -501,9 +513,15 @@ fn retention_deletes_old_segments_a_snapshot_covers() {
         m.lsn
     );
     let hash = p.node.store().state_hash().unwrap();
-    // The index forgets what the deleted segments held.
+    // The index forgets what the deleted segments held, the causal trees
+    // too: their `segments` rows went, so the `trees` delete ran (#981).
     let early = p.node.store().db().turn(2).unwrap();
     assert!(early.is_none());
+    assert_eq!(trees_below(&p, after[0] as i64), 0);
+    assert!(
+        trees_below(&p, i64::MAX) < trees,
+        "the segments held causal trees"
+    );
     p.send("counter/k0", "increment", "");
     let hash_after_send = p.node.store().state_hash().unwrap();
     drop(p);
@@ -719,8 +737,8 @@ fn the_audit_hold_gives_way_between_snapshot_passes() {
 /// delete `trees` or ingress keys when no segment went and no ingress key
 /// is past TTL. `db_compactions` increments only immediately before that
 /// locked delete, so an unchanged count means the state.db mutex was not
-/// held for a scan of the large `trees` table. The delete's plan on that
-/// table is a search, not a scan.
+/// held for a scan of the large `trees` table. That delete scans, so it
+/// runs only when a segment went (#981).
 #[test]
 fn a_noop_hourly_retention_does_not_scan_trees_under_the_store_lock() {
     let dir = tempdir();
@@ -738,23 +756,6 @@ fn a_noop_hourly_retention_does_not_scan_trees_under_the_store_lock() {
             }
         }
         tx.commit().unwrap();
-        let mut plan = db
-            .conn()
-            .prepare("EXPLAIN QUERY PLAN DELETE FROM trees WHERE lsn < ?1")
-            .unwrap();
-        let detail: Vec<String> = plan
-            .query_map([1i64], |r| r.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert!(
-            detail.iter().any(|d| d.starts_with("SEARCH ")),
-            "trees delete has no indexed lookup: {detail:?}"
-        );
-        assert!(
-            detail.iter().all(|d| !d.starts_with("SCAN ")),
-            "trees delete scans: {detail:?}"
-        );
     }
     let storage = p.node.storage_config().unwrap().clone();
     let before = p.node.db_compactions();
@@ -775,8 +776,9 @@ fn a_noop_hourly_retention_does_not_scan_trees_under_the_store_lock() {
 }
 
 /// An ingress key past TTL is still deleted when no segment went. A key at
-/// the high-water mark, and a `trees` row at or above the log's first LSN,
-/// stay. A row below the first LSN goes with the indexed delete.
+/// the high-water mark stays, and so do the `trees` rows: their delete
+/// scans and waits for a segment to go (#981). A row below the log's first
+/// LSN joins no `turn_index` row, so no causal tree shows it.
 #[test]
 fn hourly_retention_deletes_an_ingress_key_past_ttl_without_a_segment() {
     let dir = tempdir();
@@ -826,7 +828,7 @@ fn hourly_retention_deletes_an_ingress_key_past_ttl_without_a_segment() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(roots, ["kept"]);
+    assert_eq!(roots, ["gone", "kept"]);
 }
 
 /// A rewind during delivery holds its cut until matching durable completion.
