@@ -57,14 +57,13 @@ BLOB_SIZES = {"upload": 200_000, "fetched": 150_000, "written": 120_000, "callee
 # years after the producer ran, so no verification of the corpus fires it.
 TIMER_DELAY_MS = 50 * 365 * 24 * 3600 * 1000
 BLOB_HASH = re.compile(r"b3s?:[0-9a-f]{64}")
-# HOOK, review finding F1: a call answered with a blob the CALLEE wrote
-# (media/kw calls media/cw, whose `write` answers with the blob, and keeps the
-# reply's blob). A binary without the fix fails the caller with a
-# prerequisite failure (HTTP 503), so the scenario leaves it out. Once the
-# release that the corpus is produced from has the fix, set this to True:
-# produce_blobs then records it, and the verifier checks it with the other
-# blobs and holds (nothing else to change).
-CALLEE_WRITTEN_REPLY = False
+# Review finding F1: a call answered with a blob the CALLEE wrote (media/kw
+# calls media/cw, whose `write` answers with the blob, and keeps the reply's
+# blob). A binary without the fix fails the caller with a prerequisite
+# failure (HTTP 503). v0.5.0 had the fix, but its case was produced with this
+# off; the cases from v0.6.0 on record the call, and the verifier checks it
+# with the other blobs and holds that a case's manifest lists.
+CALLEE_WRITTEN_REPLY = True
 # The room of the connection scenario, and what its members send and see.
 ROOM = "compat"
 ROOM_QUERIES = ("messages", "closes", "seq")
