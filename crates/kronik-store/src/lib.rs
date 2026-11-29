@@ -826,7 +826,10 @@ impl Store {
         if self.db().sql_subjects_ready()? {
             return Ok(());
         }
-        for (kind, key) in self.db().sql_actor_refs()? {
+        // A local: a guard in the `for` head would last the whole loop, and
+        // the body locks `state.db` again (#958).
+        let actors = self.db().sql_actor_refs()?;
+        for (kind, key) in actors {
             let name = format!("{kind}/{key}");
             let subjects = {
                 let db = self.sql.get(&name)?;
@@ -1036,6 +1039,45 @@ mod erasure_lock_tests {
             assert_eq!(c.get(), 1, "the actor database was not checkpointed");
         });
         assert!(!apply_lock_held());
+    }
+
+    /// Issue #958: a `state.db` from before the subject index (v0.5.0 and
+    /// earlier) with an SQL actor opens, and the one-time backfill indexes
+    /// the actor's subjects and sets the flag.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_store_from_before_the_subject_index_backfills_it_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = file_store(dir.path(), 8);
+            store.apply(&[sql_turn(1, "a", CREATE_NOTES)]).unwrap();
+            store
+                .db()
+                .conn()
+                .execute_batch(
+                    "DELETE FROM sql_subjects; DELETE FROM meta WHERE k = 'sql_subjects'",
+                )
+                .unwrap();
+        }
+        // A row with a subject, as an older release left it: no index row.
+        rusqlite::Connection::open(crate::sql::actor_file(&dir.path().join("sql"), "notes/a"))
+            .unwrap()
+            .execute(
+                "INSERT INTO notes (body, _subject) VALUES ('mine', 'user:1')",
+                [],
+            )
+            .unwrap();
+        // On a thread: a backfill that waits forever fails the test instead
+        // of hanging the run.
+        let (opened, open) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        std::thread::spawn(move || opened.send(file_store(&path, 8)));
+        let store = open
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the store did not open");
+        let db = store.db();
+        assert!(db.sql_subjects_ready().unwrap());
+        assert_eq!(db.sql_actors_for_subject("user:1").unwrap(), ["notes/a"]);
     }
 
     /// Issue #196: one subject's erasure does not open every SQL actor or
