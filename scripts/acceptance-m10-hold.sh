@@ -9,7 +9,8 @@
 # gives up before the hold ends. Expect a little over 30 minutes, plus the
 # time to build the test.
 #
-# Not a `scripts/ci.sh` step, and not started by a push or a schedule.
+# Not a `scripts/ci.sh` step. The nightly workflow's m10-hold job runs it;
+# like every hosted workflow, nightly starts only by hand (ADR 0110).
 #
 # Usage: scripts/acceptance-m10-hold.sh
 #
