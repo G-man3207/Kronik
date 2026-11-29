@@ -287,7 +287,7 @@ impl Store {
             sql_rewrite: Mutex::new(None),
             cow,
         });
-        store.backfill_sql_subjects()?;
+        store.backfill_sql_subjects(false)?;
         Ok(store)
     }
 
@@ -822,8 +822,10 @@ impl Store {
 
     /// Databases written before `sql_subjects` existed: one scan, outside
     /// the apply lock, then the flag so an erasure does not repeat it.
-    fn backfill_sql_subjects(&self) -> Result<(), StoreError> {
-        if self.db().sql_subjects_ready()? {
+    /// `again`: scan despite the flag, for the rows that a release without
+    /// the index wrote since (#1005).
+    fn backfill_sql_subjects(&self, again: bool) -> Result<(), StoreError> {
+        if !again && self.db().sql_subjects_ready()? {
             return Ok(());
         }
         // A local: a guard in the `for` head would last the whole loop, and
@@ -841,6 +843,17 @@ impl Store {
         }
         self.db().mark_sql_subjects_ready()?;
         Ok(())
+    }
+
+    /// Fills the subject indexes again after another engine served this
+    /// data (the start that records an engine upgrade, before any turn). A
+    /// release without them, such as v0.5.0, adds no `sql_subjects` row for
+    /// the SQL rows it writes and no `subject` to the timers and mailbox rows
+    /// it queues, and an erasure finds a subject's SQL actors and queued
+    /// bodies only through them (#1005). Neither is part of the state hash.
+    pub fn refill_subject_indexes(&self) -> Result<(), StoreError> {
+        self.db().refill_queued_subjects()?;
+        self.backfill_sql_subjects(true)
     }
 
     fn checkpoint_erased(&self, names: &[String]) {

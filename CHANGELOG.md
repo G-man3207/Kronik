@@ -5,6 +5,16 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- A start that records an engine upgrade fills the subject indexes again
+  before it runs a turn: `sql_subjects`, which names the SQL actors that
+  hold a subject's rows, and the `subject` of queued timers and mailbox
+  rows. An erasure finds a subject's SQL actors and queued bodies only
+  through them, and v0.5.0 writes neither. So after going back to v0.5.0 and
+  upgrading again, an erasure left the subject's SQL rows in an actor that
+  had none of them before, and did not tombstone a timer or mailbox body
+  that v0.5.0 had queued in the clear: that turn still ran with the erased
+  values. Development builds since v0.5.0 had the gap; v0.5.0 scans every
+  actor and queued body (#1005).
 - The `kronik` crate's tests run their client commands with an empty
   `KRONIK_CONFIG`. A command without one reads `/etc/kronik/kronik.toml`
   when it exists, so on a machine with an installed node the M26 restore

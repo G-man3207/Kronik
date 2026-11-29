@@ -826,6 +826,11 @@ impl Node {
         // Data written by another engine needs a passing `kronik upgrade
         // check` first (docs/design/m6-storage.md §7).
         let upgrade = Self::upgrade_at_start(&env, &config, &store)?;
+        if upgrade.is_some() {
+            // Another engine served this data last; it may have written rows
+            // the subject indexes do not have, which an erasure would miss.
+            store.refill_subject_indexes()?;
+        }
 
         let (hwm, epoch, kind_rows, mailbox, config_records, open_turns, timers, erasures) = {
             let db = store.db();
