@@ -8,8 +8,9 @@
 #   scripts/acceptance-m26.sh
 #
 # On the test VPS, without the toolchain: build the two test binaries with
-# `cargo zigbuild test --release --target x86_64-unknown-linux-musl -p kronik
-# --test blobs_kill --test blobs --no-run`, copy them there with a static
+# `cargo zigbuild --locked --release --target x86_64-unknown-linux-musl -p
+# kronik --test blobs_kill --test blobs` (into
+# target/x86_64-unknown-linux-musl/release/deps/), copy them there with a static
 # `kronik` and tests/guests/media.wasm, and run each with
 # KRONIK_M26_KRONIK=<kronik> KRONIK_M26_MEDIA=<media.wasm> and
 # `--test-threads 1`. The tests need a few hundred MB under TMPDIR; the
