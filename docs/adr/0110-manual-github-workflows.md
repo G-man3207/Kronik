@@ -66,3 +66,19 @@ proof, and the workflow must not grow a dispatch path that pretends to be one.
   pull-request trigger on `ci.yml` must ignore
   `examples/github-flow/proof/change.json`, which remains the proof workflow's
   only path.
+
+## Amendment 2026-11-29: what runs before a change reaches main
+
+No hosted check starts on a pull request or a push; the reason above still
+holds (#884). Two practices stand in for it:
+
+- A pull request's description lists the `scripts/ci.sh` steps that were run
+  and their results.
+- Before each release, a maintainer starts `ci.yml` on the commit to be
+  tagged, and the release waits until it passes. The wiki's Project status
+  page records the date and commit of the last green hosted run.
+
+A pre-push hook that runs `clippy` was not chosen: it costs minutes on every
+push, and like the pre-commit hook it does not run in a linked worktree. A
+hosted check on every pull request was not chosen either, because it spends the
+minutes this decision saves.
