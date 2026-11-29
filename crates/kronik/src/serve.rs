@@ -612,6 +612,155 @@ pub(crate) fn connection_budget(open_files: usize) -> usize {
     open_files.saturating_sub(reserved + gateway + api)
 }
 
+/// The node's configuration from `[connections]`, `[keys]`, `[secrets]`,
+/// `[retention]`, `[log]`, `[privacy]`, `[sql]`, `[blobs]` and the test flags.
+fn node_config(
+    config: &Config,
+    args: &ServeArgs,
+    data_dir: &Path,
+    foreign: &Arc<kronik_foreign::Foreign>,
+    concurrency: usize,
+    connections_cap: usize,
+) -> NodeConfig {
+    NodeConfig {
+        connections: config.connections.hub(connections_cap),
+        foreign: kronik_effects::foreign::ForeignSlot(Some(Arc::new(kronik_foreign::Host(
+            foreign.clone(),
+        )))),
+        concurrency,
+        keys: config.keys.clone(),
+        secret_settings: config.secrets.clone(),
+        storage: Some(kronik_sched::snapshots::StorageConfig {
+            data_dir: data_dir.to_path_buf(),
+            snapshot_interval: config.retention.snapshot_interval.0,
+            snapshots_kept: config.retention.snapshots_kept as usize,
+            history: config.retention.history.0,
+        }),
+        ingress_ttl: config.gateway.idempotency_ttl.0,
+        segment_max_bytes: Some(config.log.segment_max_mb * 1024 * 1024),
+        segment_max_age: Some(Duration::from_secs(config.log.segment_max_age_s)),
+        group_commit_window: Some(Duration::from_millis(config.log.group_commit_ms)),
+        test_hold_after_call: args.test_hold_after_call,
+        test_hold_after_send_now: args.test_hold_after_send_now,
+        test_hold: args.test_hold.map(|point| kronik_sched::TestHold {
+            point: match point {
+                TestHoldPoint::BlobFinished => kronik_sched::HoldPoint::BlobFinished,
+                TestHoldPoint::RecordAppended => kronik_sched::HoldPoint::RecordAppended,
+                TestHoldPoint::BeforeCommit => kronik_sched::HoldPoint::BeforeCommit,
+            },
+            armed: data_dir.join("test-hold-armed"),
+            reached: data_dir.join("test-hold-reached"),
+        }),
+        keystore_backup_retention: config.privacy.keystore_backup_retention.0,
+        sql_bytes_per_actor: config.sql.max_size_per_actor.0,
+        disk_reserve: config.log.disk_reserve.0,
+        // Blobs are always on (M26 B20).
+        blobs: Some(kronik_sched::BlobsConfig {
+            disk_reserve: config.blobs.disk_reserve_bytes(config.log.disk_reserve.0),
+            lease_ttl: config.blobs.lease_ttl.0,
+            gc_interval: config.blobs.gc_interval.0,
+            ..kronik_sched::BlobsConfig::default()
+        }),
+        ..NodeConfig::default()
+    }
+}
+
+/// Starts shipping to object storage when `[ship] enabled` (m6-storage §4).
+fn start_shipping(
+    config: &Config,
+    env: &Env,
+    data_dir: &Path,
+    node: &kronik_sched::Node,
+) -> anyhow::Result<()> {
+    if config.ship.enabled {
+        let url = config
+            .ship
+            .url
+            .as_deref()
+            .context("[ship] enabled needs url = \"s3://bucket/prefix\"")?;
+        let remote = kronik_ship::Remote::open(url, config.ship.endpoint.as_deref())?;
+        tracing::info!(url, "shipping to object storage");
+        drop(
+            env.spawn(
+                "ship",
+                kronik_ship::ship_loop(
+                    env.clone(),
+                    remote,
+                    data_dir.to_path_buf(),
+                    "main".into(),
+                    kronik_ship::SHIP_INTERVAL,
+                    node.key_source()
+                        .cloned()
+                        .context("the node has no loaded key source")?,
+                    node.sealer()
+                        .keystore()
+                        .cloned()
+                        .context("the node has no keystore")?,
+                ),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Opens the proposals with their `[fork]`, `[simulators]`, `[promote]` and
+/// `[rebase]` settings, and the test replay gate when one is asked for.
+fn open_proposals(
+    env: &Env,
+    node: &Arc<kronik_sched::Node>,
+    data_dir: &Path,
+    config: &Config,
+    test_replay_permits: Option<PathBuf>,
+) -> anyhow::Result<Arc<kronik_fork::proposal::Proposals>> {
+    let mut proposals =
+        kronik_fork::proposal::Proposals::open(node.clone(), data_dir.to_path_buf())
+            .map_err(|e| anyhow::anyhow!("loading proposals: {}", e.message))?
+            .with_live_allowlist(config.fork.live_allowlist.clone())
+            .with_model(
+                config
+                    .simulators
+                    .model
+                    .as_ref()
+                    .map(crate::config::SimulatorModel::resolve)
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?,
+            )
+            .with_promote(config.promote.max_gap.0, config.promote.catch_up_timeout.0)
+            .with_preview_ttl(config.fork.preview_ttl.0)
+            .with_preview_blob_bytes(config.fork.preview_blob_bytes.0)
+            .with_rebase(config.rebase.max_pause.0);
+    if let Some(path) = test_replay_permits {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        proposals = proposals.with_test_gate(gate.clone());
+        drop(env.spawn(
+            "test-replay-permits",
+            replay_permits(env.clone(), path, gate),
+        ));
+    }
+    Ok(Arc::new(proposals))
+}
+
+/// The gateway's configuration from `[gateway]`.
+fn gateway_config(config: &Config) -> GatewayConfig {
+    GatewayConfig {
+        timeout: config.gateway.timeout.0,
+        subject_from: config.subject_from(),
+        idempotency_header: config.gateway.idempotency_header.clone(),
+        preview_domain: config.gateway.preview_domain.clone(),
+        upload_min_rate: config.gateway.upload_min_rate.0,
+        upload_rate_window: config.gateway.upload_rate_window.0,
+        upload_rate_grace: config.gateway.upload_rate_grace.0,
+        // Checked when the configuration was read.
+        trusted_proxies: config
+            .gateway
+            .trusted_proxies
+            .iter()
+            .filter_map(|p| kronik_gateway::IpNet::parse(p).ok())
+            .collect(),
+        ..GatewayConfig::default()
+    }
+}
+
 async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<()> {
     // No core dumps or ptrace by other users: the process holds the master
     // key, secrets and plain subject data (PR_SET_DUMPABLE 0).
@@ -651,47 +800,14 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
     }
     let foreign = kronik_foreign::Foreign::new(env.clone(), foreign_config);
     let concurrency = args.concurrency.unwrap_or_else(default_concurrency).max(1);
-    let node_config = NodeConfig {
-        connections: config.connections.hub(connections_cap),
-        foreign: kronik_effects::foreign::ForeignSlot(Some(Arc::new(kronik_foreign::Host(
-            foreign.clone(),
-        )))),
+    let node_config = node_config(
+        &config,
+        &args,
+        &data_dir,
+        &foreign,
         concurrency,
-        keys: config.keys.clone(),
-        secret_settings: config.secrets.clone(),
-        storage: Some(kronik_sched::snapshots::StorageConfig {
-            data_dir: data_dir.clone(),
-            snapshot_interval: config.retention.snapshot_interval.0,
-            snapshots_kept: config.retention.snapshots_kept as usize,
-            history: config.retention.history.0,
-        }),
-        ingress_ttl: config.gateway.idempotency_ttl.0,
-        segment_max_bytes: Some(config.log.segment_max_mb * 1024 * 1024),
-        segment_max_age: Some(Duration::from_secs(config.log.segment_max_age_s)),
-        group_commit_window: Some(Duration::from_millis(config.log.group_commit_ms)),
-        test_hold_after_call: args.test_hold_after_call,
-        test_hold_after_send_now: args.test_hold_after_send_now,
-        test_hold: args.test_hold.map(|point| kronik_sched::TestHold {
-            point: match point {
-                TestHoldPoint::BlobFinished => kronik_sched::HoldPoint::BlobFinished,
-                TestHoldPoint::RecordAppended => kronik_sched::HoldPoint::RecordAppended,
-                TestHoldPoint::BeforeCommit => kronik_sched::HoldPoint::BeforeCommit,
-            },
-            armed: data_dir.join("test-hold-armed"),
-            reached: data_dir.join("test-hold-reached"),
-        }),
-        keystore_backup_retention: config.privacy.keystore_backup_retention.0,
-        sql_bytes_per_actor: config.sql.max_size_per_actor.0,
-        disk_reserve: config.log.disk_reserve.0,
-        // Blobs are always on (M26 B20).
-        blobs: Some(kronik_sched::BlobsConfig {
-            disk_reserve: config.blobs.disk_reserve_bytes(config.log.disk_reserve.0),
-            lease_ttl: config.blobs.lease_ttl.0,
-            gc_interval: config.blobs.gc_interval.0,
-            ..kronik_sched::BlobsConfig::default()
-        }),
-        ..NodeConfig::default()
-    };
+        connections_cap,
+    );
     let node = match early.ownership {
         Some(ownership) => {
             kronik_sched::start_local_locked(env.clone(), &data_dir, node_config, ownership).await
@@ -785,60 +901,14 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
         .await?,
         audit,
     ];
-    // Shipping to object storage (m6-storage §4), when enabled.
-    if config.ship.enabled {
-        let url = config
-            .ship
-            .url
-            .as_deref()
-            .context("[ship] enabled needs url = \"s3://bucket/prefix\"")?;
-        let remote = kronik_ship::Remote::open(url, config.ship.endpoint.as_deref())?;
-        tracing::info!(url, "shipping to object storage");
-        drop(
-            env.spawn(
-                "ship",
-                kronik_ship::ship_loop(
-                    env.clone(),
-                    remote,
-                    data_dir.clone(),
-                    "main".into(),
-                    kronik_ship::SHIP_INTERVAL,
-                    node.key_source()
-                        .cloned()
-                        .context("the node has no loaded key source")?,
-                    node.sealer()
-                        .keystore()
-                        .cloned()
-                        .context("the node has no keystore")?,
-                ),
-            ),
-        );
-    }
-    let mut proposals = kronik_fork::proposal::Proposals::open(node.clone(), data_dir.clone())
-        .map_err(|e| anyhow::anyhow!("loading proposals: {}", e.message))?
-        .with_live_allowlist(config.fork.live_allowlist.clone())
-        .with_model(
-            config
-                .simulators
-                .model
-                .as_ref()
-                .map(crate::config::SimulatorModel::resolve)
-                .transpose()
-                .map_err(anyhow::Error::msg)?,
-        )
-        .with_promote(config.promote.max_gap.0, config.promote.catch_up_timeout.0)
-        .with_preview_ttl(config.fork.preview_ttl.0)
-        .with_preview_blob_bytes(config.fork.preview_blob_bytes.0)
-        .with_rebase(config.rebase.max_pause.0);
-    if let Some(path) = args.test_replay_permits.clone() {
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        proposals = proposals.with_test_gate(gate.clone());
-        drop(env.spawn(
-            "test-replay-permits",
-            replay_permits(env.clone(), path, gate),
-        ));
-    }
-    let proposals = Arc::new(proposals);
+    start_shipping(&config, &env, &data_dir, &node)?;
+    let proposals = open_proposals(
+        &env,
+        &node,
+        &data_dir,
+        &config,
+        args.test_replay_permits.clone(),
+    )?;
     // Preview forks (M11): expired ones go, also those that expired while
     // the daemon was down.
     drop(
@@ -852,27 +922,7 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
         ),
     );
     let gateway = Arc::new(
-        Gateway::new(
-            node.clone(),
-            GatewayConfig {
-                timeout: config.gateway.timeout.0,
-                subject_from: config.subject_from(),
-                idempotency_header: config.gateway.idempotency_header.clone(),
-                preview_domain: config.gateway.preview_domain.clone(),
-                upload_min_rate: config.gateway.upload_min_rate.0,
-                upload_rate_window: config.gateway.upload_rate_window.0,
-                upload_rate_grace: config.gateway.upload_rate_grace.0,
-                // Checked when the configuration was read.
-                trusted_proxies: config
-                    .gateway
-                    .trusted_proxies
-                    .iter()
-                    .filter_map(|p| kronik_gateway::IpNet::parse(p).ok())
-                    .collect(),
-                ..GatewayConfig::default()
-            },
-        )
-        .with_preview(proposals.clone()),
+        Gateway::new(node.clone(), gateway_config(&config)).with_preview(proposals.clone()),
     );
     let tls = config
         .certificates()
