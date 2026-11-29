@@ -5,6 +5,14 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- A node whose secrets were imported from v0.3.0 or older, with a
+  `secret-reveal` grant or a foreign actor's secret, keeps certifying its
+  secret inventory after retention compacts its log, when a certification had
+  read the records that retention removed (ADR 0164, amendment of
+  2026-11-29). From v0.4.0 to v0.5.0 such a node stopped certifying once its
+  log no longer started at LSN 1, and every read that scrubs answered 503
+  `SECRET_UNAVAILABLE` from then on. A node without such a certification still
+  cannot certify; the operations guide says when that happens (#968).
 - Data that v0.3.0 or older wrote certifies its secret inventory after the
   upgrade while a snapshot from those versions is still retained: the log
   vouches for such a snapshot, as it already did for the log itself (ADR

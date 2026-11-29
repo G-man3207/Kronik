@@ -76,4 +76,26 @@ older than v0.4, with a reveal grant or a foreign actor's secret, whose log no
 longer starts at LSN 1, still cannot certify its inventory. Since #268 that
 also refuses operator mutations that carry a reason. A node that has
 certified since its upgrade can rely on what that certification read; that
-is #968.
+is #968, and the amendment below.
+
+## Amendment 2026-11-29: a compacted legacy log that the watermark covers
+
+The legacy log's rule refused every node imported from a store older than v0.4,
+with a reveal grant or a foreign actor's secret, whose log no longer starts at
+LSN 1, even when a certification had read the records that retention removed
+later (#968). The rule now also accepts a log whose first record is at LSN
+`first` when the node's coverage watermark (`secret-coverage.json`) notes a
+finished certification through LSN `first - 1` or later.
+
+This adds no new trust: every certification's scan already skips what the
+watermark covers. It is also sound for this rule. Every release that writes a
+watermark the node trusts (schema v2, since v0.4.1) applies the legacy rule to
+reveal names taken from the full config history, which nothing trims, and from
+the retained snapshots. So the certification that wrote the watermark either
+read the log from LSN 1, itself or through an earlier watermark, or found no
+reveal grant and no foreign actor's secret. In the second case, no record
+before its watermark can show a version reaching an actor. A watermark that
+v0.4.0 wrote (schema v1) is still ignored, a restored node has none, and a node
+without one that covers the removed records still cannot certify. The test
+`a_legacy_store_with_a_reveal_grant_certifies_a_compacted_log_its_watermark_covers`
+checks both outcomes.
