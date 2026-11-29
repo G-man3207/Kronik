@@ -295,7 +295,8 @@ Content-Length: 0
 A fixture actor fetches a URL with an explicit port, such as
 `https://api.example.com:8443/rates`. A capability names a host and never a
 port, so no grant covers another port of that host. Fetch the default port, or
-give the service on the other port a host name of its own and grant that name.
+give the service on the other port a host name of its own that answers on the
+default port (for example a reverse proxy in front of it), and grant that name.
 
 ```sh
 kronik grant fetcher http:rates.example.com --reason "allow the fixture rates service by its own name"
