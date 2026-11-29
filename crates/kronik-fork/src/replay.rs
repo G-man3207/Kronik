@@ -17,14 +17,15 @@ use kronik_effects::http::{
     CompiledScrubber, fingerprint, fingerprint_v2, parse_request_url, prepared_target,
     prepared_version, target_of, under_rules_of,
 };
-use kronik_effects::{Config, ConfigHistory, Delivery};
+use kronik_effects::{Config, ConfigHistory, Delivery, KindLimits};
 use kronik_log::{Committed, Position};
 use kronik_privacy::SecretStore;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_runtime::{
     CallOutcome, CryptoAlgorithm, CryptoOutcome, EffectGate, FetchBody, FetchHeader, FetchOutcome,
-    FetchRequest, GateError, Program, SendNowOutcome, SendNowRequest, TurnLimits, TurnRequest,
+    FetchRequest, GateError, Program, SendNowOutcome, SendNowRequest, TurnLimits, TurnOutput,
+    TurnRequest,
 };
 use kronik_sched::body_subject;
 use kronik_sched::effects::{map_call_outcome, outcome_of_fetch, outcome_of_send_now};
@@ -1160,19 +1161,7 @@ impl Runner {
         let at = order.first().copied().unwrap_or(0);
         let shaped = self.shaped(&p, prod.map(|(_, t)| t));
         let sql_unverified = self.sql_unverified(&p.actor, at)?;
-        let (time, seed, prod_effects) = match prod {
-            Some((_, t)) => (
-                t.logical_time_ms,
-                t.random_seed.as_slice().try_into().unwrap_or([0u8; 32]),
-                t.effects.clone(),
-            ),
-            None => {
-                let mut bytes = b"kronik.fork.seed.v1".to_vec();
-                bytes.extend_from_slice(self.setup.fork.as_bytes());
-                bytes.extend_from_slice(&causal::encode(&p.key));
-                (p.time, *blake3::hash(&bytes).as_bytes(), Vec::new())
-            }
-        };
+        let (time, seed, prod_effects) = self.seed_and_time(&p, prod.map(|(_, t)| t));
         let config = self
             .setup
             .historical_config(prod.map(|(_, t)| t.config_epoch));
@@ -1181,16 +1170,7 @@ impl Runner {
             .as_deref()
             .unwrap_or(&self.setup.config)
             .limits(&p.actor.kind);
-        let size = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
-        let limits = TurnLimits {
-            fuel: kl.fuel,
-            memory_bytes: size(kl.memory_bytes),
-            message_bytes: size(kl.message_bytes),
-            state_value_bytes: size(kl.state_value_bytes),
-            host_bytes: size(kl.memory_bytes),
-            blob_bytes: kl.blob_bytes_per_actor,
-            blob_threshold: kl.blob_threshold(),
-        };
+        let limits = turn_limits(&kl);
         let call_chain = match &p.input.kind {
             Some(pb::input::Kind::Message(m)) => {
                 m.call_chain.iter().map(ActorRef::from_pb).collect()
@@ -1358,41 +1338,9 @@ impl Runner {
             let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
             return Err(ReplayError::Prerequisite(ErrorCode::SecretUnavailable));
         }
-        let mut sql_changes = Vec::new();
-        let mut sql_schema = Vec::new();
         let ended = lock(&sql).end(out.committed(), &gs.secrets);
         let used_sql = !matches!(ended, Ok(None));
-        match ended {
-            Ok(Some(t)) => {
-                sql_schema = t
-                    .ddl
-                    .into_iter()
-                    .map(|statement| pb::SqlSchemaChange { statement })
-                    .collect();
-                sql_changes = t
-                    .changesets
-                    .into_iter()
-                    .map(|(subject, cs)| pb::SqlChangeset {
-                        changeset: Some(pb::Sealable::new_plain(subject, cs)),
-                    })
-                    .collect();
-            }
-            Ok(None) => {}
-            Err(mut msg) => {
-                kronik_sched::scrub::text(&mut msg, &matcher, kronik_log::MAX_RECORD as usize)
-                    .map_err(|_| ReplayError::Prerequisite(ErrorCode::SecretUnavailable))?;
-                out.outcome = pb::Outcome {
-                    kind: pb::OutcomeKind::Failed as i32,
-                    error_code: "TURN_FAILED".into(),
-                    message: msg,
-                    output: None,
-                };
-                out.writes.clear();
-                out.messages.clear();
-                out.timers.clear();
-                out.connection_ops.clear();
-            }
-        }
+        let (sql_changes, sql_schema) = sql_record_parts(ended, &mut out, &matcher)?;
         let real_rows = self.setup.privacy.no_pii && (used_sql || gs.sql || p.sql);
         let personal = gate.saw_personal_with(&gs) || used_sql;
         // A turn that met erased data (S-16, ADR 0109): its recording holds
@@ -1498,91 +1446,11 @@ impl Runner {
         if resolves_timed_out {
             self.release_compensation(&p.input, lsn)?;
         }
+        let flags = (real_rows, personal, erased);
         if committed {
-            for m in &record.messages {
-                let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
-                    continue;
-                };
-                let key = causal::child(&p.key, &p.actor, m.ordinal);
-                if self.deferred(&key) {
-                    continue;
-                }
-                let order = self.child_order(&order, &key, m.ordinal);
-                let subject = body_subject(m.msg.as_ref());
-                self.push(
-                    order,
-                    Pending {
-                        actor: to,
-                        input: message_input(
-                            pb::MessageSource::Actor,
-                            &p.actor.to_pb(),
-                            m,
-                            time,
-                            "",
-                        ),
-                        key,
-                        time,
-                        subject,
-                        sql: real_rows,
-                        personal,
-                        unverified: erased,
-                    },
-                );
-            }
-            for t in &record.timers {
-                if t.kind == pb::TimerOpKind::Schedule as i32 {
-                    let key = causal::child(&p.key, &p.actor, t.ordinal);
-                    self.schedule_timer(&p.actor, key, t, &id, (real_rows, personal, erased));
-                } else {
-                    self.cancel_timer(&p.actor, t.timer_id);
-                }
-            }
+            self.push_committed_followers(&p, &record, &order, &id, time, flags);
         } else {
-            for m in &record.compensations {
-                let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
-                    continue;
-                };
-                let key = causal::compensation(&p.key, &p.actor, m.ordinal, &to);
-                if self.deferred(&key) {
-                    continue;
-                }
-                let compensates = causal::message_id(&p.key, m.ordinal);
-                // A timed-out call's compensation goes out with this record
-                // only if its callee's turn committed first; else that turn
-                // releases it (`release_compensation`), or drops it (#30).
-                if record
-                    .effects
-                    .iter()
-                    .any(|e| e.ordinal == m.ordinal && e.timed_out_call())
-                    && self
-                        .store
-                        .db()
-                        .released_compensation(&compensates, lsn)?
-                        .is_none()
-                {
-                    continue;
-                }
-                let order = self.child_order(&order, &key, m.ordinal);
-                self.push(
-                    order,
-                    Pending {
-                        actor: to,
-                        input: message_input(
-                            pb::MessageSource::Compensation,
-                            &p.actor.to_pb(),
-                            m,
-                            time,
-                            &compensates,
-                        ),
-                        key,
-                        time,
-                        subject: body_subject(m.msg.as_ref()),
-                        sql: real_rows,
-                        personal,
-                        unverified: erased,
-                    },
-                );
-            }
+            self.push_compensations(&p, &record, &order, lsn, time, flags)?;
         }
         self.settle(&p.key, &record, prod, &order, erased);
         let pseudonyms = self.setup.privacy.no_pii
@@ -1607,6 +1475,189 @@ impl Runner {
         lock(&self.turns).push(turn.clone());
         Ok(turn)
     }
+
+    /// The turn's logical time, seed and production effects: production's
+    /// when the turn ran there, else a seed derived from the fork and the key.
+    fn seed_and_time(
+        &self,
+        p: &Pending,
+        prod: Option<&pb::TurnRecord>,
+    ) -> (u64, [u8; 32], Vec<pb::EffectRecord>) {
+        match prod {
+            Some(t) => (
+                t.logical_time_ms,
+                t.random_seed.as_slice().try_into().unwrap_or([0u8; 32]),
+                t.effects.clone(),
+            ),
+            None => {
+                let mut bytes = b"kronik.fork.seed.v1".to_vec();
+                bytes.extend_from_slice(self.setup.fork.as_bytes());
+                bytes.extend_from_slice(&causal::encode(&p.key));
+                (p.time, *blake3::hash(&bytes).as_bytes(), Vec::new())
+            }
+        }
+    }
+
+    /// Queues the messages of a committed turn and schedules or cancels its timers.
+    fn push_committed_followers(
+        &self,
+        p: &Pending,
+        record: &pb::TurnRecord,
+        order: &[u64],
+        id: &str,
+        time: u64,
+        flags: (bool, bool, bool),
+    ) {
+        let (real_rows, personal, erased) = flags;
+        for m in &record.messages {
+            let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
+                continue;
+            };
+            let key = causal::child(&p.key, &p.actor, m.ordinal);
+            if self.deferred(&key) {
+                continue;
+            }
+            let order = self.child_order(order, &key, m.ordinal);
+            let subject = body_subject(m.msg.as_ref());
+            self.push(
+                order,
+                Pending {
+                    actor: to,
+                    input: message_input(pb::MessageSource::Actor, &p.actor.to_pb(), m, time, ""),
+                    key,
+                    time,
+                    subject,
+                    sql: real_rows,
+                    personal,
+                    unverified: erased,
+                },
+            );
+        }
+        for t in &record.timers {
+            if t.kind == pb::TimerOpKind::Schedule as i32 {
+                let key = causal::child(&p.key, &p.actor, t.ordinal);
+                self.schedule_timer(&p.actor, key, t, id, flags);
+            } else {
+                self.cancel_timer(&p.actor, t.timer_id);
+            }
+        }
+    }
+
+    /// Queues the compensations of a turn that did not commit.
+    fn push_compensations(
+        &self,
+        p: &Pending,
+        record: &pb::TurnRecord,
+        order: &[u64],
+        lsn: Lsn,
+        time: u64,
+        flags: (bool, bool, bool),
+    ) -> Result<(), ReplayError> {
+        let (real_rows, personal, erased) = flags;
+        for m in &record.compensations {
+            let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
+                continue;
+            };
+            let key = causal::compensation(&p.key, &p.actor, m.ordinal, &to);
+            if self.deferred(&key) {
+                continue;
+            }
+            let compensates = causal::message_id(&p.key, m.ordinal);
+            // A timed-out call's compensation goes out with this record
+            // only if its callee's turn committed first; else that turn
+            // releases it (`release_compensation`), or drops it (#30).
+            if record
+                .effects
+                .iter()
+                .any(|e| e.ordinal == m.ordinal && e.timed_out_call())
+                && self
+                    .store
+                    .db()
+                    .released_compensation(&compensates, lsn)?
+                    .is_none()
+            {
+                continue;
+            }
+            let order = self.child_order(order, &key, m.ordinal);
+            self.push(
+                order,
+                Pending {
+                    actor: to,
+                    input: message_input(
+                        pb::MessageSource::Compensation,
+                        &p.actor.to_pb(),
+                        m,
+                        time,
+                        &compensates,
+                    ),
+                    key,
+                    time,
+                    subject: body_subject(m.msg.as_ref()),
+                    sql: real_rows,
+                    personal,
+                    unverified: erased,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The engine limits of a turn from its kind's configured limits.
+fn turn_limits(kl: &KindLimits) -> TurnLimits {
+    let size = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+    TurnLimits {
+        fuel: kl.fuel,
+        memory_bytes: size(kl.memory_bytes),
+        message_bytes: size(kl.message_bytes),
+        state_value_bytes: size(kl.state_value_bytes),
+        host_bytes: size(kl.memory_bytes),
+        blob_bytes: kl.blob_bytes_per_actor,
+        blob_threshold: kl.blob_threshold(),
+    }
+}
+
+/// The SQL parts of the turn record from how the actor database ended.
+/// A failed end fails the turn, with its message scrubbed.
+fn sql_record_parts(
+    ended: Result<Option<kronik_store::sql::TurnSql>, String>,
+    out: &mut TurnOutput,
+    matcher: &CompiledScrubber<'_>,
+) -> Result<(Vec<pb::SqlChangeset>, Vec<pb::SqlSchemaChange>), ReplayError> {
+    let mut sql_changes = Vec::new();
+    let mut sql_schema = Vec::new();
+    match ended {
+        Ok(Some(t)) => {
+            sql_schema = t
+                .ddl
+                .into_iter()
+                .map(|statement| pb::SqlSchemaChange { statement })
+                .collect();
+            sql_changes = t
+                .changesets
+                .into_iter()
+                .map(|(subject, cs)| pb::SqlChangeset {
+                    changeset: Some(pb::Sealable::new_plain(subject, cs)),
+                })
+                .collect();
+        }
+        Ok(None) => {}
+        Err(mut msg) => {
+            kronik_sched::scrub::text(&mut msg, matcher, kronik_log::MAX_RECORD as usize)
+                .map_err(|_| ReplayError::Prerequisite(ErrorCode::SecretUnavailable))?;
+            out.outcome = pb::Outcome {
+                kind: pb::OutcomeKind::Failed as i32,
+                error_code: "TURN_FAILED".into(),
+                message: msg,
+                output: None,
+            };
+            out.writes.clear();
+            out.messages.clear();
+            out.timers.clear();
+            out.connection_ops.clear();
+        }
+    }
+    Ok((sql_changes, sql_schema))
 }
 
 /// Whether a turn's effects used a secret (ADR 0015): a `crypto.*` effect or
