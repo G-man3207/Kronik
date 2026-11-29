@@ -33,6 +33,24 @@ mod cli {
         std::process::ExitCode::FAILURE
     }
 }
+mod project {
+    // `init.rs` prints `serve --init` through the binary's `project::emit`.
+    pub(crate) fn emit<T: serde::Serialize>(
+        out: T,
+        json: bool,
+        human: impl FnOnce(&T),
+    ) -> std::process::ExitCode {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&out).expect("encode the output")
+            );
+        } else {
+            human(&out);
+        }
+        std::process::ExitCode::SUCCESS
+    }
+}
 
 use anyhow::{Context as _, bail, ensure};
 use kronik_foreign::{

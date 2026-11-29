@@ -79,7 +79,8 @@ microVM tool bundle, `scripts/proof-rootless.sh` (and the commands of
 conformance harness and the escape probe. The two explicit drivers,
 `rootless_boundary` and `isolation_fixture`, are built by name
 (`cargo test -p kronik --no-run --test isolation_fixture`; ADR 0064 gives
-their arguments) and are never run by `cargo test`. The `foreign` step
+their arguments) and are never run by `cargo test`; the `clippy` step builds
+and lints them by name. The `foreign` step
 needs root and `runsc` and is skipped with a message otherwise; without
 libfaketime, `identity` skips `todo-ts` the same way, unless
 `KRONIK_TEST_FAKETIME=require`, as CI sets it. The `ui` step
