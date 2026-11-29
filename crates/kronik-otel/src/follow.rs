@@ -1292,6 +1292,15 @@ pub async fn supervise<S, F, Fut>(
     }
 }
 
+/// Why a step of [`follow`] ends the current batch early.
+enum Next {
+    /// The stream is stopping: `follow` returns.
+    Stop,
+    /// A rewind was requested, or the wait should start over: `follow`
+    /// continues its `'records` loop.
+    Restart,
+}
+
 /// Follows the configured native reader until stop or original revocation.
 pub async fn follow<S: Sink + 'static>(
     node: Arc<Node>,
@@ -1383,29 +1392,11 @@ pub async fn follow<S: Sink + 'static>(
         }
         let cursor = entry.lsn;
         let generation = entry.generation();
-        if node.applied_lsn() <= cursor {
-            sink.lock().await.caught_up();
-            let tick = opts.interval.max(MIN_IDLE_TICK);
-            tokio::select! {
-                biased;
-                () = stream.stopped() => return,
-                () = stream.rewound.notified() => continue,
-                woke = env.timeout(tick, node.store().applied.wait(cursor.saturating_add(1))) => {
-                    if woke.is_err() {
-                        continue;
-                    }
-                }
-            }
-            sink.lock().await.caught_up();
-        }
         let end = cursor.saturating_add(batch);
-        if node.applied_lsn() < end {
-            tokio::select! {
-                biased;
-                () = stream.stopped() => return,
-                () = stream.rewound.notified() => continue,
-                _ = env.timeout(opts.interval, node.store().applied.wait(end)) => {}
-            }
+        match wait_for_batch(&node, &stream, &sink, &opts, cursor, end).await {
+            Ok(()) => {}
+            Err(Next::Stop) => return,
+            Err(Next::Restart) => continue,
         }
         let gap = match gap_after(
             &node,
@@ -1422,29 +1413,29 @@ pub async fn follow<S: Sink + 'static>(
             Err(()) => continue,
         };
         if let Some(to) = gap {
-            loop {
-                if stream.is_stopping() {
-                    return;
-                }
-                if rewind_requested(&stream, generation) {
+            let candidate = Entry {
+                lsn: to,
+                control: entry.control,
+                ..Entry::default()
+            };
+            match checkpoint_until_saved(
+                &node,
+                &stream,
+                &sink,
+                &candidate,
+                generation,
+                &control,
+                prepare_backoff,
+            )
+            .await
+            {
+                Ok(saved) => {
+                    entry = saved;
+                    resume = None;
                     continue 'records;
                 }
-                let candidate = Entry {
-                    lsn: to,
-                    control: entry.control,
-                    ..Entry::default()
-                };
-                match checkpoint(&node, &stream, &sink, candidate, control.clone()).await {
-                    Ok(saved) => {
-                        entry = saved;
-                        resume = None;
-                        continue 'records;
-                    }
-                    Err(code) => {
-                        failure(&stream, code);
-                        pause(&env, &stream, prepare_backoff).await;
-                    }
-                }
+                Err(Next::Stop) => return,
+                Err(Next::Restart) => continue 'records,
             }
         }
         let upto = node.applied_lsn().min(end);
@@ -1528,29 +1519,29 @@ pub async fn follow<S: Sink + 'static>(
                 continue;
             }
             // Save the skipped range before preparing later records.
-            loop {
-                if stream.is_stopping() {
-                    return;
-                }
-                if rewind_requested(&stream, generation) {
+            let candidate = Entry {
+                lsn: first - 1,
+                control: entry.control,
+                ..Entry::default()
+            };
+            match checkpoint_until_saved(
+                &node,
+                &stream,
+                &sink,
+                &candidate,
+                generation,
+                &control,
+                prepare_backoff,
+            )
+            .await
+            {
+                Ok(saved) => {
+                    entry = saved;
+                    resume = None;
                     continue 'records;
                 }
-                let candidate = Entry {
-                    lsn: first - 1,
-                    control: entry.control,
-                    ..Entry::default()
-                };
-                match checkpoint(&node, &stream, &sink, candidate, control.clone()).await {
-                    Ok(saved) => {
-                        entry = saved;
-                        resume = None;
-                        continue 'records;
-                    }
-                    Err(code) => {
-                        failure(&stream, code);
-                        pause(&env, &stream, prepare_backoff).await;
-                    }
-                }
+                Err(Next::Stop) => return,
+                Err(Next::Restart) => continue 'records,
             }
         }
         let upto = records.last().map_or(upto, |(_, record)| record.lsn);
@@ -1743,6 +1734,71 @@ pub async fn follow<S: Sink + 'static>(
         }
         kronik_metrics::add("kronik_export_records_total", &labels, count);
         lag(entry.lsn);
+    }
+}
+
+/// Waits until the log holds a record after `cursor`, then at most
+/// `opts.interval` for it to reach `end`.
+async fn wait_for_batch<S: Sink>(
+    node: &Node,
+    stream: &Stream,
+    sink: &Arc<tokio::sync::Mutex<S>>,
+    opts: &Options,
+    cursor: Lsn,
+    end: Lsn,
+) -> Result<(), Next> {
+    let env = node.env();
+    if node.applied_lsn() <= cursor {
+        sink.lock().await.caught_up();
+        let tick = opts.interval.max(MIN_IDLE_TICK);
+        tokio::select! {
+            biased;
+            () = stream.stopped() => return Err(Next::Stop),
+            () = stream.rewound.notified() => return Err(Next::Restart),
+            woke = env.timeout(tick, node.store().applied.wait(cursor.saturating_add(1))) => {
+                if woke.is_err() {
+                    return Err(Next::Restart);
+                }
+            }
+        }
+        sink.lock().await.caught_up();
+    }
+    if node.applied_lsn() < end {
+        tokio::select! {
+            biased;
+            () = stream.stopped() => return Err(Next::Stop),
+            () = stream.rewound.notified() => return Err(Next::Restart),
+            _ = env.timeout(opts.interval, node.store().applied.wait(end)) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Saves `candidate` as the stream's cursor, retrying after
+/// `prepare_backoff`, until it is saved or the stream stops or rewinds.
+async fn checkpoint_until_saved<S: Sink + 'static>(
+    node: &Node,
+    stream: &Stream,
+    sink: &Arc<tokio::sync::Mutex<S>>,
+    candidate: &Entry,
+    generation: Generation,
+    control: &AuthLease,
+    prepare_backoff: Duration,
+) -> Result<Entry, Next> {
+    loop {
+        if stream.is_stopping() {
+            return Err(Next::Stop);
+        }
+        if rewind_requested(stream, generation) {
+            return Err(Next::Restart);
+        }
+        match checkpoint(node, stream, sink, candidate.clone(), control.clone()).await {
+            Ok(saved) => return Ok(saved),
+            Err(code) => {
+                failure(stream, code);
+                pause(node.env(), stream, prepare_backoff).await;
+            }
+        }
     }
 }
 
