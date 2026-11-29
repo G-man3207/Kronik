@@ -1890,6 +1890,23 @@ fn an_open_turn_is_closed_after_three_starts_whose_rerun_is_unavailable() {
                         .unwrap(),
                     0
                 );
+                // The closed turn's call had reached its callee, which gets
+                // its compensation now. Let it run in this start, so that
+                // the next start has nothing to run (#972).
+                node.env
+                    .timeout(Duration::from_secs(30), async {
+                        while node
+                            .store()
+                            .db()
+                            .actor("counter", "callee")
+                            .unwrap()
+                            .is_none()
+                        {
+                            node.env.clock.sleep(Duration::from_millis(2)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("start {start}: the callee got no compensation"));
             }
         });
     }
