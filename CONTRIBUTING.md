@@ -156,7 +156,9 @@ free, so two `ts` runs on one machine collide. See
 for the historical results and remaining physical gates.
 `hygiene` checks every argument of literal workflow `ci.sh` calls against
 the default step inventory; missing, unknown, duplicate or reordered steps
-fail. A change must keep it green; GitHub does not start CI on the pull request.
+fail. It also fails on any commit in the history that is not
+authored and committed as the project, or whose `*-by:` trailer names anyone
+else. A change must keep it green; GitHub does not start CI on the pull request.
 
 The HTTP listeners in `kronik-api` and `kronik-gateway` keep their runtime
 dependencies behind the `server` feature, which the `kronik` binary enables.
@@ -240,7 +242,9 @@ public acceptance requirements are in `examples/github-flow/README.md`.
   information does reach a commit, rewrite the history before publishing it.
 - **Small commits** with descriptive messages.
 - **Commit messages.** Commit as the project identity (`Kronik Maintainers
-  <maintainers@users.noreply.github.com>`), never as an individual. The subject
+  <maintainers@users.noreply.github.com>`), never as an individual, and merge
+  pull requests locally as the project too: GitHub's merge button and
+  `gh pr merge` record the person who merges. The subject
   is `area: summary` in the imperative, at most 72 characters and with no
   final period, for example
   `CI: run the foreign step as root with gVisor installed`. A squashed

@@ -52,16 +52,16 @@ Member producer:
   `MetadataWebhookKeyChange`, `MetadataWebhookReplay` and their `kronik-proto`
   validators), `SourcePos::Metadata`, and the event schema's `metadata` source
   and `adoption` field stay: they are the format a Member must produce. The
-  last commit with the pipeline is `58d82501`. The `NativeAuthorityOrigin`
+  last commit with the pipeline is `fc4e3af1`. The `NativeAuthorityOrigin`
   message, the pipeline's sidecar, and its `validate_native_authority_origin`
   validator were removed later (#805), since no record has a field of that
-  type; the last commit that contains them is `3f42dd3f`.
+  type; the last commit that contains them is `a4d4bf35`.
 - #332: remove `TokenStore::for_member` and the member-only metadata types and
   methods; `TokenStore.inner` stops being an `Option`.
 - #334: remove the enrollment and control hashes with their accessors, and
   `Webhook::open_registered` with `Host::Registered`.
 
-The last commit that contains the cluster-status seam is `b8b9551b`
+The last commit that contains the cluster-status seam is `936f0ec3`
 (2026-11-26), the parent of this change. The other three seams are still
 present on that commit; because each lands as its own change, the last commit
 that contains a seam is the parent of the change that removes it. Restore a
@@ -121,6 +121,6 @@ even without the branch.
 
 Revisit when the cluster track (M16–M19) lands a Member frontend, MetaService
 or metadata host in this repository. That change restores the seams from
-`b8b9551b`, or from the parent of each later removal, and amends this ADR and
+`936f0ec3`, or from the parent of each later removal, and amends this ADR and
 the schema if the public shape changed in the meantime. It does not grow a
 second Member-only path beside them.

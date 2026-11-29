@@ -53,6 +53,9 @@ Every commit is authored and committed as the project, never as an individual:
 this identity locally (`git config user.name` / `user.email`), so ordinary
 commits inherit it; never override it, even temporarily, because the author and
 committer fields are permanent parts of every commit object.
+Merge pull requests locally as well: GitHub's merge button and `gh pr merge`
+author the merge as the person who merges. `scripts/ci.sh hygiene` fails on any
+commit in the history that is not the project's.
 
 If a personal identity or other personal information has already been committed,
 rewrite the history before it is published. A `.mailmap` only changes how an
