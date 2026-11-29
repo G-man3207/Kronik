@@ -163,13 +163,15 @@ fn a_fork_replays_a_reveal_whose_secret_does_not_exist_as_the_failure_it_was() {
     replay_of_an_effect_without_its_secret("reveal", "nokey", false);
 }
 
-/// Damages every `http.fetch` record in the log of a node that is stopped: the
-/// effect becomes a timeout (no response, an error text) and its secret
-/// reference loses its version and hash, the name and the template staying.
+/// Applies `edit` to the request of every `http.fetch` record in the log of a
+/// node that is stopped: the effect result and the turn record that hold it.
 /// Returns how many records changed.
-fn damage_the_fetch_records(data: &std::path::Path) -> usize {
+fn rewrite_the_fetch_records(
+    data: &std::path::Path,
+    mut edit: impl FnMut(&mut pb::EffectRecord, &mut pb::HttpEffectRequest) -> bool,
+) -> usize {
     let log = data.join("branches/main/log");
-    let mut damaged = 0;
+    let mut rewritten = 0;
     for start in kronik_log::segment_starts(&log).unwrap() {
         let path = log.join(kronik_log::segment_name(start));
         kronik_log::rewrite_segment(&path, |_lsn, record| {
@@ -182,34 +184,53 @@ fn damage_the_fetch_records(data: &std::path::Path) -> usize {
             for effect in effects.into_iter().filter(|e| e.kind == "http.fetch") {
                 let Some(pb::sealable::Value::Plain(bytes)) = effect
                     .request
-                    .as_mut()
-                    .and_then(|request| request.value.as_mut())
+                    .as_ref()
+                    .and_then(|request| request.value.as_ref())
                 else {
                     continue;
                 };
                 let mut request =
                     pb::HttpEffectRequest::decode(bytes.as_slice()).map_err(|e| e.to_string())?;
-                for header in &mut request.headers {
-                    if let Some(pb::http_effect_header::Value::Secret(reference)) =
-                        &mut header.value
-                    {
-                        reference.version = 0;
-                        reference.wide_version = 0;
-                        reference.version_hash.clear();
-                        changed = true;
-                    }
+                if !edit(effect, &mut request) {
+                    continue;
                 }
-                *bytes = request.encode_to_vec();
-                effect.status = pb::EffectStatus::Timeout as i32;
-                effect.error = "no response within 2000 ms".into();
-                effect.response = None;
+                if let Some(pb::sealable::Value::Plain(bytes)) = effect
+                    .request
+                    .as_mut()
+                    .and_then(|request| request.value.as_mut())
+                {
+                    *bytes = request.encode_to_vec();
+                }
+                changed = true;
             }
-            damaged += usize::from(changed);
+            rewritten += usize::from(changed);
             Ok(changed)
         })
         .unwrap();
     }
-    damaged
+    rewritten
+}
+
+/// Damages every `http.fetch` record in the log of a node that is stopped: the
+/// effect becomes a timeout (no response, an error text) and its secret
+/// reference loses its version and hash, the name and the template staying.
+/// Returns how many records changed.
+fn damage_the_fetch_records(data: &std::path::Path) -> usize {
+    rewrite_the_fetch_records(data, |effect, request| {
+        let mut changed = false;
+        for header in &mut request.headers {
+            if let Some(pb::http_effect_header::Value::Secret(reference)) = &mut header.value {
+                reference.version = 0;
+                reference.wide_version = 0;
+                reference.version_hash.clear();
+                changed = true;
+            }
+        }
+        effect.status = pb::EffectStatus::Timeout as i32;
+        effect.error = "no response within 2000 ms".into();
+        effect.response = None;
+        changed
+    })
 }
 
 /// A fork at `lsn`, replayed in isolation: its diff, or why it could not be made.
@@ -304,4 +325,120 @@ fn a_fork_refuses_a_fetch_record_that_lacks_its_secret_version_without_a_reason(
     let error = replay_probe(&p, dir.path(), "damaged", fork_lsn).unwrap_err();
     assert_eq!(error.code, ErrorCode::SecretUnavailable, "{error}");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "a fork sent a request");
+}
+
+/// A fork finds the recorded reference of a secret header by the live gate's
+/// rule (`saved_header_reference`, #883). A recording that carries one secret
+/// in two headers at different versions is ambiguous, and the fork refuses it
+/// as a rerun in production does, instead of taking each header's reference
+/// by its exact name.
+///
+/// A real turn sends `k1` in two headers, both at its first version. After a
+/// rotation another turn records the second version. The first turn's second
+/// header is then pointed at that version on disk, while the node is stopped:
+/// a version the ledger holds, so the node still certifies its inventory and
+/// the fork's own rule is what stops the replay.
+#[test]
+fn a_fork_refuses_an_ambiguous_recorded_secret_header() {
+    let (addr, hits) = server();
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let set = |p: &Proc, value: &str| {
+        p.rt.block_on(p.node.secret_set(
+            "k1",
+            value.as_bytes().to_vec(),
+            &audit(),
+            false,
+            p.owner(),
+        ))
+        .unwrap();
+    };
+    set(&p, SECRET);
+    for cap in ["secret:k1", "http:127.0.0.1"] {
+        p.grant(cap);
+    }
+    let fork_lsn = p.settle();
+    let first = p.send(
+        "counter/a",
+        "fetch-ok",
+        &format!("POST http://{addr}/first\nS x-api-key k1 {{}}\nS x-other-key k1 {{}}\n\nbody"),
+    );
+    assert!(first.committed(), "{first:?}");
+    set(&p, "VALUE-fork-rotated-41c7");
+    let second = p.send(
+        "counter/a",
+        "fetch-ok",
+        &format!("POST http://{addr}/second\nS x-api-key k1 {{}}\n\nbody"),
+    );
+    assert!(second.committed(), "{second:?}");
+    p.settle();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // The control: the undamaged records replay, every effect exact.
+    let d = replay_probe(&p, dir.path(), "control", fork_lsn).unwrap();
+    let s = &d["summary"];
+    assert_eq!(
+        (&s["changed"], &s["approximate"], &s["synthetic"]),
+        (&false.into(), &0.into(), &0.into()),
+        "{d}"
+    );
+    drop(p);
+
+    let secret_reference = |request: &mut pb::HttpEffectRequest, index: usize| match request.headers
+        [index]
+        .value
+        .as_mut()
+    {
+        Some(pb::http_effect_header::Value::Secret(reference)) => reference.clone(),
+        other => panic!("header {index} records no secret: {other:?}"),
+    };
+    let mut rotated = None;
+    rewrite_the_fetch_records(dir.path(), |_, request| {
+        if request.url.ends_with("/second") {
+            rotated = Some(secret_reference(request, 0));
+        }
+        false
+    });
+    let rotated = rotated.expect("the second turn's recorded reference");
+    let rewritten = rewrite_the_fetch_records(dir.path(), |_, request| {
+        if !request.url.ends_with("/first") {
+            return false;
+        }
+        assert_eq!(request.headers.len(), 2, "{request:?}");
+        let original = secret_reference(request, 1);
+        assert_ne!(original.version_hash, rotated.version_hash);
+        if let Some(pb::http_effect_header::Value::Secret(reference)) =
+            request.headers[1].value.as_mut()
+        {
+            reference.version = rotated.version;
+            reference.wide_version = rotated.wide_version;
+            reference.version_hash = rotated.version_hash.clone();
+        }
+        true
+    });
+    assert!(rewritten >= 2, "{rewritten} records rewritten");
+    let branch = dir.path().join("branches/main");
+    for name in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(branch.join(name));
+    }
+    let _ = std::fs::remove_dir_all(branch.join("sql"));
+    let _ = std::fs::remove_dir_all(dir.path().join("snapshots"));
+    let p = Proc::reopen(dir.path());
+    p.rt.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            p.node.secret_cycle_settled(),
+        )
+        .await
+    })
+    .expect("the secret cycle never settled");
+    // The live gate's host failure: the turn is abandoned, so the replay is.
+    let error = replay_probe(&p, dir.path(), "ambiguous", fork_lsn).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("The recorded header reference is ambiguous"),
+        "{error}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "a fork sent a request");
 }

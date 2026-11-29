@@ -3016,16 +3016,22 @@ impl ReplayGate {
                         self.push(self.denied(ordinal, kind, scap, e.clone()))?;
                         return Ok(Err(FetchOutcome::Denied(e)));
                     }
-                    let recorded = prod_req.and_then(|r| {
-                        r.headers.iter().find_map(|h| match &h.value {
-                            Some(pb::http_effect_header::Value::Secret(s))
-                                if h.name == *name && s.name == *secret =>
-                            {
-                                Some(s.clone())
-                            }
-                            _ => None,
+                    // The live gate's rule (#883): the header at the same
+                    // position for fingerprint version 0, otherwise any
+                    // recorded header with this secret, and an error when two
+                    // of them record different versions.
+                    let recorded = prod_req
+                        .map(|r| {
+                            kronik_sched::effects::saved_header_reference(
+                                r,
+                                headers.len(),
+                                name,
+                                secret,
+                            )
                         })
-                    });
+                        .transpose()?
+                        .flatten()
+                        .cloned();
                     // An unresolved reference is how production records an effect
                     // that never got its secret (not found, or unavailable): the
                     // recorded error is replayed below, with the fingerprint of
