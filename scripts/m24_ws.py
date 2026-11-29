@@ -6,7 +6,7 @@ frames, ping replies, close) and an SSE reader. No extensions.
 
 As a program it records a chat-ts session for criterion 2:
 
-    m24_ws.py session --gateway 127.0.0.1:47510 --room lobby
+    m24_ws.py session --gateway 127.0.0.1:17510 --room lobby
 
 Three WebSocket members and one SSE follower join, the members chat, ask
 the bot, post over HTTP, one member vanishes without a close and the others

@@ -20,8 +20,10 @@ small machine can run a reduced shape; the defaults are the acceptance's:
     restart: CLIENTS=200 ROOMS=10 SECONDS=90; a graceful restart after
              a third of it and a SIGKILL after two thirds.
 
-PORT (default 47510) and ADMIN_PORT (47511) are the gateway's and the
-admin listener's. KRONIK_BIN, LOADGEN and CHAT, CHAT_STEP2 name the binaries
+PORT (default 17510) and ADMIN_PORT (17511) are the gateway's and the
+admin listener's. They are below the kernel's ephemeral range: while the
+daemon restarts, a client reconnecting to a port inside it can be handed that
+port as its own source and hold it, and the new daemon cannot bind (#983). KRONIK_BIN, LOADGEN and CHAT, CHAT_STEP2 name the binaries
 and components. Exits 1 when a check fails, with the reasons in the report.
 """
 
@@ -127,6 +129,14 @@ def loadgen(port, args):
     return subprocess.Popen([binary, "chat", "--addr", f"127.0.0.1:{port}", *args], stdout=subprocess.PIPE, text=True)
 
 
+def reap(lg):
+    """Stops a loadgen that a failed check left running: it would reconnect
+    into the next phase."""
+    if lg is not None and lg.poll() is None:
+        lg.kill()
+        lg.wait()
+
+
 def raise_open_files():
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < hard:
@@ -173,7 +183,8 @@ def load():
     ramp, settle, interval = env("RAMP", 20.0, float), env("SETTLE", 5.0, float), env("INTERVAL", 10.0, float)
     seconds, drain, sample = env("SECONDS", 600.0, float), env("DRAIN", 10.0, float), env("SAMPLE", 10.0, float)
     report = {"criterion": 1, "clients": clients, "rooms": rooms, "seconds": seconds, "open_files": raise_open_files()}
-    daemon = Node(d, env("PORT", 47510, int), env("ADMIN_PORT", 47511, int), {"max_open": 4096, "max_per_client": 2048})
+    daemon = Node(d, env("PORT", 17510, int), env("ADMIN_PORT", 17511, int), {"max_open": 4096, "max_per_client": 2048})
+    lg = None
     try:
         daemon.start()
         daemon.deploy(chat_component())
@@ -248,6 +259,7 @@ def load():
     except Exception as e:  # noqa: BLE001 (any failure fails the run, with its reason)
         check(report, False, f"error: {e}")
     finally:
+        reap(lg)
         daemon.stop()
     return finish(d, report)
 
@@ -256,7 +268,7 @@ def replay():
     """Criterion 2: identity replay of a recorded session is empty, and a changed message format shows as changed frames."""
     d = workdir("replay")
     report = {"criterion": 2}
-    daemon = Node(d, env("PORT", 47510, int), env("ADMIN_PORT", 47511, int), {})
+    daemon = Node(d, env("PORT", 17510, int), env("ADMIN_PORT", 17511, int), {})
     try:
         daemon.start()
         daemon.deploy(chat_component())
@@ -304,7 +316,8 @@ def restart():
     clients, rooms, seconds = env("CLIENTS", 200, int), env("ROOMS", 10, int), env("SECONDS", 90.0, float)
     ramp, settle, interval = env("RAMP", 5.0, float), env("SETTLE", 2.0, float), env("INTERVAL", 1.0, float)
     report = {"criterion": 4, "clients": clients, "open_files": raise_open_files()}
-    daemon = Node(d, env("PORT", 47510, int), env("ADMIN_PORT", 47511, int), {"max_open": 4096, "max_per_client": 2048})
+    daemon = Node(d, env("PORT", 17510, int), env("ADMIN_PORT", 17511, int), {"max_open": 4096, "max_per_client": 2048})
+    lg = None
     try:
         daemon.start()
         daemon.deploy(chat_component())
@@ -344,6 +357,7 @@ def restart():
     except Exception as e:  # noqa: BLE001
         check(report, False, f"error: {e}")
     finally:
+        reap(lg)
         daemon.stop()
     return finish(d, report)
 
