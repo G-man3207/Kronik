@@ -5,6 +5,13 @@ formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
+- A node that ships takes a snapshot after each `kronik secret set`. A
+  built-in secret's value reaches the bucket only inside a snapshot, so
+  before, a node restored from a bucket after its source was lost could lack
+  the value of a version set in the last `snapshot_interval` (60 minutes by
+  default). Every read that scrubs then answered 503 `SECRET_UNAVAILABLE`,
+  with no repair. Now only a loss within about one shipping round of the
+  change does that (#979; a repair is #980).
 - A fork's replay finds the recorded version of a secret header by the same
   rule as a rerun on the node: the header at the same position for the oldest
   recordings, otherwise any recorded header with that secret. A recording that

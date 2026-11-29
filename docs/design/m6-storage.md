@@ -190,6 +190,8 @@ before anything moves into place.
   encrypted under it, with the scrub-only copies of recorded external
   secret versions (ADR 0142); the operator restores the key from their own
   backup (`keys.master_key_file`). The privacy keystore backup joins in M8.
+  A built-in secret's value has no other way to the bucket, so a node that
+  ships takes a snapshot after each `secret set` (#979).
 
 ## 5. Retention and compaction
 

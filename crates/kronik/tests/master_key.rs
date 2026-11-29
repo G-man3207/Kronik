@@ -162,6 +162,14 @@ impl Daemon {
             .clone()
     }
 
+    /// `kill -9`: the machine is lost, nothing more is shipped.
+    fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
     fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
             let _ = Command::new("kill")
@@ -413,6 +421,91 @@ fn shipped(data: &Path, lsn: u64) -> bool {
                     .is_some_and(|s| s.iter().any(|n| n.as_u64() == Some(lsn)))
             })
     })
+}
+
+/// Whether `ship.json` of `data` lists a snapshot after `lsn`.
+fn shipped_after(data: &Path, lsn: u64) -> bool {
+    std::fs::read_to_string(data.join("ship.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| {
+            v["snapshots"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|n| n.as_u64().is_some_and(|n| n > lsn)))
+        })
+}
+
+/// A node that ships sets a built-in secret after its newest shipped
+/// snapshot. The value reaches the bucket only inside a snapshot, so the
+/// node takes one for the change without being asked. After a `kill -9`, a
+/// node restored from the bucket has the new version's value: it computes
+/// the same HMAC and answers a read that scrubs. Before #979 the snapshot
+/// came with `snapshot_interval` (here an hour), and such a node answered
+/// every read that scrubs with 503 `SECRET_UNAVAILABLE`.
+#[test]
+fn a_secret_set_on_a_node_that_ships_reaches_the_bucket_in_a_snapshot() {
+    let key = KeyAt::File;
+    let tmp = tempfile::Builder::new()
+        .prefix("kronik-mk-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("etc")).unwrap();
+    std::fs::write(dir.join("etc/master.key"), format!("{KEY_HEX}\n")).unwrap();
+    let bucket = dir.join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let a_data = dir.join("a/data");
+
+    let shipping = config(dir, "a", key, Some(&bucket));
+    let mut a = Daemon::start(dir, "a", &shipping, key);
+    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(COUNTER).unwrap());
+    a.api(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "master key test"}),
+    );
+    a.api(
+        "PUT",
+        "/v1/secrets/api-key",
+        json!({"text": SECRET, "reason": "master key test"}),
+    );
+    a.api(
+        "POST",
+        "/v1/grants",
+        json!({"kind": "counter", "capability": "secret:api-key", "reason": "master key test"}),
+    );
+    let snap = a.api(
+        "POST",
+        "/v1/snapshots",
+        json!({"reason": "master key test"}),
+    );
+    let lsn = snap["snapshot"]["lsn"].as_u64().unwrap();
+    assert!(shipped(&a_data, lsn), "snapshot {lsn} was not shipped");
+
+    // A new version after the shipped snapshot, and no snapshot request.
+    a.api(
+        "PUT",
+        "/v1/secrets/api-key",
+        json!({"text": "rotated-after-the-snapshot-91c4", "reason": "master key test"}),
+    );
+    let mac = a.hmac();
+    assert!(
+        wait(60, || shipped_after(&a_data, lsn)),
+        "no snapshot after the secret change reached the bucket\n{}",
+        std::fs::read_to_string(&a.log).unwrap_or_default()
+    );
+    a.kill();
+
+    let b_config = config(dir, "b", key, None);
+    let (ok, report, text) = restore(&bucket, &b_config, key, &[]);
+    assert!(ok, "restore: {text}");
+    assert!(
+        report["snapshot_lsn"].as_u64().is_some_and(|l| l > lsn),
+        "the restore did not install the snapshot after the change: {report}"
+    );
+    let b = Daemon::start(dir, "b", &b_config, key);
+    assert_eq!(b.hmac(), mac, "the restored node lacks the new version");
+    b.api("GET", "/v1/secrets/api-key/history", Value::Null);
 }
 
 /// Quickstart walk 4: the bucket holds an empty keystore backup, shipped
