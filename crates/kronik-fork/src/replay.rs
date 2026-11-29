@@ -2636,40 +2636,8 @@ impl ReplayGate {
         } else {
             format!("http:{}", t.host)
         };
-        let granted = if foreign {
-            self.config().grant(&self.actor.kind, &cap).is_some()
-        } else {
-            self.config()
-                .http_grant(&self.actor.kind, &t.host)
-                .is_some()
-        };
-        if !granted {
-            let named = if foreign {
-                cap.clone()
-            } else {
-                format!(
-                    "http:{}",
-                    kronik_effects::config::http_capability_host(&t.host)
-                )
-            };
-            let e = format!("CAPABILITY_NOT_GRANTED: {named}");
-            // Production withholds a rejected target's host (`http:[withheld]`);
-            // the denial's audited error still names the capability.
-            let withheld = if foreign {
-                "foreign:[withheld]"
-            } else {
-                "http:[withheld]"
-            };
-            self.push(self.denied(ordinal, kind, withheld.into(), e.clone()))?;
-            return Ok(FetchOutcome::Denied(e));
-        }
-        if foreign && self.config().foreign(&t.host).is_none() {
-            // Production's words exactly: the error is part of the effect's
-            // cost in the turn's record, so another text could make the
-            // budget decide otherwise.
-            let e = ErrorCode::ForeignNotFound.as_str().to_owned();
-            self.push(self.denied(ordinal, kind, "foreign:[withheld]".into(), e.clone()))?;
-            return Ok(FetchOutcome::Denied(e));
+        if let Some(denied) = self.fork_fetch_denial(ordinal, &t.host, foreign, kind, &cap)? {
+            return Ok(denied);
         }
         let prod = self.prod_at(ordinal).cloned();
         // A result without a request (a refusal for the turn's effect bytes,
@@ -2687,62 +2655,11 @@ impl ReplayGate {
                 )
                 .ok()
             });
-        let mut headers = Vec::new();
-        for (name, value) in &req.headers {
-            if name.eq_ignore_ascii_case("idempotency-key") {
-                continue;
-            }
-            let v = match value {
-                FetchHeader::Text(text) => pb::http_effect_header::Value::Text(text.clone()),
-                FetchHeader::Secret {
-                    name: secret,
-                    template,
-                } => {
-                    let scap = format!("secret:{secret}");
-                    if self.config().grant(&self.actor.kind, &scap).is_none() {
-                        let e = format!("CAPABILITY_NOT_GRANTED: {scap}");
-                        self.push(self.denied(ordinal, kind, scap, e.clone()))?;
-                        return Ok(FetchOutcome::Denied(e));
-                    }
-                    let recorded = prod_req.as_ref().and_then(|r| {
-                        r.headers.iter().find_map(|h| match &h.value {
-                            Some(pb::http_effect_header::Value::Secret(s))
-                                if h.name == *name && s.name == *secret =>
-                            {
-                                Some(s.clone())
-                            }
-                            _ => None,
-                        })
-                    });
-                    // An unresolved reference is how production records an effect
-                    // that never got its secret (not found, or unavailable): the
-                    // recorded error is replayed below, with the fingerprint of
-                    // that very request. Any other record with one is damaged,
-                    // as is a reference that claims a version and does not name
-                    // one.
-                    let never_got_it = prod.as_ref().is_some_and(|p| may_lack_its_secret(p.status));
-                    if let Some(reference) = &recorded
-                        && !(reference.is_unresolved() && never_got_it)
-                        && let Err(error) = reference.resolved_version()
-                    {
-                        let error = error.to_string();
-                        self.push(self.denied(ordinal, kind, scap, error.clone()))?;
-                        return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
-                    }
-                    pb::http_effect_header::Value::Secret(recorded.unwrap_or(pb::SecretRef {
-                        name: secret.clone(),
-                        template: template.clone(),
-                        version: 0,
-                        version_hash: Vec::new(),
-                        wide_version: 0,
-                    }))
-                }
+        let headers =
+            match self.fork_fetch_headers(ordinal, kind, &req, prod.as_ref(), prod_req.as_ref())? {
+                Ok(headers) => headers,
+                Err(denied) => return Ok(denied),
             };
-            headers.push(pb::HttpEffectHeader {
-                name: name.clone(),
-                value: Some(v),
-            });
-        }
         let mut request = pb::HttpEffectRequest {
             method: req.method.clone(),
             url: req.url.clone(),
@@ -2762,47 +2679,11 @@ impl ReplayGate {
         };
         // Keyed for a subject's request, as production records it.
         let sealer = &self.runner.setup.privacy.sealer;
-        if let (Some(record), Some(source)) = (&prod, &prod_req) {
-            match source.fingerprint_version {
-                0 => {
-                    let candidate = {
-                        let state = lock(&self.state);
-                        kronik_sched::scrub::legacy_verification_fingerprint(
-                            &mut request,
-                            source,
-                            &state.secrets,
-                        )
-                        .map_err(|_| GateError::Prerequisite(ErrorCode::SecretUnavailable))?
-                    };
-                    let source_fp = fingerprint(source).map_err(GateError::Host)?;
-                    let subject = record
-                        .request
-                        .as_ref()
-                        .and_then(|value| value.subject.as_deref());
-                    if !sealer.fingerprint_matches(subject, &record.fingerprint, &source_fp) {
-                        return Err(GateError::Host(
-                            "The legacy HTTP source fingerprint is invalid".into(),
-                        ));
-                    }
-                    if candidate != source_fp {
-                        return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
-                    }
-                    let record = kronik_sched::effects::legacy_http_disclosure(
-                        record.clone(),
-                        source,
-                        &matcher,
-                    )?;
-                    let outcome = outcome_of_fetch(&record);
-                    self.push(record)?;
-                    return outcome;
-                }
-                2 | 3 => {}
-                _ => {
-                    return Err(GateError::Host(
-                        "The HTTP fingerprint policy is invalid".into(),
-                    ));
-                }
-            }
+        if let (Some(record), Some(source)) = (&prod, &prod_req)
+            && let Some(outcome) =
+                self.replay_legacy_fork_fetch(record, source, &mut request, &matcher)?
+        {
+            return Ok(outcome);
         }
         let recorded_target = kronik_sched::scrub::http_request(
             &mut request,
@@ -2901,53 +2782,8 @@ impl ReplayGate {
         let rule = crate::stubs::find(&setup.stubs, &req.method, &req.url)
             .or_else(|| sims.and_then(|s| crate::stubs::find(&s.stubs, &req.method, &req.url)));
         if let Some(rule) = rule {
-            let mut rec = self.synthetic(ordinal, kind, cap, fp, encoded);
-            // ADR 0016: a stub answer is synthetic. It is not a neighbor hit
-            // and does not carry a source effect's secret-use prefix.
-            rec.simulator = kronik_effects::simulator::label::STUB.into();
-            rec.error = String::new();
-            rec.status = match rule.error.as_deref() {
-                Some("network") => pb::EffectStatus::Network,
-                Some("timeout") => pb::EffectStatus::Timeout,
-                Some("too-large") => pb::EffectStatus::TooLarge,
-                Some(_) => pb::EffectStatus::Denied,
-                None => pb::EffectStatus::Ok,
-            } as i32;
-            if rule.error.is_some() {
-                rec.error = format!("stub: {}", rule.error.as_deref().unwrap_or_default());
-            } else {
-                let response = pb::HttpEffectResponse {
-                    status: u32::from(rule.status),
-                    headers: rule
-                        .headers
-                        .iter()
-                        .map(|(name, value)| pb::HeaderPair {
-                            name: name.clone(),
-                            value: value.clone(),
-                        })
-                        .collect(),
-                    body: rule.body.clone().into_bytes(),
-                    body_blob: None,
-                };
-                let out = kronik_sched::effects::prepare_inline_fetch_response(
-                    &mut rec,
-                    &req.subject,
-                    response,
-                    &matcher,
-                    usize::try_from(self.config().limits(&self.actor.kind).effect_response_bytes)
-                        .unwrap_or(usize::MAX)
-                        .min(kronik_log::MAX_RECORD as usize),
-                );
-                // As for a live fetch: an answer that does not fit in what is
-                // left of the turn's record is too large for this turn.
-                let out = self.fit_fetch(&mut rec, out);
-                self.push(rec)?;
-                return out;
-            }
-            let out = self.prepare_http_record(&mut rec, &matcher);
-            let out = self.fit_fetch(&mut rec, out);
-            self.push(rec)?;
-            return out;
+            let rec = self.synthetic(ordinal, kind, cap, fp, encoded);
+            return self.answer_stub(rec, rule, &req.subject, &matcher);
         }
         // Live: an allowlisted host, a replay-safe GET, no secret headers.
         // The grant's class can make even a GET unsafe (m3-fork §11, I7),
@@ -3105,6 +2941,227 @@ impl ReplayGate {
         }
         self.push(self.synthetic(ordinal, kind, cap, fp, encoded))?;
         Ok(FetchOutcome::Denied(NO_RECORDING.into()))
+    }
+
+    /// The denial of a fetch whose capability is not granted, or whose
+    /// foreign actor does not exist, as production records it.
+    fn fork_fetch_denial(
+        &self,
+        ordinal: u32,
+        host: &str,
+        foreign: bool,
+        kind: &str,
+        cap: &str,
+    ) -> Result<Option<FetchOutcome>, GateError> {
+        let granted = if foreign {
+            self.config().grant(&self.actor.kind, cap).is_some()
+        } else {
+            self.config().http_grant(&self.actor.kind, host).is_some()
+        };
+        if !granted {
+            let named = if foreign {
+                cap.to_owned()
+            } else {
+                format!(
+                    "http:{}",
+                    kronik_effects::config::http_capability_host(host)
+                )
+            };
+            let e = format!("CAPABILITY_NOT_GRANTED: {named}");
+            // Production withholds a rejected target's host (`http:[withheld]`);
+            // the denial's audited error still names the capability.
+            let withheld = if foreign {
+                "foreign:[withheld]"
+            } else {
+                "http:[withheld]"
+            };
+            self.push(self.denied(ordinal, kind, withheld.into(), e.clone()))?;
+            return Ok(Some(FetchOutcome::Denied(e)));
+        }
+        if foreign && self.config().foreign(host).is_none() {
+            // Production's words exactly: the error is part of the effect's
+            // cost in the turn's record, so another text could make the
+            // budget decide otherwise.
+            let e = ErrorCode::ForeignNotFound.as_str().to_owned();
+            self.push(self.denied(ordinal, kind, "foreign:[withheld]".into(), e.clone()))?;
+            return Ok(Some(FetchOutcome::Denied(e)));
+        }
+        Ok(None)
+    }
+
+    /// The request's headers with production's recorded secret references.
+    /// `Ok(Err(outcome))` is a denial already pushed.
+    fn fork_fetch_headers(
+        &self,
+        ordinal: u32,
+        kind: &str,
+        req: &FetchRequest,
+        prod: Option<&pb::EffectRecord>,
+        prod_req: Option<&pb::HttpEffectRequest>,
+    ) -> Result<Result<Vec<pb::HttpEffectHeader>, FetchOutcome>, GateError> {
+        let mut headers = Vec::new();
+        for (name, value) in &req.headers {
+            if name.eq_ignore_ascii_case("idempotency-key") {
+                continue;
+            }
+            let v = match value {
+                FetchHeader::Text(text) => pb::http_effect_header::Value::Text(text.clone()),
+                FetchHeader::Secret {
+                    name: secret,
+                    template,
+                } => {
+                    let scap = format!("secret:{secret}");
+                    if self.config().grant(&self.actor.kind, &scap).is_none() {
+                        let e = format!("CAPABILITY_NOT_GRANTED: {scap}");
+                        self.push(self.denied(ordinal, kind, scap, e.clone()))?;
+                        return Ok(Err(FetchOutcome::Denied(e)));
+                    }
+                    let recorded = prod_req.and_then(|r| {
+                        r.headers.iter().find_map(|h| match &h.value {
+                            Some(pb::http_effect_header::Value::Secret(s))
+                                if h.name == *name && s.name == *secret =>
+                            {
+                                Some(s.clone())
+                            }
+                            _ => None,
+                        })
+                    });
+                    // An unresolved reference is how production records an effect
+                    // that never got its secret (not found, or unavailable): the
+                    // recorded error is replayed below, with the fingerprint of
+                    // that very request. Any other record with one is damaged,
+                    // as is a reference that claims a version and does not name
+                    // one.
+                    let never_got_it = prod.is_some_and(|p| may_lack_its_secret(p.status));
+                    if let Some(reference) = &recorded
+                        && !(reference.is_unresolved() && never_got_it)
+                        && let Err(error) = reference.resolved_version()
+                    {
+                        let error = error.to_string();
+                        self.push(self.denied(ordinal, kind, scap, error.clone()))?;
+                        return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
+                    }
+                    pb::http_effect_header::Value::Secret(recorded.unwrap_or(pb::SecretRef {
+                        name: secret.clone(),
+                        template: template.clone(),
+                        version: 0,
+                        version_hash: Vec::new(),
+                        wide_version: 0,
+                    }))
+                }
+            };
+            headers.push(pb::HttpEffectHeader {
+                name: name.clone(),
+                value: Some(v),
+            });
+        }
+        Ok(Ok(headers))
+    }
+
+    /// Serves a legacy (fingerprint version 0) recording after verifying it;
+    /// `None` for a prepared (2 or 3) recording.
+    fn replay_legacy_fork_fetch(
+        &self,
+        record: &pb::EffectRecord,
+        source: &pb::HttpEffectRequest,
+        request: &mut pb::HttpEffectRequest,
+        matcher: &CompiledScrubber<'_>,
+    ) -> Result<Option<FetchOutcome>, GateError> {
+        let sealer = &self.runner.setup.privacy.sealer;
+        match source.fingerprint_version {
+            0 => {
+                let candidate = {
+                    let state = lock(&self.state);
+                    kronik_sched::scrub::legacy_verification_fingerprint(
+                        request,
+                        source,
+                        &state.secrets,
+                    )
+                    .map_err(|_| GateError::Prerequisite(ErrorCode::SecretUnavailable))?
+                };
+                let source_fp = fingerprint(source).map_err(GateError::Host)?;
+                let subject = record
+                    .request
+                    .as_ref()
+                    .and_then(|value| value.subject.as_deref());
+                if !sealer.fingerprint_matches(subject, &record.fingerprint, &source_fp) {
+                    return Err(GateError::Host(
+                        "The legacy HTTP source fingerprint is invalid".into(),
+                    ));
+                }
+                if candidate != source_fp {
+                    return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
+                }
+                let record =
+                    kronik_sched::effects::legacy_http_disclosure(record.clone(), source, matcher)?;
+                let outcome = outcome_of_fetch(&record);
+                self.push(record)?;
+                return outcome.map(Some);
+            }
+            2 | 3 => {}
+            _ => {
+                return Err(GateError::Host(
+                    "The HTTP fingerprint policy is invalid".into(),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A stub rule's answer (ADR 0016: synthetic), fitted to the turn's record.
+    fn answer_stub(
+        &self,
+        mut rec: pb::EffectRecord,
+        rule: &crate::stubs::StubRule,
+        subject: &Option<String>,
+        matcher: &CompiledScrubber<'_>,
+    ) -> Result<FetchOutcome, GateError> {
+        // ADR 0016: a stub answer is synthetic. It is not a neighbor hit
+        // and does not carry a source effect's secret-use prefix.
+        rec.simulator = kronik_effects::simulator::label::STUB.into();
+        rec.error = String::new();
+        rec.status = match rule.error.as_deref() {
+            Some("network") => pb::EffectStatus::Network,
+            Some("timeout") => pb::EffectStatus::Timeout,
+            Some("too-large") => pb::EffectStatus::TooLarge,
+            Some(_) => pb::EffectStatus::Denied,
+            None => pb::EffectStatus::Ok,
+        } as i32;
+        if rule.error.is_some() {
+            rec.error = format!("stub: {}", rule.error.as_deref().unwrap_or_default());
+        } else {
+            let response = pb::HttpEffectResponse {
+                status: u32::from(rule.status),
+                headers: rule
+                    .headers
+                    .iter()
+                    .map(|(name, value)| pb::HeaderPair {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                body: rule.body.clone().into_bytes(),
+                body_blob: None,
+            };
+            let out = kronik_sched::effects::prepare_inline_fetch_response(
+                &mut rec,
+                subject,
+                response,
+                matcher,
+                usize::try_from(self.config().limits(&self.actor.kind).effect_response_bytes)
+                    .unwrap_or(usize::MAX)
+                    .min(kronik_log::MAX_RECORD as usize),
+            );
+            // As for a live fetch: an answer that does not fit in what is
+            // left of the turn's record is too large for this turn.
+            let out = self.fit_fetch(&mut rec, out);
+            self.push(rec)?;
+            return out;
+        }
+        let out = self.prepare_http_record(&mut rec, matcher);
+        let out = self.fit_fetch(&mut rec, out);
+        self.push(rec)?;
+        out
     }
 
     /// A call to a fork's copy of a foreign actor (M14): sent to the copy
