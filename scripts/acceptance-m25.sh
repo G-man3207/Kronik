@@ -15,8 +15,9 @@
 # what the run checks.
 #
 # On a machine without the toolchain, run the test binary itself (built
-# with `cargo zigbuild test --release --target x86_64-unknown-linux-musl
-# -p kronik --test blobs_streaming --no-run`) with KRONIK_M25_FULL=1,
+# with `cargo zigbuild --locked --release --target x86_64-unknown-linux-musl
+# -p kronik --test blobs_streaming`, which builds it without running it, into
+# target/x86_64-unknown-linux-musl/release/deps/) with KRONIK_M25_FULL=1,
 # KRONIK_M25_KRONIK (a static `kronik`) and KRONIK_M25_MEDIA
 # (tests/guests/media.wasm), and `--test-threads 1 --nocapture`.
 set -euo pipefail
