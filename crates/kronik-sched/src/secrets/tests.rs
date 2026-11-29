@@ -395,6 +395,63 @@ async fn existing_empty_legacy_store_is_not_mistaken_for_a_genuine_fresh_format(
     );
 }
 
+/// A snapshot from before v0.4 has no ledger. In a store imported from a
+/// legacy one, the retained log vouches for it and the inventory certifies
+/// (#965, ADR 0164). In any other store it does not (the installation
+/// identity's test of #962).
+#[test]
+fn a_snapshot_without_a_ledger_certifies_in_a_store_imported_from_a_legacy_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = tempfile::tempdir().unwrap();
+    let keys = data.path().join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("master.key"), "07".repeat(32)).unwrap();
+    std::fs::set_permissions(
+        keys.join("master.key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let master = kronik_privacy::MasterKey::from_bytes([7; 32]).unwrap();
+    let ownership = kronik_privacy::key_source::lock_data(data.path()).unwrap();
+    let file = SecretStore::open_owned(&ownership, &master, SecretCacheData::new()).unwrap();
+    file.set_at("token", 17, b"legacy-credential", [17; 24], 3, "old", "old")
+        .unwrap();
+    drop(file);
+    drop(ownership);
+    let config = || crate::NodeConfig {
+        group_commit_window: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    let lsn = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let node = crate::start_local(env(), data.path(), config())
+            .await
+            .unwrap();
+        assert_eq!(
+            node.store().db().secret_format_floor().unwrap(),
+            Some(LEGACY_SECRET_VERSION_MAX)
+        );
+        let authority = node.local_operator_authority().unwrap();
+        node.snapshot("test", authority).await.unwrap().lsn
+    });
+    let snapshot = crate::snapshots::snapshots_dir(data.path(), "main")
+        .join(format!("{lsn:020}"))
+        .join("state.db");
+    rusqlite::Connection::open(snapshot)
+        .unwrap()
+        .execute_batch("DROP TABLE secret_versions")
+        .unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let node = crate::start_local(env(), data.path(), config())
+            .await
+            .unwrap();
+        node.env
+            .timeout(Duration::from_secs(30), node.secret_cycle_settled())
+            .await
+            .expect("the inventory was not certified");
+        assert!(node.secret_values().is_ok());
+    });
+}
+
 #[tokio::test]
 async fn mutation_is_owned_after_the_waiting_request_is_cancelled() {
     let (_data, node) = node().await;
