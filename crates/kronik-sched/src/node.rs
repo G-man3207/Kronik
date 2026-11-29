@@ -2665,45 +2665,7 @@ impl Node {
         self.probe.turns_run.fetch_add(1, Ordering::Relaxed);
         // The turn's blob host (M25), when the node runs with blobs. It and
         // its lease live until the turn's record is applied.
-        let turn_blobs = self.blobs.as_ref().map(|store| {
-            crate::blobs::TurnBlobs::new(
-                store.clone(),
-                if self.cfg.branch == "main" {
-                    kronik_blob::Space::Main
-                } else {
-                    kronik_blob::Space::Fork(self.cfg.branch.clone())
-                },
-                self.env.clone(),
-                self.sealer.clone(),
-                crate::blobs::TurnBlobs::secrets_of(fx.clone()),
-                kind_limits.blob_bytes_per_actor,
-                crate::blobs::HostOptions::production(),
-                // What the actor holds (M26 §2), from main's state.
-                Some(crate::blobs::Holds {
-                    store: self.store.clone(),
-                    actor: actor.clone(),
-                }),
-            )
-        });
-        // Test hook: stop after a guest's writer finished its blob.
-        if let (Some(blobs), Some(hold)) = (&turn_blobs, &self.cfg.test_hold)
-            && hold.point == crate::HoldPoint::BlobFinished
-        {
-            blobs.after_finish(hold.clone(), self.env.fs.clone());
-        }
-        if let Some(blobs) = &turn_blobs {
-            blobs.lease_input(&input);
-        }
-        if let Some(blobs) = &turn_blobs {
-            // A subject erased while the turn runs: its blobs are neither read
-            // nor written any more (m8-privacy §6.8, M26 §9.3).
-            let node = self.me.clone();
-            blobs.guard_erasures(Arc::new(move |subject: &str| {
-                node.upgrade()
-                    .is_some_and(|n| lock(&n.erasure_marks).predates(subject, born).is_some())
-            }));
-            fx.attach_blobs(blobs.clone());
-        }
+        let turn_blobs = self.turn_blobs(actor, &fx, kind_limits, &input, born);
         let run = program
             .run_with_blobs(
                 req,
@@ -2719,44 +2681,8 @@ impl Node {
         let mut out = match run {
             Ok(out) => out,
             Err(kronik_runtime::RunError::Prerequisite(code)) => {
-                if let Err(message) = lock(&sql).end(false, &[] as &[(&str, &[u8])]) {
-                    self.fatal.set(message.clone());
-                    return Err(ApiError::new(ErrorCode::Unavailable, message));
-                }
-                if matches!(code, ErrorCode::SecretUnavailable | ErrorCode::Unavailable) {
-                    return Err(ApiError::new(
-                        code,
-                        "An immutable recorded effect prerequisite is temporarily unavailable",
-                    ));
-                }
-                let last = lock(&fx.state).last_result_lsn;
-                tokio::select! {
-                    biased;
-                    () = self.store.applied.wait(last) => {},
-                    message = self.fatal.wait() => return Err(ApiError::new(ErrorCode::Unavailable, message)),
-                }
-                let mut canonical = self
-                    .store
-                    .db()
-                    .open_effects(&execution_id)
-                    .map_err(store_err)?;
-                let state = std::mem::take(&mut *lock(&fx.state));
-                for effect in state.records {
-                    if !canonical
-                        .iter()
-                        .any(|record| record.ordinal == effect.ordinal)
-                    {
-                        canonical.push(effect);
-                    }
-                }
-                canonical.sort_by_key(|effect| effect.ordinal);
-                return Box::pin(self.fail_recorded_secret(
-                    fx.admitted_begin().clone(),
-                    canonical,
-                    ErrorCode::SecretVersionGone,
-                    born,
-                ))
-                .await;
+                return Box::pin(self.fail_prerequisite(&sql, &fx, &execution_id, code, born))
+                    .await;
             }
             // Not recorded: the worker runs the turn again once the blob
             // store has room (ADR 0117 §9).
@@ -2817,36 +2743,7 @@ impl Node {
             &secret_patterns,
         );
 
-        let mut sql_changes = Vec::new();
-        let mut sql_schema = Vec::new();
-        match lock(&sql).end(out.committed(), &secret_patterns) {
-            Ok(Some(t)) => {
-                sql_schema = t
-                    .ddl
-                    .into_iter()
-                    .map(|statement| pb::SqlSchemaChange { statement })
-                    .collect();
-                sql_changes = t
-                    .changesets
-                    .into_iter()
-                    .map(|(subject, cs)| pb::SqlChangeset {
-                        changeset: Some(pb::Sealable::new_plain(subject, cs)),
-                    })
-                    .collect();
-            }
-            Ok(None) => {}
-            Err(msg) => {
-                out.outcome = pb::Outcome {
-                    kind: pb::OutcomeKind::Failed as i32,
-                    error_code: ErrorCode::TurnFailed.as_str().into(),
-                    message: msg,
-                    output: None,
-                };
-                out.writes.clear();
-                out.messages.clear();
-                out.timers.clear();
-            }
-        }
+        let (sql_changes, sql_schema) = Self::end_sql(&sql, &mut out, &secret_patterns);
         // Only new guest data is prepared here; receipts and cleanup intents
         // already carry their immutable disclosure policy.
         let closed_host_trap = out.outcome.kind == pb::OutcomeKind::Trap as i32
@@ -2964,47 +2861,14 @@ impl Node {
         };
         // A record over the budget fails with TURN_TOO_LARGE and keeps its
         // input, effects and compensations, which the gate kept within it.
-        let fitted = if output_too_large {
-            crate::record_budget::fail(&mut record, &fxs.compensations, record_limit, input_cost)
-        } else {
-            crate::record_budget::fit(&mut record, &fxs.compensations, record_limit, input_cost)
-        };
-        match fitted {
-            crate::record_budget::Fit::Fits => {}
-            crate::record_budget::Fit::Over => {
-                // Only a legacy input can be left: the budget above already
-                // refused that case before the guest ran.
-                let bytes = Record::TurnRecord(record.clone()).encoded_len();
-                let limit = self.record_limit();
-                tracing::error!(
-                    actor = %actor,
-                    execution_id = %record.execution_id,
-                    bytes,
-                    limit,
-                    "the turn's failed record is over the turn budget even without its effects \
-                     and compensations (its input alone is); it fits the log only within its \
-                     record limit, and the log refuses it otherwise"
-                );
-            }
-            _ => tracing::warn!(
-                actor = %actor,
-                stripped = fitted == crate::record_budget::Fit::Stripped,
-                "the turn's record did not fit in one log record: it fails with TURN_TOO_LARGE"
-            ),
-        }
-        // Defense in depth (review R-1): a record a reader of the log could
-        // not decode is never written. Only a host bug produces one; the
-        // turn fails instead, keeping its effects. (Sealing changes no
-        // reference; `commit` checks the sealed record again.)
-        if let Some(why) = undecodable(&mut record) {
-            tracing::error!(
-                actor = %actor,
-                execution_id = %record.execution_id,
-                error = %why,
-                "the turn's record would not decode (a host bug): the turn fails"
-            );
-            crate::record_budget::invalid(&mut record, &fxs.compensations, why);
-        }
+        self.fit_record(
+            actor,
+            &mut record,
+            &fxs.compensations,
+            output_too_large,
+            record_limit,
+            input_cost,
+        );
         let mut outcome = record.outcome.clone().unwrap_or_default();
         let committed = outcome.kind == pb::OutcomeKind::Committed as i32;
         // The stripping ladder may have left the compensations out of the
@@ -3163,6 +3027,203 @@ impl Node {
             outcome,
             scrubbed_with,
         })
+    }
+
+    /// The turn's blob host (M25) when the node runs with blobs: its test
+    /// hook, its input's lease and its erasure guard, attached to `fx`.
+    fn turn_blobs(
+        &self,
+        actor: &ActorRef,
+        fx: &Arc<TurnFx>,
+        kind_limits: KindLimits,
+        input: &pb::Input,
+        born: Born,
+    ) -> Option<crate::blobs::TurnBlobs> {
+        let turn_blobs = self.blobs.as_ref().map(|store| {
+            crate::blobs::TurnBlobs::new(
+                store.clone(),
+                if self.cfg.branch == "main" {
+                    kronik_blob::Space::Main
+                } else {
+                    kronik_blob::Space::Fork(self.cfg.branch.clone())
+                },
+                self.env.clone(),
+                self.sealer.clone(),
+                crate::blobs::TurnBlobs::secrets_of(fx.clone()),
+                kind_limits.blob_bytes_per_actor,
+                crate::blobs::HostOptions::production(),
+                // What the actor holds (M26 §2), from main's state.
+                Some(crate::blobs::Holds {
+                    store: self.store.clone(),
+                    actor: actor.clone(),
+                }),
+            )
+        });
+        // Test hook: stop after a guest's writer finished its blob.
+        if let (Some(blobs), Some(hold)) = (&turn_blobs, &self.cfg.test_hold)
+            && hold.point == crate::HoldPoint::BlobFinished
+        {
+            blobs.after_finish(hold.clone(), self.env.fs.clone());
+        }
+        if let Some(blobs) = &turn_blobs {
+            blobs.lease_input(input);
+        }
+        if let Some(blobs) = &turn_blobs {
+            // A subject erased while the turn runs: its blobs are neither read
+            // nor written any more (m8-privacy §6.8, M26 §9.3).
+            let node = self.me.clone();
+            blobs.guard_erasures(Arc::new(move |subject: &str| {
+                node.upgrade()
+                    .is_some_and(|n| lock(&n.erasure_marks).predates(subject, born).is_some())
+            }));
+            fx.attach_blobs(blobs.clone());
+        }
+        turn_blobs
+    }
+
+    /// A turn the runtime stopped on a recorded effect's prerequisite
+    /// (`RunError::Prerequisite`): unavailable for now, or failed with
+    /// `SECRET_VERSION_GONE` under its execution id with its effects.
+    async fn fail_prerequisite(
+        &self,
+        sql: &Mutex<SqlTurn>,
+        fx: &TurnFx,
+        execution_id: &str,
+        code: ErrorCode,
+        born: Born,
+    ) -> Result<TurnResult, ApiError> {
+        if let Err(message) = lock(sql).end(false, &[] as &[(&str, &[u8])]) {
+            self.fatal.set(message.clone());
+            return Err(ApiError::new(ErrorCode::Unavailable, message));
+        }
+        if matches!(code, ErrorCode::SecretUnavailable | ErrorCode::Unavailable) {
+            return Err(ApiError::new(
+                code,
+                "An immutable recorded effect prerequisite is temporarily unavailable",
+            ));
+        }
+        let last = lock(&fx.state).last_result_lsn;
+        tokio::select! {
+            biased;
+            () = self.store.applied.wait(last) => {},
+            message = self.fatal.wait() => return Err(ApiError::new(ErrorCode::Unavailable, message)),
+        }
+        let mut canonical = self
+            .store
+            .db()
+            .open_effects(execution_id)
+            .map_err(store_err)?;
+        let state = std::mem::take(&mut *lock(&fx.state));
+        for effect in state.records {
+            if !canonical
+                .iter()
+                .any(|record| record.ordinal == effect.ordinal)
+            {
+                canonical.push(effect);
+            }
+        }
+        canonical.sort_by_key(|effect| effect.ordinal);
+        Box::pin(self.fail_recorded_secret(
+            fx.admitted_begin().clone(),
+            canonical,
+            ErrorCode::SecretVersionGone,
+            born,
+        ))
+        .await
+    }
+
+    /// Ends the turn's SQL: its schema changes and changesets when it
+    /// committed; a failure to end fails the turn and drops its output.
+    fn end_sql(
+        sql: &Mutex<SqlTurn>,
+        out: &mut kronik_runtime::TurnOutput,
+        secret_patterns: &[(&str, &[u8])],
+    ) -> (Vec<pb::SqlChangeset>, Vec<pb::SqlSchemaChange>) {
+        let mut sql_changes = Vec::new();
+        let mut sql_schema = Vec::new();
+        match lock(sql).end(out.committed(), secret_patterns) {
+            Ok(Some(t)) => {
+                sql_schema = t
+                    .ddl
+                    .into_iter()
+                    .map(|statement| pb::SqlSchemaChange { statement })
+                    .collect();
+                sql_changes = t
+                    .changesets
+                    .into_iter()
+                    .map(|(subject, cs)| pb::SqlChangeset {
+                        changeset: Some(pb::Sealable::new_plain(subject, cs)),
+                    })
+                    .collect();
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                out.outcome = pb::Outcome {
+                    kind: pb::OutcomeKind::Failed as i32,
+                    error_code: ErrorCode::TurnFailed.as_str().into(),
+                    message: msg,
+                    output: None,
+                };
+                out.writes.clear();
+                out.messages.clear();
+                out.timers.clear();
+            }
+        }
+        (sql_changes, sql_schema)
+    }
+
+    /// Fits the turn's record into the turn budget, or fails it with
+    /// TURN_TOO_LARGE, and fails a record a reader could not decode.
+    fn fit_record(
+        &self,
+        actor: &ActorRef,
+        record: &mut pb::TurnRecord,
+        compensations: &[pb::OutboundMessage],
+        output_too_large: bool,
+        record_limit: usize,
+        input_cost: usize,
+    ) {
+        let fitted = if output_too_large {
+            crate::record_budget::fail(record, compensations, record_limit, input_cost)
+        } else {
+            crate::record_budget::fit(record, compensations, record_limit, input_cost)
+        };
+        match fitted {
+            crate::record_budget::Fit::Fits => {}
+            crate::record_budget::Fit::Over => {
+                // Only a legacy input can be left: the budget above already
+                // refused that case before the guest ran.
+                let bytes = Record::TurnRecord(record.clone()).encoded_len();
+                let limit = self.record_limit();
+                tracing::error!(
+                    actor = %actor,
+                    execution_id = %record.execution_id,
+                    bytes,
+                    limit,
+                    "the turn's failed record is over the turn budget even without its effects \
+                     and compensations (its input alone is); it fits the log only within its \
+                     record limit, and the log refuses it otherwise"
+                );
+            }
+            _ => tracing::warn!(
+                actor = %actor,
+                stripped = fitted == crate::record_budget::Fit::Stripped,
+                "the turn's record did not fit in one log record: it fails with TURN_TOO_LARGE"
+            ),
+        }
+        // Defense in depth (review R-1): a record a reader of the log could
+        // not decode is never written. Only a host bug produces one; the
+        // turn fails instead, keeping its effects. (Sealing changes no
+        // reference; `commit` checks the sealed record again.)
+        if let Some(why) = undecodable(record) {
+            tracing::error!(
+                actor = %actor,
+                execution_id = %record.execution_id,
+                error = %why,
+                "the turn's record would not decode (a host bug): the turn fails"
+            );
+            crate::record_budget::invalid(record, compensations, why);
+        }
     }
 
     /// How many jobs wait in `actor`'s queue (tests).
