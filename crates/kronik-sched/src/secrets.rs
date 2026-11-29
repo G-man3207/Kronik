@@ -3551,43 +3551,14 @@ impl Node {
         for row in required.values() {
             runtime.cache.register(row.clone());
         }
-        let mut reveal_names = BTreeSet::new();
-        let mut catalogues = BTreeSet::new();
-        for record in &records {
-            match record {
-                Record::Grant(grant) => {
-                    if let Some(name) = grant.capability.strip_prefix("secret-reveal:") {
-                        reveal_names.insert(name.to_owned());
-                    }
-                }
-                // A foreign actor gets the values of its secrets, and its
-                // logs and answers may hold them. Its entries are `VAR=name`
-                // or `name` (older records).
-                Record::ForeignActor(actor) => {
-                    reveal_names.extend(actor.secrets.iter().map(|entry| {
-                        entry
-                            .split_once('=')
-                            .map_or(entry.as_str(), |(_, name)| name)
-                            .to_owned()
-                    }));
-                }
-                _ => {}
-            }
-        }
+        let reveal_names = secret_reveal_names(&records);
         if !reveal_names.is_empty()
             && self.secret_format_floor().await? == Some(LEGACY_SECRET_VERSION_MAX)
             && first != Some(1)
         {
             return Err(unavailable());
         }
-        for record in &records {
-            if let Record::SecretLink(link) = record
-                && !link.backend.is_empty()
-                && reveal_names.contains(&link.name)
-            {
-                catalogues.insert(Scope::link(link));
-            }
-        }
+        let catalogues = linked_secret_catalogues(&records, &reveal_names);
         if let Some(prior) = &prior
             && !catalogues.is_subset(&prior.scopes)
         {
@@ -3597,99 +3568,8 @@ impl Node {
             if cached_only {
                 continue;
             }
-            let _name = runtime.name_lock(&scope.name).lock_owned().await;
-            let source = runtime.source(scope)?;
-            let mut cursor = None;
-            let mut cursors = BTreeSet::new();
-            let mut ids = BTreeSet::new();
-            let mut complete = false;
-            for _ in 0..MAX_CATALOGUE_PAGES {
-                let started = self.env.clock.monotonic();
-                let listed = self
-                    .env
-                    .timeout(
-                        runtime.settings.fetch_timeout,
-                        source.client.versions(
-                            &scope.reference,
-                            cursor.as_deref(),
-                            original.clone(),
-                        ),
-                    )
-                    .await;
-                runtime.observe_fetch(
-                    &scope.backend,
-                    started,
-                    match &listed {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(error)) => Err(*error),
-                        Err(_) => Err(BackendError::Unavailable),
-                    },
-                );
-                let page = match listed {
-                    Ok(Ok(page)) => page,
-                    result => {
-                        let error = match result {
-                            Ok(Err(error)) => error,
-                            _ => BackendError::Unavailable,
-                        };
-                        runtime.cache.failure(scope, error);
-                        return Err(unavailable());
-                    }
-                };
-                if page.canonical_ref != scope.canonical {
-                    runtime.cache.failure(scope, BackendError::Invalid);
-                    return Err(unavailable());
-                }
-                for id in page.ids {
-                    if id.is_empty()
-                        || id.len() > 4096
-                        || id.chars().any(char::is_control)
-                        || !ids.insert(id.clone())
-                    {
-                        return Err(unavailable());
-                    }
-                    if ids.len() > MAX_INVENTORY_VALUES {
-                        return Err(unavailable());
-                    }
-                    let fetched = runtime
-                        .fetched(scope, Some(&id), original.clone())
-                        .await
-                        .map_err(|error| {
-                            runtime.cache.failure_version(scope, Some(&id), error);
-                            unavailable()
-                        })?;
-                    runtime
-                        .validate(scope, &fetched, Some(&id))
-                        .map_err(|_| unavailable())?;
-                    let row = self
-                        .observe_secret(
-                            scope,
-                            fetched,
-                            system_audit(&self.env, "retained secret catalogue observation"),
-                            false,
-                            original.clone(),
-                        )
-                        .await?;
-                    required.insert((row.name.clone(), row.version), row);
-                }
-                match page.next {
-                    None => {
-                        complete = true;
-                        break;
-                    }
-                    Some(next)
-                        if !next.is_empty()
-                            && next.len() <= 8192
-                            && cursors.insert(next.clone()) =>
-                    {
-                        cursor = Some(next);
-                    }
-                    _ => return Err(unavailable()),
-                }
-            }
-            if !complete {
-                return Err(unavailable());
-            }
+            self.list_catalogue_scope(runtime, scope, &original, &mut required)
+                .await?;
         }
         // Merge observations that raced the first registry snapshot before
         // capturing the revision that will authorize publication.
@@ -3953,6 +3833,107 @@ impl Node {
             "secret inventory certified"
         );
         Ok(scanned)
+    }
+
+    /// Lists one linked catalogue page by page and observes every version it
+    /// names into `required`. Any failure leaves the refresh unavailable.
+    async fn list_catalogue_scope(
+        &self,
+        runtime: &SecretRuntime,
+        scope: &Scope,
+        original: &AuthLease,
+        required: &mut BTreeMap<(String, u64), pb::SecretVersion>,
+    ) -> Result<(), ApiError> {
+        let _name = runtime.name_lock(&scope.name).lock_owned().await;
+        let source = runtime.source(scope)?;
+        let mut cursor = None;
+        let mut cursors = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut complete = false;
+        for _ in 0..MAX_CATALOGUE_PAGES {
+            let started = self.env.clock.monotonic();
+            let listed = self
+                .env
+                .timeout(
+                    runtime.settings.fetch_timeout,
+                    source
+                        .client
+                        .versions(&scope.reference, cursor.as_deref(), original.clone()),
+                )
+                .await;
+            runtime.observe_fetch(
+                &scope.backend,
+                started,
+                match &listed {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(error)) => Err(*error),
+                    Err(_) => Err(BackendError::Unavailable),
+                },
+            );
+            let page = match listed {
+                Ok(Ok(page)) => page,
+                result => {
+                    let error = match result {
+                        Ok(Err(error)) => error,
+                        _ => BackendError::Unavailable,
+                    };
+                    runtime.cache.failure(scope, error);
+                    return Err(unavailable());
+                }
+            };
+            if page.canonical_ref != scope.canonical {
+                runtime.cache.failure(scope, BackendError::Invalid);
+                return Err(unavailable());
+            }
+            for id in page.ids {
+                if id.is_empty()
+                    || id.len() > 4096
+                    || id.chars().any(char::is_control)
+                    || !ids.insert(id.clone())
+                {
+                    return Err(unavailable());
+                }
+                if ids.len() > MAX_INVENTORY_VALUES {
+                    return Err(unavailable());
+                }
+                let fetched = runtime
+                    .fetched(scope, Some(&id), original.clone())
+                    .await
+                    .map_err(|error| {
+                        runtime.cache.failure_version(scope, Some(&id), error);
+                        unavailable()
+                    })?;
+                runtime
+                    .validate(scope, &fetched, Some(&id))
+                    .map_err(|_| unavailable())?;
+                let row = self
+                    .observe_secret(
+                        scope,
+                        fetched,
+                        system_audit(&self.env, "retained secret catalogue observation"),
+                        false,
+                        original.clone(),
+                    )
+                    .await?;
+                required.insert((row.name.clone(), row.version), row);
+            }
+            match page.next {
+                None => {
+                    complete = true;
+                    break;
+                }
+                Some(next)
+                    if !next.is_empty() && next.len() <= 8192 && cursors.insert(next.clone()) =>
+                {
+                    cursor = Some(next);
+                }
+                _ => return Err(unavailable()),
+            }
+        }
+        if !complete {
+            return Err(unavailable());
+        }
+        Ok(())
     }
 
     async fn retained_snapshot_secrets(
@@ -4294,6 +4275,51 @@ impl Node {
             }
         });
     }
+}
+
+/// The secret names a grant or a foreign actor may reveal
+/// (`secret-reveal:<name>`, and a foreign actor's `VAR=name` or `name` entries).
+fn secret_reveal_names(records: &[Record]) -> BTreeSet<String> {
+    let mut reveal_names = BTreeSet::new();
+    for record in records {
+        match record {
+            Record::Grant(grant) => {
+                if let Some(name) = grant.capability.strip_prefix("secret-reveal:") {
+                    reveal_names.insert(name.to_owned());
+                }
+            }
+            // A foreign actor gets the values of its secrets, and its
+            // logs and answers may hold them. Its entries are `VAR=name`
+            // or `name` (older records).
+            Record::ForeignActor(actor) => {
+                reveal_names.extend(actor.secrets.iter().map(|entry| {
+                    entry
+                        .split_once('=')
+                        .map_or(entry.as_str(), |(_, name)| name)
+                        .to_owned()
+                }));
+            }
+            _ => {}
+        }
+    }
+    reveal_names
+}
+
+/// The backend catalogues of the linked secrets among `reveal_names`.
+fn linked_secret_catalogues(
+    records: &[Record],
+    reveal_names: &BTreeSet<String>,
+) -> BTreeSet<Scope> {
+    let mut catalogues = BTreeSet::new();
+    for record in records {
+        if let Record::SecretLink(link) = record
+            && !link.backend.is_empty()
+            && reveal_names.contains(&link.name)
+        {
+            catalogues.insert(Scope::link(link));
+        }
+    }
+    catalogues
 }
 
 /// When the secret cycle begins its next pass after one that left a
