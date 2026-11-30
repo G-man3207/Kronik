@@ -1101,7 +1101,8 @@ const HIDDEN_FROM_THE_UNIT: [&str; 5] = ["/home", "/root", "/run/user", "/tmp", 
 
 /// Refuses, before any step, a binary that the service could not start: the
 /// unit's `ExecStart` is the binary that runs `serve --init`, and one in a
-/// directory that the sandbox hides fails with status 203/EXEC (#1044).
+/// directory that the sandbox hides fails with status 203/EXEC (#1044). A dry
+/// run only shows the plan, as for the root requirement (#1049).
 fn reject_hidden_executable(exe: &Path) -> Result<(), ApiError> {
     let Some(hidden) = HIDDEN_FROM_THE_UNIT.iter().find(|dir| exe.starts_with(dir)) else {
         return Ok(());
@@ -1123,7 +1124,9 @@ pub fn run(
     json: bool,
 ) -> std::process::ExitCode {
     match InitHost::production(selected_key).and_then(|host| {
-        reject_hidden_executable(&host.exe)?;
+        if !args.dry_run {
+            reject_hidden_executable(&host.exe)?;
+        }
         execute_on(args, config_path.unwrap_or(Path::new(DEFAULT_PATH)), &host)
     }) {
         Ok(out) => crate::project::emit(out, json, |out| {
