@@ -386,7 +386,7 @@ impl StateDb {
             )));
         }
         let hwm = self.time_hwm()?;
-        let tx = self.conn.savepoint()?;
+        let tx = super::CachedSavepoint::begin(&self.conn)?;
         // With both tables empty, no turn record has an open turn or effect
         // to delete. Cached: continuous replay applies every turn on its own
         // (#611).
