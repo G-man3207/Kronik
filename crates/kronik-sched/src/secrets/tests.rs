@@ -1016,8 +1016,7 @@ async fn a_configuration_change_that_restores_the_certificate_does_not_wake_the_
     let runtime = node.runtime().unwrap();
     let held = park_the_cycle_in_a_pass(&node, runtime).await;
     // The change recertifies from the cached catalogue and succeeds. The
-    // cycle's full rebuild would only clear that certificate again, at its
-    // first step, and the request after the change would find no inventory.
+    // cycle's full rebuild would only build that certificate again.
     node.grant(
         "test",
         "http:example.com",
@@ -1875,6 +1874,108 @@ async fn provider_listing_denial_is_incomplete_and_old_required_versions_cannot_
     // surface where the contract lives — the certified read path. The probe
     // fails the read fail-closed until the store is repaired.
     assert!(node.secret_values().is_err());
+}
+
+/// A rebuild builds the next certificate while the one in use serves (#990).
+/// It retired that one when it began, so every read that scrubs its output
+/// answered SECRET_UNAVAILABLE for as long as it ran, also on a healthy node.
+/// What changes the inventory still retires the certificate at once.
+#[tokio::test]
+async fn a_rebuild_in_flight_keeps_the_certificate_in_use() {
+    let (_data, node, _bao) = bao_node().await;
+    node.secret_link(
+        "token",
+        "bao",
+        "secret/first#token",
+        &audit(),
+        false,
+        revocable::lease(),
+    )
+    .await
+    .unwrap();
+    node.grant(
+        "test",
+        "secret-reveal:token",
+        None,
+        None,
+        kronik_effects::InForks::Recorded,
+        audit(),
+        false,
+        revocable::lease(),
+    )
+    .await
+    .unwrap();
+    refresh_until_complete(&node).await;
+    node.env
+        .timeout(Duration::from_secs(60), node.secret_cycle_settled())
+        .await
+        .unwrap();
+    let runtime = node.runtime().unwrap();
+    let names = |values: Vec<(String, Arc<Zeroizing<Vec<u8>>>)>| {
+        values
+            .into_iter()
+            .map(|(name, value)| (name, value.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    let before = names(node.secret_values().unwrap());
+    // The rebuild lists the catalogue of `token` under the name's lock:
+    // holding the lock keeps the rebuild in the middle of its pass.
+    let name = runtime.name_lock("token").lock_owned().await;
+    let builds = runtime.stats.builds.load(Ordering::Relaxed);
+    let rebuilding = node.clone();
+    let rebuild = tokio::spawn(async move {
+        rebuilding
+            .refresh_secret_inventory(revocable::lease())
+            .await
+    });
+    node.env
+        .timeout(Duration::from_secs(60), async {
+            while runtime.stats.builds.load(Ordering::Relaxed) == builds {
+                node.env.clock.sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    node.env.clock.sleep(Duration::from_millis(50)).await;
+    assert!(!rebuild.is_finished());
+    assert_eq!(names(node.secret_values().unwrap()), before);
+    // A secret written meanwhile retires the certificate the rebuild began
+    // under, and that rebuild does not install against the change.
+    let setting = node.clone();
+    let set = tokio::spawn(async move {
+        setting
+            .secret_set(
+                "other",
+                b"other-value".to_vec(),
+                &audit(),
+                false,
+                revocable::lease(),
+            )
+            .await
+    });
+    node.env
+        .timeout(Duration::from_secs(60), async {
+            while node.secret_values().is_ok() {
+                node.env.clock.sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    drop(name);
+    let _ = rebuild.await.unwrap();
+    let _ = set.await.unwrap();
+    refresh_until_complete(&node).await;
+    let values = values_until_complete(&node).await;
+    assert!(
+        values
+            .iter()
+            .any(|(_, value)| value.as_slice() == b"other-value")
+    );
+    assert!(
+        values
+            .iter()
+            .any(|(_, value)| value.as_slice() == b"first-credential-1")
+    );
 }
 
 #[tokio::test]
@@ -3093,4 +3194,45 @@ async fn a_live_secret_certificate_is_replaced_before_it_expires() {
         (17..=23).contains(&passes),
         "{passes} passes in {windows} refresh windows"
     );
+}
+
+/// A rebuild does not retire the certificate in use when it begins (#990),
+/// so a certificate that no rebuild replaces expires: `[secrets] refresh`
+/// after its catalogue was captured, as its publications do.
+#[tokio::test]
+async fn a_certificate_that_no_rebuild_replaces_expires_refresh_after_its_capture() {
+    let clock = SteppedClock::new();
+    let mut environment = env();
+    environment.clock = clock.clone();
+    let refresh = Duration::from_secs(100);
+    let mut config = crate::NodeConfig {
+        group_commit_window: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    config.secret_settings.refresh = refresh;
+    let data = tempfile::tempdir().unwrap();
+    let node = crate::start_local(environment, data.path(), config)
+        .await
+        .unwrap();
+    let runtime = node.secret_runtime.clone().unwrap();
+    idle(&node, &clock).await;
+    let captured = lock(&runtime.cache.state)
+        .coverage
+        .as_ref()
+        .unwrap()
+        .captured_at;
+    // No rebuild installs another certificate while this is held.
+    let rebuilds = runtime.inventory.lock().await;
+    clock.advance(captured + refresh - clock.monotonic());
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(node.secret_values().is_ok());
+    assert!(runtime.cache.complete(node.epoch()));
+    clock.advance(Duration::from_millis(1));
+    assert!(node.secret_values().is_err());
+    assert!(!runtime.cache.complete(node.epoch()));
+    drop(rebuilds);
+    idle(&node, &clock).await;
+    assert!(node.secret_values().is_ok());
 }
