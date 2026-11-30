@@ -1024,6 +1024,154 @@ async fn committed_pages_restart_rewind_and_prepared_webhook_survive_durable_rel
     );
 }
 
+/// A retry after an inventory rebuild re-prepares its batch: the follower
+/// rewinds the sink to its cursor in the same generation and prepares again
+/// (`reprepare` in `kronik_otel::follow`). The batch is disclosed already, so
+/// the webhook gives it back with its pin and timestamp, also after a restart
+/// that rotated the webhook's version. A new batch never equals it, and the
+/// stream parked on `disclosure_conflict` (#1004). An operator's rewind has a
+/// new generation and drops it.
+#[tokio::test]
+async fn a_reprepare_after_a_rotation_gives_back_the_disclosed_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    let network = Arc::new(RecordingNetwork {
+        failures: 2,
+        ..Default::default()
+    });
+    env.net = network.clone();
+    let node = start_local(env.clone(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let execution = node.local_operator_authority().unwrap();
+    let mapper = Arc::new(Mapper {
+        keys: Keys::Omit,
+        sealer: node.sealer().clone(),
+        branch: node.branch().into(),
+    });
+    let signer: Arc<webhook::Resolver> = Arc::new(|reference, input, _original| {
+        Box::pin(async move {
+            let key: &[u8] = match reference.version {
+                7 => b"dummy-key",
+                8 => b"dummy-next-key",
+                _ => panic!("unexpected immutable version"),
+            };
+            Ok(hmac_sha256(key, &input))
+        })
+    });
+    let name = "events-reprepare:actor-native";
+    let open = |cursors: Arc<Cursors>, settings: Settings| {
+        let (node, mapper, signer, execution) = (
+            node.clone(),
+            mapper.clone(),
+            signer.clone(),
+            execution.clone(),
+        );
+        async move {
+            let stream = configured_stream(name, &cursors, &settings);
+            Webhook::open(
+                node,
+                mapper,
+                identity(),
+                None,
+                stream,
+                cursors,
+                settings,
+                signer,
+                execution,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let settings = webhook_settings();
+    let mut sink = open(
+        Arc::new(Cursors::load(env.clone(), dir.path()).await.unwrap()),
+        settings.clone(),
+    )
+    .await;
+    let (reader, snapshot, authorization) = native_disclosure(&node, &execution).await;
+    let mut page = reader
+        .local_export_page(0, events::MAX_EVENTS, kronik_otel::follow::BATCH_BYTES)
+        .await
+        .unwrap();
+    page.records.truncate(1);
+    let prepared = sink
+        .prepare(
+            &page.records,
+            [0; 16],
+            &reader,
+            &snapshot,
+            authorization.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(sink.deliver(&prepared, authorization.clone()).await,
+        kronik_otel::follow::Delivery::Retry { code, .. } if code == "http_503")
+    );
+    drop(sink);
+    // The daemon starts again with the webhook's version rotated; its first
+    // attempt delivers the pending batch, and the receiver fails again.
+    let mut rotated = settings;
+    rotated.secret.version = 8;
+    rotated.secret.version_hash = [8; 16];
+    let mut sink = open(
+        Arc::new(Cursors::load(env, dir.path()).await.unwrap()),
+        rotated,
+    )
+    .await;
+    let (reader, snapshot, authorization) = native_disclosure(&node, &execution).await;
+    let same = sink
+        .prepare(
+            &page.records,
+            [0; 16],
+            &reader,
+            &snapshot,
+            authorization.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same, prepared);
+    assert!(matches!(sink.deliver(&same, authorization.clone()).await,
+        kronik_otel::follow::Delivery::Retry { code, .. } if code == "http_503"));
+    // A millisecond later, the retry's re-prepare.
+    node.env()
+        .clock
+        .sleep(std::time::Duration::from_millis(2))
+        .await;
+    sink.rewind(0, [0; 16], &reader).await.unwrap();
+    let again = sink
+        .prepare(
+            &page.records,
+            [0; 16],
+            &reader,
+            &snapshot,
+            authorization.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, prepared);
+    assert_eq!(
+        sink.deliver(&again, authorization.clone()).await,
+        kronik_otel::follow::Delivery::Delivered
+    );
+    {
+        let requests = network.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for retry in &requests[1..] {
+            assert_eq!(retry.body, requests[0].body);
+            assert_eq!(retry.headers, requests[0].headers);
+        }
+    }
+    sink.rewind(0, [1; 16], &reader).await.unwrap();
+    let fresh = sink
+        .prepare(&page.records, [1; 16], &reader, &snapshot, authorization)
+        .await
+        .unwrap();
+    assert_ne!(fresh, prepared);
+}
+
 /// One turn of `counter/tick` in a later millisecond than every turn so far,
 /// then a retention pass. With `history` 0 the window holds the fork points
 /// of the newest millisecond, so a snapshot becomes the window's base only
