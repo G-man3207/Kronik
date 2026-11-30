@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "id": "main-00000000000000000065",
+  "branch": "main",
+  "lsn": 65,
+  "engine_version": "kronik-0.6.0+wasmtime-50.0.3",
+  "created_wall_ms": 1795997667926,
+  "logical_time_ms": 1795997667799,
+  "segments": [
+    "00000000000000000001.seg"
+  ],
+  "files": [
+    {
+      "path": "state.db",
+      "size": 270336,
+      "blake3": "a335a84d4475ce006e510fc6b9d382a9cd8cbe9447574e4a197e07b901e60b70"
+    },
+    {
+      "path": "sql/df/notes~a-df924404.db",
+      "size": 20480,
+      "blake3": "51ac69d5215636ea7f6a45de08862814121908a71b47f4c75271954b9e7229cb"
+    },
+    {
+      "path": "secrets.db",
+      "size": 24576,
+      "blake3": "aac9b77de4233791aba83d8727a7d77c58fdcf3b4df3fc1018ebb078a1b9cb87"
+    },
+    {
+      "path": "blobs.idx",
+      "size": 272,
+      "blake3": "c754c56961a9db43ed870ab8162db70369e039fcb7529157ff11b60fc56f9133"
+    }
+  ],
+  "state_hash": "b3:7699ab69b04d3a55eda532ead549dc15018cef4aa9db87d75fc11139ed2dee30",
+  "reason": "shutdown",
+  "blobs": {
+    "count": 4,
+    "bytes": 380000
+  }
+}
