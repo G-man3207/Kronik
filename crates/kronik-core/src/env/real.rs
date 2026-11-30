@@ -102,7 +102,18 @@ fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> BoxFuture<'static, io::Result<T>> {
     let h = h.clone();
-    Box::pin(async move { h.spawn_blocking(f).await.map_err(io::Error::other)? })
+    Box::pin(async move {
+        match h.spawn_blocking(f).await {
+            Ok(result) => result,
+            // Only the runtime's shutdown cancels a job, before it starts:
+            // nothing else holds its handle. The shutdown drops the task that
+            // awaits it, so the job waits for that instead of failing with an
+            // I/O error that did not happen, which a background task would
+            // log as a storage fault (#1011).
+            Err(e) if e.is_cancelled() => std::future::pending().await,
+            Err(e) => Err(io::Error::other(e)),
+        }
+    })
 }
 
 impl Fs for RealFs {
@@ -511,5 +522,30 @@ mod filesystem_tests {
 
         assert!(!unpolled_path.try_exists().unwrap());
         assert!(polled_path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn a_job_cancelled_by_a_shutdown_does_not_fail() {
+        // The blocking pool of a runtime that shut down cancels every job
+        // before it starts, as during a stop (#1011).
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = stopped.handle().clone();
+        drop(stopped);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let waited = runtime.block_on(async {
+            let job = blocking(&handle, || Ok(()));
+            tokio::time::timeout(std::time::Duration::from_millis(100), job).await
+        });
+        assert!(waited.is_err(), "a cancelled job resolved: {waited:?}");
+        // A job that ran keeps its own error.
+        let failed = runtime.block_on(blocking(runtime.handle(), || {
+            Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+        }));
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 }
