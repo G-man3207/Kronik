@@ -217,9 +217,9 @@ mod tests {
 
     #[test]
     fn names_are_unique_and_texts_are_complete() {
-        const MILESTONES: [&str; 17] = [
-            "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M21", "M23",
-            "M24", "M25", "M26", "M28",
+        const MILESTONES: [&str; 18] = [
+            "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M16", "M21",
+            "M23", "M24", "M25", "M26", "M28",
         ];
         let mut seen = HashSet::new();
         for t in list() {

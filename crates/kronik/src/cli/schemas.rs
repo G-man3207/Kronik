@@ -54,6 +54,19 @@ const COMMANDS: &[(&str, Output)] = &[
         "upgrade check",
         Output::Local(of::<crate::upgrade::UpgradeCheckOutput>),
     ),
+    (
+        "cluster init",
+        Output::None("it prints the new cluster's id"),
+    ),
+    ("cluster token", Output::None("it prints the token")),
+    (
+        "cluster join",
+        Output::None("it prints the member id it joined as"),
+    ),
+    (
+        "cluster status",
+        Output::Api(&[("", "GET", "/v1/cluster/status")]),
+    ),
     ("init", Output::Local(of::<crate::project::init::Created>)),
     (
         "build",

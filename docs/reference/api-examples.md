@@ -566,10 +566,10 @@ Content-Type: application/json
 ## GET /v1/cluster/status
 
 The installation's actual cluster observation. A native installation answers
-`{"member": false}`; this release has no Member runtime to install, so that is
-always the answer. The schema also carries the member shape a cluster runtime
-will answer with, and the route's published contract does not change when it
-lands.
+`{"member": false}`. The leader of a cluster (M16 phase A) answers with its
+member's view in the member shape of the schema: shard 0's term, leader,
+commit index and configuration, and the members it knows. Followers run no
+API; `kronik cluster status` asks any member over the cluster port.
 
 ```http
 GET /v1/cluster/status HTTP/1.1

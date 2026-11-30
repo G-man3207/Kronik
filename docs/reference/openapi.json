@@ -4178,6 +4178,7 @@
                   "MASTER_KEY_MISSING",
                   "NOTHING_TO_PROPOSE",
                   "NOT_IMPLEMENTED",
+                  "NOT_LEADER",
                   "PAYLOAD_TOO_LARGE",
                   "POLICY_DENIED",
                   "PREVIEW_FULL",

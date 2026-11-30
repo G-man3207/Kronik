@@ -520,6 +520,68 @@ Upgrade check passed: kronik-0.1.0-dev+wasmtime-50.0.0 -> kronik-0.3.0+wasmtime-
 Next     kronik serve --data-dir /var/lib/kronik
 ```
 
+## kronik cluster init
+
+`kronik cluster init --advertise <HOST:PORT> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--config <PATH>]`
+
+Makes this node the first member of a new cluster (M16, phase A:
+[docs/design/m16-cluster.md](../design/m16-cluster.md)). The daemon must be
+stopped: the command takes the data directory's lock. The node's log becomes
+shard 0's log as it is, with its history; nothing is rewritten. It writes
+`<data>/cluster/`: the cluster's CA, this member's certificate (member 1),
+the key that signs join tokens and shard 0's Raft state. `--listen`
+(default `0.0.0.0:7480`) is where the member listens for the others,
+`--advertise` where they reach it, and `--gateway` where the others forward
+gateway requests while this member leads (default: the advertised host and
+the gateway's port). Start the daemon afterwards; it leads shard 0.
+
+```sh
+kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480
+```
+
+## kronik cluster token
+
+`kronik cluster token [--ttl-minutes 60] [--config <PATH>]`
+
+Prints a token that one node joins the cluster with: the cluster's id, this
+member's address, the SHA-256 of the cluster's CA and an expiry, signed with
+the cluster's token key. Anyone with the token can join until it expires, and
+a member receives the cluster's keys, so treat it as a secret.
+
+```sh
+kronik cluster token --config /etc/kronik/kronik.toml
+```
+
+## kronik cluster join
+
+`kronik cluster join --advertise <HOST:PORT> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--config <PATH>] <TOKEN>`
+
+Joins a cluster with a token. The daemon must be stopped and the data
+directory must hold no log. The command checks the cluster's CA against the
+token, asks the leader for a member id and a certificate, and writes
+`<data>/cluster/`, and the cluster's master key to `[keys] master_key_file`
+when that file does not exist yet (a different key there is refused). Start
+the daemon afterwards: the member catches up as a learner and becomes a
+voter once it has.
+
+```sh
+kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 "$TOKEN"
+```
+
+## kronik cluster status
+
+`kronik cluster status [--config <PATH>]`
+
+Prints this member's view of the cluster as JSON, the shape of
+`GET /v1/cluster/status` ([cluster-status.schema.json](cluster-status.schema.json)):
+shard 0's term, leader, commit and persisted indexes, voters and learners,
+and the members with their addresses. It asks the local member over the
+cluster port with the member's certificate, so it works on followers too.
+
+```sh
+kronik cluster status --config /etc/kronik/kronik.toml
+```
+
 ## kronik init
 
 `kronik init [--lang ts|rust|python|go] <NAME>`

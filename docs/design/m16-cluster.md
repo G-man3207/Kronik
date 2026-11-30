@@ -1,12 +1,14 @@
 # M16 replicated log and membership
 
-Status: design for M16, being built. It builds on [m1-core](m1-core.md),
+Status: design for M16; phase A (shard 0, §1–§7) is built. It builds on [m1-core](m1-core.md),
 [m2-effects](m2-effects.md) and [m6-storage](m6-storage.md), and on the
 build brief's M16 section. The decisions, with their alternatives, are
 [ADR 0168](../adr/0168-raft-of-our-own-on-kroniks-log.md) (the Raft
 implementation and the log as its log) and
 [ADR 0169](../adr/0169-a-leader-runs-the-whole-node.md) (what a leader
-runs, how a follower serves, and the order the brief's M16 is built in).
+runs, how a follower serves, and the order the brief's M16 is built in) and
+[ADR 0170](../adr/0170-a-follower-fetches-what-its-entries-need.md) (code,
+keys and secrets a follower fetches before it writes).
 
 How this design upholds the invariants it touches:
 
@@ -22,11 +24,16 @@ How this design upholds the invariants it touches:
 A cluster runs Raft groups. Each has a log in Kronik's segment format, and
 its leader is the only replica that appends.
 
-- **Metadata group**: the members, their addresses and labels (`ClusterMeta`
-  records). Its log is `<data>/cluster/meta/log`, branch `meta`.
 - **Shard groups**: shard 0 is the log a single node has always had
   (`<data>/branches/main/log`), so a v0.1 node is shard 0 and its turn ids
   stay valid. Shards above 0 are §8.
+- **The cluster's own records**: the members, their addresses and labels
+  (`ClusterMeta`) and the configurations (`ClusterConfig`). In phase A they
+  are entries of shard 0's log, whose leader is the one member that changes
+  anything (ADR 0169). A metadata group of its own comes with shards above
+  0, when no shard's leader speaks for the whole cluster. A member keeps
+  the members it has read from the log in `<data>/cluster/members`, with
+  the LSN it covers.
 
 Every member is a voter or a learner of every group, so a group has at most
 as many replicas as the cluster has members; three members give the
@@ -37,14 +44,15 @@ brief's three replicas.
 The core is `kronik-cluster::raft`: a pure state machine without I/O, clock
 or entry bytes (ADR 0168). Pre-vote, check-quorum, leases on votes,
 leadership transfer, learners and single-voter membership changes. A
-replica persists `raft.state` (term, vote, the runs of equal terms, the
-configurations, the compaction base) beside its log, written to a temporary
-file, fsynced and renamed.
+replica persists its group's state file (`<data>/cluster/shard-0.state`:
+term, vote, the runs of equal terms, the configurations, the compaction
+base; checksummed), written to a temporary file, fsynced and renamed.
 
 Entries are Kronik records. Their terms are not in the envelope: a leader's
 first entry of its term is a `ClusterTerm` record, the core keeps the runs
 of equal terms, and `raft.state` persists them before the entries they
-describe. Entries a node wrote before it joined a cluster have term 0.
+describe, and a replica rebuilds them from the log when the file is
+older. Entries a node wrote before it became a cluster have term 0.
 
 `ClusterConfig` records carry the voters and learners of a group. A
 configuration takes effect when a replica appends it.
@@ -81,39 +89,58 @@ after any failure, and it is tested by the 1,000 `kill -9` cycles.
 
 ## 5. What a follower runs
 
-A follower replicates the groups and serves:
+A follower runs no node. It replicates shard 0 and serves its gateway's
+address, which forwards each request to the leader's gateway and answers
+`NOT_LEADER` when no leader is known or the leader cannot be reached. The
+API socket and the API's listener are the leader's alone;
+`kronik cluster status` works on every member over the cluster port.
 
-- its gateway, which forwards each request to the leader's gateway;
-- `GET /v1/cluster/status` and `/healthz` on its own API; every other API
-  request answers `NOT_LEADER` with the leader's address;
-- an applier that keeps its `state.db` close to the commit index, so that a
-  failover replays little.
+Some of what the log's entries need lives outside the log, so a follower
+fetches it from the leader that sent the entries before it writes them
+(ADR 0170). An entry is then never on a majority of logs without what a
+new leader needs to run it:
+
+- the code of a `Deployment` (`code/<hash>.wasm`, checked against its
+  hash);
+- the privacy keystore, up to the revision the leader stamps on every
+  append (the keystore is outside the log so that erasure can destroy keys,
+  I7); a follower installs the leader's backup as `kronik restore` does,
+  which also carries erasures;
+- the secret store after a `SecretVersion` or `SecretLink`, whose values are
+  encrypted under the master key every member shares.
+
+A follower's `state.db` is not kept current: a new leader replays the log
+from its last snapshot as any start does.
 
 ## 6. Membership
 
 - `kronik cluster init` makes a data directory, new or a single node's, the
   first member: a cluster id, member id 1, a cluster CA, the member's
-  certificate, and one-voter configurations for both groups.
-- `kronik cluster token` prints a join token: the cluster id, an expiry, the
-  CA's SHA-256 and an HMAC under the cluster key.
-- `kronik cluster join <address> --token <token>` dials the member at
-  `<address>`, checks its certificate against the token's CA hash, and
-  presents the token. The metadata leader gives it the next member id, signs
-  its certificate, adds it as a learner to every group and sends it the CA,
-  the cluster key and the master key. When a learner has caught up, the
-  leader promotes it to voter, one at a time.
-- `kronik cluster leave` hands the member's leaderships to others, removes
-  it from every group and marks it removed in the metadata group.
+  certificate, the token key, and a one-voter configuration for shard 0.
+- `kronik cluster token` prints a join token: the cluster id, the issuing
+  member's address, an expiry and the CA's SHA-256, with a keyed BLAKE3
+  hash under the token key.
+- `kronik cluster join <token>` dials the address in the token, checks the
+  member's certificate against the token's CA hash, and presents the token.
+  A follower answers with the leader's address. The leader gives the joiner
+  the next member id, signs its certificate, records it (`ClusterMeta`),
+  adds it as a learner and sends it the CA, the token key and the master
+  key (only a `[keys] source = "file"` master key can be sent). When a
+  learner has caught up, the leader promotes it to voter, one at a time.
 - `kronik cluster status` prints what `GET /v1/cluster/status` answers.
+- `kronik cluster leave` (not built yet) will hand the member's leadership
+  to another, remove it from the configuration and mark it removed.
 
 ## 7. Transport
 
 HTTP/2 over TLS 1.3 with mutual authentication, on `[cluster] listen`
 (default `0.0.0.0:7480`). Each member's certificate is signed by the
-cluster CA and names its member id; a peer is the member its certificate
-names, and a removed member is refused. Only `POST /join` is served without
-a client certificate, and it needs a valid token. Raft messages travel in
-batches (`POST /raft`), one connection per pair of members.
+cluster CA and carries its member id as the serial number; a peer is the
+member its certificate names, whatever its messages say. Only `POST /join`
+is served without a client certificate, and it needs a valid token. Raft
+messages travel in batches (`POST /raft`), one connection per pair of
+members. The other member paths are `/status`, `/code/<hash>`, `/keystore`
+and `/secrets` (§5).
 
 ## 8. Shards (not built yet)
 
@@ -126,9 +153,14 @@ configuration, and cluster-wide rate limits. Shard 0 alone is the first step
 
 ## 9. Not covered yet
 
-- Log compaction under a follower: retention keeps every segment while the
-  cluster runs, and a member that joins needs the whole log (no snapshot
-  install yet).
-- Secrets, the keystore and blobs written after a member joined are not
-  replicated; a cluster runs without privacy mode, secrets and blobs until
-  they are.
+- Snapshot install: a member catches up from the leader's log, so a member
+  that joins, or comes back, after the leader's retention deleted segments
+  it needs cannot catch up. Followers run no retention.
+- Blobs, API tokens and the other stores outside the log are not
+  replicated; a cluster does not serve blobs, and tokens are the leader's.
+- `kronik cluster leave`, removing a member, and rootless members.
+- Shards above 0 (§8), and with them the metadata group, cross-shard
+  outboxes, the epoch barrier and cluster-wide rate limits (with one shard,
+  one member runs every turn and the node's own limits are the cluster's).
+- Cluster tests in the simulator (`kronik-sim`); the group's tests run
+  three replicas in memory, and failover is tested on real machines.

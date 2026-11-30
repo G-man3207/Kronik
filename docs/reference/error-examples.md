@@ -434,6 +434,16 @@ GET /v1/unsupported-route HTTP/1.1
 Host: kronik
 ```
 
+## NOT_LEADER
+
+A cluster member that follows cannot forward a gateway request: an election is
+under way, or the leader cannot be reached. Retry with the same
+`Idempotency-Key`, and check that a majority of the members reach each other.
+
+```sh
+kronik cluster status --config /etc/kronik/kronik.toml
+```
+
 ## PAYLOAD_TOO_LARGE
 
 The owned fixture sends a body beyond the configured ingress limit. Split or

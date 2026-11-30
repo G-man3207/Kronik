@@ -832,6 +832,9 @@ fn every_record_with_an_audit_is_classified() {
         AuditEvent,
         SecretVersion,
         SecretLink,
+        ClusterTerm,
+        ClusterConfig,
+        ClusterMeta,
     ];
     let kinds: Vec<u8> = all.iter().map(|(r, _)| r.kind()).collect();
     assert_eq!(

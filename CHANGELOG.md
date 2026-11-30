@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16, phase A):** `kronik cluster init`, `token`, `join` and
+  `status` make a node and two or more others a cluster that replicates the
+  node's log over Raft (our own core on Kronik's log, ADR 0168), between
+  members that authenticate each other with certificates from the
+  cluster's CA (HTTP/2 over TLS 1.3, port 7480). The leader runs the node
+  and acknowledges a turn only once a majority has fsynced it; followers
+  forward gateway requests to it and fetch the code, keystore and secret
+  values the log's entries need before they write them (ADR 0170). When the
+  leader fails, another member is elected, replays the log and re-runs the
+  turns in progress; a leader that loses its leadership restarts as a
+  follower (ADR 0169). A single node becomes the first member with its
+  history as it is. New error code `NOT_LEADER` (503). Shards, `cluster
+  leave`, blobs and snapshot install are not built yet
+  (docs/design/m16-cluster.md §9).
 - **Admin UI:** a proposal's diff groups its responses, effects and state
   changes by what changed: one row per group with its count and first
   turns, and each item's full card behind a disclosure. A proposal of the

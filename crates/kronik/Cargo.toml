@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }
+bytes = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
 http-body-util = { workspace = true }
@@ -18,6 +19,8 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client"] }
 hyper-util = { workspace = true }
 kronik-api = { workspace = true, features = ["server"] }
+# The cluster's members and their transport (M16).
+kronik-cluster = { workspace = true, features = ["server"] }
 kronik-core = { workspace = true, features = ["real"] }
 kronik-fork = { workspace = true }
 kronik-foreign = { workspace = true }
@@ -60,6 +63,8 @@ tempfile = { workspace = true }
 # `kronik build` reads back the custom section that records a build's inputs.
 wasmparser = { workspace = true }
 zeroize = { workspace = true }
+# The cluster's CA and member certificates (M16), as kronik-fleet's identities.
+rcgen = { workspace = true }
 
 [dev-dependencies]
 boon = { workspace = true }
@@ -69,7 +74,6 @@ libc = { workspace = true }
 prost = { workspace = true }
 # The echo-off test of `secret set` opens a pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }
-rcgen = { workspace = true }
 sha2 = { workspace = true }
 # connections.rs: a real WebSocket client (tungstenite's synchronous one).
 tokio-tungstenite = { workspace = true }

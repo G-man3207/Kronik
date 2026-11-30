@@ -18,9 +18,13 @@ no turn record (1,000 `kill -9` cycles in the nightly workflow).
 
 ## Decision
 
-1. **Shard 0 first.** The cluster starts with the metadata group and shard
-   0, whose log is the single node's log. Its leader runs the whole node
-   with a replicated log writer. Shards above 0 follow on top of this.
+1. **Shard 0 first.** The cluster starts with shard 0, whose log is the
+   single node's log. Its leader runs the whole node with a replicated log
+   writer. The cluster's own records (`ClusterMeta`, `ClusterConfig`) are
+   entries of shard 0's log too: its leader is the only member that changes
+   anything, so a separate metadata group would add a second election
+   without deciding anything shard 0 does not. Shards above 0, and the
+   metadata group they need, follow on top of this.
 2. **Becoming leader.** A replica that wins shard 0 writes its
    `ClusterTerm`, waits until it commits and only then starts the node,
    which replays and re-runs open turns as at any start.
@@ -28,9 +32,11 @@ no turn record (1,000 `kill -9` cycles in the nightly workflow).
    (those appends are in doubt, as after a failed fsync) and exits with an
    error. Its service manager starts it again, and it comes back as a
    follower. No in-process path from leader back to follower exists.
-4. **Followers.** A follower replicates, applies committed entries to its
-   own `state.db`, forwards gateway requests to the leader and answers API
-   requests other than cluster status with `NOT_LEADER` and the leader.
+4. **Followers.** A follower replicates and forwards gateway requests to
+   the leader, answering `NOT_LEADER` when there is none. It runs no node,
+   so it serves no API; `kronik cluster status` answers on the cluster
+   port. A new leader replays its log from its last snapshot, as any start
+   does, rather than keeping a follower's `state.db` current.
 
 ## Alternatives
 
@@ -48,6 +54,10 @@ A leadership change costs the old leader a restart (a few seconds), and the
 new leader a start (replay from its applied index plus re-runs). With
 pre-vote and check-quorum a healthy leader loses leadership only to a
 partition or a transfer. Until shards above 0 exist, one member runs every
-turn: the cluster adds durability and failover, not throughput. Revisit when
+turn: the cluster adds durability and failover, not throughput. The
+cluster status seam that [ADR 0162](0162-member-seams-wait-for-a-member-runtime.md)
+removed comes back with its producer: `Api::with_cluster`, which the
+leader's `serve` installs, answers `GET /v1/cluster/status` with the
+member's view in the published member shape. Revisit when
 shards land: a member then leads some shards and follows others, and losing
 one shard must not restart the rest.

@@ -3915,6 +3915,22 @@ impl Node {
         })
     }
 
+    /// Appends one of the cluster's own records (`ClusterTerm`,
+    /// `ClusterConfig`, `ClusterMeta`) for the member that leads this node's
+    /// log (M16); resolves once a majority has it.
+    pub async fn append_cluster_record(&self, record: Record) -> Result<Lsn, ApiError> {
+        if !matches!(
+            record,
+            Record::ClusterTerm(_) | Record::ClusterConfig(_) | Record::ClusterMeta(_)
+        ) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!("record kind {} is not a cluster record", record.kind()),
+            ));
+        }
+        self.append(record).await
+    }
+
     /// Appends a record and resolves after its fsync (not its apply).
     pub(crate) async fn append(&self, mut record: Record) -> Result<Lsn, ApiError> {
         self.seal(&mut record)?;

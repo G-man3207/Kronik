@@ -118,7 +118,12 @@ pub struct ApiResponse {
     pub body: Vec<u8>,
 }
 
+/// A cluster member's `GET /v1/cluster/status` report.
+pub type ClusterStatus = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
 pub struct Api {
+    /// The cluster member this node belongs to, if any (M16).
+    cluster: Option<ClusterStatus>,
     node: Arc<Node>,
     http_listen: Option<String>,
     /// `[gateway] preview_domain` (M11).
@@ -963,7 +968,14 @@ impl Api {
             exports: Vec::new(),
             browser: None,
             integrity_log: m6::IntegrityLog::new(),
+            cluster: None,
         }
+    }
+
+    /// Answers `GET /v1/cluster/status` with `status`'s report (M16).
+    pub fn with_cluster(mut self, status: ClusterStatus) -> Api {
+        self.cluster = Some(status);
+        self
     }
 
     pub fn with_fleet(mut self, fleet: Arc<Fleet>) -> Self {
@@ -1420,7 +1432,10 @@ impl Api {
         match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["v1", "health"]) => self.health(),
             ("GET", ["v1", "openapi.json"]) => self.openapi(),
-            ("GET", ["v1", "cluster", "status"]) => ok(&serde_json::json!({"member": false})),
+            ("GET", ["v1", "cluster", "status"]) => match &self.cluster {
+                Some(status) => ok(&status()),
+                None => ok(&serde_json::json!({"member": false})),
+            },
             ("GET", ["v1", "auth", "config"]) => self.auth_config_status(req),
             ("PUT", ["v1", "auth", "config"]) => self.auth_config_change(req).await,
             ("GET", ["v1", "events"]) => self.event_page(req, &q).await,

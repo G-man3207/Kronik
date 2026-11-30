@@ -173,6 +173,9 @@ pub struct NodeConfig {
     /// DST property C3 must catch it.
     #[doc(hidden)]
     pub mutation_deliver_before_fsync: bool,
+    /// The cluster's replication of this node's log (M16, ADR 0169): the
+    /// writer acknowledges an append once a majority has it.
+    pub replication: Option<kronik_log::Replicated>,
     /// The blob store (M25, M26); `None` runs without blobs, as every node
     /// does until M26 is complete (docs/design/m25-streaming-bodies.md
     /// §18.2): components that import `blobs` then get inline bodies, and
@@ -301,6 +304,7 @@ impl Default for NodeConfig {
             test_rerun_unavailable_attempts: None,
             connections: connections::ConnectionsConfig::default(),
             mutation_deliver_before_fsync: false,
+            replication: None,
             blobs: None,
         }
     }
@@ -452,6 +456,7 @@ pub async fn start_local_locked(
     if let Some(limit) = config.test_max_record_bytes {
         log.max_record_bytes = limit;
     }
+    log.replication = config.replication.clone();
     let source =
         kronik_privacy::key_source::KeySource::load(env.clone(), config.keys.clone(), data, true)
             .await

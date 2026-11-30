@@ -172,6 +172,22 @@ fn samples() -> Vec<Record> {
             epoch: 7,
             audit: audit.clone(),
         }),
+        Record::ClusterTerm(pb::ClusterTerm {
+            term: 2,
+            leader: 1,
+            wall_time_ms: 1,
+        }),
+        Record::ClusterConfig(pb::ClusterConfig {
+            voters: vec![1, 2, 3],
+            learners: vec![4],
+        }),
+        Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+                node: 4,
+                address: "member-4:7480".into(),
+                ..Default::default()
+            })),
+        }),
     ]
 }
 

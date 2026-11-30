@@ -49,6 +49,10 @@ against both.
 | `kronik userns status` | [`UsernsReport`](#usernsreport), from the CLI itself |
 | `kronik restore` | [`RestoreOutput`](#restoreoutput), from the CLI itself |
 | `kronik upgrade check` | [`UpgradeCheckOutput`](#upgradecheckoutput), from the CLI itself |
+| `kronik cluster init` | no JSON: it prints the new cluster's id |
+| `kronik cluster token` | no JSON: it prints the token |
+| `kronik cluster join` | no JSON: it prints the member id it joined as |
+| `kronik cluster status` | [`ClusterStatusResponse`](#clusterstatusresponse) (`GET /v1/cluster/status`) |
 | `kronik init` | [`Created`](#created), from the CLI itself |
 | `kronik build` | [`BuildOutput`](#buildoutput), from the CLI itself |
 | `kronik deploy` | [`DeployResponse`](#deployresponse) (`POST /v1/deployments`) |
@@ -1217,6 +1221,416 @@ against both.
     "failed"
   ],
   "type": "object"
+}
+```
+
+### ClusterGroupObservation
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "leader_member_id": {
+      "$ref": "#/components/schemas/ClusterNullableMemberId"
+    },
+    "local": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/ClusterLocalGroupStatus"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "shard_id": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "under_replicated": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "shard_id",
+    "leader_member_id",
+    "local",
+    "under_replicated"
+  ],
+  "type": "object"
+}
+```
+
+### ClusterHostedGroupStatus
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "lag_reference_commit_index": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "replication_lag": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "shard_id": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "status": {
+      "$ref": "#/components/schemas/ClusterLocalGroupStatus"
+    }
+  },
+  "required": [
+    "shard_id",
+    "status",
+    "lag_reference_commit_index",
+    "replication_lag"
+  ],
+  "type": "object"
+}
+```
+
+### ClusterLocalGroupStatus
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "applied_index": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "backfilling": {
+      "type": "boolean"
+    },
+    "commit_index": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "durable_index": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "leader_member_id": {
+      "$ref": "#/components/schemas/ClusterNullableMemberId"
+    },
+    "leader_term": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "learners": {
+      "items": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "persisted_index": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "role": {
+      "enum": [
+        "LEADER",
+        "FOLLOWER",
+        "CANDIDATE"
+      ]
+    },
+    "term": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "voters": {
+      "items": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "type": "array",
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "term",
+    "role",
+    "leader_term",
+    "leader_member_id",
+    "commit_index",
+    "applied_index",
+    "persisted_index",
+    "durable_index",
+    "voters",
+    "learners",
+    "backfilling"
+  ],
+  "type": "object"
+}
+```
+
+### ClusterMemberObservation
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "advertise": {
+      "type": "string"
+    },
+    "clock_unix_ms": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "committed_engine_version": {
+      "type": "string"
+    },
+    "engine_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "execution_admitted": {
+      "type": "boolean"
+    },
+    "free_disk_bytes": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "fresh": {
+      "type": "boolean"
+    },
+    "groups": {
+      "items": {
+        "$ref": "#/components/schemas/ClusterHostedGroupStatus"
+      },
+      "type": "array"
+    },
+    "labels": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "live": {
+      "type": "boolean"
+    },
+    "member_id": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "metadata_lag": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "metadata_recovery_admitted": {
+      "type": "boolean"
+    },
+    "name": {
+      "type": "string"
+    },
+    "observation_age_ms": {
+      "$ref": "#/components/schemas/ClusterNullableIndex"
+    },
+    "observed_boot_id": {
+      "$ref": "#/components/schemas/ClusterNullableBoot"
+    },
+    "observed_incarnation": {
+      "$ref": "#/components/schemas/ClusterNullableMemberId"
+    },
+    "persisted_phase": {
+      "enum": [
+        "JOINING",
+        "ACTIVE",
+        "LEAVING",
+        "REMOVED"
+      ]
+    },
+    "ready": {
+      "type": "boolean"
+    },
+    "registered_boot_id": {
+      "$ref": "#/components/schemas/ClusterNullableBoot"
+    },
+    "registered_incarnation": {
+      "$ref": "#/components/schemas/ClusterNullableMemberId"
+    },
+    "registration_metadata_index": {
+      "$ref": "#/components/schemas/ClusterNullableMemberId"
+    }
+  },
+  "required": [
+    "member_id",
+    "name",
+    "advertise",
+    "labels",
+    "persisted_phase",
+    "committed_engine_version",
+    "engine_version",
+    "registered_boot_id",
+    "registered_incarnation",
+    "registration_metadata_index",
+    "observed_boot_id",
+    "observed_incarnation",
+    "metadata_recovery_admitted",
+    "execution_admitted",
+    "live",
+    "fresh",
+    "observation_age_ms",
+    "free_disk_bytes",
+    "clock_unix_ms",
+    "metadata_lag",
+    "groups",
+    "ready"
+  ],
+  "type": "object"
+}
+```
+
+### ClusterMemberStatusResponse
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "active_barrier": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "epoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "phase": {
+              "enum": [
+                "PROPOSED",
+                "COMMITTING"
+              ]
+            }
+          },
+          "required": [
+            "epoch",
+            "phase"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "cluster_id": {
+      "type": "string"
+    },
+    "configuration_epoch": {
+      "$ref": "#/components/schemas/ClusterNullableMemberId",
+      "description": "Latest fully APPLIED configuration; null before the first applied epoch."
+    },
+    "local_member_id": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "member": {
+      "const": true
+    },
+    "members": {
+      "items": {
+        "$ref": "#/components/schemas/ClusterMemberObservation"
+      },
+      "type": "array"
+    },
+    "metadata": {
+      "$ref": "#/components/schemas/ClusterGroupObservation"
+    },
+    "metadata_durable_index": {
+      "description": "Metadata Raft index, never an actor LSN or public SourcePos.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "observation_timeout_ms": {
+      "description": "Existing MetaConfig call timeout; sample age uses Env monotonic time, never wall time.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "shards": {
+      "items": {
+        "$ref": "#/components/schemas/ClusterGroupObservation"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "member",
+    "cluster_id",
+    "local_member_id",
+    "metadata_durable_index",
+    "configuration_epoch",
+    "active_barrier",
+    "observation_timeout_ms",
+    "metadata",
+    "shards",
+    "members"
+  ],
+  "type": "object"
+}
+```
+
+### ClusterNullableBoot
+
+```json
+{
+  "pattern": "^[0-9a-f]{64}$",
+  "type": [
+    "string",
+    "null"
+  ]
+}
+```
+
+### ClusterNullableIndex
+
+```json
+{
+  "minimum": 0,
+  "type": [
+    "integer",
+    "null"
+  ]
+}
+```
+
+### ClusterNullableMemberId
+
+```json
+{
+  "minimum": 1,
+  "type": [
+    "integer",
+    "null"
+  ]
+}
+```
+
+### ClusterStatusResponse
+
+```json
+{
+  "description": "Ordinary receiver-local cluster observations, not a ReadIndex certificate or execution authority. Null means unsupported, stale or unobserved; no fields are omitted.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "member": {
+          "const": false
+        }
+      },
+      "required": [
+        "member"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/components/schemas/ClusterMemberStatusResponse"
+    }
+  ]
 }
 ```
 
@@ -4370,6 +4784,7 @@ against both.
             "MASTER_KEY_MISSING",
             "NOTHING_TO_PROPOSE",
             "NOT_IMPLEMENTED",
+            "NOT_LEADER",
             "PAYLOAD_TOO_LARGE",
             "POLICY_DENIED",
             "PREVIEW_FULL",

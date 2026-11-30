@@ -231,6 +231,9 @@ codes! {
     NotImplemented = "NOT_IMPLEMENTED", 501, "M1",
         "Not available in this version",
         "Use what this version supports; `kronik --version` shows the version.";
+    NotLeader = "NOT_LEADER", 503, "M16",
+        "This cluster member does not lead the log the request needs",
+        "Retry shortly, or send the request to the leader that the message names.";
     PayloadTooLarge = "PAYLOAD_TOO_LARGE", 413, "M1",
         "The body or message is over the limit",
         "Send less data; messages are limited to 1 MiB by default.";
