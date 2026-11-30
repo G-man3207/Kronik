@@ -24,8 +24,10 @@ cargo test --locked --release -p kronik-api --test api
 echo "== 3. demo/verify-change.sh"
 cargo build --locked --release -p kronik
 demo/verify-change.sh
-# The test guests answer the decimal n, not JSON (#50).
-GUESTS=test REQUESTS=100 demo/verify-change.sh /var/tmp/kronik-verify-change-test 47422
+# The test guests answer the decimal n, not JSON (#50). The port is below the
+# kernel's ephemeral range: the first run's clients leave their sockets in
+# TIME_WAIT for 60 s, and one inside the range can hold the port (#1043).
+GUESTS=test REQUESTS=100 demo/verify-change.sh /var/tmp/kronik-verify-change-test 17422
 
 echo "== 4. replay speed (reference counter workload, 200 req/s)"
 cargo run --locked --release -p kronik-fork --example replay_speed -- \
