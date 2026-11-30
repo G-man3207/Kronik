@@ -263,6 +263,29 @@ their own fixture instead, so these steps themselves have not been run):
    first if you may want it back), the data directory (`/var/lib/kronik` unless
    `server.data_dir` says otherwise) and `/run/kronik`.
 
+### Undoing a root installation on a throwaway machine
+
+The root installation, from `install.sh` and `serve --init`, is undone by hand
+as well; `kronik serve --init --dry-run` shows the paths it used. Undo it in
+this order (these steps have been run on a v0.6.0 installation without the key
+helper):
+
+1. `systemctl disable --now kronik.service`. It stops the daemon and removes
+   the unit's `multi-user.target.wants` link, and systemd removes `/run/kronik`
+   with the service.
+2. `rm /etc/systemd/system/kronik.service`, then `systemctl daemon-reload`.
+3. `groupdel kronik`. The service runs as root in the group `kronik`, and the
+   root installation makes no `kronik` user.
+4. Remove `/etc/kronik` (the configuration and the master key: ship the data
+   first if you may want it back, and remove the file that
+   `[keys] master_key_file` names if it is elsewhere), the data directory
+   (`/var/lib/kronik` unless `server.data_dir` says otherwise) and
+   `/var/log/kronik`.
+5. Remove what `install.sh` put in its directory (`/usr/local/bin` as root,
+   unless `KRONIK_INSTALL_DIR` named another): `kronik` and the directory
+   `kronik-licenses`, and `kronik-keyhelper` and `kronik-keyhelper-licenses`
+   if it installed the helper.
+
 ## kronik.toml
 
 `kronik serve` reads `/etc/kronik/kronik.toml`, or the file named by
