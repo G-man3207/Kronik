@@ -3,6 +3,59 @@
 - **Status:** Accepted
 - **Date:** 2026-10-25
 
+## Current decision
+
+- A turn runs in `SAVEPOINT kronik_turn` with a session, which `end_turn`
+  rolls back after capturing the changeset; once the turn record is durable,
+  the single LSN-ordered applier replays the DDL, combines the record's
+  per-subject changesets and applies that once, aborting on any conflict, and
+  sets `_kronik_meta.applied_lsn`, in one savepoint, on the live path and on a
+  rebuild (§1; amendment 2026-11-13; amendment 2026-11-19).
+- DDL is allowed only in `migrate` and only before the first DML of the
+  `migrate` turn; a statement that is both DDL and DML, such as
+  `CREATE TABLE … AS SELECT`, is denied; and DDL text is recorded exactly as
+  executed and replayed before the turn's changesets (§2).
+- Each connection's VFS clock returns the turn's logical time, which covers
+  `datetime/date/time/julianday/strftime`, `unixepoch()`,
+  `CURRENT_TIMESTAMP/DATE/TIME` and `DEFAULT CURRENT_TIMESTAMP`, and
+  `random()` and `randomblob(N)` draw from ChaCha20 stream 4 of the turn seed
+  (§4).
+- Every denial returns `sql-error::denied(reason)`, and the deny list covers
+  `load_extension()`, `ATTACH`/`DETACH`, `VACUUM` (also `VACUUM INTO`),
+  `ANALYZE`, a standalone `REINDEX`,
+  `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`, TEMP objects,
+  `CREATE VIRTUAL TABLE`, `changes()`, `total_changes()`, the `dbstat` table,
+  `_kronik*` tables, `UPDATE … SET _subject` and every pragma except a
+  read-only allowlist (§5).
+- Exceeding the per-actor `max_page_count` (1 GiB / page size) gives
+  `too-large`, discards the turn and leaves the state unchanged; a value over
+  `SQLITE_LIMIT_LENGTH` (1 MiB) gives `too-large`; each statement's VM steps
+  are charged to the turn, and a statement is interrupted with
+  `FUEL_EXHAUSTED` once the turn's SQL budget is spent (§5).
+- A row's subject is its `_subject` value (new value for INSERT, old value
+  for DELETE, looked up by key for an UPDATE), and changes are grouped into
+  one changeset per subject, preserving their order (§6).
+- Moving a row between subjects is not allowed: an `UPDATE` of `_subject` is
+  denied when the statement runs, and a `REPLACE`, or a `DELETE` and an
+  `INSERT` of the same key in one turn, that moves the row to another subject
+  is detected at the end of the turn and fails it with
+  `subjects/move-detected`, while deleting the row in one turn and inserting
+  it in a later one moves it (§6).
+- Erasure is a recorded erasure operation in the log, not a changeset: the
+  host runs `DELETE FROM t WHERE _subject = ?` on every table that has a
+  `_subject` column, and a rebuild skips the erased subject's unreadable
+  changesets and replays the erasure operation (§6).
+- A turn that has a default subject may only write tables that have a
+  `_subject` column, and a write to any other table fails the turn with
+  `subjects/table-without-subject`; turns without a subject may still write
+  anywhere; and old rows in tables without `_subject`, or with a NULL
+  `_subject`, belong to nobody and survive erasure (§6).
+- Each actor's SQL state is one SQLite file at
+  `branches/<b>/sql/<first 2 hex of blake3(actor)>/<actor>-<8 hex>.db`, which
+  is derived (I4) and must stay consistent, but not durable, after power loss:
+  `_kronik_meta.applied_lsn` sits in the same transaction as the changes, and
+  recovery re-applies the log from there (§7).
+
 ## Context
 
 The brief ("SQL-tillstånd per aktör", M0 spike E) gives every actor its own
