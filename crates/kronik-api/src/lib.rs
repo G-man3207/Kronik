@@ -110,6 +110,29 @@ impl std::ops::Deref for AuthorizedRequest {
     }
 }
 
+/// Reads of the actors and turns of a cluster's other shards (M16): the API
+/// runs on the leader of shard 0, and `GET /v1/actors/{kind}/{key}[/…]` and
+/// `GET /v1/turns/{id}` for another shard go to the node that leads it,
+/// which answers with [`Api::read_shard`].
+pub trait ApiShards: Send + Sync + 'static {
+    /// The shard of `actor` when it is not this node's.
+    fn remote(&self, actor: &ActorRef) -> Option<u32>;
+    /// `GET path?query`, answered by `shard`'s node with or without the
+    /// caller's PII scope, its output scrubbed of `secrets`: shard 0's, the
+    /// cluster's only secret store.
+    fn read(
+        &self,
+        shard: u32,
+        path: String,
+        query: String,
+        pii: bool,
+        secrets: SecretInventory,
+    ) -> kronik_core::env::BoxFuture<'static, ApiResponse>;
+}
+
+/// Secret names and values, to scrub output of.
+pub type SecretInventory = Vec<(String, Arc<zeroize::Zeroizing<Vec<u8>>>)>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiResponse {
     pub status: u16,
@@ -124,6 +147,10 @@ pub type ClusterStatus = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 pub struct Api {
     /// The cluster member this node belongs to, if any (M16).
     cluster: Option<ClusterStatus>,
+    shards: Option<Arc<dyn ApiShards>>,
+    /// The secrets to scrub output of, when the node has no secret store of
+    /// its own (a shard above 0's, M16).
+    inventory: Option<SecretInventory>,
     node: Arc<Node>,
     http_listen: Option<String>,
     /// `[gateway] preview_domain` (M11).
@@ -977,7 +1004,54 @@ impl Api {
             browser: None,
             integrity_log: m6::IntegrityLog::new(),
             cluster: None,
+            shards: None,
+            inventory: None,
         }
+    }
+
+    /// Sends the reads of other shards' actors and turns to `shards` (M16).
+    pub fn with_shards(mut self, shards: Arc<dyn ApiShards>) -> Api {
+        self.shards = Some(shards);
+        self
+    }
+
+    /// A read shard 0's API sent to `node`, a shard above 0's
+    /// ([`ApiShards::read`]), already authorized there: an actor's state,
+    /// history or timers, or a turn, scrubbed of `secrets`.
+    pub async fn read_shard(
+        node: Arc<Node>,
+        path: &str,
+        query: &str,
+        pii: bool,
+        secrets: SecretInventory,
+    ) -> ApiResponse {
+        let mut api = Api::new(node);
+        api.inventory = Some(secrets);
+        api.shard_read(path, query, pii).await
+    }
+
+    async fn shard_read(&self, path: &str, query: &str, pii: bool) -> ApiResponse {
+        let result = async {
+            let segs: Vec<String> = path
+                .split('/')
+                .skip(1)
+                .map(|s| decode_path(s).ok_or_else(|| bad(format!("invalid path segment {s:?}"))))
+                .collect::<Result<_>>()?;
+            let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            let q = Query::parse(query)?;
+            match segs.as_slice() {
+                ["v1", "actors", kind, key] => self.inspect(kind, key, pii),
+                ["v1", "actors", kind, key, "history"] => self.history(kind, key, &q, pii).await,
+                ["v1", "actors", kind, key, "timers"] => self.timers(kind, key),
+                ["v1", "turns", id] => self.main_turn(id, pii).await,
+                _ => Err(ApiError::new(
+                    ErrorCode::NotImplemented,
+                    format!("{path} is not served for an actor of another shard in this version"),
+                )),
+            }
+        }
+        .await;
+        Self::answer(result)
     }
 
     /// Answers `GET /v1/cluster/status` with `status`'s report (M16).
@@ -1264,7 +1338,10 @@ impl Api {
     }
 
     fn ok_scrubbed<T: ScrubbedOutput>(&self, mut value: T) -> Result<ApiResponse> {
-        let values = self.node.secret_values()?;
+        let values = match &self.inventory {
+            Some(values) => values.clone(),
+            None => self.node.secret_values()?,
+        };
         let patterns = kronik_sched::effects::secret_patterns(&values);
         value.scrub_free(&patterns)?;
         ok(&value)
@@ -1436,6 +1513,26 @@ impl Api {
             .collect::<Result<_>>()?;
         let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
         caller.require(auth::required_scope(&req.method, &segs))?;
+        if let Some(shards) = &self.shards
+            && req.method == "GET"
+        {
+            let remote = match segs.as_slice() {
+                ["v1", "actors", kind, key, ..] => Self::actor_ref(kind, key)
+                    .ok()
+                    .and_then(|a| shards.remote(&a)),
+                ["v1", "turns", id] => TurnId::parse(id)
+                    .map(|t| t.shard)
+                    .filter(|s| *s != self.node.shard()),
+                _ => None,
+            };
+            if let Some(shard) = remote {
+                let pii = caller.has(auth::Scope::PiiRead);
+                let secrets = self.node.secret_values()?;
+                return Ok(shards
+                    .read(shard, req.path.clone(), req.query.clone(), pii, secrets)
+                    .await);
+            }
+        }
         let q = Query::parse(&req.query)?;
         match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["v1", "health"]) => self.health(),
@@ -2471,6 +2568,12 @@ impl Api {
                 format!("branch {:?} is not served here", t.branch),
             ));
         }
+        if t.shard != self.node.shard() {
+            return Err(ApiError::new(
+                ErrorCode::TurnNotFound,
+                format!("{id} is a turn of shard {}, not served here", t.shard),
+            ));
+        }
         Ok(t.lsn)
     }
 
@@ -2497,6 +2600,11 @@ impl Api {
         if let Some(r) = self.fork_turn_json(id, caller).await? {
             return Ok(r);
         }
+        self.main_turn(id, pii).await
+    }
+
+    /// A turn of this node's log.
+    async fn main_turn(&self, id: &str, pii: bool) -> Result<ApiResponse> {
         let lsn = self.turn_id(id)?;
         let c = match self.node.read_record(lsn).await? {
             Some(c) => c,

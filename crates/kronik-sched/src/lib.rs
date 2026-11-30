@@ -57,6 +57,7 @@ use kronik_store::sql::{FileOpener, SqlPool};
 
 pub use erasure::Born;
 pub use gate::Drain;
+pub use node::cluster::{Cluster, ClusterLink, RemoteDone, RemoteJob, copied_epoch};
 pub use node::{
     BodyPolicy, CodeSwitch, DeployResult, ExportResume, Ingress, IngressExtras, METHODS, Node,
     NodeParts, Probe, RouteEntry, ShardReadPoint, ShardReader, ShardRecordPage, StartError,
@@ -179,6 +180,10 @@ pub struct NodeConfig {
     /// The cluster's replication of this node's log (M16, ADR 0169): the
     /// writer acknowledges an append once a majority has it.
     pub replication: Option<kronik_log::Replicated>,
+    /// The cluster member around this node, when it runs a shard of a
+    /// cluster with more than one (M16): inputs for actors of other shards
+    /// go there.
+    pub cluster: Option<Cluster>,
     /// The blob store (M25, M26); `None` runs without blobs, as every node
     /// does until M26 is complete (docs/design/m25-streaming-bodies.md
     /// §18.2): components that import `blobs` then get inline bodies, and
@@ -309,6 +314,7 @@ impl Default for NodeConfig {
             connections: connections::ConnectionsConfig::default(),
             mutation_deliver_before_fsync: false,
             replication: None,
+            cluster: None,
             blobs: None,
         }
     }
@@ -442,11 +448,10 @@ pub async fn start_local_locked(
     let store = Store::open(state, pool)?;
     // Room for the node's turns, and for the forks, replays and previews
     // that run on the same pool with nested calls (pool::node_instances).
-    let engine = build_engine(PoolSize::instances(pool::node_instances(
-        config.concurrency,
-        pool::available_cpus(),
-    )))?;
-    let code = Arc::new(CodeStore::new(engine, Some(data.join("code")))?);
+    let code = match &config.cluster {
+        Some(c) => c.code.clone(),
+        None => shared_code(data, config.concurrency)?,
+    };
     let mut log = LogConfig::new(branch_dir.join("log"), config.branch.clone());
     if let Some(b) = config.segment_max_bytes {
         log.segment_max_bytes = b;
@@ -508,6 +513,68 @@ pub async fn start_local_locked(
         key_source: Some(source),
         ownership: Some(ownership),
         blobs,
+    })
+    .await
+}
+
+/// A code store over `<data>/code` with an engine sized for `concurrency`
+/// turns: one per process, which a cluster member's nodes share.
+pub fn shared_code(data: &Path, concurrency: usize) -> Result<Arc<CodeStore>, StartError> {
+    // Room for the node's turns, and for the forks, replays and previews
+    // that run on the same pool with nested calls (pool::node_instances).
+    let engine = build_engine(PoolSize::instances(pool::node_instances(
+        concurrency,
+        pool::available_cpus(),
+    )))?;
+    Ok(Arc::new(CodeStore::new(engine, Some(data.join("code")))?))
+}
+
+/// The node of shard `config.shard` of a cluster member (M16), on the
+/// shard's data directory `data` (`<member data>/shards/<shard>`): its own
+/// log, `state.db` and actor databases, the member's code store
+/// (`config.cluster`), and no key or secret store, snapshots or blobs of its
+/// own (docs/design/m16-cluster.md §8).
+pub async fn start_shard(
+    env: Env,
+    data: &Path,
+    config: NodeConfig,
+) -> Result<Arc<Node>, StartError> {
+    let code = config
+        .cluster
+        .as_ref()
+        .map(|c| c.code.clone())
+        .ok_or_else(|| StartError::Corrupt("a shard's node needs its cluster member".into()))?;
+    let branch_dir = data.join("branches").join(&config.branch);
+    std::fs::create_dir_all(&branch_dir)
+        .map_err(|e| StartError::Log(kronik_log::LogError::Io(e)))?;
+    let state = rusqlite::Connection::open(branch_dir.join("state.db"))
+        .map_err(|e| StartError::Store(e.into()))?;
+    let pool = SqlPool::for_node(Arc::new(FileOpener {
+        root: branch_dir.join("sql"),
+    }));
+    let store = Store::open(state, pool)?;
+    let mut log = LogConfig::new(branch_dir.join("log"), config.branch.clone());
+    if let Some(b) = config.segment_max_bytes {
+        log.segment_max_bytes = b;
+    }
+    if let Some(a) = config.segment_max_age {
+        log.segment_max_age = a;
+    }
+    if let Some(w) = config.group_commit_window {
+        log.group_commit_window = w;
+    }
+    log.replication = config.replication.clone();
+    Node::start(NodeParts {
+        env,
+        config,
+        log,
+        store,
+        code,
+        secrets: None,
+        sealer: None,
+        key_source: None,
+        ownership: None,
+        blobs: None,
     })
     .await
 }

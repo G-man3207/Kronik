@@ -55,6 +55,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-std", "io-util", "sync"] }
 tokio-rustls = { workspace = true }
+# The cluster port's messages between shard nodes (M16); otel.rs's tests
+# decode OTLP requests with it too.
+prost = { workspace = true }
 toml = { workspace = true, features = ["std", "parse", "serde", "display"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -70,8 +73,6 @@ rcgen = { workspace = true }
 boon = { workspace = true }
 # The explicit isolation drivers (tests/isolation_fixture.rs) call getuid and friends.
 libc = { workspace = true }
-# otel.rs decodes OTLP requests with the vendored types.
-prost = { workspace = true }
 # The echo-off test of `secret set` opens a pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }
 sha2 = { workspace = true }

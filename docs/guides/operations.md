@@ -1154,11 +1154,17 @@ cached wildcard certificate's expiry like `tls` does for the main one
 
 ## A cluster
 
-Phase A of M16 (design: [m16-cluster](../design/m16-cluster.md)) replicates
-the node's log to two or more other members over Raft. One member, the
-leader, runs the node; the others keep a copy that a majority has fsynced
-before any turn is acknowledged, and one of them takes over within a few
-seconds when the leader fails. It adds durability and failover, not
+M16 (design: [m16-cluster](../design/m16-cluster.md)) replicates the node's
+log to two or more other members over Raft, split into shards (256 by
+default): actors are placed by a hash of `kind/key`, every member keeps a
+copy of every shard that a majority has fsynced before any turn is
+acknowledged, and the member that leads a shard runs its turns. The
+leaderships spread over the members, and another member takes a shard over
+within a few seconds when its leader fails. Messages between actors of
+different shards arrive once, and a grant's `--rate` holds for the whole
+cluster. A cluster of more than one shard refuses secrets, privacy mode,
+erasure and state rebases (`NOT_IMPLEMENTED`); `--shards 1` keeps one
+replicated log with all of them, for durability and failover without more
 throughput.
 
 Each member needs:
@@ -1169,13 +1175,15 @@ Each member needs:
   can reach;
 - the cluster port (default 7480/tcp) open between the members, and not to
   anyone else: it is mutually authenticated TLS 1.3, but only members need
-  it;
+  it, and the gateway port between them as well (a follower of shard 0
+  forwards its gateway to the leader's);
 - a service manager that restarts the daemon (the systemd unit above does):
   a leader that loses its leadership exits, and comes back as a follower.
 
 ```sh
-# On the first member, with the daemon stopped. Its log and history stay.
-kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480
+# On the first member, with the daemon stopped. Its log and history stay,
+# and its actors stay on shard 0.
+kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480 --shards 256
 systemctl start kronik
 kronik cluster token --config /etc/kronik/kronik.toml > token   # a secret
 # On each other member, with an empty data directory and the daemon stopped:
@@ -1184,12 +1192,17 @@ systemctl start kronik
 kronik cluster status --config /etc/kronik/kronik.toml
 ```
 
-Send gateway traffic to any member: a follower forwards it to the leader.
-The API socket and `admin_listen` answer only on the leader. A request that
-fails with `NOT_LEADER` during an election is safe to retry with the same
-`Idempotency-Key`. What a cluster does not do yet (blobs, `cluster leave`,
-snapshot install for a member that falls behind retention) is listed in the
-design's §9.
+Send gateway traffic to any member: a follower of shard 0 forwards it to
+that shard's leader, which hands each request to the member that leads its
+actor's shard. The API socket and `admin_listen` answer only on the leader
+of shard 0. A request that fails with `NOT_LEADER` during an election is
+safe to retry with the same `Idempotency-Key`.
+
+To take a member out, run `kronik cluster leave` on it while its daemon
+runs; it returns once every shard has removed the member, and then you stop
+the daemon. What a cluster does not do yet (blobs, snapshot install for a
+member that falls behind retention, the features refused above) is listed
+in the design's §9.
 
 ## kronik doctor
 

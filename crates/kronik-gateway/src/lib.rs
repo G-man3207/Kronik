@@ -254,11 +254,21 @@ fn parse_pattern(pattern: &str) -> Vec<Seg> {
         .collect()
 }
 
+/// Where a cluster member's gateway sends the requests for actors of
+/// shards its node does not run (M16, docs/design/m16-cluster.md §8).
+pub trait ShardRouter: Send + Sync + 'static {
+    /// The shard of `actor` when it is not this node's.
+    fn remote(&self, actor: &ActorRef) -> Option<u32>;
+    /// Serves `req`, its body read whole, on the node of `shard`.
+    fn forward(&self, shard: u32, req: HttpRequest) -> BoxFuture<'static, HttpResponse>;
+}
+
 pub struct Gateway {
     node: Arc<Node>,
     cfg: GatewayConfig,
     routes: Mutex<(Option<u64>, Arc<Vec<Route>>)>,
     preview: Option<Arc<dyn PreviewRouter>>,
+    shards: Option<Arc<dyn ShardRouter>>,
     /// How often [`Gateway::route_table`] read the routes from the node.
     #[cfg(test)]
     route_reads: std::sync::atomic::AtomicUsize,
@@ -885,6 +895,7 @@ impl Gateway {
             cfg,
             routes: Mutex::new((None, Arc::default())),
             preview: None,
+            shards: None,
             #[cfg(test)]
             route_reads: Default::default(),
         }
@@ -895,6 +906,26 @@ impl Gateway {
     pub fn with_preview(mut self, router: Arc<dyn PreviewRouter>) -> Gateway {
         self.preview = Some(router);
         self
+    }
+
+    /// Sends requests for actors of other shards to `router` (M16).
+    pub fn with_shards(mut self, router: Arc<dyn ShardRouter>) -> Gateway {
+        self.shards = Some(router);
+        self
+    }
+
+    /// The shard of the actor `m` routes to, when another node runs it.
+    fn remote_shard(&self, m: &Matched) -> Option<u32> {
+        let router = self.shards.as_ref()?;
+        let key = m
+            .params
+            .iter()
+            .find(|(n, _)| n == "key")
+            .map_or("_", |(_, v)| v.as_str());
+        router.remote(&ActorRef {
+            kind: m.kind.clone(),
+            key: key.to_owned(),
+        })
     }
 
     /// The routes as of the node's configuration epoch. The epoch is
@@ -965,6 +996,10 @@ impl Gateway {
                 ErrorCode::BadRequest,
                 "an SSE route needs the gateway's connection path (open_connection)",
             ));
+        }
+        if let (Some(shard), Some(router)) = (self.remote_shard(&m), self.shards.clone()) {
+            req.body = self.read_inline(body).await?;
+            return Ok(router.forward(shard, req).await.into());
         }
         strip_admin_cookies(&mut req.headers);
         let (input_body, upload, body_withheld) = match self.node.body_policy(&m.kind) {
@@ -1496,6 +1531,12 @@ impl Gateway {
             }
             (pb::ConnectionProtocol::Sse, m, None)
         };
+        if self.remote_shard(&m).is_some() {
+            return Err(ApiError::new(
+                ErrorCode::NotImplemented,
+                "WebSocket and SSE connections reach the actors of shard 0 only in this version",
+            ));
+        }
         let offered = kronik_proto::connection::offered_subprotocols(header_values(
             &req,
             "sec-websocket-protocol",

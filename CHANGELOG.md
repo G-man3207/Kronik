@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16, shards):** `kronik cluster init --shards N` (default 256)
+  spreads actors over shards by a hash of `kind/key`; every member
+  replicates every shard, the leaderships spread over the members, and the
+  member that leads a shard runs its turns (ADR 0171). A message to an actor
+  of another shard stays in the sender's outbox until that shard has
+  committed the turn that took it, so it arrives once across crashes and
+  leader changes; a call goes to the shard's leader. Configuration written
+  on shard 0 is copied to every shard, and a barrier lets a new epoch's
+  turns start only once every shard has it. A grant's `--rate` holds for
+  the whole cluster. `kronik cluster leave` takes a member out. The API
+  reads another shard's actors and turns from its leader. With more than one
+  shard, secrets, privacy mode, erasure and state rebases are refused with
+  `NOT_IMPLEMENTED`; `--shards 1` keeps them.
 - **Cluster (M16, phase A):** `kronik cluster init`, `token`, `join` and
   `status` make a node and two or more others a cluster that replicates the
   node's log over Raft (our own core on Kronik's log, ADR 0168), between

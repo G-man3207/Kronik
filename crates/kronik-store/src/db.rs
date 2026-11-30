@@ -1531,6 +1531,19 @@ impl StateDb {
         Ok(out)
     }
 
+    /// The LSN of the record that made configuration epoch `epoch`: a
+    /// `Deployment`, `Policy` or configuration record.
+    pub fn epoch_lsn(&self, epoch: u64) -> Result<Option<Lsn>, StoreError> {
+        let lsn: Option<i64> = self.conn.query_row(
+            "SELECT max(lsn) FROM (SELECT lsn FROM deployments WHERE epoch = ?1 \
+             UNION ALL SELECT lsn FROM config_records WHERE epoch = ?1 \
+             UNION ALL SELECT lsn FROM policies WHERE epoch = ?1)",
+            [i(epoch)],
+            |r| r.get(0),
+        )?;
+        Ok(lsn.map(|l| l as Lsn))
+    }
+
     /// Grant, Limits, PrivacyMode, ForeignActor, SimulatorConfig and
     /// SecretLink records with their LSN, in log order.
     pub fn config_records(&self) -> Result<Vec<(Lsn, Record)>, StoreError> {

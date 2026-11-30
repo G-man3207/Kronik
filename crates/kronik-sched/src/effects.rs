@@ -5,6 +5,7 @@
 //! delivery class.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use kronik_core::authority::AuthLease;
 use kronik_core::causal;
@@ -1582,10 +1583,15 @@ impl TurnFx {
         self.begin().await?;
         if let Some(rate) = grant.rate {
             let key = format!("{}|{}|{}", grant.kind, grant.capability, target.host);
-            self.node
-                .rates
-                .acquire(self.node.env.clock.as_ref(), &key, rate)
-                .await;
+            match self.node.cluster_pacer() {
+                Some(link) => link.pace(key, rate).await,
+                None => {
+                    self.node
+                        .rates
+                        .acquire(self.node.env.clock.as_ref(), &key, rate)
+                        .await
+                }
+            }
         }
         let wire_headers = self
             .fetch_wire_headers(&request.headers, wire_secrets, idem)
@@ -2531,6 +2537,106 @@ impl TurnFx {
         }).await.map_err(|_| GateError::Prerequisite(ErrorCode::Unavailable))
     }
 
+    /// The callee's input of a call.
+    fn call_input(&self, msg: pb::Message, message_id: &str) -> pb::Input {
+        let mut chain = self.spec.call_chain.clone();
+        chain.push(self.spec.actor.clone());
+        pb::Input {
+            kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                source: pb::MessageSource::Call as i32,
+                sender: Some(self.spec.actor.to_pb()),
+                msg: Some(msg),
+                message_id: message_id.to_owned(),
+                sent_logical_time_ms: self.spec.time,
+                call_chain: chain.iter().map(ActorRef::to_pb).collect(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// A call to an actor of another shard (M16): an RPC to the shard's
+    /// leader, which runs the callee's turn, or answers the outcome it saved
+    /// for the call's message id, until the effect timeout.
+    async fn perform_remote_call(
+        &self,
+        link: Arc<dyn crate::ClusterLink>,
+        shard: u32,
+        ordinal: u32,
+        to: &ActorRef,
+        msg: pb::Message,
+        message_id: &str,
+    ) -> Result<
+        (
+            CallOutcome,
+            Option<(pb::ActorSource, String)>,
+            Option<Arc<[pb::SecretRef]>>,
+        ),
+        GateError,
+    > {
+        let subject = crate::body_subject(Some(&msg));
+        let job = crate::RemoteJob {
+            to: Some(to.to_pb()),
+            input: Some(self.call_input(msg, message_id)),
+            causal_key: Some(causal::child(
+                &self.spec.causal_key,
+                &self.spec.actor,
+                ordinal,
+            )),
+            parent_time: self.spec.time,
+            subject,
+        };
+        let env = self.node.env.clone();
+        let run = async move {
+            let mut wait = Duration::from_millis(20);
+            loop {
+                // A shard without a leader, or out of reach, is retried
+                // until the call's effect timeout.
+                let transient = |code: ErrorCode| {
+                    matches!(
+                        code,
+                        ErrorCode::NotLeader | ErrorCode::Unavailable | ErrorCode::Internal
+                    )
+                };
+                match link.run(shard, vec![job.clone()]).await {
+                    Ok(mut done) => {
+                        if let Some(d) = done.pop() {
+                            match d.error() {
+                                Some(e) if transient(e.code) && e.code != ErrorCode::Internal => {}
+                                Some(e) => return Err(e),
+                                None => return Ok(d),
+                            }
+                        }
+                    }
+                    Err(e) if !transient(e.code) => return Err(e),
+                    Err(_) => {}
+                }
+                env.clock.sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+        };
+        match self
+            .node
+            .env
+            .timeout(self.spec.limits.effect_timeout, run)
+            .await
+        {
+            Err(_) => Ok((CallOutcome::Timeout, None, None)),
+            Ok(Err(error)) => Err(GateError::Host(error.code.as_str().into())),
+            Ok(Ok(done)) => {
+                let source = done
+                    .source
+                    .ok_or_else(|| GateError::Host("The callee's shard named no source".into()))?;
+                let mut outcome = done.outcome.unwrap_or_default();
+                self.node.unseal_response(&mut outcome);
+                Ok((
+                    map_call_outcome(outcome)?,
+                    Some((source, done.turn_id)),
+                    None,
+                ))
+            }
+        }
+    }
+
     async fn perform_call(
         &self,
         ordinal: u32,
@@ -2550,6 +2656,11 @@ impl TurnFx {
         }
         if !self.node.kind_exists(&to.kind) {
             return Ok((CallOutcome::NotFound, None, None));
+        }
+        if let Some((link, shard)) = self.node.remote_shard(to) {
+            return self
+                .perform_remote_call(link, shard, ordinal, to, msg, message_id)
+                .await;
         }
         let node = self.node.clone();
         let saved_id = message_id.to_owned();
@@ -2583,19 +2694,7 @@ impl TurnFx {
             // publisher's exact normalization scope.
             return Ok((outcome, Some((source, turn_id)), None));
         }
-        let mut chain = self.spec.call_chain.clone();
-        chain.push(self.spec.actor.clone());
-        let input = pb::Input {
-            kind: Some(pb::input::Kind::Message(pb::MessageInput {
-                source: pb::MessageSource::Call as i32,
-                sender: Some(self.spec.actor.to_pb()),
-                msg: Some(msg),
-                message_id: message_id.to_owned(),
-                sent_logical_time_ms: self.spec.time,
-                call_chain: chain.iter().map(ActorRef::to_pb).collect(),
-                ..Default::default()
-            })),
-        };
+        let input = self.call_input(msg, message_id);
         let key = causal::child(&self.spec.causal_key, &self.spec.actor, ordinal);
         let rx = self
             .node

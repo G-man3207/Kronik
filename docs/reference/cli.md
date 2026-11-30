@@ -522,18 +522,25 @@ Next     kronik serve --data-dir /var/lib/kronik
 
 ## kronik cluster init
 
-`kronik cluster init --advertise <HOST:PORT> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--config <PATH>]`
+`kronik cluster init --advertise <HOST:PORT> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--shards <N>] [--config <PATH>]`
 
-Makes this node the first member of a new cluster (M16, phase A:
+Makes this node the first member of a new cluster (M16:
 [docs/design/m16-cluster.md](../design/m16-cluster.md)). The daemon must be
 stopped: the command takes the data directory's lock. The node's log becomes
 shard 0's log as it is, with its history; nothing is rewritten. It writes
 `<data>/cluster/`: the cluster's CA, this member's certificate (member 1),
-the key that signs join tokens and shard 0's Raft state. `--listen`
+the key that signs join tokens and every shard's Raft state. `--listen`
 (default `0.0.0.0:7480`) is where the member listens for the others,
 `--advertise` where they reach it, and `--gateway` where the others forward
 gateway requests while this member leads (default: the advertised host and
-the gateway's port). Start the daemon afterwards; it leads shard 0.
+the gateway's port). `--shards` (default 256, 1 to 4096) is the number of
+shards, fixed for the cluster's life: actors are placed by a hash of
+`kind/key`, and the actors the node has so far stay on shard 0 with their
+history (ADR 0171). A cluster of more than one shard refuses secrets,
+privacy mode, erasure and state rebases with `NOT_IMPLEMENTED`;
+`--shards 1` keeps the whole node on one replicated log with all of them.
+Start the daemon afterwards; it leads shard 0, and the shards spread over
+the members as they join.
 
 ```sh
 kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480
@@ -574,12 +581,29 @@ kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 
 
 Prints this member's view of the cluster as JSON, the shape of
 `GET /v1/cluster/status` ([cluster-status.schema.json](cluster-status.schema.json)):
-shard 0's term, leader, commit and persisted indexes, voters and learners,
-and the members with their addresses. It asks the local member over the
-cluster port with the member's certificate, so it works on followers too.
+each shard's term, leader, commit and persisted indexes, voters and
+learners, the configuration epoch every shard has (`configuration_epoch`)
+and one being copied (`active_barrier`), and the members with their
+addresses. It asks the local member over the cluster port with the member's
+certificate, so it works on followers too.
 
 ```sh
 kronik cluster status --config /etc/kronik/kronik.toml
+```
+
+## kronik cluster leave
+
+`kronik cluster leave [--config <PATH>]`
+
+Takes this member out of the cluster. Its daemon must run: the command asks
+it to have the leader of shard 0 mark it removed, then it hands over every
+shard it leads, and each shard's leader takes it out of the group. The
+command waits until no shard has the member (at most three minutes), then
+tells you to stop the daemon. The data directory keeps the cluster's data up
+to then; it does not run as a node of its own.
+
+```sh
+kronik cluster leave --config /etc/kronik/kronik.toml
 ```
 
 ## kronik init
