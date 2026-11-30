@@ -69,6 +69,9 @@ message ClusterPinned {
 message ClusterBarrier {
   uint64 source_lsn = 1;
   repeated uint64 lsns = 2;
+  // The configuration epoch: every shard's record of it is at its LSN in
+  // `lsns`, and turns start under it from here on.
+  uint64 epoch = 3;
 }
 
 // Messages from this shard's actors that a leader of another shard has

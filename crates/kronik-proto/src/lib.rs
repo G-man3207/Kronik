@@ -225,7 +225,8 @@ impl Record {
                     Ok(())
                 }
                 Some(pb::cluster_meta::Change::Barrier(b))
-                    if b.source_lsn != 0
+                    if b.epoch != 0
+                        && b.source_lsn != 0
                         && b.lsns.first() == Some(&b.source_lsn)
                         && b.lsns.iter().all(|l| *l != 0) =>
                 {

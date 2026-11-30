@@ -1298,6 +1298,7 @@ fn cluster_records_v1() {
             change: Some(pb::cluster_meta::Change::Barrier(pb::ClusterBarrier {
                 source_lsn: 40,
                 lsns: vec![40, 7, 9],
+                epoch: 5,
             })),
         }),
     );
