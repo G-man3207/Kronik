@@ -434,6 +434,9 @@ opening a view still moves focus to the view heading.
 `scripts/e2e-ui-oidc.py` runs the finite owned TLS/code/JWT fixture. Its browser
 observes actual network operations against generated OpenAPI, axe-core WCAG 2.2 AA
 and keyboard/focus semantics. Run it only in its documented OS-enforced sandbox.
+`scripts/e2e-ui-oidc-sandbox.sh` runs it in one, a transient systemd service,
+as the `nightly` workflow does; on a single node it stops at the cluster gate,
+which needs M16.
 Dummy subjects and automated clicks are not real-human review, public M10 flow
 or healthy-cluster acceptance. See ADRs [0103](../adr/0103-oidc-principals-and-browser-sessions.md)
 and [0104](../adr/0104-admin-ui-as-a-public-api-client.md).

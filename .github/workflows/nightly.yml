@@ -21,6 +21,9 @@ name: nightly
 #   complete).
 # - scripts/e2e-pkcs11.py (M23 B6: the PKCS#11 master key against SoftHSM2,
 #   from Ubuntu's packages).
+# - scripts/e2e-ui-oidc-sandbox.sh (M27: the admin UI in Chrome with the
+#   synthetic OIDC provider, in a transient systemd service, up to the
+#   cluster gate, which needs M16).
 # Each also runs locally with the same command. Start this workflow by hand;
 # one run starts every job below.
 on:
@@ -241,6 +244,44 @@ jobs:
           sudo python3 scripts/e2e-pkcs11.py
           --bin target/release/kronik
           --helper target/release/kronik-keyhelper
+
+  ui-oidc:
+    name: Admin UI in Chrome with OIDC sign-in
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build kronik
+        run: cargo build --locked --release -p kronik
+      # Node.js 22.20 or later, as in ci.yml. The runner image ships Chrome.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      # @playwright/test and axe-core from ui/package-lock.json; they download
+      # no browser.
+      - name: Install the UI test packages
+        working-directory: ui
+        run: npm ci
+      # The pinned Python runtime with cryptography, as in ci.yml.
+      - name: Prepare the pinned OIDC test runtime
+        run: |
+          python3 -m venv target/oidc-test-python
+          target/oidc-test-python/bin/python3 -m pip install --only-binary=:all: \
+            -r scripts/requirements-oidc-tests.txt
+      # As root, for systemd-run and the loop-mounted scratch; NODE names
+      # setup-node's node, which is not on sudo's PATH. A single node stops at
+      # the last gate, a cluster member in the cluster view, which needs M16:
+      # KRONIK_M27_SINGLE_NODE=1 accepts that failure and no other.
+      - name: Sign-in, the API calls, WCAG 2.2 AA, keyboard and focus
+        run: >-
+          sudo KRONIK_M27_SINGLE_NODE=1 NODE="$(command -v node)"
+          scripts/e2e-ui-oidc-sandbox.sh target/release/kronik
 
   dst-seeds:
     name: DST, 10,000 seeds
