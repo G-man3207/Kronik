@@ -4,6 +4,8 @@ All notable changes to Kronik are recorded here. The project is pre-alpha; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
+## Unreleased
+
 ## v0.6.1 — 2026-11-30
 
 Fixes to v0.6.0 found after its release, and faster continuous replay. No
