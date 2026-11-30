@@ -88,7 +88,9 @@ clients to one actor) took 45.9 s on the development machine and 58.4 s on the V
 
 The build brief's target: replay of the reference workload at 20x real time or
 more on the test VPS, measured as the production wall time of the window
-divided by the replay wall time (docs/design/m3-fork.md §10).
+divided by the replay wall time (docs/design/m3-fork.md §10). The test VPS is
+gone. Since [ADR 0167](adr/0167-replay-target-on-the-gate-machine.md) the
+target is checked on the gate machine, with the test machine as the floor.
 
 ### Method
 
@@ -107,8 +109,9 @@ divided by the replay wall time (docs/design/m3-fork.md §10).
   replay, and both (continuous on its own task next to W-1 isolated
   workers), each including the diff build. It also reports isolated
   replay without the diff and the diff build alone. A continuous or both
-  run rebuilds production's store from the index before the diff, as
-  `propose` does; the rebuild is inside the timed run.
+  run rebuilds production's store from the index for the diff, as
+  `propose` does: a continuous run next to the replay since #611, a both
+  run after it. The rebuild is inside the timed run.
 - `scripts/acceptance-m3.sh` runs it with 12 000 requests at 200 req/s.
 
   Before #402, the benchmark instead took production's live store when its
@@ -375,6 +378,101 @@ run.
   4.10 to 4.60 s measured. 20x needs that sum at about 6.0 s, where it is
   8.0 to 8.7 s, so replay as a whole has to be about 1.3 to 1.4 times faster
   on this machine. The target is not lowered, and #611 stays open.
+
+### Results (test and gate machines, 2 CPUs, 2026-11-30, #611 closed)
+
+`main` at `84cf2465` against #611's change (`3c70d93c`), release musl builds,
+in the scope of the section above (`systemd-run --scope -p AllowedCPUs=0-1
+-p MemoryMax=4G replay_speed --requests 12000 --rate 200 --workers 2`), 60.00
+or 60.01 s production window, diff empty in every run. The two builds
+alternate, four rounds per machine. "gate 1" and "gate 2" are two gate
+machines of the type in the Machines table. The load is the 1-minute value
+before each run.
+
+| Machine | Round | Build | Load | Isolated | Continuous | Both |
+| --- | --- | --- | --- | --- | --- | --- |
+| test | 1 | main | 0.83 | 2.52 s, 23.8x | 4.07 s, 14.7x | 4.72 s, 12.7x |
+| test | 1 | #611 | 1.13 | 2.48 s, 24.2x | 3.83 s, 15.6x | 4.37 s, 13.7x |
+| test | 2 | main | 1.20 | 2.39 s, 25.1x | 4.35 s, 13.8x | 4.75 s, 12.6x |
+| test | 2 | #611 | 1.20 | 2.41 s, 24.9x | 3.68 s, 16.3x | 4.55 s, 13.2x |
+| test | 3 | main | 1.36 | 2.45 s, 24.5x | 4.39 s, 13.7x | 4.51 s, 13.3x |
+| test | 3 | #611 | 1.23 | 2.60 s, 23.1x | 3.83 s, 15.7x | 4.44 s, 13.5x |
+| test | 4 | main | 1.22 | 2.55 s, 23.5x | 4.10 s, 14.6x | 5.30 s, 11.3x |
+| test | 4 | #611 | 1.03 | 2.52 s, 23.8x | 3.52 s, 17.0x | 4.18 s, 14.3x |
+| gate 1 | 1 | main | 0.53 | 0.54 s, 111.0x | 0.87 s, 69.1x | 1.09 s, 54.8x |
+| gate 1 | 1 | #611 | 0.49 | 0.60 s, 99.6x | 0.80 s, 75.2x | 1.08 s, 55.4x |
+| gate 1 | 2 | main | 0.59 | 0.64 s, 93.8x | 0.94 s, 63.5x | 1.09 s, 55.0x |
+| gate 1 | 2 | #611 | 0.38 | 0.57 s, 105.1x | 0.82 s, 73.5x | 1.27 s, 47.2x |
+| gate 1 | 3 | main | 0.57 | 0.61 s, 99.1x | 0.90 s, 67.0x | 1.10 s, 54.8x |
+| gate 1 | 3 | #611 | 0.45 | 0.61 s, 99.0x | 0.78 s, 76.6x | 1.11 s, 54.1x |
+| gate 1 | 4 | main | 0.27 | 0.72 s, 83.4x | 0.90 s, 66.6x | 1.20 s, 50.2x |
+| gate 1 | 4 | #611 | 0.36 | 0.56 s, 106.7x | 0.76 s, 79.1x | 1.10 s, 54.3x |
+| gate 2 | 1 | main | 0.36 | 0.59 s, 101.4x | 0.88 s, 67.8x | 1.12 s, 53.4x |
+| gate 2 | 1 | #611 | 0.52 | 0.58 s, 103.1x | 0.81 s, 73.8x | 1.10 s, 54.3x |
+| gate 2 | 2 | main | 0.45 | 0.62 s, 96.1x | 0.81 s, 74.2x | 1.08 s, 55.5x |
+| gate 2 | 2 | #611 | 0.31 | 0.59 s, 101.1x | 0.71 s, 84.0x | 1.08 s, 55.5x |
+| gate 2 | 3 | main | 0.30 | 0.54 s, 111.2x | 0.80 s, 75.1x | 1.06 s, 56.6x |
+| gate 2 | 3 | #611 | 0.35 | 0.51 s, 117.9x | 0.69 s, 87.2x | 0.97 s, 62.1x |
+| gate 2 | 4 | main | 0.32 | 0.53 s, 112.2x | 0.80 s, 75.1x | 1.02 s, 58.6x |
+| gate 2 | 4 | #611 | 0.39 | 0.51 s, 118.0x | 0.73 s, 82.0x | 1.05 s, 57.2x |
+
+- **Continuous replay is faster in every pair:** by 0.24 to 0.67 s on the
+  test machine (3.52 to 3.83 s, 15.6x to 17.0x) and by 0.07 to 0.14 s on
+  the gate machines. Two changes:
+  - rusqlite's `Savepoint` compiles `SAVEPOINT` and `RELEASE` for every
+    apply, and the overlay compiled its three statements for every root
+    input. They now come from the statement cache (`CachedSavepoint` in
+    `crates/kronik-store/src/db.rs`), and the statement-count tests count
+    them. The cache has held 256 statements since #611's first change, so
+    they no longer push the apply's statements out as on 2026-10-26.
+  - A continuous-only replay is one sequential task, and production's store
+    was rebuilt after it while the other CPU idled. `kronik_fork::run` and
+    proposals now rebuild it on a blocking thread from the start of the
+    replay (`replay::production_store_meanwhile`). Both does not: its
+    isolated worker and the continuous task use both CPUs.
+- **Both and isolated replay stay within their spread.** On the test machine
+  Both was faster in every pair of these rounds (4.18 to 4.55 s, against
+  4.51 to 5.30 s), but not in an earlier A/B of the same change (4.43 to
+  4.68 s, against 4.27 to 4.79 s).
+- **The target ([ADR 0167](adr/0167-replay-target-on-the-gate-machine.md)).**
+  Both runs at 47.2x to 62.1x on the gate machines, so the target is met
+  there. The test machine stays in this document as the floor, at 13.2x to
+  14.3x.
+
+Where the time goes, from a `perf` profile of continuous replay alone on the
+test machine (an unstripped release musl build):
+
+- Dropping each turn's instance took 29 % of the CPU, and 85 % of that
+  zeroed the guest's 1 MiB stack for the next turn (I3).
+- Instantiating took 13 %.
+- Applying the fork turn took 26 %.
+
+In isolated replay, the fork turn's Wasm took 44 % (dropping 21 %,
+instantiating 13 %), and applying production's records took 35 %.
+
+Measured and not kept:
+
+- **Dropping each turn's instance on the second CPU** while the runner
+  applies the turn, in continuous-only replay. Next to the rebuild it gained
+  about 0.07 s on the test machine (medians, within the spread) and nothing
+  on the gate machines.
+- **`linear_memory_keep_resident` at 0 or 64 KiB instead of 2 MiB**, on the
+  test machine (replay phase only, two rounds each):
+
+  | Setting | Isolated | Both |
+  | --- | --- | --- |
+  | 2 MiB | 1.92 to 2.08 s | 3.46 to 3.56 s |
+  | 0 | 2.19 to 2.26 s | 3.67 to 3.75 s |
+  | 64 KiB | 2.07 to 2.23 s | 4.03 to 4.11 s |
+
+  Continuous replay's phase ran 2.61 to 3.11 s in every setting. Less kept
+  resident slowed isolated replay and Both, as ADR 0140 found.
+- **Wasmtime 50's `pagemap_scan`**, which zeroes only the pages a turn wrote.
+  On the development machine (Linux 6.12, two CPUs, one run each) it cut
+  continuous replay's phase from 1.05 to 0.87 s and Both's from 1.32 to
+  1.06 s. It
+  needs Linux 6.7, and the test machine runs 5.15. It is also off by default
+  upstream and changes how I3's reset works, so it stays off (ADR 0167).
 
 ### Memory cost of the resident Wasm memories
 
