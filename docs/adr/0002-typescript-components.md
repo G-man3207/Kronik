@@ -16,7 +16,8 @@
   result, which fails the build with `IMPORT_NOT_ALLOWED` (§2).
 - The engine is StarlingMonkey, not jco's QuickJS backend, and the build
   disables its `fetch-event` and `stdio` features, `http` being on since
-  M22, so that standard `fetch` is the `http.fetch` effect (§1; §2; §4).
+  M22, so that standard `fetch` is the `http.fetch` effect (§1; §2; §4;
+  amendment 2026-11-30).
 - ComponentizeJS imports every interface of the world in every build,
   whether the code uses it or not, so the import list says nothing about
   what a JavaScript actor does (§3).
@@ -372,3 +373,29 @@ used resident, so the whole pool keeps at most 256 MiB at the default
 concurrency of 64. The resident memory is still cleared before a slot is
 reused, so I3 holds. `docs/perf.md` ("Replay speed (M3)") has the
 measurements; the table in section 6 was taken with the default.
+
+## Amendment (2026-11-30): what changed after the spike
+
+Four statements above describe the build of the spike, and the code has
+moved on:
+
+- **`http`.** Since M22 the build leaves StarlingMonkey's `http` feature on,
+  so that standard `fetch` is the `http.fetch` effect
+  ([ADR 0070](0070-wasi-http-outgoing-handler.md)).
+  `crates/kronik/src/project/build.rs` passes `--disable fetch-event stdio`.
+  The title, section 2's command and the start of section 4's "No `fetch`."
+  describe the spike's build; that bullet's last sentence, added in place at
+  M22, is the change.
+- **The world.** It is `kronik:actor@0.1.1`
+  ([ADR 0113](0113-v05-actor-abi.md)). ComponentizeJS still imports every
+  interface of the world, which is now 13: `types` and the twelve that the
+  world names, `blobs` and `connections` among them. The world exports
+  `handler` and `connection-handler`. Section 3's "11" and its `@0.1.0`
+  versions are the spike's.
+- **Node.js.** `kronik build --lang ts` requires Node.js 22.20 or later
+  (`MIN_NODE` in `build.rs`), not 22.12 as section 1 says.
+- **Resident memory.** The amendment of 2026-11-13 gives 256 MiB for the
+  whole pool "at the default concurrency of 64": two slots of 2 MiB for each
+  unit of concurrency. [ADR 0140](0140-default-concurrency-follows-the-cpus.md)
+  has since made the default follow the CPUs, so the bound is 4 MiB times the
+  daemon's concurrency.
