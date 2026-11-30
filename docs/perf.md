@@ -1109,6 +1109,70 @@ The driver now retries such a read for up to 30 s and counts the retries in
 its report (`secret_unavailable_retries`, #991). Every run from the fifth
 row on used it, and none of them needed a retry.
 
+### The slow seconds at the start of each minute (2026-11-29)
+
+Whether v0.6.0 misses criterion 1 more often than v0.5.0: a series
+interleaved with the published v0.5.0 binary, with one driver for both (the
+harness of `main` at `66c31533` and the same `tools/loadgen` and `chat-ts`),
+on the test machine confined as above
+([#1012](https://github.com/G-man3207/Kronik/issues/1012)):
+
+| Run | Binary | p50 / p90 / p99 / max | CPUs used | Criterion 1 |
+| ---: | --- | --- | ---: | --- |
+| 1 | v0.5.0 | 28.8 / 60.8 / 138.4 / 978 ms | 1.31 | passes |
+| 2 | second candidate | 28.3 / 62.9 / 142.6 / 600 ms | 1.29 | passes |
+| 3 | second candidate | 29.4 / 73.4 / 377.5 / 1,498 ms | 1.32 | fails the p99 |
+| 4 | v0.5.0 | 31.5 / 73.4 / 302.0 / 1,531 ms | 1.35 | fails the p99 |
+| 5 | v0.5.0 | 30.9 / 73.4 / 478.2 / 1,699 ms | 1.34 | fails the p99 |
+| 6 | second candidate | 27.8 / 60.8 / 276.8 / 2,228 ms | 1.28 | fails the p99 |
+
+Each binary passed once and failed twice: the misses are not new in v0.6.0.
+
+Then the release build of v0.6.0, whose ELF is the published binary
+(`ae42c5abb7fd885b7fc202662b8d3a0c146261b8f01a4adad5efc49cefb4faab`), with a
+sampler that read the daemon's `/metrics`, the CPU pressure of the daemon's
+and the load generator's scopes, the daemon's threads and an unrelated probe
+once a second. One run passed (p99 192.9 ms, max 762 ms) and one failed (p99
+721.4 ms, max 3,023 ms):
+
+- In the passing run, 88 of the 89 turns over 250 ms fell in the first five
+  seconds of a wall-clock minute, whatever second the run started at. In the
+  failing run, 605 did, and most of the other 390 fell in the four seconds
+  after the top of the hour, while the backlog drained.
+- In those seconds the daemon got the same input as in the others (about 100
+  frames, turns and records a second), but its two runtime workers used
+  about 880 ms of CPU a second each instead of 580, so both its CPUs were
+  busy and turns queued.
+- Nothing else in the virtual machine used more CPU then, and an unrelated
+  probe on a CPU the daemon cannot use (SHA-256 of 1 MiB every 50 ms) took 30
+  to 65 % longer in the same seconds.
+
+The machine itself runs slower for a few seconds at the start of each
+minute, more at five-minute marks and most at the half and full hour. Its
+steal counter cannot show it: the guest never enabled KVM steal-time
+accounting, so it reads 0.
+
+The periodic secret-inventory rebuild
+([#990](https://github.com/G-man3207/Kronik/issues/990)) is a smaller,
+separate cost: in the passing run its seconds had mean turns of 37 and 64 ms,
+against up to 183 ms at the starts of minutes.
+
+More CPU for the daemon does not absorb the slowdown. Two more runs of the
+same build, with the daemon on three CPUs and the load generator on the
+fourth, both failed (p99 302.0 and 738.2 ms, max 1,344 and 3,281 ms) with the
+same pattern, although their median was lower (22.5 and 23.6 ms). In the
+slow seconds the daemon used 2.7 to 2.8 of its three CPUs for the same input,
+and the load generator's CPU rose by about the same factor: the virtual
+machine as a whole ran at about 40 % of its speed.
+
+So on this machine criterion 1 passes or fails with the host's load, for
+either release. On 2026-11-14 a 10-minute and a 60-minute run at the default
+concurrency passed
+([the default turn concurrency](#the-default-turn-concurrency-adr-0140));
+on 2026-11-29, 7 of the 18 runs on two CPUs (the ten above and the eight
+here) missed the p99. Deciding the criterion needs a machine whose CPUs are
+not shared ([#1018](https://github.com/G-man3207/Kronik/issues/1018)).
+
 ## The default turn concurrency (ADR 0140)
 
 [ADR 0140](adr/0140-default-concurrency-follows-the-cpus.md) makes the
