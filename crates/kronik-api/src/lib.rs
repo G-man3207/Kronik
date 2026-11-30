@@ -461,12 +461,14 @@ fn blob_references(t: &pb::TurnRecord) -> Vec<BlobReference> {
 }
 
 fn turn_summary(branch: &str, lsn: u64, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
+    turn_summary_at(&TurnId::new(branch, lsn), t, pii)
+}
+
+/// [`turn_summary`] of a turn on any shard.
+fn turn_summary_at(id: &TurnId, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
+    let lsn = id.lsn;
     TurnSummary {
-        turn_id: TurnId {
-            branch: branch.into(),
-            lsn,
-        }
-        .to_string(),
+        turn_id: id.to_string(),
         lsn,
         logical_time_ms: t.logical_time_ms,
         code_hash: short_hash(&t.code_hash),
@@ -849,6 +851,12 @@ fn connection_ops_json(t: &pb::TurnRecord) -> Vec<serde_json::Value> {
 
 /// The full turn record as JSON.
 fn turn_json(branch: &str, lsn: u64, t: &pb::TurnRecord) -> TurnJson {
+    turn_json_at(&TurnId::new(branch, lsn), t)
+}
+
+/// [`turn_json`] of a turn on any shard.
+fn turn_json_at(id: &TurnId, t: &pb::TurnRecord) -> TurnJson {
+    let lsn = id.lsn;
     use pb::input::Kind;
     let input = match t.input.as_ref().and_then(|i| i.kind.as_ref()) {
         Some(Kind::Http(h)) => {
@@ -899,7 +907,7 @@ fn turn_json(branch: &str, lsn: u64, t: &pb::TurnRecord) -> TurnJson {
     };
     let key = t.causal_key.as_ref();
     TurnJson(serde_json::json!({
-        "turn_id": TurnId { branch: branch.into(), lsn }.to_string(),
+        "turn_id": id.to_string(),
         "lsn": lsn,
         "actor": actor_json(t.actor.as_ref()),
         "code_hash": short_hash(&t.code_hash),
@@ -1677,11 +1685,7 @@ impl Api {
             key: a.key.clone(),
             schema_version: a.schema_version,
             turns: a.turns,
-            last_turn_id: TurnId {
-                branch: self.node.branch().into(),
-                lsn: a.last_lsn,
-            }
-            .to_string(),
+            last_turn_id: self.node.turn_id(a.last_lsn).to_string(),
             sql: a.sql,
         }
     }
@@ -1840,9 +1844,9 @@ impl Api {
                     if let Some(i) = u.input.as_mut() {
                         redact::redact_input(i, self.node.sealer(), true);
                     }
-                    turn_summary(self.node.branch(), c.lsn, &u, pii)
+                    turn_summary_at(&self.node.turn_id(c.lsn), &u, pii)
                 } else {
-                    turn_summary(self.node.branch(), c.lsn, t, pii)
+                    turn_summary_at(&self.node.turn_id(c.lsn), t, pii)
                 };
                 if !pii {
                     s.writes.iter_mut().for_each(|w| w.subject = None);
@@ -2392,13 +2396,7 @@ impl Api {
     fn orphans(&self, q: &Query) -> Result<ApiResponse> {
         let all = matches!(q.get("all"), Some("true" | "1"));
         let branch = self.node.branch().to_owned();
-        let id = |lsn| {
-            TurnId {
-                branch: branch.clone(),
-                lsn,
-            }
-            .to_string()
-        };
+        let id = |lsn| TurnId::on(branch.clone(), self.node.shard(), lsn).to_string();
         let db = self.node.store().db();
         let rows = db.orphans(all).map_err(internal)?;
         let mut orphans = Vec::with_capacity(rows.len());
@@ -2510,7 +2508,7 @@ impl Api {
                 let mut t = t.clone();
                 redact::redact_turn(&mut t, self.node.sealer(), pii);
                 redact_credentials(&mut t, pii);
-                let mut v = turn_json(self.node.branch(), c.lsn, &t);
+                let mut v = turn_json_at(&self.node.turn_id(c.lsn), &t);
                 accept_subprotocol(&mut v.0, &t, pii);
                 if hide {
                     hide_http_identity(&mut v);
@@ -2536,13 +2534,7 @@ impl Api {
             .dead_letters(after, q.limit()?)
             .map_err(internal)?;
         let branch = self.node.branch();
-        let id = |lsn| {
-            TurnId {
-                branch: branch.into(),
-                lsn,
-            }
-            .to_string()
-        };
+        let id = |lsn| TurnId::on(branch, self.node.shard(), lsn).to_string();
         self.ok_scrubbed(DeadLettersResponse {
             dead_letters: rows
                 .iter()
@@ -2679,10 +2671,7 @@ mod tests {
     #[test]
     fn a_reply_with_an_erased_subjects_tombstone_is_subject_erased() {
         let reply = |value| TurnResult {
-            turn_id: TurnId {
-                branch: "main".into(),
-                lsn: 5,
-            },
+            turn_id: TurnId::new("main", 5),
             outcome: pb::Outcome {
                 kind: pb::OutcomeKind::Committed as i32,
                 output: Some(pb::outcome::Output::Reply(pb::Message {
@@ -2722,10 +2711,7 @@ mod tests {
             key_version: 0,
         };
         let turn = |output| TurnResult {
-            turn_id: TurnId {
-                branch: "main".into(),
-                lsn: 7,
-            },
+            turn_id: TurnId::new("main", 7),
             outcome: pb::Outcome {
                 kind: pb::OutcomeKind::Committed as i32,
                 output: Some(output),

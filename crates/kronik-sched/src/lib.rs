@@ -84,6 +84,9 @@ pub const LEGACY_INGRESS_HASH_VERSION: u8 = 3;
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     pub branch: String,
+    /// The cluster shard this node runs (M16): it names its turns
+    /// `<branch>:<shard>:<lsn>` above 0. 0 on a single node.
+    pub shard: u32,
     /// Turns running at once (worker permits). `start_local` sizes the Wasm
     /// instance pool for these and for the node's replays
     /// ([`pool::node_instances`]).
@@ -278,6 +281,7 @@ impl Default for NodeConfig {
     fn default() -> Self {
         NodeConfig {
             branch: "main".into(),
+            shard: 0,
             concurrency: 64,
             ingress_ttl: Duration::from_secs(24 * 3600),
             apply_batch: 512,

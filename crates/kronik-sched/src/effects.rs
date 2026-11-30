@@ -2577,11 +2577,8 @@ impl TurnFx {
             let source = self
                 .qualified_call_source(ordinal, to, message_id, lsn)
                 .await?;
-            let turn_id = TurnId {
-                branch: source.branch.clone(),
-                lsn,
-            }
-            .to_string();
+            let turn_id =
+                TurnId::on(source.branch.clone(), source.shard.unwrap_or(0), lsn).to_string();
             // No version string or current inventory proves the historical
             // publisher's exact normalization scope.
             return Ok((outcome, Some((source, turn_id)), None));
@@ -2616,11 +2613,9 @@ impl TurnFx {
                 let source = self
                     .qualified_call_source(ordinal, to, message_id, result.turn_id.lsn)
                     .await?;
-                let turn_id = TurnId {
-                    branch: source.branch.clone(),
-                    lsn: source.lsn,
-                }
-                .to_string();
+                let turn_id =
+                    TurnId::on(source.branch.clone(), source.shard.unwrap_or(0), source.lsn)
+                        .to_string();
                 Ok((
                     map_call_outcome(result.outcome)?,
                     Some((source, turn_id)),

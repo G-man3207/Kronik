@@ -760,10 +760,7 @@ impl Proposals {
             )
         })?;
         Ok(TurnResult {
-            turn_id: TurnId {
-                branch: id.to_owned(),
-                lsn: turn.lsn,
-            },
+            turn_id: TurnId::new(id.to_owned(), turn.lsn),
             outcome,
             scrubbed_with: None,
         })

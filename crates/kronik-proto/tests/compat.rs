@@ -1242,7 +1242,8 @@ fn malformed_blob_references_are_corrupt() {
 }
 
 /// The records of a replicated log (M16, ADR 0168): `ClusterTerm`, kind 50,
-/// `ClusterConfig`, kind 51, and `ClusterMeta`, kind 52.
+/// `ClusterConfig`, kind 51, `ClusterMeta`, kind 52, and `OutboxDelivered`,
+/// kind 53.
 #[test]
 fn cluster_records_v1() {
     decoded(
@@ -1265,17 +1266,53 @@ fn cluster_records_v1() {
         &Record::ClusterMeta(pb::ClusterMeta {
             change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
                 node: 2,
-                address: "10.0.0.2:7480".into(),
+                address: "192.0.2.2:7480".into(),
                 labels: [("zone".to_owned(), "east".to_owned())].into(),
                 removed: false,
-                gateway: "10.0.0.2:80".into(),
+                gateway: "192.0.2.2:80".into(),
             })),
+        }),
+    );
+    decoded(
+        "cluster-meta-shards-v1",
+        &Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Shards(pb::ClusterShards {
+                count: 256,
+            })),
+        }),
+    );
+    decoded(
+        "cluster-meta-pinned-v1",
+        &Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Pinned(pb::ClusterPinned {
+                actors: vec![pb::ActorRef {
+                    kind: "counter".into(),
+                    key: "a".into(),
+                }],
+            })),
+        }),
+    );
+    decoded(
+        "cluster-meta-barrier-v1",
+        &Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Barrier(pb::ClusterBarrier {
+                source_lsn: 40,
+                lsns: vec![40, 7, 9],
+            })),
+        }),
+    );
+    decoded(
+        "outbox-delivered-v1",
+        &Record::OutboxDelivered(pb::OutboxDelivered {
+            shard: 2,
+            message_ids: vec!["00112233aabbccdd".into()],
         }),
     );
     for (kind, bytes) in [
         (50u8, pb::ClusterTerm::default().encode_to_vec()),
         (51, pb::ClusterConfig::default().encode_to_vec()),
         (52, pb::ClusterMeta::default().encode_to_vec()),
+        (53, pb::OutboxDelivered::default().encode_to_vec()),
     ] {
         assert!(
             Record::decode(kind, &bytes).is_err(),

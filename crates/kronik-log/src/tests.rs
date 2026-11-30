@@ -188,6 +188,10 @@ fn samples() -> Vec<Record> {
                 ..Default::default()
             })),
         }),
+        Record::OutboxDelivered(pb::OutboxDelivered {
+            shard: 3,
+            message_ids: vec!["00112233aabbccdd".into()],
+        }),
     ]
 }
 

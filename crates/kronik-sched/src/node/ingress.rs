@@ -149,10 +149,7 @@ impl Node {
                 let mut outcome = row.outcome;
                 self.unseal_response(&mut outcome);
                 return Ok(Ingress::Done(Box::new(TurnResult {
-                    turn_id: TurnId {
-                        branch: self.cfg.branch.clone(),
-                        lsn: row.lsn,
-                    },
+                    turn_id: self.turn_id(row.lsn),
                     outcome,
                     scrubbed_with: None,
                 })));

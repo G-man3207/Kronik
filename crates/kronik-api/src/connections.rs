@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use kronik_core::error::{ApiError, ErrorCode};
-use kronik_core::ids::{ActorRef, TurnId};
+use kronik_core::ids::ActorRef;
 use kronik_proto::connection as conn;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::connections::LiveStats;
@@ -155,11 +155,7 @@ impl Api {
     }
 
     fn turn_ref(&self, lsn: u64) -> String {
-        TurnId {
-            branch: self.node.branch().into(),
-            lsn,
-        }
-        .to_string()
+        self.node.turn_id(lsn).to_string()
     }
 
     /// `GET /v1/connections`: open connections by default, in id order.

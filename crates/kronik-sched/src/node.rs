@@ -1332,6 +1332,16 @@ impl Node {
         &self.cfg.branch
     }
 
+    /// The cluster shard this node runs; 0 on a single node.
+    pub fn shard(&self) -> u32 {
+        self.cfg.shard
+    }
+
+    /// The id of this node's turn at `lsn`.
+    pub fn turn_id(&self, lsn: Lsn) -> TurnId {
+        TurnId::on(self.cfg.branch.clone(), self.cfg.shard, lsn)
+    }
+
     pub fn store(&self) -> &Arc<Store> {
         &self.store
     }
@@ -2387,7 +2397,7 @@ impl Node {
                     // erasure's tombstone, as in a live answer.
                     self.unseal_response(&mut outcome);
                     return Ok(Some(TurnResult {
-                        turn_id: TurnId { branch, lsn },
+                        turn_id: TurnId::on(branch, self.cfg.shard, lsn),
                         outcome,
                         scrubbed_with: None,
                     }));
@@ -2401,7 +2411,7 @@ impl Node {
                     return Err(internal(format!(
                         "message {} was already delivered in turn {}",
                         m.message_id,
-                        TurnId { branch, lsn }
+                        TurnId::on(branch, self.cfg.shard, lsn)
                     )));
                 }
                 // The switch of a rollback via replay drops the held resends
@@ -3104,10 +3114,7 @@ impl Node {
             self.wheel_notify.notify_one();
         }
         Ok(TurnResult {
-            turn_id: TurnId {
-                branch: self.cfg.branch.clone(),
-                lsn,
-            },
+            turn_id: self.turn_id(lsn),
             outcome,
             scrubbed_with,
         })
@@ -3539,10 +3546,7 @@ impl Node {
             Self::observe_turn(&actor.kind, Some(&outcome));
         }
         Ok(TurnResult {
-            turn_id: TurnId {
-                branch: self.cfg.branch.clone(),
-                lsn,
-            },
+            turn_id: self.turn_id(lsn),
             outcome,
             scrubbed_with: None,
         })
@@ -4165,10 +4169,7 @@ impl Node {
     ) -> Result<Option<TurnResult>, ApiError> {
         authority.check()?;
         self.check_running()?;
-        let id = TurnId {
-            branch: self.cfg.branch.clone(),
-            lsn,
-        };
+        let id = self.turn_id(lsn);
         let dl = self
             .store
             .db()
@@ -4183,13 +4184,7 @@ impl Node {
         if let Some(by) = dl.resent_as {
             return Err(ApiError::new(
                 ErrorCode::DeadLetterAlreadyResent,
-                format!(
-                    "dead letter {id} was resent as {}",
-                    TurnId {
-                        branch: self.cfg.branch.clone(),
-                        lsn: by
-                    }
-                ),
+                format!("dead letter {id} was resent as {}", self.turn_id(by)),
             ));
         }
         // M24 §4.9: a failed frame or close turn runs again as a new root
@@ -4331,11 +4326,7 @@ impl Node {
                 timer_id: id,
                 msg: Some(row.msg),
                 due_ms,
-                scheduled_by: TurnId {
-                    branch: self.cfg.branch.clone(),
-                    lsn: row.lsn,
-                }
-                .to_string(),
+                scheduled_by: self.turn_id(row.lsn).to_string(),
             })),
         };
         self.enqueue(

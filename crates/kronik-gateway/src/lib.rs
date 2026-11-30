@@ -1941,10 +1941,7 @@ mod tests {
     fn only_statuses_200_to_599_reach_the_client() {
         let answered = |status: u32| {
             turn_response(&TurnResult {
-                turn_id: kronik_core::ids::TurnId {
-                    branch: "main".into(),
-                    lsn: 7,
-                },
+                turn_id: kronik_core::ids::TurnId::new("main", 7),
                 outcome: pb::Outcome {
                     kind: pb::OutcomeKind::Committed as i32,
                     output: Some(pb::outcome::Output::Http(pb::HttpResponse {
@@ -2000,10 +1997,7 @@ mod tests {
         };
         let answered = |headers: Vec<pb::Header>, body| {
             turn_response(&TurnResult {
-                turn_id: kronik_core::ids::TurnId {
-                    branch: "main".into(),
-                    lsn: 9,
-                },
+                turn_id: kronik_core::ids::TurnId::new("main", 9),
                 outcome: pb::Outcome {
                     kind: pb::OutcomeKind::Committed as i32,
                     output: Some(pb::outcome::Output::Http(pb::HttpResponse {

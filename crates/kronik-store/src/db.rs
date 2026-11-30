@@ -943,6 +943,14 @@ impl StateDb {
                 | Record::ClusterTerm(_)
                 | Record::ClusterConfig(_)
                 | Record::ClusterMeta(_) => {}
+                // A leader of another shard took these messages (M16): their
+                // rows leave this shard's mailbox, as a delivery here does.
+                Record::OutboxDelivered(o) => {
+                    let mut del = tx.prepare_cached("DELETE FROM mailbox WHERE message_id = ?1")?;
+                    for id in &o.message_ids {
+                        del.execute(params![id])?;
+                    }
+                }
                 // A rebased turn changes nothing until its switch (ADR 0017),
                 // which `Store::apply_with` applies with its shadow.
                 Record::StateRebase(r) => {
@@ -2519,10 +2527,11 @@ fn apply_failed_turn(
                 e.callee_source
                     .as_ref()
                     .map(|source| {
-                        kronik_core::ids::TurnId {
-                            branch: source.branch.clone(),
-                            lsn: source.lsn,
-                        }
+                        kronik_core::ids::TurnId::on(
+                            source.branch.clone(),
+                            source.shard.unwrap_or(0),
+                            source.lsn,
+                        )
                         .to_string()
                     })
                     .unwrap_or_default()

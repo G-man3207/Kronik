@@ -842,7 +842,8 @@ fn projected_lines(
         // Consensus bookkeeping (M16): no operator action of its own.
         | Record::ClusterTerm(_)
         | Record::ClusterConfig(_)
-        | Record::ClusterMeta(_) => {}
+        | Record::ClusterMeta(_)
+        | Record::OutboxDelivered(_) => {}
     }
     if out.is_empty() {
         return Ok(out);

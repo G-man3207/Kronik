@@ -5,6 +5,8 @@ syntax = "proto3";
 
 package kronik.log.v1;
 
+import "kronik/log/v1/common.proto";
+
 // The first entry of a leader's term in a replicated log. Committing it
 // commits every entry before it (Raft §5.4.2); its LSN starts the term.
 message ClusterTerm {
@@ -37,9 +39,42 @@ message ClusterMember {
   string gateway = 5;
 }
 
-// A change to the metadata group's state.
+// A change to the metadata group's state. The metadata group is shard 0's
+// group (docs/design/m16-cluster.md §8).
 message ClusterMeta {
   oneof change {
     ClusterMember member = 1;
+    ClusterShards shards = 2;
+    ClusterPinned pinned = 3;
+    ClusterBarrier barrier = 4;
   }
+}
+
+// The shard map: the number of shards, fixed when the cluster is made.
+message ClusterShards {
+  uint32 count = 1;
+}
+
+// Actors that stay on shard 0 whatever their hash: those a single node had
+// when it became the cluster's first member. Their state and history are in
+// shard 0. The list may span several records.
+message ClusterPinned {
+  repeated ActorRef actors = 1;
+}
+
+// A configuration epoch's barrier: the configuration record at `source_lsn`
+// of shard 0 and the LSN of its copy on each shard (index: shard; shard 0's
+// is `source_lsn`). No shard starts a turn between its copy and reading
+// this record committed.
+message ClusterBarrier {
+  uint64 source_lsn = 1;
+  repeated uint64 lsns = 2;
+}
+
+// Messages from this shard's actors that a leader of another shard has
+// taken: their mailbox rows go. Kind 53.
+message OutboxDelivered {
+  // The recipient's shard.
+  uint32 shard = 1;
+  repeated string message_ids = 2;
 }

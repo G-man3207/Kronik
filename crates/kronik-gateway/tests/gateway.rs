@@ -696,7 +696,7 @@ impl PreviewRouter for CookiePreview {
         };
         Box::pin(async move {
             Ok(TurnResult {
-                turn_id: TurnId { branch: id, lsn: 1 },
+                turn_id: TurnId::new(id, 1),
                 outcome: pb::Outcome {
                     kind: pb::OutcomeKind::Committed as i32,
                     output: Some(pb::outcome::Output::Http(pb::HttpResponse {
