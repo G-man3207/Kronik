@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bounded real M10 fixture for the repository's propose/verify/promote jobs.
 
-The two prebuilt guests and historical daemon are pinned; no builds, public
+The two prebuilt guests and the v0.6.0 daemon are pinned; no builds, public
 listener, production credentials or GitHub approval simulation occur here.
 Run `smoke` for the local TLS/persistence/scoped-credential acceptance.
 """
@@ -27,7 +27,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY = "G-man3207/Kronik"
-BINARY_SHA256 = "1681833ad84da60622a6c196b8084bbe52a2deb8f6860a26c81dc9ea4f4a3947"
+BINARY_SHA256 = "ae42c5abb7fd885b7fc202662b8d3a0c146261b8f01a4adad5efc49cefb4faab"
 COMPONENTS = {
     "counter.wasm": "747c8630dfe34766b8b29f81787145b0c5061acef875be5c2c04c8da4ea70fb5",
     "counter-step2.wasm": "ea98978176bc2a2304cac9cd85f6e40636a9ed43980f722607403f6a4f30a8df",
@@ -130,7 +130,7 @@ def response(root, key):
 def begin(selected, restored=None, parent=None):
     binary = Path(os.environ.get("KRONIK_BIN") or shutil.which("kronik") or "").resolve()
     if not binary.is_file() or digest(binary) != BINARY_SHA256:
-        raise ValueError("KRONIK_BIN/PATH must select the pinned historical v0.3.0 binary")
+        raise ValueError("KRONIK_BIN/PATH must select the pinned v0.6.0 binary")
     for name, expected in COMPONENTS.items():
         if digest(ROOT / "tests/guests" / name) != expected:
             raise ValueError("a pinned component fixture changed")

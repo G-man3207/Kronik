@@ -13,8 +13,11 @@ on:
 permissions:
   contents: read
 
+# The signed release the proof installs and the action commit it runs move
+# together, with BINARY_SHA256 in scripts/e2e-github-flow.py (#886).
 env:
-  KRONIK_BUNDLE: https://github.com/G-man3207/Kronik/releases/download/v0.3.0
+  KRONIK_BUNDLE: https://github.com/G-man3207/Kronik/releases/download/v0.6.0
+  KRONIK_VERSION: 0.6.0
 
 jobs:
   propose:
@@ -32,15 +35,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: G-man3207/Kronik/action@090c49ec8f8e663c44bbace1bedc7f0f67b5aa3b
+      - uses: G-man3207/Kronik/action@b781d03caf46cb573cb01e5004b6ee3eaacbde84
         with:
           command: install
           base-url: ${{ env.KRONIK_BUNDLE }}
+          version: ${{ env.KRONIK_VERSION }}
       - name: Start the real private TLS fixture
         id: fixture
         run: python3 scripts/e2e-github-flow.py start
       - name: Propose the pull request's selected component
-        uses: G-man3207/Kronik/action@090c49ec8f8e663c44bbace1bedc7f0f67b5aa3b
+        uses: G-man3207/Kronik/action@b781d03caf46cb573cb01e5004b6ee3eaacbde84
         with:
           command: propose
           components: ${{ steps.fixture.outputs.component }}
@@ -65,16 +69,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: G-man3207/Kronik/action@090c49ec8f8e663c44bbace1bedc7f0f67b5aa3b
+      - uses: G-man3207/Kronik/action@b781d03caf46cb573cb01e5004b6ee3eaacbde84
         with:
           command: install
           base-url: ${{ env.KRONIK_BUNDLE }}
+          version: ${{ env.KRONIK_VERSION }}
       - name: Start the real private TLS fixture
         id: fixture
         run: python3 scripts/e2e-github-flow.py start
       - name: Propose main's component
         id: propose
-        uses: G-man3207/Kronik/action@090c49ec8f8e663c44bbace1bedc7f0f67b5aa3b
+        uses: G-man3207/Kronik/action@b781d03caf46cb573cb01e5004b6ee3eaacbde84
         with:
           command: propose
           components: ${{ steps.fixture.outputs.component }}
@@ -114,10 +119,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - uses: G-man3207/Kronik/action@090c49ec8f8e663c44bbace1bedc7f0f67b5aa3b
+      - uses: G-man3207/Kronik/action@b781d03caf46cb573cb01e5004b6ee3eaacbde84
         with:
           command: install
           base-url: ${{ env.KRONIK_BUNDLE }}
+          version: ${{ env.KRONIK_VERSION }}
       - name: Download only this run and attempt's exact proposal
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,7 +146,7 @@ jobs:
           previous=$(git rev-parse HEAD^)
           python3 scripts/e2e-github-flow.py reject-stale --proposal "$PROPOSAL" --previous-sha "$previous"
       - name: Promote the exact proposal after the actual human environment approval
-        uses: G-man3207/Kronik/action@090c49ec8f8e663c44bbace1bedc7f0f67b5aa3b
+        uses: G-man3207/Kronik/action@b781d03caf46cb573cb01e5004b6ee3eaacbde84
         with:
           command: promote
           proposal: ${{ needs.verify.outputs.proposal-id }}

@@ -41,9 +41,8 @@ does not itself start a proof run.
 Each job allocates a bounded, non-root daemon in an owned internal Docker
 network, with no published host port or external route. The runner reaches
 its private bridge address using a freshly issued certificate for that exact
-address; wrong/missing trust and missing/wrong tokens fail. The public v0.3.0
-binary is hash-pinned and remains the historical Wasmtime 50.0.0 binary,
-not an engine security update. No Rust/guest build is added.
+address; wrong/missing trust and missing/wrong tokens fail. The signed
+v0.6.0 binary (Wasmtime 50.0.3) is hash-pinned. No Rust/guest build is added.
 
 `verify` stops the real daemon cleanly and uploads only the synthetic state,
 code, proposal/diff and correlation metadata. Plaintext bearer/bootstrap/master
@@ -150,14 +149,11 @@ In the repository's settings:
 The promote token lives only in the environment. So a job reaches it only
 after a reviewer approves, and only on main.
 
-This workflow retains its published Action pin and the original, available
-`v0.3.0` raw-binary distribution. The current checkout's archive installer
-instead needs `kronik-<arch>-unknown-linux-musl.tar.gz` and its `.sha256`
-sidecar, including the real license/notice files. Both supplemental archives
-are now public at the same `v0.3.0` release URL; no historical assets or Action
-pins were replaced. They retain the exact Wasmtime 50.0.0 binaries, not the
-current source's 50.0.1 security patch. See the
-[installation guide](https://github.com/G-man3207/Kronik/wiki/Installing) before changing the pin.
+The workflow installs the signed `v0.6.0` release with the action: it
+verifies the archive's attestation before it installs. The release URL and
+version (`KRONIK_BUNDLE`, `KRONIK_VERSION`), the action commit and
+`BINARY_SHA256` in `scripts/e2e-github-flow.py` move together. See the
+[installation guide](https://github.com/G-man3207/Kronik/wiki/Installing) before changing them.
 
 ## 4. A change, end to end
 
