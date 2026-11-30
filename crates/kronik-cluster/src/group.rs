@@ -1,0 +1,828 @@
+//! One replica of a Raft group: the core, its `raft.state`, its log and the
+//! messages it sends (docs/design/m16-cluster.md §2–§4). One task drives it;
+//! everything else talks to it through [`Group`].
+//!
+//! The log has one writer at a time. A follower, and a leader before its
+//! node starts, writes through its [`Replica`]. Once a leader's node runs,
+//! the node's log writer owns the files: it reserves each batch here
+//! ([`Group::reserve`]) and learns the commit index from the channel it
+//! attached ([`Group::attach_writer`]). A leader that loses its leadership
+//! while a writer is attached cannot give the files back; the group then
+//! stops and its member exits (ADR 0169).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::{Bytes, BytesMut};
+use kronik_core::env::{BoxFuture, Env};
+use kronik_core::ids::Lsn;
+use kronik_log::{EnvelopeReader, LogConfig, Replica, split_envelopes};
+use kronik_proto::Record;
+use kronik_proto::log::v1 as pb;
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::raft::{
+    self, Envelope, Index, Membership, Msg, NodeId, PeerStatus, Persistent, Raft, Role, Step,
+};
+use crate::wire::{self, GroupId};
+
+/// Where a group's messages go: the member's transport.
+pub trait Outbox: Send + Sync + 'static {
+    fn send(&self, group: GroupId, env: Envelope, entries: Bytes);
+}
+
+/// Appends a record through the node whose writer owns a leader's log.
+pub type AppendFn = Arc<dyn Fn(Record) -> BoxFuture<'static, Result<Lsn, String>> + Send + Sync>;
+
+/// The largest append message, in bytes of entries; one entry always goes.
+const MAX_MESSAGE_BYTES: usize = 8 << 20;
+/// Recent entries kept for followers, in bytes.
+const CACHE_BYTES: usize = 64 << 20;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupStatus {
+    pub term: u64,
+    pub role: Option<Role>,
+    pub leader: Option<NodeId>,
+    pub commit: Index,
+    pub last: Index,
+    pub persisted: Index,
+    pub membership: Membership,
+    pub peers: Vec<PeerStatus>,
+    /// A leader whose first entry of its term committed.
+    pub ready: bool,
+    /// A node's writer owns the log.
+    pub writer: bool,
+    /// Why the group stopped, if it did.
+    pub fatal: Option<String>,
+}
+
+pub struct GroupConfig {
+    pub id: GroupId,
+    pub log: LogConfig,
+    pub state: PathBuf,
+    pub raft: raft::Config,
+    /// Entries known to be committed, such as the applied index.
+    pub committed: Index,
+    /// Hand committed records to [`Group::next_committed`] (the metadata
+    /// group's state machine).
+    pub deliver_committed: bool,
+}
+
+enum Input {
+    Tick,
+    Message(Box<Envelope>, Bytes),
+    Reserve {
+        first: Lsn,
+        count: u64,
+        entries: Bytes,
+        done: oneshot::Sender<Result<(), String>>,
+    },
+    Persisted(Lsn),
+    Propose {
+        record: Box<Record>,
+        done: oneshot::Sender<Result<Lsn, String>>,
+    },
+    Membership {
+        next: Membership,
+        done: oneshot::Sender<Result<Lsn, String>>,
+    },
+    Transfer(NodeId),
+    AttachWriter {
+        commits: mpsc::UnboundedSender<Result<Lsn, String>>,
+        append: AppendFn,
+        done: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+struct Shared {
+    status: Mutex<GroupStatus>,
+    changed: Notify,
+    commit: AtomicU64,
+    /// Committed records not yet taken by [`Group::next_committed`].
+    committed: Mutex<std::collections::VecDeque<(Lsn, Record)>>,
+}
+
+/// The handle to a group's task. Cheap to clone.
+#[derive(Clone)]
+pub struct Group {
+    pub id: GroupId,
+    tx: mpsc::UnboundedSender<Input>,
+    shared: Arc<Shared>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Group {
+    /// Opens the group's log and state and starts its task. A missing
+    /// `raft.state` is a replica that has never been told its group: it
+    /// waits for a leader to send it one.
+    pub async fn open(
+        env: &Env,
+        cfg: GroupConfig,
+        outbox: Arc<dyn Outbox>,
+    ) -> Result<Group, String> {
+        let saved = wire::load_state(env, &cfg.state).await?.unwrap_or_default();
+        let (replica, opened) = Replica::open(env, cfg.log.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let last = opened.next_lsn.saturating_sub(1);
+        let mut p = saved;
+        if p.base.0 == 0 && opened.first_lsn > 1 {
+            // A single node's compacted log: what retention removed is
+            // committed history of term 0.
+            p.base = (opened.first_lsn - 1, 0);
+        }
+        let raft = Raft::new(cfg.raft.clone(), p, last, cfg.committed);
+        let shared = Arc::new(Shared {
+            status: Mutex::new(GroupStatus::default()),
+            changed: Notify::new(),
+            commit: AtomicU64::new(raft.commit()),
+            committed: Mutex::new(Default::default()),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let driver = Driver {
+            env: env.clone(),
+            id: cfg.id,
+            state_path: cfg.state,
+            reader: EnvelopeReader::new(env.clone(), cfg.log.dir.clone()),
+            raft,
+            replica: Some(replica),
+            writer: None,
+            outbox,
+            cache: Cache::default(),
+            shared: shared.clone(),
+            published: 0,
+            applied: if cfg.deliver_committed { 0 } else { Lsn::MAX },
+            pending: Vec::new(),
+            was_leader: false,
+        };
+        env.spawn("raft-group", Box::pin(driver.run(rx)));
+        Ok(Group {
+            id: cfg.id,
+            tx,
+            shared,
+        })
+    }
+
+    fn send(&self, input: Input) {
+        let _ = self.tx.send(input);
+    }
+
+    pub fn tick(&self) {
+        self.send(Input::Tick);
+    }
+
+    pub fn deliver(&self, env: Envelope, entries: Bytes) {
+        self.send(Input::Message(Box::new(env), entries));
+    }
+
+    pub fn status(&self) -> GroupStatus {
+        lock(&self.shared.status).clone()
+    }
+
+    pub fn commit(&self) -> Lsn {
+        self.shared.commit.load(Ordering::Acquire)
+    }
+
+    /// Waits until `f` holds for the status, re-checking on every change.
+    pub async fn wait_for(&self, f: impl Fn(&GroupStatus) -> bool) -> GroupStatus {
+        loop {
+            let notified = self.shared.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let status = self.status();
+            if f(&status) {
+                return status;
+            }
+            notified.await;
+        }
+    }
+
+    /// The next committed record, for a group that delivers them.
+    pub async fn next_committed(&self) -> (Lsn, Record) {
+        loop {
+            let notified = self.shared.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(c) = lock(&self.shared.committed).pop_front() {
+                return c;
+            }
+            notified.await;
+        }
+    }
+
+    /// Appends `record` as this leader's, through the group's own log
+    /// (the metadata group, or a shard before its node starts); resolves
+    /// with its LSN once it commits.
+    pub async fn propose(&self, record: Record) -> Result<Lsn, String> {
+        let (done, rx) = oneshot::channel();
+        self.send(Input::Propose {
+            record: Box::new(record),
+            done,
+        });
+        rx.await.map_err(|_| "the group stopped".to_owned())?
+    }
+
+    /// Changes the group's voters (by at most one) and learners; resolves
+    /// once the change commits.
+    pub async fn change_membership(&self, next: Membership) -> Result<Lsn, String> {
+        let (done, rx) = oneshot::channel();
+        self.send(Input::Membership { next, done });
+        rx.await.map_err(|_| "the group stopped".to_owned())?
+    }
+
+    pub fn transfer_leadership(&self, to: NodeId) {
+        self.send(Input::Transfer(to));
+    }
+
+    /// Hands the log to a node's writer: this leader's first entry has
+    /// committed, so everything in the log has. Returns the replication the
+    /// writer is opened with.
+    pub async fn attach_writer(&self, append: AppendFn) -> Result<kronik_log::Replicated, String> {
+        let (commits, commits_rx) = mpsc::unbounded_channel();
+        let (done, rx) = oneshot::channel();
+        self.send(Input::AttachWriter {
+            commits,
+            append,
+            done,
+        });
+        rx.await.map_err(|_| "the group stopped".to_owned())??;
+        Ok(kronik_log::Replicated::new(
+            Arc::new(Hook {
+                group: self.clone(),
+            }),
+            commits_rx,
+        ))
+    }
+}
+
+/// The node writer's side of [`Group::attach_writer`].
+struct Hook {
+    group: Group,
+}
+
+impl kronik_log::Replication for Hook {
+    fn reserve(
+        &self,
+        first: Lsn,
+        count: u64,
+        entries: Bytes,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let (done, rx) = oneshot::channel();
+        self.group.send(Input::Reserve {
+            first,
+            count,
+            entries,
+            done,
+        });
+        Box::pin(async move { rx.await.map_err(|_| "the group stopped".to_owned())? })
+    }
+
+    fn persisted(&self, last: Lsn) {
+        self.group.send(Input::Persisted(last));
+    }
+}
+
+/// Recent envelopes by LSN, so that followers are served from memory.
+#[derive(Default)]
+struct Cache {
+    entries: BTreeMap<Lsn, Bytes>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn insert(&mut self, lsn: Lsn, bytes: Bytes) {
+        self.bytes += bytes.len();
+        if let Some(old) = self.entries.insert(lsn, bytes) {
+            self.bytes -= old.len();
+        }
+        while self.bytes > CACHE_BYTES {
+            let Some((_, b)) = self.entries.pop_first() else {
+                break;
+            };
+            self.bytes -= b.len();
+        }
+    }
+
+    fn cut(&mut self, from: Lsn) {
+        for (_, b) in self.entries.split_off(&from) {
+            self.bytes -= b.len();
+        }
+    }
+}
+
+struct Driver {
+    env: Env,
+    id: GroupId,
+    state_path: PathBuf,
+    reader: EnvelopeReader,
+    raft: Raft,
+    replica: Option<Replica>,
+    writer: Option<(mpsc::UnboundedSender<Result<Lsn, String>>, AppendFn)>,
+    outbox: Arc<dyn Outbox>,
+    cache: Cache,
+    shared: Arc<Shared>,
+    published: Lsn,
+    /// The last record handed to `next_committed`; `Lsn::MAX` when the
+    /// group does not deliver them.
+    applied: Lsn,
+    /// Proposals waiting for their commit.
+    pending: Vec<(Lsn, oneshot::Sender<Result<Lsn, String>>)>,
+    was_leader: bool,
+}
+
+impl Driver {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Input>) {
+        while let Some(input) = rx.recv().await {
+            let result = match self.handle(input).await {
+                Ok(()) => self.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                tracing::error!(group = self.id, error = %e, "raft group stopped");
+                if let Some((commits, _)) = &self.writer {
+                    let _ = commits.send(Err(e.clone()));
+                }
+                for (_, done) in self.pending.drain(..) {
+                    let _ = done.send(Err(e.clone()));
+                }
+                let mut status = self.status();
+                status.fatal = Some(e);
+                *lock(&self.shared.status) = status;
+                self.shared.changed.notify_waiters();
+                return;
+            }
+        }
+    }
+
+    async fn handle(&mut self, input: Input) -> Result<(), String> {
+        match input {
+            Input::Tick => self.raft.tick(),
+            Input::Message(env, entries) => {
+                let env = *env;
+                let first = match &env.msg {
+                    Msg::Append {
+                        prev_index, terms, ..
+                    } => {
+                        let n = kronik_log::envelopes_valid(prev_index + 1, &entries)
+                            .map_err(|e| e.to_string());
+                        if n != Ok(terms.len() as u64) {
+                            tracing::warn!(
+                                group = self.id,
+                                from = env.from,
+                                "dropped a malformed append"
+                            );
+                            return Ok(());
+                        }
+                        prev_index + 1
+                    }
+                    _ => 0,
+                };
+                let step = self.raft.step(env).map_err(|e| e.to_string())?;
+                if let Step::Write {
+                    truncate,
+                    entries: range,
+                } = step
+                {
+                    self.write(truncate, range, first, entries).await?;
+                }
+            }
+            Input::Reserve {
+                first,
+                count,
+                entries,
+                done,
+            } => {
+                let result = self.reserve(first, count, entries).await;
+                let failed = result.as_ref().err().cloned();
+                let _ = done.send(result);
+                if let Some(e) = failed {
+                    // The writer stops; this log's writer is gone.
+                    return Err(format!("a node's append was refused: {e}"));
+                }
+            }
+            Input::Persisted(lsn) => self.raft.local_persisted(lsn),
+            Input::Propose { record, done } => match self.append_own(*record).await {
+                Ok(lsn) => self.pending.push((lsn, done)),
+                Err(e) => {
+                    let _ = done.send(Err(e));
+                }
+            },
+            Input::Membership { next, done } => {
+                if let Err(e) = self.raft.check_config(&next) {
+                    let _ = done.send(Err(e.to_string()));
+                    return Ok(());
+                }
+                let record = Record::ClusterConfig(pb::ClusterConfig {
+                    voters: next.voters.iter().copied().collect(),
+                    learners: next.learners.iter().copied().collect(),
+                });
+                match &self.writer {
+                    // The node's writer appends it; its reserve proposes it.
+                    Some((_, append)) => {
+                        let append = append.clone();
+                        self.env.spawn(
+                            "raft-membership",
+                            Box::pin(async move {
+                                let _ = done.send(append(record).await);
+                            }),
+                        );
+                    }
+                    None => match self.append_own(record).await {
+                        Ok(lsn) => self.pending.push((lsn, done)),
+                        Err(e) => {
+                            let _ = done.send(Err(e));
+                        }
+                    },
+                }
+            }
+            Input::Transfer(to) => {
+                if let Err(e) = self.raft.transfer_leadership(to) {
+                    tracing::warn!(group = self.id, error = %e, "leadership transfer refused");
+                }
+            }
+            Input::AttachWriter {
+                commits,
+                append,
+                done,
+            } => {
+                if !self.raft.leader_ready() || self.replica.is_none() {
+                    let _ = done.send(Err("not a ready leader".into()));
+                    return Ok(());
+                }
+                let last = self.raft.last_index();
+                if self.raft.commit() != last {
+                    let _ = done.send(Err("the log holds uncommitted entries".into()));
+                    return Ok(());
+                }
+                self.replica = None;
+                let _ = commits.send(Ok(last));
+                self.writer = Some((commits, append));
+                let _ = done.send(Ok(()));
+            }
+        }
+        Ok(())
+    }
+
+    /// A node writer's batch: reserve it in the core, entry runs and
+    /// configurations alike, and persist the state before it is written.
+    async fn reserve(&mut self, first: Lsn, count: u64, entries: Bytes) -> Result<(), String> {
+        if self.writer.is_none() {
+            return Err("no writer is attached".into());
+        }
+        let parts = split_envelopes(first, &entries).map_err(|e| e.to_string())?;
+        if parts.len() as u64 != count {
+            return Err(format!(
+                "{count} entries announced, {} encoded",
+                parts.len()
+            ));
+        }
+        let check = |at: Index, want: Lsn| -> Result<(), String> {
+            if at == want {
+                Ok(())
+            } else {
+                Err(format!("the log writes at {want}, the group reserved {at}"))
+            }
+        };
+        let mut run = 0u64;
+        let mut run_start = first;
+        for (lsn, bytes) in &parts {
+            match config_of(bytes)? {
+                None => {
+                    if run == 0 {
+                        run_start = *lsn;
+                    }
+                    run += 1;
+                }
+                Some(next) => {
+                    if run > 0 {
+                        check(
+                            self.raft.propose(run).map_err(|e| e.to_string())?,
+                            run_start,
+                        )?;
+                        run = 0;
+                    }
+                    check(
+                        self.raft.propose_config(next).map_err(|e| e.to_string())?,
+                        *lsn,
+                    )?;
+                }
+            }
+        }
+        if run > 0 {
+            check(
+                self.raft.propose(run).map_err(|e| e.to_string())?,
+                run_start,
+            )?;
+        }
+        for (lsn, bytes) in parts {
+            self.cache.insert(lsn, bytes);
+        }
+        self.persist().await
+    }
+
+    /// Appends a record of this leader's own through its replica.
+    async fn append_own(&mut self, record: Record) -> Result<Lsn, String> {
+        if self.replica.is_none() {
+            return Err("a node's writer owns this log".into());
+        }
+        let at = match &record {
+            Record::ClusterConfig(c) => self.raft.propose_config(Membership {
+                voters: c.voters.iter().copied().collect(),
+                learners: c.learners.iter().copied().collect(),
+            }),
+            _ => self.raft.propose(1),
+        }
+        .map_err(|e| e.to_string())?;
+        self.persist().await?;
+        let replica = self
+            .replica
+            .as_mut()
+            .ok_or_else(|| "a node's writer owns this log".to_owned())?;
+        let (lsn, bytes) = replica
+            .append_record(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        if lsn != at {
+            return Err(format!(
+                "STORAGE_CORRUPT: the log wrote {lsn}, the group reserved {at}"
+            ));
+        }
+        self.cache.insert(lsn, bytes);
+        self.raft.local_persisted(lsn);
+        Ok(lsn)
+    }
+
+    /// A follower's write: truncate, persist the state, append.
+    async fn write(
+        &mut self,
+        truncate: Option<Index>,
+        range: Option<(Index, Index)>,
+        first: Lsn,
+        entries: Bytes,
+    ) -> Result<(), String> {
+        let Some(replica) = self.replica.as_mut() else {
+            return Err(
+                "a newer leader's entries arrived while this node's writer owns the log".into(),
+            );
+        };
+        if let Some(t) = truncate {
+            replica.truncate(t).await.map_err(|e| e.to_string())?;
+            self.cache.cut(t);
+        }
+        self.persist().await?;
+        if let Some((lo, hi)) = range {
+            let parts = split_envelopes(first, &entries).map_err(|e| e.to_string())?;
+            let skip = (lo - first) as usize;
+            let mut buf = BytesMut::new();
+            for (_, b) in parts.iter().skip(skip) {
+                buf.extend_from_slice(b);
+            }
+            let replica = self
+                .replica
+                .as_mut()
+                .ok_or_else(|| "the replica is gone".to_owned())?;
+            let last = replica
+                .append(lo, buf.freeze())
+                .await
+                .map_err(|e| e.to_string())?;
+            if last != hi {
+                return Err(format!(
+                    "STORAGE_CORRUPT: wrote through {last}, expected {hi}"
+                ));
+            }
+            for (lsn, b) in parts.into_iter().skip(skip) {
+                self.cache.insert(lsn, b);
+            }
+            self.raft.local_persisted(hi);
+        }
+        Ok(())
+    }
+
+    async fn persist(&mut self) -> Result<(), String> {
+        if let Some(p) = self.raft.take_persistent() {
+            save(&self.env, &self.state_path, &p).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), String> {
+        self.persist().await?;
+        if let Some(at) = self.raft.take_noop() {
+            let record = Record::ClusterTerm(pb::ClusterTerm {
+                term: self.raft.term(),
+                leader: self.raft.id(),
+                wall_time_ms: self.env.clock.wall_ms(),
+            });
+            let Some(replica) = self.replica.as_mut() else {
+                return Err("leadership changed while a node's writer owns the log".into());
+            };
+            let (lsn, bytes) = replica
+                .append_record(&record)
+                .await
+                .map_err(|e| e.to_string())?;
+            if lsn != at {
+                return Err(format!(
+                    "STORAGE_CORRUPT: term entry at {lsn}, reserved {at}"
+                ));
+            }
+            self.cache.insert(lsn, bytes);
+            self.raft.local_persisted(lsn);
+        }
+        for env in self.raft.take_messages() {
+            self.send(env).await;
+        }
+        let commit = self.raft.commit();
+        if commit > self.published {
+            self.published = commit;
+            self.shared.commit.store(commit, Ordering::Release);
+            if let Some((commits, _)) = &self.writer {
+                let _ = commits.send(Ok(commit));
+            }
+            let mut still = Vec::new();
+            for (lsn, done) in self.pending.drain(..) {
+                if lsn <= commit {
+                    let _ = done.send(Ok(lsn));
+                } else {
+                    still.push((lsn, done));
+                }
+            }
+            self.pending = still;
+            self.deliver_committed(commit).await?;
+        }
+        let leader = self.raft.role() == Role::Leader;
+        if self.was_leader && !leader {
+            for (_, done) in self.pending.drain(..) {
+                let _ = done.send(Err("leadership lost".into()));
+            }
+            if self.writer.is_some() {
+                return Err("leadership lost while this node's writer owned the log".into());
+            }
+        }
+        self.was_leader = leader;
+        let status = self.status();
+        let changed = {
+            let mut s = lock(&self.shared.status);
+            let changed = *s != status;
+            *s = status;
+            changed
+        };
+        if changed {
+            self.shared.changed.notify_waiters();
+        }
+        Ok(())
+    }
+
+    async fn deliver_committed(&mut self, commit: Lsn) -> Result<(), String> {
+        if self.applied == Lsn::MAX {
+            return Ok(());
+        }
+        let mut out = Vec::new();
+        while self.applied < commit {
+            let lsn = self.applied + 1;
+            let Some(bytes) = self.entry(lsn).await? else {
+                return Err(format!("committed entry {lsn} is not in the log"));
+            };
+            let kind = *bytes.get(16).ok_or("short envelope")?;
+            let record = Record::decode(kind, bytes.get(kronik_log::ENVELOPE_LEN..).unwrap_or(&[]))
+                .map_err(|e| format!("STORAGE_CORRUPT: entry {lsn}: {e}"))?;
+            out.push((lsn, record));
+            self.applied = lsn;
+        }
+        if !out.is_empty() {
+            lock(&self.shared.committed).extend(out);
+            self.shared.changed.notify_waiters();
+        }
+        Ok(())
+    }
+
+    async fn entry(&mut self, lsn: Lsn) -> Result<Option<Bytes>, String> {
+        if let Some(b) = self.cache.entries.get(&lsn) {
+            return Ok(Some(b.clone()));
+        }
+        let read = self
+            .reader
+            .read(lsn, lsn, 1)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(read.map(|(b, _)| b))
+    }
+
+    /// Entries `from ..= to`, from memory or disk, up to the message size.
+    async fn entries(&mut self, from: Lsn, to: Lsn) -> Result<Vec<Bytes>, String> {
+        let mut out = Vec::new();
+        let mut size = 0;
+        let mut lsn = from;
+        while lsn <= to {
+            if let Some(b) = self.cache.entries.get(&lsn) {
+                size += b.len();
+                out.push(b.clone());
+                lsn += 1;
+            } else {
+                let Some((bytes, n)) = self
+                    .reader
+                    .read(lsn, to, MAX_MESSAGE_BYTES.saturating_sub(size).max(1))
+                    .await
+                    .map_err(|e| e.to_string())?
+                else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                for (_, b) in split_envelopes(lsn, &bytes).map_err(|e| e.to_string())? {
+                    size += b.len();
+                    out.push(b);
+                }
+                lsn += n;
+            }
+            if size >= MAX_MESSAGE_BYTES {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn send(&mut self, mut env: Envelope) {
+        let mut data = Bytes::new();
+        if let Msg::Append {
+            prev_index,
+            terms,
+            configs,
+            ..
+        } = &mut env.msg
+            && !terms.is_empty()
+        {
+            let from = *prev_index + 1;
+            let to = *prev_index + terms.len() as u64;
+            let parts = match self.entries(from, to).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(group = self.id, error = %e, "reading entries for a follower");
+                    return;
+                }
+            };
+            if parts.is_empty() {
+                return;
+            }
+            // Fewer than the core named: the follower's answer corrects it.
+            terms.truncate(parts.len());
+            let end = *prev_index + parts.len() as u64;
+            configs.retain(|(i, _)| *i <= end);
+            let mut buf = BytesMut::new();
+            for b in parts {
+                buf.extend_from_slice(&b);
+            }
+            data = buf.freeze();
+        }
+        self.outbox.send(self.id, env, data);
+    }
+
+    fn status(&self) -> GroupStatus {
+        GroupStatus {
+            term: self.raft.term(),
+            role: Some(self.raft.role()),
+            leader: self.raft.leader(),
+            commit: self.raft.commit(),
+            last: self.raft.last_index(),
+            persisted: self.raft.persisted(),
+            membership: self.raft.membership(),
+            peers: self.raft.peers(),
+            ready: self.raft.leader_ready(),
+            writer: self.writer.is_some(),
+            fatal: None,
+        }
+    }
+}
+
+fn config_of(envelope: &[u8]) -> Result<Option<Membership>, String> {
+    if envelope.get(16) != Some(&kronik_proto::kind::CLUSTER_CONFIG) {
+        return Ok(None);
+    }
+    let record = Record::decode(
+        kronik_proto::kind::CLUSTER_CONFIG,
+        envelope.get(kronik_log::ENVELOPE_LEN..).unwrap_or(&[]),
+    )
+    .map_err(|e| e.to_string())?;
+    let Record::ClusterConfig(c) = record else {
+        return Ok(None);
+    };
+    Ok(Some(Membership {
+        voters: c.voters.into_iter().collect(),
+        learners: c.learners.into_iter().collect(),
+    }))
+}
+
+async fn save(env: &Env, path: &std::path::Path, p: &Persistent) -> Result<(), String> {
+    wire::save_state(env, path, p)
+        .await
+        .map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests;

@@ -74,7 +74,7 @@ impl Sim {
         let mut nodes = BTreeMap::new();
         for &id in ids {
             let saved = Persistent {
-                configs: vec![(0, voters.clone())],
+                configs: vec![(0, Membership::voters(voters.clone()))],
                 ..Persistent::default()
             };
             let raft = Raft::new(cfg(id, seed), saved.clone(), 0, 0);
@@ -581,9 +581,10 @@ fn membership_changes_one_voter_at_a_time() {
         .get_mut(&leader)
         .and_then(|r| r.raft.as_mut())
         .expect("up");
-    let two: BTreeSet<NodeId> = [1, 2, 4, 5].into();
+    let two = Membership::voters([1, 2, 4, 5]);
     assert_eq!(raft.propose_config(two), Err(RaftError::ConfigTooLarge));
-    raft.propose_config(add.clone()).expect("add 4");
+    raft.propose_config(Membership::voters(add.clone()))
+        .expect("add 4");
     let at = raft.last_index();
     let term = sim.nodes[&leader].raft.as_ref().expect("up").term();
     sim.nodes
@@ -608,7 +609,7 @@ fn membership_changes_one_voter_at_a_time() {
         .get_mut(&leader)
         .and_then(|r| r.raft.as_mut())
         .expect("up");
-    raft.propose_config(without.clone())
+    raft.propose_config(Membership::voters(without.clone()))
         .expect("remove the leader");
     let term = raft.term();
     sim.nodes
@@ -630,7 +631,7 @@ fn history_before_the_cluster_has_term_zero_and_replicates() {
     // A node with five entries of a single-node log becomes a group of one,
     // then of two.
     let mut saved = Persistent {
-        configs: vec![(0, [1].into())],
+        configs: vec![(0, Membership::voters([1]))],
         ..Persistent::default()
     };
     saved.runs.clear();
@@ -666,7 +667,8 @@ fn history_before_the_cluster_has_term_zero_and_replicates() {
     assert_eq!(raft.role(), Role::Leader);
     assert_eq!(raft.term_at(5), Some(0));
     assert_eq!(raft.term_at(6), Some(raft.term()));
-    raft.propose_config([1, 2].into()).expect("add 2");
+    raft.propose_config(Membership::voters([1, 2]))
+        .expect("add 2");
     let term = raft.term();
     sim.nodes.get_mut(&1).expect("node 1").log.push((term, 0));
     sim.drive(1, Step::None, &[], 0);
@@ -680,4 +682,87 @@ fn history_before_the_cluster_has_term_zero_and_replicates() {
         b[..5],
         (1..=5).map(|p| (0, 1000 + p)).collect::<Vec<_>>()[..]
     );
+}
+
+#[test]
+fn a_learner_catches_up_without_counting_and_is_promoted() {
+    let mut sim = Sim::new(29, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    sim.proposing = false;
+    let empty = |id| Replica {
+        raft: Some(Raft::new(cfg(id, 29), Persistent::default(), 0, 0)),
+        seed: 29,
+        saved: Persistent::default(),
+        log: Vec::new(),
+        durable: 0,
+        commit_seen: 0,
+    };
+    sim.nodes.insert(4, empty(4));
+    for _ in 0..100 {
+        sim.step();
+    }
+    let leader = sim.leader().expect("a leader");
+    let with_learner = Membership {
+        voters: [1, 2, 3].into(),
+        learners: [4].into(),
+    };
+    let raft = sim
+        .nodes
+        .get_mut(&leader)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up");
+    let both = Membership {
+        voters: [1, 2, 3].into(),
+        learners: [3].into(),
+    };
+    assert_eq!(raft.propose_config(both), Err(RaftError::ConfigTooLarge));
+    raft.propose_config(with_learner.clone())
+        .expect("add learner 4");
+    let term = raft.term();
+    sim.nodes
+        .get_mut(&leader)
+        .expect("leader")
+        .log
+        .push((term, 0));
+    sim.drive(leader, Step::None, &[], 0);
+    // The learner is down: the voters still commit without it.
+    sim.crash(4);
+    sim.proposing = true;
+    for _ in 0..100 {
+        sim.step();
+    }
+    sim.proposing = false;
+    let raft = sim.nodes[&leader].raft.as_ref().expect("up");
+    assert!(raft.commit() > 0 && raft.membership() == with_learner);
+    // It catches up when it comes back, and never campaigns as a learner.
+    sim.restart(4);
+    for _ in 0..200 {
+        sim.step();
+    }
+    let commit = sim.nodes[&leader].raft.as_ref().expect("up").commit();
+    let l = sim.nodes[&4].raft.as_ref().expect("up");
+    assert_eq!(l.commit(), commit);
+    assert_eq!(l.role(), Role::Follower);
+    // Promotion is a one-voter change.
+    let leader = sim.leader().expect("a leader");
+    let raft = sim
+        .nodes
+        .get_mut(&leader)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up");
+    raft.propose_config(Membership::voters([1, 2, 3, 4]))
+        .expect("promote 4");
+    let term = raft.term();
+    sim.nodes
+        .get_mut(&leader)
+        .expect("leader")
+        .log
+        .push((term, 0));
+    sim.drive(leader, Step::None, &[], 0);
+    for _ in 0..100 {
+        sim.step();
+    }
+    for r in sim.nodes.values() {
+        assert_eq!(r.raft.as_ref().expect("up").voters(), [1, 2, 3, 4].into());
+    }
 }

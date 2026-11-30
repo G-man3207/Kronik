@@ -1257,6 +1257,7 @@ fn cluster_records_v1() {
         "cluster-config-v1",
         &Record::ClusterConfig(pb::ClusterConfig {
             voters: vec![1, 2, 3],
+            learners: vec![4],
         }),
     );
     decoded(

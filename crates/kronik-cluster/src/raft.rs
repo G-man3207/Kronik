@@ -40,12 +40,35 @@ pub struct Persistent {
     /// ascending. Entries before the first run, such as the history of a
     /// node that was not yet a cluster member, have term 0.
     pub runs: Vec<(Index, Term)>,
-    /// `(index, voters)` of each configuration, ascending. Index 0 is the
-    /// configuration a group was created with; every later one is an entry.
-    pub configs: Vec<(Index, BTreeSet<NodeId>)>,
+    /// `(index, membership)` of each configuration, ascending. Index 0 is
+    /// the configuration a group was created with; every later one is an
+    /// entry.
+    pub configs: Vec<(Index, Membership)>,
     /// Entries up to `base.0` are compacted away; `base.1` is the term of
     /// entry `base.0`.
     pub base: (Index, Term),
+}
+
+/// Who replicates a group: voters elect and count for commit; learners
+/// only receive entries, until a change promotes them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Membership {
+    pub voters: BTreeSet<NodeId>,
+    pub learners: BTreeSet<NodeId>,
+}
+
+impl Membership {
+    pub fn voters(voters: impl IntoIterator<Item = NodeId>) -> Membership {
+        Membership {
+            voters: voters.into_iter().collect(),
+            learners: BTreeSet::new(),
+        }
+    }
+
+    /// Voters and learners.
+    pub fn members(&self) -> BTreeSet<NodeId> {
+        self.voters.union(&self.learners).copied().collect()
+    }
 }
 
 /// Settings of one group. Ticks are the driver's unit of time.
@@ -104,7 +127,7 @@ pub enum Msg {
         prev_term: Term,
         terms: Vec<Term>,
         /// The configurations among those entries.
-        configs: Vec<(Index, BTreeSet<NodeId>)>,
+        configs: Vec<(Index, Membership)>,
         commit: Index,
     },
     /// `ok`: the follower's log matches through `index`. Otherwise the
@@ -157,7 +180,9 @@ pub enum RaftError {
     Transferring,
     #[error("a configuration change is still uncommitted")]
     ConfigPending,
-    #[error("a configuration change adds or removes more than one voter")]
+    #[error(
+        "a configuration change adds or removes more than one voter, or makes a voter a learner too"
+    )]
     ConfigTooLarge,
     #[error("an entry of this leader's term has not committed yet")]
     NotReady,
@@ -286,12 +311,21 @@ impl Raft {
         &self.p
     }
 
+    /// The latest configuration in the log.
+    pub fn membership(&self) -> Membership {
+        self.p
+            .configs
+            .last()
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default()
+    }
+
     /// The voters of the latest configuration in the log.
     pub fn voters(&self) -> BTreeSet<NodeId> {
         self.p
             .configs
             .last()
-            .map(|(_, v)| v.clone())
+            .map(|(_, m)| m.voters.clone())
             .unwrap_or_default()
     }
 
@@ -329,7 +363,7 @@ impl Raft {
     }
 
     /// The configurations among entries `lo ..= hi`.
-    pub fn configs_in(&self, lo: Index, hi: Index) -> Vec<(Index, BTreeSet<NodeId>)> {
+    pub fn configs_in(&self, lo: Index, hi: Index) -> Vec<(Index, Membership)> {
         self.p
             .configs
             .iter()
@@ -541,7 +575,8 @@ impl Raft {
         self.heartbeat_elapsed = 0;
         let next = self.last + 1;
         self.progress = self
-            .voters()
+            .membership()
+            .members()
             .into_iter()
             .filter(|id| *id != self.cfg.id)
             .map(|id| (id, Progress::new(next)))
@@ -579,9 +614,28 @@ impl Raft {
         Ok(first)
     }
 
-    /// Reserves one entry that changes the voters to `voters`, by at most
-    /// one. It takes effect at once, on every replica that appends it.
-    pub fn propose_config(&mut self, voters: BTreeSet<NodeId>) -> Result<Index, RaftError> {
+    /// Reserves one entry that changes the membership to `next`: voters by
+    /// at most one, learners freely. It takes effect at once, on every
+    /// replica that appends it.
+    pub fn propose_config(&mut self, next: Membership) -> Result<Index, RaftError> {
+        self.check_config(&next)?;
+        let at = self.reserve(1);
+        let members = next.members();
+        self.p.configs.push((at, next));
+        self.dirty = true;
+        for id in &members {
+            if *id != self.cfg.id && !self.progress.contains_key(id) {
+                self.progress.insert(*id, Progress::new(at));
+            }
+        }
+        self.progress.retain(|id, _| members.contains(id));
+        self.broadcast_append();
+        self.maybe_commit();
+        Ok(at)
+    }
+
+    /// Whether [`Raft::propose_config`] would accept `next` now.
+    pub fn check_config(&self, next: &Membership) -> Result<(), RaftError> {
         if self.role != Role::Leader {
             return Err(RaftError::NotLeader(self.leader));
         }
@@ -594,21 +648,18 @@ impl Raft {
         if self.p.configs.last().is_some_and(|(i, _)| *i > self.commit) {
             return Err(RaftError::ConfigPending);
         }
-        if self.voters().symmetric_difference(&voters).count() > 1 || voters.is_empty() {
+        if self.voters().symmetric_difference(&next.voters).count() > 1
+            || next.voters.is_empty()
+            || !next.voters.is_disjoint(&next.learners)
+        {
             return Err(RaftError::ConfigTooLarge);
         }
-        let at = self.reserve(1);
-        self.p.configs.push((at, voters.clone()));
-        self.dirty = true;
-        for id in &voters {
-            if *id != self.cfg.id && !self.progress.contains_key(id) {
-                self.progress.insert(*id, Progress::new(at));
-            }
-        }
-        self.progress.retain(|id, _| voters.contains(id));
-        self.broadcast_append();
-        self.maybe_commit();
-        Ok(at)
+        Ok(())
+    }
+
+    /// The local fsynced index.
+    pub fn persisted(&self) -> Index {
+        self.persisted
     }
 
     /// Hands leadership to `to` once its log has caught up.
@@ -921,7 +972,7 @@ impl Raft {
         prev_index: Index,
         prev_term: Term,
         terms: &[Term],
-        configs: Vec<(Index, BTreeSet<NodeId>)>,
+        configs: Vec<(Index, Membership)>,
         commit: Index,
     ) -> Result<Step, RaftError> {
         let term = self.p.term;

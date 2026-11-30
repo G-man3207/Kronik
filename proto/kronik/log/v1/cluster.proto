@@ -16,10 +16,12 @@ message ClusterTerm {
   uint64 wall_time_ms = 3;
 }
 
-// The voters of a replicated log from this entry on: a membership change
-// takes effect when a replica appends it, not when it commits.
+// The members of a replicated log from this entry on: a membership change
+// takes effect when a replica appends it, not when it commits. Voters elect
+// and count for commit; learners only receive entries.
 message ClusterConfig {
   repeated uint64 voters = 1;
+  repeated uint64 learners = 2;
 }
 
 // A member of the cluster, in the metadata group's log.

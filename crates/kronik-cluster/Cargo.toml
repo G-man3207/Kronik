@@ -14,6 +14,7 @@ server = ["dep:h2", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:ru
 
 [dependencies]
 bytes = { workspace = true }
+crc32c = { workspace = true }
 kronik-core = { workspace = true }
 kronik-log = { workspace = true }
 kronik-proto = { workspace = true }

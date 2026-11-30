@@ -1980,6 +1980,7 @@ name = "kronik-cluster"
 version = "0.7.0-dev"
 dependencies = [
  "bytes",
+ "crc32c",
  "h2",
  "http-body-util",
  "hyper",

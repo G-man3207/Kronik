@@ -200,8 +200,15 @@ impl Record {
                 Ok(())
             }
             Record::ClusterConfig(m) => {
-                if m.voters.is_empty() || m.voters.contains(&0) {
-                    return Err(invalid("ClusterConfig", "needs voters, none of them 0"));
+                if m.voters.is_empty()
+                    || m.voters.contains(&0)
+                    || m.learners.contains(&0)
+                    || m.learners.iter().any(|l| m.voters.contains(l))
+                {
+                    return Err(invalid(
+                        "ClusterConfig",
+                        "needs voters, no member 0 and no voter that is a learner too",
+                    ));
                 }
                 Ok(())
             }

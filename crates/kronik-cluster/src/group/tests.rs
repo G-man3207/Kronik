@@ -1,0 +1,239 @@
+// Three replicas in one process on real files, over an in-memory network
+// that tests can cut. Ticks come from a tokio task.
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::BTreeSet;
+use std::sync::Mutex as StdMutex;
+use std::time::Duration;
+
+use kronik_log::{Committed, Log, LogReader};
+
+use super::*;
+
+#[derive(Default)]
+struct Net {
+    groups: StdMutex<BTreeMap<NodeId, Group>>,
+    cut: StdMutex<BTreeSet<NodeId>>,
+}
+
+struct Port {
+    net: Arc<Net>,
+    me: NodeId,
+}
+
+impl Outbox for Port {
+    fn send(&self, _group: GroupId, mut env: Envelope, entries: Bytes) {
+        let cut = self.net.cut.lock().unwrap();
+        if cut.contains(&self.me) || cut.contains(&env.to) {
+            return;
+        }
+        env.from = self.me;
+        if let Some(g) = self.net.groups.lock().unwrap().get(&env.to) {
+            g.deliver(env, entries);
+        }
+    }
+}
+
+struct Cluster {
+    env: Env,
+    net: Arc<Net>,
+    dirs: Vec<tempfile::TempDir>,
+}
+
+fn policy(n: u32) -> Record {
+    Record::Policy(pb::Policy {
+        rules_toml: format!("rule {n}"),
+        ..Default::default()
+    })
+}
+
+fn log_cfg(dir: &std::path::Path) -> LogConfig {
+    let mut c = LogConfig::new(dir.join("log"), "main");
+    c.group_commit_window = Duration::ZERO;
+    c
+}
+
+impl Cluster {
+    async fn start(n: u64) -> Cluster {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let net = Arc::new(Net::default());
+        let mut dirs = Vec::new();
+        for id in 1..=n {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("raft.state");
+            let p = Persistent {
+                configs: vec![(0, Membership::voters(1..=n))],
+                ..Persistent::default()
+            };
+            wire::save_state(&env, &state, &p).await.unwrap();
+            let mut raft = raft::Config::new(id, 42);
+            raft.election_ticks = 10;
+            let g = Group::open(
+                &env,
+                GroupConfig {
+                    id: 0,
+                    log: log_cfg(dir.path()),
+                    state,
+                    raft,
+                    committed: 0,
+                    deliver_committed: true,
+                },
+                Arc::new(Port {
+                    net: net.clone(),
+                    me: id,
+                }),
+            )
+            .await
+            .unwrap();
+            net.groups.lock().unwrap().insert(id, g);
+            dirs.push(dir);
+        }
+        let ticking = net.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let groups: Vec<Group> = ticking.groups.lock().unwrap().values().cloned().collect();
+                for g in groups {
+                    g.tick();
+                }
+            }
+        });
+        Cluster { env, net, dirs }
+    }
+
+    fn group(&self, id: NodeId) -> Group {
+        self.net.groups.lock().unwrap()[&id].clone()
+    }
+
+    async fn leader(&self) -> NodeId {
+        for _ in 0..500 {
+            let groups: Vec<(NodeId, Group)> = self
+                .net
+                .groups
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, g)| (*id, g.clone()))
+                .collect();
+            for (id, g) in groups {
+                if g.status().ready && !self.net.cut.lock().unwrap().contains(&id) {
+                    return id;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no ready leader");
+    }
+
+    async fn records(&self, id: NodeId) -> Vec<(Lsn, Record)> {
+        let mut out = Vec::new();
+        LogReader::new(
+            self.env.clone(),
+            self.dirs[(id - 1) as usize].path().join("log"),
+            "main",
+        )
+        .read(1, Lsn::MAX, |c| {
+            out.push((c.lsn, c.record));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        out
+    }
+}
+
+async fn committed_until(g: &Group, lsn: Lsn) {
+    tokio::time::timeout(Duration::from_secs(10), g.wait_for(|s| s.commit >= lsn))
+        .await
+        .expect("commit in time");
+}
+
+fn within<F: std::future::Future>(f: F) -> tokio::time::Timeout<F> {
+    tokio::time::timeout(Duration::from_secs(30), f)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_replicas_elect_commit_and_deliver_in_order() {
+    within(elect_commit_deliver()).await.expect("in time");
+}
+
+async fn elect_commit_deliver() {
+    let c = Cluster::start(3).await;
+    let leader = c.leader().await;
+    let lsn = c.group(leader).propose(policy(1)).await.unwrap();
+    assert_eq!(lsn, 2, "the leader's term entry is 1");
+    for id in 1..=3 {
+        committed_until(&c.group(id), lsn).await;
+        let (l1, r1) = c.group(id).next_committed().await;
+        assert!(matches!(r1, Record::ClusterTerm(_)) && l1 == 1);
+        let (l2, r2) = c.group(id).next_committed().await;
+        assert_eq!((l2, r2), (2, policy(1)));
+    }
+    // A follower refuses its own proposals.
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    assert!(c.group(follower).propose(policy(2)).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nodes_writer_commits_at_a_majority_and_stops_with_its_leadership() {
+    within(writer_commits_and_stops()).await.expect("in time");
+}
+
+async fn writer_commits_and_stops() {
+    let c = Cluster::start(3).await;
+    let leader = c.leader().await;
+    let g = c.group(leader);
+    let append: AppendFn = Arc::new(|_| Box::pin(async { Err("unused".to_owned()) }));
+    let replicated = g.attach_writer(append).await.unwrap();
+    let mut cfg = log_cfg(c.dirs[(leader - 1) as usize].path());
+    cfg.replication = Some(replicated);
+    let (tx, mut applied) = mpsc::unbounded_channel::<Committed>();
+    let (ftx, frx) = oneshot::channel();
+    let (log, opened) = Log::open(&c.env, cfg, tx, ftx).await.unwrap();
+    assert_eq!(opened.next_lsn, 2);
+    for n in 1..=20 {
+        let lsn = log.append(policy(n)).await.unwrap();
+        assert_eq!(lsn, 1 + u64::from(n));
+        assert_eq!(applied.recv().await.unwrap().lsn, lsn);
+    }
+    // A membership change through the writer: a learner that never answers
+    // does not stop commits.
+    let lsn = log
+        .append(Record::ClusterConfig(pb::ClusterConfig {
+            voters: vec![1, 2, 3],
+            learners: vec![9],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(g.status().membership.learners, [9].into());
+    log.append(policy(99)).await.unwrap();
+    for id in 1..=3 {
+        committed_until(&c.group(id), lsn + 1).await;
+    }
+    let want = c.records(leader).await;
+    assert_eq!(want.len(), 23);
+    for id in (1..=3).filter(|id| *id != leader) {
+        assert_eq!(c.records(id).await, want, "replica {id}");
+    }
+
+    // Cut the leader off: check-quorum deposes it, its writer fails what it
+    // holds and stops.
+    c.net.cut.lock().unwrap().insert(leader);
+    let held = tokio::spawn({
+        let log = log.clone();
+        async move { log.append(policy(1000)).await }
+    });
+    let msg = tokio::time::timeout(Duration::from_secs(10), frx)
+        .await
+        .expect("the writer stops")
+        .unwrap();
+    assert!(msg.contains("leadership"), "{msg}");
+    assert!(held.await.unwrap().is_err());
+    // The others elect a new leader that keeps everything committed.
+    let new = c.leader().await;
+    assert_ne!(new, leader);
+    let lsn = c.group(new).propose(policy(2000)).await.unwrap();
+    assert!(lsn >= 25);
+    let after = c.records(new).await;
+    assert_eq!(after[..23], want[..]);
+}
