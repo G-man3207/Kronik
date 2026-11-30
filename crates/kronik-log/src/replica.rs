@@ -1,0 +1,360 @@
+//! A log in a cluster (M16, ADR 0168): the leader's writer holds appends
+//! until a majority has them ([`Replication`]), and a follower writes the
+//! leader's entries byte for byte at the same LSNs ([`Replica`]). Entries
+//! travel as their envelopes, `[u32 len][u32 crc32c][u64 lsn][u8 kind]
+//! [protobuf]`, so every replica's segments hold the same entries; segment
+//! boundaries and footers stay each replica's own.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use kronik_core::env::{BoxFuture, Env, OpenMode};
+use kronik_core::ids::Lsn;
+use kronik_proto::Record;
+use tokio::sync::mpsc;
+
+use crate::{
+    FOOTER_KIND, LogConfig, LogError, Opened, Segment, corrupt, create_segment, encode_entry,
+    list_segments, parse_entry, parse_header, read_file, recover, remember_turn, segment_name,
+    turn_index_from_image, write_footer,
+};
+
+/// A cluster leader's side of its log writer.
+pub trait Replication: Send + Sync + 'static {
+    /// Called before a batch is written: `count` entries from `first`,
+    /// encoded in `entries`. An error means this replica may not append any
+    /// more (it is no longer the leader): nothing is written and the writer
+    /// stops.
+    fn reserve(
+        &self,
+        first: Lsn,
+        count: u64,
+        entries: Bytes,
+    ) -> BoxFuture<'static, Result<(), String>>;
+    /// Entries through `last` are durable here.
+    fn persisted(&self, last: Lsn);
+}
+
+/// Commit index updates for a leader's writer; an `Err` ends the leadership.
+pub type Commits = mpsc::UnboundedReceiver<Result<Lsn, String>>;
+
+/// Makes a [`crate::Log`] a cluster leader's log: its appends resolve, and
+/// reach the applier, at the commit index that arrives on `commits`, not at
+/// the local fsync. An `Err` on `commits` ends the leadership: the writer
+/// fails every append it holds and stops, like after a failed fsync.
+#[derive(Clone)]
+pub struct Replicated {
+    pub hook: Arc<dyn Replication>,
+    commits: Arc<Mutex<Option<Commits>>>,
+}
+
+impl Replicated {
+    pub fn new(hook: Arc<dyn Replication>, commits: Commits) -> Replicated {
+        Replicated {
+            hook,
+            commits: Arc::new(Mutex::new(Some(commits))),
+        }
+    }
+
+    pub(crate) fn take_commits(&self) -> Option<Commits> {
+        self.commits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl std::fmt::Debug for Replicated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Replicated")
+    }
+}
+
+/// Checks envelopes received from a leader: complete, CRC intact,
+/// consecutive LSNs from `first`, and record kinds this binary knows.
+/// Returns the number of entries.
+pub fn envelopes_valid(first: Lsn, bytes: &[u8]) -> Result<u64, LogError> {
+    Ok(split_offsets(first, bytes)?.len() as u64)
+}
+
+/// `(lsn, start, end)` of each envelope in `bytes`.
+fn split_offsets(first: Lsn, bytes: &[u8]) -> Result<Vec<(Lsn, usize, usize)>, LogError> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    let mut lsn = first;
+    while off < bytes.len() {
+        let e = parse_entry(bytes, off)
+            .ok_or_else(|| corrupt(format!("replicated entry {lsn} is torn or fails its CRC")))?;
+        if e.lsn != lsn {
+            return Err(corrupt(format!(
+                "replicated entry has lsn {}, expected {lsn}",
+                e.lsn
+            )));
+        }
+        if e.kind == 0 || e.kind == FOOTER_KIND || !kronik_proto::kind::ALL.contains(&e.kind) {
+            return Err(corrupt(format!(
+                "replicated entry {lsn} has kind {}",
+                e.kind
+            )));
+        }
+        out.push((lsn, off, e.end));
+        lsn += 1;
+        off = e.end;
+    }
+    Ok(out)
+}
+
+/// Splits concatenated envelopes into one `Bytes` per entry, by LSN.
+pub fn split_envelopes(first: Lsn, bytes: &Bytes) -> Result<Vec<(Lsn, Bytes)>, LogError> {
+    Ok(split_offsets(first, bytes)?
+        .into_iter()
+        .map(|(lsn, a, b)| (lsn, bytes.slice(a..b)))
+        .collect())
+}
+
+/// A follower's log: entries arrive with their LSNs, and a leader may cut
+/// off a suffix that never committed. One task drives it; every call is
+/// durable when it returns.
+pub struct Replica {
+    env: Env,
+    cfg: LogConfig,
+    seg: Segment,
+    next_lsn: Lsn,
+    first_lsn: Lsn,
+}
+
+impl Replica {
+    /// Opens the log like [`crate::Log::open`] (a torn tail is truncated),
+    /// without a writer task.
+    pub async fn open(env: &Env, cfg: LogConfig) -> Result<(Replica, Opened), LogError> {
+        let (seg, opened) = recover(env, &cfg).await?;
+        Ok((
+            Replica {
+                env: env.clone(),
+                next_lsn: opened.next_lsn,
+                first_lsn: opened.first_lsn,
+                seg,
+                cfg,
+            },
+            opened,
+        ))
+    }
+
+    /// The LSN the next entry gets.
+    pub fn next_lsn(&self) -> Lsn {
+        self.next_lsn
+    }
+
+    /// The first LSN the log holds.
+    pub fn first_lsn(&self) -> Lsn {
+        self.first_lsn
+    }
+
+    pub fn dir(&self) -> &PathBuf {
+        &self.cfg.dir
+    }
+
+    async fn roll_if_due(&mut self) -> Result<(), LogError> {
+        let has_entries = self.next_lsn > self.seg.start_lsn;
+        let age = self
+            .env
+            .clock
+            .monotonic()
+            .saturating_sub(self.seg.opened_at);
+        if has_entries
+            && (self.seg.offset >= self.cfg.segment_max_bytes || age >= self.cfg.segment_max_age)
+        {
+            write_footer(&self.seg).await?;
+            self.seg = create_segment(&self.env, &self.cfg, self.next_lsn).await?;
+        }
+        Ok(())
+    }
+
+    /// Appends envelopes that start at `first`, which must be the next LSN,
+    /// and fsyncs them. Returns the last LSN.
+    pub async fn append(&mut self, first: Lsn, envelopes: Bytes) -> Result<Lsn, LogError> {
+        if first != self.next_lsn {
+            return Err(corrupt(format!(
+                "replicated entries start at {first}, the log continues at {}",
+                self.next_lsn
+            )));
+        }
+        let parts = split_offsets(first, &envelopes)?;
+        if parts.is_empty() {
+            return Ok(self.next_lsn.saturating_sub(1));
+        }
+        self.roll_if_due().await?;
+        for (lsn, a, b) in &parts {
+            let kind = envelopes[*a + 16];
+            if kind == kronik_proto::kind::TURN_BEGIN || kind == kronik_proto::kind::TURN_RECORD {
+                let payload = &envelopes[*a + crate::ENVELOPE_LEN..*b];
+                let record = Record::decode(kind, payload)
+                    .map_err(|err| corrupt(format!("replicated record at lsn {lsn}: {err}")))?;
+                remember_turn(&mut self.seg.index, &record, self.seg.offset + *a as u64);
+            }
+        }
+        let len = envelopes.len() as u64;
+        self.seg.file.write_at(self.seg.offset, envelopes).await?;
+        self.seg.file.sync_data().await?;
+        self.seg.offset += len;
+        self.next_lsn += parts.len() as u64;
+        Ok(self.next_lsn - 1)
+    }
+
+    /// Appends one record of this replica's own (a leader's first entry of
+    /// its term, a configuration) at the next LSN, durably. Returns its LSN
+    /// and envelope.
+    pub async fn append_record(&mut self, record: &Record) -> Result<(Lsn, Bytes), LogError> {
+        let lsn = self.next_lsn;
+        let mut buf = Vec::new();
+        encode_entry(lsn, record, &mut buf);
+        let bytes = Bytes::from(buf);
+        self.append(lsn, bytes.clone()).await?;
+        Ok((lsn, bytes))
+    }
+
+    /// Removes every entry from `from` on, durably: later segments go
+    /// first, then the one that holds `from` is cut there and becomes the
+    /// active segment again.
+    pub async fn truncate(&mut self, from: Lsn) -> Result<(), LogError> {
+        if from >= self.next_lsn {
+            return Ok(());
+        }
+        if from < self.first_lsn {
+            return Err(corrupt(format!(
+                "truncation from {from} reaches before the log's first entry {}",
+                self.first_lsn
+            )));
+        }
+        let dir = self.cfg.dir.clone();
+        let starts = list_segments(&self.env, &dir).await?;
+        let keep = starts.iter().rev().find(|s| **s < from).copied();
+        for s in starts.iter().rev().filter(|s| **s >= from) {
+            self.env.fs.remove_file(dir.join(segment_name(*s))).await?;
+        }
+        // The removals are durable before the cut: a power loss must not
+        // bring back a later segment after a gap.
+        self.env.fs.sync_dir(dir.clone()).await?;
+        match keep {
+            Some(start) => {
+                let path = dir.join(segment_name(start));
+                let image = read_file(&self.env, path.clone()).await?;
+                let header = parse_header(&image)
+                    .ok_or_else(|| corrupt(format!("segment {start} has no valid header")))?;
+                let mut off = header.len;
+                while let Some(e) = parse_entry(&image, off) {
+                    if e.kind == FOOTER_KIND || e.lsn >= from {
+                        break;
+                    }
+                    off = e.end;
+                }
+                let file = self.env.fs.open(path, OpenMode::ReadWriteCreate).await?;
+                file.set_len(off as u64).await?;
+                file.sync_data().await?;
+                let index = turn_index_from_image(
+                    image
+                        .get(..off)
+                        .ok_or_else(|| corrupt("segment cut is past the file"))?,
+                )?;
+                self.seg = Segment {
+                    start_lsn: start,
+                    file,
+                    offset: off as u64,
+                    opened_at: self.env.clock.monotonic(),
+                    index,
+                };
+            }
+            None => {
+                self.seg = create_segment(&self.env, &self.cfg, from).await?;
+            }
+        }
+        self.next_lsn = from;
+        Ok(())
+    }
+}
+
+/// Reads envelopes back from disk for a follower that is behind what a
+/// leader keeps in memory.
+pub struct EnvelopeReader {
+    env: Env,
+    dir: PathBuf,
+    /// The last segment read and its image.
+    cached: Option<(Lsn, Arc<Vec<u8>>)>,
+}
+
+impl EnvelopeReader {
+    pub fn new(env: Env, dir: PathBuf) -> EnvelopeReader {
+        EnvelopeReader {
+            env,
+            dir,
+            cached: None,
+        }
+    }
+
+    /// Envelopes from `from` through at most `upto`, within one segment and
+    /// about `max_bytes`; at least one entry when `from <= upto`. Returns the
+    /// bytes and the number of entries, or `None` when `from` is no longer
+    /// in the log.
+    pub async fn read(
+        &mut self,
+        from: Lsn,
+        upto: Lsn,
+        max_bytes: usize,
+    ) -> Result<Option<(Bytes, u64)>, LogError> {
+        if from > upto {
+            return Ok(Some((Bytes::new(), 0)));
+        }
+        let starts = list_segments(&self.env, &self.dir).await?;
+        let Some(start) = starts.iter().rev().find(|s| **s <= from).copied() else {
+            return Ok(None);
+        };
+        let last_segment = starts.last() == Some(&start);
+        let image = match &self.cached {
+            // The active segment grows: read it again.
+            Some((s, image)) if *s == start && !last_segment => image.clone(),
+            _ => {
+                let image =
+                    Arc::new(read_file(&self.env, self.dir.join(segment_name(start))).await?);
+                self.cached = Some((start, image.clone()));
+                image
+            }
+        };
+        let header = parse_header(&image)
+            .ok_or_else(|| corrupt(format!("segment {start} has no header")))?;
+        let mut off = header.len;
+        let mut begin = None;
+        let mut count = 0u64;
+        let mut end = off;
+        while let Some(e) = parse_entry(&image, off) {
+            if e.kind == FOOTER_KIND || e.lsn > upto {
+                break;
+            }
+            if e.lsn >= from {
+                if begin.is_none() {
+                    begin = Some(off);
+                }
+                count += 1;
+                end = e.end;
+                if end - begin.unwrap_or(off) >= max_bytes {
+                    break;
+                }
+            }
+            off = e.end;
+        }
+        match begin {
+            None => Ok(None),
+            Some(b) => Ok(Some((
+                Bytes::copy_from_slice(
+                    image
+                        .get(b..end)
+                        .ok_or_else(|| corrupt("envelope range is past the segment"))?,
+                ),
+                count,
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

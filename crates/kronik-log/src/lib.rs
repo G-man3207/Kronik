@@ -54,6 +54,11 @@ pub use native_lifecycle::NativeWriterState;
 mod readset;
 pub use readset::CapturedLogReadset;
 
+mod replica;
+pub use replica::{
+    Commits, EnvelopeReader, Replica, Replicated, Replication, envelopes_valid, split_envelopes,
+};
+
 mod metadata_audit;
 pub use metadata_audit::{MetadataAuditGap, MetadataWebhookKeyChange, MetadataWebhookReplay};
 
@@ -108,6 +113,9 @@ pub struct LogConfig {
     /// count as [`MAX_RECORD`].
     #[doc(hidden)]
     pub max_record_bytes: u32,
+    /// A cluster leader's log (M16): appends are acknowledged and applied
+    /// once a majority holds them, not at the local fsync.
+    pub replication: Option<Replicated>,
 }
 
 impl LogConfig {
@@ -122,6 +130,7 @@ impl LogConfig {
             first_lsn: 1,
             acknowledged_through: 0,
             max_record_bytes: MAX_RECORD,
+            replication: None,
         }
     }
 
@@ -937,6 +946,154 @@ async fn create_segment(env: &Env, cfg: &LogConfig, start_lsn: Lsn) -> Result<Se
     })
 }
 
+/// Opens the segments in `cfg.dir`, makes what the page cache holds durable
+/// and truncates a torn tail durably (see the module comment): the active
+/// segment and what was found.
+pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Opened), LogError> {
+    env.fs.create_dir_all(cfg.dir.clone()).await?;
+    let starts = list_segments(env, &cfg.dir).await?;
+    // A process that died without a power loss (killed, out of memory)
+    // leaves in the page cache what it had not fsynced: the tail of its
+    // last segment, a footer, even the name of a segment it created and
+    // whose directory it had not synced yet. This process reads all of
+    // it, replays it and appends to it, so it makes it durable first: a
+    // power loss later must not take back a record this process applied
+    // or a segment it appends to. Only the last segment can hold such
+    // bytes: a segment is closed by an fsynced footer before the next
+    // one is created. Synced before it is read: after a failed fsync the
+    // kernel may have dropped the pages, which nothing then builds on.
+    // Read-only: a segment that vanished fails here rather than coming
+    // back empty.
+    if let Some(&last) = starts.last() {
+        env.fs
+            .open(cfg.dir.join(segment_name(last)), OpenMode::Read)
+            .await?
+            .sync_data()
+            .await?;
+    }
+    env.fs.sync_dir(cfg.dir.clone()).await?;
+    let mut truncated_bytes = 0;
+    let mut recreated_active = false;
+    let mut extra_segment = false;
+    let mut last_record = None;
+    let (segment, next_lsn) = match starts.last() {
+        None => {
+            extra_segment = true;
+            (
+                create_segment(env, cfg, cfg.first_lsn).await?,
+                cfg.first_lsn,
+            )
+        }
+        Some(&start) => {
+            let path = cfg.dir.join(segment_name(start));
+            let image = read_file(env, path.clone()).await?;
+            match parse_header(&image) {
+                None if start <= cfg.acknowledged_through => {
+                    // A segment is created, header fsynced, before its
+                    // first record; this one held an acknowledged record.
+                    return Err(corrupt(format!(
+                        "segment {} has no valid header, but lsn {start} in it was \
+                             acknowledged and applied; nothing was truncated",
+                        path.display()
+                    )));
+                }
+                None => {
+                    // A torn header: the segment was being created and
+                    // can hold no acknowledged record. The head, if any,
+                    // is the previous segment's last record.
+                    recreated_active = true;
+                    truncated_bytes = image.len() as u64;
+                    if let Some(&prev) = starts.iter().rev().nth(1) {
+                        last_record = last_record_in(env, &cfg.dir, prev).await?;
+                    }
+                    (create_segment(env, cfg, start).await?, start)
+                }
+                Some(h) => {
+                    if h.start_lsn != start || h.branch != cfg.branch {
+                        return Err(corrupt(format!(
+                            "segment {} has start lsn {} and branch {:?}",
+                            path.display(),
+                            h.start_lsn,
+                            h.branch
+                        )));
+                    }
+                    let scan = scan_entries(&image, &h, Lsn::MAX, Lsn::MAX, no_records)?;
+                    last_record = scanned_last(start, &scan);
+                    if scan.ends_with_footer {
+                        // Closed. Do not append after the footer. A torn
+                        // tail after a valid footer is truncated so a
+                        // later read does not see a corrupt closed
+                        // segment; the next segment starts at next_lsn.
+                        if scan.has_tail {
+                            let file = env.fs.open(path, OpenMode::ReadWriteCreate).await?;
+                            truncated_bytes = image.len() as u64 - scan.valid_end;
+                            file.set_len(scan.valid_end).await?;
+                            file.sync_data().await?;
+                        }
+                        extra_segment = true;
+                        (
+                            create_segment(env, cfg, scan.next_lsn).await?,
+                            scan.next_lsn,
+                        )
+                    } else {
+                        if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {
+                            // A torn write can only hit the batch being
+                            // written when the process died; an
+                            // applied record was fsynced before.
+                            return Err(corrupt(format!(
+                                "the active segment {} is invalid at offset {} (lsn {}), \
+                                     but records through lsn {} were acknowledged and \
+                                     applied: an acknowledged record is damaged, not a torn \
+                                     tail, and nothing was truncated. Keep the data \
+                                     directory; restore it from a shipped copy or a backup",
+                                path.display(),
+                                scan.valid_end,
+                                scan.next_lsn,
+                                cfg.acknowledged_through
+                            )));
+                        }
+                        let file = env.fs.open(path, OpenMode::ReadWriteCreate).await?;
+                        if scan.has_tail {
+                            truncated_bytes = image.len() as u64 - scan.valid_end;
+                            file.set_len(scan.valid_end).await?;
+                            file.sync_data().await?;
+                        }
+                        let end = scan.valid_end as usize;
+                        let index = turn_index_from_image(
+                            image
+                                .get(..end)
+                                .ok_or_else(|| corrupt("segment valid end is past the file"))?,
+                        )?;
+                        (
+                            Segment {
+                                start_lsn: start,
+                                file,
+                                offset: scan.valid_end,
+                                opened_at: env.clock.monotonic(),
+                                index,
+                            },
+                            scan.next_lsn,
+                        )
+                    }
+                }
+            }
+        }
+    };
+    let segments = starts.len() + usize::from(extra_segment);
+    let first_lsn = starts.first().copied().unwrap_or(cfg.first_lsn);
+    Ok((
+        segment,
+        Opened {
+            next_lsn,
+            truncated_bytes,
+            segments,
+            recreated_active,
+            first_lsn,
+            last_record,
+        },
+    ))
+}
+
 impl Log {
     /// The writer task's fsynced head: every record up to this LSN is
     /// durably committed. Zero only before the first record exists.
@@ -974,136 +1131,8 @@ impl Log {
         committed: mpsc::UnboundedSender<Committed>,
         fatal: oneshot::Sender<String>,
     ) -> Result<(Log, Opened), LogError> {
-        env.fs.create_dir_all(cfg.dir.clone()).await?;
-        let starts = list_segments(env, &cfg.dir).await?;
-        // A process that died without a power loss (killed, out of memory)
-        // leaves in the page cache what it had not fsynced: the tail of its
-        // last segment, a footer, even the name of a segment it created and
-        // whose directory it had not synced yet. This process reads all of
-        // it, replays it and appends to it, so it makes it durable first: a
-        // power loss later must not take back a record this process applied
-        // or a segment it appends to. Only the last segment can hold such
-        // bytes: a segment is closed by an fsynced footer before the next
-        // one is created. Synced before it is read: after a failed fsync the
-        // kernel may have dropped the pages, which nothing then builds on.
-        // Read-only: a segment that vanished fails here rather than coming
-        // back empty.
-        if let Some(&last) = starts.last() {
-            env.fs
-                .open(cfg.dir.join(segment_name(last)), OpenMode::Read)
-                .await?
-                .sync_data()
-                .await?;
-        }
-        env.fs.sync_dir(cfg.dir.clone()).await?;
-        let mut truncated_bytes = 0;
-        let mut recreated_active = false;
-        let mut extra_segment = false;
-        let mut last_record = None;
-        let (segment, next_lsn) = match starts.last() {
-            None => {
-                extra_segment = true;
-                (
-                    create_segment(env, &cfg, cfg.first_lsn).await?,
-                    cfg.first_lsn,
-                )
-            }
-            Some(&start) => {
-                let path = cfg.dir.join(segment_name(start));
-                let image = read_file(env, path.clone()).await?;
-                match parse_header(&image) {
-                    None if start <= cfg.acknowledged_through => {
-                        // A segment is created, header fsynced, before its
-                        // first record; this one held an acknowledged record.
-                        return Err(corrupt(format!(
-                            "segment {} has no valid header, but lsn {start} in it was \
-                             acknowledged and applied; nothing was truncated",
-                            path.display()
-                        )));
-                    }
-                    None => {
-                        // A torn header: the segment was being created and
-                        // can hold no acknowledged record. The head, if any,
-                        // is the previous segment's last record.
-                        recreated_active = true;
-                        truncated_bytes = image.len() as u64;
-                        if let Some(&prev) = starts.iter().rev().nth(1) {
-                            last_record = last_record_in(env, &cfg.dir, prev).await?;
-                        }
-                        (create_segment(env, &cfg, start).await?, start)
-                    }
-                    Some(h) => {
-                        if h.start_lsn != start || h.branch != cfg.branch {
-                            return Err(corrupt(format!(
-                                "segment {} has start lsn {} and branch {:?}",
-                                path.display(),
-                                h.start_lsn,
-                                h.branch
-                            )));
-                        }
-                        let scan = scan_entries(&image, &h, Lsn::MAX, Lsn::MAX, no_records)?;
-                        last_record = scanned_last(start, &scan);
-                        if scan.ends_with_footer {
-                            // Closed. Do not append after the footer. A torn
-                            // tail after a valid footer is truncated so a
-                            // later read does not see a corrupt closed
-                            // segment; the next segment starts at next_lsn.
-                            if scan.has_tail {
-                                let file = env.fs.open(path, OpenMode::ReadWriteCreate).await?;
-                                truncated_bytes = image.len() as u64 - scan.valid_end;
-                                file.set_len(scan.valid_end).await?;
-                                file.sync_data().await?;
-                            }
-                            extra_segment = true;
-                            (
-                                create_segment(env, &cfg, scan.next_lsn).await?,
-                                scan.next_lsn,
-                            )
-                        } else {
-                            if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {
-                                // A torn write can only hit the batch being
-                                // written when the process died; an
-                                // applied record was fsynced before.
-                                return Err(corrupt(format!(
-                                    "the active segment {} is invalid at offset {} (lsn {}), \
-                                     but records through lsn {} were acknowledged and \
-                                     applied: an acknowledged record is damaged, not a torn \
-                                     tail, and nothing was truncated. Keep the data \
-                                     directory; restore it from a shipped copy or a backup",
-                                    path.display(),
-                                    scan.valid_end,
-                                    scan.next_lsn,
-                                    cfg.acknowledged_through
-                                )));
-                            }
-                            let file = env.fs.open(path, OpenMode::ReadWriteCreate).await?;
-                            if scan.has_tail {
-                                truncated_bytes = image.len() as u64 - scan.valid_end;
-                                file.set_len(scan.valid_end).await?;
-                                file.sync_data().await?;
-                            }
-                            let end = scan.valid_end as usize;
-                            let index =
-                                turn_index_from_image(image.get(..end).ok_or_else(|| {
-                                    corrupt("segment valid end is past the file")
-                                })?)?;
-                            (
-                                Segment {
-                                    start_lsn: start,
-                                    file,
-                                    offset: scan.valid_end,
-                                    opened_at: env.clock.monotonic(),
-                                    index,
-                                },
-                                scan.next_lsn,
-                            )
-                        }
-                    }
-                }
-            }
-        };
-        let segments = starts.len() + usize::from(extra_segment);
-        let first_lsn = starts.first().copied().unwrap_or(cfg.first_lsn);
+        let (segment, opened) = recover(env, &cfg).await?;
+        let next_lsn = opened.next_lsn;
         let (tx, rx) = mpsc::unbounded_channel();
         let native_writer = Arc::new(NativeWriterState::new());
         let rx = NativeInbox::new(rx, native_writer.clone());
@@ -1130,14 +1159,7 @@ impl Log {
                 committed_head,
                 max_record,
             },
-            Opened {
-                next_lsn,
-                truncated_bytes,
-                segments,
-                recreated_active,
-                first_lsn,
-                last_record,
-            },
+            opened,
         ))
     }
 
@@ -1286,7 +1308,45 @@ async fn writer(
     // by doubling every time, and above 32 KiB the release build's allocator
     // maps and unmaps each step (docs/perf.md).
     let mut batch = Vec::new();
-    while let Some(first) = rx.recv().await {
+    // A cluster leader holds what it wrote until a majority has it: the
+    // commit index arrives on `commits`.
+    let mut replicated = cfg
+        .replication
+        .as_ref()
+        .map(|r| (r.take_commits(), Pending::new(next_lsn.saturating_sub(1))));
+    loop {
+        let first = match replicated.as_mut() {
+            None => rx.recv().await,
+            Some((commits, pending)) => {
+                tokio::select! {
+                    biased;
+                    update = recv_commit(commits) => {
+                        match update {
+                            Ok(commit) => {
+                                pending.settle(commit, &committed);
+                                committed_head.store(pending.commit, Ordering::Release);
+                                continue;
+                            }
+                            Err(msg) => {
+                                // Leadership is gone: what is not committed
+                                // is in doubt. Stop like after a failed fsync.
+                                rx.close();
+                                pending.fail(&msg);
+                                while let Ok(a) = rx.try_recv() {
+                                    let _ = a.done.send(Err(msg.clone()));
+                                }
+                                let _ = fatal.send(msg);
+                                return;
+                            }
+                        }
+                    }
+                    a = rx.recv() => a,
+                }
+            }
+        };
+        let Some(first) = first else {
+            return;
+        };
         if !cfg.group_commit_window.is_zero() {
             env.clock.sleep(cfg.group_commit_window).await;
         }
@@ -1294,19 +1354,95 @@ async fn writer(
         while let Ok(a) = rx.try_recv() {
             batch.push(a);
         }
-        let result = write_batch(&env, &cfg, &mut seg, &mut next_lsn, &mut batch, &committed).await;
-        committed_head.store(next_lsn.saturating_sub(1), Ordering::Release);
+        let result = write_batch(
+            &env,
+            &cfg,
+            &mut seg,
+            &mut next_lsn,
+            &mut batch,
+            &committed,
+            replicated.as_mut().map(|(_, p)| p),
+        )
+        .await;
+        match replicated.as_mut() {
+            None => committed_head.store(next_lsn.saturating_sub(1), Ordering::Release),
+            Some((_, pending)) => {
+                if let Some(r) = &cfg.replication {
+                    r.hook.persisted(next_lsn.saturating_sub(1));
+                }
+                committed_head.store(pending.commit, Ordering::Release);
+            }
+        }
         if let Err(msg) = result {
             rx.close();
             // Never retry a failed write or fsync: fail every waiter and stop.
             for a in batch.drain(..) {
                 let _ = a.done.send(Err(msg.clone()));
             }
+            if let Some((_, pending)) = replicated.as_mut() {
+                pending.fail(&msg);
+            }
             while let Ok(a) = rx.try_recv() {
                 let _ = a.done.send(Err(msg.clone()));
             }
             let _ = fatal.send(msg);
             return;
+        }
+    }
+}
+
+async fn recv_commit(commits: &mut Option<replica::Commits>) -> Result<Lsn, String> {
+    match commits {
+        Some(rx) => rx
+            .recv()
+            .await
+            .unwrap_or_else(|| Err("the replication of this log stopped".into())),
+        None => Err("this log's replication was opened twice".into()),
+    }
+}
+
+/// What a cluster leader wrote and fsynced but a majority does not hold
+/// yet, in LSN order: records with their waiters, and barriers.
+struct Pending {
+    commit: Lsn,
+    queue: std::collections::VecDeque<(Lsn, Option<Committed>, Append)>,
+}
+
+impl Pending {
+    fn new(commit: Lsn) -> Pending {
+        Pending {
+            commit,
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, lsn: Lsn, record: Option<Committed>, append: Append) {
+        self.queue.push_back((lsn, record, append));
+    }
+
+    /// Applies and answers everything through `commit`.
+    fn settle(&mut self, commit: Lsn, committed: &mpsc::UnboundedSender<Committed>) {
+        if commit > self.commit {
+            self.commit = commit;
+        }
+        while self
+            .queue
+            .front()
+            .is_some_and(|(lsn, _, _)| *lsn <= self.commit)
+        {
+            let Some((lsn, record, append)) = self.queue.pop_front() else {
+                break;
+            };
+            if let Some(c) = record {
+                let _ = committed.send(c);
+            }
+            let _ = append.done.send(Ok(lsn));
+        }
+    }
+
+    fn fail(&mut self, msg: &str) {
+        for (_, _, append) in self.queue.drain(..) {
+            let _ = append.done.send(Err(msg.to_owned()));
         }
     }
 }
@@ -1332,11 +1468,20 @@ async fn write_batch(
     next_lsn: &mut Lsn,
     batch: &mut Vec<Append>,
     committed: &mpsc::UnboundedSender<Committed>,
+    mut pending: Option<&mut Pending>,
 ) -> Result<(), String> {
     if !batch.iter().any(|a| a.record.is_some()) {
         let head = next_lsn.saturating_sub(1);
         for a in batch.drain(..) {
-            let _ = a.done.send(Ok(head));
+            match pending.as_mut() {
+                Some(p) => p.push(head, None, a),
+                None => {
+                    let _ = a.done.send(Ok(head));
+                }
+            }
+        }
+        if let Some(p) = pending {
+            p.settle(p.commit, committed);
         }
         return Ok(());
     }
@@ -1381,8 +1526,22 @@ async fn write_batch(
     }
     let len = buf.len() as u64;
     let written = records.len() as u64;
-    let mut res = seg.file.write_at(seg.offset, Bytes::from(buf)).await;
-    if cfg.mutation_ack_before_fsync && res.is_ok() {
+    let buf = Bytes::from(buf);
+    if let Some(r) = &cfg.replication
+        && let Err(e) = r.hook.reserve(first_lsn, written, buf.clone()).await
+    {
+        // Not the leader any more: nothing was written and no LSN used.
+        let message = format!("the log may not append: {e}");
+        for a in records.drain(..) {
+            let _ = a.done.send(Err(message.clone()));
+        }
+        for (done, _) in barriers.drain(..) {
+            let _ = done.send(Err(message.clone()));
+        }
+        return Err(message);
+    }
+    let mut res = seg.file.write_at(seg.offset, buf).await;
+    if cfg.mutation_ack_before_fsync && pending.is_none() && res.is_ok() {
         deliver(
             seg.start_lsn,
             first_lsn,
@@ -1413,6 +1572,36 @@ async fn write_batch(
     seg.offset += len;
     *next_lsn += written;
     kronik_metrics::add("kronik_log_records_appended_total", &[], written);
+    if let Some(p) = pending {
+        // Held until a majority has it (M16). Barriers wait for the records
+        // queued before them.
+        for (i, mut a) in records.into_iter().enumerate() {
+            let lsn = first_lsn + i as u64;
+            let c = a.record.take().map(|record| Committed {
+                lsn,
+                pos: Position {
+                    segment: seg.start_lsn,
+                    offset: offsets[i],
+                },
+                record,
+            });
+            p.push(lsn, c, a);
+        }
+        for (done, head) in barriers {
+            p.push(
+                head,
+                None,
+                Append {
+                    record: None,
+                    done,
+                    _admission: AppendAdmission::System,
+                },
+            );
+        }
+        let commit = p.commit;
+        p.settle(commit, committed);
+        return Ok(());
+    }
     deliver(
         seg.start_lsn,
         first_lsn,

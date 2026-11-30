@@ -1,0 +1,211 @@
+// Tests drive the writer from tokio tasks.
+#![allow(clippy::disallowed_methods)]
+
+use std::sync::Mutex as StdMutex;
+use std::time::Duration;
+
+use kronik_proto::log::v1 as pb;
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::{Committed, Log, LogReader};
+
+fn policy(n: u32) -> Record {
+    Record::Policy(pb::Policy {
+        rules_toml: format!("rule {n}"),
+        ..Default::default()
+    })
+}
+
+fn cfg(dir: &std::path::Path, segment_max_bytes: u64) -> LogConfig {
+    let mut cfg = LogConfig::new(dir.join("log"), "main");
+    cfg.group_commit_window = Duration::ZERO;
+    cfg.segment_max_bytes = segment_max_bytes;
+    cfg
+}
+
+/// Records what the writer reserves and fsyncs.
+#[derive(Default)]
+struct Hook {
+    reserved: StdMutex<Vec<(Lsn, u64, Bytes)>>,
+    persisted: StdMutex<Lsn>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl Replication for Hook {
+    fn reserve(
+        &self,
+        first: Lsn,
+        count: u64,
+        entries: Bytes,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let refuse = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
+        if !refuse {
+            self.reserved.lock().unwrap().push((first, count, entries));
+        }
+        Box::pin(async move {
+            if refuse {
+                Err("not the leader".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn persisted(&self, last: Lsn) {
+        *self.persisted.lock().unwrap() = last;
+    }
+}
+
+#[tokio::test]
+async fn a_leader_acknowledges_and_applies_only_what_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let hook = Arc::new(Hook::default());
+    let (commit_tx, commit_rx) = mpsc::unbounded_channel();
+    let mut c = cfg(dir.path(), 64 << 20);
+    c.replication = Some(Replicated::new(hook.clone(), commit_rx));
+    let (tx, mut applied) = mpsc::unbounded_channel::<Committed>();
+    let (ftx, frx) = oneshot::channel();
+    let (log, _) = Log::open(&env, c, tx, ftx).await.unwrap();
+
+    let a = tokio::spawn({
+        let log = log.clone();
+        async move { log.append_all(vec![policy(1), policy(2)]).await }
+    });
+    // Written and fsynced, but not acknowledged or applied yet.
+    for _ in 0..100 {
+        if *hook.persisted.lock().unwrap() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(*hook.persisted.lock().unwrap(), 2);
+    assert_eq!(log.committed_head(), 0);
+    assert!(applied.try_recv().is_err());
+    assert!(!a.is_finished());
+    let (first, count, bytes) = hook.reserved.lock().unwrap()[0].clone();
+    assert_eq!((first, count), (1, 2));
+    assert_eq!(envelopes_valid(1, &bytes).unwrap(), 2);
+
+    let barrier = tokio::spawn({
+        let log = log.clone();
+        async move { log.barrier().await }
+    });
+    commit_tx.send(Ok(1)).unwrap();
+    assert_eq!(applied.recv().await.unwrap().lsn, 1);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!a.is_finished() && !barrier.is_finished());
+    commit_tx.send(Ok(2)).unwrap();
+    assert_eq!(a.await.unwrap().unwrap(), Some(2));
+    assert_eq!(barrier.await.unwrap().unwrap(), 2);
+    assert_eq!(applied.recv().await.unwrap().lsn, 2);
+    assert_eq!(log.committed_head(), 2);
+
+    // Leadership ends: what is held fails, and the writer stops fatally.
+    let held = tokio::spawn({
+        let log = log.clone();
+        async move { log.append(policy(3)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    commit_tx.send(Err("lost leadership".into())).unwrap();
+    assert!(held.await.unwrap().is_err());
+    assert_eq!(frx.await.unwrap(), "lost leadership");
+}
+
+#[tokio::test]
+async fn a_writer_that_may_not_reserve_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let hook = Arc::new(Hook::default());
+    hook.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_commit_tx, commit_rx) = mpsc::unbounded_channel();
+    let mut c = cfg(dir.path(), 64 << 20);
+    c.replication = Some(Replicated::new(hook.clone(), commit_rx));
+    let (tx, _applied) = mpsc::unbounded_channel::<Committed>();
+    let (ftx, frx) = oneshot::channel();
+    let (log, _) = Log::open(&env, c.clone(), tx, ftx).await.unwrap();
+    assert!(log.append(policy(1)).await.is_err());
+    assert!(frx.await.unwrap().contains("not the leader"));
+    let (replica, opened) = Replica::open(&env, c).await.unwrap();
+    assert_eq!((replica.next_lsn(), opened.next_lsn), (1, 1));
+}
+
+#[tokio::test]
+async fn a_follower_holds_the_leaders_entries_byte_for_byte() {
+    let leader_dir = tempfile::tempdir().unwrap();
+    let follower_dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    // The leader: an ordinary log with small segments.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (ftx, _frx) = oneshot::channel();
+    let (log, _) = Log::open(&env, cfg(leader_dir.path(), 300), tx, ftx)
+        .await
+        .unwrap();
+    for n in 1..=40 {
+        log.append(policy(n)).await.unwrap();
+    }
+    // The follower copies through the reader, in uneven batches.
+    let mut reader = EnvelopeReader::new(env.clone(), leader_dir.path().join("log"));
+    let (mut replica, _) = Replica::open(&env, cfg(follower_dir.path(), 500))
+        .await
+        .unwrap();
+    while replica.next_lsn() <= 40 {
+        let from = replica.next_lsn();
+        let (bytes, n) = reader.read(from, 40, 100).await.unwrap().unwrap();
+        assert!(n >= 1);
+        assert_eq!(replica.append(from, bytes).await.unwrap(), from + n - 1);
+    }
+    let read = |dir: PathBuf| {
+        let env = env.clone();
+        async move {
+            let mut out = Vec::new();
+            LogReader::new(env, dir, "main")
+                .read(1, Lsn::MAX, |c| {
+                    out.push((c.lsn, c.record));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            out
+        }
+    };
+    let a = read(leader_dir.path().join("log")).await;
+    let b = read(follower_dir.path().join("log")).await;
+    assert_eq!(a.len(), 40);
+    assert_eq!(a, b);
+
+    // A suffix that never committed goes, across segment boundaries, and
+    // new entries follow it; a reopen sees exactly that.
+    replica.truncate(13).await.unwrap();
+    assert_eq!(replica.next_lsn(), 13);
+    let (lsn, _) = replica.append_record(&policy(1000)).await.unwrap();
+    assert_eq!(lsn, 13);
+    drop(replica);
+    let (replica, opened) = Replica::open(&env, cfg(follower_dir.path(), 500))
+        .await
+        .unwrap();
+    assert_eq!((replica.next_lsn(), opened.truncated_bytes), (14, 0));
+    let b = read(follower_dir.path().join("log")).await;
+    assert_eq!(b.len(), 13);
+    assert_eq!(b[..12], a[..12]);
+    assert_eq!(b[12], (13, policy(1000)));
+
+    // Entries that do not continue the log, or are damaged, are refused.
+    let mut replica = replica;
+    let mut buf = Vec::new();
+    crate::encode_entry(20, &policy(1), &mut buf);
+    assert!(replica.append(20, Bytes::from(buf.clone())).await.is_err());
+    let mut bad = Vec::new();
+    crate::encode_entry(14, &policy(1), &mut bad);
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert!(replica.append(14, Bytes::from(bad)).await.is_err());
+    // Truncating everything leaves an empty log that starts at 1.
+    replica.truncate(1).await.unwrap();
+    assert_eq!(replica.next_lsn(), 1);
+    drop(replica);
+    let (replica, _) = Replica::open(&env, cfg(follower_dir.path(), 500))
+        .await
+        .unwrap();
+    assert_eq!(replica.next_lsn(), 1);
+}
