@@ -165,3 +165,4 @@
 - [ADR 0164: Snapshots from before v0.4 are certified from the log](adr/0164-legacy-snapshots-certified-from-the-log.md)
 - [ADR 0165: Causal trees without an LSN index](adr/0165-causal-trees-without-an-lsn-index.md)
 - [ADR 0166: The quickstart and the privacy guide live on the wiki](adr/0166-user-guides-on-the-wiki.md)
+- [ADR 0167: The replay target is checked on the gate machine](adr/0167-replay-target-on-the-gate-machine.md)

@@ -272,12 +272,18 @@ pub async fn run(
 ) -> Result<ReplayOutput, ReplayError> {
     diff::check_options(options).map_err(ReplayError::Host)?;
     let index = setup.index.clone();
+    let rebuild = replay::production_store_meanwhile(env, &index, options.mode);
     let (trees, continuous) =
         replay::both(env, setup.clone(), options, workers, proposal_id, head).await?;
-    let production = continuous
-        .as_ref()
-        .map(|_| replay::production_store(&index))
-        .transpose()?;
+    let production = match rebuild {
+        Some(r) => Some(r.await.ok_or_else(|| {
+            ReplayError::Host("the rebuild of production's store was dropped".into())
+        })??),
+        None => continuous
+            .as_ref()
+            .map(|_| replay::production_store(&index))
+            .transpose()?,
+    };
     let turns = continuous
         .as_ref()
         .map(Continuous::turns)

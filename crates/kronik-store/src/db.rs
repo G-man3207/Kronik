@@ -343,6 +343,52 @@ const DELIVERIES_BEFORE: &str = "SELECT 1 FROM deliveries WHERE lsn < ?1 LIMIT 1
 /// (isolated replay ran at a fifth of its speed, #611).
 const STATEMENT_CACHE: usize = 256;
 
+/// A savepoint whose statements come from the statement cache. rusqlite's
+/// `Savepoint` runs `SAVEPOINT` and `RELEASE` through `execute_batch`,
+/// which compiles them again for every batch, and a replay applies one
+/// batch per turn (#611). Rolls back when dropped without `commit`, as
+/// rusqlite's does.
+pub(crate) struct CachedSavepoint<'c> {
+    conn: &'c Connection,
+    open: bool,
+}
+
+impl<'c> CachedSavepoint<'c> {
+    pub(crate) fn begin(conn: &'c Connection) -> Result<Self, StoreError> {
+        conn.prepare_cached("SAVEPOINT kronik_batch")?.execute([])?;
+        Ok(CachedSavepoint { conn, open: true })
+    }
+
+    pub(crate) fn commit(mut self) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached("RELEASE kronik_batch")?
+            .execute([])?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl Drop for CachedSavepoint<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            for sql in ["ROLLBACK TO kronik_batch", "RELEASE kronik_batch"] {
+                let _ = self
+                    .conn
+                    .prepare_cached(sql)
+                    .and_then(|mut s| s.execute([]));
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for CachedSavepoint<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
 impl StateDb {
     /// Prepares `conn` (WAL, NORMAL) and creates the schema.
     pub fn open(conn: Connection) -> Result<StateDb, StoreError> {
@@ -649,14 +695,17 @@ impl StateDb {
     /// discarded then (isolated replay, docs/design/m3-fork.md §3.3).
     pub fn overlay_begin(&self) -> Result<(), StoreError> {
         self.overlay.set(true);
-        self.conn.execute_batch("SAVEPOINT kronik_overlay")?;
+        self.conn
+            .prepare_cached("SAVEPOINT kronik_overlay")?
+            .execute([])?;
         Ok(())
     }
 
     pub fn overlay_rollback(&self) -> Result<(), StoreError> {
         self.overlay.set(false);
-        self.conn
-            .execute_batch("ROLLBACK TO kronik_overlay; RELEASE kronik_overlay")?;
+        for sql in ["ROLLBACK TO kronik_overlay", "RELEASE kronik_overlay"] {
+            self.conn.prepare_cached(sql)?.execute([])?;
+        }
         Ok(())
     }
 
@@ -711,7 +760,7 @@ impl StateDb {
         let mut hwm = self.time_hwm()?;
         let epoch_before = self.config_epoch()?;
         let mut epoch = epoch_before;
-        let tx = self.conn.savepoint()?;
+        let tx = CachedSavepoint::begin(&self.conn)?;
         // Per segment: the last LSN and logical time applied (retention).
         let mut segments: std::collections::BTreeMap<u64, (Lsn, u64)> = Default::default();
         // The engine that wrote the newest turn (m6-storage §7).
@@ -5064,21 +5113,15 @@ mod tests {
         assert_eq!(timer_pins(&db, "blob-new"), 0);
     }
 
-    /// Counts the statements `db` compiles: SQLite authorizes a statement's
-    /// actions when it compiles it. A batch's savepoint and transaction are
-    /// compiled each time on purpose, so they are not counted.
+    /// Counts the statements `db` compiles, savepoints included: SQLite
+    /// authorizes a statement's actions when it compiles it.
     fn compilations(db: &mut StateDb) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use rusqlite::hooks::{AuthContext, Authorization};
         let compiled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = compiled.clone();
         db.conn
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if !matches!(
-                    ctx.action,
-                    AuthAction::Savepoint { .. } | AuthAction::Transaction { .. }
-                ) {
-                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+            .authorizer(Some(move |_: AuthContext<'_>| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Authorization::Allow
             }))
             .unwrap();

@@ -4396,6 +4396,21 @@ impl Continuous {
     }
 }
 
+/// [`production_store`] on a blocking thread, started when continuous
+/// replay runs alone: that replay is one sequential task, so another CPU
+/// rebuilds the store the diff compares with meanwhile (#611). Not next to
+/// isolated replay, whose workers use the CPUs.
+pub fn production_store_meanwhile(
+    env: &Env,
+    index: &Arc<ProductionIndex>,
+    mode: crate::diff::Mode,
+) -> Option<kronik_core::env::JoinHandle<Result<Arc<Store>, ReplayError>>> {
+    (mode == crate::diff::Mode::Continuous).then(|| {
+        let index = index.clone();
+        env.blocking("replay-production-store", move || production_store(&index))
+    })
+}
+
 /// Production's state at the end of the window (for the continuous diff).
 pub fn production_store(index: &ProductionIndex) -> Result<Arc<Store>, ReplayError> {
     let store = cursor(index)?;

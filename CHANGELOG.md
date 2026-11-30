@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Replay:** `propose --mode continuous` rebuilds production's store on
+  another CPU while it replays, instead of after it, and applying a turn no
+  longer compiles its savepoints again. M3's replay target is checked on the
+  gate machine ([ADR 0167](docs/adr/0167-replay-target-on-the-gate-machine.md)),
+  where `both` runs at 47x to 62x real time. The test machine, which is
+  slower, stays in `docs/perf.md` as the floor (#611).
 - **Logs:** an orderly shutdown no longer logs the warning "secret refresh
   cycle cancelled"; it is a debug line (#1025).
 - **Logs:** a stop during the blob collector's pass, or any other background
