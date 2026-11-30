@@ -28,7 +28,7 @@ a reviewer signs in with OIDC to read a diff and approve it.
 On Linux (x86_64 or aarch64), the latest release:
 
 ```sh
-curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.6.0/install.sh | sh
+curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.6.1/install.sh | sh
 kronik doctor
 ```
 
@@ -69,18 +69,19 @@ builds an mdBook from `docs/`.
 
 ## Status
 
-The latest release is **v0.6.0** (29 November 2026,
-[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.6.0)):
-the admin web interface, accepted on a single node, and fixes to privacy,
-erasure, forks, durability and performance. Earlier attested releases are
-**v0.5.0**, **v0.4.1** and **v0.4.0**. The historical **v0.3.0** and
-**v0.1.0** remain unsigned, and current consumers refuse their unsigned
-artifacts. `v0.6.0` ships static musl binaries for x86_64 and aarch64 with
-`install.sh`, checksums, CycloneDX SBOMs and two-build byte-equality
-evidence.
+The latest release is **v0.6.1** (30 November 2026,
+[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.6.1)), a
+patch release with the fixes found after v0.6.0 and faster continuous
+replay. v0.6.0 brought the admin web interface, accepted on a single node,
+and fixes to privacy, erasure, forks, durability and performance. Earlier
+attested releases are **v0.6.0**, **v0.5.0**, **v0.4.1** and **v0.4.0**. The
+historical **v0.3.0** and **v0.1.0** remain unsigned, and current consumers
+refuse their unsigned artifacts. `v0.6.1` ships static musl binaries for
+x86_64 and aarch64 with `install.sh`, checksums, CycloneDX SBOMs and
+two-build byte-equality evidence.
 
 `main` is the unreleased `0.7.0-dev` line. The [changelog](CHANGELOG.md)
-lists what changed since `v0.6.0`. As of `v0.6.0`, 140 of the 196 criteria
+lists what changed since `v0.6.1`. As of `v0.6.1`, 146 of the 196 criteria
 in the [build brief](https://github.com/G-man3207/Kronik/wiki/Build-Brief)
 are implemented. The
 [compliance audit](https://github.com/G-man3207/Kronik/wiki/Compliance-audit)
