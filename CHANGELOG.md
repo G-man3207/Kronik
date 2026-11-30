@@ -8,6 +8,11 @@ until the v1.0 compatibility promise takes effect.
 
 - **Logs:** an orderly shutdown no longer logs the warning "secret refresh
   cycle cancelled"; it is a debug line (#1025).
+- **Logs:** a stop during the blob collector's pass, or any other background
+  task's file work, no longer logs a warning such as "the blob collector's
+  pass failed … blob store I/O failed: … task 18655 was cancelled". The
+  runtime's shutdown cancels a file job that has not started, and that was
+  reported as an I/O error (#1011).
 - **`serve --init`:** refuses a binary under `/home`, `/root`, `/run/user`,
   `/tmp` or `/var/tmp`, which the service's sandbox hides, before it changes
   anything; `--dry-run` still prints the plan (#1049). It installed and
