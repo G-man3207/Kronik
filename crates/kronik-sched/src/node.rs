@@ -1420,6 +1420,20 @@ impl Node {
         self.fatal.set(message);
     }
 
+    /// Stops the node as a crash would, while its process goes on (the
+    /// member lost the shard it runs, M16): it is fatal with `message`,
+    /// and the inputs queued for its actors are dropped, so whoever waits
+    /// for one learns at once instead of waiting for a turn that will not
+    /// run here. A root input is retried by its client; a message stays in
+    /// the log or in its sender's outbox, and the shard's next leader runs
+    /// it.
+    pub fn halt(&self, message: String) {
+        self.fatal.set(message);
+        for slot in lock(&self.actors).values_mut() {
+            slot.queue.clear();
+        }
+    }
+
     /// Resolves when a fatal storage failure happens.
     pub async fn wait_fatal(&self) -> String {
         self.fatal.wait().await

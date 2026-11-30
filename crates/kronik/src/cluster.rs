@@ -2196,6 +2196,7 @@ impl Ctx {
                 }
             }
             self.running.remove(s);
+            node.halt(format!("shard {s}'s leadership went"));
             group.stop();
             scope.stop().await;
             drop(node);
