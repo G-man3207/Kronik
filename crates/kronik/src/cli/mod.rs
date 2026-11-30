@@ -1116,6 +1116,13 @@ fn connect_error(endpoint: &http::Endpoint, e: &io::Error) -> ApiError {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             (format!("no Kronik daemon is listening on {shown}"), start)
         }
+        // The root check of `http::connect_unix` refuses with its reason; a
+        // denial by connect(2) itself carries an OS error code instead.
+        io::ErrorKind::PermissionDenied if e.raw_os_error().is_none() => (
+            e.to_string(),
+            "Use a socket on a path that only root controls, or run the command as the user that owns the socket's directory."
+                .to_owned(),
+        ),
         io::ErrorKind::PermissionDenied => (
             format!("permission denied on {shown}"),
             "Run as root or as a member of the socket's group, or pass another socket with `--socket <path>`."
@@ -2332,5 +2339,33 @@ mod tests {
         drop(echo);
         before.local_modes |= LocalModes::ECHO;
         assert_eq!(modes(&tcgetattr(&tty).unwrap()), modes(&before));
+    }
+
+    /// #1041: a refusal by the root check says why; a denial by connect(2)
+    /// keeps the message and hint it had.
+    #[test]
+    fn a_root_refusal_shows_its_reason_and_an_os_denial_keeps_its_hint() {
+        let endpoint = http::Endpoint::Unix(PathBuf::from("/srv/x/api.sock"));
+        let refusal = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing, as root, to connect to the API socket /srv/x/api.sock: the path passes through /srv, which uid 1001 owns",
+        );
+        let shown = connect_error(&endpoint, &refusal);
+        assert_eq!(shown.code, ErrorCode::Unavailable);
+        assert_eq!(shown.message, refusal.to_string());
+        let hint = shown.hint.unwrap_or_default();
+        assert!(
+            hint.starts_with("Use a socket on a path that only root controls"),
+            "{hint}"
+        );
+
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        let shown = connect_error(&endpoint, &denied);
+        assert_eq!(shown.message, "permission denied on /srv/x/api.sock");
+        let hint = shown.hint.unwrap_or_default();
+        assert!(
+            hint.starts_with("Run as root or as a member of the socket's group"),
+            "{hint}"
+        );
     }
 }
