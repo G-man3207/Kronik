@@ -4,7 +4,9 @@
 KRONIK_BIN must name an already-built Linux binary. The already-present official
 debian:13-slim image uses the host's public /usr, /lib and /lib64 read-only as a
 fixture toolchain. Nothing is downloaded, built or installed. Requires root and
-a local Docker daemon with isolated bridge networking. Only the owned router
+a local Docker daemon with isolated bridge networking. On a host that filters
+bridged traffic, it adds an ACCEPT for its own LAN bridge to DOCKER-USER for the
+run (see pass_bridged). Only the owned router
 retains NET_ADMIN; installation route-init drops every capability before serve.
 Both networks are internal, and no host home, configuration or socket is mounted.
 All credentials and roots are disposable FIXTURES, never product-generated roots.
@@ -79,7 +81,7 @@ class Proof:
         self.root.chmod(0o700)
         self.binary, self.image = binary, image
         self.id = "m29-" + uuid.uuid4().hex[:12]
-        self.containers, self.networks = [], []
+        self.containers, self.networks, self.host_rules = [], [], []
         self.env = {"PATH": PATH, "HOME": str(self.root), "LANG": "C.UTF-8"}
         self.install = self.root / "installation"
         self.controller = self.root / "controller"
@@ -140,13 +142,39 @@ class Proof:
 
     def network(self, suffix):
         name = self.id + suffix
+        label = ["--label", OWNER + "=" + self.id]
+        # Docker before 27 takes `--ip` only on a network with a configured
+        # subnet: let Docker choose a free subnet, then create the network
+        # again with it (#1003).
         self.networks.append(name)
-        self.docker("network", "create", "--internal", "--label", OWNER + "=" + self.id, name)
+        self.docker("network", "create", "--internal", *label, name)
+        chosen = self.inspect("network", name)["IPAM"]["Config"][0]["Subnet"]
+        self.docker("network", "rm", name)
+        self.networks.remove(name)
+        self.docker("network", "create", "--internal", "--subnet", chosen, *label, name)
+        self.networks.append(name)
         info = self.inspect("network", name)
         assert info["Internal"] is True
         subnet = ipaddress.ip_network(info["IPAM"]["Config"][0]["Subnet"])
         assert subnet.version == 4 and subnet.is_private
         return name, subnet
+
+    def pass_bridged(self, network):
+        # A host that filters bridged traffic (br_netfilter) runs it through
+        # Docker's isolation rules, and Docker 26's rule for an internal
+        # network drops a frame on its bridge addressed outside its subnet:
+        # the LAN's hop through the router (#1003). DOCKER-USER, which Docker
+        # leaves to the user, then accepts frames that stay on this bridge;
+        # cleanup removes the rule. Routing between the networks stays dropped.
+        switch = Path("/proc/sys/net/bridge/bridge-nf-call-iptables")
+        if not switch.exists() or switch.read_text().strip() != "1":
+            return
+        if self.run("iptables", "-S", "DOCKER-USER", check=False).returncode:
+            return
+        bridge = "br-" + self.inspect("network", network)["Id"][:12]
+        rule = ["DOCKER-USER", "-i", bridge, "-o", bridge, "-j", "ACCEPT"]
+        self.host_rules.append(rule)
+        self.run("iptables", "-I", *rule)
 
     def openssl(self, *arguments):
         return self.run("openssl", *arguments, timeout=10).stdout
@@ -337,6 +365,7 @@ class Proof:
         self.image_provenance = {"requested": self.image, "id": image["Id"], "digests": image.get("RepoDigests", [])}
         self.lan, lan = self.network("-lan")
         self.wan, wan = self.network("-wan")
+        self.pass_bridged(self.lan)
         assert not lan.overlaps(wan), "owned NAT networks overlap"
         self.router_lan, self.router_wan = str(lan[10]), str(wan[10])
         self.install_ip, self.controller_ip = str(lan[11]), str(wan[11])
@@ -504,6 +533,11 @@ class Proof:
                 self.remove_container(name)
             except Exception:
                 errors.append(name)
+        for rule in self.host_rules:
+            try:
+                self.run("iptables", "-D", *rule)
+            except Exception:
+                errors.append("iptables " + " ".join(rule))
         for name in reversed(self.networks):
             try:
                 info = self.inspect("network", name)
