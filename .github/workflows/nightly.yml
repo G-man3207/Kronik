@@ -232,13 +232,15 @@ jobs:
       - name: Install SoftHSM2 and OpenSC
         run: sudo apt-get update && sudo apt-get install -y softhsm2 opensc
       # As root: the token, the helper and the daemon share one user. The
-      # token gets a random label and is deleted at the end.
+      # token gets a random label and is deleted at the end. The scratch is
+      # the script's default under /var/tmp, not $RUNNER_TEMP: as root, the
+      # CLI connects only to a socket reached through directories that root
+      # controls, and $RUNNER_TEMP is under the runner user's home.
       - name: Enroll, start, restart, rewrap, and a wrong PIN
         run: >-
           sudo python3 scripts/e2e-pkcs11.py
           --bin target/release/kronik
           --helper target/release/kronik-keyhelper
-          --dir "$RUNNER_TEMP/pkcs11"
 
   dst-seeds:
     name: DST, 10,000 seeds
