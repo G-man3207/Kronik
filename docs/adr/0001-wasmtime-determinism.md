@@ -5,6 +5,56 @@
 - **Updated:** 2026-10-30 (security patch and upgrade contract), 2026-11-25
   (engine version literal), 2026-11-27 (security patch to 50.0.3)
 
+## Current decision
+
+- The five Wasmtime packages (`wasmtime`, `wasmtime-environ`,
+  `wasmtime-wasi`, `wasmtime-wasi-io` and `wasmtime-wasi-http`) are pinned at
+  exactly `=50.0.3`, `wasmtime-environ` transitively through `wasmtime`, and
+  share the exact linked version, checked against the lockfile (§1; §3;
+  amendment 2026-11-25; amendment 2026-11-27).
+- The `threads`, `component-model-async` and `gc` features are not compiled
+  in, and the engine configuration sets `cranelift_nan_canonicalization`,
+  `wasm_relaxed_simd`, `relaxed_simd_deterministic` and `consume_fuel` to
+  `true` and `wasm_shared_everything_threads` and `epoch_interruption` to
+  `false` (§1; §2).
+- The engine version has the format
+  `kronik-<kronik semver>+wasmtime-<wasmtime semver>`, and `WASMTIME_VERSION`
+  and the Wasmtime part of `ENGINE_VERSION` are the literal `"50.0.3"`,
+  guarded by tests rather than read from `wasmtime_environ::VERSION` (§3;
+  amendment 2026-11-25; amendment 2026-11-27).
+- Any change to the engine configuration ships as a new Kronik version and
+  therefore as a new engine version; a Wasmtime patch follows the same
+  contract, because patch versions are not replay-compatible by assumption,
+  and permits no advisory ignore, engine-name alias, feature change or
+  determinism relaxation (§3; amendment 2026-11-27).
+- Before serving data last written by another engine, even after a patch,
+  the new binary must pass `kronik upgrade check` with the same code hashes
+  in both replay modes, and startup requires a passing report for the exact
+  old/new pair and records `EngineUpgrade` before serving (§3).
+- Precompiled artifacts are `code/<blake3-hex>.<engine-version>.cwasm` files
+  that must come from Kronik's own data directory, never from user input or
+  object storage, and snapshots and shipping never include `.cwasm` files
+  (§4).
+- Each turn creates a new `Store` with new per-turn host data and
+  instantiates from the `InstancePre` created once per code hash at deploy or
+  load, and nothing guest-side survives a turn (§5).
+- Fuel is 50M per turn by default, `Trap::OutOfFuel` maps to
+  `FUEL_EXHAUSTED` and `fuel_used` is part of the canonical outcome, and a
+  `ResourceLimiter` caps the *sum* of all linear memories of the instance at
+  64 MiB by default and refuses growth with `Ok(false)` (§6).
+- WASI's clocks and randomness are Kronik host code: the wall clock is the
+  turn's logical time, the monotonic clock is constant within the turn and
+  its pollables are always ready, the `wasi:random` interfaces draw from
+  ChaCha20 seeded with the 32-byte turn seed on streams 1 to 3, apart from
+  `context.random-bytes` on stream 0, and `wasi:cli/*` has an empty
+  environment, no arguments, no cwd and empty stdin, stdout and stderr
+  becoming log events and `exit` a trap (§7).
+- A component whose top-level imports include anything outside the
+  allowlist, such as `wasi:filesystem`, `wasi:sockets`,
+  `wasi:clocks/timezone` or WASI 0.3, is rejected before compilation with
+  `IMPORT_NOT_ALLOWED`, and the linker contains only the allowlisted
+  interfaces (§7; §8).
+
 ## Context
 
 Every turn must be a deterministic function of code hash, engine version,
