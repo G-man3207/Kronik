@@ -13,7 +13,7 @@ dir="${1:-/var/tmp/kronik-perf}"
 port="${2:-47813}"
 secs="${3:-10}"
 bin="$(realpath "${KRONIK_BIN:-${CARGO_TARGET_DIR:-target}/release/kronik}")"
-load="${LOADGEN:-tools/loadgen/target/release/kronik-loadgen}"
+load="${LOADGEN:-${CARGO_TARGET_DIR:-tools/loadgen/target}/release/kronik-loadgen}"
 sock="$dir/api.sock"
 pid=""
 

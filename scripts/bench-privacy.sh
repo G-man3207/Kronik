@@ -29,9 +29,9 @@ secs="${4:-10}"
 work=/var/tmp/kronik-bench-privacy
 port=47851
 api_port=47852
-load=(nice -n "${NICE:-0}" tools/loadgen/target/release/kronik-loadgen)
+load=(nice -n "${NICE:-0}" "${CARGO_TARGET_DIR:-tools/loadgen/target}/release/kronik-loadgen")
 mkdir -p "$work"
-(cd tools/loadgen && cargo build -q --release)
+cargo build -q --release --manifest-path tools/loadgen/Cargo.toml
 
 build() { # REF -> path of its kronik binary
     local ref="$1" sha

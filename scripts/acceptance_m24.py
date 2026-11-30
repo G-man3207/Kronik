@@ -138,7 +138,10 @@ class Node:
 
 
 def loadgen(port, args):
-    binary = env("LOADGEN", str(ROOT / "tools/loadgen/target/release/kronik-loadgen"))
+    # Where cargo puts it, also with CARGO_TARGET_DIR set (relative to ROOT,
+    # where acceptance-m24.sh builds it).
+    target = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "tools/loadgen/target")
+    binary = env("LOADGEN", str(target / "release/kronik-loadgen"))
     return subprocess.Popen([binary, "chat", "--addr", f"127.0.0.1:{port}", *args], stdout=subprocess.PIPE, text=True)
 
 
