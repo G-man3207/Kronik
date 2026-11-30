@@ -88,9 +88,10 @@ class CompatibilityIndexTest(unittest.TestCase):
         return next(case for case in self.index["releases"] if case["release"] == release)
 
     def test_from_v0_5_0_a_release_has_its_media_and_room_components(self):
-        loaded = self.load()
-        self.assertEqual({"counter", "notes", "media", "room"}, {item["role"] for item in loaded[-1]["components"]})
-        self.assertEqual("v0.5.0", loaded[-1]["release"])
+        later = [case for case in self.load() if VERIFY["corpus"].records_blobs_and_connections(case["release"])]
+        self.assertEqual("v0.5.0", later[0]["release"])
+        for case in later:
+            self.assertEqual({"counter", "notes", "media", "room"}, {item["role"] for item in case["components"]})
 
     def test_the_blob_and_connection_guests_come_together(self):
         case = self.case("v0.5.0")
@@ -187,8 +188,10 @@ class ReleaseTagCoverageTest(unittest.TestCase):
         self.revisions = {case["release"]: case["producer_revision"] for case in self.cases}
 
     def test_a_published_release_tag_needs_a_corpus_case(self):
-        revisions = {**self.revisions, "v0.6.0": "f" * 40}
-        with self.assertRaisesRegex(VERIFY["Violation"], "v0\\.6\\.0 has no corpus case"):
+        # The minor release after the newest case, which has no case yet.
+        tag = f"v0.{max(VERIFY['corpus'].release_version(release)[0] for release in self.revisions) + 1}.0"
+        revisions = {**self.revisions, tag: "f" * 40}
+        with self.assertRaisesRegex(VERIFY["Violation"], tag.replace(".", "\\.") + " has no corpus case"):
             VERIFY["check_release_tags"](self.cases, revisions)
 
     def test_a_corpus_case_needs_a_published_release_tag(self):
