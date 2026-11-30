@@ -67,6 +67,10 @@ const COMMANDS: &[(&str, Output)] = &[
         "cluster status",
         Output::Api(&[("", "GET", "/v1/cluster/status")]),
     ),
+    (
+        "cluster leave",
+        Output::None("it prints the member that left"),
+    ),
     ("init", Output::Local(of::<crate::project::init::Created>)),
     (
         "build",

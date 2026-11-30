@@ -53,6 +53,7 @@ against both.
 | `kronik cluster token` | no JSON: it prints the token |
 | `kronik cluster join` | no JSON: it prints the member id it joined as |
 | `kronik cluster status` | [`ClusterStatusResponse`](#clusterstatusresponse) (`GET /v1/cluster/status`) |
+| `kronik cluster leave` | no JSON: it prints the member that left |
 | `kronik init` | [`Created`](#created), from the CLI itself |
 | `kronik build` | [`BuildOutput`](#buildoutput), from the CLI itself |
 | `kronik deploy` | [`DeployResponse`](#deployresponse) (`POST /v1/deployments`) |
