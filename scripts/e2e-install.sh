@@ -15,8 +15,9 @@
 #
 # Usage: [RUNSC=1] scripts/e2e-install.sh [RELEASE_DIR] [PORT]
 # Defaults: dist/release and port 47950 for the HTTP server. Needs docker and
-# python3. The container (kronik-e2e-install-<pid>), the HTTP server and the
-# temporary copy are removed at exit.
+# python3. The container (kronik-e2e-install-<pid>, from Ubuntu 24.04 pinned
+# by digest), the HTTP server and the temporary copy are removed at exit.
+# The Release workflow runs it on the attested archives, after attestation.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -53,7 +54,7 @@ done
 docker run --rm --name "$name" --network host \
     -e RUNSC="${RUNSC:-0}" -e PORT="$port" \
     -v "$release:/release:ro" -v "$work/bad:/bad:ro" -v "$work/unsigned:/unsigned:ro" \
-    ubuntu:24.04 bash -euo pipefail -c '
+    ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b bash -euo pipefail -c '
 apt-get update -qq >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bzip2 >/dev/null
 
