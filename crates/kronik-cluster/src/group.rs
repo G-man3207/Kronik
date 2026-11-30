@@ -66,10 +66,18 @@ pub struct GroupConfig {
     pub raft: raft::Config,
     /// Entries known to be committed, such as the applied index.
     pub committed: Index,
-    /// Hand committed records to [`Group::next_committed`] (the metadata
-    /// group's state machine).
-    pub deliver_committed: bool,
+    /// Hand the committed cluster records (`ClusterTerm`, `ClusterConfig`,
+    /// `ClusterMeta`) after this LSN to [`Group::next_committed`].
+    pub deliver_from: Option<Lsn>,
+    /// Runs before a follower steps an append that carries entries, with
+    /// the sender and the entries; an `Err` drops the message (the leader
+    /// sends it again). The member fetches a deployment's code here.
+    pub before_write: Option<BeforeWrite>,
 }
+
+/// See [`GroupConfig::before_write`].
+pub type BeforeWrite =
+    Arc<dyn Fn(NodeId, Bytes) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
 enum Input {
     Tick,
@@ -101,6 +109,8 @@ struct Shared {
     status: Mutex<GroupStatus>,
     changed: Notify,
     commit: AtomicU64,
+    /// The last LSN handed to `next_committed`'s queue (or skipped).
+    delivered: AtomicU64,
     /// Committed records not yet taken by [`Group::next_committed`].
     committed: Mutex<std::collections::VecDeque<(Lsn, Record)>>,
 }
@@ -142,6 +152,7 @@ impl Group {
             status: Mutex::new(GroupStatus::default()),
             changed: Notify::new(),
             commit: AtomicU64::new(raft.commit()),
+            delivered: AtomicU64::new(cfg.deliver_from.unwrap_or(0)),
             committed: Mutex::new(Default::default()),
         });
         let (tx, rx) = mpsc::unbounded_channel();
@@ -157,7 +168,8 @@ impl Group {
             cache: Cache::default(),
             shared: shared.clone(),
             published: 0,
-            applied: if cfg.deliver_committed { 0 } else { Lsn::MAX },
+            applied: cfg.deliver_from.unwrap_or(Lsn::MAX),
+            before_write: cfg.before_write,
             pending: Vec::new(),
             was_leader: false,
         };
@@ -203,7 +215,17 @@ impl Group {
         }
     }
 
-    /// The next committed record, for a group that delivers them.
+    /// The LSN through which committed cluster records were queued.
+    pub fn delivered(&self) -> Lsn {
+        self.shared.delivered.load(Ordering::Acquire)
+    }
+
+    /// A committed cluster record if one is queued.
+    pub fn try_committed(&self) -> Option<(Lsn, Record)> {
+        lock(&self.shared.committed).pop_front()
+    }
+
+    /// The next committed cluster record, for a group that delivers them.
     pub async fn next_committed(&self) -> (Lsn, Record) {
         loop {
             let notified = self.shared.changed.notified();
@@ -331,6 +353,7 @@ struct Driver {
     /// The last record handed to `next_committed`; `Lsn::MAX` when the
     /// group does not deliver them.
     applied: Lsn,
+    before_write: Option<BeforeWrite>,
     /// Proposals waiting for their commit.
     pending: Vec<(Lsn, oneshot::Sender<Result<Lsn, String>>)>,
     was_leader: bool,
@@ -383,6 +406,14 @@ impl Driver {
                     }
                     _ => 0,
                 };
+                if first != 0
+                    && !entries.is_empty()
+                    && let Some(hook) = &self.before_write
+                    && let Err(e) = hook(env.from, entries.clone()).await
+                {
+                    tracing::warn!(group = self.id, from = env.from, error = %e, "an append waits");
+                    return Ok(());
+                }
                 let step = self.raft.step(env).map_err(|e| e.to_string())?;
                 if let Step::Write {
                     truncate,
@@ -407,12 +438,7 @@ impl Driver {
                 }
             }
             Input::Persisted(lsn) => self.raft.local_persisted(lsn),
-            Input::Propose { record, done } => match self.append_own(*record).await {
-                Ok(lsn) => self.pending.push((lsn, done)),
-                Err(e) => {
-                    let _ = done.send(Err(e));
-                }
-            },
+            Input::Propose { record, done } => self.propose(*record, done).await,
             Input::Membership { next, done } => {
                 if let Err(e) = self.raft.check_config(&next) {
                     let _ = done.send(Err(e.to_string()));
@@ -422,24 +448,7 @@ impl Driver {
                     voters: next.voters.iter().copied().collect(),
                     learners: next.learners.iter().copied().collect(),
                 });
-                match &self.writer {
-                    // The node's writer appends it; its reserve proposes it.
-                    Some((_, append)) => {
-                        let append = append.clone();
-                        self.env.spawn(
-                            "raft-membership",
-                            Box::pin(async move {
-                                let _ = done.send(append(record).await);
-                            }),
-                        );
-                    }
-                    None => match self.append_own(record).await {
-                        Ok(lsn) => self.pending.push((lsn, done)),
-                        Err(e) => {
-                            let _ = done.send(Err(e));
-                        }
-                    },
-                }
+                self.propose(record, done).await;
             }
             Input::Transfer(to) => {
                 if let Err(e) = self.raft.transfer_leadership(to) {
@@ -467,6 +476,27 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// A leader's own record: through the node's writer once it owns the
+    /// log (its reserve proposes it), else through the replica.
+    async fn propose(&mut self, record: Record, done: oneshot::Sender<Result<Lsn, String>>) {
+        if let Some((_, append)) = &self.writer {
+            let append = append.clone();
+            self.env.spawn(
+                "raft-propose",
+                Box::pin(async move {
+                    let _ = done.send(append(record).await);
+                }),
+            );
+            return;
+        }
+        match self.append_own(record).await {
+            Ok(lsn) => self.pending.push((lsn, done)),
+            Err(e) => {
+                let _ = done.send(Err(e));
+            }
+        }
     }
 
     /// A node writer's batch: reserve it in the core, entry runs and
@@ -500,6 +530,16 @@ impl Driver {
                     run += 1;
                 }
                 Some(next) => {
+                    if self.raft.check_config(&next).is_err() {
+                        // Two changes raced: this one stays a record without
+                        // effect, the caller sees the membership unchanged.
+                        tracing::warn!(group = self.id, lsn, "a membership change was refused");
+                        if run == 0 {
+                            run_start = *lsn;
+                        }
+                        run += 1;
+                        continue;
+                    }
                     if run > 0 {
                         check(
                             self.raft.propose(run).map_err(|e| e.to_string())?,
@@ -567,9 +607,11 @@ impl Driver {
         entries: Bytes,
     ) -> Result<(), String> {
         let Some(replica) = self.replica.as_mut() else {
-            return Err(
-                "a newer leader's entries arrived while this node's writer owns the log".into(),
-            );
+            return Err(format!(
+                "leadership lost to member {} in term {}: this member restarts as a follower",
+                self.raft.leader().unwrap_or(0),
+                self.raft.term()
+            ));
         };
         if let Some(t) = truncate {
             replica.truncate(t).await.map_err(|e| e.to_string())?;
@@ -661,7 +703,10 @@ impl Driver {
                 let _ = done.send(Err("leadership lost".into()));
             }
             if self.writer.is_some() {
-                return Err("leadership lost while this node's writer owned the log".into());
+                return Err(format!(
+                    "leadership lost in term {}: this member restarts as a follower",
+                    self.raft.term()
+                ));
             }
         }
         self.was_leader = leader;
@@ -684,33 +729,32 @@ impl Driver {
         }
         let mut out = Vec::new();
         while self.applied < commit {
-            let lsn = self.applied + 1;
-            let Some(bytes) = self.entry(lsn).await? else {
-                return Err(format!("committed entry {lsn} is not in the log"));
-            };
-            let kind = *bytes.get(16).ok_or("short envelope")?;
-            let record = Record::decode(kind, bytes.get(kronik_log::ENVELOPE_LEN..).unwrap_or(&[]))
-                .map_err(|e| format!("STORAGE_CORRUPT: entry {lsn}: {e}"))?;
-            out.push((lsn, record));
-            self.applied = lsn;
+            let from = self.applied + 1;
+            let parts = self.entries(from, commit).await?;
+            if parts.is_empty() {
+                return Err(format!("committed entry {from} is not in the log"));
+            }
+            for (i, bytes) in parts.iter().enumerate() {
+                let lsn = from + i as u64;
+                let kind = *bytes.get(16).ok_or("short envelope")?;
+                if (kronik_proto::kind::CLUSTER_TERM..=kronik_proto::kind::CLUSTER_META)
+                    .contains(&kind)
+                {
+                    let record =
+                        Record::decode(kind, bytes.get(kronik_log::ENVELOPE_LEN..).unwrap_or(&[]))
+                            .map_err(|e| format!("STORAGE_CORRUPT: entry {lsn}: {e}"))?;
+                    out.push((lsn, record));
+                }
+            }
+            self.applied = from + parts.len() as u64 - 1;
         }
         if !out.is_empty() {
             lock(&self.shared.committed).extend(out);
-            self.shared.changed.notify_waiters();
         }
+        // Waiters for records also wait for the applied index.
+        self.shared.delivered.store(self.applied, Ordering::Release);
+        self.shared.changed.notify_waiters();
         Ok(())
-    }
-
-    async fn entry(&mut self, lsn: Lsn) -> Result<Option<Bytes>, String> {
-        if let Some(b) = self.cache.entries.get(&lsn) {
-            return Ok(Some(b.clone()));
-        }
-        let read = self
-            .reader
-            .read(lsn, lsn, 1)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(read.map(|(b, _)| b))
     }
 
     /// Entries `from ..= to`, from memory or disk, up to the message size.

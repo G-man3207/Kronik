@@ -76,7 +76,8 @@ impl Cluster {
                     state,
                     raft,
                     committed: 0,
-                    deliver_committed: true,
+                    deliver_from: Some(0),
+                    before_write: None,
                 },
                 Arc::new(Port {
                     net: net.clone(),
@@ -162,12 +163,22 @@ async fn elect_commit_deliver() {
     let leader = c.leader().await;
     let lsn = c.group(leader).propose(policy(1)).await.unwrap();
     assert_eq!(lsn, 2, "the leader's term entry is 1");
+    let member = Record::ClusterMeta(pb::ClusterMeta {
+        change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+            node: 4,
+            address: "a".into(),
+            ..Default::default()
+        })),
+    });
+    let lsn = c.group(leader).propose(member.clone()).await.unwrap();
+    assert_eq!(lsn, 3);
+    // Only cluster records are delivered.
     for id in 1..=3 {
         committed_until(&c.group(id), lsn).await;
         let (l1, r1) = c.group(id).next_committed().await;
         assert!(matches!(r1, Record::ClusterTerm(_)) && l1 == 1);
         let (l2, r2) = c.group(id).next_committed().await;
-        assert_eq!((l2, r2), (2, policy(1)));
+        assert_eq!((l2, &r2), (3, &member));
     }
     // A follower refuses its own proposals.
     let follower = (1..=3).find(|id| *id != leader).unwrap();

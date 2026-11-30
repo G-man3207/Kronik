@@ -1,0 +1,535 @@
+//! The members' transport (docs/design/m16-cluster.md §7): HTTP/2 over TLS
+//! 1.3 with certificates from the cluster's CA. A member names itself by the
+//! serial number of its certificate, so the sender of a message is the
+//! connection's client certificate, never a field in the frame.
+//!
+//! `POST /raft` carries a [`Frame`] of Raft messages and answers with an
+//! empty 200; replies travel as frames the other way. Other paths go to the
+//! [`Handler`]: `/join` is the only one a client without a certificate may
+//! call.
+#![allow(clippy::disallowed_methods)] // the real network, outside DST (ADR 0004 §3)
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use hyper::http::{Method, Request, Response, StatusCode};
+use kronik_core::env::BoxFuture;
+use prost::Message as _;
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::raft::NodeId;
+use crate::wire::{FRAME_VERSION, Frame, WireMessage};
+
+/// The name every member's certificate carries and every client checks.
+pub const SERVER_NAME: &str = "kronik-cluster";
+/// The largest request or response body.
+const MAX_BODY: usize = 64 << 20;
+/// Messages queued for one peer before new ones are dropped.
+const QUEUE: usize = 8192;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("cluster TLS: {0}")]
+    Tls(String),
+    #[error("cluster transport: {0}")]
+    Io(String),
+}
+
+fn tls_err(e: impl std::fmt::Display) -> TransportError {
+    TransportError::Tls(e.to_string())
+}
+
+fn io_err(e: impl std::fmt::Display) -> TransportError {
+    TransportError::Io(e.to_string())
+}
+
+/// A member's TLS material, in PEM.
+#[derive(Clone)]
+pub struct Identity {
+    pub ca: String,
+    pub cert: String,
+    pub key: String,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Identity { .. }")
+    }
+}
+
+/// What a member does with what it receives.
+pub trait Handler: Send + Sync + 'static {
+    /// Raft messages from member `from`.
+    fn raft(&self, from: NodeId, messages: Vec<WireMessage>);
+    /// Any other request: `from` is `None` for a client without a
+    /// certificate. Answers with a status and a body.
+    fn call(
+        &self,
+        from: Option<NodeId>,
+        path: String,
+        body: Bytes,
+    ) -> BoxFuture<'static, (u16, Bytes)>;
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, TransportError> {
+    CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(tls_err)
+}
+
+fn roots(ca: &str) -> Result<Arc<rustls::RootCertStore>, TransportError> {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in certs(ca)? {
+        roots.add(c).map_err(tls_err)?;
+    }
+    Ok(Arc::new(roots))
+}
+
+/// The client configuration of a member: its certificate, the CA as the
+/// only root.
+pub fn client_config(id: &Identity) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let key = PrivateKeyDer::from_pem_slice(id.key.as_bytes()).map_err(tls_err)?;
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_err)?
+        .with_root_certificates(roots(&id.ca)?)
+        .with_client_auth_cert(certs(&id.cert)?, key)
+        .map_err(tls_err)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// The client configuration of a joiner: no certificate, and the server's
+/// chain must contain the CA with SHA-256 `pin`.
+pub fn pinned_config(pin: [u8; 32]) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_err)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned { pin }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// Verifies a server against the CA in its own chain whose SHA-256 is the
+/// pin: the CA is the pin's, and the chain is checked as with the CA as the
+/// root.
+#[derive(Debug)]
+struct Pinned {
+    pin: [u8; 32],
+}
+
+impl rustls::client::danger::ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let ca = intermediates
+            .iter()
+            .find(|c| sha256(c) == self.pin)
+            .ok_or_else(|| {
+                rustls::Error::General("the cluster's CA does not match the join token".into())
+            })?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(ca.clone().into_owned())
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .map_err(|e| rustls::Error::General(e.to_string()))?
+            .verify_server_cert(end_entity, &[], server_name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not used".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// SHA-256 of a certificate's DER.
+pub fn sha256(der: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(der).into()
+}
+
+/// The member a certificate of the cluster's CA names: its serial number.
+pub fn node_of(der: &[u8]) -> Option<NodeId> {
+    fn tlv(b: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+        if *b.first()? != tag {
+            return None;
+        }
+        let l0 = usize::from(*b.get(1)?);
+        let (len, hdr) = if l0 < 0x80 {
+            (l0, 2)
+        } else {
+            let n = l0 & 0x7f;
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let mut len = 0usize;
+            for i in 0..n {
+                len = (len << 8) | usize::from(*b.get(2 + i)?);
+            }
+            (len, 2 + n)
+        };
+        Some((b.get(hdr..hdr + len)?, b.get(hdr + len..)?))
+    }
+    let (cert, _) = tlv(der, 0x30)?;
+    let (mut tbs, _) = tlv(cert, 0x30)?;
+    if tbs.first() == Some(&0xa0) {
+        tbs = tlv(tbs, 0xa0)?.1;
+    }
+    let (serial, _) = tlv(tbs, 0x02)?;
+    let digits: Vec<u8> = serial.iter().copied().skip_while(|b| *b == 0).collect();
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    let id = digits
+        .iter()
+        .fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+    (id != 0).then_some(id)
+}
+
+/// Serves members on `listener` until the process ends.
+pub async fn serve(
+    listener: TcpListener,
+    id: &Identity,
+    handler: Arc<dyn Handler>,
+) -> Result<(), TransportError> {
+    let key = PrivateKeyDer::from_pem_slice(id.key.as_bytes()).map_err(tls_err)?;
+    let verifier =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(roots(&id.ca)?, provider())
+            .allow_unauthenticated()
+            .build()
+            .map_err(tls_err)?;
+    // The chain carries the CA, so a joiner can check it against its pin.
+    let mut chain = certs(&id.cert)?;
+    chain.extend(certs(&id.ca)?);
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_err)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .map_err(tls_err)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    loop {
+        let (tcp, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "cluster accept");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let acceptor = acceptor.clone();
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            let tls = match tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => {
+                    tracing::debug!(%peer, error = %e, "cluster TLS handshake");
+                    return;
+                }
+                Err(_) => return,
+            };
+            let from = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .and_then(|c| node_of(c));
+            if let Err(e) = connection(tls, from, handler).await {
+                tracing::debug!(%peer, error = %e, "cluster connection");
+            }
+        });
+    }
+}
+
+async fn connection(
+    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    from: Option<NodeId>,
+    handler: Arc<dyn Handler>,
+) -> Result<(), h2::Error> {
+    let mut conn = h2::server::Builder::new()
+        .max_frame_size(1 << 20)
+        .initial_window_size(8 << 20)
+        .initial_connection_window_size(32 << 20)
+        .handshake(tls)
+        .await?;
+    while let Some(req) = conn.accept().await {
+        let (req, respond) = req?;
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            let (status, body) = request(req, from, handler).await;
+            reply(respond, status, body);
+        });
+    }
+    Ok(())
+}
+
+async fn request(
+    req: Request<h2::RecvStream>,
+    from: Option<NodeId>,
+    handler: Arc<dyn Handler>,
+) -> (u16, Bytes) {
+    let path = req.uri().path().to_owned();
+    let post = req.method() == Method::POST;
+    let body = match read_body(req.into_body()).await {
+        Ok(b) => b,
+        Err(e) => return (400, Bytes::from(e)),
+    };
+    match (path.as_str(), from) {
+        ("/raft", Some(from)) if post => match Frame::decode(body) {
+            Ok(f) if f.version == FRAME_VERSION => {
+                handler.raft(from, f.messages);
+                (200, Bytes::new())
+            }
+            Ok(f) => (400, Bytes::from(format!("frame version {}", f.version))),
+            Err(e) => (400, Bytes::from(e.to_string())),
+        },
+        ("/join", _) => handler.call(from, path, body).await,
+        (_, None) => (
+            401,
+            Bytes::from_static(b"a member's certificate is required"),
+        ),
+        _ => handler.call(from, path, body).await,
+    }
+}
+
+fn reply(mut respond: h2::server::SendResponse<Bytes>, status: u16, body: Bytes) {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let Ok(res) = Response::builder().status(status).body(()) else {
+        return;
+    };
+    let Ok(mut stream) = respond.send_response(res, body.is_empty()) else {
+        return;
+    };
+    if !body.is_empty() {
+        let _ = stream.send_data(body, true);
+    }
+}
+
+async fn read_body(mut body: h2::RecvStream) -> Result<Bytes, String> {
+    let mut buf = BytesMut::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        let _ = body.flow_control().release_capacity(chunk.len());
+        if buf.len() + chunk.len() > MAX_BODY {
+            return Err("body too large".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+type Sender = h2::client::SendRequest<Bytes>;
+
+async fn connect(addr: &str, cfg: Arc<rustls::ClientConfig>) -> Result<Sender, TransportError> {
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| io_err(format!("connecting to {addr} timed out")))?
+        .map_err(|e| io_err(format!("connecting to {addr}: {e}")))?;
+    let _ = tcp.set_nodelay(true);
+    let name = ServerName::try_from(SERVER_NAME).map_err(tls_err)?;
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, TlsConnector::from(cfg).connect(name, tcp))
+        .await
+        .map_err(|_| io_err(format!("TLS with {addr} timed out")))?
+        .map_err(|e| tls_err(format!("{addr}: {e}")))?;
+    let (send, conn) = h2::client::Builder::new()
+        .max_frame_size(1 << 20)
+        .initial_window_size(8 << 20)
+        .initial_connection_window_size(32 << 20)
+        .handshake(tls)
+        .await
+        .map_err(io_err)?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!(error = %e, "cluster client connection");
+        }
+    });
+    Ok(send)
+}
+
+async fn post(send: &mut Sender, path: &str, body: Bytes) -> Result<(u16, Bytes), TransportError> {
+    let mut ready = send.clone().ready().await.map_err(io_err)?;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://{SERVER_NAME}{path}"))
+        .body(())
+        .map_err(io_err)?;
+    let (res, mut stream) = ready.send_request(req, false).map_err(io_err)?;
+    stream.send_data(body, true).map_err(io_err)?;
+    let res = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let res = res.await.map_err(io_err)?;
+        let status = res.status().as_u16();
+        let body = read_body(res.into_body()).await.map_err(io_err)?;
+        Ok::<_, TransportError>((status, body))
+    })
+    .await
+    .map_err(|_| io_err("request timed out"))??;
+    *send = ready;
+    Ok(res)
+}
+
+/// One request to the member at `addr`, on a connection of its own.
+pub async fn call(
+    addr: &str,
+    cfg: Arc<rustls::ClientConfig>,
+    path: &str,
+    body: Bytes,
+) -> Result<(u16, Bytes), TransportError> {
+    let mut send = connect(addr, cfg).await?;
+    post(&mut send, path, body).await
+}
+
+/// Raft messages to other members: a queue and a connection per member.
+pub struct Links {
+    cfg: Arc<rustls::ClientConfig>,
+    links: Mutex<HashMap<NodeId, Link>>,
+}
+
+struct Link {
+    addr: Arc<Mutex<String>>,
+    tx: mpsc::Sender<WireMessage>,
+}
+
+impl Links {
+    pub fn new(cfg: Arc<rustls::ClientConfig>) -> Arc<Links> {
+        Arc::new(Links {
+            cfg,
+            links: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn client_config(&self) -> Arc<rustls::ClientConfig> {
+        self.cfg.clone()
+    }
+
+    /// Where member `id` listens; a new address applies to its next
+    /// connection.
+    pub fn set_address(&self, id: NodeId, addr: String) {
+        let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = links.get(&id) {
+            *l.addr.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+            return;
+        }
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let addr = Arc::new(Mutex::new(addr));
+        tokio::spawn(run_link(id, addr.clone(), self.cfg.clone(), rx));
+        links.insert(id, Link { addr, tx });
+    }
+
+    pub fn address(&self, id: NodeId) -> Option<String> {
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        links
+            .get(&id)
+            .map(|l| l.addr.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Queues `msg` for member `to`; dropped if its address is unknown or
+    /// its queue is full (Raft resends).
+    pub fn send(&self, to: NodeId, msg: WireMessage) {
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = links.get(&to) {
+            let _ = l.tx.try_send(msg);
+        }
+    }
+}
+
+async fn run_link(
+    id: NodeId,
+    addr: Arc<Mutex<String>>,
+    cfg: Arc<rustls::ClientConfig>,
+    mut rx: mpsc::Receiver<WireMessage>,
+) {
+    let mut conn: Option<Sender> = None;
+    let mut backoff = Duration::from_millis(50);
+    while let Some(first) = rx.recv().await {
+        let mut messages = vec![first];
+        while messages.len() < 4096 {
+            match rx.try_recv() {
+                Ok(m) => messages.push(m),
+                Err(_) => break,
+            }
+        }
+        if conn.is_none() {
+            let to = addr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match connect(&to, cfg.clone()).await {
+                Ok(c) => {
+                    conn = Some(c);
+                    backoff = Duration::from_millis(50);
+                }
+                Err(e) => {
+                    tracing::debug!(member = id, error = %e, "cluster link");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                    continue;
+                }
+            }
+        }
+        let Some(send) = conn.as_mut() else {
+            continue;
+        };
+        let body = Frame {
+            version: FRAME_VERSION,
+            messages,
+        }
+        .encode_to_vec();
+        match post(send, "/raft", Bytes::from(body)).await {
+            Ok((200, _)) => {}
+            Ok((status, body)) => {
+                tracing::warn!(member = id, status, body = %String::from_utf8_lossy(&body), "cluster link refused a frame");
+            }
+            Err(e) => {
+                tracing::debug!(member = id, error = %e, "cluster link");
+                conn = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

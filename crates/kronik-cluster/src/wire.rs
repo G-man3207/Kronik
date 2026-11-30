@@ -53,6 +53,11 @@ pub struct WireMessage {
     /// The envelopes of the entries an append carries.
     #[prost(bytes = "bytes", tag = "11")]
     pub entries: Bytes,
+    /// The sender's privacy keystore revision when it sent an append with
+    /// entries (0: none): a follower brings its keystore up to it before it
+    /// writes them, so a committed sealed value's key is on a majority.
+    #[prost(uint64, tag = "12")]
+    pub keystore_revision: u64,
 }
 
 /// Messages from one member to another. The receiver takes the sender from
@@ -286,13 +291,18 @@ pub async fn load_state(env: &Env, path: &Path) -> Result<Option<Persistent>, St
         .map_err(|e| format!("STORAGE_CORRUPT: {}: {e}", path.display()))
 }
 
-/// Writes `raft.state` durably: a temporary file, fsynced, renamed over it,
-/// and the directory fsynced.
+/// Writes `raft.state` durably.
 pub async fn save_state(env: &Env, path: &Path, p: &Persistent) -> std::io::Result<()> {
-    let tmp = path.with_extension("state.tmp");
+    save_file(env, path, &encode_state(p)).await
+}
+
+/// Writes `bytes` to `path` durably: a temporary file, fsynced, renamed over
+/// it, and the directory fsynced.
+pub async fn save_file(env: &Env, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
     let file = env.fs.open(tmp.clone(), OpenMode::ReadWriteCreate).await?;
     file.set_len(0).await?;
-    file.write_at(0, Bytes::from(encode_state(p))).await?;
+    file.write_at(0, Bytes::copy_from_slice(bytes)).await?;
     file.sync_data().await?;
     env.fs.rename(tmp, path.to_path_buf()).await?;
     let dir = path
