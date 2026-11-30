@@ -3,7 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-10-24
 - **Updated:** 2026-10-30 (security patch and upgrade contract), 2026-11-25
-  (engine version literal), 2026-11-27 (security patch to 50.0.3)
+  (engine version literal), 2026-11-27 (security patch to 50.0.3), 2026-11-30
+  (the import allowlist since M22 and M24)
 
 ## Current decision
 
@@ -53,7 +54,7 @@
   allowlist, such as `wasi:filesystem`, `wasi:sockets`,
   `wasi:clocks/timezone` or WASI 0.3, is rejected before compilation with
   `IMPORT_NOT_ALLOWED`, and the linker contains only the allowlisted
-  interfaces (§7; §8).
+  interfaces (§7; §8; amendment 2026-11-30).
 
 ## Context
 
@@ -446,3 +447,24 @@ The recorded engine identity changes with it, so data written by a 50.0.1
 engine needs a passing `kronik upgrade check` for the exact pair before the
 new daemon serves it. That check against data from a real 50.0.1 binary has
 not been run for this patch yet; it is required before the next release.
+
+## Amendment (2026-11-30): the import allowlist since M22 and M24
+
+Section 8 lists the allowlist of M1. Later decisions extended it, and
+`crates/kronik-runtime/src/allowlist.rs` (`KRONIK_INTERFACES` and
+`WASI_INTERFACES`) holds the current list:
+
+- `wasi:http/types` and `wasi:http/outgoing-handler` at 0.2.x are allowed
+  since M22, because standard `fetch` is the `http.fetch` effect
+  ([ADR 0070](0070-wasi-http-outgoing-handler.md)). The other `wasi:http`
+  interfaces are still rejected.
+- `kronik:actor/connections` (M24) and `kronik:actor/blobs` (M25,
+  [ADR 0121](0121-blob-interface-and-wasi-0-3.md)) are `kronik:actor`
+  interfaces of the additive 0.1.1 ABI
+  ([ADR 0113](0113-v05-actor-abi.md)), allowed at any 0.1.x like the others.
+
+The rest of section 8 holds. The check reads the outer component's
+top-level imports before compilation, and `wasi:filesystem`,
+`wasi:sockets`, `wasi:clocks/timezone`, WASI 0.3, other packages,
+unversioned names and bare function imports are rejected with
+`IMPORT_NOT_ALLOWED`.
