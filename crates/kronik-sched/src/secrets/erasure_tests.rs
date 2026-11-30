@@ -360,6 +360,36 @@ fn an_erasure_is_recertified_without_a_pass_of_the_secret_cycle() {
     });
 }
 
+/// The certificate that an erasure's epoch retires comes back before the
+/// snapshot that follows the erasure, not after it. The snapshot copies the
+/// state, and the reads that remove secret values answered
+/// SECRET_UNAVAILABLE for as long as it took (#1061). The check below does
+/// not wake the secret cycle, as a read that fails would.
+#[test]
+fn the_snapshot_after_an_erasure_does_not_hold_up_the_certificate() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let node = private_node(data.path(), env()).await;
+        let runtime = node.runtime().unwrap().clone();
+        let epoch = node.epoch();
+        // The snapshot after the erasure waits for this lock.
+        let snapshots = node.snapshot_lock.clone().lock_owned().await;
+        let erasing = tokio::spawn({
+            let node = node.clone();
+            async move { erase(&node, "user:1").await }
+        });
+        within(&node, "the certificate coming back", async {
+            while node.epoch() == epoch || !runtime.cache.complete(node.epoch()) {
+                node.env.clock.sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(!erasing.is_finished(), "the erasure took no snapshot");
+        drop(snapshots);
+        erasing.await.unwrap();
+    });
+}
+
 #[test]
 fn an_erasure_while_a_certification_reads_the_log_does_not_refuse_it() {
     run(async {

@@ -10,8 +10,11 @@ until the v1.0 compatibility promise takes effect.
   "native-current prepare unavailable; applying without the certified
   capture and retrying the rebuild", and no longer schedules a full rebuild
   of the secret inventory. The erasure's configuration epoch retires the
-  inventory, and the node certifies it again from its cached catalogue, as
-  after any other configuration change (#1061).
+  inventory, as any configuration change does, and the node now certifies
+  it again from its cached catalogue before the snapshot that follows the
+  erasure, not after it. The reads that remove secret values answer 503
+  `SECRET_UNAVAILABLE` until then, usually a few milliseconds. Before, that
+  could last until the snapshot ended, which grows with the state (#1061).
 
 ## v0.6.1 — 2026-11-30
 

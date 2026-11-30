@@ -227,3 +227,16 @@ of the inventory (#1061).
    configuration commit restores it, as after a grant. Dirtying every name
    would have cost a full rebuild per erasure instead: the prepare and its
    finish wake the secret cycle, which then finds the certificate dirty.
+16. That recertification runs before the snapshot that follows an erasure
+   (`docs/design/m8-privacy.md` §6.6), not after it. Run after the
+   snapshot, which copies the state, it left the certificate retired for as
+   long as the snapshot took, unless a full rebuild ended first: the one
+   that the failed prepare scheduled, which ran only when the secret cycle
+   woke after the erasure's epoch was published, or one that a read meeting
+   the retired certificate started. The recertification reads the retained
+   snapshots, and the certificate it builds covers what the erasure's
+   snapshot then changes: the new snapshot copies the live ledger and
+   configuration, and the rows of the snapshots that the erasure deletes
+   stay among the certificate's values until the next rebuild, as they were
+   before the erasure. The snapshot is still taken when the recertification
+   fails.
