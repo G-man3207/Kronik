@@ -318,13 +318,16 @@ fn valid_pin(pin: &SecretVersion, identity: &Identity) -> bool {
     !pin.name.is_empty() && pin.version > 0 && pin.branch == identity.branch
 }
 
+/// The disclosed batch against its records' projection under the current
+/// snapshot. A difference is a `disclosure_conflict`: the batch is never
+/// sent with other bodies (docs/design/m28-otel.md, "Changed publication").
 fn verify_prepared(batch: &Batch, projected: &[Event]) -> Result<(), String> {
     if batch.events.len() != projected.len() {
-        return Err("webhook_history_conflict".into());
+        return Err("disclosure_conflict".into());
     }
     for (prepared, event) in batch.events.iter().zip(projected) {
         if prepared.id != event.id || prepared.body.as_ref() != event.body()?.as_slice() {
-            return Err("webhook_history_conflict".into());
+            return Err("disclosure_conflict".into());
         }
     }
     Ok(())
@@ -785,11 +788,21 @@ impl Sink for Webhook {
 
     async fn rewind(
         &mut self,
-        _to: u64,
-        _generation: Generation,
+        to: u64,
+        generation: Generation,
         _reader: &ShardReader,
     ) -> Result<(), String> {
-        self.state.pending = None;
+        // A pending batch is disclosed: it was persisted before its first
+        // delivery. A rewind to the cursor in its generation is the
+        // follower's re-prepare after its retained publication went stale,
+        // and the next batch after `to` is that batch again, with its pin and
+        // timestamp (#1004). An operator's rewind has a new generation.
+        if self.state.pending.as_ref().is_some_and(|batch| {
+            batch.generation != generation
+                || events::coordinate(batch.source) != to.saturating_add(1)
+        }) {
+            self.state.pending = None;
+        }
         Ok(())
     }
 
