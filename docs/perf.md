@@ -833,6 +833,12 @@ acceptance scripts at the end of the list with the commands below. It does not r
   `KRONIK_TEST_HOLD_SECS=1800`: a replay held for 30 minutes survives the CLI
   that started it, and `kronik proposal wait` stays attached until the hold
   ends (M10 criterion 2, [m10-remote.md](design/m10-remote.md)).
+- **OTel in Jaeger:** the `otel-jaeger` job runs
+  `scripts/s3.sh scripts/jaeger.sh demo/vps-otel.sh` with the release build
+  and `KRONIK_TEST_S3=require`. A call through three actors, once with a
+  caller's W3C `traceparent`, must be one connected trace in Jaeger's query
+  API, and `kronik audit verify` must find the audit export to S3 complete
+  (M28, [m28-otel.md](design/m28-otel.md) §8).
 
 ### Results (development machine, 2026-10-25)
 

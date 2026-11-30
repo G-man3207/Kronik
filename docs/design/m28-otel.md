@@ -983,6 +983,9 @@ OpenTelemetry-backend":**
   8. Print `PASS`. Stop Jaeger and the daemon.
 - **On a developer machine:** `scripts/jaeger.sh demo/vps-otel.sh`, like
   `scripts/s3.sh`.
+- **In the nightly workflow:** the `otel-jaeger` job runs
+  `scripts/s3.sh scripts/jaeger.sh demo/vps-otel.sh` with the release build
+  and `KRONIK_TEST_S3=require` on a hosted runner.
 - **In CI, without docker:** `crates/kronik/tests/otel.rs` starts an
   in-process OTLP receiver (a small hyper server that decodes
   `ExportTraceServiceRequest` with the vendored types). It makes the same
