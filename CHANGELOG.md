@@ -16,6 +16,11 @@ until the v1.0 compatibility promise takes effect.
 - **CLI:** as root, a refused API socket now says why, for example the
   directory on its path that another user owns. It said "permission denied"
   and told root to run as root (#1041).
+- **Nightly workflow:** it also checks a trace in Jaeger and the audit export
+  to S3 (`demo/vps-otel.sh`, #1021), the PKCS#11 master key against SoftHSM2
+  (`scripts/e2e-pkcs11.py`), and the admin UI in Chrome with OIDC sign-in, up
+  to the cluster gate, which needs M16 (`scripts/e2e-ui-oidc.py`, through the
+  new `scripts/e2e-ui-oidc-sandbox.sh`, #921).
 
 ## v0.6.0 — 2026-11-29
 

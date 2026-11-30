@@ -845,6 +845,15 @@ acceptance scripts at the end of the list with the commands below. It does not r
   a start writes only the envelope, a secret survives a restart and a
   `keys rewrap`, the seed is found nowhere on disk or in the output, and a
   wrong PIN fails the start closed (M23 B6, ADR 0093).
+- **Admin UI in Chrome:** the `ui-oidc` job runs `scripts/e2e-ui-oidc.py`
+  with the release build, `ui/`'s pinned `@playwright/test` and `axe-core`
+  and the runner's Chrome, through `scripts/e2e-ui-oidc-sandbox.sh`: a
+  transient systemd service with a private loopback-only network. The
+  browser signs in through the embedded UI against the script's own OIDC
+  provider and may call only generated OpenAPI operations; axe-core WCAG 2.2
+  AA, keyboard and focus are checked. A single node stops at the last gate, a
+  cluster member in the cluster view, which needs M16, and
+  `KRONIK_M27_SINGLE_NODE=1` accepts that failure only (M27, ADR 0104).
 
 ### Results (development machine, 2026-10-25)
 
