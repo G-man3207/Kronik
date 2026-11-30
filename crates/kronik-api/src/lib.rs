@@ -1490,7 +1490,13 @@ impl Api {
                 )
                 .await
         } else {
-            Box::pin(self.route(&request, &request.caller)).await
+            let response = Box::pin(self.route(&request, &request.caller)).await;
+            // A configuration change answers once every shard has its epoch
+            // (M16); on one node this returns at once.
+            if response.is_ok() {
+                self.node.settle_epoch().await;
+            }
+            response
         }
     }
     fn answer(result: Result<ApiResponse>) -> ApiResponse {

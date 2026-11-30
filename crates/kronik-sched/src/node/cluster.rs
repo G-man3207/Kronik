@@ -203,6 +203,22 @@ impl Node {
         ))
     }
 
+    /// With more than one shard, waits until the barrier of this node's
+    /// epoch has committed, so a configuration change is in force on every
+    /// shard when its request answers; at most 10 s; a shard without a
+    /// leader holds the barrier back, and the change takes effect once it
+    /// has one.
+    pub async fn settle_epoch(&self) {
+        let Some(link) = self.sharded() else {
+            return;
+        };
+        let epoch = self.epoch();
+        let deadline = self.env.clock.monotonic() + Duration::from_secs(10);
+        while link.barrier_epoch() < epoch && self.env.clock.monotonic() < deadline {
+            self.env.clock.sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Waits until a turn may start under `epoch`: with more than one shard,
     /// once the barrier of the epoch has committed and no later one has.
     pub(crate) fn barrier_allows(&self, epoch: u64) -> bool {

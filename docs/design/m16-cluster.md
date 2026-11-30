@@ -196,7 +196,9 @@ ADR 0171 records the decisions; this is how they run.
    committed barrier's, so no turn anywhere starts with the new
    configuration while another shard can still start one with the old.
    Turns in progress finish under the epoch they began with, as during a
-   deploy on one node.
+   deploy on one node. A request that changes the configuration answers
+   once its barrier has committed (at most 10 s later, while a shard has no
+   leader), so the change is in force everywhere when the command returns.
 6. **Messages between shards.** A message to an actor on another shard
    stays in the sender's mailbox. The sender's node keeps an ordered outbox
    per destination shard and delivers batches (at most 256) to that shard's

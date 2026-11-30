@@ -57,6 +57,8 @@ must hold per shard and across them.
    starts a turn only when its configuration epoch is the barrier's: no
    turn starts with a new epoch while another shard can still start one
    with the old. Turns in progress finish, as during a deploy on one node.
+   The request that made the change answers once the barrier has
+   committed, at most 10 s later.
 7. **Rate limits.** With several shards, a grant's `--rate` is paced by the
    leader of shard 0 for the whole cluster: a node asks it for each send.
    Its limiter starts full in each term it leads, and the margin on its
