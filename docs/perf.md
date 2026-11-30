@@ -334,6 +334,48 @@ its usual time.
   Continuous replay alone 1.5 times faster would therefore not be enough, and
   isolated replay has to get faster too.
 
+### Results (test machine, 2 CPUs, 2026-11-30, after v0.6.0, #611)
+
+`main` at `acf85299`, after v0.6.0, in the same scope as on 2026-11-26
+(`systemd-run --scope -p AllowedCPUs=0-1 -p MemoryMax=4G replay_speed
+--requests 12000 --rate 200 --workers 2`), 60.00 to 60.02 s production
+window, diff empty in every run. "musl" is the static build the release
+makes, with musl's allocator (`cargo zigbuild --locked --release -p
+kronik-fork --example replay_speed --target x86_64-unknown-linux-musl`);
+"glibc" is the same with `--target x86_64-unknown-linux-gnu.2.35`, run
+against the machine's glibc 2.39. Runs 1 to 3 ran back to back, and runs 4
+to 6 alternate the two builds. The load is the 1-minute value before each
+run.
+
+| Run | Build | Load | Isolated | Continuous | Both |
+| --- | --- | --- | --- | --- | --- |
+| 1 | musl | 0.04 | 2.35 s, 25.5x | 3.95 s, 15.2x | 4.60 s, 13.0x |
+| 2 | musl | 0.81 | 2.33 s, 25.7x | 3.99 s, 15.0x | 4.47 s, 13.4x |
+| 3 | musl | 1.03 | 2.25 s, 26.7x | 4.09 s, 14.7x | 4.46 s, 13.4x |
+| 4 | glibc | 0.00 | 2.56 s, 23.4x | 4.04 s, 14.9x | 4.56 s, 13.2x |
+| 4 | musl | 0.93 | 2.26 s, 26.5x | 3.75 s, 16.0x | 4.43 s, 13.6x |
+| 5 | glibc | 0.93 | 2.56 s, 23.4x | 4.23 s, 14.2x | 5.49 s, 10.9x |
+| 5 | musl | 1.21 | 2.19 s, 27.4x | 3.60 s, 16.7x | 4.10 s, 14.6x |
+| 6 | glibc | 0.77 | 2.61 s, 23.0x | 3.78 s, 15.9x | 4.22 s, 14.2x |
+| 6 | musl | 1.02 | 2.21 s, 27.1x | 4.00 s, 15.0x | 4.19 s, 14.3x |
+
+- **Faster than the #611 rows of 2026-11-26** (isolated 2.72 to 3.33 s,
+  continuous 4.75 to 4.92 s, both 4.80 to 6.51 s): isolated and continuous
+  replay with either build, and both with the musl build. Those rows do not
+  record which build they ran. Among the changes since then is the probe of
+  the section above, which the test machine had not been measured with.
+- **musl's allocator is not the cost.** In each pair, the musl build was
+  0.3 to 0.4 s faster than the glibc build in isolated replay, and the two
+  are within their spread in continuous replay.
+- **Both does not meet 20x on the test machine:** 13.0x to 14.6x with the
+  release's build. `main` is now close to v0.1's shortcut runs on this
+  machine (isolated 2.16 to 2.24 s, continuous 3.45 to 3.64 s, both 3.99 to
+  4.17 s), which did not meet 20x here either. Both is still about
+  (2 × isolated + continuous) / 2: 3.99 to 4.33 s for the musl runs, against
+  4.10 to 4.60 s measured. 20x needs that sum at about 6.0 s, where it is
+  8.0 to 8.7 s, so replay as a whole has to be about 1.3 to 1.4 times faster
+  on this machine. The target is not lowered, and #611 stays open.
+
 ### Memory cost of the resident Wasm memories
 
 The pool has `2 × concurrency` linear memory slots per engine (one engine
