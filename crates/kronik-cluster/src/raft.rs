@@ -295,6 +295,11 @@ impl Raft {
     pub fn term(&self) -> Term {
         self.p.term
     }
+    /// Whether this leader hands its leadership over now.
+    pub fn transferring(&self) -> bool {
+        self.transfer.is_some()
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }

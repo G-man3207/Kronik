@@ -38,8 +38,8 @@ pub type AppendFn = Arc<dyn Fn(Record) -> BoxFuture<'static, Result<Lsn, String>
 
 /// The largest append message, in bytes of entries; one entry always goes.
 const MAX_MESSAGE_BYTES: usize = 8 << 20;
-/// Recent entries kept for followers, in bytes.
-/// The cache of a group that is the only one on its member.
+/// The cache of recent entries of a group that is the only one on its
+/// member, in bytes.
 pub const CACHE_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,7 +58,14 @@ pub struct GroupStatus {
     pub writer: bool,
     /// Why the group stopped, if it did.
     pub fatal: Option<String>,
+    /// It stopped because it lost a leadership while a node's writer owned
+    /// its log, or was told to stop: opening it again from disk is the
+    /// restart of a follower.
+    pub restartable: bool,
 }
+
+/// The error of a group that lost the leadership a node's writer used.
+const LOST: &str = "leadership lost";
 
 pub struct GroupConfig {
     pub id: GroupId,
@@ -84,6 +91,7 @@ pub type BeforeWrite =
 
 enum Input {
     Tick,
+    Stop,
     Message(Box<Envelope>, Bytes),
     Reserve {
         first: Lsn,
@@ -193,6 +201,12 @@ impl Group {
 
     pub fn tick(&self) {
         self.send(Input::Tick);
+    }
+
+    /// Stops the group, as a restart of its member would; a node's writer
+    /// that owns its log fails.
+    pub fn stop(&self) {
+        self.send(Input::Stop);
     }
 
     pub fn deliver(&self, env: Envelope, entries: Bytes) {
@@ -382,6 +396,7 @@ impl Driver {
                     let _ = done.send(Err(e.clone()));
                 }
                 let mut status = self.status();
+                status.restartable = e.starts_with(LOST);
                 status.fatal = Some(e);
                 *lock(&self.shared.status) = status;
                 self.shared.changed.notify_waiters();
@@ -393,6 +408,7 @@ impl Driver {
     async fn handle(&mut self, input: Input) -> Result<(), String> {
         match input {
             Input::Tick => self.raft.tick(),
+            Input::Stop => return Err(format!("{LOST}: the group was stopped")),
             Input::Message(env, entries) => {
                 let env = *env;
                 let first = match &env.msg {
@@ -440,8 +456,14 @@ impl Driver {
                 let failed = result.as_ref().err().cloned();
                 let _ = done.send(result);
                 if let Some(e) = failed {
-                    // The writer stops; this log's writer is gone.
-                    return Err(format!("a node's append was refused: {e}"));
+                    // The writer stops; this log's writer is gone. Refused
+                    // because the leadership goes, the member follows on.
+                    let going = self.raft.role() != Role::Leader || self.raft.transferring();
+                    return Err(if going {
+                        format!("{LOST}: a node's append was refused: {e}")
+                    } else {
+                        format!("a node's append was refused: {e}")
+                    });
                 }
             }
             Input::Persisted(lsn) => self.raft.local_persisted(lsn),
@@ -735,7 +757,7 @@ impl Driver {
             }
             if self.writer.is_some() {
                 return Err(format!(
-                    "leadership lost in term {}: this member restarts as a follower",
+                    "{LOST} in term {}: this member restarts as a follower",
                     self.raft.term()
                 ));
             }
@@ -768,9 +790,7 @@ impl Driver {
             for (i, bytes) in parts.iter().enumerate() {
                 let lsn = from + i as u64;
                 let kind = *bytes.get(16).ok_or("short envelope")?;
-                if (kronik_proto::kind::CLUSTER_TERM..=kronik_proto::kind::CLUSTER_META)
-                    .contains(&kind)
-                {
+                if delivered_kind(kind) {
                     let record =
                         Record::decode(kind, bytes.get(kronik_log::ENVELOPE_LEN..).unwrap_or(&[]))
                             .map_err(|e| format!("STORAGE_CORRUPT: entry {lsn}: {e}"))?;
@@ -871,8 +891,25 @@ impl Driver {
             ready: self.raft.leader_ready(),
             writer: self.writer.is_some(),
             fatal: None,
+            restartable: false,
         }
     }
+}
+
+/// The records [`Group::next_committed`] hands over: the cluster's own, and
+/// the configuration that shard 0 copies to the other shards.
+fn delivered_kind(kind: u8) -> bool {
+    use kronik_proto::kind as k;
+    (k::CLUSTER_TERM..=k::CLUSTER_META).contains(&kind)
+        || matches!(
+            kind,
+            k::DEPLOYMENT
+                | k::GRANT
+                | k::LIMITS
+                | k::POLICY
+                | k::FOREIGN_ACTOR
+                | k::SIMULATOR_CONFIG
+        )
 }
 
 fn config_of(envelope: &[u8]) -> Result<Option<Membership>, String> {

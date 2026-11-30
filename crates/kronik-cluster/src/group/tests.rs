@@ -173,13 +173,15 @@ async fn elect_commit_deliver() {
     });
     let lsn = c.group(leader).propose(member.clone()).await.unwrap();
     assert_eq!(lsn, 3);
-    // Only cluster records are delivered.
+    // Cluster and configuration records are delivered, in order.
     for id in 1..=3 {
         committed_until(&c.group(id), lsn).await;
         let (l1, r1) = c.group(id).next_committed().await;
         assert!(matches!(r1, Record::ClusterTerm(_)) && l1 == 1);
         let (l2, r2) = c.group(id).next_committed().await;
-        assert_eq!((l2, &r2), (3, &member));
+        assert_eq!((l2, &r2), (2, &policy(1)));
+        let (l3, r3) = c.group(id).next_committed().await;
+        assert_eq!((l3, &r3), (3, &member));
     }
     // A follower refuses its own proposals.
     let follower = (1..=3).find(|id| *id != leader).unwrap();

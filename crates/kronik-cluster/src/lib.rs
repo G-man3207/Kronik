@@ -5,6 +5,7 @@
 pub mod group;
 pub mod member;
 pub mod raft;
+pub mod scope;
 #[cfg(feature = "server")]
 pub mod transport;
 pub mod wire;
