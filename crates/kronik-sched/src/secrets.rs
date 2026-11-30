@@ -4173,8 +4173,10 @@ impl Node {
                     biased;
                     () = changed.notified() => true,
                     () = env.clock.sleep(delay) => false,
+                    // The node stopped: the expected end of the loop, as
+                    // its other two exits above.
                     () = original.cancelled() => {
-                        tracing::warn!("secret refresh cycle cancelled");
+                        tracing::debug!("secret refresh cycle cancelled");
                         return;
                     }
                 };

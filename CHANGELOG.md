@@ -6,6 +6,9 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Logs:** an orderly shutdown no longer logs the warning "secret refresh
+  cycle cancelled"; it is a debug line (#1025).
+
 ## v0.6.0 — 2026-11-29
 
 The "Visibility" release (M27 of the build brief; M28 shipped in v0.4.0):
