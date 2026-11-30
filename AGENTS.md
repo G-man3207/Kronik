@@ -145,6 +145,7 @@ maintainer runs `ci.yml` on the commit to be tagged before each release
 - `identity` needs libfaketime for `todo-ts`, which it skips with a message
   otherwise, unless `KRONIK_TEST_FAKETIME=require`.
 
-`ts` uses the local ports 47831, 17510 and 17511 (M24), and `ts`, `sdks` and
-`identity` work in fixed directories under `/var/tmp`, so two runs of them on
-one machine collide.
+`ts` uses the local ports 47811, 17812, 47821, 47822 and 47831, and 17510
+and 17511 (M24); `sdks` uses the first four too. `ts`, `sdks` and `identity`
+work in fixed directories under `/var/tmp`, so two runs of them on one
+machine collide.

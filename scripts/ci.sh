@@ -289,16 +289,18 @@ step_examples() {
 # from the WIT, which must be up to date. Then the TypeScript examples, built
 # with kronik build, which type-checks them and fails on an import outside
 # the deploy allowlist; their imports are listed with the same check as the
-# Rust examples', and their tests run them in test hosts. Last, new projects
-# from kronik init, in both languages, pass their own tests and build
-# (scripts/e2e-init.sh). Also in this step, M24's criteria 2 and 4 run end to
-# end (docs/design/m24-connections.md §18): identity replay of a recorded
-# chat-ts WebSocket and SSE session, and reconnecting clients across a
-# graceful restart and a SIGKILL. Criterion 1's 1,000 clients are the test
-# VPS run, not this step. The binary is a release build: a debug build's
-# Cranelift takes a minute to compile a JavaScript component for a test
-# host, and the release dependencies are shared with the dst step. Needs
-# Node.js 22.20 or later and network access.
+# Rust examples', and their tests run them in test hosts. They pass M1's to
+# M3's acceptance commands, as the Python and Go examples do in the sdks
+# step (M4's criterion 2). Last, new projects from kronik init, in both
+# languages, pass their own tests and build (scripts/e2e-init.sh). Also in
+# this step, M24's criteria 2 and 4 run end to end
+# (docs/design/m24-connections.md §18): identity replay of a recorded chat-ts
+# WebSocket and SSE session, and reconnecting clients across a graceful
+# restart and a SIGKILL. Criterion 1's 1,000 clients are the test VPS run,
+# not this step. The binary is a release build: a debug build's Cranelift
+# takes a minute to compile a JavaScript component for a test host, and the
+# release dependencies are shared with the dst step. Needs Node.js 22.20 or
+# later and network access.
 step_ts() {
     local kronik compatibility_root
     npm ci --prefix sdk/ts --no-audit --no-fund
@@ -319,6 +321,14 @@ step_ts() {
     rm -rf -- "$compatibility_root"
     cargo run --quiet --locked -p kronik-runtime --example check_imports -- examples/dist/*-ts*.wasm
     (cd examples && KRONIK_BIN="$kronik" npm test --workspaces)
+    # M4's criterion 2: the M1 to M3 commands of scripts/acceptance-m15.sh
+    # with the TypeScript examples. DST over webhook-relay-ts runs in the
+    # nightly workflow, with 10,000 seeds.
+    M1_GUESTS=ts KRONIK_BIN="$kronik" scripts/e2e-m1.sh
+    M1_GUESTS=ts KRONIK_BIN="$kronik" scripts/acceptance-m1.sh
+    RELAY=examples/dist/webhook-relay-ts.wasm KRONIK_BIN="$kronik" scripts/e2e-webhook-relay.sh
+    COUNTER=examples/dist/counter-ts.wasm COUNTER_NEW=examples/dist/counter-ts-step2.wasm \
+        KRONIK_BIN="$kronik" demo/verify-change.sh
     # M24 criteria 2 and 4 end to end (docs/design/m24-connections.md §18).
     # NO_BUILD: the release binary and both chat-ts components are above, and
     # loadgen is the only other artifact the driver needs.
