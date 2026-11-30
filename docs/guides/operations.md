@@ -55,8 +55,8 @@ sets up a host in six steps:
    sandbox hides `/home`, `/root` and `/run/user` (`ProtectHome=yes`) and
    `/tmp` and `/var/tmp` (`PrivateTmp=yes`), so the service could not start a
    binary there: `--init`, with `--rootless` too, refuses one before any
-   step. Run it from the installed binary, such as the install script's
-   `/usr/local/bin/kronik`.
+   step (`--dry-run` still prints the plan). Run it from the installed
+   binary, such as the install script's `/usr/local/bin/kronik`.
 6. It runs `systemctl daemon-reload` and `systemctl enable --now
    kronik.service`, waits for the service to answer, and runs `kronik doctor`
    against it (see [what the install proves](#what-the-install-proves)).
