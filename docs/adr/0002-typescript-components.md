@@ -3,6 +3,46 @@
 - **Status:** Accepted
 - **Date:** 2026-10-25
 
+## Current decision
+
+- `@kronik/sdk` pins exact versions of `@bytecodealliance/jco`,
+  `@bytecodealliance/componentize-js` and `typescript` (the spike's 1.39.0,
+  0.23.0 and 7.0.2), `kronik build --lang ts` uses the project's installed
+  copies, and a ComponentizeJS upgrade is deliberate and reruns the spike's
+  checks: imports, determinism and the numbers (Context; §1).
+- `kronik build --lang ts` type-checks the project with `tsc --noEmit` (jco
+  strips types without checking them), builds `dist/<kind>.wasm` with
+  `jco componentize` and runs the import check that deploy uses on the
+  result, which fails the build with `IMPORT_NOT_ALLOWED` (§2).
+- The engine is StarlingMonkey, not jco's QuickJS backend, and the build
+  disables its `fetch-event` and `stdio` features, `http` being on since
+  M22, so that standard `fetch` is the `http.fetch` effect (§1; §2; §4).
+- ComponentizeJS imports every interface of the world in every build,
+  whether the code uses it or not, so the import list says nothing about
+  what a JavaScript actor does (§3).
+- `random` and `clocks` stay enabled because the host makes them
+  deterministic: `Math.random()` and `crypto` follow the turn's seed,
+  `Date.now()` and `new Date()` read the turn's logical time, and
+  `performance.now()` is 0 (§3; §5).
+- The SDK's `actor({...})` builds the `handler` export, routes `console.*` to
+  `kronik:actor/log` and catches everything in `handle`, returning
+  `handler-error::failed` with the message (§4; Consequences).
+- Module scope runs at build time under Wizer, so whatever it computes is
+  part of the snapshot, `Math.random()` in module scope fails the build and
+  `Date.now()` in module scope is the build time, while module-level
+  variables do not survive a turn (§4; §5).
+- No pre-initialization is needed beyond what ComponentizeJS always does at
+  build time (the Wizer snapshot of the engine and the module) and what
+  ADR 0001 already requires (precompiled code per hash and engine version,
+  and an `InstancePre` per kind), and a turn never compiles (§2; §6).
+- TypeScript kinds keep the brief's defaults of 50 million fuel and 64 MiB,
+  and the SDK docs and `kronik explain FUEL_EXHAUSTED` state the cost model
+  and point to `kronik limits set <kind> --fuel` (§7).
+- The engine sets Wasmtime's `linear_memory_keep_resident` to 2 MiB and
+  `table_keep_resident` to 64 KiB instead of the default 0, and the resident
+  memory is still cleared before a slot is reused, so I3 holds (§6;
+  amendment 2026-11-13).
+
 ## Context
 
 TypeScript actors are built with jco and ComponentizeJS via `kronik build`
