@@ -4,6 +4,72 @@
 - **Date:** 2026-10-27, amended 2026-11-07 (the gate of §5) and 2026-11-26
   (the gate is checked by hand)
 
+## Current decision
+
+- `kronik-runtime` uses `wasmtime-wasi-http = { version = "=50.0.3",
+  default-features = false, features = ["p2"] }`, never
+  `default-send-request`, `p3` or `component-model-async`, and keeps no
+  network code (§1; amendment 2026-11-07).
+- Host-side `wasi:http` progress happens only while the guest is blocked in a
+  `wasi:io` wait: each wait first runs drive, which goes through the queued
+  requests in `handle` order and runs the effect of each one whose body is
+  finished via `EffectGate::fetch`, one at a time, with the operation ordinal
+  taken when the effect runs, not in `handle`, so every wait returns a ready
+  set that depends only on guest actions and recorded results (§2).
+- A blocking wait that finds nothing ready and nothing left to drive traps
+  the turn at once with `TURN_FAILED` instead of hanging until the effect
+  timeout, and a turn may have 32 requests it has not waited for, the 33rd
+  `handle` returning `connection-limit-reached` (§2).
+- A request through `wasi:http/outgoing-handler` is an `http.fetch` effect,
+  with no second kind and no second HTTP stack: capability `http:<host>` and
+  the same `FetchRequest` → `HttpEffectRequest`, fingerprint, `EffectRecord`,
+  delivery class (default by method), idempotency key, rate limit and
+  `kronik-sim` simulators (§3).
+- A request body is collected up to the kind's `message_bytes` (1 MiB by
+  default), and one over it gets `HTTP-request-body-size(some(limit))`
+  without an effect; `request-options` timeouts are ignored and the effect
+  timeout applies; and request trailers are refused with
+  `HTTP-request-denied` (§3).
+- A header value containing exactly one `{{secret:NAME}}` becomes a
+  `FetchHeader::Secret`, to which the existing gate applies unchanged (the
+  `secret:NAME` capability, the value lookup, a `SecretRef` in the record,
+  the value only in wire headers, and response headers, body and network
+  errors scrubbed of every secret known to the turn); the guest only ever
+  holds the placeholder; and two placeholders in one value, or a literal `{}`
+  beside one, are rejected as `HTTP-request-denied` (§3).
+- Errors map from `FetchOutcome` to `wasi:http/types.error-code` with no new
+  error codes (`Denied` → `HTTP-request-denied`, `Timeout` →
+  `HTTP-response-timeout`, `TooLarge` →
+  `HTTP-response-body-size(some(limit))`, `Network(msg)` →
+  `internal-error(some(msg))`, and `OutcomeUnknown` →
+  `internal-error(some("outcome-unknown"))`, which fails the turn with
+  `EFFECT_OUTCOME_UNKNOWN`), and because StarlingMonkey turns every error code
+  into the same `TypeError: NetworkError when attempting to fetch resource`, a
+  TypeScript actor that must tell a denial from a network error uses
+  `ctx.http.fetch` (§3).
+- The allowlist allows `wasi:http/types` and `wasi:http/outgoing-handler` at
+  `0.2.x`, which every TypeScript component imports whether or not it calls
+  `fetch`, and keeps denied `wasi:http/incoming-handler`, `wasi:sockets`,
+  `wasi:filesystem` and every `0.3.x` package (§4; amendment 2026-11-07).
+- M22's third criterion, "Components for WASI 0.3 pass the determinism test
+  and identity replay", is deferred until the three-part gate of §5 opens,
+  with (a) and (b) read on the newest Wasmtime `release-N.0.0` branch whose
+  final tag `vN.0.0` exists: (a) the leading `//!` block of neither `p3`
+  module calls it experimental, unstable or incomplete, not compliant with
+  semver or not ready for production, or says that fixes limited to wasip3
+  get no patch releases; (b) `docs/stability-tiers.md` has a `Tier 1` or
+  `Tier 2` row for `component-model-async` and one for WASIp3, which is the
+  2026-11-07 amendment's reading of §5 and the maintainers can overrule; and
+  (c) a componentize-js release targets `wasi:http@0.3`, met when
+  `wasi:http/client@0.3.x` replaces `wasi:http/outgoing-handler@0.2.x` in the
+  imports of a module that calls `fetch` (§5; amendment 2026-11-07).
+- The gate is checked by hand with the three *Check* bullets of the
+  2026-11-07 amendment at each Wasmtime major upgrade, when Wasmtime 51.0.0
+  is released, when the p3 banner or the tiers document changes, or when the
+  maintainers settle the reading of part (b); when it opens, that is recorded
+  in a further amendment here, the async-handler ABI is decided in its own
+  ADR, and then §5 is followed (amendment 2026-11-07; amendment 2026-11-26).
+
 ## Context
 
 M22 (brief "M22 WASI 0.3 och wasi:http") wants standard `fetch` in guest code
