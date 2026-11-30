@@ -1094,15 +1094,38 @@ fn plan(
     Ok((config, steps))
 }
 
+/// The directories that kronik.service's sandbox hides: `ProtectHome=yes`
+/// empties /home, /root and /run/user, and `PrivateTmp=yes` gives the service
+/// its own /tmp and /var/tmp.
+const HIDDEN_FROM_THE_UNIT: [&str; 5] = ["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
+
+/// Refuses, before any step, a binary that the service could not start: the
+/// unit's `ExecStart` is the binary that runs `serve --init`, and one in a
+/// directory that the sandbox hides fails with status 203/EXEC (#1044).
+fn reject_hidden_executable(exe: &Path) -> Result<(), ApiError> {
+    let Some(hidden) = HIDDEN_FROM_THE_UNIT.iter().find(|dir| exe.starts_with(dir)) else {
+        return Ok(());
+    };
+    Err(ApiError::new(
+        ErrorCode::BadRequest,
+        format!(
+            "`serve --init` would install a service that cannot start {}: kronik.service runs in a sandbox that hides {hidden}",
+            exe.display()
+        ),
+    )
+    .with_hint("Install kronik first (the install script puts it in /usr/local/bin), or copy it there, and run that copy's `serve --init`."))
+}
+
 pub fn run(
     args: &InitArgs,
     config_path: Option<&Path>,
     selected_key: Option<&Path>,
     json: bool,
 ) -> std::process::ExitCode {
-    match InitHost::production(selected_key)
-        .and_then(|host| execute_on(args, config_path.unwrap_or(Path::new(DEFAULT_PATH)), &host))
-    {
+    match InitHost::production(selected_key).and_then(|host| {
+        reject_hidden_executable(&host.exe)?;
+        execute_on(args, config_path.unwrap_or(Path::new(DEFAULT_PATH)), &host)
+    }) {
         Ok(out) => crate::project::emit(out, json, |out| {
             if out.dry_run {
                 println!("kronik serve --init would do this (dry run, nothing changed):");
@@ -1614,6 +1637,41 @@ pub(crate) fn execute_on(
 
 #[cfg(test)]
 mod tests {
+
+    /// #1044: a binary that the unit's sandbox hides is refused; one in a
+    /// directory whose name only starts like a hidden one is not.
+    #[test]
+    fn a_binary_that_the_unit_hides_is_refused() {
+        use super::*;
+        for exe in [
+            "/root/kronik",
+            "/home/ops/bin/kronik",
+            "/run/user/1000/kronik",
+            "/tmp/x/kronik",
+            "/var/tmp/kronik",
+        ] {
+            let error = reject_hidden_executable(Path::new(exe)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::BadRequest, "{exe}");
+            assert!(error.message.contains(exe), "{}", error.message);
+        }
+        for exe in [
+            "/usr/local/bin/kronik",
+            "/opt/kronik/bin/kronik",
+            "/rootfs/kronik",
+            "/homes/kronik",
+            "/var/tmpfs/kronik",
+        ] {
+            assert!(reject_hidden_executable(Path::new(exe)).is_ok(), "{exe}");
+        }
+        // The list follows both units' sandbox.
+        for unit in [UNIT, ROOT_UNIT] {
+            let set = |key: &str| {
+                unit.lines()
+                    .any(|line| line == format!("{key}=yes") || line == format!("{key}=true"))
+            };
+            assert!(set("ProtectHome") && set("PrivateTmp"));
+        }
+    }
 
     #[test]
     fn owned_setup_refuses_an_unrelated_unit_without_mutation() {
