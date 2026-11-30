@@ -112,6 +112,11 @@ jobs:
             RUNNER_TEMP="$RUNNER_TEMP/kronik-verified-action" \
             python3 action/kronik_action.py
 
+      # install.sh in a clean ubuntu:24.04 container: as root, as a user over
+      # HTTP, and tampered and unsigned archives refused.
+      - name: Check install.sh in a clean container
+        run: scripts/e2e-install.sh dist/release
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kronik-release
