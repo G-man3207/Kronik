@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Admin UI:** the proposals list shows a policy evaluation as its outcome
+  and the rules that fired instead of JSON, and the proposal adds each
+  rule's action, the reason of the `pii-masked-needs-approval` floor and
+  the rules that could not be evaluated (#1002).
 - **Secrets:** `kronik privacy erase` no longer logs the warning
   "native-current prepare unavailable; applying without the certified
   capture and retrying the rebuild", and no longer schedules a full rebuild

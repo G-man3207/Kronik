@@ -42,7 +42,7 @@
     for (const [key, value] of Object.entries(values)) {
       list.append(element("dt", key.replaceAll("_", " ")));
       const description = element("dd");
-      description.append(valueNode(value));
+      description.append(value instanceof Node ? value : valueNode(value));
       list.append(description);
     }
     return list;
@@ -113,6 +113,28 @@
   function turnPair(item) {
     const node = element("div");
     node.append(element("span", "Production: "), turnLink(item.turn_prod), element("br"), element("span", "Fork: "), turnLink(item.turn_fork));
+    return node;
+  }
+
+  const policyActions = { allow: "Allow", require_approval: "Approval required", deny: "Deny" };
+  const policyAction = (name) => policyActions[name] || text(name);
+
+  // A policy evaluation as its outcome and the rules that fired; null while running.
+  function policySummary(policy) {
+    if (!policy) return text(policy);
+    const names = (policy.fired || []).map((rule) => rule.name);
+    return names.length ? `${policyAction(policy.outcome)}: ${names.join(", ")}` : policyAction(policy.outcome);
+  }
+
+  // The same with each rule's action, the reason of the floor in code, and
+  // the rules that could not be evaluated, which count as fired.
+  function policyDetail(policy) {
+    if (!policy) return text(policy);
+    const node = element("div", (policy.fired || []).length ? policyAction(policy.outcome) : `${policyAction(policy.outcome)}: no rule fired.`);
+    const list = element("ul");
+    for (const rule of policy.fired || []) list.append(element("li", `${rule.name} → ${policyAction(rule.action)}${rule.reason ? `: ${rule.reason}` : ""}`));
+    for (const failure of policy.errors || []) list.append(element("li", `${failure.name} could not be evaluated, which counts as firing: ${failure.message}`));
+    if (list.children.length) node.append(list);
     return node;
   }
 
@@ -488,12 +510,12 @@
   async function proposalView(id, signal) {
     if (!id) {
       const data = await request("/v1/proposals", { signal });
-      table(content, "Proposals", [["Proposal", (proposal) => element("a", proposal.id, { href: `#proposals/${encodeURIComponent(proposal.id)}`, "data-testid": "proposal-open" })], ["Status", (proposal) => proposal.status], ["Kinds", (proposal) => proposal.kinds.map((kind) => kind.kind).join(", ")], ["Verified through LSN", (proposal) => proposal.verified_through_lsn], ["Policy", (proposal) => proposal.policy]], data.proposals);
+      table(content, "Proposals", [["Proposal", (proposal) => element("a", proposal.id, { href: `#proposals/${encodeURIComponent(proposal.id)}`, "data-testid": "proposal-open" })], ["Status", (proposal) => proposal.status], ["Kinds", (proposal) => proposal.kinds.map((kind) => kind.kind).join(", ")], ["Verified through LSN", (proposal) => proposal.verified_through_lsn], ["Policy", (proposal) => policySummary(proposal.policy)]], data.proposals);
       return;
     }
     const proposal = await request(`/v1/proposals/${encodeURIComponent(id)}`, { signal });
     const detail = section(content, `Proposal ${proposal.id}`, "proposal-detail");
-    detail.append(fields({ status: proposal.status, fork: proposal.fork, fork_lsn: proposal.fork_lsn, verified_through_lsn: proposal.verified_through_lsn, diff_hash: proposal.diff_hash, kinds: proposal.kinds, unchanged: proposal.unchanged, policy: proposal.policy }));
+    detail.append(fields({ status: proposal.status, fork: proposal.fork, fork_lsn: proposal.fork_lsn, verified_through_lsn: proposal.verified_through_lsn, diff_hash: proposal.diff_hash, kinds: proposal.kinds, unchanged: proposal.unchanged, policy: policyDetail(proposal.policy) }));
     for (const warning of proposal.warnings || []) notice(detail, warning);
     if (proposal.progress) detail.append(fields({ progress: proposal.progress }));
     if (proposal.error) detail.append(fields({ error: proposal.error }));
