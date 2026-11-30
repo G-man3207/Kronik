@@ -83,9 +83,9 @@ class Node:
 
     def ok(self, method, path, body=None, timeout=60):
         # A read that removes secret values answers 503 SECRET_UNAVAILABLE
-        # while the node rebuilds its secret inventory, every few minutes for
-        # the rebuild's length (#990): retry it, as the hint says, for at most
-        # 30 s. A mutation is never repeated.
+        # until the node has rebuilt its secret inventory after a change, and
+        # in v0.6.0 and earlier while every periodic rebuild ran (#990): retry
+        # it, as the hint says, for at most 30 s. A mutation is never repeated.
         deadline = time.monotonic() + 30
         while True:
             status, answer = self.daemon.api(method, path, body, timeout=timeout)

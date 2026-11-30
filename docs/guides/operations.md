@@ -581,9 +581,9 @@ The blob store, `<data_dir>/blobs`, is always on; see [blobs](#blobs).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `refresh` | `"5m"` | How long an inventory of the secret values that the views remove from what they show stays valid after its rebuild began. The node reads every secret's current version from its source and rebuilds the inventory 70% to 90% of `refresh` after the last rebuild began, a random share so that nodes do not refresh together; a value read from a backend is also used for up to `refresh` without another request. A rebuild retires the inventory when it begins and installs the new one when it ends: for that time, the `elapsed_ms` of its `secret inventory certified` log line (milliseconds on a quiet node, a few hundred under load), the reads that remove secret values answer 503 `SECRET_UNAVAILABLE`, also on a node without secrets. Retry such a read; a mutation waits for the rebuild instead ([#990](https://github.com/G-man3207/Kronik/issues/990)). **Keep `refresh` well above the `elapsed_ms` of the `secret inventory certified` log line:** a rebuild that takes longer than `refresh` never installs its certificate, and the reads that remove secret values answer 503 `SECRET_UNAVAILABLE` for as long as that holds. The daemon logs a warning, `the catalogue the secret inventory was built from is older than [secrets] refresh`, when that is the cause |
+| `refresh` | `"5m"` | How long an inventory of the secret values that the views remove from what they show stays valid after its rebuild began. The node reads every secret's current version from its source and rebuilds the inventory 70% to 90% of `refresh` after the last rebuild began, a random share so that nodes do not refresh together; a value read from a backend is also used for up to `refresh` without another request. The inventory in use serves while a rebuild builds the next one, which replaces it when the rebuild ends; a rebuild that fails, as one does while a backend is down, leaves the one in use to expire. In v0.6.0 and earlier a rebuild retired the inventory when it began, and the reads that remove secret values answered 503 `SECRET_UNAVAILABLE` for the `elapsed_ms` of its `secret inventory certified` log line, also on a node without secrets ([#990](https://github.com/G-man3207/Kronik/issues/990)). A change to a secret retires the inventory at once, and those reads answer 503 `SECRET_UNAVAILABLE` until the rebuild it starts ends, usually milliseconds: retry such a read; a mutation waits for the rebuild instead. **Keep `refresh` well above the `elapsed_ms` of the `secret inventory certified` log line:** a rebuild that takes longer than `refresh` never installs its certificate, and once the inventory in use expires, the reads that remove secret values answer 503 `SECRET_UNAVAILABLE` for as long as that holds. The daemon logs a warning, `the catalogue the secret inventory was built from is older than [secrets] refresh`, when that is the cause |
 | `max_stale` | `"24h"` | How long a value that was authorized stays in use while its backend is unavailable (a timeout or a 5xx answer). A definitive refusal, a missing version or a binding that no longer matches ends its use at once |
-| `fetch_timeout` | `"2s"` | The longest a request to a backend, or a secret change waiting for the inventory to be published again, takes; at most `"60s"`. When the wait for the inventory runs out, `kronik secret set`, `delete`, `link`, `unlink` and `refresh` answer 503 `SECRET_UNAVAILABLE` saying that the change is already committed: it is made, so do not repeat it. A mutation that begins while the inventory is being rebuilt waits for it for this long plus 5 s before its reason is recorded |
+| `fetch_timeout` | `"2s"` | The longest a request to a backend, or a secret change waiting for the inventory to be published again, takes; at most `"60s"`. When the wait for the inventory runs out, `kronik secret set`, `delete`, `link`, `unlink` and `refresh` answer 503 `SECRET_UNAVAILABLE` saying that the change is already committed: it is made, so do not repeat it. A mutation that begins while the inventory is retired and a rebuild is restoring it, as right after a change to a secret, waits for that rebuild for this long plus 5 s before its reason is recorded |
 
 External backends are defined in `[secrets.backends.<id>]` tables; see the
 [M23 design](../design/m23-secret-backends.md). Each
@@ -1441,13 +1441,15 @@ handles case, percent encoding and identifier boundaries. Never put
 personal data in `--reason`. If secret inventory is unavailable,
 privacy-sensitive API projections return 503 `SECRET_UNAVAILABLE` and
 both exporters stall preparation without cursor advance. A mutation that
-begins while the inventory is being rebuilt waits for it, for `[secrets]
+begins while the inventory is retired and a rebuild is restoring it, as
+right after a change to a secret, waits for that rebuild, for `[secrets]
 fetch_timeout` plus 5 s at most, and records its reason; only a wait that
 runs out records `[withheld: secrets could not be loaded]` in its place.
 While a backend is down and the rebuilds fail, a mutation does not wait:
-it records the placeholder at once. Unrelated node work remains usable. Complete
-retained external/deleted-version coverage across restart remains M23
-work, not a guarantee of the current local inventory.
+once the inventory in use has expired, it records the placeholder at
+once. Unrelated node work remains usable. Complete retained
+external/deleted-version coverage across restart remains M23 work, not a
+guarantee of the current local inventory.
 
 Verification accepts exact source-derived legacy v1 lines alongside v2,
 validates known schema/hash/identity, and counts mixed retries as one

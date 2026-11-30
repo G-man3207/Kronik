@@ -177,3 +177,34 @@ open apart, and the scan now follows it:
 
 A scan of a log with many erased subjects costs one key store lookup per
 erased request: the sealer caches the keys that exist, not the erasures.
+
+## Amendment (2026-11-30): a rebuild keeps the certificate in use
+
+The item this ADR left open is closed (#990). A full rebuild retired the
+certificate at its first step, so on a healthy node every read that scrubs
+its output answered `SECRET_UNAVAILABLE` for as long as the rebuild ran,
+every 70% to 90% of `[secrets] refresh`, also on a node without secrets.
+
+12. A rebuild no longer retires the certificate when it begins. The one in
+   use serves while the rebuild builds the next one, and the install
+   displaces it, as the cached recertification already did. Nothing a
+   rebuild could find makes the certificate in use wrong without retiring or
+   dirtying it first: a new registry row retires it, a value that enters the
+   cache for the first time retires it, a link batch or a configuration
+   epoch retires it, a record that touches a name dirties it through its
+   LSN, an erasure dirties every name, and every read probes the retained
+   file bytes. No value leaves the cache and the bytes of a version do not
+   change, so a read under the certificate in use scrubs with every value it
+   certified.
+13. A certificate now expires for reads `[secrets] refresh` after the
+   capture it was built from, as its publications already did (`until`).
+   Before, the rebuild that began at 70% to 90% of `refresh` retired it; now
+   a rebuild that fails, as one does while a backend is down, leaves it to
+   expire. During an outage the reads that scrub therefore answer
+   `SECRET_UNAVAILABLE` from `refresh` after the last capture, a tenth to
+   three tenths of `refresh` later than before. The completeness check that
+   the demand wake and the waits of mutations use has the same expiry.
+14. ADR 0091 is unchanged: reads do not wait, and a write waits for a
+   rebuild that a change started. Its remark that a full rebuild would
+   retire the certificate at its first step describes the behavior before
+   this amendment.

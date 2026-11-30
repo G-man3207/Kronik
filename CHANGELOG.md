@@ -23,6 +23,12 @@ until the v1.0 compatibility promise takes effect.
   a secret-inventory rebuild or one `[secrets] refresh` after it was taken.
   A receiver that was down for longer than that stopped the stream until an
   operator rewound it (#1004).
+- **Secrets:** the reads that remove secret values (history, turns, traces,
+  audit, blob content, foreign logs) no longer answer 503
+  `SECRET_UNAVAILABLE` while the periodic rebuild of the secret inventory
+  runs, every 70% to 90% of `[secrets] refresh`, also on a node without
+  secrets. The inventory in use serves until the rebuild installs the next
+  one, and expires `refresh` after its rebuild began (#990).
 - **CLI:** as root, a refused API socket now says why, for example the
   directory on its path that another user owns. It said "permission denied"
   and told root to run as root (#1041).

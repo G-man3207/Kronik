@@ -2,7 +2,7 @@ The secret value or complete retained-secret inventory needed by this operation 
 
 Typical causes include an unavailable external backend, denied access to a required immutable version, or a local secret-store value that cannot be decrypted. A successfully empty inventory is different from a failed or incomplete inventory.
 
-On a healthy node a read that removes secret values also answers this code while the periodic rebuild of the inventory runs: every 70% to 90% of `[secrets] refresh` (5 minutes by default), for the `elapsed_ms` of the `secret inventory certified` log line, usually milliseconds, also on a node without secrets. Retry the read; a mutation waits for the rebuild instead (#990).
+On a healthy node a read that removes secret values answers this code only right after a start or a change to a secret, until the rebuild that follows ends (the `elapsed_ms` of the `secret inventory certified` log line, usually milliseconds). Retry the read; a mutation waits for the rebuild instead. In v0.6.0 and earlier such a read also answered this code while every periodic rebuild of the inventory ran, every 70% to 90% of `[secrets] refresh` (#990). While the rebuilds fail, as they do while a backend is down, the inventory in use stays valid until `[secrets] refresh` after its rebuild began; then these reads answer this code until a rebuild succeeds.
 
 While the scrub inventory itself cannot be certified, records that carry operator free text (approvals, audit events, control operations, secret mutations) are refused with this code instead of being written with fields the node could not verify; fixed system receipts (restore, retention gaps, key source, fleet recovery) still record, with their reason withheld.
 

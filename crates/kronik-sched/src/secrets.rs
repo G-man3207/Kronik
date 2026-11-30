@@ -1002,8 +1002,19 @@ impl SecretCache {
         let state = lock(&self.state);
         !state.native_current.is_pending()
             && state.coverage.as_ref().is_some_and(|coverage| {
-                epoch == coverage.epoch && coverage.base_lsn >= state.dirty_max
+                epoch == coverage.epoch
+                    && coverage.base_lsn >= state.dirty_max
+                    && self.unexpired(coverage.captured_at)
             })
+    }
+
+    /// A certificate is current for `refresh` after the capture it was built
+    /// from, as its publications are ([`SecretSnapshotPublication`]'s
+    /// `until`), and the cycle's next pass begins before then
+    /// ([`next_pass_at`]). A rebuild does not retire it when it begins
+    /// (#990), so one that fails leaves the certificate to expire here.
+    fn unexpired(&self, captured_at: Duration) -> bool {
+        self.env.clock.monotonic() <= captured_at.saturating_add(self.settings.refresh)
     }
 
     /// Certified scrub inventory shares the existing controlled buffers; it grants no operational access.
@@ -1024,12 +1035,12 @@ impl SecretCache {
         let NativeCoverage {
             revision,
             epoch: at_epoch,
-            captured_at: _,
+            captured_at,
             fingerprint,
             references,
             base_lsn,
         } = state.coverage.clone().ok_or_else(unavailable)?;
-        if state.native_current.is_pending() {
+        if state.native_current.is_pending() || !self.unexpired(captured_at) {
             return Err(unavailable());
         }
         if state.dirty_max > base_lsn {
@@ -1637,10 +1648,10 @@ impl Node {
     /// the cached catalogue right afterwards
     /// ([`Node::recertify_cached_secret_inventory`]), and that wakes the cycle
     /// only if it could not restore the certificate. A wake here ran the
-    /// cycle's full rebuild after every epoch change, and the rebuild begins
-    /// by clearing the certificate: the one the change had just restored.
-    /// The next request found no inventory until the rebuild ended, and
-    /// recorded the placeholder for the reason of its mutation.
+    /// cycle's full rebuild after every epoch change, which nothing needed;
+    /// until #990 that rebuild began by clearing the certificate the change
+    /// had just restored, and the next request found no inventory until the
+    /// rebuild ended and recorded the placeholder for its mutation's reason.
     pub(crate) fn publish_secret_config_epoch(&self, publish_epoch: impl FnOnce()) {
         let Some(runtime) = &self.secret_runtime else {
             publish_epoch();
@@ -1809,10 +1820,11 @@ impl Node {
     }
 
     /// The scrub inventory for text that is about to be written to the log,
-    /// such as the reason of a mutation. While a rebuild has retired the
-    /// certificate this waits for it: one fetch window and a margin for a
-    /// rebuild that was already in flight, which is long enough for the
-    /// windows of a healthy node (milliseconds, or the length of a rebuild).
+    /// such as the reason of a mutation. While the certificate is retired
+    /// this waits for the rebuild that restores it: one fetch window and a
+    /// margin for a rebuild that was already in flight, which is long enough
+    /// for the windows of a healthy node (milliseconds, or the length of a
+    /// rebuild).
     /// `None` when the node is stopping or the wait runs out; the caller
     /// then proceeds with the fail-closed withholding, never with a
     /// plaintext reason. A read does not wait: it answers 503 while the
@@ -3474,9 +3486,12 @@ impl Node {
         if self.env.clock.monotonic().saturating_sub(captured_at) > runtime.settings.refresh {
             return Err(unavailable());
         }
-        if !cached_only {
-            runtime.cache.clear_coverage();
-        }
+        // The certificate in use serves while this builds the next one, which
+        // displaces it at the install (#990). It retired that one here, and
+        // every read that scrubs answered SECRET_UNAVAILABLE for as long as
+        // the build ran. Whatever changes what it covers retires it at once
+        // (a registry row, a value, a link, the epoch), a record that touches
+        // a name dirties it, and it expires `refresh` after its capture.
         let epoch = self.epoch();
         let floor = self.secret_format_floor().await?.ok_or_else(unavailable)?;
         let mut records = self.secret_config_records().await?;
@@ -4030,9 +4045,8 @@ impl Node {
             // A file-only inventory is certified before the node starts
             // (`initialize_secret_versions`). The first cycle still
             // observes every name's current version, but it does not
-            // rebuild that certificate moments after it was made: the
-            // rebuild retires the certificate, and every scrubbed read
-            // waits for a rebuild nothing asked for.
+            // rebuild that certificate moments after it was made, a rebuild
+            // that nothing asked for.
             let mut certified_at_start = weak.upgrade().is_some_and(|node| {
                 node.secret_runtime
                     .as_ref()
