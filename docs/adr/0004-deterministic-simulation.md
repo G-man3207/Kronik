@@ -3,6 +3,50 @@
 - **Status:** Accepted
 - **Date:** 2026-10-25
 
+## Current decision
+
+- `kronik-sim` runs the daemon on its own single-threaded deterministic
+  executor, not on madsim, in a simulated world with a virtual clock, a disk
+  that loses unsynced writes and tears the last one, simulated external
+  services with latency and faults, and crashes and restarts at random points
+  (Context; §1).
+- Every component receives an `Env`, with no globals and no thread-locals,
+  and all I/O goes through `Clock`, `Fs`, `Net`, `Spawner`, `EntropySource`
+  and `ProcessRunner`, except that SQLite is not behind `Fs` (Context; §2;
+  §4).
+- Daemon code may use from tokio only `tokio::sync` (`mpsc`, `oneshot`,
+  `Mutex`, `RwLock`, `Semaphore`, `Notify`, not `watch`) and `tokio::select!`
+  with `biased;`, and daemon crates enable only tokio's `sync` and `macros`
+  features (§3; §6).
+- Production opens SQLite files, with WAL and `synchronous=NORMAL` for
+  `state.db`, and simulation opens in-memory databases with the same
+  `rusqlite` code, where on a crash the database comes back as any commit at
+  or after the last checkpoint (§4).
+- The simulator calls the gateway's and the API's service functions
+  (`async fn handle(&self, req) -> Response` over `Env`), and the
+  hyper/axum/rustls/ACME servers, real sockets, real `runsc`, SQLite's file
+  durability and `object_store` are outside DST (§5).
+- Daemon code uses `env.clock`, `env.entropy`, `env.spawn` and
+  `env.blocking`, never `SystemTime::now`, `Instant::now`,
+  `rand::thread_rng`, `getrandom`, `uuid` v4 or `std::thread::spawn`, has no
+  pointer-address-dependent logic, and reads no environment variables or
+  files outside `Env`/config at runtime (§6).
+- Order of work must come from data (LSN, causal keys), never from task
+  completion order, and daemon code does not iterate a `HashMap`/`HashSet`
+  with `RandomState` where the order can leak, using `BTreeMap`/`BTreeSet`
+  instead, or a fixed hasher where iteration never matters (§6).
+- Every wait has a `Clock`-based timeout, no std `Mutex` guard is held across
+  an `.await` (`clippy::await_holding_lock` must stay denied), and no waker is
+  woken while an executor or primitive lock is held (§6).
+- An ordinary CI run uses 200 seeds and the long workflow 10,000 seeds and at
+  least one run of 1M steps, when the workflow is started; a failing seed
+  must be reproducible with `--seed N`, which a `[[test]] harness = false`
+  target in `kronik-sim` parses; and a failure prints the violations, the
+  last 64 events and the exact reproduce command (Context; §7).
+- CI runs a slice of seeds twice and requires identical BLAKE3 hashes of the
+  events and their virtual times, and the `mutants` command requires that at
+  least one seed of a seed range catches each deliberate bug (§7).
+
 ## Context
 
 The brief ("Teststrategi", "DST-design", M0 spike D) requires `kronik-sim`
