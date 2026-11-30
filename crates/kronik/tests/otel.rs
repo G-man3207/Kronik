@@ -412,7 +412,9 @@ fn a_call_through_three_actors_reaches_an_otlp_receiver_as_one_trace() {
         text.contains("traces") && text.contains(&r.endpoint),
         "{text}"
     );
-    let cursor = d.traces_status()["cursor"].as_u64().unwrap();
+    // Once the deploy is exported: a cursor read earlier can move before the
+    // dry run reads it.
+    let cursor = d.wait_exported()["cursor"].as_u64().unwrap();
     let to = cursor.to_string();
     let out = d.cli(&[
         "export",
