@@ -9,8 +9,9 @@
 #        [KRONIK_BIN=path] demo/vps-otel.sh [WORKDIR]
 # Needs KRONIK_TEST_OTLP_ENDPOINT and KRONIK_TEST_JAEGER_QUERY (scripts/jaeger.sh
 # exports them); the audit half also needs KRONIK_TEST_S3_URL,
-# KRONIK_TEST_S3_ENDPOINT and the AWS_* variables (scripts/s3.sh). The
-# counter is tests/guests/counter.wasm. Needs curl and python3.
+# KRONIK_TEST_S3_ENDPOINT and the AWS_* variables (scripts/s3.sh);
+# KRONIK_TEST_S3=require makes a skipped audit half a failure. The counter is
+# tests/guests/counter.wasm. Needs curl and python3.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 . scripts/lib.sh
@@ -244,6 +245,8 @@ elif ! "$bin" audit verify --help >/dev/null 2>&1; then
 else
     audit=run
 fi
+[ "$audit" = run ] || [ "${KRONIK_TEST_S3:-}" != require ] ||
+    fail "the audit half was skipped, and KRONIK_TEST_S3=require"
 if [ "$audit" = run ]; then
     stop_serve
     write_config "$(printf '[audit]\nsink = "%s"\nendpoint = "%s"\ninterval = "200ms"' \
