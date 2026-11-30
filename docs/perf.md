@@ -839,6 +839,12 @@ acceptance scripts at the end of the list with the commands below. It does not r
   caller's W3C `traceparent`, must be one connected trace in Jaeger's query
   API, and `kronik audit verify` must find the audit export to S3 complete
   (M28, [m28-otel.md](design/m28-otel.md) §8).
+- **PKCS#11 master key:** the `pkcs11` job installs Ubuntu's `softhsm2` and
+  `opensc`, builds `kronik` and `kronik-keyhelper --features pkcs11`, and runs
+  `scripts/e2e-pkcs11.py` as root: `keys enroll` refuses an extractable key,
+  a start writes only the envelope, a secret survives a restart and a
+  `keys rewrap`, the seed is found nowhere on disk or in the output, and a
+  wrong PIN fails the start closed (M23 B6, ADR 0093).
 
 ### Results (development machine, 2026-10-25)
 

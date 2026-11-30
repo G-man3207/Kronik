@@ -16,7 +16,7 @@ the code; a plan is not a pass.
 | B3 cache and outages | the cache and the refresher; `fetch_timeout`; `max_stale`; the failure cache of 5 s; an error result for an effect that cannot get its secret; scrubbing that fails closed; foreign actors through the cache; forks that use only a held value and never fetch; the four metrics and `kronik doctor`'s `secrets` check (§6); encrypted scrub-only copies of recorded versions (ADR 0142) | the same file (outage, refusal, restart and crash re-run cases, a fork and `foreign add` with a linked name, a version the backend destroyed scrubbed from its copy after a restart); the DST scenario `secret-outage`: `scripts/dst.sh 0..2000 6 --scenario secret-outage` passes (release), seeds 0..100 give the same trace twice, and 4 of seeds 0..16 fail without the stale fallback of this release; `scripts/e2e-secrets.py` with each real service paused, and OpenBao also stopped | a foreign actor's start with a linked name has run only in unit tests and through `foreign add` (a start needs a sandbox) |
 | B4 providers | clients for `env`, `openbao` (KV v2, token, AppRole, certificate), `aws` (Secrets Manager), `gcp` and `azure` | unit tests for each; `scripts/e2e-secrets.py` against the real services below, all passing on one run | OpenBao's certificate login and token renewal, and the cloud metadata/IMDS logins, against a real service; any real cloud |
 | B5 proof and docs | `secret_backends.rs`; `scripts/e2e-secrets.py`; `scripts/e2e-secrets.py --cloud`; the `[secrets]` table and the troubleshooting sections of the operations guide; the CLI, JSON, OpenAPI and error references | `scripts/e2e-secrets.py`, see below | `scripts/e2e-secrets.py --cloud` has **not been run**: the project has no AWS, GCP or Azure account for it |
-| B6 PKCS#11 | the `kronik-keyhelper` crate and its default-off release asset (ADR 0093); `[keys] source = "pkcs11"`; `keys enroll` | `scripts/e2e-pkcs11.py` against SoftHSM2 2.6.1 with a **development build** of `kronik` and `kronik-keyhelper --features pkcs11`, see below | the release artifacts (musl daemon, glibc helper asset); a physical HSM; the rest of ADR 0093's acceptance list (staged restore, migration with `keys wrap`, helper crash/timeout/overflow drills) |
+| B6 PKCS#11 | the `kronik-keyhelper` crate and its default-off release asset (ADR 0093); `[keys] source = "pkcs11"`; `keys enroll` | `scripts/e2e-pkcs11.py` against SoftHSM2 2.6.1 with a **development build** of `kronik` and `kronik-keyhelper --features pkcs11`, and with the **v0.6.0 release artifacts** (musl daemon, glibc helper asset); the `nightly` workflow's `pkcs11` job builds and runs both; see below | a physical HSM; the rest of ADR 0093's acceptance list (staged restore, migration with `keys wrap`, helper crash/timeout/overflow drills) |
 
 **`scripts/e2e-secrets.py`, 2026-11-13** (a development build of `kronik`,
 0.5.0-dev, SHA-256 `55fe5dd7…cb38514`; images by digest, ports on loopback):
@@ -64,6 +64,12 @@ key; neither the seed (raw, hex, base64), the PIN nor the secret's value was
 in the data directory, the configuration directory (the PIN file excepted),
 the daemon's output or SoftHSM's token directory; a wrong PIN stopped the
 start with `KEY_HELPER_FAILED` and wrote nothing.
+
+**`scripts/e2e-pkcs11.py`, 2026-11-30** (the v0.6.0 release artifacts: the
+musl `kronik` `ae42c5ab…`, the glibc `kronik-keyhelper` asset `86c8c5b3…`;
+the same Debian packages and module): pass, with the same checks. The
+`nightly` workflow's `pkcs11` job runs the script with release builds of
+both and Ubuntu's packages.
 
 ## The brief
 
