@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * Admin UI proposal view (issue 1002): the policy is its outcome and the
- * rules that fired, not JSON.
+ * Admin UI proposal view (issue 1002): the diff's responses, effects and
+ * state are grouped by what changed, one row per group with its count and
+ * first turns and the full cards behind a closed disclosure, and the policy
+ * is its outcome and the rules that fired, not JSON.
  * Run: node scripts/test-ui-proposal-view.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -37,20 +39,32 @@ const proposals = [
 function response(n, body, status = { prod: 200, fork: 200 }, headers = []) {
   return { root_lsn: 10 + n, route: 'POST /orders/{id}', turn_prod: `main:${10 + n}`, turn_fork: `p-1:r${10 + n}.1`, status, headers, body };
 }
-// 199 responses whose price changes, at another list index and value each,
-// and one at index 57 that fails: two groups, the second of one response.
-const responses = Array.from({ length: 199 }, (_, n) => response(n, [{ op: 'replace', path: `/items/${n % 7}/price`, prod: n, fork: n + 1 }]));
+// 198 responses whose price and name change, at other list indexes and
+// values each and in either order, one at index 57 that fails and one whose
+// many fields change: three groups, the last two of one response each.
+const responses = Array.from({ length: 198 }, (_, n) => {
+  const body = [{ op: 'replace', path: `/items/${n % 7}/price`, prod: n, fork: n + 1 }, { op: 'replace', path: `/items/${(n + 3) % 7}/name`, prod: 'a', fork: 'b' }];
+  return response(n, n % 2 ? body.reverse() : body);
+});
 responses.splice(57, 0, response(199, [{ op: 'replace', path: '', prod: { ok: true }, fork: 'failed' }], { prod: 200, fork: 500 },
   [{ name: 'content-type', prod: ['application/json'], fork: ['text/plain'] }]));
+responses.push({ ...response(200, Array.from({ length: 9 }, (_, n) => ({ op: 'add', path: `/f${n}`, prod: null, fork: n }))), route: 'GET /orders/{id}' });
 const charge = (n) => ({ change: 'changed', kind: 'http.fetch', method: 'POST', host: 'pay.example', route: '/charge', grounding: 'approximate', turn_prod: `main:${10 + n}`, turn_fork: `p-1:r${10 + n}.1`, fields: [{ field: 'body', prod: 'a', fork: 'b' }] });
+// An added effect lists every field it has.
+const audit = { change: 'added', kind: 'http.fetch', method: 'GET', host: 'audit.example', route: '/log', grounding: 'live', turn_prod: null, turn_fork: 'p-1:r3.1',
+  fields: [{ field: 'method', prod: null, fork: 'GET' }, { field: 'url', prod: null, fork: 'https://audit.example/log' }, { field: 'header:accept', prod: null, fork: '*/*' }] };
 const counter = (n) => ({ actor: `counter/k${n}`, keys: [{ key: 'n', op: 'set', prod: String(n), fork: String(n + 1) }], sql: [] });
-const notes = { actor: 'notes/a', keys: [], sql: [1, 2].map((pk) => ({ table: 'notes', op: 'insert', pk: [pk], prod: null, fork: { id: pk } })) };
+// The rows of a table in primary key order, so their changes in either order.
+const notes = (name, ops) => ({ actor: `notes/${name}`, keys: [], sql: ops.map((op, n) => ({ table: 'notes', op, pk: [n], prod: null, fork: { id: n } })) });
 const band = { p50: 1, p95: 1, p99: 1 };
 const diff = {
   summary: { root_inputs: 205, changed: true }, base: null, code: null, options: null, kinds: [], grounding: [], causes: [],
   responses: { changed: 250, unchanged: 5, items: responses },
-  effects: { added: 1, removed: 0, changed: 2, items: [charge(1), charge(2), { change: 'added', kind: 'http.fetch', method: 'GET', host: 'audit.example', route: '/log', grounding: 'live', turn_prod: null, turn_fork: 'p-1:r3.1', fields: [] }] },
-  state: { isolated: Array.from({ length: 60 }, (_, n) => ({ root_lsn: 10 + n, ...counter(n % 6) })), continuous: [...Array.from({ length: 6 }, (_, n) => counter(n)), notes] },
+  effects: { added: 1, removed: 0, changed: 2, items: [charge(1), charge(2), audit] },
+  // As many entries as the diff lists at most, one for each actor a root
+  // input changed: the first root input changed two.
+  state: { isolated: Array.from({ length: 200 }, (_, n) => ({ root_lsn: 10 + Math.max(n, 1), ...counter(n % 6) })),
+    continuous: [...Array.from({ length: 6 }, (_, n) => counter(n)), notes('a', ['insert', 'update']), notes('b', ['update', 'insert'])] },
   cumulative: { actors_changed: 8, items: Array.from({ length: 6 }, (_, n) => counter(n)) },
   errors: { introduced: 0, fixed: 0, new_orphans: 0, outcome_unknown: 0, items: [] },
   resources: { fuel: { prod: band, fork: band }, memory: { prod: band, fork: band }, fuel_p99_change: 0, memory_p99_change: 0 },
@@ -62,6 +76,28 @@ const READ_LIST = `[...document.querySelectorAll('#view-content tbody tr')].map(
 const READ_POLICY = `(() => {
   const dd = [...document.querySelectorAll('#proposal-detail dt')].find((dt) => dt.textContent === 'policy').nextElementSibling;
   return { first: dd.firstChild.firstChild.textContent, rules: [...dd.querySelectorAll('li')].map((li) => li.textContent) };
+})()`;
+const READ_GROUPS = `(() => {
+  const groups = (id) => [...document.querySelectorAll('#' + id + ' .change-group')].map((group) => ({
+    heading: group.querySelector('h3').textContent,
+    first: group.querySelector('p').textContent,
+    links: group.querySelectorAll('p a').length,
+    summary: group.querySelector('summary').textContent,
+    whole: group.querySelector('details > p')?.textContent ?? null,
+    open: group.querySelector('details').open,
+    cards: group.querySelectorAll('details article').length,
+  }));
+  const state = [...document.querySelectorAll('#view-content section')].filter((s) => s.querySelector('h2').textContent.startsWith('State'));
+  return {
+    responses: groups('diff-responses'), effects: groups('diff-effects'),
+    isolated: [...state[0].querySelectorAll('.change-group h3')].map((h) => h.textContent),
+    continuous: [...state[1].querySelectorAll('.change-group h3')].map((h) => h.textContent),
+    cumulative: [...document.querySelectorAll('#diff-cumulative .change-group h3')].map((h) => h.textContent),
+    articles: document.querySelectorAll('#diff-responses article').length,
+    isolatedFirst: state[0].querySelector('.change-group p').textContent,
+    notes: [...document.querySelectorAll('#view-content section')].filter((s) => s.querySelector(':scope > .notice')).map((s) => s.querySelector('h2').textContent),
+    height: Math.round(document.getElementById('diff-responses').getBoundingClientRect().height),
+  };
 })()`;
 
 async function main() {
@@ -104,9 +140,35 @@ async function main() {
       'no-new-errors → Deny', 'broken-rule → Approval required',
       'pii-masked-needs-approval → Approval required: 3 turns could not be verified without personal data',
       'broken-rule could not be evaluated, which counts as firing: no such key: foo'] });
+    const shown = await evaluate(READ_GROUPS);
+    assert.deepEqual(shown.responses, [
+      { heading: '198 responses: POST /orders/{id} · status 200 · body replace /items/*/name · body replace /items/*/price', first: 'First turns: main:10 → p-1:r10.1; main:11 → p-1:r11.1; main:12 → p-1:r12.1', links: 6, summary: 'Show the 198 responses', whole: null, open: false, cards: 198 },
+      { heading: '1 response: POST /orders/{id} · status 200 → 500 · header content-type changed · body replace (whole body)', first: 'First turns: main:209 → p-1:r209.1', links: 2, summary: 'Show the response', whole: null, open: false, cards: 1 },
+      { heading: '1 response: GET /orders/{id} · status 200 · body add /f0 · body add /f1 · body add /f2 · body add /f3 · and 5 more', first: 'First turns: main:210 → p-1:r210.1', links: 2, summary: 'Show the response', open: false, cards: 1,
+        whole: 'The whole change: GET /orders/{id} · status 200 · body add /f0 · body add /f1 · body add /f2 · body add /f3 · body add /f4 · body add /f5 · body add /f6 · body add /f7 · body add /f8' },
+    ]);
+    assert.equal(shown.articles, 200, 'every response keeps its card');
+    assert.deepEqual(shown.effects.map((group) => [group.heading, group.links, group.cards]), [
+      ['2 effects: changed: http.fetch POST pay.example/charge · grounding approximate · field body', 4, 2],
+      ['1 effect: added: http.fetch GET audit.example/log · grounding live', 1, 1],
+    ]);
+    assert.deepEqual(shown.isolated, ['200 state changes: counter/* · set key n']);
+    assert.equal(shown.isolatedFirst, 'First state changes: counter/k0 at root LSN 11; counter/k1 at root LSN 11; counter/k2 at root LSN 12');
+    assert.deepEqual(shown.continuous, ['6 actors: counter/* · set key n', '2 actors: notes/* · insert notes · update notes']);
+    assert.deepEqual(shown.cumulative, ['6 actors: counter/* · set key n']);
+    // 250 changed responses and 8 cumulative actors, more than listed; the
+    // isolated state at the diff's limit, with no count; 3 effects and the
+    // continuous state, all listed. The proposal's is the pii:read notice.
+    assert.deepEqual(shown.notes, ['Proposal p-1', 'Responses', 'State — isolated replay', 'Cumulative actor changes']);
+    // 200 cards were about 80,000 px at this width; the limit leaves room
+    // for headings that wrap more with other fonts.
+    assert.ok(shown.height < 2000, `responses section is ${shown.height} px`);
+
+    await evaluate(`document.querySelectorAll('.change-group details').forEach((group) => { group.open = true; })`);
+    assert.ok(await evaluate(`document.querySelector('#diff-responses article').getBoundingClientRect().height > 0`), 'an opened group shows its cards');
     await width(375);
     await sleep(100);
-    assert.ok(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), 'horizontal overflow at 375 px');
+    assert.ok(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), 'horizontal overflow at 375 px with every group open');
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }

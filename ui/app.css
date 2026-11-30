@@ -54,6 +54,7 @@ details { border: 1px solid #8b96a5; padding: .7rem 1rem; margin-block: .8rem; b
 summary { cursor: pointer; font-weight: 650; min-height: 1.8rem; }
 article { border: 1px solid #8b96a5; border-radius: .25rem; background: #fff; padding: 1rem; margin-block: 1rem; }
 article > :first-child { margin-top: 0; }
+.change-group { overflow-wrap: anywhere; }
 .causal-tree ul { border-left: 2px solid #8b96a5; padding-left: 1.4rem; }
 .causal-tree li { margin-block: .7rem; overflow-wrap: anywhere; }
 .timeline > li { padding-left: .5rem; margin-block: 1rem; }

@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Admin UI:** a proposal's diff groups its responses, effects and state
+  changes by what changed: one row per group with its count and first
+  turns, and each item's full card behind a disclosure. A proposal of the
+  counter guest with 40 changed responses made a page of 45,003 px at a
+  width of 1,280, and now makes one of 6,246 px (#1002).
 - **Admin UI:** the proposals list shows a policy evaluation as its outcome
   and the rules that fired instead of JSON, and the proposal adds each
   rule's action, the reason of the `pii-masked-needs-approval` floor and
