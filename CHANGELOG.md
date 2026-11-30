@@ -8,6 +8,10 @@ until the v1.0 compatibility promise takes effect.
 
 - **Logs:** an orderly shutdown no longer logs the warning "secret refresh
   cycle cancelled"; it is a debug line (#1025).
+- **`serve --init`:** refuses a binary under `/home`, `/root`, `/run/user`,
+  `/tmp` or `/var/tmp`, which the service's sandbox hides, before it changes
+  anything. It installed and enabled a service that failed with status
+  203/EXEC every 2 s, and reported `ROOTLESS_UNAVAILABLE` (#1044).
 - **CLI:** as root, a refused API socket now says why, for example the
   directory on its path that another user owns. It said "permission denied"
   and told root to run as root (#1041).
