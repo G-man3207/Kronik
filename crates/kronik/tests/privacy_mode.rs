@@ -240,6 +240,10 @@ fn privacy_mode_end_to_end() {
         e["plain_values"].as_u64().unwrap() >= 2,
         "off-mode values: {e}"
     );
+    // An erasure changes no secret value: applying it is no reason to
+    // rebuild the secret inventory, nor to warn about it (#1061).
+    let log = d.log();
+    assert!(!log.contains("native-current prepare unavailable"), "{log}");
     // Its sealed values read as [erased] for every caller; user:2's value
     // written in the same turn is untouched.
     let t = d.turn(&on_id, None);

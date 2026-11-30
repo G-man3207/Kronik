@@ -208,3 +208,22 @@ every 70% to 90% of `[secrets] refresh`, also on a node without secrets.
    rebuild that a change started. Its remark that a full rebuild would
    retire the certificate at its first step describes the behavior before
    this amendment.
+
+## Amendment (2026-11-30): an erasure is not a secret batch
+
+The secret cache's prepare of an applier batch took an `Erasure` record as
+the batch's last secret record, then compared it with the record it read
+back from the log as if it were a `SecretVersion` or a `SecretLink`. The
+comparison failed, so every erasure applied without the prepare: the
+daemon logged `native-current prepare unavailable; applying without the
+certified capture and retrying the rebuild` and scheduled a full rebuild
+of the inventory (#1061).
+
+15. The prepare takes only `SecretVersion` and `SecretLink` records. An
+   erasure does not dirty every name, as item 12 says. It changes no value
+   the certificate scrubs with (item 10). As a configuration epoch it
+   retires the certificate when the epoch is published (item 11), and the
+   recertification from the cached catalogue that follows every
+   configuration commit restores it, as after a grant. Dirtying every name
+   would have cost a full rebuild per erasure instead: the prepare and its
+   finish wake the secret cycle, which then finds the certificate dirty.
