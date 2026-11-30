@@ -4,6 +4,8 @@ All notable changes to Kronik are recorded here. The project is pre-alpha; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
+## Unreleased
+
 ## v0.6.0 — 2026-11-29
 
 The "Visibility" release (M27 of the build brief; M28 shipped in v0.4.0):
