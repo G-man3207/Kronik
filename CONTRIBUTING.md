@@ -228,6 +228,16 @@ cannot stand in for that proof. No such manifest is committed, so installing
 the workflow does not start a run. Its real fixture smoke and remaining
 public acceptance requirements are in `examples/github-flow/README.md`.
 
+### Acceptance scripts run by hand
+
+These proofs need more than a CI runner gives a pull request, and no
+workflow runs them (#921). Run one when you change what it proves, and list
+the run and its result in the pull request.
+
+| Script | Proves | Needs | How to run | Where the result is recorded |
+| --- | --- | --- | --- | --- |
+| `scripts/e2e-fleet.py` | M29: a real binary enrolls with a fleet controller through a real SNAT hop, follows events over SSE and WebSocket, keeps its identity over a restart, and is refused with the wrong CA or certificate; a revocation closes its stream | Root; Docker with internal bridge networks (on a host that filters bridged traffic, the script adds an `ACCEPT` for its own LAN bridge to `DOCKER-USER` for the run); the `debian:13-slim` image already present (the script downloads nothing); `iptables`, `openssl` and Python 3 on the host | `docker pull debian:13-slim`, then `sudo KRONIK_BIN="$PWD/target/release/kronik" python3 scripts/e2e-fleet.py --scratch /var/tmp` | The pull request that changes it. Last run: passed with v0.6.0 on Docker 26.1.5, 2026-11-30 (#1032) |
+
 ## Conventions
 
 - **English only.** Code, comments, docs, commit messages, error messages and
