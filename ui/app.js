@@ -42,7 +42,7 @@
     for (const [key, value] of Object.entries(values)) {
       list.append(element("dt", key.replaceAll("_", " ")));
       const description = element("dd");
-      description.append(valueNode(value));
+      description.append(value instanceof Node ? value : valueNode(value));
       list.append(description);
     }
     return list;
@@ -114,6 +114,66 @@
     const node = element("div");
     node.append(element("span", "Production: "), turnLink(item.turn_prod), element("br"), element("span", "Fork: "), turnLink(item.turn_fork));
     return node;
+  }
+
+  function turnArrow(item) {
+    const node = element("span");
+    node.append(turnLink(item.turn_prod), " → ", turnLink(item.turn_fork));
+    return node;
+  }
+
+  const policyActions = { allow: "Allow", require_approval: "Approval required", deny: "Deny" };
+  const policyAction = (name) => policyActions[name] || text(name);
+
+  // A policy evaluation as its outcome and the rules that fired; null while running.
+  function policySummary(policy) {
+    if (!policy) return text(policy);
+    const names = (policy.fired || []).map((rule) => rule.name);
+    return names.length ? `${policyAction(policy.outcome)}: ${names.join(", ")}` : policyAction(policy.outcome);
+  }
+
+  // The same with each rule's action, the reason of the floor in code, and
+  // the rules that could not be evaluated, which count as fired.
+  function policyDetail(policy) {
+    if (!policy) return text(policy);
+    const node = element("div", (policy.fired || []).length ? policyAction(policy.outcome) : `${policyAction(policy.outcome)}: no rule fired.`);
+    const list = element("ul");
+    for (const rule of policy.fired || []) list.append(element("li", `${rule.name} → ${policyAction(rule.action)}${rule.reason ? `: ${rule.reason}` : ""}`));
+    for (const failure of policy.errors || []) list.append(element("li", `${failure.name} could not be evaluated, which counts as firing: ${failure.message}`));
+    if (list.children.length) node.append(list);
+    return node;
+  }
+
+  // Items that changed the same way form one group, in the order the diff
+  // lists them: the change, how many and the first of them, with each
+  // item's full card behind a disclosure (#1002). `change` lists the parts
+  // of what changed and not the values, so one change across many inputs
+  // is one group; the heading names the first six parts and, when there
+  // are more, the disclosure all of them. `total` is how many the list
+  // stands for; a list without one holds at most the 200 items a diff lists.
+  function changeGroups(parent, items, total, { one, many, change, firstLabel, first, card }) {
+    if (total > items.length) notice(parent, `The diff lists ${items.length} ${many}, not all of them. The counts above cover every one; the groups below count only the listed ones.`);
+    if (total === undefined && items.length >= 200) notice(parent, `The diff lists at most 200 ${many}, so there may be more than the groups below count.`);
+    const groups = new Map();
+    for (const item of items) {
+      const parts = change(item);
+      const key = JSON.stringify(parts);
+      if (!groups.has(key)) groups.set(key, { parts, members: [] });
+      groups.get(key).members.push(item);
+    }
+    for (const { parts, members } of groups.values()) {
+      const label = (parts.length > 6 ? [...parts.slice(0, 6), `and ${parts.length - 6} more`] : parts).join(" · ");
+      const count = members.length === 1 ? `1 ${one}` : `${members.length} ${many}`;
+      const firsts = element("p", `${firstLabel}: `);
+      members.slice(0, 3).forEach((item, n) => firsts.append(n ? "; " : "", first(item)));
+      const cards = element("details");
+      cards.append(element("summary", members.length === 1 ? `Show the ${one}` : `Show the ${count}`));
+      if (parts.length > 6) cards.append(element("p", `The whole change: ${parts.join(" · ")}`));
+      for (const item of members) cards.append(card(item));
+      const group = element("div", null, { class: "change-group" });
+      group.append(element("h3", `${count}: ${label}`), firsts, cards);
+      parent.append(group);
+    }
   }
 
   function has(scope) {
@@ -409,17 +469,35 @@
     table(parent, title, [["Change", name], ["Production", (row) => row.prod], ["Fork", (row) => row.fork]], items);
   }
 
-  function stateChanges(parent, title, entries) {
+  // Grouped by actor kind and the keys and tables that changed, as the
+  // brief's summary reads "billing/* key invoice.total".
+  function stateChanges(parent, title, entries, [one, many], total) {
     const area = section(parent, title);
     if (!entries.length) area.append(element("p", "No state differences."));
-    for (const entry of entries) {
-      const actor = element("article");
-      actor.append(element("h3", entry.actor));
-      if (entry.root_lsn !== undefined) actor.append(element("p", `Root LSN: ${entry.root_lsn}`));
-      comparisons(actor, "Key-value changes", entry.keys, (row) => `${row.op}: ${row.key}`);
-      comparisons(actor, "SQL row changes", entry.sql, (row) => `${row.op}: ${row.table} · primary key ${text(row.pk)}`);
-      area.append(actor);
-    }
+    changeGroups(area, entries, total, {
+      one, many, firstLabel: `First ${many}`,
+      change: (entry) => [`${entry.actor.split("/")[0]}/*`, ...entry.keys.map((row) => `${row.op} key ${row.key}`), ...[...new Set(entry.sql.map((row) => `${row.op} ${row.table}`))].sort()],
+      first: (entry) => entry.root_lsn === undefined ? entry.actor : `${entry.actor} at root LSN ${entry.root_lsn}`,
+      card: (entry) => {
+        const actor = element("article");
+        actor.append(element("h4", entry.actor));
+        if (entry.root_lsn !== undefined) actor.append(element("p", `Root LSN: ${entry.root_lsn}`));
+        comparisons(actor, "Key-value changes", entry.keys, (row) => `${row.op}: ${row.key}`);
+        comparisons(actor, "SQL row changes", entry.sql, (row) => `${row.op}: ${row.table} · primary key ${text(row.pk)}`);
+        return actor;
+      },
+    });
+  }
+
+  // What changed in a response, without the values. A path segment that is
+  // a number is mostly a list index, and a list's entries change alike, so
+  // /items/3/price is /items/*/price; the body's changes are sorted, as
+  // the diff lists them in the order of the entries.
+  function responseChange(response) {
+    const { prod, fork } = response.status;
+    const parts = [response.route, prod === fork ? `status ${text(prod)}` : `status ${text(prod)} → ${text(fork)}`];
+    for (const header of response.headers) parts.push(`header ${header.name} ${header.prod === null ? "added" : header.fork === null ? "removed" : "changed"}`);
+    return [...parts, ...[...new Set(response.body.map((row) => `body ${row.op} ${row.path.replace(/\/\d+(?=\/|$)/g, "/*") || "(whole body)"}`))].sort()];
   }
 
   function renderDiff(parent, diff) {
@@ -433,26 +511,37 @@
     ], diff.grounding);
     const responses = section(parent, "Responses", "diff-responses");
     responses.append(fields({ changed: diff.responses.changed, unchanged: diff.responses.unchanged }));
-    for (const response of diff.responses.items) {
-      const article = element("article");
-      article.append(element("h3", `${response.route} · root ${response.root_lsn}`), turnPair(response), fields({ production_status: response.status.prod, fork_status: response.status.fork }));
-      comparisons(article, "Changed response headers", response.headers, (row) => row.name);
-      comparisons(article, "Response body operations", response.body, (row) => `${row.op} ${row.path || "(whole body)"}`);
-      responses.append(article);
-    }
+    changeGroups(responses, diff.responses.items, diff.responses.changed, {
+      one: "response", many: "responses", change: responseChange, firstLabel: "First turns", first: turnArrow,
+      card: (response) => {
+        const article = element("article");
+        article.append(element("h4", `${response.route} · root ${response.root_lsn}`), turnPair(response), fields({ production_status: response.status.prod, fork_status: response.status.fork }));
+        comparisons(article, "Changed response headers", response.headers, (row) => row.name);
+        comparisons(article, "Response body operations", response.body, (row) => `${row.op} ${row.path || "(whole body)"}`);
+        return article;
+      },
+    });
     const effects = section(parent, "Effects", "diff-effects");
     effects.append(fields({ added: diff.effects.added, removed: diff.effects.removed, changed: diff.effects.changed }));
-    for (const effect of diff.effects.items) {
-      const article = element("article");
-      article.append(element("h3", `${effect.change}: ${effect.kind} ${effect.method} ${effect.host}${effect.route}`), turnPair(effect), fields({ grounding: effect.grounding, simulator: effect.simulator }));
-      comparisons(article, "Changed effect fields", effect.fields, (row) => row.field);
-      effects.append(article);
-    }
-    stateChanges(parent, "State — isolated replay", diff.state.isolated);
-    stateChanges(parent, "State — continuous replay", diff.state.continuous);
+    changeGroups(effects, diff.effects.items, diff.effects.added + diff.effects.removed + diff.effects.changed, {
+      one: "effect", many: "effects", firstLabel: "First turns", first: turnArrow,
+      // An added or removed effect lists every field it has, so only a
+      // changed one's fields say what changed.
+      change: (effect) => [`${effect.change}: ${effect.kind} ${effect.method} ${effect.host}${effect.route}`, `grounding ${effect.grounding}${effect.simulator ? ` (${effect.simulator})` : ""}`, ...(effect.change === "changed" ? effect.fields.map((row) => `field ${row.field}`) : [])],
+      card: (effect) => {
+        const article = element("article");
+        article.append(element("h4", `${effect.change}: ${effect.kind} ${effect.method} ${effect.host}${effect.route}`), turnPair(effect), fields({ grounding: effect.grounding, simulator: effect.simulator }));
+        comparisons(article, "Changed effect fields", effect.fields, (row) => row.field);
+        return article;
+      },
+    });
+    // One entry per actor a root input's tree changed, at most 200; the
+    // continuous state lists every actor whose final state differs.
+    stateChanges(parent, "State — isolated replay", diff.state.isolated, ["state change", "state changes"]);
+    stateChanges(parent, "State — continuous replay", diff.state.continuous, ["actor", "actors"], diff.state.continuous.length);
     const cumulative = section(parent, "Cumulative drift", "diff-cumulative");
     cumulative.append(fields({ actors_changed: diff.cumulative.actors_changed }));
-    stateChanges(cumulative, "Cumulative actor changes", diff.cumulative.items);
+    stateChanges(cumulative, "Cumulative actor changes", diff.cumulative.items, ["actor", "actors"], diff.cumulative.actors_changed);
     const causes = section(parent, "Causes", "diff-causes");
     table(causes, "Origins and consequences by input", [["Kind", (row) => row.kind], ["Input", (row) => row.input], ["Origins", (row) => row.origins], ["Consequences", (row) => row.consequences], ["Root inputs", (row) => row.root_inputs], ["Sample turns", (row) => sampleLinks(row.samples)]], diff.causes);
     const errors = section(parent, "Errors", "diff-errors");
@@ -488,12 +577,12 @@
   async function proposalView(id, signal) {
     if (!id) {
       const data = await request("/v1/proposals", { signal });
-      table(content, "Proposals", [["Proposal", (proposal) => element("a", proposal.id, { href: `#proposals/${encodeURIComponent(proposal.id)}`, "data-testid": "proposal-open" })], ["Status", (proposal) => proposal.status], ["Kinds", (proposal) => proposal.kinds.map((kind) => kind.kind).join(", ")], ["Verified through LSN", (proposal) => proposal.verified_through_lsn], ["Policy", (proposal) => proposal.policy]], data.proposals);
+      table(content, "Proposals", [["Proposal", (proposal) => element("a", proposal.id, { href: `#proposals/${encodeURIComponent(proposal.id)}`, "data-testid": "proposal-open" })], ["Status", (proposal) => proposal.status], ["Kinds", (proposal) => proposal.kinds.map((kind) => kind.kind).join(", ")], ["Verified through LSN", (proposal) => proposal.verified_through_lsn], ["Policy", (proposal) => policySummary(proposal.policy)]], data.proposals);
       return;
     }
     const proposal = await request(`/v1/proposals/${encodeURIComponent(id)}`, { signal });
     const detail = section(content, `Proposal ${proposal.id}`, "proposal-detail");
-    detail.append(fields({ status: proposal.status, fork: proposal.fork, fork_lsn: proposal.fork_lsn, verified_through_lsn: proposal.verified_through_lsn, diff_hash: proposal.diff_hash, kinds: proposal.kinds, unchanged: proposal.unchanged, policy: proposal.policy }));
+    detail.append(fields({ status: proposal.status, fork: proposal.fork, fork_lsn: proposal.fork_lsn, verified_through_lsn: proposal.verified_through_lsn, diff_hash: proposal.diff_hash, kinds: proposal.kinds, unchanged: proposal.unchanged, policy: policyDetail(proposal.policy) }));
     for (const warning of proposal.warnings || []) notice(detail, warning);
     if (proposal.progress) detail.append(fields({ progress: proposal.progress }));
     if (proposal.error) detail.append(fields({ error: proposal.error }));

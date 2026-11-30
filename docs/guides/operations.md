@@ -459,6 +459,28 @@ keyboard focus was inside it, focus moves to the section, as older turns
 already do. Choosing a row still moves focus to that row's detail, and
 opening a view still moves focus to the view heading.
 
+A proposal's diff groups its responses, effects and state changes by what
+changed, not by the values. A response's change is its route, its status,
+the headers that were added, removed or changed and the body operations
+with their paths, with a path segment that is a number, such as a list
+index, as `*` (`/items/*/price`). An effect's change is whether it was
+added, removed or changed, its target, its grounding and simulator, and for
+a changed effect the fields that changed. A state change is the actor kind
+and the keys and tables that changed: in the isolated replay, one for each
+actor a root input changed, and in the continuous replay, one for each
+actor. Each group shows its count, its change and its first turns or
+actors, and every item's full card is behind a disclosure under it. The
+heading names the first six parts of a change and how many more there are,
+and when there are more, the disclosure names them all. When a list holds
+fewer items than the counts above it cover, the section says so, and the
+groups count only the listed items. The isolated replay's state changes
+have no count, and their section says so when they reach the 200 a diff
+lists at most.
+
+The proposals list shows a policy evaluation as its outcome and the rules
+that fired. The proposal also shows each rule's action, the reason of the
+`pii-masked-needs-approval` floor and the rules that could not be evaluated.
+
 `scripts/e2e-ui-oidc.py` runs the finite owned TLS/code/JWT fixture. Its browser
 observes actual network operations against generated OpenAPI, axe-core WCAG 2.2 AA
 and keyboard/focus semantics. Run it only in its documented OS-enforced sandbox.

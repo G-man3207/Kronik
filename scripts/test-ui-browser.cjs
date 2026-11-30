@@ -914,6 +914,9 @@ async function main() {
       .getByRole('cell', {name: `${row.kind}: ${row.method} ${row.host}${row.route}`, exact: true}).count() === 1,
       'actual-per-target-grounding-rendered');
   }
+  // The diff's cards are behind its groups' disclosures: open them so the
+  // checks cover the cards too.
+  await page.evaluate(() => document.querySelectorAll('.change-group details').forEach(group => { group.open = true; }));
   await accessibility('proposal-diff');
   const policyRefusal = await api('POST', proposalRoute + '/promote', {reason: 'Synthetic unapproved policy refusal', dry_run: false}, {}, 403);
   check(policyRefusal.error?.code === 'APPROVAL_REQUIRED', 'policy-prevents-unapproved-real-promotion');
@@ -1116,6 +1119,7 @@ async function main() {
   }) && !JSON.stringify(deniedApproval).includes('fixture-reviewer'),
   'no-PII-history-keeps-opaque-origin-and-omits-even-erased-verified-payload');
   for (const operation of ['approve', 'promote']) await api('POST', proposalRoute + '/' + operation, {reason: 'Synthetic denied scope', dry_run: true}, {}, 403);
+  await page.evaluate(() => document.querySelectorAll('.change-group details').forEach(group => { group.open = true; }));
   await accessibility('PII-denied-diff');
   await logout();
   denyPII = false;
