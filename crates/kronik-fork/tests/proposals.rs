@@ -270,6 +270,46 @@ fn props_get(p: &Proc, props: &Proposals, id: &str) -> kronik_fork::proposal::Pr
     p.rt.block_on(props.get(id)).unwrap()
 }
 
+/// #611: a continuous-only replay rebuilds production's store next to it,
+/// for the window it replays. A promote after a restart replays the
+/// proposal's window, then catches up over the traffic since: its diff
+/// compares with production after the catch-up, not with that store.
+#[test]
+fn a_continuous_promote_that_catches_up_compares_with_production_after_it() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    for _ in 0..3 {
+        p.http("a", "increment", "");
+    }
+    let continuous = DiffOptions {
+        mode: kronik_fork::diff::Mode::Continuous,
+        ..DiffOptions::default()
+    };
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    // The new build changes only the body of a fetch, which no turn makes.
+    let prop = propose(&p, &props, "counter-body-v2", continuous);
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    for _ in 0..2 {
+        p.http("a", "increment", "");
+        p.http("b", "increment", "");
+    }
+    p.settle();
+    let _ =
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()));
+    let after = props_get(&p, &props, &prop.id);
+    assert!(
+        after.verified_through_lsn > prop.verified_through_lsn,
+        "{after:?}"
+    );
+    let d = diff_json(&p, &props, &prop.id);
+    assert_eq!(
+        d["state"]["continuous"],
+        serde_json::json!([]),
+        "{}",
+        d["state"]
+    );
+}
+
 #[test]
 fn a_catch_up_that_finds_a_new_error_stops_promote() {
     let dir = tempdir();

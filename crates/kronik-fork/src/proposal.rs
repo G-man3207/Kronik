@@ -269,6 +269,10 @@ struct Live {
     copies: Option<copies::Copies>,
     /// What the diff says about each `sandbox` actor (`options.foreign`).
     foreign: Vec<crate::diff::ForeignFork>,
+    /// Production's store, rebuilt during a continuous-only replay, with
+    /// the index it was rebuilt from: the first diff of that index takes
+    /// it (#611).
+    prod: std::sync::Mutex<Option<(Arc<ProductionIndex>, Arc<kronik_store::Store>)>>,
 }
 
 struct Entry {
@@ -966,9 +970,15 @@ impl Proposals {
         live: &Live,
         options: &DiffOptions,
     ) -> Result<(diff::Diff, Vec<u8>, String), ApiError> {
-        let prod = match &live.continuous {
-            Some(_) => Some(replay::production_store(&live.index).map_err(internal)?),
-            None => None,
+        // A catch-up since replaced the index: drop that store before
+        // rebuilding, not after.
+        let prebuilt = lock(&live.prod)
+            .take()
+            .filter(|(index, _)| Arc::ptr_eq(index, &live.index));
+        let prod = match (&live.continuous, prebuilt) {
+            (Some(_), Some((_, store))) => Some(store),
+            (Some(_), None) => Some(replay::production_store(&live.index).map_err(internal)?),
+            (None, _) => None,
         };
         let turns = live
             .continuous
@@ -1090,6 +1100,13 @@ impl Proposals {
                 ..Default::default()
             }),
         ];
+        // Not for an empty window: `continuous_for` starts a fork's store at
+        // its fork point to answer requests, and may never build a diff.
+        let rebuild = if to > fork_lsn {
+            replay::production_store_meanwhile(self.node.env(), &index, options.mode)
+        } else {
+            None
+        };
         let (trees, continuous) = replay::both(
             self.node.env(),
             setup.clone(),
@@ -1100,6 +1117,15 @@ impl Proposals {
         )
         .await
         .map_err(replay_error)?;
+        let prod = match rebuild {
+            Some(r) => Some((
+                index.clone(),
+                r.await
+                    .ok_or_else(|| internal("the rebuild of production's store was dropped"))?
+                    .map_err(internal)?,
+            )),
+            None => None,
+        };
         self.save_model_cache(&setup)?;
         let trees = trees.unwrap_or_default();
         Ok(Live {
@@ -1119,6 +1145,7 @@ impl Proposals {
             erasure: 0,
             copies,
             foreign,
+            prod: std::sync::Mutex::new(prod),
         })
     }
 
