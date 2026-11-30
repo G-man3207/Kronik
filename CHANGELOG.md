@@ -4,7 +4,11 @@ All notable changes to Kronik are recorded here. The project is pre-alpha; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
-## Unreleased
+## v0.6.1 — 2026-11-30
+
+Fixes to v0.6.0 found after its release, and faster continuous replay. No
+log-format, WIT, data-format or API change: the actor WIT stays
+`kronik:actor@0.1.1`, and API `/v1` is unchanged.
 
 - **Replay:** `propose --mode continuous` rebuilds production's store on
   another CPU while it replays, instead of after it, and applying a turn no
@@ -38,11 +42,23 @@ until the v1.0 compatibility promise takes effect.
 - **CLI:** as root, a refused API socket now says why, for example the
   directory on its path that another user owns. It said "permission denied"
   and told root to run as root (#1041).
+- **Fleet proof:** `scripts/e2e-fleet.py` runs on Debian 13's Docker 26,
+  which takes `--ip` only on a network with a configured subnet, also where
+  the host filters bridged traffic. It stopped in setup (#1003).
+- **CI:** the `ts` step also runs M1's e2e and acceptance, M2's relay e2e
+  and M3's `verify-change` with the TypeScript examples (#1020).
 - **Nightly workflow:** it also checks a trace in Jaeger and the audit export
   to S3 (`demo/vps-otel.sh`, #1021), the PKCS#11 master key against SoftHSM2
   (`scripts/e2e-pkcs11.py`), and the admin UI in Chrome with OIDC sign-in, up
   to the cluster gate, which needs M16 (`scripts/e2e-ui-oidc.py`, through the
   new `scripts/e2e-ui-oidc-sandbox.sh`, #921).
+
+The engine is now `kronik-0.6.1+wasmtime-50.0.3` (was
+`kronik-0.6.0+wasmtime-50.0.3`). Data written by any earlier release needs a
+passing `kronik upgrade check` with this binary before the first start;
+without one the start stops with `ENGINE_VERSION_MISMATCH`, and a passing
+start appends one `engine.upgrade` record. Going back to v0.6.0 needs
+v0.6.0's own check.
 
 ## v0.6.0 — 2026-11-29
 
