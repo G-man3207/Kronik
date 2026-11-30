@@ -838,7 +838,11 @@ fn projected_lines(
         Record::TurnBegin(_)
         | Record::EffectResult(_)
         | Record::BranchCreated(_)
-        | Record::SnapshotMarker(_) => {}
+        | Record::SnapshotMarker(_)
+        // Consensus bookkeeping (M16): no operator action of its own.
+        | Record::ClusterTerm(_)
+        | Record::ClusterConfig(_)
+        | Record::ClusterMeta(_) => {}
     }
     if out.is_empty() {
         return Ok(out);

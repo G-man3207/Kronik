@@ -1240,3 +1240,45 @@ fn malformed_blob_references_are_corrupt() {
         .is_err()
     );
 }
+
+/// The records of a replicated log (M16, ADR 0168): `ClusterTerm`, kind 50,
+/// `ClusterConfig`, kind 51, and `ClusterMeta`, kind 52.
+#[test]
+fn cluster_records_v1() {
+    decoded(
+        "cluster-term-v1",
+        &Record::ClusterTerm(pb::ClusterTerm {
+            term: 3,
+            leader: 2,
+            wall_time_ms: 1_700_000_000_000,
+        }),
+    );
+    decoded(
+        "cluster-config-v1",
+        &Record::ClusterConfig(pb::ClusterConfig {
+            voters: vec![1, 2, 3],
+        }),
+    );
+    decoded(
+        "cluster-meta-member-v1",
+        &Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+                node: 2,
+                address: "10.0.0.2:7480".into(),
+                labels: [("zone".to_owned(), "east".to_owned())].into(),
+                removed: false,
+                gateway: "10.0.0.2:80".into(),
+            })),
+        }),
+    );
+    for (kind, bytes) in [
+        (50u8, pb::ClusterTerm::default().encode_to_vec()),
+        (51, pb::ClusterConfig::default().encode_to_vec()),
+        (52, pb::ClusterMeta::default().encode_to_vec()),
+    ] {
+        assert!(
+            Record::decode(kind, &bytes).is_err(),
+            "kind {kind} without its fields"
+        );
+    }
+}

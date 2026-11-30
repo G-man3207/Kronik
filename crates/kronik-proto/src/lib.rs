@@ -129,6 +129,9 @@ records! {
     AuditEvent = AUDIT_EVENT = 40,
     SecretVersion = SECRET_VERSION = 45,
     SecretLink = SECRET_LINK = 46,
+    ClusterTerm = CLUSTER_TERM = 50,
+    ClusterConfig = CLUSTER_CONFIG = 51,
+    ClusterMeta = CLUSTER_META = 52,
 }
 
 impl Record {
@@ -190,6 +193,22 @@ impl Record {
             | Record::Erasure(_)
             | Record::EngineUpgrade(_)
             | Record::SnapshotMarker(_) => Ok(()),
+            Record::ClusterTerm(m) => {
+                if m.term == 0 || m.leader == 0 {
+                    return Err(invalid("ClusterTerm", "needs a term and a leader"));
+                }
+                Ok(())
+            }
+            Record::ClusterConfig(m) => {
+                if m.voters.is_empty() || m.voters.contains(&0) {
+                    return Err(invalid("ClusterConfig", "needs voters, none of them 0"));
+                }
+                Ok(())
+            }
+            Record::ClusterMeta(m) => match &m.change {
+                Some(pb::cluster_meta::Change::Member(member)) if member.node != 0 => Ok(()),
+                _ => Err(invalid("ClusterMeta", "needs a member with a node id")),
+            },
             Record::SimulatorConfig(m) => {
                 let ok = m.target.split_once(':').is_some_and(|(scheme, host)| {
                     matches!(scheme, "http" | "foreign") && !host.is_empty()
@@ -1059,7 +1078,7 @@ mod tests {
         assert_eq!(
             kind::ALL,
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 40, 45, 46
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 40, 45, 46, 50, 51, 52
             ]
         );
     }

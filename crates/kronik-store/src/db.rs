@@ -938,7 +938,11 @@ impl StateDb {
                 | Record::SnapshotMarker(_)
                 | Record::GuardTriggered(_)
                 // Ordinary free audit events do not publish control authority.
-                | Record::AuditEvent(_) => {}
+                | Record::AuditEvent(_)
+                // Consensus bookkeeping of a replicated log (M16).
+                | Record::ClusterTerm(_)
+                | Record::ClusterConfig(_)
+                | Record::ClusterMeta(_) => {}
                 // A rebased turn changes nothing until its switch (ADR 0017),
                 // which `Store::apply_with` applies with its shadow.
                 Record::StateRebase(r) => {
