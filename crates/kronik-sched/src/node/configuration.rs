@@ -156,12 +156,17 @@ impl Node {
             self.erasure_applied(subject, *key_version, lsn);
         }
         drop(fence);
+        drop(_privacy_gate);
+        drop(_privacy_drain);
+        // Before the snapshot that follows an erasure, which needs nothing
+        // from it: the reads that remove secret values answer
+        // SECRET_UNAVAILABLE from the epoch's publication until this ends
+        // (#1061). The snapshot is taken even when this fails.
+        let recertified = self.recertify_cached_secret_inventory().await;
         if erasure.is_some() {
             self.after_erasure(lsn).await?;
         }
-        drop(_privacy_gate);
-        drop(_privacy_drain);
-        self.recertify_cached_secret_inventory().await?;
+        recertified?;
         Ok(lsn)
     }
 

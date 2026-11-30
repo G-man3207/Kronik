@@ -198,8 +198,6 @@ fn the_sealed_request_of_an_erased_subject_cites_nothing_and_blocks_nothing() {
         assert_eq!(both.erased, 2);
         assert!(both.references.is_empty(), "{:?}", both.references);
         certify(&node).await;
-        // The erasure woke the node's own certification too: it clears the
-        // certificate for as long as it runs.
         quiesce(&node).await;
         assert!(node.secret_values().is_ok());
     });
@@ -287,6 +285,108 @@ fn a_certification_after_an_erasure_is_not_refused() {
         quiesce(&node).await;
         assert!(node.secret_values().is_ok());
         assert!(stats(&node).1 >= 1);
+    });
+}
+
+/// The batch of an erasure gives the secret cache nothing to prepare: an
+/// erasure changes no scrub value. The prepare answered SECRET_UNAVAILABLE
+/// when an erasure was the last secret record of its batch, and the applier
+/// then logged "native-current prepare unavailable" and scheduled a full
+/// rebuild at every erasure (#1061).
+#[test]
+fn the_batch_of_an_erasure_prepares_nothing() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let node = private_node(data.path(), env()).await;
+        let erased = node
+            .erase_subject("user:1", audit(), false, authority(&node))
+            .await
+            .unwrap();
+        let lsn = erased.lsn.unwrap();
+        let mut batch = Vec::new();
+        node.reader()
+            .read(lsn, lsn, |committed| {
+                batch.push(committed);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            batch[..],
+            [kronik_log::Committed {
+                record: Record::Erasure(_),
+                ..
+            }]
+        ));
+        let prepared = node
+            .runtime()
+            .unwrap()
+            .begin_native_current_apply(&batch, node.store(), node.reader())
+            .await;
+        match prepared {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("the batch of an erasure prepared a secret apply"),
+            Err(error) => panic!("{}: {}", error.code, error.message),
+        }
+    });
+}
+
+/// An erasure is a configuration epoch: the certificate it retires comes back
+/// from the catalogue the last full rebuild captured, in the one cached build
+/// that follows the commit. The secret cycle makes no pass for it, and the
+/// reads that scrub answer again once the erasure has returned.
+#[test]
+fn an_erasure_is_recertified_without_a_pass_of_the_secret_cycle() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let node = private_node(data.path(), env()).await;
+        install_file(&node, TOKEN).await;
+        quiesced(&node).await;
+        within(
+            &node,
+            "the secret cycle settling",
+            node.secret_cycle_settled(),
+        )
+        .await;
+        let runtime = node.runtime().unwrap();
+        // The passes begun and finished, in one word.
+        let cycle = || runtime.cycle.0.load(Relaxed);
+        let (cycle_before, builds_before) = (cycle(), runtime.stats.builds.load(Relaxed));
+        erase(&node, "user:1").await;
+        assert!(node.secret_values().is_ok());
+        quiesced(&node).await;
+        assert_eq!(cycle(), cycle_before, "the secret cycle began a pass");
+        assert_eq!(runtime.stats.builds.load(Relaxed), builds_before + 1);
+    });
+}
+
+/// The certificate that an erasure's epoch retires comes back before the
+/// snapshot that follows the erasure, not after it. The snapshot copies the
+/// state, and the reads that remove secret values answered
+/// SECRET_UNAVAILABLE for as long as it took (#1061). The check below does
+/// not wake the secret cycle, as a read that fails would.
+#[test]
+fn the_snapshot_after_an_erasure_does_not_hold_up_the_certificate() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let node = private_node(data.path(), env()).await;
+        let runtime = node.runtime().unwrap().clone();
+        let epoch = node.epoch();
+        // The snapshot after the erasure waits for this lock.
+        let snapshots = node.snapshot_lock.clone().lock_owned().await;
+        let erasing = tokio::spawn({
+            let node = node.clone();
+            async move { erase(&node, "user:1").await }
+        });
+        within(&node, "the certificate coming back", async {
+            while node.epoch() == epoch || !runtime.cache.complete(node.epoch()) {
+                node.env.clock.sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(!erasing.is_finished(), "the erasure took no snapshot");
+        drop(snapshots);
+        erasing.await.unwrap();
     });
 }
 

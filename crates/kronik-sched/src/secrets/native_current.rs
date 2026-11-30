@@ -175,12 +175,17 @@ impl SecretRuntime {
         store: &Arc<Store>,
         reader: &kronik_log::LogReader,
     ) -> Result<Option<NativeCurrentApply>, ApiError> {
+        // An erasure is not prepared here: it changes no value the
+        // certificate scrubs with (ADR 0108, item 10). As a configuration
+        // epoch it retires the certificate when the epoch is published, and
+        // the cached recertification that follows the commit restores it
+        // (#1061).
         let Some(last) = batch
             .iter()
             .filter(|committed| {
                 matches!(
                     &committed.record,
-                    Record::SecretVersion(_) | Record::SecretLink(_) | Record::Erasure(_)
+                    Record::SecretVersion(_) | Record::SecretLink(_)
                 )
             })
             .max_by_key(|committed| committed.lsn)
@@ -256,15 +261,6 @@ impl SecretRuntime {
                         state.dirty_max = state.dirty_max.max(cut);
                         links = true;
                         link.name.as_str()
-                    }
-                    // An erasure invalidates key material for its subject:
-                    // the erased scope's rows drop out of the corpus at the
-                    // next delta republish. Fail-closed until then — the
-                    // conservative reading keeps every name stale through
-                    // the erasure's cut.
-                    Record::Erasure(_) => {
-                        state.dirty_max = state.dirty_max.max(cut);
-                        continue;
                     }
                     _ => continue,
                 };

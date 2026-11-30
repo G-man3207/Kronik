@@ -1067,6 +1067,32 @@ async fn a_configuration_change_that_cannot_restore_the_certificate_wakes_the_cy
     drop(held);
 }
 
+/// An erasure, here on a node with privacy mode on, is a configuration
+/// change like the grant above. Its batch used to fail the secret cache's
+/// prepare, and the applier logged a warning and scheduled a full rebuild
+/// at every erasure (#1061).
+#[tokio::test]
+async fn an_erasure_that_restores_the_certificate_does_not_wake_the_cycle() {
+    let (_data, node) = node().await;
+    let runtime = node.runtime().unwrap();
+    node.set_privacy_mode(pb::PrivacyState::On, audit(), false, revocable::lease())
+        .await
+        .unwrap();
+    let held = park_the_cycle_in_a_pass(&node, runtime).await;
+    node.erase_subject("user:1", audit(), false, revocable::lease())
+        .await
+        .unwrap();
+    assert!(
+        runtime.cache.complete(node.epoch()),
+        "the erasure did not restore the certificate"
+    );
+    assert!(
+        !wake_is_stored(&node, runtime).await,
+        "the erasure woke the cycle although it had restored the certificate"
+    );
+    drop(held);
+}
+
 #[tokio::test]
 async fn a_certificate_displaced_at_the_same_epoch_retires_the_publications_taken_from_it() {
     let (_data, node) = node().await;
