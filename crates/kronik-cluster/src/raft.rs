@@ -1,0 +1,1095 @@
+//! The Raft core (ADR 0168): one consensus group as a deterministic state
+//! machine without I/O, clock or entry data. The driver feeds it ticks and
+//! messages, reserves indexes for the leader's records, persists what it
+//! asks for and sends what it emits. Entry bytes never pass through here: a
+//! message names a range of entries and the driver attaches their bytes.
+//!
+//! Beyond the Raft paper: pre-vote and check-quorum (a partitioned node
+//! does not disrupt a healthy leader, and a leader that cannot reach a
+//! majority steps down), leader leases on votes, leadership transfer, and
+//! single-server membership changes that a leader proposes only after an
+//! entry of its own term has committed.
+//!
+//! The driver's contract, for every call that returns:
+//!
+//! 1. If [`Step::Write`] says so, durably truncate the log from its index.
+//! 2. Persist [`Raft::take_persistent`] when it returns `Some`, durably.
+//! 3. Write the entries [`Step::Write`] names (from the message that
+//!    carried them), durably, then call [`Raft::local_persisted`].
+//! 4. Only then send [`Raft::take_messages`].
+//!
+//! A leader's own records are reserved by [`Raft::propose`]; the driver
+//! persists [`Raft::take_persistent`] before it writes them, and reports
+//! their fsync through [`Raft::local_persisted`]. Messages may name a
+//! leader's entries before its own fsync: the leader counts itself only
+//! after it.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub type NodeId = u64;
+pub type Term = u64;
+pub type Index = u64;
+
+/// What survives a restart besides the entries. Small: it grows by one run
+/// per term that wrote entries and by one item per configuration change.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Persistent {
+    pub term: Term,
+    pub vote: Option<NodeId>,
+    /// `(first index, term)` of each run of entries that share a term,
+    /// ascending. Entries before the first run, such as the history of a
+    /// node that was not yet a cluster member, have term 0.
+    pub runs: Vec<(Index, Term)>,
+    /// `(index, voters)` of each configuration, ascending. Index 0 is the
+    /// configuration a group was created with; every later one is an entry.
+    pub configs: Vec<(Index, BTreeSet<NodeId>)>,
+    /// Entries up to `base.0` are compacted away; `base.1` is the term of
+    /// entry `base.0`.
+    pub base: (Index, Term),
+}
+
+/// Settings of one group. Ticks are the driver's unit of time.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub id: NodeId,
+    /// A follower that hears nothing from a leader for between this and
+    /// twice this many ticks starts an election.
+    pub election_ticks: u32,
+    /// A leader sends heartbeats this often.
+    pub heartbeat_ticks: u32,
+    /// Entries per append message.
+    pub max_append_entries: u64,
+    /// Append messages in flight per follower.
+    pub max_inflight: usize,
+    /// Seeds the randomized election timeout.
+    pub seed: u64,
+}
+
+impl Config {
+    pub fn new(id: NodeId, seed: u64) -> Config {
+        Config {
+            id,
+            election_ticks: 10,
+            heartbeat_ticks: 1,
+            max_append_entries: 512,
+            max_inflight: 64,
+            seed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Msg {
+    /// The term in the envelope is the term the sender would campaign in.
+    PreVote {
+        last_index: Index,
+        last_term: Term,
+    },
+    PreVoteReply {
+        granted: bool,
+    },
+    Vote {
+        last_index: Index,
+        last_term: Term,
+        /// Sent after a leadership transfer: voters ignore their lease.
+        force: bool,
+    },
+    VoteReply {
+        granted: bool,
+    },
+    /// Entries `prev_index + 1 ..= prev_index + terms.len()`; the driver
+    /// attaches their bytes.
+    Append {
+        prev_index: Index,
+        prev_term: Term,
+        terms: Vec<Term>,
+        /// The configurations among those entries.
+        configs: Vec<(Index, BTreeSet<NodeId>)>,
+        commit: Index,
+    },
+    /// `ok`: the follower's log matches through `index`. Otherwise the
+    /// append after `index` was refused and `hint` is the next index the
+    /// leader should try.
+    AppendReply {
+        ok: bool,
+        index: Index,
+        hint: Index,
+    },
+    Heartbeat {
+        commit: Index,
+    },
+    HeartbeatReply,
+    TimeoutNow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub term: Term,
+    pub msg: Msg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Follower,
+    PreCandidate,
+    Candidate,
+    Leader,
+}
+
+/// What a step asks the driver to write, in this order: truncate, persist,
+/// write `from ..= to` from the message's entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    None,
+    Write {
+        truncate: Option<Index>,
+        entries: Option<(Index, Index)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RaftError {
+    #[error("not the leader; the leader is {0:?}")]
+    NotLeader(Option<NodeId>),
+    #[error("leadership is being transferred")]
+    Transferring,
+    #[error("a configuration change is still uncommitted")]
+    ConfigPending,
+    #[error("a configuration change adds or removes more than one voter")]
+    ConfigTooLarge,
+    #[error("an entry of this leader's term has not committed yet")]
+    NotReady,
+    #[error("{0} is not a voter")]
+    NotVoter(NodeId),
+    /// The leader asked to replace a committed entry: the logs disagree
+    /// about history that a majority already holds. Storage is damaged or
+    /// a node was restored from an old copy; nothing was changed.
+    #[error("STORAGE_CORRUPT: the leader rewrites committed entry {0}")]
+    CommittedConflict(Index),
+}
+
+#[derive(Debug, Clone)]
+struct Progress {
+    next: Index,
+    matched: Index,
+    /// Probing for the match point: one message at a time.
+    probing: bool,
+    /// A probe is in flight.
+    paused: bool,
+    /// Last index of each append in flight while replicating.
+    inflight: VecDeque<Index>,
+    /// Heard from since the last quorum check.
+    active: bool,
+    /// The follower needs entries the log no longer holds.
+    needs_snapshot: bool,
+}
+
+impl Progress {
+    fn new(next: Index) -> Progress {
+        Progress {
+            next,
+            matched: 0,
+            probing: true,
+            paused: false,
+            inflight: VecDeque::new(),
+            active: false,
+            needs_snapshot: false,
+        }
+    }
+}
+
+/// A follower's replication state as the leader sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub id: NodeId,
+    pub matched: Index,
+    pub next: Index,
+    pub active: bool,
+    pub needs_snapshot: bool,
+}
+
+pub struct Raft {
+    cfg: Config,
+    p: Persistent,
+    dirty: bool,
+    last: Index,
+    persisted: Index,
+    commit: Index,
+    role: Role,
+    leader: Option<NodeId>,
+    votes: BTreeMap<NodeId, bool>,
+    progress: BTreeMap<NodeId, Progress>,
+    elapsed: u32,
+    heartbeat_elapsed: u32,
+    timeout: u32,
+    rng: u64,
+    out: Vec<Envelope>,
+    transfer: Option<NodeId>,
+    /// The first entry of this leader's term, for the driver to write.
+    noop: Option<Index>,
+    term_start: Index,
+}
+
+impl Raft {
+    /// A replica whose log holds entries through `last`, of which at least
+    /// `committed` are known to be committed (an applied index).
+    pub fn new(cfg: Config, mut p: Persistent, last: Index, committed: Index) -> Raft {
+        // Persisted ahead of entries that a crash then lost.
+        p.runs.retain(|(i, _)| *i <= last);
+        p.configs.retain(|(i, _)| *i <= last);
+        let rng = cfg.seed ^ 0x9e37_79b9_7f4a_7c15 ^ cfg.id.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let mut raft = Raft {
+            p,
+            dirty: false,
+            last,
+            persisted: last,
+            commit: committed.min(last),
+            role: Role::Follower,
+            leader: None,
+            votes: BTreeMap::new(),
+            progress: BTreeMap::new(),
+            elapsed: 0,
+            heartbeat_elapsed: 0,
+            timeout: cfg.election_ticks,
+            rng: rng | 1,
+            out: Vec::new(),
+            transfer: None,
+            noop: None,
+            term_start: 0,
+            cfg,
+        };
+        raft.reset_timeout();
+        raft
+    }
+
+    pub fn id(&self) -> NodeId {
+        self.cfg.id
+    }
+    pub fn term(&self) -> Term {
+        self.p.term
+    }
+    pub fn role(&self) -> Role {
+        self.role
+    }
+    pub fn leader(&self) -> Option<NodeId> {
+        self.leader
+    }
+    pub fn commit(&self) -> Index {
+        self.commit
+    }
+    pub fn last_index(&self) -> Index {
+        self.last
+    }
+    pub fn persistent(&self) -> &Persistent {
+        &self.p
+    }
+
+    /// The voters of the latest configuration in the log.
+    pub fn voters(&self) -> BTreeSet<NodeId> {
+        self.p
+            .configs
+            .last()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether this leader has committed an entry of its own term, so that
+    /// its commit index covers everything before its election.
+    pub fn leader_ready(&self) -> bool {
+        self.role == Role::Leader && self.commit >= self.term_start
+    }
+
+    /// The first index of this leader's term.
+    pub fn term_start(&self) -> Index {
+        self.term_start
+    }
+
+    /// The term of entry `i`, while the log holds it.
+    pub fn term_at(&self, i: Index) -> Option<Term> {
+        if i == self.p.base.0 {
+            return Some(self.p.base.1);
+        }
+        if i < self.p.base.0 || i > self.last {
+            return None;
+        }
+        Some(self.run_term(i))
+    }
+
+    fn run_term(&self, i: Index) -> Term {
+        let at = self.p.runs.partition_point(|(start, _)| *start <= i);
+        at.checked_sub(1)
+            .and_then(|k| self.p.runs.get(k))
+            .map_or(0, |(_, t)| *t)
+    }
+
+    fn last_term(&self) -> Term {
+        self.term_at(self.last).unwrap_or(0)
+    }
+
+    /// The configurations among entries `lo ..= hi`.
+    pub fn configs_in(&self, lo: Index, hi: Index) -> Vec<(Index, BTreeSet<NodeId>)> {
+        self.p
+            .configs
+            .iter()
+            .filter(|(i, _)| *i >= lo && *i <= hi)
+            .cloned()
+            .collect()
+    }
+
+    pub fn peers(&self) -> Vec<PeerStatus> {
+        self.progress
+            .iter()
+            .map(|(id, pr)| PeerStatus {
+                id: *id,
+                matched: pr.matched,
+                next: pr.next,
+                active: pr.active,
+                needs_snapshot: pr.needs_snapshot,
+            })
+            .collect()
+    }
+
+    /// The persistent state, once after each change.
+    pub fn take_persistent(&mut self) -> Option<Persistent> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        Some(self.p.clone())
+    }
+
+    pub fn take_messages(&mut self) -> Vec<Envelope> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// The index of this leader's first entry, once, for the driver to
+    /// write (Kronik writes a `ClusterTerm` record there).
+    pub fn take_noop(&mut self) -> Option<Index> {
+        self.noop.take()
+    }
+
+    fn quorum(&self) -> usize {
+        self.voters().len() / 2 + 1
+    }
+
+    fn is_voter(&self) -> bool {
+        self.voters().contains(&self.cfg.id)
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64*: deterministic per node and group.
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn reset_timeout(&mut self) {
+        let span = u64::from(self.cfg.election_ticks.max(1));
+        let jitter = self.next_random() % span;
+        self.timeout = self.cfg.election_ticks.max(1) + jitter as u32;
+        self.elapsed = 0;
+    }
+
+    fn set_term(&mut self, term: Term) {
+        if term != self.p.term {
+            self.p.term = term;
+            self.p.vote = None;
+            self.dirty = true;
+        }
+    }
+
+    fn become_follower(&mut self, term: Term, leader: Option<NodeId>) {
+        self.set_term(term);
+        self.role = Role::Follower;
+        self.leader = leader;
+        self.votes.clear();
+        self.progress.clear();
+        self.transfer = None;
+        self.noop = None;
+        self.reset_timeout();
+    }
+
+    fn send(&mut self, to: NodeId, term: Term, msg: Msg) {
+        self.out.push(Envelope {
+            from: self.cfg.id,
+            to,
+            term,
+            msg,
+        });
+    }
+
+    /// Advances time by one tick.
+    pub fn tick(&mut self) {
+        match self.role {
+            Role::Leader => {
+                self.heartbeat_elapsed += 1;
+                if self.heartbeat_elapsed >= self.cfg.heartbeat_ticks {
+                    self.heartbeat_elapsed = 0;
+                    self.broadcast_heartbeat();
+                }
+                self.elapsed += 1;
+                if self.elapsed >= self.cfg.election_ticks {
+                    self.elapsed = 0;
+                    self.transfer = None;
+                    if !self.quorum_active() {
+                        let term = self.p.term;
+                        self.become_follower(term, None);
+                    }
+                }
+            }
+            _ => {
+                self.elapsed += 1;
+                if self.elapsed >= self.timeout && self.is_voter() {
+                    self.campaign(true, false);
+                }
+            }
+        }
+    }
+
+    fn quorum_active(&mut self) -> bool {
+        let voters = self.voters();
+        let me = self.cfg.id;
+        let mut active = usize::from(voters.contains(&me));
+        for (id, pr) in self.progress.iter_mut() {
+            if voters.contains(id) && pr.active {
+                active += 1;
+            }
+            pr.active = false;
+        }
+        active > voters.len() / 2
+    }
+
+    /// Starts an election: a pre-vote round first unless `pre` is false.
+    fn campaign(&mut self, pre: bool, force: bool) {
+        self.reset_timeout();
+        self.leader = None;
+        self.votes.clear();
+        self.votes.insert(self.cfg.id, true);
+        let (last_index, last_term) = (self.last, self.last_term());
+        let term = if pre {
+            self.role = Role::PreCandidate;
+            self.p.term + 1
+        } else {
+            self.role = Role::Candidate;
+            let term = self.p.term + 1;
+            self.set_term(term);
+            self.p.vote = Some(self.cfg.id);
+            self.dirty = true;
+            term
+        };
+        if self.votes_won() {
+            self.won(pre);
+            return;
+        }
+        for peer in self.voters() {
+            if peer == self.cfg.id {
+                continue;
+            }
+            let msg = if pre {
+                Msg::PreVote {
+                    last_index,
+                    last_term,
+                }
+            } else {
+                Msg::Vote {
+                    last_index,
+                    last_term,
+                    force,
+                }
+            };
+            self.send(peer, term, msg);
+        }
+    }
+
+    fn votes_won(&self) -> bool {
+        let voters = self.voters();
+        self.votes
+            .iter()
+            .filter(|(id, granted)| **granted && voters.contains(id))
+            .count()
+            >= self.quorum()
+    }
+
+    fn votes_lost(&self) -> bool {
+        let voters = self.voters();
+        self.votes
+            .iter()
+            .filter(|(id, granted)| !**granted && voters.contains(id))
+            .count()
+            >= self.quorum()
+    }
+
+    fn won(&mut self, pre: bool) {
+        if pre {
+            self.campaign(false, false);
+        } else {
+            self.become_leader();
+        }
+    }
+
+    fn become_leader(&mut self) {
+        self.role = Role::Leader;
+        self.leader = Some(self.cfg.id);
+        self.votes.clear();
+        self.transfer = None;
+        self.elapsed = 0;
+        self.heartbeat_elapsed = 0;
+        let next = self.last + 1;
+        self.progress = self
+            .voters()
+            .into_iter()
+            .filter(|id| *id != self.cfg.id)
+            .map(|id| (id, Progress::new(next)))
+            .collect();
+        // Every leader starts its term with an entry of its own: committing
+        // it commits everything before it (Raft §5.4.2).
+        let first = self.reserve(1);
+        self.term_start = first;
+        self.noop = Some(first);
+        self.broadcast_append();
+        self.maybe_commit();
+    }
+
+    fn reserve(&mut self, n: u64) -> Index {
+        let first = self.last + 1;
+        if self.p.runs.last().map(|(_, t)| *t) != Some(self.p.term) {
+            self.p.runs.push((first, self.p.term));
+            self.dirty = true;
+        }
+        self.last += n;
+        first
+    }
+
+    /// Reserves `n` entries of this leader's term; returns the first index.
+    /// The driver persists [`Raft::take_persistent`] before it writes them.
+    pub fn propose(&mut self, n: u64) -> Result<Index, RaftError> {
+        if self.role != Role::Leader {
+            return Err(RaftError::NotLeader(self.leader));
+        }
+        if self.transfer.is_some() {
+            return Err(RaftError::Transferring);
+        }
+        let first = self.reserve(n);
+        self.broadcast_append();
+        Ok(first)
+    }
+
+    /// Reserves one entry that changes the voters to `voters`, by at most
+    /// one. It takes effect at once, on every replica that appends it.
+    pub fn propose_config(&mut self, voters: BTreeSet<NodeId>) -> Result<Index, RaftError> {
+        if self.role != Role::Leader {
+            return Err(RaftError::NotLeader(self.leader));
+        }
+        if self.transfer.is_some() {
+            return Err(RaftError::Transferring);
+        }
+        if !self.leader_ready() {
+            return Err(RaftError::NotReady);
+        }
+        if self.p.configs.last().is_some_and(|(i, _)| *i > self.commit) {
+            return Err(RaftError::ConfigPending);
+        }
+        if self.voters().symmetric_difference(&voters).count() > 1 || voters.is_empty() {
+            return Err(RaftError::ConfigTooLarge);
+        }
+        let at = self.reserve(1);
+        self.p.configs.push((at, voters.clone()));
+        self.dirty = true;
+        for id in &voters {
+            if *id != self.cfg.id && !self.progress.contains_key(id) {
+                self.progress.insert(*id, Progress::new(at));
+            }
+        }
+        self.progress.retain(|id, _| voters.contains(id));
+        self.broadcast_append();
+        self.maybe_commit();
+        Ok(at)
+    }
+
+    /// Hands leadership to `to` once its log has caught up.
+    pub fn transfer_leadership(&mut self, to: NodeId) -> Result<(), RaftError> {
+        if self.role != Role::Leader {
+            return Err(RaftError::NotLeader(self.leader));
+        }
+        if to == self.cfg.id {
+            return Ok(());
+        }
+        if !self.voters().contains(&to) {
+            return Err(RaftError::NotVoter(to));
+        }
+        self.transfer = Some(to);
+        self.elapsed = 0;
+        let caught_up = self
+            .progress
+            .get(&to)
+            .is_some_and(|pr| pr.matched == self.last);
+        if caught_up {
+            let term = self.p.term;
+            self.send(to, term, Msg::TimeoutNow);
+        } else {
+            self.send_append(to);
+        }
+        Ok(())
+    }
+
+    /// The driver's fsync of entries through `index` completed.
+    pub fn local_persisted(&mut self, index: Index) {
+        if index > self.persisted && index <= self.last {
+            self.persisted = index;
+        }
+        if self.role == Role::Leader {
+            self.maybe_commit();
+        }
+    }
+
+    fn maybe_commit(&mut self) {
+        let voters = self.voters();
+        let mut matched: Vec<Index> = voters
+            .iter()
+            .map(|id| {
+                if *id == self.cfg.id {
+                    self.persisted
+                } else {
+                    self.progress.get(id).map_or(0, |pr| pr.matched)
+                }
+            })
+            .collect();
+        if matched.is_empty() {
+            return;
+        }
+        matched.sort_unstable_by(|a, b| b.cmp(a));
+        let Some(&n) = matched.get(voters.len() / 2) else {
+            return;
+        };
+        if n > self.commit && self.term_at(n) == Some(self.p.term) {
+            self.commit = n;
+            // A leader that a committed configuration removed steps down.
+            if !voters.contains(&self.cfg.id)
+                && self
+                    .p
+                    .configs
+                    .last()
+                    .is_some_and(|(i, _)| *i <= self.commit)
+            {
+                let term = self.p.term;
+                self.become_follower(term, None);
+                return;
+            }
+            let ids: Vec<NodeId> = self.progress.keys().copied().collect();
+            for id in ids {
+                if let Some(pr) = self.progress.get(&id)
+                    && !pr.probing
+                    && pr.inflight.is_empty()
+                {
+                    self.send_append(id);
+                }
+            }
+        }
+    }
+
+    fn broadcast_append(&mut self) {
+        let ids: Vec<NodeId> = self.progress.keys().copied().collect();
+        for id in ids {
+            self.send_append(id);
+        }
+    }
+
+    fn broadcast_heartbeat(&mut self) {
+        let term = self.p.term;
+        let msgs: Vec<(NodeId, Index)> = self
+            .progress
+            .iter_mut()
+            .map(|(id, pr)| {
+                pr.paused = false;
+                (*id, pr.matched)
+            })
+            .collect();
+        for (id, matched) in msgs {
+            let commit = self.commit.min(matched);
+            self.send(id, term, Msg::Heartbeat { commit });
+        }
+    }
+
+    fn send_append(&mut self, to: NodeId) {
+        let term = self.p.term;
+        let (base, last, commit) = (self.p.base.0, self.last, self.commit);
+        let max = self.cfg.max_append_entries;
+        let max_inflight = self.cfg.max_inflight;
+        let Some(pr) = self.progress.get(&to) else {
+            return;
+        };
+        if (pr.probing && pr.paused) || (!pr.probing && pr.inflight.len() >= max_inflight) {
+            return;
+        }
+        let prev_index = pr.next.saturating_sub(1);
+        if prev_index < base {
+            if let Some(pr) = self.progress.get_mut(&to) {
+                pr.needs_snapshot = true;
+            }
+            return;
+        }
+        let Some(prev_term) = self.term_at(prev_index) else {
+            return;
+        };
+        let n = last.saturating_sub(prev_index).min(max);
+        let terms: Vec<Term> = (prev_index + 1..=prev_index + n)
+            .map(|i| self.run_term(i))
+            .collect();
+        let configs = self.configs_in(prev_index + 1, prev_index + n);
+        if let Some(pr) = self.progress.get_mut(&to) {
+            pr.needs_snapshot = false;
+            if pr.probing {
+                pr.paused = true;
+            } else if n > 0 {
+                pr.next = prev_index + n + 1;
+                pr.inflight.push_back(prev_index + n);
+            }
+        }
+        self.send(
+            to,
+            term,
+            Msg::Append {
+                prev_index,
+                prev_term,
+                terms,
+                configs,
+                commit,
+            },
+        );
+    }
+
+    fn in_lease(&self) -> bool {
+        self.leader.is_some() && self.elapsed < self.cfg.election_ticks
+    }
+
+    /// Handles one message. See the module comment for what the driver does
+    /// with the result.
+    pub fn step(&mut self, env: Envelope) -> Result<Step, RaftError> {
+        let Envelope {
+            from,
+            to: _,
+            term,
+            msg,
+        } = env;
+        if term > self.p.term {
+            match &msg {
+                Msg::PreVote { .. } => {
+                    if self.in_lease() {
+                        return Ok(Step::None);
+                    }
+                }
+                Msg::PreVoteReply { granted: true } => {}
+                Msg::Vote { force: false, .. } if self.in_lease() => return Ok(Step::None),
+                Msg::Append { .. } | Msg::Heartbeat { .. } | Msg::TimeoutNow => {
+                    self.become_follower(term, Some(from));
+                }
+                _ => self.become_follower(term, None),
+            }
+        } else if term < self.p.term {
+            let mine = self.p.term;
+            match msg {
+                // A stale leader learns the term and steps down.
+                Msg::Append { .. } | Msg::Heartbeat { .. } => self.send(
+                    from,
+                    mine,
+                    Msg::AppendReply {
+                        ok: false,
+                        index: 0,
+                        hint: 0,
+                    },
+                ),
+                Msg::PreVote { .. } => {
+                    self.send(from, mine, Msg::PreVoteReply { granted: false });
+                }
+                _ => {}
+            }
+            return Ok(Step::None);
+        }
+        match msg {
+            Msg::PreVote {
+                last_index,
+                last_term,
+            } => {
+                let granted = term > self.p.term && self.up_to_date(last_index, last_term);
+                let reply_term = if granted { term } else { self.p.term };
+                self.send(from, reply_term, Msg::PreVoteReply { granted });
+            }
+            Msg::Vote {
+                last_index,
+                last_term,
+                ..
+            } => {
+                let free =
+                    self.p.vote == Some(from) || (self.p.vote.is_none() && self.leader.is_none());
+                let granted = free && self.up_to_date(last_index, last_term);
+                if granted {
+                    self.p.vote = Some(from);
+                    self.dirty = true;
+                    self.reset_timeout();
+                }
+                let reply_term = self.p.term;
+                self.send(from, reply_term, Msg::VoteReply { granted });
+            }
+            Msg::PreVoteReply { granted } => {
+                if self.role == Role::PreCandidate && term == self.p.term + 1 {
+                    self.count_vote(from, granted, true);
+                }
+            }
+            Msg::VoteReply { granted } => {
+                if self.role == Role::Candidate {
+                    self.count_vote(from, granted, false);
+                }
+            }
+            Msg::Append {
+                prev_index,
+                prev_term,
+                terms,
+                configs,
+                commit,
+            } => {
+                if self.role != Role::Follower || self.leader != Some(from) {
+                    self.become_follower(term, Some(from));
+                }
+                self.elapsed = 0;
+                return self.handle_append(from, prev_index, prev_term, &terms, configs, commit);
+            }
+            Msg::Heartbeat { commit } => {
+                if self.role != Role::Follower || self.leader != Some(from) {
+                    self.become_follower(term, Some(from));
+                }
+                self.elapsed = 0;
+                // The leader sends at most what it knows this log matches.
+                let to = commit.min(self.last);
+                if to > self.commit {
+                    self.commit = to;
+                }
+                let t = self.p.term;
+                self.send(from, t, Msg::HeartbeatReply);
+            }
+            Msg::AppendReply { ok, index, hint } => {
+                if self.role == Role::Leader {
+                    self.handle_append_reply(from, ok, index, hint);
+                }
+            }
+            Msg::HeartbeatReply => {
+                if self.role == Role::Leader {
+                    let last = self.last;
+                    if let Some(pr) = self.progress.get_mut(&from) {
+                        pr.active = true;
+                        pr.paused = false;
+                        if pr.matched < last {
+                            // Appends in flight may have been lost: free a
+                            // slot, so the next one goes out and a gap is
+                            // refused and probed.
+                            pr.inflight.pop_front();
+                            self.send_append(from);
+                        }
+                    }
+                }
+            }
+            Msg::TimeoutNow => {
+                if self.is_voter() && self.role != Role::Leader {
+                    self.campaign(false, true);
+                }
+            }
+        }
+        Ok(Step::None)
+    }
+
+    fn up_to_date(&self, last_index: Index, last_term: Term) -> bool {
+        (last_term, last_index) >= (self.last_term(), self.last)
+    }
+
+    fn count_vote(&mut self, from: NodeId, granted: bool, pre: bool) {
+        self.votes.insert(from, granted);
+        if self.votes_won() {
+            self.won(pre);
+        } else if self.votes_lost() {
+            let term = self.p.term;
+            self.become_follower(term, None);
+        }
+    }
+
+    fn handle_append(
+        &mut self,
+        from: NodeId,
+        prev_index: Index,
+        prev_term: Term,
+        terms: &[Term],
+        configs: Vec<(Index, BTreeSet<NodeId>)>,
+        commit: Index,
+    ) -> Result<Step, RaftError> {
+        let term = self.p.term;
+        let end = prev_index + terms.len() as u64;
+        if prev_index > self.last {
+            self.send(
+                from,
+                term,
+                Msg::AppendReply {
+                    ok: false,
+                    index: prev_index,
+                    hint: self.last + 1,
+                },
+            );
+            return Ok(Step::None);
+        }
+        if prev_index >= self.p.base.0 {
+            let mine = self.term_at(prev_index).unwrap_or(0);
+            if mine != prev_term {
+                // Skip the whole conflicting term, but never below the
+                // committed entries.
+                let start = self
+                    .p
+                    .runs
+                    .iter()
+                    .rev()
+                    .find(|(i, t)| *i <= prev_index && *t == mine)
+                    .map_or(self.p.base.0 + 1, |(i, _)| *i);
+                let hint = start.max(self.commit + 1).min(prev_index).max(1);
+                self.send(
+                    from,
+                    term,
+                    Msg::AppendReply {
+                        ok: false,
+                        index: prev_index,
+                        hint,
+                    },
+                );
+                return Ok(Step::None);
+            }
+        }
+        // The first entry this log lacks or holds with another term.
+        let mut write_from = None;
+        for (k, t) in terms.iter().enumerate() {
+            let i = prev_index + 1 + k as u64;
+            if i <= self.p.base.0 {
+                continue;
+            }
+            if i > self.last || self.run_term(i) != *t {
+                write_from = Some(i);
+                break;
+            }
+        }
+        let mut truncate = None;
+        let mut entries = None;
+        if let Some(from_i) = write_from {
+            if from_i <= self.last {
+                if from_i <= self.commit {
+                    return Err(RaftError::CommittedConflict(from_i));
+                }
+                truncate = Some(from_i);
+                self.p.runs.retain(|(i, _)| *i < from_i);
+                self.p.configs.retain(|(i, _)| *i < from_i);
+                self.last = from_i - 1;
+                self.persisted = self.persisted.min(self.last);
+            }
+            for (k, t) in terms.iter().enumerate() {
+                let i = prev_index + 1 + k as u64;
+                if i < from_i {
+                    continue;
+                }
+                if self.p.runs.last().map(|(_, rt)| *rt) != Some(*t) && self.run_term(i) != *t {
+                    self.p.runs.push((i, *t));
+                }
+            }
+            for (i, v) in configs {
+                if i >= from_i {
+                    self.p.configs.push((i, v));
+                }
+            }
+            self.last = end;
+            self.dirty = true;
+            entries = Some((from_i, end));
+        }
+        let to = commit.min(end);
+        if to > self.commit {
+            self.commit = to;
+        }
+        self.send(
+            from,
+            term,
+            Msg::AppendReply {
+                ok: true,
+                index: end,
+                hint: 0,
+            },
+        );
+        if truncate.is_none() && entries.is_none() {
+            return Ok(Step::None);
+        }
+        Ok(Step::Write { truncate, entries })
+    }
+
+    fn handle_append_reply(&mut self, from: NodeId, ok: bool, index: Index, hint: Index) {
+        let last = self.last;
+        let Some(pr) = self.progress.get_mut(&from) else {
+            return;
+        };
+        pr.active = true;
+        if ok {
+            if index > pr.matched {
+                pr.matched = index;
+            }
+            if pr.next <= index {
+                pr.next = index + 1;
+            }
+            while pr.inflight.front().is_some_and(|i| *i <= index) {
+                pr.inflight.pop_front();
+            }
+            if pr.probing {
+                pr.probing = false;
+                pr.paused = false;
+                pr.inflight.clear();
+                pr.next = pr.matched + 1;
+            }
+            let caught_up = pr.matched == last;
+            self.maybe_commit();
+            if self.role != Role::Leader {
+                return;
+            }
+            if self.transfer == Some(from) && caught_up {
+                let term = self.p.term;
+                self.send(from, term, Msg::TimeoutNow);
+            }
+            if !caught_up {
+                self.send_append(from);
+            }
+        } else {
+            // A refusal below the match point, or of an earlier probe, is
+            // stale. Otherwise probe again from the follower's hint, which
+            // is at most the refused index: each refusal moves back.
+            if index < pr.matched || (pr.probing && index + 1 != pr.next) {
+                return;
+            }
+            pr.probing = true;
+            pr.paused = false;
+            pr.inflight.clear();
+            pr.next = hint.min(index).max(pr.matched + 1).max(1);
+            self.send_append(from);
+        }
+    }
+
+    /// Records that entries through `index` are compacted away; `term` is the
+    /// term of entry `index`. Only committed entries can be compacted.
+    pub fn compact(&mut self, index: Index) {
+        if index <= self.p.base.0 || index > self.commit {
+            return;
+        }
+        let term = self.run_term(index);
+        self.p.base = (index, term);
+        // Keep the run that covers `index`, drop the ones before it.
+        let keep = self.p.runs.partition_point(|(i, _)| *i <= index);
+        if keep > 1 {
+            self.p.runs.drain(..keep - 1);
+        }
+        self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,37 @@
+[package]
+name = "kronik-cluster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The transport between members: HTTP/2 over mutually authenticated TLS 1.3.
+# Only the binary enables it; the core and the drivers run on `Env` alone, so
+# the simulator can run them (ADR 0004). scripts/ci.sh checks this exact set.
+server = ["dep:h2", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio-rustls", "tokio/io-util", "tokio/net", "tokio/rt", "tokio/time"]
+
+[dependencies]
+bytes = { workspace = true }
+kronik-core = { workspace = true }
+kronik-log = { workspace = true }
+kronik-proto = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros"] }
+tracing = { workspace = true }
+h2 = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[dev-dependencies]
+kronik-core = { workspace = true, features = ["real", "test-util"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true
