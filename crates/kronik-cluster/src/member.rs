@@ -101,6 +101,7 @@ impl Member {
                 committed: cfg.committed,
                 deliver_from: Some(book.applied),
                 before_write: cfg.before_write,
+                cache_bytes: crate::group::CACHE_BYTES,
             },
             Arc::new(NetOutbox(net.clone())),
         )

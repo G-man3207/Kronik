@@ -29,6 +29,10 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros"] }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+# The cluster test runs Raft groups on simulated disks (M16).
+kronik-cluster = { workspace = true }
+
 [[test]]
 name = "dst"
 harness = false

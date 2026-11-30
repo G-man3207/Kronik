@@ -78,6 +78,7 @@ impl Cluster {
                     committed: 0,
                     deliver_from: Some(0),
                     before_write: None,
+                    cache_bytes: CACHE_BYTES,
                 },
                 Arc::new(Port {
                     net: net.clone(),

@@ -39,7 +39,8 @@ pub type AppendFn = Arc<dyn Fn(Record) -> BoxFuture<'static, Result<Lsn, String>
 /// The largest append message, in bytes of entries; one entry always goes.
 const MAX_MESSAGE_BYTES: usize = 8 << 20;
 /// Recent entries kept for followers, in bytes.
-const CACHE_BYTES: usize = 64 << 20;
+/// The cache of a group that is the only one on its member.
+pub const CACHE_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupStatus {
@@ -73,6 +74,8 @@ pub struct GroupConfig {
     /// the sender and the entries; an `Err` drops the message (the leader
     /// sends it again). The member fetches a deployment's code here.
     pub before_write: Option<BeforeWrite>,
+    /// The bytes of recent entries kept in memory for followers.
+    pub cache_bytes: usize,
 }
 
 /// See [`GroupConfig::before_write`].
@@ -165,7 +168,10 @@ impl Group {
             replica: Some(replica),
             writer: None,
             outbox,
-            cache: Cache::default(),
+            cache: Cache {
+                limit: cfg.cache_bytes,
+                ..Cache::default()
+            },
             shared: shared.clone(),
             published: 0,
             applied: cfg.deliver_from.unwrap_or(Lsn::MAX),
@@ -315,6 +321,7 @@ impl kronik_log::Replication for Hook {
 struct Cache {
     entries: BTreeMap<Lsn, Bytes>,
     bytes: usize,
+    limit: usize,
 }
 
 impl Cache {
@@ -323,7 +330,7 @@ impl Cache {
         if let Some(old) = self.entries.insert(lsn, bytes) {
             self.bytes -= old.len();
         }
-        while self.bytes > CACHE_BYTES {
+        while self.bytes > self.limit {
             let Some((_, b)) = self.entries.pop_first() else {
                 break;
             };
@@ -438,7 +445,7 @@ impl Driver {
                 }
             }
             Input::Persisted(lsn) => self.raft.local_persisted(lsn),
-            Input::Propose { record, done } => self.propose(*record, done).await,
+            Input::Propose { record, done } => self.propose(*record, done).await?,
             Input::Membership { next, done } => {
                 if let Err(e) = self.raft.check_config(&next) {
                     let _ = done.send(Err(e.to_string()));
@@ -448,7 +455,7 @@ impl Driver {
                     voters: next.voters.iter().copied().collect(),
                     learners: next.learners.iter().copied().collect(),
                 });
-                self.propose(record, done).await;
+                self.propose(record, done).await?;
             }
             Input::Transfer(to) => {
                 if let Err(e) = self.raft.transfer_leadership(to) {
@@ -480,7 +487,15 @@ impl Driver {
 
     /// A leader's own record: through the node's writer once it owns the
     /// log (its reserve proposes it), else through the replica.
-    async fn propose(&mut self, record: Record, done: oneshot::Sender<Result<Lsn, String>>) {
+    /// A proposal through the writer, or this replica's own append. A
+    /// proposal the core refuses (not the leader) fails alone; a failed write
+    /// of an entry the core has reserved stops the group, as a failed log
+    /// write stops a node: the entry is counted but not in the log.
+    async fn propose(
+        &mut self,
+        record: Record,
+        done: oneshot::Sender<Result<Lsn, String>>,
+    ) -> Result<(), String> {
         if let Some((_, append)) = &self.writer {
             let append = append.clone();
             self.env.spawn(
@@ -489,12 +504,23 @@ impl Driver {
                     let _ = done.send(append(record).await);
                 }),
             );
-            return;
+            return Ok(());
         }
-        match self.append_own(record).await {
-            Ok(lsn) => self.pending.push((lsn, done)),
+        let at = match self.reserve_own(&record) {
+            Ok(at) => at,
             Err(e) => {
                 let _ = done.send(Err(e));
+                return Ok(());
+            }
+        };
+        match self.append_own(at, record).await {
+            Ok(lsn) => {
+                self.pending.push((lsn, done));
+                Ok(())
+            }
+            Err(e) => {
+                let _ = done.send(Err(e.clone()));
+                Err(e)
             }
         }
     }
@@ -566,19 +592,24 @@ impl Driver {
         self.persist().await
     }
 
-    /// Appends a record of this leader's own through its replica.
-    async fn append_own(&mut self, record: Record) -> Result<Lsn, String> {
+    /// Reserves the entry of a record of this leader's own.
+    fn reserve_own(&mut self, record: &Record) -> Result<Lsn, String> {
         if self.replica.is_none() {
             return Err("a node's writer owns this log".into());
         }
-        let at = match &record {
+        match record {
             Record::ClusterConfig(c) => self.raft.propose_config(Membership {
                 voters: c.voters.iter().copied().collect(),
                 learners: c.learners.iter().copied().collect(),
             }),
             _ => self.raft.propose(1),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    }
+
+    /// Appends a record of this leader's own, reserved at `at`, through its
+    /// replica.
+    async fn append_own(&mut self, at: Lsn, record: Record) -> Result<Lsn, String> {
         self.persist().await?;
         let replica = self
             .replica

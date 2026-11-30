@@ -2397,6 +2397,7 @@ dependencies = [
  "bytes",
  "chacha20",
  "kronik-blob",
+ "kronik-cluster",
  "kronik-core",
  "kronik-effects",
  "kronik-fork",
