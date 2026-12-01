@@ -104,11 +104,12 @@ maps each one, and the
 [project status](https://github.com/G-man3207/Kronik/wiki/Project-status)
 page tracks the milestones and the known gaps.
 
-Kronik's cluster is partial: M16's phase A replicates a node's log to other
-members over Raft and fails over to one of them, but shards, the routing
-between them and M17–M19 are not implemented. The admin web interface (M27)
-shows a standalone node where its cluster view would be, and its browser
-acceptance runs by hand, not in a workflow. The
+Kronik's cluster is partial: on `main`, and in no release yet, M16 replicates
+a node's log to other members over Raft, fails over to one of them and spreads
+the actors over shards; it is not accepted yet, and M17–M19 are not
+implemented. The admin web interface (M27) shows a standalone node where its
+cluster view would be; its browser acceptance runs in the manual nightly
+workflow, up to the cluster gate. The
 WASI 0.3 remainder (M22) and the fleet and hardening tracks (M29–M34) are
 partial or absent. Some checks ran against pinned emulators and disposable
 hosted runners, not production: ACME against Pebble, key and secret backends

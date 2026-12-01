@@ -166,7 +166,8 @@ else. A change must keep it green; GitHub does not start CI on the pull request.
 
 The HTTP listeners in `kronik-api` and `kronik-gateway` keep their runtime
 dependencies behind the `server` feature, which the `kronik` binary enables.
-There is no cluster crate, and no whole-crate hygiene exemption. Vendored
+`kronik-cluster` has only its exact opt-in `server` boundary, which
+`hygiene` checks; no crate has a whole-crate hygiene exemption. Vendored
 third-party Rust is included in the unsafe scan and still needs a per-file
 justification. Release packaging treats local third-party path dependencies
 as third-party: an explicit, hash-checked upstream/ordered-patch/license origin
