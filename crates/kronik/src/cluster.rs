@@ -939,7 +939,9 @@ fn not_leader_response(msg: &str) -> kronik_gateway::HttpResponse {
 
 /// `path` on member `leader` while this member hears from it as the leader
 /// of `shard` ([`Member::while_leads`]): a leader that was cut off or
-/// deposed is given up within an election timeout (#1077).
+/// deposed is given up within an election timeout (#1077). `wait` bounds
+/// the answer (`None`: what the request waits for has no bound of its own,
+/// [`transport::call_within`]).
 async fn call_leader(
     member: &Member,
     tls: Arc<rustls::ClientConfig>,
@@ -947,7 +949,7 @@ async fn call_leader(
     leader: &pb::ClusterMember,
     path: &str,
     body: Bytes,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Result<(u16, Bytes), String> {
     let call = transport::call_within(&leader.address, tls, path, body, wait);
     match member.while_leads(shard, leader.node, call).await {
@@ -1005,10 +1007,13 @@ impl kronik_sched::ClusterLink for Link {
             })?;
             let body = Bytes::from(Jobs { jobs }.encode_to_vec());
             let path = format!("/run/{shard}");
-            let (status, reply) =
-                call_leader(&member, tls, shard, &leader, &path, body, REQUEST_TIMEOUT)
-                    .await
-                    .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
+            // No answer timeout: the inputs wait for their turns to commit,
+            // as on the caller's own shard. A call is bounded by its effect
+            // timeout around this, the rest by nothing but the leader's
+            // lease and the connection's pings (ADR 0173, #1081).
+            let (status, reply) = call_leader(&member, tls, shard, &leader, &path, body, None)
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
             match status {
                 200 => Dones::decode(reply)
                     .map(|d| d.dones)
@@ -1058,7 +1063,7 @@ impl kronik_sched::ClusterLink for Link {
                             &l,
                             "/pace",
                             body,
-                            REQUEST_TIMEOUT,
+                            Some(REQUEST_TIMEOUT),
                         )
                         .await;
                         // The answer says how long the send waited at the
@@ -1136,7 +1141,17 @@ impl kronik_api::ApiShards for Router {
             };
             let body = Bytes::from(read.encode_to_vec());
             let path = format!("/api/{shard}");
-            match call_leader(&member, tls, shard, &leader, &path, body, REQUEST_TIMEOUT).await {
+            match call_leader(
+                &member,
+                tls,
+                shard,
+                &leader,
+                &path,
+                body,
+                Some(REQUEST_TIMEOUT),
+            )
+            .await
+            {
                 Ok((200, reply)) => match WireResponse::decode(reply) {
                     Ok(r) => kronik_api::ApiResponse {
                         status: r.status as u16,
@@ -1205,7 +1220,7 @@ impl kronik_gateway::ShardRouter for Router {
                 .encode_to_vec(),
             );
             let path = format!("/gateway/{shard}");
-            match call_leader(&member, tls, shard, &leader, &path, body, wait).await {
+            match call_leader(&member, tls, shard, &leader, &path, body, Some(wait)).await {
                 Ok((200, reply)) => match WireResponse::decode(reply) {
                     Ok(r) => kronik_gateway::HttpResponse {
                         status: r.status as u16,
@@ -2286,8 +2301,16 @@ impl Ctx {
             }
             Some(l) => {
                 let tls = self.links.client_config();
-                let _ =
-                    call_leader(&self.member, tls, 0, &l, "/barrier", body, REQUEST_TIMEOUT).await;
+                let _ = call_leader(
+                    &self.member,
+                    tls,
+                    0,
+                    &l,
+                    "/barrier",
+                    body,
+                    Some(REQUEST_TIMEOUT),
+                )
+                .await;
             }
             None => {}
         }

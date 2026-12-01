@@ -172,3 +172,4 @@
 - [ADR 0170: A follower fetches what its entries need before it writes them](adr/0170-a-follower-fetches-what-its-entries-need.md)
 - [ADR 0171: Shards: a node per led shard, outboxes and an epoch barrier](adr/0171-shards-a-node-per-led-shard.md)
 - [ADR 0172: A forward lasts while its leader is heard from](adr/0172-a-forward-lasts-while-its-leader-is-heard.md)
+- [ADR 0173: Inputs for another shard wait for their turns](adr/0173-inputs-for-another-shard-wait-for-their-turns.md)

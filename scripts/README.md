@@ -97,6 +97,7 @@ The acceptance runs that the build brief's milestones name.
 | `chaos.py` | The crash test: `kill -9` under load |
 | `chaos-retention.py` | Retention under `kill -9` |
 | `cluster-partition.py` | Forwards through a partition of the leader of shard 0 on a real cluster: exactly once, and no long waits (ADR 0172) |
+| `cluster-slow-call.py` | A call to another shard's actor whose turn queues longer than 10 s on a real cluster: answered once, when its turn commits (ADR 0173) |
 | `runbook-drills.py` | Backup, restore, crash recovery and credential rotation drills |
 | `perf-m1.sh` | Throughput and latency of committed turns (`docs/perf.md`) |
 | `bench-privacy.sh` | The cost of privacy mode |

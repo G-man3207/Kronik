@@ -153,3 +153,116 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
         .is_err()
     );
 }
+
+/// Answers `/slow` after longer than the transport's answer timeout, and
+/// never answers `/hang`; counts the requests it gets.
+#[derive(Default)]
+struct Slow {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Handler for Slow {
+    fn raft(&self, _from: NodeId, _messages: Vec<WireMessage>) {}
+
+    fn call(
+        &self,
+        _from: Option<NodeId>,
+        path: String,
+        _body: Bytes,
+    ) -> BoxFuture<'static, (u16, Bytes)> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if path == "/hang" {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+            (200, Bytes::from_static(b"done"))
+        })
+    }
+}
+
+async fn slow_member() -> (String, Arc<Slow>, Identity) {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let slow = Arc::new(Slow::default());
+    let serving: Arc<dyn Handler> = slow.clone();
+    tokio::spawn(async move { serve(listener, &one, serving).await });
+    (addr, slow, member(&cluster, 2))
+}
+
+// #1081: a request whose answer takes longer than the transport's answer
+// timeout, on a connection that answers its pings, gets its answer, and
+// the member gets it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbounded_call_waits_for_a_long_answer() {
+    let (addr, slow, two) = slow_member().await;
+    let tls = client_config(&two).unwrap();
+    let started = std::time::Instant::now();
+    let (status, body) = call_within(&addr, tls, "/slow", Bytes::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((status, &body[..]), (200, &b"done"[..]));
+    assert!(started.elapsed() > REQUEST_TIMEOUT);
+    assert_eq!(slow.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// A connection that stops carrying anything, as when a middlebox drops it
+// without a word, fails an unbounded call once a ping goes unanswered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbounded_call_gives_up_on_a_silent_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (addr, slow, two) = slow_member().await;
+    // A relay that, once cut, keeps both connections open and forwards
+    // nothing more.
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let cut = Arc::new(AtomicBool::new(false));
+    let cutting = cut.clone();
+    tokio::spawn(async move {
+        let (client, _) = relay.accept().await.unwrap();
+        let server = TcpStream::connect(&addr).await.unwrap();
+        let (cr, cw) = client.into_split();
+        let (sr, sw) = server.into_split();
+        for (mut from, mut to) in [(cr, sw), (sr, cw)] {
+            let cut = cutting.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 1 << 16];
+                loop {
+                    let n = from.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    if cut.load(Ordering::SeqCst) {
+                        // Hold both halves open.
+                        std::future::pending::<()>().await;
+                    }
+                    if to.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let tls = client_config(&two).unwrap();
+    let call = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let r = call_within(&relay_addr, tls, "/hang", Bytes::new(), None).await;
+        (r, started.elapsed())
+    });
+    while slow.calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cut.store(true, Ordering::SeqCst);
+    let (r, waited) = call.await.unwrap();
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("stopped answering pings"), "{e}");
+    assert!(
+        waited <= 2 * PING_EVERY + Duration::from_secs(1),
+        "{waited:?}"
+    );
+}

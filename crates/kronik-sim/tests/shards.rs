@@ -171,8 +171,10 @@ impl ClusterLink for Link {
             let mut answer = None;
             for _ in 0..copies {
                 let jobs = jobs.clone();
+                // No answer timeout, as `/run/<s>` has none (ADR 0173): the
+                // shard's crash (a leader change, here) ends the wait.
                 let ran = w
-                    .on_shard(shard, Duration::from_secs(10), move |node| {
+                    .on_shard(shard, None, move |node| {
                         Box::pin(async move { node.run_remote(jobs).await })
                     })
                     .await;
@@ -221,7 +223,7 @@ impl World {
     async fn on_shard<T: Send + 'static>(
         self: &Arc<Self>,
         s: u32,
-        limit: Duration,
+        limit: Option<Duration>,
         f: impl FnOnce(Arc<Node>) -> BoxFuture<'static, T>,
     ) -> Option<T> {
         let (pid, node) = self.node(s)?;
@@ -234,6 +236,9 @@ impl World {
                 let _ = tx.send(fut.await);
             }),
         );
+        let Some(limit) = limit else {
+            return rx.await.ok();
+        };
         let sleep = self.handle.sleep(limit);
         tokio::select! {
             biased;
@@ -407,7 +412,7 @@ impl World {
             peer: None,
         };
         let res = self
-            .on_shard(s, Duration::from_secs(20), move |_| {
+            .on_shard(s, Some(Duration::from_secs(20)), move |_| {
                 Box::pin(async move { gateway.handle(req).await })
             })
             .await?;
@@ -474,7 +479,7 @@ async fn operator(w: Arc<World>) {
         };
         if !node.kind_exists("counter") {
             let r = w
-                .on_shard(0, Duration::from_secs(20), move |n| {
+                .on_shard(0, Some(Duration::from_secs(20)), move |n| {
                     Box::pin(async move {
                         n.deploy(COUNTER, audit(), false, authority)
                             .await
@@ -493,7 +498,7 @@ async fn operator(w: Arc<World>) {
                 ..Default::default()
             };
             let r = w
-                .on_shard(0, Duration::from_secs(20), move |n| {
+                .on_shard(0, Some(Duration::from_secs(20)), move |n| {
                     Box::pin(async move {
                         n.set_limits(limits, audit(), false, authority)
                             .await
@@ -532,7 +537,7 @@ async fn copier(w: Arc<World>) {
         for s in 0..SHARDS {
             let configs: Vec<Record> = w.configs.lock().unwrap().values().cloned().collect();
             let held = w
-                .on_shard(s, Duration::from_secs(5), move |node| {
+                .on_shard(s, Some(Duration::from_secs(5)), move |node| {
                     Box::pin(async move {
                         if s > 0 {
                             for r in configs {
