@@ -55,6 +55,11 @@ fn log_cfg(dir: &std::path::Path) -> LogConfig {
 
 impl Cluster {
     async fn start(n: u64) -> Cluster {
+        Cluster::start_with(n, |_| None).await
+    }
+
+    /// Replica `id` runs `before_write(id)` before it writes an append.
+    async fn start_with(n: u64, before_write: impl Fn(NodeId) -> Option<BeforeWrite>) -> Cluster {
         let env = Env::real(tokio::runtime::Handle::current());
         let net = Arc::new(Net::default());
         let mut dirs = Vec::new();
@@ -77,7 +82,7 @@ impl Cluster {
                     raft,
                     committed: 0,
                     deliver_from: Some(0),
-                    before_write: None,
+                    before_write: before_write(id),
                     cache_bytes: CACHE_BYTES,
                 },
                 Arc::new(Port {
@@ -273,4 +278,118 @@ async fn follower_drops_a_silent_leader() {
         "{:?}",
         cut.elapsed()
     );
+}
+
+/// The rules of a policy that a follower cannot write before it fetches
+/// something from the leader, as a deployment's code.
+const MARK: &str = "needs a fetch";
+
+/// The followers' fetches: each waits until `open` is closed, as a fetch
+/// from a leader that does not answer.
+struct Fetches {
+    open: tokio::sync::Semaphore,
+    waiting: StdMutex<BTreeSet<NodeId>>,
+}
+
+impl Fetches {
+    fn new() -> Arc<Fetches> {
+        Arc::new(Fetches {
+            open: tokio::sync::Semaphore::new(0),
+            waiting: StdMutex::default(),
+        })
+    }
+
+    fn hook(self: &Arc<Self>, me: NodeId) -> BeforeWrite {
+        let f = self.clone();
+        Arc::new(move |_from, entries: Bytes| {
+            let f = f.clone();
+            Box::pin(async move {
+                if !entries.windows(MARK.len()).any(|w| w == MARK.as_bytes()) {
+                    return Ok(());
+                }
+                f.waiting.lock().unwrap().insert(me);
+                let _ = f.open.acquire().await;
+                Ok(())
+            })
+        })
+    }
+
+    async fn both_wait(&self) {
+        while self.waiting.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+fn marked() -> Record {
+    Record::Policy(pb::Policy {
+        rules_toml: MARK.into(),
+        ..Default::default()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_fetch_holds_its_append_but_not_the_group() {
+    within(slow_fetch()).await.expect("in time");
+}
+
+async fn slow_fetch() {
+    let f = Fetches::new();
+    let c = Cluster::start_with(3, |id| Some(f.hook(id))).await;
+    let leader = c.leader().await;
+    let term = c.group(leader).status().term;
+    let g = c.group(leader);
+    let proposal = tokio::spawn(async move { g.propose(marked()).await });
+    f.both_wait().await;
+    // Five election timeouts: the followers go on answering the leader, so
+    // check-quorum keeps it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let status = c.group(leader).status();
+    assert_eq!((status.role, status.term), (Some(Role::Leader), term));
+    for id in (1..=3).filter(|id| *id != leader) {
+        assert_eq!(c.group(id).status().live_leader, Some(leader), "{id}");
+    }
+    // The fetches end: the held append is written and commits.
+    f.open.close();
+    let lsn = proposal.await.unwrap().unwrap();
+    for id in 1..=3 {
+        committed_until(&c.group(id), lsn).await;
+    }
+    let want = c.records(leader).await;
+    assert_eq!(want.last(), Some(&(lsn, marked())));
+    for id in (1..=3).filter(|id| *id != leader) {
+        assert_eq!(c.records(id).await, want, "replica {id}");
+    }
+    assert_eq!(c.group(leader).status().term, term);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_fetching_from_a_leader_that_stops_answering_elect_another() {
+    within(fetch_from_a_silent_leader()).await.expect("in time");
+}
+
+async fn fetch_from_a_silent_leader() {
+    let f = Fetches::new();
+    let c = Cluster::start_with(3, |id| Some(f.hook(id))).await;
+    let leader = c.leader().await;
+    let g = c.group(leader);
+    tokio::spawn(async move { g.propose(marked()).await });
+    f.both_wait().await;
+    // The leader stops answering while both followers fetch from it, and
+    // their fetches never end: the others elect a leader all the same.
+    c.net.cut.lock().unwrap().insert(leader);
+    let cut = std::time::Instant::now();
+    let new = c.leader().await;
+    assert_ne!(new, leader);
+    // Ten to twenty ticks of 10 ms and a vote, with room for a slow host.
+    assert!(
+        cut.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        cut.elapsed()
+    );
+    // The follower's abandoned fetch does not hold the new leader's appends.
+    let lsn = c.group(new).propose(policy(1)).await.unwrap();
+    for id in (1..=3).filter(|id| *id != leader) {
+        committed_until(&c.group(id), lsn).await;
+    }
 }

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use bytes::{Bytes, BytesMut};
 use kronik_core::env::{BoxFuture, Env};
@@ -83,6 +84,14 @@ pub struct GroupConfig {
     /// Runs before a follower steps an append that carries entries, with
     /// the sender and the entries; an `Err` drops the message (the leader
     /// sends it again). The member fetches a deployment's code here.
+    ///
+    /// A hook with nothing to fetch should be ready when first polled: the
+    /// driver polls it once. One that is not runs on a task of its own while
+    /// the driver goes on ticking, voting and answering, and its append
+    /// waits for it (ADR 0174). It is dropped, and the append with it, once
+    /// the sender is no longer the leader this replica hears from in the
+    /// append's term. A group has one such fetch at a time; other appends
+    /// with entries are dropped meanwhile, and the leader sends them again.
     pub before_write: Option<BeforeWrite>,
     /// The bytes of recent entries kept in memory for followers.
     pub cache_bytes: usize,
@@ -117,6 +126,17 @@ enum Input {
         append: AppendFn,
         done: oneshot::Sender<Result<(), String>>,
     },
+    /// The running fetch ended: `None` when the driver gave it up.
+    Fetched(Option<Result<(), String>>),
+}
+
+/// An append whose [`GroupConfig::before_write`] fetch runs off the driver.
+/// Dropping it ends the fetch at its next await.
+struct Held {
+    env: Envelope,
+    first: Lsn,
+    entries: Bytes,
+    _fetch: oneshot::Sender<()>,
 }
 
 struct Shared {
@@ -187,6 +207,9 @@ impl Group {
             published: 0,
             applied: cfg.deliver_from.unwrap_or(Lsn::MAX),
             before_write: cfg.before_write,
+            held: None,
+            fetching: false,
+            inputs: tx.downgrade(),
             pending: Vec::new(),
             was_leader: false,
         };
@@ -378,6 +401,14 @@ struct Driver {
     /// group does not deliver them.
     applied: Lsn,
     before_write: Option<BeforeWrite>,
+    /// The append waiting for its fetch, if one does.
+    held: Option<Held>,
+    /// A fetch's task runs, held or given up. The next starts once it has
+    /// ended, so that a group's hook never runs twice at once.
+    fetching: bool,
+    /// For a fetch's end; weak, so that the group still stops when its last
+    /// handle goes.
+    inputs: mpsc::WeakUnboundedSender<Input>,
     /// Proposals waiting for their commit.
     pending: Vec<(Lsn, oneshot::Sender<Result<Lsn, String>>)>,
     was_leader: bool,
@@ -435,18 +466,43 @@ impl Driver {
                 if first != 0
                     && !entries.is_empty()
                     && let Some(hook) = &self.before_write
-                    && let Err(e) = hook(env.from, entries.clone()).await
                 {
-                    tracing::warn!(group = self.id, from = env.from, error = %e, "an append waits");
-                    return Ok(());
+                    // One fetch at a time: the leader sends this one again.
+                    if self.fetching {
+                        return Ok(());
+                    }
+                    // Polled once: with nothing to fetch, the hook is ready.
+                    let mut fetch = hook(env.from, entries.clone());
+                    match std::future::poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx))).await {
+                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Err(e)) => {
+                            tracing::warn!(group = self.id, from = env.from, error = %e, "an append waits");
+                            return Ok(());
+                        }
+                        // From a leader not heard from yet (a new term's
+                        // first message), it waits for the next heartbeat.
+                        Poll::Pending if !self.hears(&env) => return Ok(()),
+                        Poll::Pending => {
+                            self.hold(env, first, entries, fetch);
+                            return Ok(());
+                        }
+                    }
                 }
-                let step = self.raft.step(env).map_err(|e| e.to_string())?;
-                if let Step::Write {
-                    truncate,
-                    entries: range,
-                } = step
-                {
-                    self.write(truncate, range, first, entries).await?;
+                self.step_message(env, first, entries).await?;
+            }
+            Input::Fetched(result) => {
+                self.fetching = false;
+                let (Some(held), Some(result)) = (self.held.take(), result) else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(()) => {
+                        self.step_message(held.env, held.first, held.entries)
+                            .await?
+                    }
+                    Err(e) => {
+                        tracing::warn!(group = self.id, from = held.env.from, error = %e, "an append waits");
+                    }
                 }
             }
             Input::Reserve {
@@ -508,6 +564,63 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// Steps a message whose entries, if any, have what they need.
+    async fn step_message(
+        &mut self,
+        env: Envelope,
+        first: Lsn,
+        entries: Bytes,
+    ) -> Result<(), String> {
+        let step = self.raft.step(env).map_err(|e| e.to_string())?;
+        if let Step::Write {
+            truncate,
+            entries: range,
+        } = step
+        {
+            self.write(truncate, range, first, entries).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs an append's pending fetch on a task of its own; the append waits
+    /// in `held` until it ends or [`Driver::flush`] drops it.
+    fn hold(
+        &mut self,
+        env: Envelope,
+        first: Lsn,
+        entries: Bytes,
+        fetch: BoxFuture<'static, Result<(), String>>,
+    ) {
+        self.fetching = true;
+        let (handle, dropped) = oneshot::channel::<()>();
+        let inputs = self.inputs.clone();
+        self.env.spawn(
+            "raft-fetch",
+            Box::pin(async move {
+                let result = tokio::select! {
+                    biased;
+                    result = fetch => Some(result),
+                    _ = dropped => None,
+                };
+                if let Some(tx) = inputs.upgrade() {
+                    let _ = tx.send(Input::Fetched(result));
+                }
+            }),
+        );
+        self.held = Some(Held {
+            env,
+            first,
+            entries,
+            _fetch: handle,
+        });
+    }
+
+    /// Whether `env`'s sender leads this replica's term and was heard from
+    /// within an election timeout.
+    fn hears(&self, env: &Envelope) -> bool {
+        env.term == self.raft.term() && self.raft.live_leader() == Some(env.from)
     }
 
     /// A leader's own record: through the node's writer once it owns the
@@ -710,6 +823,18 @@ impl Driver {
     }
 
     async fn flush(&mut self) -> Result<(), String> {
+        // A fetch lasts while its sender leads this replica's term and is
+        // heard from: a leader that is cut off or gone answers nothing.
+        if let Some(h) = &self.held
+            && !self.hears(&h.env)
+        {
+            tracing::info!(
+                group = self.id,
+                from = h.env.from,
+                "an append's fetch was given up: its sender no longer leads"
+            );
+            self.held = None;
+        }
         self.persist().await?;
         if let Some(at) = self.raft.take_noop() {
             let record = Record::ClusterTerm(pb::ClusterTerm {
