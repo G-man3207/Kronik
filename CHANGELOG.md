@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Admin UI:** a proposal's diff shows its frames (M24): a Frames section
+  after the responses with the counts, and the changed root inputs grouped
+  by what changed, as the responses are: the input, the open's answer and
+  each changed operation's kind, close code, SSE fields and data paths,
+  with each input's operations, connections and values behind a
+  disclosure. Before, a reviewer found a changed frame only as a turn id
+  under the sample turns, or in the full diff JSON (#1067).
 - **Cluster (M16): a follower's fetch no longer holds its Raft group
   (#1079).** Before a follower writes entries that need a deployment's
   code, shard 0's keystore or the secret store, it fetches them from the
