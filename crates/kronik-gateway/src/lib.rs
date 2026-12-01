@@ -969,9 +969,19 @@ impl Gateway {
     /// for the turn (at most the gateway timeout) and answer, a blob body
     /// streamed from the store (§6.5).
     pub async fn respond(&self, req: HttpRequest, body: RequestBody) -> Answer {
-        match self.serve(req, body).await {
+        // A request the node holds when it stops answers then, not at its
+        // timeout: NOT_LEADER when the node's log lost its leadership (M16).
+        let served = tokio::select! {
+            biased;
+            served = self.serve(req, body) => served,
+            _ = self.node.wait_fatal() => Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "the node stopped; retry shortly",
+            )),
+        };
+        match served {
             Ok(a) => a,
-            Err(e) => error(&e).into(),
+            Err(e) => error(&self.node.held_error(e)).into(),
         }
     }
 

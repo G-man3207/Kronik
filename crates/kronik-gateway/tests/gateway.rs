@@ -807,3 +807,50 @@ async fn previews_answer_on_the_prefix_only_without_a_preview_domain() {
     // None of it reached main.
     assert!(node.store().db().actor("counter", "a").unwrap().is_none());
 }
+
+/// A shard router whose other shard's leader never answers.
+struct Silent;
+
+impl kronik_gateway::ShardRouter for Silent {
+    fn remote(&self, actor: &ActorRef) -> Option<u32> {
+        (actor.key == "far").then_some(1)
+    }
+
+    fn forward(&self, _shard: u32, _req: HttpRequest) -> BoxFuture<'static, HttpResponse> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_held_when_the_leadership_goes_answers_not_leader() {
+    // #1077: a member that stops leading answers what it holds then, so the
+    // client retries at the new leader at once instead of at its timeout.
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path()).await;
+    let gw = Arc::new(
+        Gateway::new(node.clone(), GatewayConfig::default()).with_shards(Arc::new(Silent)),
+    );
+    let held = {
+        let gw = gw.clone();
+        tokio::spawn(async move {
+            gw.handle(post("/counter/far/increment", Some("k1"), b""))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!held.is_finished());
+    node.halt("shard 0's leadership went".into());
+    let held = tokio::time::timeout(Duration::from_secs(5), held)
+        .await
+        .expect("answered when the node stopped")
+        .unwrap();
+    assert_eq!((held.status, code(&held)), (503, "NOT_LEADER".to_string()));
+    // A request after the stop is refused the same way.
+    let after = gw
+        .handle(post("/counter/b/increment", Some("k2"), b""))
+        .await;
+    assert_eq!(
+        (after.status, code(&after)),
+        (503, "NOT_LEADER".to_string())
+    );
+}

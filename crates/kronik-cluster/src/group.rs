@@ -47,6 +47,9 @@ pub struct GroupStatus {
     pub term: u64,
     pub role: Option<Role>,
     pub leader: Option<NodeId>,
+    /// The leader while this replica has heard from it within an election
+    /// timeout ([`Raft::live_leader`]).
+    pub live_leader: Option<NodeId>,
     pub commit: Index,
     pub last: Index,
     pub persisted: Index,
@@ -883,6 +886,7 @@ impl Driver {
             term: self.raft.term(),
             role: Some(self.raft.role()),
             leader: self.raft.leader(),
+            live_leader: self.raft.live_leader(),
             commit: self.raft.commit(),
             last: self.raft.last_index(),
             persisted: self.raft.persisted(),

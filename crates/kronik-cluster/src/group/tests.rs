@@ -251,3 +251,26 @@ async fn writer_commits_and_stops() {
     let after = c.records(new).await;
     assert_eq!(after[..23], want[..]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_stops_naming_a_leader_it_no_longer_hears() {
+    within(follower_drops_a_silent_leader())
+        .await
+        .expect("in time");
+}
+
+async fn follower_drops_a_silent_leader() {
+    let c = Cluster::start(3).await;
+    let leader = c.leader().await;
+    let follower = c.group((1..=3).find(|id| *id != leader).unwrap());
+    follower.wait_for(|s| s.live_leader == Some(leader)).await;
+    c.net.cut.lock().unwrap().insert(leader);
+    let cut = std::time::Instant::now();
+    follower.wait_for(|s| s.live_leader != Some(leader)).await;
+    // Ten ticks of 10 ms: an election timeout, with room for a slow host.
+    assert!(
+        cut.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        cut.elapsed()
+    );
+}

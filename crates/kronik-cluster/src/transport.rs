@@ -33,7 +33,8 @@ const MAX_BODY: usize = 64 << 20;
 /// Messages queued for one peer before new ones are dropped.
 const QUEUE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long [`call`] waits for an answer.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -393,7 +394,12 @@ async fn connect(addr: &str, cfg: Arc<rustls::ClientConfig>) -> Result<Sender, T
     Ok(send)
 }
 
-async fn post(send: &mut Sender, path: &str, body: Bytes) -> Result<(u16, Bytes), TransportError> {
+async fn post(
+    send: &mut Sender,
+    path: &str,
+    body: Bytes,
+    wait: Duration,
+) -> Result<(u16, Bytes), TransportError> {
     let mut ready = send.clone().ready().await.map_err(io_err)?;
     let req = Request::builder()
         .method(Method::POST)
@@ -402,7 +408,7 @@ async fn post(send: &mut Sender, path: &str, body: Bytes) -> Result<(u16, Bytes)
         .map_err(io_err)?;
     let (res, mut stream) = ready.send_request(req, false).map_err(io_err)?;
     stream.send_data(body, true).map_err(io_err)?;
-    let res = tokio::time::timeout(REQUEST_TIMEOUT, async {
+    let res = tokio::time::timeout(wait, async {
         let res = res.await.map_err(io_err)?;
         let status = res.status().as_u16();
         let body = read_body(res.into_body()).await.map_err(io_err)?;
@@ -421,8 +427,19 @@ pub async fn call(
     path: &str,
     body: Bytes,
 ) -> Result<(u16, Bytes), TransportError> {
+    call_within(addr, cfg, path, body, REQUEST_TIMEOUT).await
+}
+
+/// [`call`], waiting up to `wait` for the answer.
+pub async fn call_within(
+    addr: &str,
+    cfg: Arc<rustls::ClientConfig>,
+    path: &str,
+    body: Bytes,
+    wait: Duration,
+) -> Result<(u16, Bytes), TransportError> {
     let mut send = connect(addr, cfg).await?;
-    post(&mut send, path, body).await
+    post(&mut send, path, body, wait).await
 }
 
 /// Raft messages to other members: a queue and a connection per member.
@@ -518,7 +535,7 @@ async fn run_link(
             messages,
         }
         .encode_to_vec();
-        match post(send, "/raft", Bytes::from(body)).await {
+        match post(send, "/raft", Bytes::from(body), REQUEST_TIMEOUT).await {
             Ok((200, _)) => {}
             Ok((status, body)) => {
                 tracing::warn!(member = id, status, body = %String::from_utf8_lossy(&body), "cluster link refused a frame");

@@ -306,6 +306,12 @@ impl Raft {
     pub fn leader(&self) -> Option<NodeId> {
         self.leader
     }
+    /// The leader while this replica has heard from it within an election
+    /// timeout (a leader, while check-quorum keeps it one): where requests
+    /// for the group can go now.
+    pub fn live_leader(&self) -> Option<NodeId> {
+        self.leader.filter(|_| self.in_lease())
+    }
     pub fn commit(&self) -> Index {
         self.commit
     }

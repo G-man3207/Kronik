@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): no forward waits for a leader that is gone (#1077).** A
+  member sends a request only to a leader it has heard from within an
+  election timeout, and a forward to a leader that stops leading, or stops
+  answering, ends with `NOT_LEADER` within that timeout. Before, a follower
+  whose leader was cut off by a partition while it held a forwarded request
+  could wait for its answer indefinitely, and the cluster port's calls for
+  up to 16 s. A member that loses its leadership answers the requests it
+  holds with `NOT_LEADER` instead of `UNAVAILABLE` or a closed connection,
+  and a request for another shard's actor waits for its turn as long as
+  one for the member's own shards (the gateway timeout) instead of 10 s
+  (ADR 0172).
 - **Cluster (M16, shards):** `kronik cluster init --shards N` (default 256)
   spreads actors over shards by a hash of `kind/key`; every member
   replicates every shard, the leaderships spread over the members, and the

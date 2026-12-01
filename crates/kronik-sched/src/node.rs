@@ -371,6 +371,13 @@ struct Inflight {
 /// ([`Node::finish_reseal_fixes`]) before it goes on without.
 const RESEAL_FIX_AT_START: Duration = Duration::from_secs(60);
 
+/// Whether a node stopped, or an append failed, because the node's
+/// replicated log lost its leadership (M16): the group's and the member's
+/// messages for it all name the leadership.
+fn lost_leadership(message: &str) -> bool {
+    message.contains("leadership")
+}
+
 /// Set once when the log writer or the applier fails; the daemon must exit
 /// and recover on restart.
 struct Fatal {
@@ -398,7 +405,7 @@ impl Fatal {
             let _publication = lock(&self.publication);
             self.lifecycle.stop_under_publication();
         }
-        if msg.contains("leadership") {
+        if lost_leadership(&msg) {
             // A replicated log's leadership went (M16): the member stops
             // this node and follows; not a storage failure.
             tracing::info!(reason = %msg, "the node stops: its log's leadership went");
@@ -1437,6 +1444,22 @@ impl Node {
     /// Resolves when a fatal storage failure happens.
     pub async fn wait_fatal(&self) -> String {
         self.fatal.wait().await
+    }
+
+    /// What a request this node held answers instead of `e`: once the node
+    /// stopped because its log's leadership went (M16), an `UNAVAILABLE` is
+    /// `NOT_LEADER`, so the client sends it again to the new leader.
+    pub fn held_error(&self, e: ApiError) -> ApiError {
+        let lost = lost_leadership(&e.message) || self.fatal().is_some_and(|m| lost_leadership(&m));
+        if e.code == ErrorCode::Unavailable && lost {
+            ApiError::new(
+                ErrorCode::NotLeader,
+                "this member stopped leading the actor's shard while it held the request, \
+                 which may have been carried out; send it again with the same Idempotency-Key",
+            )
+        } else {
+            e
+        }
     }
 
     /// The error of a start step, or the storage failure that stopped the

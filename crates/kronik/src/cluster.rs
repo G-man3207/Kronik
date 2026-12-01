@@ -24,7 +24,7 @@ use hyper_util::rt::TokioIo;
 use kronik_cluster::group::{BeforeWrite, GroupStatus};
 use kronik_cluster::member::{Member, MemberConfig, Network};
 use kronik_cluster::raft::{NodeId, Role};
-use kronik_cluster::transport::{self, Handler, Identity, Links};
+use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT};
 use kronik_cluster::wire::WireMessage;
 use kronik_core::env::{BoxFuture, Env};
 use kronik_gateway::Gateway;
@@ -39,6 +39,9 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:7480";
 const TOKEN_PREFIX: &str = "KRONIK-JOIN-1.";
 /// The largest request a follower forwards to the leader's gateway.
 const MAX_FORWARD_BYTES: usize = 64 << 20;
+/// What a request forwarded to another shard's gateway may take beyond that
+/// gateway's timeout: the trip and the answer's way back.
+const FORWARD_SLACK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
@@ -934,6 +937,28 @@ fn not_leader_response(msg: &str) -> kronik_gateway::HttpResponse {
     }
 }
 
+/// `path` on member `leader` while this member hears from it as the leader
+/// of `shard` ([`Member::while_leads`]): a leader that was cut off or
+/// deposed is given up within an election timeout (#1077).
+async fn call_leader(
+    member: &Member,
+    tls: Arc<rustls::ClientConfig>,
+    shard: u32,
+    leader: &pb::ClusterMember,
+    path: &str,
+    body: Bytes,
+    wait: Duration,
+) -> Result<(u16, Bytes), String> {
+    let call = transport::call_within(&leader.address, tls, path, body, wait);
+    match member.while_leads(shard, leader.node, call).await {
+        Some(answer) => answer.map_err(|e| e.to_string()),
+        None => Err(format!(
+            "member {} no longer leads shard {shard}, or this member stopped hearing from it",
+            leader.node
+        )),
+    }
+}
+
 /// The member's side of its shard nodes (kronik_sched::ClusterLink).
 struct Link {
     member: Arc<Member>,
@@ -969,27 +994,28 @@ impl kronik_sched::ClusterLink for Link {
         let leader = self
             .member
             .leader_of(shard)
-            .filter(|m| m.node != self.member.id)
-            .map(|m| m.address);
-        let tls = self.links.client_config();
+            .filter(|m| m.node != self.member.id);
+        let (member, tls) = (self.member.clone(), self.links.client_config());
         Box::pin(async move {
-            let addr = leader.ok_or_else(|| {
+            let leader = leader.ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotLeader,
                     format!("shard {shard} has no leader now"),
                 )
             })?;
             let body = Bytes::from(Jobs { jobs }.encode_to_vec());
-            let (status, reply) = transport::call(&addr, tls, &format!("/run/{shard}"), body)
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::Unavailable, e.to_string()))?;
+            let path = format!("/run/{shard}");
+            let (status, reply) =
+                call_leader(&member, tls, shard, &leader, &path, body, REQUEST_TIMEOUT)
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
             match status {
                 200 => Dones::decode(reply)
                     .map(|d| d.dones)
                     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string())),
                 503 => Err(ApiError::new(
                     ErrorCode::NotLeader,
-                    format!("member {addr} does not lead shard {shard}"),
+                    format!("member {} does not lead shard {shard}", leader.address),
                 )),
                 _ => Err(ApiError::new(
                     ErrorCode::Internal,
@@ -1025,7 +1051,16 @@ impl kronik_sched::ClusterLink for Link {
                             .encode_to_vec(),
                         );
                         let asked = clock.monotonic();
-                        let answer = transport::call(&l.address, tls.clone(), "/pace", body).await;
+                        let answer = call_leader(
+                            &member,
+                            tls.clone(),
+                            0,
+                            &l,
+                            "/pace",
+                            body,
+                            REQUEST_TIMEOUT,
+                        )
+                        .await;
                         // The answer says how long the send waited at the
                         // leader; the rest of the round trip is the
                         // network's. An answer that came back later than the
@@ -1081,11 +1116,10 @@ impl kronik_api::ApiShards for Router {
         let leader = self
             .member
             .leader_of(shard)
-            .filter(|m| m.node != self.member.id)
-            .map(|m| m.address);
-        let tls = self.links.client_config();
+            .filter(|m| m.node != self.member.id);
+        let (member, tls) = (self.member.clone(), self.links.client_config());
         Box::pin(async move {
-            let Some(addr) = leader else {
+            let Some(leader) = leader else {
                 return unavailable(format!("shard {shard} has no leader now; retry shortly"));
             };
             let read = ApiRead {
@@ -1101,7 +1135,8 @@ impl kronik_api::ApiShards for Router {
                     .collect(),
             };
             let body = Bytes::from(read.encode_to_vec());
-            match transport::call(&addr, tls, &format!("/api/{shard}"), body).await {
+            let path = format!("/api/{shard}");
+            match call_leader(&member, tls, shard, &leader, &path, body, REQUEST_TIMEOUT).await {
                 Ok((200, reply)) => match WireResponse::decode(reply) {
                     Ok(r) => kronik_api::ApiResponse {
                         status: r.status as u16,
@@ -1127,6 +1162,9 @@ struct Router {
     member: Arc<Member>,
     links: Arc<Links>,
     running: Arc<Running>,
+    /// How long a request forwarded to another shard's gateway may wait for
+    /// its answer: that gateway's timeout, and the trip.
+    wait: Duration,
 }
 
 impl kronik_gateway::ShardRouter for Router {
@@ -1147,11 +1185,10 @@ impl kronik_gateway::ShardRouter for Router {
         let leader = self
             .member
             .leader_of(shard)
-            .filter(|m| m.node != self.member.id)
-            .map(|m| m.address);
-        let tls = self.links.client_config();
+            .filter(|m| m.node != self.member.id);
+        let (member, tls, wait) = (self.member.clone(), self.links.client_config(), self.wait);
         Box::pin(async move {
-            let Some(addr) = leader else {
+            let Some(leader) = leader else {
                 return not_leader_response(&format!(
                     "shard {shard} has no leader now; retry shortly"
                 ));
@@ -1167,7 +1204,8 @@ impl kronik_gateway::ShardRouter for Router {
                 }
                 .encode_to_vec(),
             );
-            match transport::call(&addr, tls, &format!("/gateway/{shard}"), body).await {
+            let path = format!("/gateway/{shard}");
+            match call_leader(&member, tls, shard, &leader, &path, body, wait).await {
                 Ok((200, reply)) => match WireResponse::decode(reply) {
                     Ok(r) => kronik_gateway::HttpResponse {
                         status: r.status as u16,
@@ -1177,10 +1215,11 @@ impl kronik_gateway::ShardRouter for Router {
                     Err(_) => not_leader_response("a shard's leader answered badly; retry shortly"),
                 },
                 Ok(_) => not_leader_response(&format!(
-                    "member {addr} does not lead shard {shard} now; retry shortly"
+                    "member {} does not lead shard {shard} now; retry shortly",
+                    leader.address
                 )),
                 Err(_) => not_leader_response(&format!(
-                    "the leader of shard {shard} is unreachable; retry shortly"
+                    "the leader of shard {shard} is unreachable or no longer leads it; retry shortly"
                 )),
             }
         })
@@ -1990,6 +2029,7 @@ impl Cluster {
             member: self.member.clone(),
             links: self.ctx.links.clone(),
             running: self.ctx.running.clone(),
+            wait: self.ctx.gateway.timeout + FORWARD_SLACK,
         })
     }
 
@@ -1999,6 +2039,7 @@ impl Cluster {
             member: self.member.clone(),
             links: self.ctx.links.clone(),
             running: self.ctx.running.clone(),
+            wait: self.ctx.gateway.timeout + FORWARD_SLACK,
         })
     }
 
@@ -2244,8 +2285,9 @@ impl Ctx {
                 let _ = take_report(&self.member, &self.reports, body);
             }
             Some(l) => {
+                let tls = self.links.client_config();
                 let _ =
-                    transport::call(&l.address, self.links.client_config(), "/barrier", body).await;
+                    call_leader(&self.member, tls, 0, &l, "/barrier", body, REQUEST_TIMEOUT).await;
             }
             None => {}
         }
@@ -2476,16 +2518,20 @@ async fn follow(member: Arc<Member>, listen: SocketAddr) -> anyhow::Result<()> {
     }
 }
 
-fn plain(status: u16, msg: &str) -> hyper::Response<Full<Bytes>> {
-    let error = kronik_core::error::ApiError::new(kronik_core::error::ErrorCode::NotLeader, msg);
+fn refused(code: kronik_core::error::ErrorCode, msg: &str) -> hyper::Response<Full<Bytes>> {
+    let error = kronik_core::error::ApiError::new(code, msg);
     let mut r = hyper::Response::new(Full::new(Bytes::from(error.to_json().to_string())));
-    *r.status_mut() =
-        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::SERVICE_UNAVAILABLE);
+    *r.status_mut() = hyper::StatusCode::from_u16(code.http_status())
+        .unwrap_or(hyper::StatusCode::SERVICE_UNAVAILABLE);
     r.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/json"),
     );
     r
+}
+
+fn not_leader(msg: &str) -> hyper::Response<Full<Bytes>> {
+    refused(kronik_core::error::ErrorCode::NotLeader, msg)
 }
 
 async fn forward(
@@ -2497,27 +2543,18 @@ async fn forward(
         .leader()
         .filter(|m| m.node != member.id && !m.gateway.is_empty())
     else {
-        return plain(503, "no leader is known; retry shortly");
+        return not_leader("no leader is known; retry shortly");
     };
     let (mut parts, body) = req.into_parts();
     let body = match Limited::new(body, MAX_FORWARD_BYTES).collect().await {
         Ok(b) => b.to_bytes(),
-        Err(_) => return plain(413, "the request is too large to forward"),
+        Err(_) => {
+            return refused(
+                kronik_core::error::ErrorCode::PayloadTooLarge,
+                "the request is too large to forward",
+            );
+        }
     };
-    let stream = match tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::TcpStream::connect(&leader.gateway),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        _ => return plain(503, "the leader's gateway is unreachable; retry shortly"),
-    };
-    let Ok((mut send, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-    else {
-        return plain(502, "the leader's gateway refused the connection");
-    };
-    tokio::spawn(conn);
     for h in [
         "connection",
         "keep-alive",
@@ -2532,13 +2569,53 @@ async fn forward(
         parts.headers.append("x-forwarded-for", v);
     }
     let req = hyper::Request::from_parts(parts, Full::new(body));
+    // A leader cut off from this member, or deposed, while it holds the
+    // request answers nothing this member would hear: the request ends
+    // when this member stops hearing from it (#1077).
+    match member
+        .while_leads(0, leader.node, relay(&leader.gateway, req))
+        .await
+    {
+        Some(res) => res,
+        None => not_leader(
+            "the leader stopped leading or answering while it held the request, which may \
+             have been carried out; send it again with the same Idempotency-Key",
+        ),
+    }
+}
+
+/// Aborts a task when dropped: the connection of a forward ends with it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// `req` to the leader's gateway at `gateway`, on a connection of its own.
+async fn relay(gateway: &str, req: hyper::Request<Full<Bytes>>) -> hyper::Response<Full<Bytes>> {
+    let stream = match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(gateway),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        _ => return not_leader("the leader's gateway is unreachable; retry shortly"),
+    };
+    let Ok((mut send, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+    else {
+        return not_leader("the leader's gateway refused the connection");
+    };
+    let _conn = AbortOnDrop(tokio::spawn(conn));
     let res = match send.send_request(req).await {
         Ok(r) => r,
-        Err(_) => return plain(502, "the leader's gateway failed"),
+        Err(_) => return not_leader("the leader's gateway failed"),
     };
     let (parts, body) = res.into_parts();
     match body.collect().await {
         Ok(b) => hyper::Response::from_parts(parts, Full::new(b.to_bytes())),
-        Err(_) => plain(502, "the leader's gateway failed mid-response"),
+        Err(_) => not_leader("the leader's gateway failed mid-response"),
     }
 }
