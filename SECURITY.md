@@ -42,9 +42,11 @@ hostile, and limits what each of them can do. Kronik is pre-alpha and its
 interfaces may still change, but the controls below are implemented and in
 the released versions. The
 [project status page](https://github.com/G-man3207/Kronik/wiki/Project-status)
-lists the tracks that are still absent or partial: the cluster (M16–M19), the
-remaining WASI 0.3 work (M22), the UI, fleet and hardening tracks (M27 and
-M29–M34), fuzzing and an independent external security review. Isolation is
+lists the tracks that are still absent or partial: the cluster (M16 is on
+`main`, in no release and not accepted yet; M17–M19 are not built), the
+remaining WASI 0.3 work (M22), the fleet and hardening tracks (M29–M34),
+fuzzing and an independent external security review. The admin web interface
+(M27) is in the releases since `v0.6.0`, for a single node. Isolation is
 not on that list: since v0.5.0 the nonroot service (M21) and the microVM level
 (M20) are shipped, opt-in levels, and the root service remains the default.
 The [security guide](docs/guides/security.md) covers each protection and its
