@@ -31,19 +31,24 @@ lease does not see that, because Raft travels on connections of its own.
    on its own shard: a call for the callee's turn until the caller's effect
    timeout, which bounds the whole remote call as it bounds a local one; an
    outbox batch until each message's turn has committed; a root input until
-   its turn has run. `call_leader` takes the bound as an `Option`, and
-   `/run/<s>` passes `None`.
-2. A request on the cluster port is sent on a connection of its own
-   (`transport::call_within`), and that connection is pinged every 5 s
-   while the answer is outstanding (HTTP/2 PING). A ping without its answer
-   within 5 s fails the request. A connection that stops carrying anything
-   is given up within 10 s, as the answer timeout did, while a live one is
-   waited on for as long as its answer takes. This applies to every request
-   on the cluster port, bounded or not. Raft's own frames keep their
-   per-frame answer timeout.
+   its turn has run or its caller stops waiting. `call_leader` takes the
+   bound as an `Option`, and `/run/<s>` passes `None`.
+2. A request without an answer timeout is pinged instead. It is sent on a
+   connection of its own (`transport::call_within`), and that connection
+   is pinged every 5 s while the answer is outstanding (HTTP/2 PING). A
+   ping without its answer within 5 s fails the request. A connection that
+   stops carrying anything is given up within 10 s, as the answer timeout
+   did, while a live one is waited on for as long as its answer takes.
+   Requests that have an answer timeout keep only that. They include
+   `/gateway/<s>`, `/api/<s>`, `/pace`, `/barrier`, the fetches of code,
+   keystore and secrets, and Raft's frames. On a slow link, a ping's answer
+   can queue behind megabytes of their data.
 
 A failed `/run/<s>` is retried as before, and the leader's deduplication
-makes a resent input run once.
+makes a resent input run once. A ping can wait behind a large batch that
+is still uploading, but only behind what the kernel's send buffer holds.
+The old 10 s bound covered the whole upload, so it was the stricter of the
+two.
 
 ## Alternatives
 
@@ -73,8 +78,8 @@ that takes longer than 10 s and a connection that goes silent.
 VMs with 16 shards, with two 6 s turns ahead of the call and two behind it,
 the call's turn was due after 11.5 s. Before this change the call was
 answered after 23.9 s in each of three runs, behind the turns queued after
-it. With the change it was answered after 11.7 to 12.0 s in each of five
+it. With the change it was answered after 11.7 to 12.0 s in each of eight
 runs. In every run the call and a message sent alongside it each ran once.
-With the change, three runs of `scripts/cluster-partition.py` had a
+With the change, four runs of `scripts/cluster-partition.py` had a
 longest client wait of 1.3 to 1.7 s, and every forward arrived exactly
 once, as under ADR 0172.

@@ -35,8 +35,8 @@ const QUEUE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long [`call`] waits for an answer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often [`call_within`] pings a connection while its answer is
-/// outstanding, and how long each ping may take.
+/// How often [`call_within`] pings a connection while an answer without a
+/// timeout is outstanding, and how long each ping may take.
 const PING_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -445,11 +445,11 @@ pub async fn call(
 }
 
 /// [`call`], waiting up to `wait` for the answer, or with `None` for as
-/// long as the member works on it. Meanwhile the connection is pinged every
-/// [`PING_EVERY`], and a ping without its answer within that long fails the
-/// call: a connection dropped without a word (a lost conntrack entry, say)
-/// gives up within 10 s, as the transport's answer timeout did, while a
-/// long answer on a live one is waited for (ADR 0173).
+/// long as the member works on it. Then, in place of an answer timeout, the
+/// connection is pinged every [`PING_EVERY`], and a ping without its answer
+/// within that long fails the call: a connection dropped without a word (a
+/// lost conntrack entry, say) is given up within 10 s, as the answer timeout
+/// did, while a long answer on a live one is waited for (ADR 0173).
 pub async fn call_within(
     addr: &str,
     cfg: Arc<rustls::ClientConfig>,
@@ -458,6 +458,9 @@ pub async fn call_within(
     wait: Option<Duration>,
 ) -> Result<(u16, Bytes), TransportError> {
     let (mut send, mut pings) = connect(addr, cfg).await?;
+    if wait.is_some() {
+        return post(&mut send, path, body, wait).await;
+    }
     let dead = async {
         loop {
             tokio::time::sleep(PING_EVERY).await;
@@ -470,7 +473,7 @@ pub async fn call_within(
     };
     tokio::select! {
         biased;
-        answer = post(&mut send, path, body, wait) => answer,
+        answer = post(&mut send, path, body, None) => answer,
         e = dead => Err(e),
     }
 }

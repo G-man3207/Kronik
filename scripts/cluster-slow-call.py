@@ -15,11 +15,12 @@ may not name another port) and must reach every member's gateway at the
 address the member advertises.
 
 The callee, counter/<run>b, gets two `fetch` turns of --turn seconds each
-from an HTTP server here that answers after that long. Then counter/<run>a,
-on a shard another member leads, calls `increment` on it: the call queues
-behind both. Then the callee gets two more such turns, which queue behind
-the call; and counter/<run>c, on another shard than the callee's, sends it
-`increment` through its outbox. The test fails when
+from an HTTP server here that answers after that long. Then
+counter/<run>a<i>, on a shard another member leads, calls `increment` on
+it: the call queues behind both. Alongside, another counter/<run>a<i> on
+such a shard sends it `increment` through its outbox. Then the callee gets
+two more such turns, which queue behind the call and the message. The test
+fails when
 
 - the call's answer took more than --slack seconds longer than the two
   turns ahead of it: a call whose answer outlasts a network timeout and is

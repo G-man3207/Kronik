@@ -203,9 +203,8 @@ ADR 0171 records the decisions; this is how they run.
    request for another shard's gateway waits for its answer up to the
    gateway timeout, as one for this member's own shards does, and inputs
    for another shard's actors (`/run/<s>`) wait for their turns with no
-   answer timeout of their own (items 6 and 7). Every such request is
-   sent on a connection of its own, which is pinged every 5 s while the
-   answer is outstanding: a connection that stops answering is given up
+   answer timeout of their own (items 6 and 7). Their connection is
+   pinged every 5 s instead, so one that stops answering is given up
    within 10 s (ADR 0173).
 5. **Configuration epochs.** Configuration is written on shard 0, as on a
    single node. The member book collects shard 0's committed configuration

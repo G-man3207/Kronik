@@ -249,18 +249,20 @@ async fn an_unbounded_call_gives_up_on_a_silent_connection() {
     });
 
     let tls = client_config(&two).unwrap();
-    let call = tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let r = call_within(&relay_addr, tls, "/hang", Bytes::new(), None).await;
-        (r, started.elapsed())
-    });
+    let call =
+        tokio::spawn(
+            async move { call_within(&relay_addr, tls, "/hang", Bytes::new(), None).await },
+        );
     while slow.calls.load(Ordering::SeqCst) == 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     cut.store(true, Ordering::SeqCst);
-    let (r, waited) = call.await.unwrap();
-    let e = r.unwrap_err().to_string();
+    let cut_at = std::time::Instant::now();
+    let e = call.await.unwrap().unwrap_err().to_string();
+    let waited = cut_at.elapsed();
     assert!(e.contains("stopped answering pings"), "{e}");
+    // The next ping goes out within PING_EVERY of the cut, and is given up
+    // PING_EVERY later.
     assert!(
         waited <= 2 * PING_EVERY + Duration::from_secs(1),
         "{waited:?}"

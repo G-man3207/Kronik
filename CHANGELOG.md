@@ -12,9 +12,9 @@ until the v1.0 compatibility promise takes effect.
   their own shard, up to a call's effect timeout. Before, the cluster port
   gave up on the answer after 10 s and sent the inputs again. The resend
   queued behind every turn that had reached the callee since, so a call
-  whose turn took over 10 s to come up was answered late. A connection on
-  the cluster port is pinged while its answer is outstanding, so one that
-  dies without a word is still given up within 10 s (ADR 0173).
+  whose turn took over 10 s to come up was answered late. Such a request's
+  connection is pinged while it waits, so one that dies without a word is
+  still given up within 10 s (ADR 0173).
 - **Cluster (M16): no forward waits for a leader that is gone (#1077).** A
   member sends a request only to a leader it has heard from within an
   election timeout, and a forward to a leader that stops leading, or stops
