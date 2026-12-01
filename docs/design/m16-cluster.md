@@ -227,19 +227,24 @@ ADR 0171 records the decisions; this is how they run.
 - Snapshot install: a member catches up from the leader's log, so a member
   that joins, or comes back, after the leader's retention deleted segments
   it needs cannot catch up. Followers run no retention, and shards above 0
-  run none at all.
-- Blobs, API tokens and the other stores outside the log are not
-  replicated; a cluster does not serve blobs, and tokens are the leader's.
-- With more than one shard: secrets, privacy mode, erasure and state
-  rebases are refused (`NOT_IMPLEMENTED`); WebSocket and SSE connections
-  reach shard 0's actors only; the API's lists (actors, dead letters,
-  events) are shard 0's; `kronik propose` replays shard 0's history only.
+  run none at all (#1072).
+- Blobs and API tokens are each member's own: shard 0's node keeps blobs in
+  its member's `blobs/` and nothing copies them, the nodes of shards above
+  0 have no blob store, and `keys/tokens.db` is not replicated, so after a
+  failover the new leader lacks both (#1073).
+- With more than one shard, refused with `NOT_IMPLEMENTED`: secrets
+  (#1069), privacy mode and erasure (#1070), and `rollback --by-replay`
+  (#1071).
+- With more than one shard: the API's lists (actors, dead letters, events)
+  are shard 0's (#1074); WebSocket and SSE connections reach shard 0's
+  actors only, and foreign actors run on shard 0 only (#1075); `kronik
+  propose` replays shard 0's history only (#1076, M18).
 - Placement: every member holds every shard. A cluster of many members
-  would place each shard on a few of them.
-- A gateway request sent to a member that is cut off from the others
-  waits for the cluster port's 10 s request timeout before it answers 503;
-  a client retries it at another member with the same `Idempotency-Key`.
-- Rootless members.
+  would place each shard on a few of them (M17).
+- During a partition, a gateway request got no answer within its client's
+  10 s timeout; the client retried it at another member with the same
+  `Idempotency-Key` (#1077).
+- Members under the nonroot daemon (M21) have not been tried (#1078).
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`) and the
   shards' nodes with their outboxes and barrier (`tests/shards.rs`)
   separately; the whole member runtime is tested on real machines.
