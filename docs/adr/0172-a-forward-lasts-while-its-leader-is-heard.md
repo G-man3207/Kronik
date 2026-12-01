@@ -67,13 +67,16 @@ the error's documentation already says.
 ## Consequences
 
 The same partition test (`scripts/cluster-partition.py`), run five times
-with the fixed build, had a longest client wait of 1.1 to 1.5 s, against 10
-s before; every forward arrived exactly once. Two 8 s turns queued on one
-actor answered in 16 s whether the actor's shard was led by the member that
-took the request or by another. `NOT_LEADER` covers more cases, and clients
-see it a few times during an election instead of a timeout. A leader that
-is heard from but slow is still waited for: its gateway's own timeout
-bounds that. A follower's fetch of a deployment's code, keystore or secrets
-from the leader before it writes an append still uses the transport's
-timeouts and holds its group's driver meanwhile; it is rare and tracked in
-#1079.
+with the fixed build, had a longest client wait of 1.1 to 1.5 s, against
+10 s before; every forward arrived exactly once. Two 8 s turns queued on
+one actor answered in 16 s whether the actor's shard was led by the member
+that took the request or by another. `NOT_LEADER` covers more cases, and
+clients see it a few times during an election instead of a timeout. A
+follower that hears nothing from a leader that is still working for an
+election timeout, for example behind a large catch-up frame on a slow link,
+gives up its forwards to it as well; it would start a pre-vote at the same
+point, and the client's retry with the same key is safe. A leader that is
+heard from but slow is still waited for: its gateway's own timeout bounds
+that. A follower's fetch of a deployment's code, keystore or secrets from
+the leader before it writes an append still uses the transport's timeouts
+and holds its group's driver meanwhile; it is rare and tracked in #1079.

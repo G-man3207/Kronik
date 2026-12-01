@@ -23,7 +23,8 @@ session cannot leave it cut off. The test fails when
   it sent or received (each arrives exactly once), or
 - an attempt waited longer than --max-wait seconds for its answer: a member
   must give up on a leader it no longer hears from within an election
-  timeout (ADR 0172), not at the client's timeout.
+  timeout (ADR 0172), not at the client's timeout, or
+- a forward still has no answer two minutes after the cut healed.
 
 Every attempt is written to --out as a JSON line (gateway, times, status,
 turn id, answer), so a slow one can be traced to the member that held it.
@@ -114,6 +115,10 @@ def main():
     lock = threading.Lock()
     start = time.time()
     cut = {}
+    # Every forward has an answer once the cut has healed and a leader is
+    # elected; one still without one by then fails the run.
+    deadline = start + a.count / a.rate + a.partition_at + a.partition_for + 120
+    unanswered = []
 
     def sender(i):
         return f"{run}s{i % a.keys}"
@@ -131,6 +136,10 @@ def main():
             with lock:
                 log.write(json.dumps(rec) + "\n")
             if rec["status"] == 200:
+                return
+            if time.time() > deadline:
+                with lock:
+                    unanswered.append(i)
                 return
             n += 1
             time.sleep(0.1)
@@ -154,7 +163,7 @@ def main():
     for i in range(a.count):
         for k in (sender(i), receiver(i)):
             want[k] = want.get(k, 0) + a.step
-    deadline = time.time() + 120
+    settle = time.time() + 120
     while True:
         wrong = []
         for k, n in want.items():
@@ -163,7 +172,7 @@ def main():
             got = int(body) if body.isdigit() else None
             if got != n:
                 wrong.append({"actor": f"counter/{k}", "counter": got, "want": n})
-        if not wrong or time.time() > deadline:
+        if not wrong or time.time() > settle:
             break
         time.sleep(2)
 
@@ -180,10 +189,11 @@ def main():
         "p99_wait_s": round(waits[int(len(waits) * 0.99)], 2),
         "slow": [{k: r.get(k) for k in ("i", "n", "gw", "status", "error")} |
                  {"took_s": round(r["t1"] - r["t0"], 2)} for r in slow],
+        "unanswered": sorted(unanswered),
         "exactly_once": not wrong,
         "wrong": wrong[:10],
     }, indent=1))
-    sys.exit(1 if wrong or slow else 0)
+    sys.exit(1 if wrong or slow or unanswered else 0)
 
 
 if __name__ == "__main__":

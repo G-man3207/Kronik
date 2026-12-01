@@ -1219,7 +1219,7 @@ impl kronik_gateway::ShardRouter for Router {
                     leader.address
                 )),
                 Err(_) => not_leader_response(&format!(
-                    "the leader of shard {shard} is unreachable; retry shortly"
+                    "the leader of shard {shard} is unreachable or no longer leads it; retry shortly"
                 )),
             }
         })
