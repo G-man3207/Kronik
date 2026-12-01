@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Admin UI:** a proposal's sample turns take one row per category, with
+  the turn ids on wrapping lines. Before, each of the up to 20 turn ids of
+  a category had a line of its own, and the section, between the diff and
+  the approve form, was the tallest of the proposal view: 1,539 px at a
+  width of 1,280 for two categories of 20, now 524 (#1066).
 - **Admin UI:** a proposal's diff shows its frames (M24): a Frames section
   after the responses with the counts, and the changed root inputs grouped
   by what changed, as the responses are: the input, the open's answer and

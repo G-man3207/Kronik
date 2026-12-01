@@ -48,6 +48,7 @@ dl { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(0, 3fr); gap
 dt { font-weight: 650; overflow-wrap: anywhere; }
 dd { margin: 0; overflow-wrap: anywhere; }
 dd ul { margin-block: .25rem; }
+.turn-links { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; padding: 0; list-style: none; }
 pre, code { font: .9rem/1.5 ui-monospace, monospace; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0; }
 details { border: 1px solid #8b96a5; padding: .7rem 1rem; margin-block: .8rem; background: #fff; }

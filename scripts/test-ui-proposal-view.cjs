@@ -6,7 +6,8 @@
  * first turns and the full cards behind a closed disclosure, and the policy
  * is its outcome and the rules that fired, not JSON. The frames (issue
  * 1067) are a section of their own, grouped the same way, and a diff
- * without them has none.
+ * without them has none. The sample turns (issue 1066) are one row per
+ * category, with the turn ids on wrapping lines.
  * Run: node scripts/test-ui-proposal-view.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -85,6 +86,9 @@ const frames = {
   ],
 };
 const band = { p50: 1, p95: 1, p99: 1 };
+// A diff lists up to 20 sample turns per category (MAX_SAMPLES).
+const sampleIds = (n) => Array.from({ length: 20 }, (_, k) => `p-000000000001:r${n + k}.0`);
+const previews = [1, 2].map((n) => ({ turn: `p-000000000001:r${n}.0`, method: 'POST', route: '/orders/{id}', status: 200, outcome: 'ok' }));
 const diff = {
   summary: { root_inputs: 205, changed: true }, base: null, code: null, options: null, kinds: [], grounding: [], causes: [],
   responses: { changed: 250, unchanged: 5, items: responses },
@@ -97,7 +101,7 @@ const diff = {
   cumulative: { actors_changed: 8, items: Array.from({ length: 6 }, (_, n) => counter(n)) },
   errors: { introduced: 0, fixed: 0, new_orphans: 0, outcome_unknown: 0, items: [] },
   resources: { fuel: { prod: band, fork: band }, memory: { prod: band, fork: band }, fuel_p99_change: 0, memory_p99_change: 0 },
-  samples: {},
+  samples: { origins: sampleIds(1201), consequences: [], responses_changed: sampleIds(1201), effects_changed: [], errors_introduced: [], synthetic: [], preview: previews },
 };
 
 // What the page shows, read in the page.
@@ -139,6 +143,15 @@ const READ_FRAMES = `(() => {
     groups: [...area.querySelectorAll('.change-group')].map((group) => [group.querySelector('h3').textContent, group.querySelector('p').textContent, group.querySelectorAll('details article').length]),
     card: { heading: card.querySelector('h4').textContent, operations: rows('Changed operations'), contents: rows('Changed frame contents') },
     open: [...area.querySelector('.change-group article').querySelectorAll('dd')].map((dd) => dd.textContent),
+  };
+})()`;
+const READ_SAMPLES = `(() => {
+  const area = document.getElementById('diff-samples');
+  const lines = (dd) => new Set([...dd.querySelectorAll('li')].map((li) => Math.round(li.getBoundingClientRect().top))).size;
+  return {
+    rows: [...area.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling.querySelectorAll('a').length, lines(dt.nextElementSibling)]),
+    preview: [...area.querySelectorAll('dt')].find((dt) => dt.textContent === 'preview').nextElementSibling.querySelector('li').textContent,
+    height: Math.round(area.getBoundingClientRect().height),
   };
 })()`;
 
@@ -229,6 +242,18 @@ async function main() {
       contents: [['operation 0: replace (whole data)', 'hi', 'aGk='], ['operation 1: close code', '1000', '1011'], ['operation 2: add (whole data)', '—', 'bye']],
     });
     assert.deepEqual(frameView.open, ['accept', 'refuse 403']);
+
+    // The sample turns, one row per category: 20 turn ids on a few
+    // wrapping lines, not one line each, and a preview request's turn with
+    // its route on a line of its own.
+    const sampled = await evaluate(READ_SAMPLES);
+    assert.deepEqual(sampled.rows.map(([category, links]) => [category, links]), [['origins', 20], ['consequences', 0], ['responses changed', 20],
+      ['effects changed', 0], ['errors introduced', 0], ['synthetic', 0], ['preview', 2]]);
+    for (const [category, , lines] of [sampled.rows[0], sampled.rows[2]]) assert.ok(lines <= 6, `${category}: ${lines} lines`);
+    assert.equal(sampled.rows[6][2], 2, 'a preview request per line');
+    assert.equal(sampled.preview, 'p-000000000001:r1.0 · POST /orders/{id} · 200 · ok');
+    // 40 turn ids, one per line, were 1,539 px at this width; 524 now.
+    assert.ok(sampled.height < 700, `sample turns section is ${sampled.height} px`);
 
     await evaluate(`document.querySelectorAll('.change-group details').forEach((group) => { group.open = true; })`);
     assert.ok(await evaluate(`document.querySelector('#diff-responses article').getBoundingClientRect().height > 0`), 'an opened group shows its cards');
