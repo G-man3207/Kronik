@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): a follower's fetch no longer holds its Raft group
+  (#1079).** Before a follower writes entries that need a deployment's
+  code, shard 0's keystore or the secret store, it fetches them from the
+  leader (ADR 0170). The fetch now runs beside the follower's group, which
+  goes on ticking, voting and answering heartbeats, and it ends once the
+  follower stops hearing from the leader that sent the entries. Before,
+  the group stood still for up to 16 s per missing item: a stalled fetch
+  of a deploy's code got a working leader deposed by check-quorum, and when
+  the leader died during a fetch, the election waited until a majority's
+  fetches gave up (ADR 0174).
 - **Cluster (M16): a call to another shard's actor waits for its turn
   (#1081).** Inputs for another shard's actors (calls, messages from the
   outbox and root inputs) wait for their turns to commit, as they do on

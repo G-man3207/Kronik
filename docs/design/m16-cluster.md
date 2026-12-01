@@ -14,7 +14,9 @@ messages between them and the configuration barrier) and
 [ADR 0172](../adr/0172-a-forward-lasts-while-its-leader-is-heard.md) (how
 long a request forwarded to a leader may wait) and
 [ADR 0173](../adr/0173-inputs-for-another-shard-wait-for-their-turns.md)
-(inputs for another shard wait for their turns).
+(inputs for another shard wait for their turns) and
+[ADR 0174](../adr/0174-a-follower-fetches-beside-its-group.md) (a
+follower's fetch runs beside its group, while its leader is heard from).
 
 How this design upholds the invariants it touches:
 
@@ -124,6 +126,13 @@ new leader needs to run it:
   which also carries erasures;
 - the secret store after a `SecretVersion` or `SecretLink`, whose values are
   encrypted under the master key every member shares.
+
+The append waits for its fetch beside the group's driver, which goes on
+ticking, voting and answering the leader's heartbeats, and the fetch lasts
+while the leader that sent the append is heard from
+([ADR 0174](../adr/0174-a-follower-fetches-beside-its-group.md)). A slow
+fetch does not get a working leader deposed, and a fetch from a leader that
+dies ends with the leader's lease, not after the transport's timeouts.
 
 A follower's `state.db` is not kept current: a new leader replays the log
 from its last snapshot as any start does.
