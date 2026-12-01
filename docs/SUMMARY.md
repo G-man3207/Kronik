@@ -170,3 +170,4 @@
 - [ADR 0168: A Raft of our own on Kronik's log](adr/0168-raft-of-our-own-on-kroniks-log.md)
 - [ADR 0169: A leader runs the whole node; a lost leadership is a restart](adr/0169-a-leader-runs-the-whole-node.md)
 - [ADR 0170: A follower fetches what its entries need before it writes them](adr/0170-a-follower-fetches-what-its-entries-need.md)
+- [ADR 0171: Shards: a node per led shard, outboxes and an epoch barrier](adr/0171-shards-a-node-per-led-shard.md)
