@@ -489,15 +489,55 @@
     });
   }
 
-  // What changed in a response, without the values. A path segment that is
-  // a number is mostly a list index, and a list's entries change alike, so
-  // /items/3/price is /items/*/price; the body's changes are sorted, as
-  // the diff lists them in the order of the entries.
+  // A path segment that is a number is mostly a list index, and a list's
+  // entries change alike, so /items/3/price is /items/*/price.
+  const anyIndex = (path) => path.replace(/\/\d+(?=\/|$)/g, "/*");
+
+  // What changed in a response, without the values, with anyIndex's paths;
+  // the body's changes are sorted, as the diff lists them in the order of
+  // the entries.
   function responseChange(response) {
     const { prod, fork } = response.status;
     const parts = [response.route, prod === fork ? `status ${text(prod)}` : `status ${text(prod)} → ${text(fork)}`];
     for (const header of response.headers) parts.push(`header ${header.name} ${header.prod === null ? "added" : header.fork === null ? "removed" : "changed"}`);
-    return [...parts, ...[...new Set(response.body.map((row) => `body ${row.op} ${row.path.replace(/\/\d+(?=\/|$)/g, "/*") || "(whole body)"}`))].sort()];
+    return [...parts, ...[...new Set(response.body.map((row) => `body ${row.op} ${anyIndex(row.path) || "(whole body)"}`))].sort()];
+  }
+
+  // What changed in a root input's frames (M24 §7.5), without the values
+  // or the connections: the input, the open's answer, and each operation's
+  // change and kind with, for a changed one, what in it changed. An added
+  // or removed operation's data is all of it, so it is left out, and it is
+  // send-now on its one side. Data paths are anyIndex's; the operations are
+  // sorted, as one change shifts every operation after it.
+  function frameChange(item) {
+    const parts = [item.input];
+    if (item.open) parts.push(`open ${item.open.prod} → ${item.open.fork}`);
+    const mode = (sendNow) => sendNow ? "send-now" : "buffered";
+    const operations = new Set();
+    for (const frame of item.frames) {
+      const { prod, fork } = frame.kind;
+      const now = !frame.send_now ? "" : frame.change !== "changed" || frame.send_now.prod === frame.send_now.fork ? " (send-now)" : ` (${mode(frame.send_now.prod)} → ${mode(frame.send_now.fork)})`;
+      const operation = `${frame.change} ${prod === fork || frame.change !== "changed" ? prod ?? fork : `${prod} → ${fork}`}${now}`;
+      if (frame.change !== "changed") { operations.add(operation); continue; }
+      const what = [...new Set(frame.data.map((row) => `${row.op} ${anyIndex(row.path) || "(whole data)"}`))].sort();
+      if (frame.event) what.unshift("event and id fields");
+      if (frame.code) what.unshift(`code ${text(frame.code.prod)} → ${text(frame.code.fork)}`);
+      operations.add(what.length ? `${operation}: ${what.join(", ")}` : operation);
+    }
+    return [...parts, ...[...operations].sort()];
+  }
+
+  // One per line: a connection id is long, and joined they squeeze the
+  // other columns.
+  function connectionList(ids) {
+    const list = element("ul");
+    for (const id of ids) list.append(element("li", id));
+    return list;
+  }
+
+  // A frame operation's kind on one side, as frameChange names it.
+  function frameSide(frame, side) {
+    return frame.kind[side] && frame.send_now?.[side] ? `${frame.kind[side]} (send-now)` : frame.kind[side];
   }
 
   function renderDiff(parent, diff) {
@@ -521,6 +561,29 @@
         return article;
       },
     });
+    // Absent when the window has no connection input and no turn sent a
+    // frame (ADR 0116); after the responses, as in the Markdown diff.
+    if (diff.frames) {
+      const { inputs, sent, send_now: now } = diff.frames;
+      const frames = section(parent, "Frames", "diff-frames");
+      frames.append(fields({ changed: diff.frames.changed, unchanged: diff.frames.unchanged, skipped: diff.frames.skipped, open_inputs: inputs.open, frame_inputs: inputs.frame, close_inputs: inputs.close,
+        sent_in_production: sent.prod, sent_in_the_fork: sent.fork, "send-now_answers_recorded": now.recorded, "send-now_answers_modeled": now.modeled }));
+      changeGroups(frames, diff.frames.items, diff.frames.changed, {
+        one: "input", many: "inputs", change: frameChange, firstLabel: "First turns", first: turnArrow,
+        card: (item) => {
+          const article = element("article");
+          article.append(element("h4", `${item.input} · root ${item.root_lsn}`), turnPair(item));
+          if (item.open) article.append(fields({ production_open: item.open.prod, fork_open: item.open.fork }));
+          table(article, "Changed operations", [["Operation", (frame) => frame.index], ["Change", (frame) => frame.change], ["Production", (frame) => frameSide(frame, "prod")], ["Fork", (frame) => frameSide(frame, "fork")], ["Targets", (frame) => frame.targets], ["First connections", (frame) => connectionList(frame.connections)]], item.frames);
+          comparisons(article, "Changed frame contents", item.frames.flatMap((frame) => [
+            ...(frame.event ? [{ name: `operation ${frame.index}: event and id fields`, ...frame.event }] : []),
+            ...(frame.code ? [{ name: `operation ${frame.index}: close code`, ...frame.code }] : []),
+            ...frame.data.map((row) => ({ ...row, name: `operation ${frame.index}: ${row.op} ${row.path || "(whole data)"}` })),
+          ]), (row) => row.name);
+          return article;
+        },
+      });
+    }
     const effects = section(parent, "Effects", "diff-effects");
     effects.append(fields({ added: diff.effects.added, removed: diff.effects.removed, changed: diff.effects.changed }));
     changeGroups(effects, diff.effects.items, diff.effects.added + diff.effects.removed + diff.effects.changed, {

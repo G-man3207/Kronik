@@ -4,7 +4,9 @@
  * Admin UI proposal view (issue 1002): the diff's responses, effects and
  * state are grouped by what changed, one row per group with its count and
  * first turns and the full cards behind a closed disclosure, and the policy
- * is its outcome and the rules that fired, not JSON.
+ * is its outcome and the rules that fired, not JSON. The frames (issue
+ * 1067) are a section of their own, grouped the same way, and a diff
+ * without them has none.
  * Run: node scripts/test-ui-proposal-view.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -56,10 +58,37 @@ const audit = { change: 'added', kind: 'http.fetch', method: 'GET', host: 'audit
 const counter = (n) => ({ actor: `counter/k${n}`, keys: [{ key: 'n', op: 'set', prod: String(n), fork: String(n + 1) }], sql: [] });
 // The rows of a table in primary key order, so their changes in either order.
 const notes = (name, ops) => ({ actor: `notes/${name}`, keys: [], sql: ops.map((op, n) => ({ table: 'notes', op, pk: [n], prod: null, fork: { id: n } })) });
+// Twelve inputs whose chat frame moved its text to /messages/*/body, at
+// other positions, list indexes and orders, an open that is refused, an
+// input whose frames changed three ways and an SSE event whose fields
+// changed: four groups.
+const redacted = (n) => ({ redacted: true, subject: 's:2182ef8d17fe', hash: `k:${n}` });
+const chat = (n) => {
+  const data = [{ op: 'add', path: `/messages/${n % 3}/body`, prod: null, fork: redacted(n) }, { op: 'remove', path: `/messages/${n % 3}/text`, prod: redacted(n), fork: null }];
+  return { root_lsn: 1302 + 20 * n, input: 'connection frame WEBSOCKET /chat/{key}/ws', turn_prod: `main:${1302 + 20 * n}`, turn_fork: `p-1:r${1302 + 20 * n}.0`, open: null,
+    frames: [{ index: n % 2 ? 2 : 0, change: 'changed', targets: 20, connections: Array.from({ length: 5 }, (_, c) => `c-${c}`), kind: { prod: 'event', fork: 'event' }, event: null, data: n % 2 ? data.reverse() : data }] };
+};
+const frameInput = (lsn, input, open, frames) => ({ root_lsn: lsn, input, turn_prod: `main:${lsn}`, turn_fork: `p-1:r${lsn}.0`, open, frames });
+const frames = {
+  inputs: { open: 12, frame: 240, close: 11 }, unchanged: 249, changed: 15, skipped: 2, sent: { prod: 4800, fork: 4790 }, send_now: { recorded: 30, modeled: 1 },
+  items: [
+    frameInput(1290, 'connection open WEBSOCKET /chat/{key}/ws', { prod: 'accept', fork: 'refuse 403' }, []),
+    ...Array.from({ length: 12 }, (_, n) => chat(n)),
+    frameInput(1600, 'connection frame WEBSOCKET /chat/{key}/ws', null, [
+      { index: 0, change: 'changed', targets: 1, connections: ['c-9'], kind: { prod: 'text', fork: 'binary' }, send_now: { prod: true, fork: false }, event: null, data: [{ op: 'replace', path: '', prod: 'hi', fork: 'aGk=' }] },
+      { index: 1, change: 'changed', targets: 1, connections: ['c-9'], kind: { prod: 'close', fork: 'close' }, event: null, data: [], code: { prod: 1000, fork: 1011 } },
+      { index: 2, change: 'added', targets: 1, connections: ['c-9'], kind: { prod: null, fork: 'text' }, send_now: { prod: false, fork: true }, event: null, data: [{ op: 'add', path: '', prod: null, fork: 'bye' }] },
+    ]),
+    frameInput(1700, 'connection open SSE /feed', null, [
+      { index: 0, change: 'changed', targets: 1, connections: ['c-7'], kind: { prod: 'event', fork: 'event' }, event: { prod: { event: 'tick', id: '1' }, fork: { event: 'tock', id: '1' } }, data: [] },
+    ]),
+  ],
+};
 const band = { p50: 1, p95: 1, p99: 1 };
 const diff = {
   summary: { root_inputs: 205, changed: true }, base: null, code: null, options: null, kinds: [], grounding: [], causes: [],
   responses: { changed: 250, unchanged: 5, items: responses },
+  frames,
   effects: { added: 1, removed: 0, changed: 2, items: [charge(1), charge(2), audit] },
   // As many entries as the diff lists at most, one for each actor a root
   // input changed: the first root input changed two.
@@ -99,6 +128,19 @@ const READ_GROUPS = `(() => {
     height: Math.round(document.getElementById('diff-responses').getBoundingClientRect().height),
   };
 })()`;
+const READ_FRAMES = `(() => {
+  const area = document.getElementById('diff-frames');
+  const card = area.querySelector('.change-group:nth-of-type(3) article');
+  const rows = (caption) => [...[...card.querySelectorAll('table')].find((t) => t.caption.textContent === caption).querySelectorAll('tbody tr')]
+    .map((row) => [...row.cells].map((cell) => cell.textContent));
+  return {
+    after: area.previousElementSibling.id, before: area.nextElementSibling.id,
+    counts: [...area.querySelectorAll(':scope > dl dt')].map((dt) => dt.textContent + ': ' + dt.nextElementSibling.textContent),
+    groups: [...area.querySelectorAll('.change-group')].map((group) => [group.querySelector('h3').textContent, group.querySelector('p').textContent, group.querySelectorAll('details article').length]),
+    card: { heading: card.querySelector('h4').textContent, operations: rows('Changed operations'), contents: rows('Changed frame contents') },
+    open: [...area.querySelector('.change-group article').querySelectorAll('dd')].map((dd) => dd.textContent),
+  };
+})()`;
 
 async function main() {
   if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
@@ -108,7 +150,9 @@ async function main() {
     const body = url.pathname === '/v1/auth/session' ? { authenticated: true, oidc_enabled: false, scopes: ['read'], principal: 'fixture-reviewer', csrf_token: null, expires_at_ms: null }
       : url.pathname === '/v1/proposals' ? { proposals }
         : url.pathname === '/v1/proposals/p-1' ? proposal
-          : url.pathname === '/v1/proposals/p-1/diff' ? diff : null;
+          : url.pathname === '/v1/proposals/p-1/diff' ? diff
+            : url.pathname === '/v1/proposals/p-3' ? proposals[2]
+              : url.pathname === '/v1/proposals/p-3/diff' ? { ...diff, frames: undefined } : null;
     res.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(body || { error: { code: 'NOT_FOUND', message: url.pathname } }));
   });
@@ -123,19 +167,21 @@ async function main() {
     return reply.result.value;
   };
   const width = (pixels) => page.send('Emulation.setDeviceMetricsOverride', { width: pixels, height: 900, deviceScaleFactor: 1, mobile: false });
-  async function loaded(detail) {
+  // The list, or the proposal `id`, has loaded.
+  async function loaded(id) {
+    const heading = JSON.stringify(id && `Proposal ${id}`);
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
-      if (await evaluate(`document.getElementById('status')?.textContent === 'Proposals loaded.' && !!document.getElementById('proposal-detail') === ${detail}`)) return;
+      if (await evaluate(`document.getElementById('status')?.textContent === 'Proposals loaded.' && (document.querySelector('#proposal-detail h2')?.textContent ?? null) === ${heading}`)) return;
     }
     throw new Error(`timeout: ${await evaluate(`document.getElementById('status')?.textContent + ' ' + document.getElementById('error')?.textContent`)}`);
   }
   try {
     await width(1280);
-    await loaded(false);
+    await loaded(null);
     assert.deepEqual(await evaluate(READ_LIST), ['Deny: no-new-errors, broken-rule, pii-masked-needs-approval', '—', 'Allow']);
 
     await evaluate(`location.hash = '#proposals/p-1'`);
-    await loaded(true);
+    await loaded('p-1');
     assert.deepEqual(await evaluate(READ_POLICY), { first: 'Deny', rules: [
       'no-new-errors → Deny', 'broken-rule → Approval required',
       'pii-masked-needs-approval → Approval required: 3 turns could not be verified without personal data',
@@ -164,11 +210,37 @@ async function main() {
     // for headings that wrap more with other fonts.
     assert.ok(shown.height < 2000, `responses section is ${shown.height} px`);
 
+    // The frames, after the responses as in the Markdown diff, grouped by
+    // the input, the open's answer and each operation's change, kind and
+    // data paths, with a path's list index as * and the values left out.
+    const frameView = await evaluate(READ_FRAMES);
+    assert.deepEqual([frameView.after, frameView.before], ['diff-responses', 'diff-effects']);
+    assert.deepEqual(frameView.counts, ['changed: 15', 'unchanged: 249', 'skipped: 2', 'open inputs: 12', 'frame inputs: 240', 'close inputs: 11',
+      'sent in production: 4800', 'sent in the fork: 4790', 'send-now answers recorded: 30', 'send-now answers modeled: 1']);
+    assert.deepEqual(frameView.groups, [
+      ['1 input: connection open WEBSOCKET /chat/{key}/ws · open accept → refuse 403', 'First turns: main:1290 → p-1:r1290.0', 1],
+      ['12 inputs: connection frame WEBSOCKET /chat/{key}/ws · changed event: add /messages/*/body, remove /messages/*/text', 'First turns: main:1302 → p-1:r1302.0; main:1322 → p-1:r1322.0; main:1342 → p-1:r1342.0', 12],
+      ['1 input: connection frame WEBSOCKET /chat/{key}/ws · added text (send-now) · changed close: code 1000 → 1011 · changed text → binary (send-now → buffered): replace (whole data)', 'First turns: main:1600 → p-1:r1600.0', 1],
+      ['1 input: connection open SSE /feed · changed event: event and id fields', 'First turns: main:1700 → p-1:r1700.0', 1],
+    ]);
+    assert.deepEqual(frameView.card, {
+      heading: 'connection frame WEBSOCKET /chat/{key}/ws · root 1600',
+      operations: [['0', 'changed', 'text (send-now)', 'binary', '1', 'c-9'], ['1', 'changed', 'close', 'close', '1', 'c-9'], ['2', 'added', '—', 'text (send-now)', '1', 'c-9']],
+      contents: [['operation 0: replace (whole data)', 'hi', 'aGk='], ['operation 1: close code', '1000', '1011'], ['operation 2: add (whole data)', '—', 'bye']],
+    });
+    assert.deepEqual(frameView.open, ['accept', 'refuse 403']);
+
     await evaluate(`document.querySelectorAll('.change-group details').forEach((group) => { group.open = true; })`);
     assert.ok(await evaluate(`document.querySelector('#diff-responses article').getBoundingClientRect().height > 0`), 'an opened group shows its cards');
     await width(375);
     await sleep(100);
     assert.ok(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), 'horizontal overflow at 375 px with every group open');
+
+    // A diff without connections or frames has no frames section.
+    await width(1280);
+    await evaluate(`location.hash = '#proposals/p-3'`);
+    await loaded('p-3');
+    assert.ok(await evaluate(`!document.getElementById('diff-frames') && !!document.getElementById('diff-effects')`), 'no frames section without frames');
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }

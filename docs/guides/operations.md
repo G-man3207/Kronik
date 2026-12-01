@@ -346,10 +346,11 @@ up to a minute later.
 Open `/ui/` on the TLS `server.admin_listen`, never on the application gateway.
 There is no frontend build/install or additional UI service. The embedded app
 uses the same published API, scopes, PII projection and policy as CLI and MCP.
-It shows actor history, turn details/causal trees, proposal response, effect and
-state differences, grounding per target, approvals, dead letters, deployments
-and cluster observations. A native node reports `member: false`; the leader
-of a cluster (M16 phase A, [A cluster](#a-cluster)) reports its member's view.
+It shows actor history, turn details/causal trees, proposal response, frame,
+effect and state differences, grounding per target, approvals, dead letters,
+deployments and cluster observations. A native node reports `member: false`;
+the leader of a cluster (M16 phase A, [A cluster](#a-cluster)) reports its
+member's view.
 
 Register an OIDC **public authorization-code + S256 PKCE client**, with one
 exact redirect URI. The admin certificate must cover its hostname. Provision
@@ -475,6 +476,16 @@ fewer items than the counts above it cover, the section says so, and the
 groups count only the listed items. The isolated replay's state changes
 have no count, and their section says so when they reach the 200 a diff
 lists at most.
+
+A diff whose window has connection inputs or sent frames (M24) has a Frames
+section after the responses, as the Markdown diff has: the counts, then the
+changed root inputs, grouped the same way. An input's change is its label,
+the open's answer when that changed, and each changed operation's change
+and kind, with `send-now` when it went out that way. For a changed
+operation it adds what in it changed: the SSE `event:` and `id:` fields,
+the close code and the data operations, with their paths as a response
+body's. Each input's card lists its changed operations with the
+connections they name, and their changed contents with the values.
 
 The proposals list shows a policy evaluation as its outcome and the rules
 that fired. The proposal also shows each rule's action, the reason of the
