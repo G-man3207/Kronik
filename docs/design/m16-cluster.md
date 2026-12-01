@@ -12,7 +12,9 @@ keys and secrets a follower fetches before it writes) and
 [ADR 0171](../adr/0171-shards-a-node-per-led-shard.md) (shards, the
 messages between them and the configuration barrier) and
 [ADR 0172](../adr/0172-a-forward-lasts-while-its-leader-is-heard.md) (how
-long a request forwarded to a leader may wait).
+long a request forwarded to a leader may wait) and
+[ADR 0173](../adr/0173-inputs-for-another-shard-wait-for-their-turns.md)
+(inputs for another shard wait for their turns).
 
 How this design upholds the invariants it touches:
 
@@ -199,7 +201,11 @@ ADR 0171 records the decisions; this is how they run.
    request to a shard's leader (`/gateway/<s>`, `/api/<s>`, `/run/<s>`,
    `/pace`, `/barrier`) is bound to that leader as §5 describes; a
    request for another shard's gateway waits for its answer up to the
-   gateway timeout, as one for this member's own shards does.
+   gateway timeout, as one for this member's own shards does, and inputs
+   for another shard's actors (`/run/<s>`) wait for their turns with no
+   answer timeout of their own (items 6 and 7). Their connection is
+   pinged every 5 s instead, so one that stops answering is given up
+   within 10 s (ADR 0173).
 5. **Configuration epochs.** Configuration is written on shard 0, as on a
    single node. The member book collects shard 0's committed configuration
    records (`Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
@@ -227,8 +233,10 @@ ADR 0171 records the decisions; this is how they run.
    receiver's turn does not go below it (I15).
 7. **Calls between shards.** A `call` to an actor on another shard is an
    RPC to that shard's leader, which runs the callee's turn, or answers the
-   recorded outcome of the call's message id. Unreachable or leaderless
-   shards are retried until the call's effect timeout.
+   recorded outcome of the call's message id. It waits for the callee's
+   turn as a call on its own shard does, however long the turn queues,
+   until the call's effect timeout. Unreachable or leaderless shards are
+   retried until then.
 8. **Rate limits.** With several shards, a grant's `--rate` is paced by the
    leader of shard 0 for the whole cluster (`/pace`). Its limiter starts
    full in each term it leads; its sliding bound has a 250 ms margin, and a

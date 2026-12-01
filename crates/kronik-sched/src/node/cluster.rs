@@ -340,17 +340,20 @@ impl Node {
             let _ = tx.send((remote, id));
             return;
         }
-        let Some(reply) = job.reply else { return };
+        let Some(mut reply) = job.reply else { return };
         let env = self.env.clone();
         drop(self.env.spawn("remote-job", async move {
             let mut wait = Duration::from_millis(20);
             loop {
-                if reply.is_closed() {
-                    return;
-                }
-                let done = link
-                    .run(shard, vec![remote.clone()])
-                    .await
+                // A caller that stops waiting ends the request, which has
+                // no answer timeout of its own (ADR 0173); an input that
+                // reached the shard's leader runs there all the same.
+                let done = tokio::select! {
+                    biased;
+                    () = reply.closed() => return,
+                    done = link.run(shard, vec![remote.clone()]) => done,
+                };
+                let done = done
                     .and_then(|mut d| {
                         d.pop().ok_or_else(|| {
                             ApiError::new(ErrorCode::Internal, "a shard answered nothing")

@@ -35,6 +35,9 @@ const QUEUE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long [`call`] waits for an answer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often [`call_within`] pings a connection while an answer without a
+/// timeout is outstanding, and how long each ping may take.
+const PING_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -368,7 +371,10 @@ async fn read_body(mut body: h2::RecvStream) -> Result<Bytes, String> {
 
 type Sender = h2::client::SendRequest<Bytes>;
 
-async fn connect(addr: &str, cfg: Arc<rustls::ClientConfig>) -> Result<Sender, TransportError> {
+async fn connect(
+    addr: &str,
+    cfg: Arc<rustls::ClientConfig>,
+) -> Result<(Sender, h2::PingPong), TransportError> {
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| io_err(format!("connecting to {addr} timed out")))?
@@ -379,26 +385,30 @@ async fn connect(addr: &str, cfg: Arc<rustls::ClientConfig>) -> Result<Sender, T
         .await
         .map_err(|_| io_err(format!("TLS with {addr} timed out")))?
         .map_err(|e| tls_err(format!("{addr}: {e}")))?;
-    let (send, conn) = h2::client::Builder::new()
+    let (send, mut conn) = h2::client::Builder::new()
         .max_frame_size(1 << 20)
         .initial_window_size(8 << 20)
         .initial_connection_window_size(32 << 20)
         .handshake(tls)
         .await
         .map_err(io_err)?;
+    let pings = conn
+        .ping_pong()
+        .ok_or_else(|| io_err("a new connection without its pings"))?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             tracing::debug!(error = %e, "cluster client connection");
         }
     });
-    Ok(send)
+    Ok((send, pings))
 }
 
+/// `wait`: how long the answer may take; `None` for as long as it takes.
 async fn post(
     send: &mut Sender,
     path: &str,
     body: Bytes,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Result<(u16, Bytes), TransportError> {
     let mut ready = send.clone().ready().await.map_err(io_err)?;
     let req = Request::builder()
@@ -408,14 +418,18 @@ async fn post(
         .map_err(io_err)?;
     let (res, mut stream) = ready.send_request(req, false).map_err(io_err)?;
     stream.send_data(body, true).map_err(io_err)?;
-    let res = tokio::time::timeout(wait, async {
+    let answer = async {
         let res = res.await.map_err(io_err)?;
         let status = res.status().as_u16();
         let body = read_body(res.into_body()).await.map_err(io_err)?;
         Ok::<_, TransportError>((status, body))
-    })
-    .await
-    .map_err(|_| io_err("request timed out"))??;
+    };
+    let res = match wait {
+        Some(wait) => tokio::time::timeout(wait, answer)
+            .await
+            .map_err(|_| io_err("request timed out"))??,
+        None => answer.await?,
+    };
     *send = ready;
     Ok(res)
 }
@@ -427,19 +441,41 @@ pub async fn call(
     path: &str,
     body: Bytes,
 ) -> Result<(u16, Bytes), TransportError> {
-    call_within(addr, cfg, path, body, REQUEST_TIMEOUT).await
+    call_within(addr, cfg, path, body, Some(REQUEST_TIMEOUT)).await
 }
 
-/// [`call`], waiting up to `wait` for the answer.
+/// [`call`], waiting up to `wait` for the answer, or with `None` for as
+/// long as the member works on it. Then, in place of an answer timeout, the
+/// connection is pinged every [`PING_EVERY`], and a ping without its answer
+/// within that long fails the call: a connection dropped without a word (a
+/// lost conntrack entry, say) is given up within 10 s, as the answer timeout
+/// did, while a long answer on a live one is waited for (ADR 0173).
 pub async fn call_within(
     addr: &str,
     cfg: Arc<rustls::ClientConfig>,
     path: &str,
     body: Bytes,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Result<(u16, Bytes), TransportError> {
-    let mut send = connect(addr, cfg).await?;
-    post(&mut send, path, body, wait).await
+    let (mut send, mut pings) = connect(addr, cfg).await?;
+    if wait.is_some() {
+        return post(&mut send, path, body, wait).await;
+    }
+    let dead = async {
+        loop {
+            tokio::time::sleep(PING_EVERY).await;
+            match tokio::time::timeout(PING_EVERY, pings.ping(h2::Ping::opaque())).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return io_err(format!("{addr}: {e}")),
+                Err(_) => return io_err(format!("{addr} stopped answering pings")),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        answer = post(&mut send, path, body, None) => answer,
+        e = dead => Err(e),
+    }
 }
 
 /// Raft messages to other members: a queue and a connection per member.
@@ -515,7 +551,7 @@ async fn run_link(
         if conn.is_none() {
             let to = addr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match connect(&to, cfg.clone()).await {
-                Ok(c) => {
+                Ok((c, _)) => {
                     conn = Some(c);
                     backoff = Duration::from_millis(50);
                 }
@@ -535,7 +571,7 @@ async fn run_link(
             messages,
         }
         .encode_to_vec();
-        match post(send, "/raft", Bytes::from(body), REQUEST_TIMEOUT).await {
+        match post(send, "/raft", Bytes::from(body), Some(REQUEST_TIMEOUT)).await {
             Ok((200, _)) => {}
             Ok((status, body)) => {
                 tracing::warn!(member = id, status, body = %String::from_utf8_lossy(&body), "cluster link refused a frame");

@@ -176,11 +176,9 @@ async fn a_cancelled_set_switch_still_installs_its_code() {
     switch.abort();
     let _ = switch.await;
     hold.release.add_permits(1);
-    wait_until("the code is installed", || {
-        deployed_hash(&node) == v.code_hash
-    })
-    .await;
-    assert_eq!(node.epoch(), 2);
+    // A switch publishes its epoch after its code: wait for the epoch.
+    wait_until("the switch is done", || node.epoch() == 2).await;
+    assert_eq!(deployed_hash(&node), v.code_hash);
     // The deploy lock is free again.
     promote_now(&node, &hold, "counter").await;
 }
@@ -220,8 +218,8 @@ async fn a_cancelled_rebase_switch_still_finishes() {
     switch.abort();
     let _ = switch.await;
     hold.release.add_permits(1);
-    wait_until("the old code is installed", || deployed_hash(&node) == old).await;
-    assert_eq!(node.epoch(), epoch + 1);
+    wait_until("the switch is done", || node.epoch() == epoch + 1).await;
+    assert_eq!(deployed_hash(&node), old);
     assert_eq!(
         node.rebase_staged_to("r-cancel"),
         None,
