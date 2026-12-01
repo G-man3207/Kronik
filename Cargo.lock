@@ -1867,11 +1867,13 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "boon",
+ "bytes",
  "clap",
  "http-body-util",
  "hyper",
  "hyper-util",
  "kronik-api",
+ "kronik-cluster",
  "kronik-core",
  "kronik-effects",
  "kronik-fleet",
@@ -1973,6 +1975,30 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "kronik-cluster"
+version = "0.7.0-dev"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "h2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kronik-core",
+ "kronik-log",
+ "kronik-proto",
+ "prost",
+ "rcgen",
+ "rustls",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -2371,6 +2397,7 @@ dependencies = [
  "bytes",
  "chacha20",
  "kronik-blob",
+ "kronik-cluster",
  "kronik-core",
  "kronik-effects",
  "kronik-fork",

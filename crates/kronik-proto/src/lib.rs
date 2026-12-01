@@ -129,6 +129,10 @@ records! {
     AuditEvent = AUDIT_EVENT = 40,
     SecretVersion = SECRET_VERSION = 45,
     SecretLink = SECRET_LINK = 46,
+    ClusterTerm = CLUSTER_TERM = 50,
+    ClusterConfig = CLUSTER_CONFIG = 51,
+    ClusterMeta = CLUSTER_META = 52,
+    OutboxDelivered = OUTBOX_DELIVERED = 53,
 }
 
 impl Record {
@@ -190,6 +194,56 @@ impl Record {
             | Record::Erasure(_)
             | Record::EngineUpgrade(_)
             | Record::SnapshotMarker(_) => Ok(()),
+            Record::ClusterTerm(m) => {
+                if m.term == 0 || m.leader == 0 {
+                    return Err(invalid("ClusterTerm", "needs a term and a leader"));
+                }
+                Ok(())
+            }
+            Record::ClusterConfig(m) => {
+                if m.voters.is_empty()
+                    || m.voters.contains(&0)
+                    || m.learners.contains(&0)
+                    || m.learners.iter().any(|l| m.voters.contains(l))
+                {
+                    return Err(invalid(
+                        "ClusterConfig",
+                        "needs voters, no member 0 and no voter that is a learner too",
+                    ));
+                }
+                Ok(())
+            }
+            Record::ClusterMeta(m) => match &m.change {
+                Some(pb::cluster_meta::Change::Member(member)) if member.node != 0 => Ok(()),
+                Some(pb::cluster_meta::Change::Shards(s)) if s.count != 0 => Ok(()),
+                Some(pb::cluster_meta::Change::Pinned(p))
+                    if !p.actors.is_empty()
+                        && p.actors
+                            .iter()
+                            .all(|a| !a.kind.is_empty() && !a.key.is_empty()) =>
+                {
+                    Ok(())
+                }
+                Some(pb::cluster_meta::Change::Barrier(b))
+                    if b.epoch != 0
+                        && b.source_lsn != 0
+                        && b.lsns.first() == Some(&b.source_lsn)
+                        && b.lsns.iter().all(|l| *l != 0) =>
+                {
+                    Ok(())
+                }
+                _ => Err(invalid(
+                    "ClusterMeta",
+                    "needs a member with a node id, a shard count, pinned actors or a barrier \
+                     with shard 0's LSN first",
+                )),
+            },
+            Record::OutboxDelivered(o) => {
+                if o.message_ids.is_empty() || o.message_ids.iter().any(String::is_empty) {
+                    return Err(invalid("OutboxDelivered.message_ids", "required"));
+                }
+                Ok(())
+            }
             Record::SimulatorConfig(m) => {
                 let ok = m.target.split_once(':').is_some_and(|(scheme, host)| {
                     matches!(scheme, "http" | "foreign") && !host.is_empty()
@@ -1059,7 +1113,8 @@ mod tests {
         assert_eq!(
             kind::ALL,
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 40, 45, 46
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 40, 45, 46, 50, 51, 52,
+                53
             ]
         );
     }

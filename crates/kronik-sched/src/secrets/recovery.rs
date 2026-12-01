@@ -7,7 +7,7 @@ use kronik_core::authority::AuthLease;
 use kronik_core::causal;
 use kronik_core::env::Env;
 use kronik_core::error::{ApiError, ErrorCode};
-use kronik_core::ids::{ActorRef, TurnId};
+use kronik_core::ids::ActorRef;
 use kronik_effects::Config;
 use kronik_privacy::sealer::{Opened, Sealer};
 use kronik_proto::{Record, log::v1 as pb};
@@ -534,10 +534,7 @@ impl Node {
             }
         }
         Ok(TurnResult {
-            turn_id: TurnId {
-                branch: self.branch().to_owned(),
-                lsn,
-            },
+            turn_id: self.turn_id(lsn),
             outcome,
             scrubbed_with: None,
         })

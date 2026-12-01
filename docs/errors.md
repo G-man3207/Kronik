@@ -77,6 +77,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | [`MASTER_KEY_MISSING`](#master_key_missing) | 409 | M2 | The master key is missing, and the data directory holds encrypted stores |
 | [`NOTHING_TO_PROPOSE`](#nothing_to_propose) | 409 | M10 | Main already runs every component of the proposal |
 | [`NOT_IMPLEMENTED`](#not_implemented) | 501 | M1 | Not available in this version |
+| [`NOT_LEADER`](#not_leader) | 503 | M16 | This cluster member does not lead the log the request needs |
 | [`PAYLOAD_TOO_LARGE`](#payload_too_large) | 413 | M1 | The body or message is over the limit |
 | [`POLICY_DENIED`](#policy_denied) | 403 | M3 | A policy rule denies the change |
 | [`PREVIEW_FULL`](#preview_full) | 409 | M11 | The preview took as many requests, or as many blob bytes, as it can hold |
@@ -873,6 +874,16 @@ Check the command's supported operations and `kronik --version`; an unavailable 
     kronik --version
 
 See also: [`isolation-level`](concepts/glossary.md#isolation-level).
+
+## NOT_LEADER
+
+HTTP status 503, milestone M16. This cluster member does not lead the log the request needs.
+
+Default hint: Retry shortly, or send the request to the leader that the message names.
+
+A cluster member (M16) that follows forwards gateway requests to the member that leads shard 0 and runs the node. It answers with this code when it cannot: no leader is known yet (an election is under way, or this member cannot reach a majority), the leader's gateway cannot be reached, or the leader failed while the request was forwarded. A request that was forwarded and then failed may still have been carried out; send it again with the same `Idempotency-Key` to get its result instead of running it twice.
+
+To fix it, retry shortly: an election takes one to two seconds. If it persists, run `kronik cluster status` on the members and check that a majority can reach each other on the cluster port. The API socket and the API's TCP listener are served only by the leader; `kronik cluster status` works on every member.
 
 ## PAYLOAD_TOO_LARGE
 

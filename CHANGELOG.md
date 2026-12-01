@@ -6,6 +6,33 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16, shards):** `kronik cluster init --shards N` (default 256)
+  spreads actors over shards by a hash of `kind/key`; every member
+  replicates every shard, the leaderships spread over the members, and the
+  member that leads a shard runs its turns (ADR 0171). A message to an actor
+  of another shard stays in the sender's outbox until that shard has
+  committed the turn that took it, so it arrives once across crashes and
+  leader changes; a call goes to the shard's leader. Configuration written
+  on shard 0 is copied to every shard, and a barrier lets a new epoch's
+  turns start only once every shard has it. A grant's `--rate` holds for
+  the whole cluster. `kronik cluster leave` takes a member out. The API
+  reads another shard's actors and turns from its leader. With more than one
+  shard, secrets, privacy mode, erasure and state rebases are refused with
+  `NOT_IMPLEMENTED`; `--shards 1` keeps them.
+- **Cluster (M16, phase A):** `kronik cluster init`, `token`, `join` and
+  `status` make a node and two or more others a cluster that replicates the
+  node's log over Raft (our own core on Kronik's log, ADR 0168), between
+  members that authenticate each other with certificates from the
+  cluster's CA (HTTP/2 over TLS 1.3, port 7480). The leader runs the node
+  and acknowledges a turn only once a majority has fsynced it; followers
+  forward gateway requests to it and fetch the code, keystore and secret
+  values the log's entries need before they write them (ADR 0170). When the
+  leader fails, another member is elected, replays the log and re-runs the
+  turns in progress; a leader that loses its leadership restarts as a
+  follower (ADR 0169). A single node becomes the first member with its
+  history as it is. New error code `NOT_LEADER` (503). Shards, `cluster
+  leave`, blobs and snapshot install are not built yet
+  (docs/design/m16-cluster.md §9).
 - **Admin UI:** a proposal's diff groups its responses, effects and state
   changes by what changed: one row per group with its count and first
   turns, and each item's full card behind a disclosure. A proposal of the

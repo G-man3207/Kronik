@@ -2,6 +2,7 @@
 
 mod admin;
 mod cli;
+mod cluster;
 mod config;
 mod doctor;
 mod events;
@@ -66,6 +67,9 @@ enum Command {
     /// Needs no daemon.
     #[command(subcommand)]
     Upgrade(upgrade::UpgradeCommand),
+    /// Kronik as a cluster of members (M16).
+    #[command(subcommand)]
+    Cluster(cluster::ClusterCommand),
     #[command(flatten)]
     Client(cli::Command),
 }
@@ -84,6 +88,7 @@ fn main() -> ExitCode {
         Command::Doctor(_) => cli.client.refuse_remote("doctor"),
         Command::Restore(_) => cli.client.refuse_remote("restore"),
         Command::Upgrade(_) => cli.client.refuse_remote("upgrade"),
+        Command::Cluster(_) => cli.client.refuse_remote("cluster"),
     };
     if let Some(code) = refused {
         return code;
@@ -99,6 +104,7 @@ fn main() -> ExitCode {
         Command::Upgrade(upgrade::UpgradeCommand::Check(args)) => {
             return upgrade::check(args, cli.client.json);
         }
+        Command::Cluster(command) => return cluster::run(command),
         Command::Client(command) => return cli::run(command, &cli.client),
     };
     if let Some((init, config, master_key_file)) = matches

@@ -1,0 +1,808 @@
+//! A member of the cluster (docs/design/m16-cluster.md §4–§8): its shard
+//! groups, their ticks, the members and the shard map it knows, and the
+//! membership changes and leadership moves its leaderships make. Shard 0's
+//! group is the metadata group: its log carries the cluster's records.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use kronik_core::env::{Env, OpenMode};
+use kronik_core::ids::{ActorRef, Lsn};
+use kronik_log::LogConfig;
+use kronik_proto::Record;
+use kronik_proto::log::v1 as pb;
+use prost::Message as _;
+
+use crate::group::{BeforeWrite, Group, GroupConfig, GroupStatus, Outbox};
+use crate::raft::{self, Envelope, Membership, NodeId, Role};
+use crate::wire::{self, GroupId, WireMessage};
+
+/// The metadata group, and the shard of a single node's actors.
+pub const SHARD_0: GroupId = 0;
+
+/// How a member reaches the others.
+pub trait Network: Send + Sync + 'static {
+    fn send(&self, to: NodeId, msg: WireMessage);
+    fn set_address(&self, id: NodeId, addr: String);
+}
+
+/// What a member opens a shard's group with.
+pub struct ShardSetup {
+    pub log: LogConfig,
+    /// Entries known to be committed (a node's applied index).
+    pub committed: Lsn,
+    pub before_write: Option<BeforeWrite>,
+}
+
+pub struct MemberConfig {
+    pub id: NodeId,
+    /// `<data>/cluster`.
+    pub dir: PathBuf,
+    /// The cluster's number of shards (`ClusterShards`).
+    pub shards: u32,
+    /// One Raft tick. Elections time out after 10 to 20.
+    pub tick: Duration,
+    /// Shard `s`'s log and prerequisites.
+    pub shard: Arc<dyn Fn(GroupId) -> ShardSetup + Send + Sync>,
+}
+
+/// What the cluster's records say, as far as this member has read them.
+#[derive(Clone, PartialEq, prost::Message)]
+struct BookFile {
+    #[prost(uint64, tag = "1")]
+    applied: u64,
+    #[prost(message, repeated, tag = "2")]
+    members: Vec<pb::ClusterMember>,
+    #[prost(uint32, tag = "3")]
+    shards: u32,
+    #[prost(message, repeated, tag = "4")]
+    pinned: Vec<pb::ActorRef>,
+    #[prost(message, optional, tag = "5")]
+    barrier: Option<pb::ClusterBarrier>,
+    #[prost(message, repeated, tag = "6")]
+    configs: Vec<ConfigEntry>,
+}
+
+/// A configuration record of shard 0 that the other shards copy.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ConfigEntry {
+    #[prost(uint64, tag = "1")]
+    lsn: u64,
+    #[prost(uint32, tag = "2")]
+    kind: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    record: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Book {
+    members: BTreeMap<NodeId, pb::ClusterMember>,
+    shards: u32,
+    pinned: BTreeSet<ActorRef>,
+    barrier: Option<pb::ClusterBarrier>,
+    /// Shard 0's configuration records by LSN.
+    configs: BTreeMap<Lsn, Record>,
+}
+
+/// The epoch of a configuration record the other shards copy from shard 0.
+pub fn config_epoch(record: &Record) -> Option<u64> {
+    match record {
+        Record::Deployment(d) => Some(d.epoch),
+        Record::Grant(g) => Some(g.epoch),
+        Record::Limits(l) => Some(l.epoch),
+        Record::Policy(p) => Some(p.epoch),
+        Record::ForeignActor(f) => Some(f.epoch),
+        Record::SimulatorConfig(c) => Some(c.epoch),
+        _ => None,
+    }
+}
+
+pub struct Member {
+    pub id: NodeId,
+    /// Each shard's group; a group that stopped is replaced by one opened
+    /// again from disk ([`Member::restart`]).
+    groups: Vec<Mutex<Group>>,
+    setup: Arc<dyn Fn(GroupId) -> ShardSetup + Send + Sync>,
+    outbox: Arc<dyn Outbox>,
+    env: Env,
+    dir: PathBuf,
+    net: Arc<dyn Network>,
+    book: Mutex<Book>,
+    changes: tokio::sync::Mutex<()>,
+    /// Signalled when the book changes.
+    pub changed: tokio::sync::Notify,
+}
+
+struct NetOutbox(Arc<dyn Network>);
+
+impl Outbox for NetOutbox {
+    fn send(&self, group: GroupId, env: Envelope, entries: Bytes) {
+        let to = env.to;
+        self.0.send(to, wire::encode(group, &env, entries));
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The state file of shard `s`'s group in `<data>/cluster`.
+pub fn state_file(dir: &std::path::Path, s: GroupId) -> PathBuf {
+    dir.join(format!("shard-{s}.state"))
+}
+
+impl Member {
+    /// Opens every shard's group and starts the member's tasks.
+    pub async fn start(
+        env: &Env,
+        cfg: MemberConfig,
+        net: Arc<dyn Network>,
+    ) -> Result<Arc<Member>, String> {
+        let file = load_book(env, &cfg.dir.join("members")).await?;
+        for m in file
+            .members
+            .iter()
+            .filter(|m| !m.removed && m.node != cfg.id)
+        {
+            net.set_address(m.node, m.address.clone());
+        }
+        let shards = cfg.shards.max(1);
+        let outbox: Arc<dyn Outbox> = Arc::new(NetOutbox(net.clone()));
+        let mut groups = Vec::with_capacity(shards as usize);
+        for s in 0..shards {
+            let group = open_group(
+                env,
+                cfg.id,
+                &cfg.dir,
+                shards,
+                s,
+                (cfg.shard)(s),
+                (s == SHARD_0).then_some(file.applied),
+                outbox.clone(),
+            )
+            .await?;
+            groups.push(Mutex::new(group));
+        }
+        let book = Book {
+            members: file.members.into_iter().map(|m| (m.node, m)).collect(),
+            shards: if file.shards == 0 {
+                shards
+            } else {
+                file.shards
+            },
+            pinned: file
+                .pinned
+                .iter()
+                .map(|a| ActorRef {
+                    kind: a.kind.clone(),
+                    key: a.key.clone(),
+                })
+                .collect(),
+            barrier: file.barrier,
+            configs: file
+                .configs
+                .iter()
+                .map(|c| {
+                    let record = Record::decode(c.kind as u8, &c.record)
+                        .map_err(|e| format!("STORAGE_CORRUPT: a configuration in members: {e}"))?;
+                    Ok((c.lsn, record))
+                })
+                .collect::<Result<_, String>>()?,
+        };
+        let member = Arc::new(Member {
+            id: cfg.id,
+            groups,
+            setup: cfg.shard,
+            outbox,
+            env: env.clone(),
+            dir: cfg.dir,
+            net,
+            book: Mutex::new(book),
+            changes: tokio::sync::Mutex::new(()),
+            changed: tokio::sync::Notify::new(),
+        });
+        let ticking = Arc::downgrade(&member);
+        let clock = env.clock.clone();
+        let tick = cfg.tick;
+        env.spawn(
+            "cluster-tick",
+            Box::pin(async move {
+                loop {
+                    clock.sleep(tick).await;
+                    let Some(m) = ticking.upgrade() else { return };
+                    for g in &m.groups {
+                        lock(g).tick();
+                    }
+                }
+            }),
+        );
+        let m = member.clone();
+        env.spawn(
+            "cluster-records",
+            Box::pin(async move { m.apply_records().await }),
+        );
+        let m = member.clone();
+        env.spawn("cluster-manage", Box::pin(async move { m.manage().await }));
+        Ok(member)
+    }
+
+    /// Raft messages from member `from`.
+    pub fn receive(&self, from: NodeId, messages: Vec<WireMessage>) {
+        for w in messages {
+            if w.to != self.id {
+                continue;
+            }
+            match wire::decode(from, w) {
+                Some((group, env, entries)) => match self.group(group) {
+                    Some(g) => g.deliver(env, entries),
+                    None => tracing::debug!(group, from, "a message for a shard that is not here"),
+                },
+                None => tracing::debug!(from, "an unknown Raft message"),
+            }
+        }
+    }
+
+    /// The metadata group: shard 0's.
+    pub fn meta(&self) -> Group {
+        lock(&self.groups[0]).clone()
+    }
+
+    pub fn group(&self, shard: GroupId) -> Option<Group> {
+        self.groups.get(shard as usize).map(|g| lock(g).clone())
+    }
+
+    /// Opens shard `shard`'s group again from disk, as a restarted member
+    /// would, once it stopped ([`GroupStatus::restartable`]) and nothing
+    /// writes its log any more. Not shard 0: its records feed the book.
+    pub async fn restart(&self, shard: GroupId) -> Result<(), String> {
+        if shard == SHARD_0 || shard >= self.shards() {
+            return Err(format!("shard {shard} cannot restart in place"));
+        }
+        let group = open_group(
+            &self.env,
+            self.id,
+            &self.dir,
+            self.shards(),
+            shard,
+            (self.setup)(shard),
+            None,
+            self.outbox.clone(),
+        )
+        .await?;
+        *lock(&self.groups[shard as usize]) = group;
+        tracing::info!(shard, "shard group opened again as a follower");
+        Ok(())
+    }
+
+    pub fn shards(&self) -> u32 {
+        self.groups.len() as u32
+    }
+
+    /// Shard 0's status.
+    pub fn status(&self) -> GroupStatus {
+        self.meta().status()
+    }
+
+    /// Why a group stopped so that the member must restart: shard 0's
+    /// group stopped, or another's for a reason other than a lost
+    /// leadership.
+    pub fn fatal(&self) -> Option<String> {
+        self.groups.iter().enumerate().find_map(|(s, g)| {
+            let status = lock(g).status();
+            let why = status.fatal?;
+            (s == 0 || !status.restartable).then(|| format!("shard {s}: {why}"))
+        })
+    }
+
+    pub fn members(&self) -> BTreeMap<NodeId, pb::ClusterMember> {
+        lock(&self.book).members.clone()
+    }
+
+    /// The member that leads shard 0, if this member knows one.
+    pub fn leader(&self) -> Option<pb::ClusterMember> {
+        self.leader_of(SHARD_0)
+    }
+
+    /// The member that leads `shard`, if this member knows one.
+    pub fn leader_of(&self, shard: GroupId) -> Option<pb::ClusterMember> {
+        let leader = self.group(shard)?.status().leader?;
+        lock(&self.book).members.get(&leader).cloned()
+    }
+
+    /// The shard of `actor`: shard 0 for a pinned actor, else its hash.
+    pub fn shard_of(&self, actor: &ActorRef) -> GroupId {
+        let book = lock(&self.book);
+        if book.pinned.contains(actor) {
+            return SHARD_0;
+        }
+        kronik_core::ids::shard_of(actor, self.shards())
+    }
+
+    /// The last configuration barrier committed on shard 0.
+    pub fn barrier(&self) -> Option<pb::ClusterBarrier> {
+        lock(&self.book).barrier.clone()
+    }
+
+    /// The epoch of the last barrier: every shard has its configuration.
+    pub fn barrier_epoch(&self) -> u64 {
+        lock(&self.book).barrier.as_ref().map_or(0, |b| b.epoch)
+    }
+
+    /// Shard 0's committed configuration records of epochs above `epoch`,
+    /// in log order: what a shard at `epoch` copies next.
+    pub fn configs_after(&self, epoch: u64) -> Vec<Record> {
+        lock(&self.book)
+            .configs
+            .values()
+            .filter(|r| config_epoch(r).is_some_and(|e| e > epoch))
+            .cloned()
+            .collect()
+    }
+
+    /// The highest configuration epoch of shard 0 this member has read.
+    pub fn config_epoch(&self) -> u64 {
+        lock(&self.book)
+            .configs
+            .values()
+            .filter_map(config_epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The id a new member gets.
+    pub fn next_id(&self) -> NodeId {
+        let status = self.status();
+        let book = lock(&self.book);
+        book.members
+            .keys()
+            .chain(status.membership.members().iter())
+            .chain(std::iter::once(&self.id))
+            .copied()
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Records `member` and adds it to shard 0 as a learner; the leaders of
+    /// the shards add it to theirs and promote it once it has caught up.
+    /// Only on the leader of shard 0.
+    pub async fn add(&self, member: pb::ClusterMember) -> Result<(), String> {
+        let _one = self.changes.lock().await;
+        let node = member.node;
+        self.meta()
+            .propose(Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(pb::cluster_meta::Change::Member(member)),
+            }))
+            .await?;
+        let mut next = self.status().membership;
+        if next.members().contains(&node) {
+            return Ok(());
+        }
+        next.learners.insert(node);
+        change(&self.meta(), next).await
+    }
+
+    /// Marks `node` removed; the leaders take it out of their shards.
+    pub async fn remove(&self, node: NodeId) -> Result<(), String> {
+        let mut member = lock(&self.book)
+            .members
+            .get(&node)
+            .cloned()
+            .ok_or_else(|| format!("member {node} is unknown"))?;
+        member.removed = true;
+        let _one = self.changes.lock().await;
+        self.meta()
+            .propose(Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(pb::cluster_meta::Change::Member(member)),
+            }))
+            .await
+            .map(|_| ())
+    }
+
+    /// Writes a cluster record on shard 0 and returns its LSN once it has
+    /// committed. Only on the leader of shard 0.
+    pub async fn record(&self, change: pb::cluster_meta::Change) -> Result<Lsn, String> {
+        self.meta()
+            .propose(Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(change),
+            }))
+            .await
+    }
+
+    /// Whether this member was removed from the cluster (`cluster leave`).
+    pub fn is_removed(&self) -> bool {
+        lock(&self.book)
+            .members
+            .get(&self.id)
+            .is_some_and(|m| m.removed)
+    }
+
+    /// Hands every leadership this member holds to another voter.
+    pub fn hand_over(&self) {
+        for g in &self.groups {
+            let g = lock(g).clone();
+            let s = g.status();
+            if s.role != Some(Role::Leader) {
+                continue;
+            }
+            if let Some(to) = s
+                .peers
+                .iter()
+                .filter(|p| s.membership.voters.contains(&p.id) && p.active)
+                .max_by_key(|p| p.matched)
+            {
+                g.transfer_leadership(to.id);
+            }
+        }
+    }
+
+    /// Applies the committed cluster records of shard 0 to the book and
+    /// saves it with the LSN it covers.
+    async fn apply_records(&self) {
+        let path = self.dir.join("members");
+        let meta = self.meta();
+        let mut saved = meta.delivered();
+        loop {
+            let next = meta.next_committed();
+            let sleep = self.env.clock.sleep(Duration::from_secs(1));
+            let record = tokio::select! {
+                biased;
+                r = next => Some(r),
+                () = sleep => None,
+            };
+            let mut changed = false;
+            if let Some((lsn, r)) = record {
+                changed |= self.apply(lsn, r);
+            }
+            // Everything queued through `delivered` is taken now.
+            let delivered = meta.delivered();
+            while let Some((lsn, r)) = meta.try_committed() {
+                changed |= self.apply(lsn, r);
+            }
+            if changed {
+                self.changed.notify_waiters();
+            }
+            if changed || delivered > saved {
+                let file = {
+                    let book = lock(&self.book);
+                    BookFile {
+                        applied: delivered,
+                        members: book.members.values().cloned().collect(),
+                        shards: book.shards,
+                        pinned: book
+                            .pinned
+                            .iter()
+                            .map(|a| pb::ActorRef {
+                                kind: a.kind.clone(),
+                                key: a.key.clone(),
+                            })
+                            .collect(),
+                        barrier: book.barrier.clone(),
+                        configs: book
+                            .configs
+                            .iter()
+                            .map(|(lsn, r)| ConfigEntry {
+                                lsn: *lsn,
+                                kind: u32::from(r.kind()),
+                                record: r.encode(),
+                            })
+                            .collect(),
+                    }
+                };
+                match wire::save_file(&self.env, &path, &file.encode_to_vec()).await {
+                    Ok(()) => saved = delivered,
+                    Err(e) => tracing::warn!(error = %e, "saving the cluster's members"),
+                }
+            }
+        }
+    }
+
+    fn apply(&self, lsn: Lsn, record: Record) -> bool {
+        let mut book = lock(&self.book);
+        if config_epoch(&record).is_some() {
+            book.configs.insert(lsn, record);
+            return true;
+        }
+        let Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(change),
+        }) = record
+        else {
+            return false;
+        };
+        match change {
+            pb::cluster_meta::Change::Member(m) => {
+                if m.node != self.id && !m.removed {
+                    self.net.set_address(m.node, m.address.clone());
+                }
+                tracing::info!(member = m.node, address = %m.address, removed = m.removed, "cluster member");
+                book.members.insert(m.node, m);
+            }
+            pb::cluster_meta::Change::Shards(s) => book.shards = s.count,
+            pb::cluster_meta::Change::Pinned(p) => {
+                book.pinned.extend(p.actors.into_iter().map(|a| ActorRef {
+                    kind: a.kind,
+                    key: a.key,
+                }));
+            }
+            pb::cluster_meta::Change::Barrier(b) => {
+                if book.barrier.as_ref().is_none_or(|old| old.epoch < b.epoch) {
+                    book.barrier = Some(b);
+                }
+            }
+        }
+        true
+    }
+
+    /// The upkeep of the shards this member leads, every second: members the
+    /// book names join as learners and become voters once they have caught
+    /// up, removed members leave, and a shard moves to its preferred leader.
+    async fn manage(&self) {
+        let mut moved_at = Duration::ZERO;
+        loop {
+            self.env.clock.sleep(Duration::from_secs(1)).await;
+            let book: Vec<pb::ClusterMember> = lock(&self.book).members.values().cloned().collect();
+            // A member that leaves leads nothing: the shards' new leaders
+            // take it out of their groups.
+            if self.is_removed() {
+                self.hand_over();
+                continue;
+            }
+            for s in 0..self.shards() {
+                let Some(g) = self.group(s) else { continue };
+                let status = g.status();
+                if status.role != Some(Role::Leader) || !status.ready || status.fatal.is_some() {
+                    continue;
+                }
+                if let Some(next) = next_membership(self.id, &status, &book) {
+                    let _one = self.changes.lock().await;
+                    match change(&g, next.clone()).await {
+                        Ok(()) => tracing::info!(
+                            shard = s,
+                            voters = ?next.voters,
+                            learners = ?next.learners,
+                            "cluster membership"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(shard = s, error = %e, "a membership change failed")
+                        }
+                    }
+                    continue;
+                }
+                // One move a second at most: a node starts on the member
+                // that takes a shard.
+                let now = self.env.clock.monotonic();
+                if now < moved_at + Duration::from_secs(1) {
+                    continue;
+                }
+                if let Some(to) = preferred_leader(s, &status)
+                    && to != self.id
+                {
+                    tracing::info!(shard = s, to, "moving the shard to its preferred leader");
+                    g.transfer_leadership(to);
+                    moved_at = now;
+                }
+            }
+        }
+    }
+}
+
+/// A shard's preferred leader: the `shard mod n`-th of its voters, when it is
+/// active and has every entry the leader has. Shard 0 stays where it is: a
+/// member that loses it restarts.
+fn preferred_leader(shard: GroupId, status: &GroupStatus) -> Option<NodeId> {
+    if shard == SHARD_0 {
+        return None;
+    }
+    let voters: Vec<NodeId> = status.membership.voters.iter().copied().collect();
+    if voters.is_empty() {
+        return None;
+    }
+    let want = voters[shard as usize % voters.len()];
+    if status.leader == Some(want) {
+        return None;
+    }
+    let peer = status.peers.iter().find(|p| p.id == want)?;
+    (peer.active && peer.matched >= status.last).then_some(want)
+}
+
+/// The next membership change a leader makes so its shard matches the book:
+/// one at a time, removals first, then promotions, then new learners.
+fn next_membership(
+    me: NodeId,
+    status: &GroupStatus,
+    book: &[pb::ClusterMember],
+) -> Option<Membership> {
+    let current = &status.membership;
+    let mut next = current.clone();
+    let removed: BTreeSet<NodeId> = book.iter().filter(|m| m.removed).map(|m| m.node).collect();
+    if let Some(gone) = current
+        .members()
+        .iter()
+        .find(|n| removed.contains(n) && **n != me)
+    {
+        next.learners.remove(gone);
+        next.voters.remove(gone);
+        return Some(next);
+    }
+    if let Some(caught_up) = status
+        .peers
+        .iter()
+        .find(|p| current.learners.contains(&p.id) && p.matched + 64 >= status.commit && p.active)
+    {
+        next.learners.remove(&caught_up.id);
+        next.voters.insert(caught_up.id);
+        return Some(next);
+    }
+    if let Some(new) = book
+        .iter()
+        .find(|m| !m.removed && !current.members().contains(&m.node))
+    {
+        next.learners.insert(new.node);
+        return Some(next);
+    }
+    None
+}
+
+/// Opens shard `s`'s group.
+#[allow(clippy::too_many_arguments)]
+async fn open_group(
+    env: &Env,
+    id: NodeId,
+    dir: &std::path::Path,
+    shards: u32,
+    s: GroupId,
+    setup: ShardSetup,
+    deliver_from: Option<Lsn>,
+    outbox: Arc<dyn Outbox>,
+) -> Result<Group, String> {
+    let mut rc = raft::Config::new(id, env.clock.wall_ms() ^ id ^ u64::from(s));
+    rc.election_ticks = 10;
+    Group::open(
+        env,
+        GroupConfig {
+            id: s,
+            log: setup.log,
+            state: state_file(dir, s),
+            raft: rc,
+            committed: setup.committed,
+            deliver_from,
+            before_write: setup.before_write,
+            // Shard 0 serves the members' catch-up of the metadata as phase
+            // A did; the others share a smaller budget.
+            cache_bytes: if s == SHARD_0 {
+                crate::group::CACHE_BYTES
+            } else {
+                (crate::group::CACHE_BYTES / shards as usize).max(1 << 20)
+            },
+        },
+        outbox,
+    )
+    .await
+    .map_err(|e| format!("shard {s}: {e}"))
+}
+
+/// A membership change, confirmed once it has committed.
+async fn change(group: &Group, next: Membership) -> Result<(), String> {
+    group.change_membership(next.clone()).await?;
+    if group.status().membership != next {
+        return Err("another membership change came first".into());
+    }
+    Ok(())
+}
+
+/// A `members` file for a new cluster or a new member: the members, the
+/// shard count and the pinned actors it starts from, covering no log yet.
+pub fn initial_book(
+    members: Vec<pb::ClusterMember>,
+    shards: u32,
+    pinned: Vec<pb::ActorRef>,
+) -> Vec<u8> {
+    BookFile {
+        applied: 0,
+        members,
+        shards,
+        pinned,
+        barrier: None,
+        configs: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
+async fn load_book(env: &Env, path: &std::path::Path) -> Result<BookFile, String> {
+    if !env
+        .fs
+        .exists(path.to_path_buf())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(BookFile::default());
+    }
+    let file = env
+        .fs
+        .open(path.to_path_buf(), OpenMode::Read)
+        .await
+        .map_err(|e| e.to_string())?;
+    let len = file.len().await.map_err(|e| e.to_string())?;
+    let bytes = file
+        .read_at(0, len as usize)
+        .await
+        .map_err(|e| e.to_string())?;
+    BookFile::decode(&bytes[..]).map_err(|e| format!("STORAGE_CORRUPT: {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::PeerStatus;
+
+    fn status(voters: &[NodeId], learners: &[NodeId], peers: &[(NodeId, u64)]) -> GroupStatus {
+        GroupStatus {
+            role: Some(Role::Leader),
+            leader: Some(1),
+            commit: 100,
+            last: 100,
+            membership: Membership {
+                voters: voters.iter().copied().collect(),
+                learners: learners.iter().copied().collect(),
+            },
+            peers: peers
+                .iter()
+                .map(|(id, matched)| PeerStatus {
+                    id: *id,
+                    matched: *matched,
+                    next: matched + 1,
+                    active: true,
+                    needs_snapshot: false,
+                })
+                .collect(),
+            ..GroupStatus::default()
+        }
+    }
+
+    fn member(node: NodeId, removed: bool) -> pb::ClusterMember {
+        pb::ClusterMember {
+            node,
+            removed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_shard_follows_the_book_one_change_at_a_time() {
+        let book = [member(1, false), member(2, false), member(3, false)];
+        // A new member is a learner first.
+        let s = status(&[1, 2], &[], &[(2, 100)]);
+        let next = next_membership(1, &s, &book).unwrap();
+        assert_eq!(next.learners, [3].into());
+        // A learner that caught up becomes a voter.
+        let s = status(&[1, 2], &[3], &[(2, 100), (3, 90)]);
+        let next = next_membership(1, &s, &book).unwrap();
+        assert_eq!((next.voters, next.learners), ([1, 2, 3].into(), [].into()));
+        // A learner far behind stays one.
+        let s = status(&[1, 2], &[3], &[(2, 100), (3, 10)]);
+        assert_eq!(next_membership(1, &s, &book), None);
+        // A removed member leaves first.
+        let book = [member(1, false), member(2, true), member(3, false)];
+        let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        let next = next_membership(1, &s, &book).unwrap();
+        assert_eq!(next.voters, [1, 3].into());
+        // Nothing to do.
+        let book = [member(1, false), member(2, false), member(3, false)];
+        let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        assert_eq!(next_membership(1, &s, &book), None);
+    }
+
+    #[test]
+    fn shards_spread_over_their_voters() {
+        let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        assert_eq!(preferred_leader(0, &s), None);
+        assert_eq!(preferred_leader(1, &s), Some(2));
+        assert_eq!(preferred_leader(5, &s), Some(3));
+        // Not to a member that lacks entries.
+        let s = status(&[1, 2, 3], &[], &[(2, 99), (3, 100)]);
+        assert_eq!(preferred_leader(1, &s), None);
+    }
+}

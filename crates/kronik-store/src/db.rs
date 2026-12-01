@@ -938,7 +938,19 @@ impl StateDb {
                 | Record::SnapshotMarker(_)
                 | Record::GuardTriggered(_)
                 // Ordinary free audit events do not publish control authority.
-                | Record::AuditEvent(_) => {}
+                | Record::AuditEvent(_)
+                // Consensus bookkeeping of a replicated log (M16).
+                | Record::ClusterTerm(_)
+                | Record::ClusterConfig(_)
+                | Record::ClusterMeta(_) => {}
+                // A leader of another shard took these messages (M16): their
+                // rows leave this shard's mailbox, as a delivery here does.
+                Record::OutboxDelivered(o) => {
+                    let mut del = tx.prepare_cached("DELETE FROM mailbox WHERE message_id = ?1")?;
+                    for id in &o.message_ids {
+                        del.execute(params![id])?;
+                    }
+                }
                 // A rebased turn changes nothing until its switch (ADR 0017),
                 // which `Store::apply_with` applies with its shadow.
                 Record::StateRebase(r) => {
@@ -1517,6 +1529,19 @@ impl StateDb {
             });
         }
         Ok(out)
+    }
+
+    /// The LSN of the record that made configuration epoch `epoch`: a
+    /// `Deployment`, `Policy` or configuration record.
+    pub fn epoch_lsn(&self, epoch: u64) -> Result<Option<Lsn>, StoreError> {
+        let lsn: Option<i64> = self.conn.query_row(
+            "SELECT max(lsn) FROM (SELECT lsn FROM deployments WHERE epoch = ?1 \
+             UNION ALL SELECT lsn FROM config_records WHERE epoch = ?1 \
+             UNION ALL SELECT lsn FROM policies WHERE epoch = ?1)",
+            [i(epoch)],
+            |r| r.get(0),
+        )?;
+        Ok(lsn.map(|l| l as Lsn))
     }
 
     /// Grant, Limits, PrivacyMode, ForeignActor, SimulatorConfig and
@@ -2515,10 +2540,11 @@ fn apply_failed_turn(
                 e.callee_source
                     .as_ref()
                     .map(|source| {
-                        kronik_core::ids::TurnId {
-                            branch: source.branch.clone(),
-                            lsn: source.lsn,
-                        }
+                        kronik_core::ids::TurnId::on(
+                            source.branch.clone(),
+                            source.shard.unwrap_or(0),
+                            source.lsn,
+                        )
                         .to_string()
                     })
                     .unwrap_or_default()

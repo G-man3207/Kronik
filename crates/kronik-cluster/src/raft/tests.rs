@@ -1,0 +1,768 @@
+//! A seeded simulation of whole groups: a network that delays, drops,
+//! duplicates, reorders and partitions, replicas that crash and lose what
+//! they had not fsynced, and the Raft safety properties checked after every
+//! step. Re-run one seed with `KRONIK_RAFT_SEED=<n>`.
+
+use super::*;
+use std::collections::BTreeMap;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next() % n }
+    }
+    fn chance(&mut self, per_mille: u64) -> bool {
+        self.below(1000) < per_mille
+    }
+}
+
+/// One entry: its term and a payload unique across the run.
+type Entry = (Term, u64);
+
+struct Replica {
+    raft: Option<Raft>,
+    seed: u64,
+    saved: Persistent,
+    log: Vec<Entry>,
+    /// The fsynced prefix of `log`; a crash keeps only this much.
+    durable: Index,
+    commit_seen: Index,
+}
+
+struct Packet {
+    at: u64,
+    env: Envelope,
+    data: Vec<Entry>,
+}
+
+struct Sim {
+    rng: Rng,
+    now: u64,
+    nodes: BTreeMap<NodeId, Replica>,
+    net: Vec<Packet>,
+    cut: BTreeSet<(NodeId, NodeId)>,
+    leaders: BTreeMap<Term, NodeId>,
+    committed: BTreeMap<Index, Entry>,
+    next_payload: u64,
+    drop_per_mille: u64,
+    max_delay: u64,
+    proposing: bool,
+    /// Per-mille chances per step of a crash and of a partition change.
+    crash_per_mille: u64,
+    cut_per_mille: u64,
+}
+
+fn cfg(id: NodeId, seed: u64) -> Config {
+    let mut c = Config::new(id, seed);
+    // Small batches and short timeouts make more elections and more
+    // partially replicated terms per run.
+    c.max_append_entries = [1, 2, 4][(seed % 3) as usize];
+    c.max_inflight = 3;
+    c.election_ticks = [4, 6, 10][(seed / 3 % 3) as usize];
+    c
+}
+
+impl Sim {
+    fn new(seed: u64, ids: &[NodeId]) -> Sim {
+        let voters: BTreeSet<NodeId> = ids.iter().copied().collect();
+        let mut nodes = BTreeMap::new();
+        for &id in ids {
+            let saved = Persistent {
+                configs: vec![(0, Membership::voters(voters.clone()))],
+                ..Persistent::default()
+            };
+            let raft = Raft::new(cfg(id, seed), saved.clone(), 0, 0);
+            nodes.insert(
+                id,
+                Replica {
+                    raft: Some(raft),
+                    seed,
+                    saved,
+                    log: Vec::new(),
+                    durable: 0,
+                    commit_seen: 0,
+                },
+            );
+        }
+        Sim {
+            rng: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            now: 0,
+            nodes,
+            net: Vec::new(),
+            cut: BTreeSet::new(),
+            leaders: BTreeMap::new(),
+            committed: BTreeMap::new(),
+            next_payload: 1,
+            drop_per_mille: [0, 50, 200][(seed / 9 % 3) as usize],
+            max_delay: [2, 4, 8][(seed / 27 % 3) as usize],
+            proposing: true,
+            crash_per_mille: [5, 20, 60][(seed / 81 % 3) as usize],
+            cut_per_mille: [10, 40][(seed / 243 % 2) as usize],
+        }
+    }
+
+    /// Persists, writes and sends what `id`'s core asked for.
+    fn drive(&mut self, id: NodeId, step: Step, data: &[Entry], first: Index) {
+        let Some(rep) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let Some(raft) = rep.raft.as_mut() else {
+            return;
+        };
+        if let Step::Write { truncate, entries } = step {
+            if let Some(t) = truncate {
+                rep.log.truncate((t - 1) as usize);
+                rep.durable = rep.durable.min(t - 1);
+            }
+            if let Some(p) = raft.take_persistent() {
+                rep.saved = p;
+            }
+            if let Some((lo, hi)) = entries {
+                assert_eq!(rep.log.len() as u64 + 1, lo, "write must follow the log");
+                for i in lo..=hi {
+                    rep.log.push(data[(i - first) as usize]);
+                }
+                rep.durable = hi;
+                raft.local_persisted(hi);
+            }
+        }
+        if let Some(p) = raft.take_persistent() {
+            rep.saved = p;
+        }
+        if let Some(at) = raft.take_noop() {
+            assert_eq!(rep.log.len() as u64 + 1, at);
+            let payload = self.next_payload;
+            self.next_payload += 1;
+            rep.log.push((raft.term(), payload));
+        }
+        assert_eq!(
+            rep.log.len() as u64,
+            raft.last_index(),
+            "core and log disagree on {id}"
+        );
+        let out = raft.take_messages();
+        let commit = raft.commit();
+        let leader_term = (raft.role() == Role::Leader).then(|| raft.term());
+        let log = rep.log.clone();
+        for env in out {
+            let data = match &env.msg {
+                Msg::Append {
+                    prev_index, terms, ..
+                } => (0..terms.len())
+                    .map(|k| log[(*prev_index as usize) + k])
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Msg::Append {
+                prev_index, terms, ..
+            } = &env.msg
+            {
+                for (k, t) in terms.iter().enumerate() {
+                    assert_eq!(
+                        *t,
+                        data[k].0,
+                        "append names entry {} with another term",
+                        prev_index + 1 + k as u64
+                    );
+                }
+            }
+            let delay = 1 + self.rng.below(self.max_delay);
+            self.net.push(Packet {
+                at: self.now + delay,
+                env,
+                data,
+            });
+        }
+        if let Some(t) = leader_term {
+            let prev = self.leaders.insert(t, id);
+            assert!(
+                prev.is_none() || prev == Some(id),
+                "two leaders in term {t}: {prev:?} and {id}"
+            );
+        }
+        self.check_commit(id, commit);
+    }
+
+    fn check_commit(&mut self, id: NodeId, commit: Index) {
+        let Some(rep) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        assert!(
+            commit <= rep.log.len() as u64,
+            "{id} commits {commit} past its log"
+        );
+        let from = rep.commit_seen.min(commit);
+        for i in from + 1..=commit {
+            let e = rep.log[(i - 1) as usize];
+            match self.committed.get(&i) {
+                Some(c) => assert_eq!(*c, e, "{id} committed another entry at {i}"),
+                None => {
+                    self.committed.insert(i, e);
+                }
+            }
+        }
+        rep.commit_seen = rep.commit_seen.max(commit);
+    }
+
+    fn check_logs(&self) {
+        let logs: Vec<(&NodeId, &Vec<Entry>)> =
+            self.nodes.iter().map(|(id, r)| (id, &r.log)).collect();
+        for (a, la) in &logs {
+            for (b, lb) in &logs {
+                if a >= b {
+                    continue;
+                }
+                let n = la.len().min(lb.len());
+                // Log matching: the last index where both hold the same
+                // term implies identical prefixes.
+                if let Some(k) = (0..n).rev().find(|&k| la[k].0 == lb[k].0) {
+                    assert_eq!(
+                        la[..=k],
+                        lb[..=k],
+                        "logs of {a} and {b} diverge before {}",
+                        k + 1
+                    );
+                }
+            }
+        }
+    }
+
+    fn step(&mut self) {
+        self.now += 1;
+        // Deliver what is due, in a seeded order.
+        let mut due = Vec::new();
+        let mut keep = Vec::new();
+        for p in self.net.drain(..) {
+            if p.at <= self.now {
+                due.push(p)
+            } else {
+                keep.push(p)
+            }
+        }
+        self.net = keep;
+        while !due.is_empty() {
+            let k = self.rng.below(due.len() as u64) as usize;
+            let p = due.swap_remove(k);
+            if self.cut.contains(&(p.env.from, p.env.to)) || self.rng.chance(self.drop_per_mille) {
+                continue;
+            }
+            if self.rng.chance(20) {
+                // Duplicate later.
+                self.net.push(Packet {
+                    at: self.now + 1 + self.rng.below(self.max_delay),
+                    env: p.env.clone(),
+                    data: p.data.clone(),
+                });
+            }
+            let to = p.env.to;
+            let first = match &p.env.msg {
+                Msg::Append { prev_index, .. } => prev_index + 1,
+                _ => 0,
+            };
+            let step = {
+                let Some(raft) = self.nodes.get_mut(&to).and_then(|r| r.raft.as_mut()) else {
+                    continue;
+                };
+                raft.step(p.env)
+                    .expect("a correct leader never rewrites a committed entry")
+            };
+            self.drive(to, step, &p.data, first);
+        }
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            if let Some(raft) = self.nodes.get_mut(&id).and_then(|r| r.raft.as_mut()) {
+                raft.tick();
+            } else {
+                continue;
+            }
+            self.drive(id, Step::None, &[], 0);
+            self.leader_work(id);
+        }
+        self.check_logs();
+    }
+
+    /// A leader proposes now and then; its own fsync lags.
+    fn leader_work(&mut self, id: NodeId) {
+        let propose = self.rng.chance(300) && self.proposing;
+        let n = 1 + self.rng.below(3);
+        let fsync = self.rng.chance(500);
+        let Some(rep) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let Some(raft) = rep.raft.as_mut() else {
+            return;
+        };
+        if raft.role() != Role::Leader {
+            return;
+        }
+        if propose && let Ok(first) = raft.propose(n) {
+            if let Some(p) = raft.take_persistent() {
+                rep.saved = p;
+            }
+            assert_eq!(rep.log.len() as u64 + 1, first);
+            for _ in 0..n {
+                rep.log.push((raft.term(), self.next_payload));
+                self.next_payload += 1;
+            }
+        }
+        if fsync {
+            rep.durable = rep.log.len() as u64;
+            raft.local_persisted(rep.durable);
+        }
+        self.drive(id, Step::None, &[], 0);
+    }
+
+    fn crash(&mut self, id: NodeId) {
+        if let Some(rep) = self.nodes.get_mut(&id) {
+            rep.raft = None;
+            rep.log.truncate(rep.durable as usize);
+        }
+    }
+
+    fn restart(&mut self, id: NodeId) {
+        if let Some(rep) = self.nodes.get_mut(&id)
+            && rep.raft.is_none()
+        {
+            rep.seed = rep.seed.wrapping_add(1);
+            let last = rep.log.len() as u64;
+            rep.raft = Some(Raft::new(cfg(id, rep.seed), rep.saved.clone(), last, 0));
+            rep.durable = last;
+        }
+    }
+
+    fn faults(&mut self) {
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        let pick = ids[self.rng.below(ids.len() as u64) as usize];
+        let r = self.rng.below(1000);
+        let (c, k) = (self.crash_per_mille, self.cut_per_mille);
+        if r < c {
+            self.crash(pick);
+        } else if r < 3 * c {
+            self.restart(pick);
+        } else if r < 3 * c + k / 2 {
+            let other = ids[self.rng.below(ids.len() as u64) as usize];
+            if other != pick {
+                // One way only now and then: asymmetric links.
+                self.cut.insert((pick, other));
+                if self.rng.chance(700) {
+                    self.cut.insert((other, pick));
+                }
+            }
+        } else if r < 3 * c + k {
+            // Isolate one node, both ways.
+            for &o in &ids {
+                if o != pick {
+                    self.cut.insert((pick, o));
+                    self.cut.insert((o, pick));
+                }
+            }
+        } else if r < 3 * c + 3 * k {
+            self.cut.clear();
+        }
+    }
+
+    fn heal(&mut self) {
+        self.cut.clear();
+        self.drop_per_mille = 0;
+        // Liveness needs messages much faster than election timeouts.
+        self.max_delay = 1;
+        self.proposing = false;
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            self.restart(id);
+        }
+    }
+
+    fn leader(&self) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|(_, r)| r.raft.as_ref().is_some_and(|x| x.role() == Role::Leader))
+            .map(|(id, _)| *id)
+    }
+
+    /// After healing, a leader appears and every replica commits all of it.
+    fn converge(&mut self, seed: u64) {
+        self.heal();
+        for _ in 0..2000 {
+            self.step();
+            if let Some(l) = self.leader() {
+                let rl = &self.nodes[&l];
+                let raft = rl.raft.as_ref().expect("leader is up");
+                let target = raft.last_index();
+                if raft.commit() == target
+                    && self
+                        .nodes
+                        .values()
+                        .all(|r| r.raft.as_ref().is_some_and(|x| x.commit() == target))
+                {
+                    return;
+                }
+            }
+        }
+        for (id, r) in &self.nodes {
+            let x = r.raft.as_ref().expect("up");
+            eprintln!(
+                "{id}: {:?} term {} last {} commit {} leader {:?} persisted {} durable {} peers {:?}",
+                x.role(),
+                x.term(),
+                x.last_index(),
+                x.commit(),
+                x.leader(),
+                x.persisted,
+                r.durable,
+                x.peers()
+            );
+        }
+        panic!("seed {seed}: no convergence after healing");
+    }
+}
+
+fn seeds() -> Vec<u64> {
+    match std::env::var("KRONIK_RAFT_SEED") {
+        Ok(s) => vec![s.parse().expect("KRONIK_RAFT_SEED is a number")],
+        Err(_) => (1..=486).collect(),
+    }
+}
+
+#[test]
+fn three_replicas_stay_safe_under_faults_and_converge() {
+    for seed in seeds() {
+        let mut sim = Sim::new(seed, &[1, 2, 3]);
+        for _ in 0..1500 {
+            sim.faults();
+            sim.step();
+        }
+        sim.converge(seed);
+        assert!(!sim.committed.is_empty(), "seed {seed}: nothing committed");
+    }
+}
+
+#[test]
+fn five_replicas_stay_safe_under_faults_and_converge() {
+    for seed in seeds().into_iter().take(243) {
+        let mut sim = Sim::new(seed, &[1, 2, 3, 4, 5]);
+        for _ in 0..1500 {
+            sim.faults();
+            sim.step();
+        }
+        sim.converge(seed);
+    }
+}
+
+#[test]
+fn a_single_voter_leads_and_commits_alone() {
+    let mut sim = Sim::new(7, &[1]);
+    for _ in 0..50 {
+        sim.step();
+    }
+    sim.proposing = false;
+    for _ in 0..20 {
+        sim.step();
+    }
+    let r = sim.nodes[&1].raft.as_ref().expect("up");
+    assert_eq!(r.role(), Role::Leader);
+    assert_eq!(r.commit(), r.last_index());
+}
+
+#[test]
+fn an_isolated_follower_does_not_disrupt_the_leader() {
+    let mut sim = Sim::new(11, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    for _ in 0..100 {
+        sim.step();
+    }
+    let leader = sim.leader().expect("a leader");
+    let term = sim.nodes[&leader].raft.as_ref().expect("up").term();
+    let other = *sim
+        .nodes
+        .keys()
+        .find(|id| **id != leader)
+        .expect("a follower");
+    for &o in &[1, 2, 3] {
+        if o != other {
+            sim.cut.insert((other, o));
+            sim.cut.insert((o, other));
+        }
+    }
+    for _ in 0..300 {
+        sim.step();
+    }
+    sim.cut.clear();
+    for _ in 0..100 {
+        sim.step();
+    }
+    // Pre-vote kept the isolated node from raising the term.
+    let r = sim.nodes[&leader].raft.as_ref().expect("up");
+    assert_eq!(r.role(), Role::Leader);
+    assert_eq!(r.term(), term);
+}
+
+#[test]
+fn a_leader_that_loses_its_majority_steps_down() {
+    let mut sim = Sim::new(13, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    for _ in 0..100 {
+        sim.step();
+    }
+    let leader = sim.leader().expect("a leader");
+    for &o in &[1, 2, 3] {
+        if o != leader {
+            sim.cut.insert((leader, o));
+            sim.cut.insert((o, leader));
+        }
+    }
+    for _ in 0..60 {
+        sim.step();
+    }
+    assert_ne!(
+        sim.nodes[&leader].raft.as_ref().expect("up").role(),
+        Role::Leader,
+        "check-quorum must depose a minority leader"
+    );
+}
+
+#[test]
+fn leadership_transfers_to_a_caught_up_follower() {
+    let mut sim = Sim::new(17, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    for _ in 0..100 {
+        sim.step();
+    }
+    let leader = sim.leader().expect("a leader");
+    let target = *sim
+        .nodes
+        .keys()
+        .find(|id| **id != leader)
+        .expect("a follower");
+    sim.nodes
+        .get_mut(&leader)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up")
+        .transfer_leadership(target)
+        .expect("transfer starts");
+    sim.drive(leader, Step::None, &[], 0);
+    for _ in 0..60 {
+        sim.step();
+    }
+    assert_eq!(sim.leader(), Some(target));
+}
+
+#[test]
+fn membership_changes_one_voter_at_a_time() {
+    let mut sim = Sim::new(19, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    sim.proposing = false;
+    // Node 4 starts empty and without a configuration: it never campaigns
+    // until a configuration that names it reaches it.
+    sim.nodes.insert(
+        4,
+        Replica {
+            raft: Some(Raft::new(cfg(4, 19), Persistent::default(), 0, 0)),
+            seed: 19,
+            saved: Persistent::default(),
+            log: Vec::new(),
+            durable: 0,
+            commit_seen: 0,
+        },
+    );
+    for _ in 0..100 {
+        sim.step();
+    }
+    let leader = sim.leader().expect("a leader");
+    let add: BTreeSet<NodeId> = [1, 2, 3, 4].into();
+    let raft = sim
+        .nodes
+        .get_mut(&leader)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up");
+    let two = Membership::voters([1, 2, 4, 5]);
+    assert_eq!(raft.propose_config(two), Err(RaftError::ConfigTooLarge));
+    raft.propose_config(Membership::voters(add.clone()))
+        .expect("add 4");
+    let at = raft.last_index();
+    let term = sim.nodes[&leader].raft.as_ref().expect("up").term();
+    sim.nodes
+        .get_mut(&leader)
+        .expect("leader")
+        .log
+        .push((term, 0));
+    sim.drive(leader, Step::None, &[], 0);
+    for _ in 0..200 {
+        sim.step();
+    }
+    for r in sim.nodes.values() {
+        let raft = r.raft.as_ref().expect("up");
+        assert_eq!(raft.voters(), add);
+        assert!(raft.commit() >= at);
+    }
+    // Remove the leader itself: it steps down once that commits.
+    let leader = sim.leader().expect("a leader");
+    let without: BTreeSet<NodeId> = add.iter().copied().filter(|id| *id != leader).collect();
+    let raft = sim
+        .nodes
+        .get_mut(&leader)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up");
+    raft.propose_config(Membership::voters(without.clone()))
+        .expect("remove the leader");
+    let term = raft.term();
+    sim.nodes
+        .get_mut(&leader)
+        .expect("leader")
+        .log
+        .push((term, 0));
+    sim.drive(leader, Step::None, &[], 0);
+    for _ in 0..300 {
+        sim.step();
+    }
+    let now = sim.leader().expect("a new leader");
+    assert_ne!(now, leader);
+    assert_eq!(sim.nodes[&now].raft.as_ref().expect("up").voters(), without);
+}
+
+#[test]
+fn history_before_the_cluster_has_term_zero_and_replicates() {
+    // A node with five entries of a single-node log becomes a group of one,
+    // then of two.
+    let mut saved = Persistent {
+        configs: vec![(0, Membership::voters([1]))],
+        ..Persistent::default()
+    };
+    saved.runs.clear();
+    let mut sim = Sim::new(23, &[1]);
+    sim.drop_per_mille = 0;
+    sim.proposing = false;
+    {
+        let rep = sim.nodes.get_mut(&1).expect("node 1");
+        rep.log = (1..=5).map(|p| (0, 1000 + p)).collect();
+        rep.durable = 5;
+        rep.saved = saved.clone();
+        rep.raft = Some(Raft::new(cfg(1, 23), saved, 5, 5));
+    }
+    sim.nodes.insert(
+        2,
+        Replica {
+            raft: Some(Raft::new(cfg(2, 23), Persistent::default(), 0, 0)),
+            seed: 23,
+            saved: Persistent::default(),
+            log: Vec::new(),
+            durable: 0,
+            commit_seen: 0,
+        },
+    );
+    for _ in 0..50 {
+        sim.step();
+    }
+    let raft = sim
+        .nodes
+        .get_mut(&1)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up");
+    assert_eq!(raft.role(), Role::Leader);
+    assert_eq!(raft.term_at(5), Some(0));
+    assert_eq!(raft.term_at(6), Some(raft.term()));
+    raft.propose_config(Membership::voters([1, 2]))
+        .expect("add 2");
+    let term = raft.term();
+    sim.nodes.get_mut(&1).expect("node 1").log.push((term, 0));
+    sim.drive(1, Step::None, &[], 0);
+    for _ in 0..200 {
+        sim.step();
+    }
+    let a = &sim.nodes[&1].log;
+    let b = &sim.nodes[&2].log;
+    assert_eq!(a, b);
+    assert_eq!(
+        b[..5],
+        (1..=5).map(|p| (0, 1000 + p)).collect::<Vec<_>>()[..]
+    );
+}
+
+#[test]
+fn a_learner_catches_up_without_counting_and_is_promoted() {
+    let mut sim = Sim::new(29, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    sim.proposing = false;
+    let empty = |id| Replica {
+        raft: Some(Raft::new(cfg(id, 29), Persistent::default(), 0, 0)),
+        seed: 29,
+        saved: Persistent::default(),
+        log: Vec::new(),
+        durable: 0,
+        commit_seen: 0,
+    };
+    sim.nodes.insert(4, empty(4));
+    for _ in 0..100 {
+        sim.step();
+    }
+    let leader = sim.leader().expect("a leader");
+    let with_learner = Membership {
+        voters: [1, 2, 3].into(),
+        learners: [4].into(),
+    };
+    let raft = sim
+        .nodes
+        .get_mut(&leader)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up");
+    let both = Membership {
+        voters: [1, 2, 3].into(),
+        learners: [3].into(),
+    };
+    assert_eq!(raft.propose_config(both), Err(RaftError::ConfigTooLarge));
+    raft.propose_config(with_learner.clone())
+        .expect("add learner 4");
+    let term = raft.term();
+    sim.nodes
+        .get_mut(&leader)
+        .expect("leader")
+        .log
+        .push((term, 0));
+    sim.drive(leader, Step::None, &[], 0);
+    // The learner is down: the voters still commit without it.
+    sim.crash(4);
+    sim.proposing = true;
+    for _ in 0..100 {
+        sim.step();
+    }
+    sim.proposing = false;
+    let raft = sim.nodes[&leader].raft.as_ref().expect("up");
+    assert!(raft.commit() > 0 && raft.membership() == with_learner);
+    // It catches up when it comes back, and never campaigns as a learner.
+    sim.restart(4);
+    for _ in 0..200 {
+        sim.step();
+    }
+    let commit = sim.nodes[&leader].raft.as_ref().expect("up").commit();
+    let l = sim.nodes[&4].raft.as_ref().expect("up");
+    assert_eq!(l.commit(), commit);
+    assert_eq!(l.role(), Role::Follower);
+    // Promotion is a one-voter change.
+    let leader = sim.leader().expect("a leader");
+    let raft = sim
+        .nodes
+        .get_mut(&leader)
+        .and_then(|r| r.raft.as_mut())
+        .expect("up");
+    raft.propose_config(Membership::voters([1, 2, 3, 4]))
+        .expect("promote 4");
+    let term = raft.term();
+    sim.nodes
+        .get_mut(&leader)
+        .expect("leader")
+        .log
+        .push((term, 0));
+    sim.drive(leader, Step::None, &[], 0);
+    for _ in 0..100 {
+        sim.step();
+    }
+    for r in sim.nodes.values() {
+        assert_eq!(r.raft.as_ref().expect("up").voters(), [1, 2, 3, 4].into());
+    }
+}

@@ -1,0 +1,250 @@
+# M16 replicated log and membership
+
+Status: design for M16; phase A (shard 0, §1–§7) and the shards (§8) are built. It builds on [m1-core](m1-core.md),
+[m2-effects](m2-effects.md) and [m6-storage](m6-storage.md), and on the
+build brief's M16 section. The decisions, with their alternatives, are
+[ADR 0168](../adr/0168-raft-of-our-own-on-kroniks-log.md) (the Raft
+implementation and the log as its log) and
+[ADR 0169](../adr/0169-a-leader-runs-the-whole-node.md) (what a leader
+runs, how a follower serves, and the order the brief's M16 is built in) and
+[ADR 0170](../adr/0170-a-follower-fetches-what-its-entries-need.md) (code,
+keys and secrets a follower fetches before it writes) and
+[ADR 0171](../adr/0171-shards-a-node-per-led-shard.md) (shards, the
+messages between them and the configuration barrier).
+
+How this design upholds the invariants it touches:
+
+| Invariant | How |
+| --- | --- |
+| I4 | The log stays the truth. A replica's `state.db` is derived from its own copy of the log, which holds the same entries at the same LSNs. |
+| I14 | `TurnBegin` resolves only when a majority has fsynced it, so an effect never runs before a new leader could re-run its turn. |
+| I15 | Logical time's high-water mark is in the log; a new leader starts from it, whatever its clock says. |
+| I16 | The segment format is unchanged. Four record kinds are added (50–53): `OutboxDelivered` (53) is written by a node of a cluster of several shards; a single-node log never holds any of them. |
+
+## 1. Groups
+
+A cluster runs Raft groups. Each has a log in Kronik's segment format, and
+its leader is the only replica that appends.
+
+- **Shard groups**: shard 0 is the log a single node has always had
+  (`<data>/branches/main/log`), so a v0.1 node is shard 0 and its turn ids
+  stay valid. Shards above 0 are §8.
+- **The cluster's own records**: the members, their addresses and labels
+  (`ClusterMeta`) and the configurations (`ClusterConfig`). In phase A they
+  are entries of shard 0's log, whose leader is the one member that changes
+  anything (ADR 0169). A metadata group of its own comes with shards above
+  0, when no shard's leader speaks for the whole cluster. A member keeps
+  the members it has read from the log in `<data>/cluster/members`, with
+  the LSN it covers.
+
+Every member is a voter or a learner of every group, so a group has at most
+as many replicas as the cluster has members; three members give the
+brief's three replicas.
+
+## 2. Raft
+
+The core is `kronik-cluster::raft`: a pure state machine without I/O, clock
+or entry bytes (ADR 0168). Pre-vote, check-quorum, leases on votes,
+leadership transfer, learners and single-voter membership changes. A
+replica persists its group's state file (`<data>/cluster/shard-0.state`:
+term, vote, the runs of equal terms, the configurations, the compaction
+base; checksummed), written to a temporary file, fsynced and renamed.
+
+Entries are Kronik records. Their terms are not in the envelope: a leader's
+first entry of its term is a `ClusterTerm` record, the core keeps the runs
+of equal terms, and `raft.state` persists them before the entries they
+describe, and a replica rebuilds them from the log when the file is
+older. Entries a node wrote before it became a cluster have term 0.
+
+`ClusterConfig` records carry the voters and learners of a group. A
+configuration takes effect when a replica appends it.
+
+## 3. Commit
+
+"Commit means that a majority has fsynced" (brief, M16). A leader's log
+writer reserves each batch with the core before it writes, reports its
+fsync, and acknowledges an append and hands it to the applier only at the
+commit index. `TurnBegin`, `EffectResult` and turn records are such appends,
+so every gate the single node has (an effect after its `TurnBegin`, a
+response after its turn record) now waits for a majority. A leader that
+loses its leadership fails everything it holds and stops its writer, like
+after a failed fsync.
+
+A follower writes the leader's envelopes byte for byte at the same LSNs
+(`kronik_log::Replica`), and cuts a suffix that never committed when a new
+leader's log disagrees. It never cuts a committed entry: that is
+`STORAGE_CORRUPT`.
+
+## 4. What a leader runs
+
+The leader of shard 0 runs the node: the scheduler, the gateway, the API and
+everything else a single node runs, on its copy of the log (ADR 0169).
+Before it starts, it writes its `ClusterTerm` and waits until it commits,
+which commits everything before it; then `Node::start` replays the log as at
+any start and re-runs every turn that has a `TurnBegin` and no turn record.
+A new leader therefore resumes turns in progress from the replicated
+`TurnBegin`, with the effect results that were replicated with it.
+
+A leader that loses its leadership exits, and its service manager starts it
+again as a follower: the crash path is the one path a node already takes
+after any failure, and it is tested by the 1,000 `kill -9` cycles.
+
+## 5. What a follower runs
+
+A follower runs no node. It replicates shard 0 and serves its gateway's
+address, which forwards each request to the leader's gateway and answers
+`NOT_LEADER` when no leader is known or the leader cannot be reached. The
+API socket and the API's listener are the leader's alone;
+`kronik cluster status` works on every member over the cluster port.
+
+Some of what the log's entries need lives outside the log, so a follower
+fetches it from the leader that sent the entries before it writes them
+(ADR 0170). An entry is then never on a majority of logs without what a
+new leader needs to run it:
+
+- the code of a `Deployment` (`code/<hash>.wasm`, checked against its
+  hash);
+- the privacy keystore, up to the revision the leader stamps on every
+  append (the keystore is outside the log so that erasure can destroy keys,
+  I7); a follower installs the leader's backup as `kronik restore` does,
+  which also carries erasures;
+- the secret store after a `SecretVersion` or `SecretLink`, whose values are
+  encrypted under the master key every member shares.
+
+A follower's `state.db` is not kept current: a new leader replays the log
+from its last snapshot as any start does.
+
+## 6. Membership
+
+- `kronik cluster init` makes a data directory, new or a single node's, the
+  first member: a cluster id, member id 1, a cluster CA, the member's
+  certificate, the token key, and a one-voter configuration for shard 0.
+- `kronik cluster token` prints a join token: the cluster id, the issuing
+  member's address, an expiry and the CA's SHA-256, with a keyed BLAKE3
+  hash under the token key.
+- `kronik cluster join <token>` dials the address in the token, checks the
+  member's certificate against the token's CA hash, and presents the token.
+  A follower answers with the leader's address. The leader gives the joiner
+  the next member id, signs its certificate, records it (`ClusterMeta`),
+  adds it as a learner and sends it the CA, the token key and the master
+  key (only a `[keys] source = "file"` master key can be sent). When a
+  learner has caught up, the leader promotes it to voter, one at a time.
+- `kronik cluster status` prints what `GET /v1/cluster/status` answers.
+- `kronik cluster leave` (not built yet) will hand the member's leadership
+  to another, remove it from the configuration and mark it removed.
+
+## 7. Transport
+
+HTTP/2 over TLS 1.3 with mutual authentication, on `[cluster] listen`
+(default `0.0.0.0:7480`). Each member's certificate is signed by the
+cluster CA and carries its member id as the serial number; a peer is the
+member its certificate names, whatever its messages say. Only `POST /join`
+is served without a client certificate, and it needs a valid token. Raft
+messages travel in batches (`POST /raft`), one connection per pair of
+members. The other member paths are `/status`, `/code/<hash>`, `/keystore`
+and `/secrets` (§5).
+
+## 8. Shards
+
+ADR 0171 records the decisions; this is how they run.
+
+1. **Shard map.** `kronik cluster init --shards N` fixes N for the cluster's
+   life and writes it to shard 0's log (`ClusterShards`). An actor's shard is
+   the first 8 bytes of BLAKE3(`kind/key`), little endian, modulo N. The
+   actors a single node already had when it became the first member stay on
+   shard 0 with their state and history, listed in shard 0's log at init
+   (`ClusterPinned`). Shard 0's group is the metadata group: its log carries
+   the members, the map, the configuration and the barriers.
+2. **Groups.** Every member replicates every shard; shard `s > 0` keeps its
+   data in `<data>/shards/<s>/`, a data directory of its own, and its Raft
+   state in `<data>/cluster/shard-<s>.state`. Each group's leader keeps its
+   membership in step with the member book (§6), one change at a time. A
+   shard's preferred leader is the `s mod n`-th voter; a leader whose
+   preferred successor is active and caught up hands the shard over, at
+   most one move a second, so leaderships spread over members. Shard 0 is
+   never moved this way.
+3. **A node per led shard.** A supervisor per shard waits until the member
+   leads it with its log caught up, attaches the node's writer to the group
+   (as phase A does for shard 0) and starts a `kronik_sched::Node` on the
+   shard's directory (`start_shard`: no keystore, secret store, snapshots,
+   blobs or foreign actors). The nodes of a process share one Wasm engine,
+   code store and set of turn permits. A node runs on a scoped environment
+   (`kronik_cluster::scope`): when the member loses the shard, the group
+   stops, the scope drops every task the node started, fails its later file
+   operations and waits for the running ones, and the group opens again
+   from disk as a follower. The member's other shards keep running. Turn ids
+   of shards above 0 are `<branch>:<shard>:<lsn>`; shard 0's stay
+   `<branch>:<lsn>`.
+4. **Routing.** Shard 0's gateway matches the route and computes the
+   actor's shard; a request for another shard's actor goes to the local
+   node of that shard, or over the cluster port (`/gateway/<s>`) to the
+   member that leads it. Followers of shard 0 forward their gateway to its
+   leader (§5). WebSocket and SSE connections are served for shard 0's
+   actors only. The API is the leader of shard 0's: reads of another
+   shard's actor (state, history, timers) or turn go to that shard's leader
+   (`/api/<s>`), scrubbed of shard 0's secrets; other requests act through
+   shard 0's node, and `kronik send` reaches any actor (item 6).
+5. **Configuration epochs.** Configuration is written on shard 0, as on a
+   single node. The member book collects shard 0's committed configuration
+   records (`Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
+   `SimulatorConfig`). The leader of every other shard copies each record
+   it lacks into its own log, in order, under its turn gate's switch lock
+   (`Node::copy_config`), and reports the LSN of each epoch its log holds
+   to the leader of shard 0. Once every shard holds an epoch, that leader
+   writes `ClusterBarrier{epoch, source_lsn, lsns}` on shard 0. A node of a
+   cluster of several shards starts a turn only when its epoch is the
+   committed barrier's, so no turn anywhere starts with the new
+   configuration while another shard can still start one with the old.
+   Turns in progress finish under the epoch they began with, as during a
+   deploy on one node. A request that changes the configuration answers
+   once its barrier has committed (at most 10 s later, while a shard has no
+   leader), so the change is in force everywhere when the command returns.
+6. **Messages between shards.** A message to an actor on another shard
+   stays in the sender's mailbox. The sender's node keeps an ordered outbox
+   per destination shard and delivers batches (at most 256) to that shard's
+   leader (`/run/<s>`), which deduplicates on the message id (`deliveries`,
+   as within a node), takes the actor's messages in order and answers once
+   the turn that took each one has committed. The sender then writes
+   `OutboxDelivered`, which removes the rows. A crash on either side, a
+   lost answer or a leader change leaves the rows; they go again and are
+   answered as delivered. Messages carry the sender's logical time, and the
+   receiver's turn does not go below it (I15).
+7. **Calls between shards.** A `call` to an actor on another shard is an
+   RPC to that shard's leader, which runs the callee's turn, or answers the
+   recorded outcome of the call's message id. Unreachable or leaderless
+   shards are retried until the call's effect timeout.
+8. **Rate limits.** With several shards, a grant's `--rate` is paced by the
+   leader of shard 0 for the whole cluster (`/pace`). Its limiter starts
+   full in each term it leads; its sliding bound has a 250 ms margin, and a
+   member whose admission spent longer than that on the network asks again
+   instead of sending, so no window of the period holds more than N sends.
+9. **`kronik cluster leave`** marks the member removed on shard 0. The
+   member then hands over every shard it leads, and each shard's leader
+   takes it out of the group; the command returns once no shard has it.
+
+## 9. Not covered yet
+
+- Snapshot install: a member catches up from the leader's log, so a member
+  that joins, or comes back, after the leader's retention deleted segments
+  it needs cannot catch up. Followers run no retention, and shards above 0
+  run none at all (#1072).
+- Blobs and API tokens are each member's own: shard 0's node keeps blobs in
+  its member's `blobs/` and nothing copies them, the nodes of shards above
+  0 have no blob store, and `keys/tokens.db` is not replicated, so after a
+  failover the new leader lacks both (#1073).
+- With more than one shard, refused with `NOT_IMPLEMENTED`: secrets
+  (#1069), privacy mode and erasure (#1070), and `rollback --by-replay`
+  (#1071).
+- With more than one shard: the API's lists (actors, dead letters, events)
+  are shard 0's (#1074); WebSocket and SSE connections reach shard 0's
+  actors only, and foreign actors run on shard 0 only (#1075); `kronik
+  propose` replays shard 0's history only (#1076, M18).
+- Placement: every member holds every shard. A cluster of many members
+  would place each shard on a few of them (M17).
+- During a partition, a gateway request got no answer within its client's
+  10 s timeout; the client retried it at another member with the same
+  `Idempotency-Key` (#1077).
+- Members under the nonroot daemon (M21) have not been tried (#1078).
+- The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`) and the
+  shards' nodes with their outboxes and barrier (`tests/shards.rs`)
+  separately; the whole member runtime is tested on real machines.

@@ -110,6 +110,29 @@ impl std::ops::Deref for AuthorizedRequest {
     }
 }
 
+/// Reads of the actors and turns of a cluster's other shards (M16): the API
+/// runs on the leader of shard 0, and `GET /v1/actors/{kind}/{key}[/…]` and
+/// `GET /v1/turns/{id}` for another shard go to the node that leads it,
+/// which answers with [`Api::read_shard`].
+pub trait ApiShards: Send + Sync + 'static {
+    /// The shard of `actor` when it is not this node's.
+    fn remote(&self, actor: &ActorRef) -> Option<u32>;
+    /// `GET path?query`, answered by `shard`'s node with or without the
+    /// caller's PII scope, its output scrubbed of `secrets`: shard 0's, the
+    /// cluster's only secret store.
+    fn read(
+        &self,
+        shard: u32,
+        path: String,
+        query: String,
+        pii: bool,
+        secrets: SecretInventory,
+    ) -> kronik_core::env::BoxFuture<'static, ApiResponse>;
+}
+
+/// Secret names and values, to scrub output of.
+pub type SecretInventory = Vec<(String, Arc<zeroize::Zeroizing<Vec<u8>>>)>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiResponse {
     pub status: u16,
@@ -118,7 +141,16 @@ pub struct ApiResponse {
     pub body: Vec<u8>,
 }
 
+/// A cluster member's `GET /v1/cluster/status` report.
+pub type ClusterStatus = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
 pub struct Api {
+    /// The cluster member this node belongs to, if any (M16).
+    cluster: Option<ClusterStatus>,
+    shards: Option<Arc<dyn ApiShards>>,
+    /// The secrets to scrub output of, when the node has no secret store of
+    /// its own (a shard above 0's, M16).
+    inventory: Option<SecretInventory>,
     node: Arc<Node>,
     http_listen: Option<String>,
     /// `[gateway] preview_domain` (M11).
@@ -456,12 +488,14 @@ fn blob_references(t: &pb::TurnRecord) -> Vec<BlobReference> {
 }
 
 fn turn_summary(branch: &str, lsn: u64, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
+    turn_summary_at(&TurnId::new(branch, lsn), t, pii)
+}
+
+/// [`turn_summary`] of a turn on any shard.
+fn turn_summary_at(id: &TurnId, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
+    let lsn = id.lsn;
     TurnSummary {
-        turn_id: TurnId {
-            branch: branch.into(),
-            lsn,
-        }
-        .to_string(),
+        turn_id: id.to_string(),
         lsn,
         logical_time_ms: t.logical_time_ms,
         code_hash: short_hash(&t.code_hash),
@@ -844,6 +878,12 @@ fn connection_ops_json(t: &pb::TurnRecord) -> Vec<serde_json::Value> {
 
 /// The full turn record as JSON.
 fn turn_json(branch: &str, lsn: u64, t: &pb::TurnRecord) -> TurnJson {
+    turn_json_at(&TurnId::new(branch, lsn), t)
+}
+
+/// [`turn_json`] of a turn on any shard.
+fn turn_json_at(id: &TurnId, t: &pb::TurnRecord) -> TurnJson {
+    let lsn = id.lsn;
     use pb::input::Kind;
     let input = match t.input.as_ref().and_then(|i| i.kind.as_ref()) {
         Some(Kind::Http(h)) => {
@@ -894,7 +934,7 @@ fn turn_json(branch: &str, lsn: u64, t: &pb::TurnRecord) -> TurnJson {
     };
     let key = t.causal_key.as_ref();
     TurnJson(serde_json::json!({
-        "turn_id": TurnId { branch: branch.into(), lsn }.to_string(),
+        "turn_id": id.to_string(),
         "lsn": lsn,
         "actor": actor_json(t.actor.as_ref()),
         "code_hash": short_hash(&t.code_hash),
@@ -963,7 +1003,61 @@ impl Api {
             exports: Vec::new(),
             browser: None,
             integrity_log: m6::IntegrityLog::new(),
+            cluster: None,
+            shards: None,
+            inventory: None,
         }
+    }
+
+    /// Sends the reads of other shards' actors and turns to `shards` (M16).
+    pub fn with_shards(mut self, shards: Arc<dyn ApiShards>) -> Api {
+        self.shards = Some(shards);
+        self
+    }
+
+    /// A read shard 0's API sent to `node`, a shard above 0's
+    /// ([`ApiShards::read`]), already authorized there: an actor's state,
+    /// history or timers, or a turn, scrubbed of `secrets`.
+    pub async fn read_shard(
+        node: Arc<Node>,
+        path: &str,
+        query: &str,
+        pii: bool,
+        secrets: SecretInventory,
+    ) -> ApiResponse {
+        let mut api = Api::new(node);
+        api.inventory = Some(secrets);
+        api.shard_read(path, query, pii).await
+    }
+
+    async fn shard_read(&self, path: &str, query: &str, pii: bool) -> ApiResponse {
+        let result = async {
+            let segs: Vec<String> = path
+                .split('/')
+                .skip(1)
+                .map(|s| decode_path(s).ok_or_else(|| bad(format!("invalid path segment {s:?}"))))
+                .collect::<Result<_>>()?;
+            let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            let q = Query::parse(query)?;
+            match segs.as_slice() {
+                ["v1", "actors", kind, key] => self.inspect(kind, key, pii),
+                ["v1", "actors", kind, key, "history"] => self.history(kind, key, &q, pii).await,
+                ["v1", "actors", kind, key, "timers"] => self.timers(kind, key),
+                ["v1", "turns", id] => self.main_turn(id, pii).await,
+                _ => Err(ApiError::new(
+                    ErrorCode::NotImplemented,
+                    format!("{path} is not served for an actor of another shard in this version"),
+                )),
+            }
+        }
+        .await;
+        Self::answer(result)
+    }
+
+    /// Answers `GET /v1/cluster/status` with `status`'s report (M16).
+    pub fn with_cluster(mut self, status: ClusterStatus) -> Api {
+        self.cluster = Some(status);
+        self
     }
 
     pub fn with_fleet(mut self, fleet: Arc<Fleet>) -> Self {
@@ -1244,7 +1338,10 @@ impl Api {
     }
 
     fn ok_scrubbed<T: ScrubbedOutput>(&self, mut value: T) -> Result<ApiResponse> {
-        let values = self.node.secret_values()?;
+        let values = match &self.inventory {
+            Some(values) => values.clone(),
+            None => self.node.secret_values()?,
+        };
         let patterns = kronik_sched::effects::secret_patterns(&values);
         value.scrub_free(&patterns)?;
         ok(&value)
@@ -1393,7 +1490,13 @@ impl Api {
                 )
                 .await
         } else {
-            Box::pin(self.route(&request, &request.caller)).await
+            let response = Box::pin(self.route(&request, &request.caller)).await;
+            // A configuration change answers once every shard has its epoch
+            // (M16); on one node this returns at once.
+            if response.is_ok() {
+                self.node.settle_epoch().await;
+            }
+            response
         }
     }
     fn answer(result: Result<ApiResponse>) -> ApiResponse {
@@ -1416,11 +1519,34 @@ impl Api {
             .collect::<Result<_>>()?;
         let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
         caller.require(auth::required_scope(&req.method, &segs))?;
+        if let Some(shards) = &self.shards
+            && req.method == "GET"
+        {
+            let remote = match segs.as_slice() {
+                ["v1", "actors", kind, key, ..] => Self::actor_ref(kind, key)
+                    .ok()
+                    .and_then(|a| shards.remote(&a)),
+                ["v1", "turns", id] => TurnId::parse(id)
+                    .map(|t| t.shard)
+                    .filter(|s| *s != self.node.shard()),
+                _ => None,
+            };
+            if let Some(shard) = remote {
+                let pii = caller.has(auth::Scope::PiiRead);
+                let secrets = self.node.secret_values()?;
+                return Ok(shards
+                    .read(shard, req.path.clone(), req.query.clone(), pii, secrets)
+                    .await);
+            }
+        }
         let q = Query::parse(&req.query)?;
         match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["v1", "health"]) => self.health(),
             ("GET", ["v1", "openapi.json"]) => self.openapi(),
-            ("GET", ["v1", "cluster", "status"]) => ok(&serde_json::json!({"member": false})),
+            ("GET", ["v1", "cluster", "status"]) => match &self.cluster {
+                Some(status) => ok(&status()),
+                None => ok(&serde_json::json!({"member": false})),
+            },
             ("GET", ["v1", "auth", "config"]) => self.auth_config_status(req),
             ("PUT", ["v1", "auth", "config"]) => self.auth_config_change(req).await,
             ("GET", ["v1", "events"]) => self.event_page(req, &q).await,
@@ -1662,11 +1788,7 @@ impl Api {
             key: a.key.clone(),
             schema_version: a.schema_version,
             turns: a.turns,
-            last_turn_id: TurnId {
-                branch: self.node.branch().into(),
-                lsn: a.last_lsn,
-            }
-            .to_string(),
+            last_turn_id: self.node.turn_id(a.last_lsn).to_string(),
             sql: a.sql,
         }
     }
@@ -1825,9 +1947,9 @@ impl Api {
                     if let Some(i) = u.input.as_mut() {
                         redact::redact_input(i, self.node.sealer(), true);
                     }
-                    turn_summary(self.node.branch(), c.lsn, &u, pii)
+                    turn_summary_at(&self.node.turn_id(c.lsn), &u, pii)
                 } else {
-                    turn_summary(self.node.branch(), c.lsn, t, pii)
+                    turn_summary_at(&self.node.turn_id(c.lsn), t, pii)
                 };
                 if !pii {
                     s.writes.iter_mut().for_each(|w| w.subject = None);
@@ -2377,13 +2499,7 @@ impl Api {
     fn orphans(&self, q: &Query) -> Result<ApiResponse> {
         let all = matches!(q.get("all"), Some("true" | "1"));
         let branch = self.node.branch().to_owned();
-        let id = |lsn| {
-            TurnId {
-                branch: branch.clone(),
-                lsn,
-            }
-            .to_string()
-        };
+        let id = |lsn| TurnId::on(branch.clone(), self.node.shard(), lsn).to_string();
         let db = self.node.store().db();
         let rows = db.orphans(all).map_err(internal)?;
         let mut orphans = Vec::with_capacity(rows.len());
@@ -2458,6 +2574,12 @@ impl Api {
                 format!("branch {:?} is not served here", t.branch),
             ));
         }
+        if t.shard != self.node.shard() {
+            return Err(ApiError::new(
+                ErrorCode::TurnNotFound,
+                format!("{id} is a turn of shard {}, not served here", t.shard),
+            ));
+        }
         Ok(t.lsn)
     }
 
@@ -2484,6 +2606,11 @@ impl Api {
         if let Some(r) = self.fork_turn_json(id, caller).await? {
             return Ok(r);
         }
+        self.main_turn(id, pii).await
+    }
+
+    /// A turn of this node's log.
+    async fn main_turn(&self, id: &str, pii: bool) -> Result<ApiResponse> {
         let lsn = self.turn_id(id)?;
         let c = match self.node.read_record(lsn).await? {
             Some(c) => c,
@@ -2495,7 +2622,7 @@ impl Api {
                 let mut t = t.clone();
                 redact::redact_turn(&mut t, self.node.sealer(), pii);
                 redact_credentials(&mut t, pii);
-                let mut v = turn_json(self.node.branch(), c.lsn, &t);
+                let mut v = turn_json_at(&self.node.turn_id(c.lsn), &t);
                 accept_subprotocol(&mut v.0, &t, pii);
                 if hide {
                     hide_http_identity(&mut v);
@@ -2521,13 +2648,7 @@ impl Api {
             .dead_letters(after, q.limit()?)
             .map_err(internal)?;
         let branch = self.node.branch();
-        let id = |lsn| {
-            TurnId {
-                branch: branch.into(),
-                lsn,
-            }
-            .to_string()
-        };
+        let id = |lsn| TurnId::on(branch, self.node.shard(), lsn).to_string();
         self.ok_scrubbed(DeadLettersResponse {
             dead_letters: rows
                 .iter()
@@ -2664,10 +2785,7 @@ mod tests {
     #[test]
     fn a_reply_with_an_erased_subjects_tombstone_is_subject_erased() {
         let reply = |value| TurnResult {
-            turn_id: TurnId {
-                branch: "main".into(),
-                lsn: 5,
-            },
+            turn_id: TurnId::new("main", 5),
             outcome: pb::Outcome {
                 kind: pb::OutcomeKind::Committed as i32,
                 output: Some(pb::outcome::Output::Reply(pb::Message {
@@ -2707,10 +2825,7 @@ mod tests {
             key_version: 0,
         };
         let turn = |output| TurnResult {
-            turn_id: TurnId {
-                branch: "main".into(),
-                lsn: 7,
-            },
+            turn_id: TurnId::new("main", 7),
             outcome: pb::Outcome {
                 kind: pb::OutcomeKind::Committed as i32,
                 output: Some(output),

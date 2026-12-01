@@ -348,9 +348,8 @@ There is no frontend build/install or additional UI service. The embedded app
 uses the same published API, scopes, PII projection and policy as CLI and MCP.
 It shows actor history, turn details/causal trees, proposal response, effect and
 state differences, grounding per target, approvals, dead letters, deployments
-and cluster observations. A native node reports `member: false`; this release
-has no Member runtime, so that is the only answer the cluster status endpoint
-gives.
+and cluster observations. A native node reports `member: false`; the leader
+of a cluster (M16 phase A, [A cluster](#a-cluster)) reports its member's view.
 
 Register an OIDC **public authorization-code + S256 PKCE client**, with one
 exact redirect URI. The admin certificate must cover its hostname. Provision
@@ -1152,6 +1151,58 @@ everything else. `kronik doctor`'s `dns01_hook` check fails with
 `BAD_REQUEST` when the hook is missing or not executable, and checks the
 cached wildcard certificate's expiry like `tls` does for the main one
 (`CERTIFICATE_INVALID` when it has expired).
+
+## A cluster
+
+M16 (design: [m16-cluster](../design/m16-cluster.md)) replicates the node's
+log to two or more other members over Raft, split into shards (256 by
+default): actors are placed by a hash of `kind/key`, every member keeps a
+copy of every shard that a majority has fsynced before any turn is
+acknowledged, and the member that leads a shard runs its turns. The
+leaderships spread over the members, and another member takes a shard over
+within a few seconds when its leader fails. Messages between actors of
+different shards arrive once, and a grant's `--rate` holds for the whole
+cluster. A cluster of more than one shard refuses secrets, privacy mode,
+erasure and state rebases (`NOT_IMPLEMENTED`); `--shards 1` keeps one
+replicated log with all of them, for durability and failover without more
+throughput.
+
+Each member needs:
+
+- the same `kronik.toml` apart from its addresses, with
+  `[keys] source = "file"` (a joiner receives the master key and writes it
+  to `master_key_file`) and the gateway listening on an address the others
+  can reach;
+- the cluster port (default 7480/tcp) open between the members, and not to
+  anyone else: it is mutually authenticated TLS 1.3, but only members need
+  it, and the gateway port between them as well (a follower of shard 0
+  forwards its gateway to the leader's);
+- a service manager that restarts the daemon (the systemd unit above does):
+  a leader that loses its leadership exits, and comes back as a follower.
+
+```sh
+# On the first member, with the daemon stopped. Its log and history stay,
+# and its actors stay on shard 0.
+kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480 --shards 256
+systemctl start kronik
+kronik cluster token --config /etc/kronik/kronik.toml > token   # a secret
+# On each other member, with an empty data directory and the daemon stopped:
+kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 "$(cat token)"
+systemctl start kronik
+kronik cluster status --config /etc/kronik/kronik.toml
+```
+
+Send gateway traffic to any member: a follower of shard 0 forwards it to
+that shard's leader, which hands each request to the member that leads its
+actor's shard. The API socket and `admin_listen` answer only on the leader
+of shard 0. A request that fails with `NOT_LEADER` during an election is
+safe to retry with the same `Idempotency-Key`.
+
+To take a member out, run `kronik cluster leave` on it while its daemon
+runs; it returns once every shard has removed the member, and then you stop
+the daemon. What a cluster does not do yet (blobs, snapshot install for a
+member that falls behind retention, the features refused above) is listed
+in the design's §9.
 
 ## kronik doctor
 

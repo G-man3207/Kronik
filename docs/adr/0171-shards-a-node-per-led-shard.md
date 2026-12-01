@@ -1,0 +1,108 @@
+# 0171. Shards: a node per led shard, outboxes and an epoch barrier
+
+- **Status:** Accepted (decided under the maintainers' delegation of the
+  cluster track, 2026-11-30)
+- **Date:** 2026-11-30
+
+## Context
+
+The build brief's M16 spreads actors over shards (256 by default, by a hash
+of `kind/key`), each a Raft group whose leader runs its turns. It also asks
+for messages between shards that arrive exactly once across a leader change,
+a deployment of several types that switches at one epoch on every shard,
+logical time that does not go back under clock skew, a `--rate` held for the
+whole cluster, and `kronik cluster leave`. Phase A (ADR 0169, 0170) made
+shard 0 a replicated log whose leader runs the whole node. The invariants
+of a node (the log is the truth, exactly-once turns, deterministic replay)
+must hold per shard and across them.
+
+## Decision
+
+1. **Shard map.** `kronik cluster init --shards N` (default 256, fixed for
+   the cluster's life) writes the count and the actors the node already has
+   (`ClusterShards`, `ClusterPinned`) to shard 0's log. An actor's shard is
+   the first 8 bytes of BLAKE3(`kind/key`), little endian, modulo N; a
+   pinned actor stays on shard 0 with its history. A node made before shards
+   has one shard and keeps everything it had.
+2. **Placement.** Every member replicates every shard. Shard `s > 0` keeps
+   its data in `<data>/shards/<s>/` and its Raft state in
+   `<data>/cluster/shard-<s>.state`. Its preferred leader is the `s mod n`-th
+   voter; a leader hands a shard to it once that member is caught up, at
+   most one move a second. Shard 0 does not move by preference: the member
+   that loses it restarts (ADR 0169).
+3. **A node per led shard.** The member that leads shard `s > 0` runs a
+   `kronik_sched::Node` on the shard's directory, with the group as its log
+   writer, sharing the process's Wasm engine, code store and turn permits.
+   It runs on a scoped environment: losing the shard stops the node as a
+   crash would (its tasks are dropped, later file operations fail, running
+   ones finish), and the group opens again from disk as a follower. The
+   other shards keep running. Turn ids of these shards are
+   `<branch>:<shard>:<lsn>`.
+4. **Messages.** A message to an actor of another shard stays in the
+   sender's mailbox until the receiving shard's leader answers that the turn
+   that took it has committed, or that it had (the receiver deduplicates on
+   the message id, as a node does for its own messages). The sender then
+   writes `OutboxDelivered`, which deletes the row. A sender that restarts,
+   or a new leader of the sender's shard, sends the rows again.
+   The message carries the sender's logical time, which the receiver's
+   turn does not go below.
+5. **Calls and root inputs** to another shard's actor go to its leader at
+   once and are retried there until the call's effect timeout; a call
+   already answered returns its recorded outcome.
+6. **Configuration.** Configuration is written on shard 0 as on a node.
+   The leader of every other shard copies each configuration record from
+   shard 0's committed log into its own, in order, under its turn gate's
+   switch lock, and reports the LSN to the leader of shard 0, which writes
+   `ClusterBarrier{epoch, lsns}` once every shard holds the epoch. A shard
+   starts a turn only when its configuration epoch is the barrier's: no
+   turn starts with a new epoch while another shard can still start one
+   with the old. Turns in progress finish, as during a deploy on one node.
+   The request that made the change answers once the barrier has
+   committed, at most 10 s later.
+7. **Rate limits.** With several shards, a grant's `--rate` is paced by the
+   leader of shard 0 for the whole cluster: a node asks it for each send.
+   Its limiter starts full in each term it leads, and the margin on its
+   sliding bound is 250 ms; a member whose admission took longer than that
+   on the network asks again instead of sending. A wait is cut at 5 s and
+   asked again, inside the cluster port's request timeout.
+8. **Leaving.** `kronik cluster leave` marks the member removed on shard 0;
+   it then hands over every shard it leads, and each shard's leader takes
+   it out of the group.
+9. **API.** The API is the leader of shard 0's. Reads of an actor of
+   another shard (its state, history and timers) and of a turn of another
+   shard go to that shard's leader, scrubbed of shard 0's secrets.
+10. **What a cluster of several shards refuses** with `NOT_IMPLEMENTED`
+    (a `--shards 1` cluster has all of it): secrets, privacy mode, erasure
+    and state rebases. Shards above 0 have no blobs, foreign actors,
+    snapshots or retention, and serve no WebSocket or SSE connections.
+    Each is an issue (#1069–#1078, listed in the design's §9).
+
+## Alternatives
+
+- **One Raft group with a leader per actor range.** Fewer groups, but a
+  leader change would move many actors at once and the log would no longer
+  be one shard's truth.
+- **Placing each shard on three members.** Less disk per member with many
+  members; kept for later, since three to five members replicate
+  everything anyway.
+- **A two-phase commit for messages between shards.** The outbox reuses the
+  node's own mailbox and dedup, needs no coordinator and survives the
+  crash of either side.
+- **A barrier that waits for every shard's turns in progress.** Stronger,
+  but a long turn on one shard would hold every shard's new turns.
+- **A token bucket per member, with the rate divided by the members.**
+  Simple, but a member that is idle wastes its share, and a change of
+  membership changes every share.
+
+## Consequences
+
+- The cluster tests in `kronik-sim` run three shards on simulated disks
+  with crashes, torn and lost writes, failing fsyncs, lost and duplicated
+  calls and ±30 s clock jumps (`tests/shards.rs`), next to the Raft tests
+  (`tests/cluster.rs`).
+- A shard's leadership change costs a node start: the replay from its last
+  applied LSN.
+- Every member holds every shard's data. Snapshot install and placement on
+  fewer members come with M18's work on catch-up.
+- Lists in the API (actors, dead letters, events) show shard 0's, and
+  `kronik propose` replays shard 0's history only.

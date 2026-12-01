@@ -1,0 +1,605 @@
+//! A node that runs one shard of a cluster (M16,
+//! docs/design/m16-cluster.md §8): inputs for actors of other shards leave
+//! through [`ClusterLink`], and the node runs the inputs other shards send
+//! it ([`Node::run_remote`]).
+//!
+//! A message to another shard keeps its mailbox row in the sender's store.
+//! The sender's outbox for that shard takes the messages in order, in
+//! batches, to the shard's leader, which deduplicates them on their message
+//! id and answers once each turn that took one has committed; the sender
+//! then writes `OutboxDelivered`, which removes the rows. A node that stops
+//! before that sends them again from its mailbox when it starts, and the
+//! receiver answers the ones it has as delivered: each runs once.
+
+use super::*;
+use kronik_core::env::BoxFuture;
+
+/// The most messages one delivery to a shard carries.
+const BATCH: usize = 256;
+
+/// What the node of a shard needs from its cluster member.
+pub trait ClusterLink: Send + Sync + 'static {
+    /// The cluster's number of shards.
+    fn shards(&self) -> u32;
+    /// The shard of `actor`.
+    fn shard_of(&self, actor: &ActorRef) -> u32;
+    /// The configuration epoch of the last barrier committed on shard 0:
+    /// every shard's log holds it (docs/design/m16-cluster.md §8). With
+    /// more than one shard, a node starts a turn only under this epoch.
+    fn barrier_epoch(&self) -> u64;
+    /// Runs `jobs` on the node that leads `shard`, in order; resolves with
+    /// their results once each one's turn has committed.
+    fn run(
+        &self,
+        shard: u32,
+        jobs: Vec<RemoteJob>,
+    ) -> BoxFuture<'static, Result<Vec<RemoteDone>, ApiError>>;
+    /// Waits until a send under `rate` for `key` (grant and target) may go
+    /// out, paced for the whole cluster by the leader of shard 0.
+    fn pace(&self, key: String, rate: kronik_effects::config::Rate) -> BoxFuture<'static, ()>;
+}
+
+/// [`NodeConfig::cluster`]: the member's link, and the code store and turn
+/// permits its nodes share.
+#[derive(Clone)]
+pub struct Cluster {
+    pub link: Arc<dyn ClusterLink>,
+    pub code: Arc<CodeStore>,
+    pub permits: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cluster")
+    }
+}
+
+/// An input for an actor of another shard.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RemoteJob {
+    #[prost(message, optional, tag = "1")]
+    pub to: Option<pb::ActorRef>,
+    #[prost(message, optional, tag = "2")]
+    pub input: Option<pb::Input>,
+    #[prost(message, optional, tag = "3")]
+    pub causal_key: Option<pb::CausalKey>,
+    /// The sender's logical time: the turn's is not lower (I15).
+    #[prost(uint64, tag = "4")]
+    pub parent_time: u64,
+    #[prost(string, optional, tag = "5")]
+    pub subject: Option<String>,
+}
+
+/// What became of a [`RemoteJob`].
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RemoteDone {
+    /// Empty when the job ran (or ran before); else why it did not.
+    #[prost(string, tag = "1")]
+    pub error_code: String,
+    #[prost(string, tag = "2")]
+    pub error_message: String,
+    /// The message was delivered before; there is no result.
+    #[prost(bool, tag = "3")]
+    pub delivered: bool,
+    #[prost(string, tag = "4")]
+    pub turn_id: String,
+    #[prost(message, optional, tag = "5")]
+    pub outcome: Option<pb::Outcome>,
+    /// A call's callee turn, for its caller's record.
+    #[prost(message, optional, tag = "6")]
+    pub source: Option<pb::ActorSource>,
+}
+
+impl RemoteDone {
+    fn failed(e: &ApiError) -> RemoteDone {
+        RemoteDone {
+            error_code: e.code.as_str().to_owned(),
+            error_message: e.message.clone(),
+            ..RemoteDone::default()
+        }
+    }
+
+    /// The job's error, if it failed.
+    pub fn error(&self) -> Option<ApiError> {
+        if self.error_code.is_empty() {
+            return None;
+        }
+        let code = ErrorCode::parse(&self.error_code).unwrap_or(ErrorCode::Internal);
+        Some(ApiError::new(code, self.error_message.clone()))
+    }
+
+    fn result(self) -> Result<TurnResult, ApiError> {
+        if let Some(e) = self.error() {
+            return Err(e);
+        }
+        let turn_id = TurnId::parse(&self.turn_id).ok_or_else(|| {
+            ApiError::new(ErrorCode::Internal, "a shard answered without a turn id")
+        })?;
+        Ok(TurnResult {
+            turn_id,
+            outcome: self.outcome.unwrap_or_default(),
+            scrubbed_with: None,
+        })
+    }
+}
+
+/// Whether a failure is worth another try: the shard's leader moves, starts
+/// or is out of reach.
+fn transient(e: &ApiError) -> bool {
+    matches!(
+        e.code,
+        ErrorCode::Unavailable | ErrorCode::NotLeader | ErrorCode::Internal
+    )
+}
+
+/// The message id of an input whose mailbox row waits for its delivery.
+fn mailbox_message(input: &pb::Input) -> Option<String> {
+    match &input.kind {
+        Some(pb::input::Kind::Message(m))
+            if matches!(
+                pb::MessageSource::try_from(m.source),
+                Ok(pb::MessageSource::Actor | pb::MessageSource::Compensation)
+            ) =>
+        {
+            Some(m.message_id.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The outboxes of a node: one per shard it sends messages to.
+#[derive(Default)]
+pub(crate) struct Outboxes {
+    to: std::sync::Mutex<HashMap<u32, mpsc::UnboundedSender<(RemoteJob, String)>>>,
+}
+
+/// The epoch of a configuration record that shard 0 copies to the other
+/// shards, in log order, so that an epoch names the same configuration on
+/// every shard.
+pub fn copied_epoch(record: &Record) -> Option<u64> {
+    match record {
+        Record::Deployment(d) => Some(d.epoch),
+        Record::Grant(g) => Some(g.epoch),
+        Record::Limits(l) => Some(l.epoch),
+        Record::Policy(p) => Some(p.epoch),
+        Record::ForeignActor(f) => Some(f.epoch),
+        Record::SimulatorConfig(c) => Some(c.epoch),
+        _ => None,
+    }
+}
+
+impl Node {
+    /// The member's link when the cluster has more than one shard.
+    pub(crate) fn sharded(&self) -> Option<Arc<dyn ClusterLink>> {
+        self.cfg
+            .cluster
+            .as_ref()
+            .filter(|c| c.link.shards() > 1)
+            .map(|c| c.link.clone())
+    }
+
+    /// NOT_IMPLEMENTED for what a cluster of more than one shard cannot do
+    /// yet: shards above 0 have no key or secret store of their own, and
+    /// replay is shard 0's (docs/design/m16-cluster.md §9).
+    pub(crate) fn sharded_refusal(&self, record: &Record) -> Result<(), ApiError> {
+        if self.sharded().is_none() {
+            return Ok(());
+        }
+        let what = match record {
+            Record::PrivacyMode(m) if m.mode == pb::PrivacyState::On as i32 => "privacy mode",
+            Record::Erasure(_) => "erasure",
+            // The node's own format record (no name) still goes.
+            Record::SecretVersion(v) if !v.name.is_empty() => "a secret",
+            Record::SecretLink(_) => "a secret",
+            Record::StateRebase(_) => "a promote that rebases state",
+            _ => return Ok(()),
+        };
+        Err(ApiError::new(
+            ErrorCode::NotImplemented,
+            format!(
+                "{what} is not available in a cluster of more than one shard in this version; \
+                 a cluster made with `kronik cluster init --shards 1` has it"
+            ),
+        ))
+    }
+
+    /// With more than one shard, waits until the barrier of this node's
+    /// epoch has committed, so a configuration change is in force on every
+    /// shard when its request answers; at most 10 s; a shard without a
+    /// leader holds the barrier back, and the change takes effect once it
+    /// has one.
+    pub async fn settle_epoch(&self) {
+        let Some(link) = self.sharded() else {
+            return;
+        };
+        let epoch = self.epoch();
+        let deadline = self.env.clock.monotonic() + Duration::from_secs(10);
+        while link.barrier_epoch() < epoch && self.env.clock.monotonic() < deadline {
+            self.env.clock.sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until a turn may start under `epoch`: with more than one shard,
+    /// once the barrier of the epoch has committed and no later one has.
+    pub(crate) fn barrier_allows(&self, epoch: u64) -> bool {
+        match self.sharded() {
+            Some(link) => link.barrier_epoch() == epoch,
+            None => true,
+        }
+    }
+
+    /// Copies a configuration record of shard 0 (one [`copied_epoch`]
+    /// names) into this shard's log and installs it, as the switch of shard
+    /// 0 did; `None` when this shard has its epoch already. Turns start
+    /// under it once its barrier has committed.
+    pub async fn copy_config(&self, record: Record) -> Result<Option<Lsn>, ApiError> {
+        let epoch = copied_epoch(&record).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "record kind {} is not a copied configuration",
+                    record.kind()
+                ),
+            )
+        })?;
+        if self.cfg.shard == 0 {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "shard 0 is where configuration is written",
+            ));
+        }
+        self.check_alive()?;
+        let _deploy = self.deploy_lock.clone().lock_owned().await;
+        let current = self.epoch.load(Ordering::Acquire);
+        if epoch <= current {
+            return Ok(None);
+        }
+        let installs = match &record {
+            Record::Deployment(d) => d
+                .kinds
+                .iter()
+                .map(|v| {
+                    let hash = CodeHash::from_slice(&v.code_hash)
+                        .ok_or_else(|| internal("a deployment with a bad code hash"))?;
+                    let program = self.code.get(&hash).map_err(internal)?;
+                    Ok((v.clone(), program, hash))
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?,
+            _ => Vec::new(),
+        };
+        let _gate = self.gate.switch().await;
+        let lsn = self
+            .commit_origin(record.clone(), OperationOrigin::Internal)
+            .await?;
+        match record {
+            Record::Deployment(d) => {
+                lock(&self.config).push(Record::Deployment(d));
+                self.install_code(installs, epoch);
+            }
+            other => {
+                lock(&self.config).push(other);
+                self.publish_secret_config_epoch(|| self.epoch.store(epoch, Ordering::Release));
+            }
+        }
+        tracing::info!(
+            shard = self.cfg.shard,
+            epoch,
+            lsn,
+            "configuration copied from shard 0"
+        );
+        Ok(Some(lsn))
+    }
+
+    /// The LSN of this shard's record of configuration epoch `epoch`, if
+    /// the log has one.
+    pub fn epoch_lsn(&self, epoch: u64) -> Result<Option<Lsn>, ApiError> {
+        self.store.db().epoch_lsn(epoch).map_err(store_err)
+    }
+
+    /// The shard `actor` belongs to when it is not this node's.
+    /// The link that paces rate-limited sends for the cluster: a cluster of
+    /// several shards runs a grant's sends on several members.
+    pub(crate) fn cluster_pacer(&self) -> Option<Arc<dyn ClusterLink>> {
+        let link = self.cfg.cluster.as_ref()?.link.clone();
+        (link.shards() > 1).then_some(link)
+    }
+
+    pub(crate) fn remote_shard(&self, actor: &ActorRef) -> Option<(Arc<dyn ClusterLink>, u32)> {
+        let link = self.cfg.cluster.as_ref()?.link.clone();
+        let shard = link.shard_of(actor);
+        (shard != self.cfg.shard).then_some((link, shard))
+    }
+
+    /// Hands a job for an actor of `shard` to that shard: a message to its
+    /// outbox, anything with a reply (a root input, a call) to the shard at
+    /// once.
+    pub(super) fn send_remote(
+        &self,
+        link: Arc<dyn ClusterLink>,
+        shard: u32,
+        to: ActorRef,
+        job: Job,
+    ) {
+        let message = mailbox_message(&job.input);
+        let remote = RemoteJob {
+            to: Some(to.to_pb()),
+            input: Some(job.input),
+            causal_key: Some(job.causal_key),
+            parent_time: job.parent_time,
+            subject: job.subject,
+        };
+        if let (Some(id), None) = (message, &job.reply) {
+            let mut outboxes = lock(&self.outboxes.to);
+            let tx = outboxes.entry(shard).or_insert_with(|| {
+                let (tx, rx) = mpsc::unbounded_channel();
+                if let Some(me) = self.me() {
+                    drop(self.env.spawn("outbox", me.outbox(link, shard, rx)));
+                }
+                tx
+            });
+            let _ = tx.send((remote, id));
+            return;
+        }
+        let Some(reply) = job.reply else { return };
+        let env = self.env.clone();
+        drop(self.env.spawn("remote-job", async move {
+            let mut wait = Duration::from_millis(20);
+            loop {
+                if reply.is_closed() {
+                    return;
+                }
+                let done = link
+                    .run(shard, vec![remote.clone()])
+                    .await
+                    .and_then(|mut d| {
+                        d.pop().ok_or_else(|| {
+                            ApiError::new(ErrorCode::Internal, "a shard answered nothing")
+                        })
+                    })
+                    .and_then(RemoteDone::result);
+                match done {
+                    Err(e) if transient(&e) => {
+                        env.clock.sleep(wait).await;
+                        wait = (wait * 2).min(Duration::from_secs(2));
+                    }
+                    done => {
+                        let _ = reply.send(done);
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Takes the messages for `shard` there in order, in batches, and
+    /// records each delivered batch.
+    async fn outbox(
+        self: Arc<Self>,
+        link: Arc<dyn ClusterLink>,
+        shard: u32,
+        mut rx: mpsc::UnboundedReceiver<(RemoteJob, String)>,
+    ) {
+        let mut wait = Duration::from_millis(20);
+        let mut batch: Vec<(RemoteJob, String)> = Vec::new();
+        loop {
+            if batch.is_empty() {
+                let Some(first) = rx.recv().await else { return };
+                batch.push(first);
+            }
+            while batch.len() < BATCH {
+                match rx.try_recv() {
+                    Ok(next) => batch.push(next),
+                    Err(_) => break,
+                }
+            }
+            let jobs = batch.iter().map(|(j, _)| j.clone()).collect();
+            let answers = match link.run(shard, jobs).await {
+                Ok(a) if a.len() == batch.len() => a,
+                Ok(_) => {
+                    tracing::warn!(
+                        shard,
+                        "a shard answered a delivery in part; sending it again"
+                    );
+                    self.env.clock.sleep(wait).await;
+                    continue;
+                }
+                Err(e) => {
+                    tracing::debug!(shard, error = %e.message, "delivery to a shard failed; retrying");
+                    self.env.clock.sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(2));
+                    continue;
+                }
+            };
+            wait = Duration::from_millis(20);
+            let mut delivered = Vec::new();
+            let mut again = Vec::new();
+            for ((job, id), done) in batch.drain(..).zip(answers) {
+                match done.error() {
+                    None => delivered.push(id),
+                    Some(e) if transient(&e) => again.push((job, id)),
+                    Some(e) => {
+                        // It cannot run there (no such kind, say): the row
+                        // stays, as an undeliverable local message would.
+                        tracing::warn!(shard, message = %id, error = %e.message, "a message for another shard was refused");
+                    }
+                }
+            }
+            if !delivered.is_empty() {
+                let record = Record::OutboxDelivered(pb::OutboxDelivered {
+                    shard,
+                    message_ids: delivered,
+                });
+                if let Err(e) = self.commit_origin(record, OperationOrigin::Internal).await {
+                    // The rows stay: the next start sends them again, and
+                    // the receiver answers them as delivered.
+                    tracing::warn!(shard, error = %e.message, "recording a delivery to another shard failed");
+                    return;
+                }
+            }
+            if !again.is_empty() {
+                self.env.clock.sleep(wait).await;
+            }
+            batch = again;
+        }
+    }
+
+    /// Runs inputs another shard sent, in order, and answers each once its
+    /// turn has committed: a message delivered before is answered as such,
+    /// a call answered before with its saved outcome.
+    pub async fn run_remote(&self, jobs: Vec<RemoteJob>) -> Vec<RemoteDone> {
+        let mut started = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            started.push(self.start_remote(job));
+        }
+        let mut out = Vec::with_capacity(started.len());
+        for s in started {
+            out.push(match s {
+                Ok(Started::Done(d)) => d,
+                Ok(Started::Running(rx, check)) => self.finish_remote(rx, check).await,
+                Err(e) => RemoteDone::failed(&e),
+            });
+        }
+        out
+    }
+
+    fn start_remote(&self, job: RemoteJob) -> Result<Started, ApiError> {
+        self.check_alive()?;
+        let bad = |what: &str| {
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!("a remote job without {what}"),
+            )
+        };
+        let to = ActorRef::from_pb(job.to.as_ref().ok_or_else(|| bad("an actor"))?);
+        if self.remote_shard(&to).is_some() {
+            return Err(ApiError::new(
+                ErrorCode::NotLeader,
+                format!("{}/{} is not on shard {}", to.kind, to.key, self.cfg.shard),
+            ));
+        }
+        let input = job.input.ok_or_else(|| bad("an input"))?;
+        let causal_key = job.causal_key.ok_or_else(|| bad("a causal key"))?;
+        let db = self.store.db();
+        let check = match &input.kind {
+            Some(pb::input::Kind::Message(m)) => {
+                let source = pb::MessageSource::try_from(m.source).ok();
+                if mailbox_message(&input).is_some()
+                    && let Some(lsn) = db.delivery(&m.message_id).map_err(store_err)?
+                {
+                    return Ok(Started::Done(RemoteDone {
+                        delivered: true,
+                        turn_id: self.turn_id(lsn).to_string(),
+                        ..RemoteDone::default()
+                    }));
+                }
+                let call = (source == Some(pb::MessageSource::Call)).then(|| CallCheck {
+                    callee: to.to_pb(),
+                    caller: m.sender.clone(),
+                    key: causal_key.clone(),
+                    message_id: m.message_id.clone(),
+                });
+                Check {
+                    message_id: mailbox_message(&input),
+                    call,
+                }
+            }
+            _ => Check::default(),
+        };
+        drop(db);
+        let subject = job.subject;
+        let (tx, rx) = oneshot::channel();
+        self.enqueue_local(
+            to,
+            Job {
+                input,
+                causal_key,
+                parent_time: job.parent_time,
+                subject,
+                reply: Some(tx),
+                rerun: None,
+                origin: OperationOrigin::Internal,
+                born: self.born_now(),
+            },
+        );
+        Ok(Started::Running(rx, check))
+    }
+
+    async fn finish_remote(
+        &self,
+        rx: oneshot::Receiver<Result<TurnResult, ApiError>>,
+        check: Check,
+    ) -> RemoteDone {
+        let result = match rx.await {
+            Ok(r) => r,
+            Err(_) => Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "the node is stopping",
+            )),
+        };
+        match result {
+            Ok(r) => {
+                let source = match &check.call {
+                    Some(c) => match self.call_source(r.turn_id.lsn, c).await {
+                        Ok(s) => Some(s),
+                        Err(e) => return RemoteDone::failed(&e),
+                    },
+                    None => None,
+                };
+                RemoteDone {
+                    turn_id: r.turn_id.to_string(),
+                    outcome: Some(r.outcome),
+                    source,
+                    ..RemoteDone::default()
+                }
+            }
+            // The same message, queued twice, ran once: the second found it
+            // delivered.
+            Err(e) => match check
+                .message_id
+                .as_ref()
+                .and_then(|id| self.store.db().delivery(id).ok().flatten())
+            {
+                Some(lsn) => RemoteDone {
+                    delivered: true,
+                    turn_id: self.turn_id(lsn).to_string(),
+                    ..RemoteDone::default()
+                },
+                None => RemoteDone::failed(&e),
+            },
+        }
+    }
+
+    /// The callee turn at `lsn` of a call from another shard, as its
+    /// caller's record names it.
+    async fn call_source(&self, lsn: u64, c: &CallCheck) -> Result<pb::ActorSource, ApiError> {
+        self.actor_source(lsn, |record| {
+            let Record::TurnRecord(turn) = record else {
+                return false;
+            };
+            turn.actor.as_ref() == Some(&c.callee)
+                && turn.causal_key.as_ref() == Some(&c.key)
+                && matches!(turn.input.as_ref().and_then(|i| i.kind.as_ref()),
+                    Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Call as i32
+                        && m.sender == c.caller && m.message_id == c.message_id)
+        })
+        .await
+    }
+}
+
+enum Started {
+    Done(RemoteDone),
+    Running(oneshot::Receiver<Result<TurnResult, ApiError>>, Check),
+}
+
+#[derive(Default)]
+struct Check {
+    message_id: Option<String>,
+    call: Option<CallCheck>,
+}
+
+struct CallCheck {
+    callee: pb::ActorRef,
+    caller: Option<pb::ActorRef>,
+    key: pb::CausalKey,
+    message_id: String,
+}

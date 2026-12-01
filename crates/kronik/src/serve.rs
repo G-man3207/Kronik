@@ -801,7 +801,7 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
     }
     let foreign = kronik_foreign::Foreign::new(env.clone(), foreign_config);
     let concurrency = args.concurrency.unwrap_or_else(default_concurrency).max(1);
-    let node_config = node_config(
+    let mut node_config = node_config(
         &config,
         &args,
         &data_dir,
@@ -809,13 +809,33 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
         concurrency,
         connections_cap,
     );
-    let node = match early.ownership {
+    // A cluster member (M16, ADR 0169) runs the nodes of the shards above 0
+    // it leads, and follows shard 0 until it leads it; then this node runs
+    // on shard 0's replicated log.
+    let cluster =
+        crate::cluster::Cluster::open(&env, &config, &node_config, gateway_config(&config)).await?;
+    if cluster.is_some() && early.ownership.is_some() {
+        anyhow::bail!("a cluster member does not run as `serve --rootless` in this version");
+    }
+    if let Some(cluster) = &cluster {
+        node_config.cluster = Some(cluster.handle());
+        node_config.replication = Some(cluster.lead(&config).await?);
+    }
+    // A cluster member locked the data directory before it opened the log.
+    let ownership = match &cluster {
+        Some(cluster) => Some(cluster.take_ownership()?),
+        None => early.ownership,
+    };
+    let node = match ownership {
         Some(ownership) => {
             kronik_sched::start_local_locked(env.clone(), &data_dir, node_config, ownership).await
         }
         None => start_local(env.clone(), &data_dir, node_config).await,
     }
     .with_context(|| format!("recovering {}", data_dir.display()))?;
+    if let Some(cluster) = &cluster {
+        cluster.set_node(node.clone());
+    }
     struct NativeExecutionGuard(Option<Arc<kronik_sched::Node>>);
     impl Drop for NativeExecutionGuard {
         fn drop(&mut self) {
@@ -922,9 +942,15 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
             ),
         ),
     );
-    let gateway = Arc::new(
-        Gateway::new(node.clone(), gateway_config(&config)).with_preview(proposals.clone()),
-    );
+    let mut gateway =
+        Gateway::new(node.clone(), gateway_config(&config)).with_preview(proposals.clone());
+    if let Some(cluster) = &cluster {
+        gateway = gateway.with_shards(cluster.router());
+    }
+    let gateway = Arc::new(gateway);
+    if let Some(cluster) = &cluster {
+        cluster.set_gateway(gateway.clone());
+    }
     let tls = config
         .certificates()
         .map(kronik_gateway::tls::start)
@@ -1000,6 +1026,12 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
         .with_audit_mapper(audit_mapper);
     if let Some(controller) = &fleet {
         api = api.with_fleet(controller.clone());
+    }
+    if let Some(cluster) = &cluster {
+        api = api.with_cluster(cluster.status_fn());
+        if cluster.member.shards() > 1 {
+            api = api.with_shards(cluster.api_shards());
+        }
     }
     let api = Arc::new(api.with_event_feed(event_feed));
     let api_socket = &config.server.api_socket;
@@ -1105,7 +1137,16 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
     let mut stopping = false;
     let served = tokio::select! {
         biased;
-        msg = node.wait_fatal() => Err(anyhow::anyhow!("storage failure: {msg}")),
+        msg = node.wait_fatal() => Err(match cluster.as_ref().and_then(|c| c.fatal()) {
+            Some(why) => anyhow::anyhow!("cluster: {why}"),
+            None => anyhow::anyhow!("storage failure: {msg}"),
+        }),
+        why = async {
+            match &cluster {
+                Some(c) => c.wait_fatal().await,
+                None => std::future::pending().await,
+            }
+        } => Err(anyhow::anyhow!("cluster: {why}")),
         r = kronik_gateway::server::serve(tcp, gateway, tls, gateway_connections) => r.context("gateway listener failed"),
         r = unix_api => r.context("API listener failed"),
         r = api_tcp => r.context("TCP API listener failed"),

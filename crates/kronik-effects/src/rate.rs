@@ -39,6 +39,9 @@ const SLACK: Duration = Duration::from_millis(20);
 pub struct RateLimiter {
     /// `Clock::monotonic` at process start.
     started: Duration,
+    /// The margin on the sliding bound: [`SLACK`], or more where a send
+    /// may go out that much after its admission (a cluster's, M16).
+    slack: Duration,
     /// Per key: the pacing state of the rate last seen for it.
     windows: Mutex<BTreeMap<String, Window>>,
 }
@@ -57,8 +60,16 @@ impl RateLimiter {
     /// A limiter whose windows start full at `started` (the process start,
     /// on `Env::clock`'s monotonic clock): the first send waits one period.
     pub fn starting_full(started: Duration) -> RateLimiter {
+        RateLimiter::with_slack(started, SLACK)
+    }
+
+    /// A limiter whose sends may go out up to `slack` after their
+    /// admission: the Nth prior admission must be the period plus `slack`
+    /// in the past, so no window of the period holds more than N sends.
+    pub fn with_slack(started: Duration, slack: Duration) -> RateLimiter {
         RateLimiter {
             started,
+            slack: slack.max(SLACK),
             windows: Mutex::new(BTreeMap::new()),
         }
     }
@@ -92,14 +103,16 @@ impl RateLimiter {
                 while window
                     .sends
                     .front()
-                    .is_some_and(|t| now.saturating_sub(*t) >= rate.per + SLACK)
+                    .is_some_and(|t| now.saturating_sub(*t) >= rate.per + self.slack)
                 {
                     window.sends.pop_front();
                 }
                 let pacing = window.floor.saturating_sub(now);
                 let bound = if window.sends.len() >= count as usize {
                     window.sends.front().map_or(Duration::ZERO, |oldest| {
-                        oldest.saturating_add(rate.per + SLACK).saturating_sub(now)
+                        oldest
+                            .saturating_add(rate.per + self.slack)
+                            .saturating_sub(now)
                     })
                 } else {
                     Duration::ZERO

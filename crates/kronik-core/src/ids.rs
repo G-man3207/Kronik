@@ -128,30 +128,69 @@ impl fmt::Debug for CodeHash {
     }
 }
 
-/// `<branch>:<lsn>` of a turn record.
+/// `<branch>:<lsn>` of a turn record on a single node or on a cluster's
+/// shard 0, `<branch>:<shard>:<lsn>` on a cluster's shard above 0 (M16).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TurnId {
     pub branch: String,
+    pub shard: u32,
     pub lsn: Lsn,
 }
 
 impl TurnId {
+    /// A turn of shard 0, the only shard of a single node.
+    pub fn new(branch: impl Into<String>, lsn: Lsn) -> TurnId {
+        TurnId {
+            branch: branch.into(),
+            shard: 0,
+            lsn,
+        }
+    }
+
+    pub fn on(branch: impl Into<String>, shard: u32, lsn: Lsn) -> TurnId {
+        TurnId {
+            branch: branch.into(),
+            shard,
+            lsn,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<TurnId> {
-        let (branch, lsn) = s.rsplit_once(':')?;
+        let (head, lsn) = s.rsplit_once(':')?;
+        let lsn = lsn.parse().ok()?;
+        // Branch names have no ':' (`[a-z][a-z0-9-]*`), so a second one
+        // separates the shard.
+        let (branch, shard) = match head.split_once(':') {
+            Some((branch, shard)) => (branch, shard.parse().ok()?),
+            None => (head, 0),
+        };
         if branch.is_empty() {
             return None;
         }
-        Some(TurnId {
-            branch: branch.to_owned(),
-            lsn: lsn.parse().ok()?,
-        })
+        Some(TurnId::on(branch, shard, lsn))
     }
 }
 
 impl fmt::Display for TurnId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.branch, self.lsn)
+        if self.shard == 0 {
+            write!(f, "{}:{}", self.branch, self.lsn)
+        } else {
+            write!(f, "{}:{}:{}", self.branch, self.shard, self.lsn)
+        }
     }
+}
+
+/// The shard of `actor` in a cluster of `shards` shards (M16): the first 8
+/// bytes of BLAKE3(`kind/key`), little endian, modulo `shards`.
+pub fn shard_of(actor: &ActorRef, shards: u32) -> u32 {
+    if shards <= 1 {
+        return 0;
+    }
+    let h = blake3::hash(format!("{}/{}", actor.kind, actor.key).as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&h.as_bytes()[..8]);
+    (u64::from_le_bytes(first) % u64::from(shards)) as u32
 }
 
 /// 16 bytes from the entropy source as 32 hex characters (root ids,
@@ -163,6 +202,35 @@ pub fn random_id(env: &Env) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_ids_name_their_shard_above_0() {
+        let old = TurnId::parse("main:20").unwrap();
+        assert_eq!(old, TurnId::new("main", 20));
+        assert_eq!(old.to_string(), "main:20");
+        let sharded = TurnId::parse("main:7:20").unwrap();
+        assert_eq!(sharded, TurnId::on("main", 7, 20));
+        assert_eq!(sharded.to_string(), "main:7:20");
+        assert_eq!(TurnId::on("main", 0, 3).to_string(), "main:3");
+        assert_eq!(TurnId::parse("main:0:3"), Some(TurnId::new("main", 3)));
+        for bad in ["main", ":3", "main:x:3", "main:1:2:3", "main:-1:3"] {
+            assert_eq!(TurnId::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn shards_are_stable_and_spread() {
+        let a = ActorRef::parse("counter/a").unwrap();
+        assert_eq!(shard_of(&a, 1), 0);
+        assert_eq!(shard_of(&a, 256), shard_of(&a, 256));
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..2000 {
+            let s = shard_of(&ActorRef::parse(&format!("counter/k{i}")).unwrap(), 16);
+            assert!(s < 16);
+            seen.insert(s);
+        }
+        assert_eq!(seen.len(), 16);
+    }
 
     #[test]
     fn actor_ref_validation() {

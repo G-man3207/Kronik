@@ -32,6 +32,7 @@ use crate::timers::Wheel;
 use crate::{NodeConfig, TurnResult};
 
 mod audit_records;
+pub(crate) mod cluster;
 mod configuration;
 mod connections;
 mod deploy;
@@ -397,7 +398,13 @@ impl Fatal {
             let _publication = lock(&self.publication);
             self.lifecycle.stop_under_publication();
         }
-        tracing::error!(error = %msg, "fatal storage failure; the daemon must restart");
+        if msg.contains("leadership") {
+            // A replicated log's leadership went (M16): the member stops
+            // this node and follows; not a storage failure.
+            tracing::info!(reason = %msg, "the node stops: its log's leadership went");
+        } else {
+            tracing::error!(error = %msg, "fatal storage failure; the daemon must restart");
+        }
         lock(&self.msg).get_or_insert(msg);
         self.notify.notify_waiters();
     }
@@ -452,7 +459,9 @@ pub struct Node {
     kinds: Mutex<BTreeMap<String, Arc<Kind>>>,
     epoch: Arc<AtomicU64>,
     actors: Mutex<HashMap<ActorRef, Slot>>,
-    permits: Semaphore,
+    /// Turn permits: the node's own, or its cluster member's, which all its
+    /// nodes share with the one engine they run on.
+    permits: Arc<Semaphore>,
     inflight: Mutex<HashMap<(ActorRef, String), Inflight>>,
     resending: Mutex<HashSet<Lsn>>,
     /// Serializes configuration changes; first in the lock order (ADR 0013,
@@ -513,6 +522,8 @@ pub struct Node {
     pub(crate) retention_pin: Mutex<crate::snapshots::PinState>,
     /// The live WebSocket and SSE connections of this node (M24).
     pub(crate) hub: Arc<crate::connections::Hub>,
+    /// Messages on their way to other shards (M16).
+    outboxes: cluster::Outboxes,
     /// How often retention compacted the index rows (`db.compact`).
     pub(crate) db_compactions: std::sync::atomic::AtomicU64,
     me: Weak<Node>,
@@ -928,7 +939,10 @@ impl Node {
             }
         }
         let node = Arc::new_cyclic(|me| Node {
-            permits: Semaphore::new(config.concurrency.max(1)),
+            permits: match &config.cluster {
+                Some(c) => c.permits.clone(),
+                None => Arc::new(Semaphore::new(config.concurrency.max(1))),
+            },
             clock: LogicalClock::new(hwm),
             env: env.clone(),
             log,
@@ -973,6 +987,7 @@ impl Node {
             retention_pin: Default::default(),
             db_compactions: Default::default(),
             hub: crate::connections::Hub::new(env.clone(), config.connections.clone()),
+            outboxes: cluster::Outboxes::default(),
             me: me.clone(),
             foreign: config.foreign.0.clone(),
             cfg: config,
@@ -1332,6 +1347,16 @@ impl Node {
         &self.cfg.branch
     }
 
+    /// The cluster shard this node runs; 0 on a single node.
+    pub fn shard(&self) -> u32 {
+        self.cfg.shard
+    }
+
+    /// The id of this node's turn at `lsn`.
+    pub fn turn_id(&self, lsn: Lsn) -> TurnId {
+        TurnId::on(self.cfg.branch.clone(), self.cfg.shard, lsn)
+    }
+
     pub fn store(&self) -> &Arc<Store> {
         &self.store
     }
@@ -1395,6 +1420,20 @@ impl Node {
         self.fatal.set(message);
     }
 
+    /// Stops the node as a crash would, while its process goes on (the
+    /// member lost the shard it runs, M16): it is fatal with `message`,
+    /// and the inputs queued for its actors are dropped, so whoever waits
+    /// for one learns at once instead of waiting for a turn that will not
+    /// run here. A root input is retried by its client; a message stays in
+    /// the log or in its sender's outbox, and the shard's next leader runs
+    /// it.
+    pub fn halt(&self, message: String) {
+        self.fatal.set(message);
+        for slot in lock(&self.actors).values_mut() {
+            slot.queue.clear();
+        }
+    }
+
     /// Resolves when a fatal storage failure happens.
     pub async fn wait_fatal(&self) -> String {
         self.fatal.wait().await
@@ -1450,6 +1489,15 @@ impl Node {
     }
 
     fn enqueue(&self, actor: ActorRef, job: Job) {
+        if let Some((link, shard)) = self.remote_shard(&actor) {
+            self.send_remote(link, shard, actor, job);
+            return;
+        }
+        self.enqueue_local(actor, job);
+    }
+
+    /// Queues a job for an actor of this node's shard.
+    fn enqueue_local(&self, actor: ActorRef, job: Job) {
         let Some(me) = self.me() else { return };
         let mut actors = lock(&self.actors);
         let slot = actors.entry(actor.clone()).or_default();
@@ -2387,7 +2435,7 @@ impl Node {
                     // erasure's tombstone, as in a live answer.
                     self.unseal_response(&mut outcome);
                     return Ok(Some(TurnResult {
-                        turn_id: TurnId { branch, lsn },
+                        turn_id: TurnId::on(branch, self.cfg.shard, lsn),
                         outcome,
                         scrubbed_with: None,
                     }));
@@ -2401,7 +2449,7 @@ impl Node {
                     return Err(internal(format!(
                         "message {} was already delivered in turn {}",
                         m.message_id,
-                        TurnId { branch, lsn }
+                        TurnId::on(branch, self.cfg.shard, lsn)
                     )));
                 }
                 // The switch of a rollback via replay drops the held resends
@@ -2498,15 +2546,26 @@ impl Node {
         kind: &str,
         origin: &OperationOrigin,
     ) -> Result<(Option<Arc<Kind>>, u64), ApiError> {
-        let _start = match origin {
-            OperationOrigin::Internal => self.gate.start().await,
-            OperationOrigin::Request(authority) => tokio::select! {
-                biased;
-                () = authority.cancelled() => return Err(ApiError::new(ErrorCode::Unauthenticated, "queued actor request revoked at switch gate")),
-                held = self.gate.start() => held,
-            },
-        };
-        Ok((self.kind(kind), self.epoch.load(Ordering::Acquire)))
+        loop {
+            let _start = match origin {
+                OperationOrigin::Internal => self.gate.start().await,
+                OperationOrigin::Request(authority) => tokio::select! {
+                    biased;
+                    () = authority.cancelled() => return Err(ApiError::new(ErrorCode::Unauthenticated, "queued actor request revoked at switch gate")),
+                    held = self.gate.start() => held,
+                },
+            };
+            let epoch = self.epoch.load(Ordering::Acquire);
+            // In a cluster of several shards, a turn starts only under the
+            // epoch every shard has (M16): not before the barrier of a new
+            // configuration, nor on a shard still copying one.
+            if self.barrier_allows(epoch) {
+                return Ok((self.kind(kind), epoch));
+            }
+            drop(_start);
+            self.check_alive()?;
+            self.env.clock.sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The schema version of the code `hash` in its `Deployment` (a re-run's
@@ -3104,10 +3163,7 @@ impl Node {
             self.wheel_notify.notify_one();
         }
         Ok(TurnResult {
-            turn_id: TurnId {
-                branch: self.cfg.branch.clone(),
-                lsn,
-            },
+            turn_id: self.turn_id(lsn),
             outcome,
             scrubbed_with,
         })
@@ -3539,10 +3595,7 @@ impl Node {
             Self::observe_turn(&actor.kind, Some(&outcome));
         }
         Ok(TurnResult {
-            turn_id: TurnId {
-                branch: self.cfg.branch.clone(),
-                lsn,
-            },
+            turn_id: self.turn_id(lsn),
             outcome,
             scrubbed_with: None,
         })
@@ -3595,6 +3648,7 @@ impl Node {
             Record::TurnRecord(_) => Some(self.gate.commit().await),
             _ => None,
         };
+        self.sharded_refusal(&record)?;
         self.hold_turn_commit(&record).await;
         let lsn = match self.log.append(record).await {
             Ok(lsn) => lsn,
@@ -3662,6 +3716,7 @@ impl Node {
             Record::TurnRecord(_) => Some(self.gate.commit().await),
             _ => None,
         };
+        self.sharded_refusal(&record)?;
         self.hold_turn_commit(&record).await;
         let lsn = match self.log.append_authorized(record, authority).await {
             Ok(lsn) => lsn,
@@ -3731,6 +3786,7 @@ impl Node {
         match origin {
             OperationOrigin::Internal => self.append(record).await,
             OperationOrigin::Request(authority) => {
+                self.sharded_refusal(&record)?;
                 let record = self.seal_authorized(record, authority.clone()).await?;
                 match self.log.append_authorized(record, authority).await {
                     Ok(lsn) => Ok(lsn),
@@ -3915,8 +3971,25 @@ impl Node {
         })
     }
 
+    /// Appends one of the cluster's own records (`ClusterTerm`,
+    /// `ClusterConfig`, `ClusterMeta`) for the member that leads this node's
+    /// log (M16); resolves once a majority has it.
+    pub async fn append_cluster_record(&self, record: Record) -> Result<Lsn, ApiError> {
+        if !matches!(
+            record,
+            Record::ClusterTerm(_) | Record::ClusterConfig(_) | Record::ClusterMeta(_)
+        ) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!("record kind {} is not a cluster record", record.kind()),
+            ));
+        }
+        self.append(record).await
+    }
+
     /// Appends a record and resolves after its fsync (not its apply).
     pub(crate) async fn append(&self, mut record: Record) -> Result<Lsn, ApiError> {
+        self.sharded_refusal(&record)?;
         self.seal(&mut record)?;
         self.decodable(&record)?;
         self.log.append(record).await.map_err(|e| {
@@ -4149,10 +4222,7 @@ impl Node {
     ) -> Result<Option<TurnResult>, ApiError> {
         authority.check()?;
         self.check_running()?;
-        let id = TurnId {
-            branch: self.cfg.branch.clone(),
-            lsn,
-        };
+        let id = self.turn_id(lsn);
         let dl = self
             .store
             .db()
@@ -4167,13 +4237,7 @@ impl Node {
         if let Some(by) = dl.resent_as {
             return Err(ApiError::new(
                 ErrorCode::DeadLetterAlreadyResent,
-                format!(
-                    "dead letter {id} was resent as {}",
-                    TurnId {
-                        branch: self.cfg.branch.clone(),
-                        lsn: by
-                    }
-                ),
+                format!("dead letter {id} was resent as {}", self.turn_id(by)),
             ));
         }
         // M24 §4.9: a failed frame or close turn runs again as a new root
@@ -4315,11 +4379,7 @@ impl Node {
                 timer_id: id,
                 msg: Some(row.msg),
                 due_ms,
-                scheduled_by: TurnId {
-                    branch: self.cfg.branch.clone(),
-                    lsn: row.lsn,
-                }
-                .to_string(),
+                scheduled_by: self.turn_id(row.lsn).to_string(),
             })),
         };
         self.enqueue(

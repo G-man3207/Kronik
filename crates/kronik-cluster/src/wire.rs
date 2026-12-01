@@ -1,0 +1,377 @@
+//! What members send each other and what a replica persists beside its log,
+//! in Protobuf through prost's derive (no schema file: neither leaves the
+//! cluster, and both carry a version).
+
+use std::path::Path;
+
+use bytes::Bytes;
+use kronik_core::env::{Env, OpenMode};
+
+use crate::raft::{Envelope, Index, Membership, Msg, NodeId, Persistent, Term};
+
+/// A Raft group: the metadata group or a shard.
+pub type GroupId = u32;
+/// The metadata group.
+pub const META: GroupId = u32::MAX;
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WireMembership {
+    #[prost(uint64, tag = "1")]
+    pub index: u64,
+    #[prost(uint64, repeated, tag = "2")]
+    pub voters: Vec<u64>,
+    #[prost(uint64, repeated, tag = "3")]
+    pub learners: Vec<u64>,
+}
+
+/// One Raft message. Which fields mean what depends on `kind`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WireMessage {
+    #[prost(uint32, tag = "1")]
+    pub group: u32,
+    #[prost(uint64, tag = "2")]
+    pub to: u64,
+    #[prost(uint64, tag = "3")]
+    pub term: u64,
+    #[prost(uint32, tag = "4")]
+    pub kind: u32,
+    /// last_index, prev_index or the replied index.
+    #[prost(uint64, tag = "5")]
+    pub index: u64,
+    /// last_term, prev_term or the hint.
+    #[prost(uint64, tag = "6")]
+    pub term2: u64,
+    /// granted, ok or force.
+    #[prost(bool, tag = "7")]
+    pub flag: bool,
+    #[prost(uint64, tag = "8")]
+    pub commit: u64,
+    #[prost(uint64, repeated, tag = "9")]
+    pub terms: Vec<u64>,
+    #[prost(message, repeated, tag = "10")]
+    pub configs: Vec<WireMembership>,
+    /// The envelopes of the entries an append carries.
+    #[prost(bytes = "bytes", tag = "11")]
+    pub entries: Bytes,
+    /// The sender's privacy keystore revision when it sent an append with
+    /// entries (0: none): a follower brings its keystore up to it before it
+    /// writes them, so a committed sealed value's key is on a majority.
+    #[prost(uint64, tag = "12")]
+    pub keystore_revision: u64,
+}
+
+/// Messages from one member to another. The receiver takes the sender from
+/// the connection's certificate, never from the frame.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Frame {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(message, repeated, tag = "2")]
+    pub messages: Vec<WireMessage>,
+}
+
+pub const FRAME_VERSION: u32 = 1;
+
+fn wire_membership(index: Index, m: &Membership) -> WireMembership {
+    WireMembership {
+        index,
+        voters: m.voters.iter().copied().collect(),
+        learners: m.learners.iter().copied().collect(),
+    }
+}
+
+fn membership(w: &WireMembership) -> (Index, Membership) {
+    (
+        w.index,
+        Membership {
+            voters: w.voters.iter().copied().collect(),
+            learners: w.learners.iter().copied().collect(),
+        },
+    )
+}
+
+pub fn encode(group: GroupId, env: &Envelope, entries: Bytes) -> WireMessage {
+    let mut w = WireMessage {
+        group,
+        to: env.to,
+        term: env.term,
+        entries,
+        ..Default::default()
+    };
+    match &env.msg {
+        Msg::PreVote {
+            last_index,
+            last_term,
+        } => (w.kind, w.index, w.term2) = (1, *last_index, *last_term),
+        Msg::PreVoteReply { granted } => (w.kind, w.flag) = (2, *granted),
+        Msg::Vote {
+            last_index,
+            last_term,
+            force,
+        } => (w.kind, w.index, w.term2, w.flag) = (3, *last_index, *last_term, *force),
+        Msg::VoteReply { granted } => (w.kind, w.flag) = (4, *granted),
+        Msg::Append {
+            prev_index,
+            prev_term,
+            terms,
+            configs,
+            commit,
+        } => {
+            (w.kind, w.index, w.term2, w.commit) = (5, *prev_index, *prev_term, *commit);
+            w.terms = terms.clone();
+            w.configs = configs
+                .iter()
+                .map(|(i, m)| wire_membership(*i, m))
+                .collect();
+        }
+        Msg::AppendReply { ok, index, hint } => {
+            (w.kind, w.flag, w.index, w.term2) = (6, *ok, *index, *hint);
+        }
+        Msg::Heartbeat { commit } => (w.kind, w.commit) = (7, *commit),
+        Msg::HeartbeatReply => w.kind = 8,
+        Msg::TimeoutNow => w.kind = 9,
+    }
+    w
+}
+
+/// The envelope `w` carries from `from`, with its entries.
+pub fn decode(from: NodeId, w: WireMessage) -> Option<(GroupId, Envelope, Bytes)> {
+    let msg = match w.kind {
+        1 => Msg::PreVote {
+            last_index: w.index,
+            last_term: w.term2,
+        },
+        2 => Msg::PreVoteReply { granted: w.flag },
+        3 => Msg::Vote {
+            last_index: w.index,
+            last_term: w.term2,
+            force: w.flag,
+        },
+        4 => Msg::VoteReply { granted: w.flag },
+        5 => Msg::Append {
+            prev_index: w.index,
+            prev_term: w.term2,
+            terms: w.terms,
+            configs: w.configs.iter().map(membership).collect(),
+            commit: w.commit,
+        },
+        6 => Msg::AppendReply {
+            ok: w.flag,
+            index: w.index,
+            hint: w.term2,
+        },
+        7 => Msg::Heartbeat { commit: w.commit },
+        8 => Msg::HeartbeatReply,
+        9 => Msg::TimeoutNow,
+        _ => return None,
+    };
+    Some((
+        w.group,
+        Envelope {
+            from,
+            to: w.to,
+            term: w.term,
+            msg,
+        },
+        w.entries,
+    ))
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Run {
+    #[prost(uint64, tag = "1")]
+    index: u64,
+    #[prost(uint64, tag = "2")]
+    term: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct StateFile {
+    #[prost(uint64, tag = "1")]
+    term: u64,
+    /// 0: no vote.
+    #[prost(uint64, tag = "2")]
+    vote: u64,
+    #[prost(message, repeated, tag = "3")]
+    runs: Vec<Run>,
+    #[prost(message, repeated, tag = "4")]
+    configs: Vec<WireMembership>,
+    #[prost(uint64, tag = "5")]
+    base_index: u64,
+    #[prost(uint64, tag = "6")]
+    base_term: u64,
+}
+
+const STATE_MAGIC: &[u8; 4] = b"KRST";
+const STATE_VERSION: u32 = 1;
+
+pub fn encode_state(p: &Persistent) -> Vec<u8> {
+    use prost::Message as _;
+    let body = StateFile {
+        term: p.term,
+        vote: p.vote.unwrap_or(0),
+        runs: p
+            .runs
+            .iter()
+            .map(|(index, term)| Run {
+                index: *index,
+                term: *term,
+            })
+            .collect(),
+        configs: p
+            .configs
+            .iter()
+            .map(|(i, m)| wire_membership(*i, m))
+            .collect(),
+        base_index: p.base.0,
+        base_term: p.base.1,
+    }
+    .encode_to_vec();
+    let mut out = Vec::with_capacity(body.len() + 12);
+    out.extend_from_slice(STATE_MAGIC);
+    out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+    out.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+pub fn decode_state(bytes: &[u8]) -> Result<Persistent, String> {
+    use prost::Message as _;
+    let (Some(magic), Some(version), Some(crc), Some(body)) = (
+        bytes.get(..4),
+        bytes.get(4..8),
+        bytes.get(8..12),
+        bytes.get(12..),
+    ) else {
+        return Err("raft.state is truncated".into());
+    };
+    if magic != STATE_MAGIC {
+        return Err("raft.state has another format".into());
+    }
+    let version = u32::from_le_bytes(version.try_into().map_err(|_| "raft.state version")?);
+    if version != STATE_VERSION {
+        return Err(format!("raft.state has version {version}"));
+    }
+    let crc = u32::from_le_bytes(crc.try_into().map_err(|_| "raft.state crc")?);
+    if crc32c::crc32c(body) != crc {
+        return Err("raft.state fails its CRC".into());
+    }
+    let s = StateFile::decode(body).map_err(|e| format!("raft.state: {e}"))?;
+    Ok(Persistent {
+        term: s.term,
+        vote: (s.vote != 0).then_some(s.vote),
+        runs: s.runs.iter().map(|r| (r.index, r.term as Term)).collect(),
+        configs: s.configs.iter().map(membership).collect(),
+        base: (s.base_index, s.base_term),
+    })
+}
+
+/// Reads `raft.state`; `None` when there is none.
+pub async fn load_state(env: &Env, path: &Path) -> Result<Option<Persistent>, String> {
+    if !env
+        .fs
+        .exists(path.to_path_buf())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    let file = env
+        .fs
+        .open(path.to_path_buf(), OpenMode::Read)
+        .await
+        .map_err(|e| e.to_string())?;
+    let len = file.len().await.map_err(|e| e.to_string())?;
+    let bytes = file
+        .read_at(0, len as usize)
+        .await
+        .map_err(|e| e.to_string())?;
+    decode_state(&bytes)
+        .map(Some)
+        .map_err(|e| format!("STORAGE_CORRUPT: {}: {e}", path.display()))
+}
+
+/// Writes `raft.state` durably.
+pub async fn save_state(env: &Env, path: &Path, p: &Persistent) -> std::io::Result<()> {
+    save_file(env, path, &encode_state(p)).await
+}
+
+/// Writes `bytes` to `path` durably: a temporary file, fsynced, renamed over
+/// it, and the directory fsynced.
+pub async fn save_file(env: &Env, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let file = env.fs.open(tmp.clone(), OpenMode::ReadWriteCreate).await?;
+    file.set_len(0).await?;
+    file.write_at(0, Bytes::copy_from_slice(bytes)).await?;
+    file.sync_data().await?;
+    env.fs.rename(tmp, path.to_path_buf()).await?;
+    let dir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ".".into());
+    env.fs.sync_dir(dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_message_and_the_state_survive_the_wire() {
+        let m = Membership {
+            voters: [1, 2].into(),
+            learners: [3].into(),
+        };
+        let msgs = [
+            Msg::PreVote {
+                last_index: 4,
+                last_term: 2,
+            },
+            Msg::PreVoteReply { granted: true },
+            Msg::Vote {
+                last_index: 4,
+                last_term: 2,
+                force: true,
+            },
+            Msg::VoteReply { granted: false },
+            Msg::Append {
+                prev_index: 9,
+                prev_term: 3,
+                terms: vec![3, 4],
+                configs: vec![(11, m.clone())],
+                commit: 8,
+            },
+            Msg::AppendReply {
+                ok: false,
+                index: 9,
+                hint: 5,
+            },
+            Msg::Heartbeat { commit: 7 },
+            Msg::HeartbeatReply,
+            Msg::TimeoutNow,
+        ];
+        for msg in msgs {
+            let env = Envelope {
+                from: 2,
+                to: 1,
+                term: 5,
+                msg,
+            };
+            let w = encode(7, &env, Bytes::from_static(b"x"));
+            let (g, back, entries) = decode(2, w).unwrap();
+            assert_eq!((g, &back, &entries[..]), (7, &env, &b"x"[..]));
+        }
+        let p = Persistent {
+            term: 9,
+            vote: Some(2),
+            runs: vec![(1, 1), (40, 9)],
+            configs: vec![(0, Membership::voters([1])), (41, m)],
+            base: (0, 0),
+        };
+        assert_eq!(decode_state(&encode_state(&p)).unwrap(), p);
+        let mut bad = encode_state(&p);
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(decode_state(&bad).is_err());
+    }
+}

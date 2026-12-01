@@ -766,7 +766,12 @@ fn class(record: &Record) -> Class {
         },
         Record::TurnRecord(_) => Class::Turn,
         Record::TurnBegin(_) | Record::BranchCreated(_) => Class::Copy,
-        Record::EffectResult(_) | Record::SnapshotMarker(_) => Class::None,
+        Record::EffectResult(_)
+        | Record::SnapshotMarker(_)
+        | Record::ClusterTerm(_)
+        | Record::ClusterConfig(_)
+        | Record::ClusterMeta(_)
+        | Record::OutboxDelivered(_) => Class::None,
     }
 }
 
@@ -828,6 +833,10 @@ fn every_record_with_an_audit_is_classified() {
         AuditEvent,
         SecretVersion,
         SecretLink,
+        ClusterTerm,
+        ClusterConfig,
+        ClusterMeta,
+        OutboxDelivered,
     ];
     let kinds: Vec<u8> = all.iter().map(|(r, _)| r.kind()).collect();
     assert_eq!(
