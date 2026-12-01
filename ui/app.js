@@ -612,10 +612,10 @@
     table(errors, "Error details", [["Change", (row) => row.kind], ["Error code", (row) => row.error_code], ["Message", (row) => row.message], ["Input", (row) => row.input], ["Turns", turnPair]], diff.errors.items);
     const resources = section(parent, "Resources", "diff-resources");
     table(resources, "Matched-turn resource percentiles", [["Resource", (row) => row.name], ["Production p50 / p95 / p99", (row) => `${row.value.prod.p50} / ${row.value.prod.p95} / ${row.value.prod.p99}`], ["Fork p50 / p95 / p99", (row) => `${row.value.fork.p50} / ${row.value.fork.p95} / ${row.value.fork.p99}`], ["p99 relative change", (row) => row.change]], [ { name: "Fuel", value: diff.resources.fuel, change: diff.resources.fuel_p99_change }, { name: "Memory (bytes)", value: diff.resources.memory, change: diff.resources.memory_p99_change } ]);
+    // One row per category; the turn ids wrap, a category lists up to 20
+    // and the groups above already link each change's first turns (#1066).
     const samples = section(parent, "Sample turns", "diff-samples");
-    for (const [category, entries] of Object.entries(diff.samples)) {
-      samples.append(element("h3", category.replaceAll("_", " ")), sampleLinks(entries));
-    }
+    samples.append(fields(Object.fromEntries(Object.entries(diff.samples).map(([category, entries]) => [category, sampleLinks(entries)]))));
     if (diff.irreversible) {
       const irreversible = section(parent, "Irreversible effects", "diff-irreversible");
       notice(irreversible, "These external effects cannot be undone by restoring actor state.");
@@ -625,8 +625,10 @@
     raw(parent, "Full diff JSON (server redactions preserved)", diff);
   }
 
+  // Bare turn ids flow on wrapping lines; a preview request, with its route
+  // and outcome, keeps a line of its own.
   function sampleLinks(entries) {
-    const list = element("ul");
+    const list = element("ul", null, (entries || []).every((entry) => typeof entry === "string") ? { class: "turn-links" } : {});
     for (const entry of entries || []) {
       const item = element("li");
       if (typeof entry === "string") item.append(turnLink(entry));
