@@ -171,3 +171,4 @@
 - [ADR 0169: A leader runs the whole node; a lost leadership is a restart](adr/0169-a-leader-runs-the-whole-node.md)
 - [ADR 0170: A follower fetches what its entries need before it writes them](adr/0170-a-follower-fetches-what-its-entries-need.md)
 - [ADR 0171: Shards: a node per led shard, outboxes and an epoch barrier](adr/0171-shards-a-node-per-led-shard.md)
+- [ADR 0172: A forward lasts while its leader is heard from](adr/0172-a-forward-lasts-while-its-leader-is-heard.md)

@@ -306,10 +306,31 @@ impl Member {
         self.leader_of(SHARD_0)
     }
 
-    /// The member that leads `shard`, if this member knows one.
+    /// The member that leads `shard`, if this member has heard from it
+    /// within an election timeout: a request for the shard does not go to a
+    /// leader cut off from this member (#1077).
     pub fn leader_of(&self, shard: GroupId) -> Option<pb::ClusterMember> {
-        let leader = self.group(shard)?.status().leader?;
+        let leader = self.group(shard)?.status().live_leader?;
         lock(&self.book).members.get(&leader).cloned()
+    }
+
+    /// Runs `work`, a request to member `node` as the leader of `shard`,
+    /// while this member hears from it as that leader; `None` as soon as it
+    /// does not ([`Member::leader_of`]). A request a leader held when it was
+    /// cut off or deposed ends within an election timeout, not when the
+    /// network's timeouts give up on it.
+    pub async fn while_leads<T>(
+        &self,
+        shard: GroupId,
+        node: NodeId,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let group = self.group(shard)?;
+        tokio::select! {
+            biased;
+            done = work => Some(done),
+            _ = group.wait_for(|s| s.fatal.is_some() || s.live_leader != Some(node)) => None,
+        }
     }
 
     /// The shard of `actor`: shard 0 for a pinned actor, else its hash.

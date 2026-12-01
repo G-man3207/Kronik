@@ -19,6 +19,10 @@ use kronik_sched::{NodeConfig, start_local};
 
 use crate::config::{Config, Overrides};
 
+/// How long a cluster member that lost shard 0 runs on, so that the
+/// requests its gateway held get their NOT_LEADER answers (#1077).
+const HELD_ANSWERS_GRACE: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     /// The configuration file [default: /etc/kronik/kronik.toml if it
@@ -1162,6 +1166,12 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
             Ok(())
         }
     };
+    if cluster.is_some() && served.is_err() {
+        // The gateway's connections are tasks of their own: the requests
+        // the member held answer NOT_LEADER (#1077) before it exits.
+        // ponytail: a fixed grace, not a count of requests in flight.
+        env.clock.sleep(HELD_ANSWERS_GRACE).await;
+    }
     // M24 §5.9: a graceful stop closes every WebSocket with 1012 and
     // `kronik: restart` and ends every SSE stream, and gives the writers
     // the grace to finish; the close inputs come from the next start.

@@ -766,3 +766,31 @@ fn a_learner_catches_up_without_counting_and_is_promoted() {
         assert_eq!(r.raft.as_ref().expect("up").voters(), [1, 2, 3, 4].into());
     }
 }
+
+#[test]
+fn a_follower_hears_its_leader_for_one_election_timeout() {
+    // Requests go only to a leader heard from within an election timeout
+    // (#1077): one cut off from this replica is not one to wait for.
+    let p = Persistent {
+        configs: vec![(0, Membership::voters([1, 2, 3]))],
+        ..Persistent::default()
+    };
+    let mut r = Raft::new(Config::new(2, 7), p, 0, 0);
+    assert_eq!(r.live_leader(), None);
+    let heartbeat = Envelope {
+        from: 1,
+        to: 2,
+        term: 1,
+        msg: Msg::Heartbeat { commit: 0 },
+    };
+    r.step(heartbeat.clone()).expect("a heartbeat");
+    assert_eq!(r.live_leader(), Some(1));
+    for _ in 1..r.cfg.election_ticks {
+        r.tick();
+    }
+    assert_eq!(r.live_leader(), Some(1), "heard within the timeout");
+    r.tick();
+    assert_eq!(r.live_leader(), None, "silent for a whole election timeout");
+    r.step(heartbeat).expect("a heartbeat");
+    assert_eq!(r.live_leader(), Some(1));
+}

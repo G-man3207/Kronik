@@ -10,7 +10,9 @@ runs, how a follower serves, and the order the brief's M16 is built in) and
 [ADR 0170](../adr/0170-a-follower-fetches-what-its-entries-need.md) (code,
 keys and secrets a follower fetches before it writes) and
 [ADR 0171](../adr/0171-shards-a-node-per-led-shard.md) (shards, the
-messages between them and the configuration barrier).
+messages between them and the configuration barrier) and
+[ADR 0172](../adr/0172-a-forward-lasts-while-its-leader-is-heard.md) (how
+long a request forwarded to a leader may wait).
 
 How this design upholds the invariants it touches:
 
@@ -96,6 +98,16 @@ address, which forwards each request to the leader's gateway and answers
 `NOT_LEADER` when no leader is known or the leader cannot be reached. The
 API socket and the API's listener are the leader's alone;
 `kronik cluster status` works on every member over the cluster port.
+
+A request goes only to a leader this member has heard from within an
+election timeout, and a forward lasts only while it still hears from that
+member as the leader ([ADR 0172](../adr/0172-a-forward-lasts-while-its-leader-is-heard.md)).
+A leader cut off from the others, or deposed, while it holds a request
+answers nothing this member would hear, and a dropped path holds a
+connection open without an error; the forward ends with `NOT_LEADER`
+within an election timeout instead. A leader that steps down answers what
+its gateway holds with `NOT_LEADER` as it goes, and a member that lost
+shard 0 gives those answers half a second to go out before it restarts.
 
 Some of what the log's entries need lives outside the log, so a follower
 fetches it from the leader that sent the entries before it writes them
@@ -183,7 +195,11 @@ ADR 0171 records the decisions; this is how they run.
    actors only. The API is the leader of shard 0's: reads of another
    shard's actor (state, history, timers) or turn go to that shard's leader
    (`/api/<s>`), scrubbed of shard 0's secrets; other requests act through
-   shard 0's node, and `kronik send` reaches any actor (item 6).
+   shard 0's node, and `kronik send` reaches any actor (item 6). Every
+   request to a shard's leader (`/gateway/<s>`, `/api/<s>`, `/run/<s>`,
+   `/pace`, `/barrier`) is bound to that leader as §5 describes; a
+   request for another shard's gateway waits for its answer up to the
+   gateway timeout, as one for this member's own shards does.
 5. **Configuration epochs.** Configuration is written on shard 0, as on a
    single node. The member book collects shard 0's committed configuration
    records (`Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
@@ -241,9 +257,6 @@ ADR 0171 records the decisions; this is how they run.
   propose` replays shard 0's history only (#1076, M18).
 - Placement: every member holds every shard. A cluster of many members
   would place each shard on a few of them (M17).
-- During a partition, a gateway request got no answer within its client's
-  10 s timeout; the client retried it at another member with the same
-  `Idempotency-Key` (#1077).
 - Members under the nonroot daemon (M21) have not been tried (#1078).
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`) and the
   shards' nodes with their outboxes and barrier (`tests/shards.rs`)
