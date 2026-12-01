@@ -62,10 +62,25 @@ documents that have to move with the code:
 | [`docs/perf.md`](docs/perf.md) | Measurements for this tree |
 | [`docs/adr/`](docs/adr/), [`docs/design/`](docs/design/) | Decisions and design notes for this tree |
 
-`docs/introduction.md`, `docs/concepts/architecture.md` and
-`docs/guides/quickstart.md` are short pointers. Older links, including from
-[kronik.se](https://www.kronik.se/), still use those paths. `scripts/ci.sh book`
-builds an mdBook from `docs/`.
+`docs/introduction.md`, `docs/concepts/architecture.md` and the guides other
+than operations, security and the agent guide are short pointers to the wiki.
+Older links, including from [kronik.se](https://www.kronik.se/), still use
+those paths. `scripts/ci.sh book` builds an mdBook from `docs/`.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| [`crates/`](crates/) | The Rust workspace: the `kronik` binary and the crates it is built from |
+| [`sdk/`](sdk/) | Actor SDKs for Rust, TypeScript, Python and Go |
+| [`wit/`](wit/), [`proto/`](proto/) | The actor ABI (WIT) and the log's protobuf schema, with the vendored OpenTelemetry protos |
+| [`ui/`](ui/) | The admin web interface, compiled into the binary |
+| [`examples/`](examples/) | Example actors in all four languages, foreign (OCI) actors and the GitHub flow fixture |
+| [`demo/`](demo/) | Demo scripts that run the real binary end to end |
+| [`scripts/`](scripts/) | CI, build, release, acceptance and end-to-end scripts; [`scripts/README.md`](scripts/README.md) lists them |
+| [`tests/`](tests/) | Data from released versions for the compatibility checks, and prebuilt test actors; each crate keeps its own tests |
+| [`docs/`](docs/) | Reference, decisions (ADRs), design notes and the mdBook |
+| [`action/`](action/), [`deploy/`](deploy/), [`tools/`](tools/) | The GitHub Action, systemd units and the load generator for `docs/perf.md` |
 
 ## Status
 

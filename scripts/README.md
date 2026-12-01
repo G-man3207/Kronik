@@ -1,0 +1,117 @@
+# Scripts
+
+Every script here is run by `scripts/ci.sh`, a workflow under
+`.github/workflows/`, another script, or a documented manual procedure. Each
+file starts with a comment that gives its usage and requirements.
+
+## CI and repository checks
+
+| Script | Purpose |
+| --- | --- |
+| `ci.sh` | Runs the CI steps locally, with the same commands as `ci.yml` |
+| `lib.sh` | Shell helpers that the other scripts and the demos source |
+| `check-ci-steps.py` | The workflow runs every default `ci.sh` step exactly once |
+| `check-doc-surface.py` | The CLI, API, WIT and error catalog have examples, and the security model matches the released isolation levels |
+| `check-book-links.py` | Internal links and anchors in the built book resolve |
+| `unsafe-allowlist.txt` | The files that may contain `unsafe` code, each with a reason (`ci.sh hygiene`) |
+| `dst.sh` | Deterministic simulation at the Definition of done's scale |
+| `tests/` | Unit tests for these scripts (`ci.sh action`) |
+
+## Building
+
+| Script | Purpose |
+| --- | --- |
+| `build-examples.sh` | The Rust example actors |
+| `build-examples-ts.sh` | The TypeScript example actors |
+| `build-examples-py-go.sh` | The Python and Go example actors |
+| `build-foreign-examples.sh` | The foreign (OCI) example actors |
+| `build-test-guests.sh` | Rebuilds the test actors committed under `tests/guests/` |
+| `build-microvm-tools.sh`, `e2fsprogs-1.47.2-directory-times.patch` | The pinned Firecracker guest tools (ADR 0095) |
+
+## Tool installers
+
+Each installs a pinned version and verifies its checksum.
+
+| Script | Installs |
+| --- | --- |
+| `install-mdbook.sh` | mdBook, for `ci.sh book` |
+| `install-actionlint.sh` | actionlint, for `ci.sh action` |
+| `install-zig.sh` | zig and cargo-zigbuild, for `ci.sh musl` and releases |
+| `install-sdk-tools.sh` | The Python and Go SDK toolchains, for `ci.sh sdks` |
+| `install-runsc.sh` | gVisor's `runsc`, for `ci.sh foreign` |
+
+## Releases
+
+| Script | Purpose |
+| --- | --- |
+| `release.sh` | Builds the release candidates into `dist/release/` |
+| `install.sh` | The installer that a release publishes |
+| `package-release.py`, `licenses/` | Packages a binary with its license notices |
+| `reproduce-release.py` | Builds one source twice and compares the output |
+| `set-version.py` | Moves every version site to a new version |
+| `e2e-install.sh` | Checks a release's `install.sh` on a clean Ubuntu |
+| `e2e-release-signatures.py` | Checks release signatures against a real Sigstore fixture |
+
+## Milestone acceptance
+
+The acceptance runs that the build brief's milestones name.
+
+| Script | Milestone |
+| --- | --- |
+| `acceptance-m1.sh`, `load-m1.py`, `e2e-m1.sh` | M1: the core runtime |
+| `acceptance-m3.sh` | M3: fork, replay and behavior diff |
+| `acceptance-m10-hold.sh` | M10: a held replay survives the CLI |
+| `acceptance-m15.sh` | M15: the Python and Go examples |
+| `acceptance-m24.sh`, `acceptance_m24.py`, `m24_ws.py` | M24: WebSocket and SSE connections |
+| `acceptance-m25.sh` | M25: streaming bodies |
+| `acceptance-m26.sh` | M26: blob storage |
+
+## End-to-end checks
+
+| Script | Checks |
+| --- | --- |
+| `e2e-init.sh` | `kronik init` projects in every language |
+| `e2e-webhook-relay.sh` | The webhook-relay example |
+| `e2e-acme-pebble.sh` | Gateway certificates from an ACME CA (Pebble) |
+| `e2e-keys.py`, `e2e-secrets.py`, `e2e-pkcs11.py` | M23: key and secret backends against emulators and SoftHSM2 |
+| `e2e-events.py`, `events-receiver.py` | M30: operational events |
+| `e2e-fleet.py`, `fleet-controller.py` | M29: fleet enrollment |
+| `e2e-github-flow.py` | The GitHub Action's propose, verify and promote jobs |
+| `e2e-ui-oidc.py`, `e2e-ui-oidc-sandbox.sh`, `requirements-oidc-tests.txt` | M27: the admin UI's browser acceptance with OIDC |
+| `test-ui-*.cjs` | Admin UI browser tests (`ci.sh ui`) |
+| `identity-examples.sh`, `identity-examples.py` | Identity replay of every example app |
+| `kronikd.py` | Starts a real `kronik serve` for the Python scripts |
+
+## Isolation
+
+| Script | Purpose |
+| --- | --- |
+| `isolation-ci.py` | The steps of the `isolation` workflow |
+| `isolation-conformance.py`, `isolation-conformance-test.py` | The foreign-isolation proof (ADR 0064) and its regression tests |
+| `proof-rootless.sh` | The installed rootless proof |
+
+## Robustness and performance
+
+| Script | Purpose |
+| --- | --- |
+| `chaos.py` | The crash test: `kill -9` under load |
+| `chaos-retention.py` | Retention under `kill -9` |
+| `runbook-drills.py` | Backup, restore, crash recovery and credential rotation drills |
+| `perf-m1.sh` | Throughput and latency of committed turns (`docs/perf.md`) |
+| `bench-privacy.sh` | The cost of privacy mode |
+| `benchmark-single-node.py`, `check-performance.py` | Single-node benchmark reports and their comparison |
+
+## Compatibility
+
+| Script | Purpose |
+| --- | --- |
+| `verify-compatibility.py` | Released logs and components through a candidate binary |
+| `compatibility-contracts.py` | Backward compatibility of the published JSON contracts |
+| `compatibility-corpus.py`, `promote-compatibility-corpus.py` | Records released data under `tests/compatibility/` |
+
+## Throwaway services
+
+| Script | Runs a command against |
+| --- | --- |
+| `jaeger.sh` | A local Jaeger (OpenTelemetry) |
+| `s3.sh` | A local S3-compatible server (`ci.sh s3`) |
