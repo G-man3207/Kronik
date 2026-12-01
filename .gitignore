@@ -17,3 +17,8 @@ dist/
 # Python caches from repository tooling.
 __pycache__/
 *.pyc
+
+# Locally installed AI-agent skills (`npx skills`): contributor tooling, not
+# part of the project.
+.agents/
+skills-lock.json
