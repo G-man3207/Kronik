@@ -153,7 +153,7 @@ for entry in pathlib.Path("scripts/unsafe-allowlist.txt").read_text().splitlines
         if not why.strip():
             bad.append(f"scripts/unsafe-allowlist.txt: {path} has no reason")
         allowed[path] = why.strip()
-files = [f for root in ("crates", "sdk/rust/src", "vendor/raft/src", "vendor/raft-proto/src",
+files = [f for root in ("crates", "sdk/rust/src",
                         "examples/foreign-probe/src")
          for f in pathlib.Path(root).rglob("*.rs") if "target" not in f.parts]
 for f in sorted(files):

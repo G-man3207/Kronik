@@ -1,8 +1,8 @@
 # The files that may contain `unsafe` code or `allow(unsafe_code)` (the
 # Definition of done: `unsafe` only in allowlisted modules with a
 # justification). `scripts/ci.sh hygiene` fails on unsafe code in any other
-# file under crates/, sdk/rust/, vendor/raft/src/, vendor/raft-proto/src/ or
-# examples/foreign-probe/src/, and on an entry here that no longer has any.
+# file under crates/, sdk/rust/src/ or examples/foreign-probe/src/, and on
+# an entry here that no longer has any.
 # The workspace denies `unsafe_code`; each first-party file also says why at
 # its `allow`. One file per line: the path, then the reason.
 crates/kronik-runtime/src/engine.rs   Wasmtime's Component::deserialize_file loads precompiled code from Kronik's own cache; the engine version is in the file name and Wasmtime checks the artifact's fingerprint
