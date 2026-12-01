@@ -236,6 +236,9 @@ ADR 0171 records the decisions; this is how they run.
   events) are shard 0's; `kronik propose` replays shard 0's history only.
 - Placement: every member holds every shard. A cluster of many members
   would place each shard on a few of them.
+- A gateway request sent to a member that is cut off from the others
+  waits for the cluster port's 10 s request timeout before it answers 503;
+  a client retries it at another member with the same `Idempotency-Key`.
 - Rootless members.
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`) and the
   shards' nodes with their outboxes and barrier (`tests/shards.rs`)
