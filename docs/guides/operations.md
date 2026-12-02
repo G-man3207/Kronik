@@ -1207,6 +1207,12 @@ systemctl start kronik
 kronik cluster status --config /etc/kronik/kronik.toml
 ```
 
+`join` refuses a `master_key_file` that holds another key, after the leader
+has added the member (running `join` again gets the same member id back). A
+member that `serve --init` set up has a key of its own, and a data
+directory with a log: stop its daemon, empty the data directory and remove
+the key before `join`.
+
 Send gateway traffic to any member: a follower of shard 0 forwards it to
 that shard's leader, which hands each request to the member that leads its
 actor's shard. The API socket and `admin_listen` answer only on the leader
@@ -1218,6 +1224,39 @@ runs; it returns once every shard has removed the member, and then you stop
 the daemon. What a cluster does not do yet (blobs, snapshot install for a
 member that falls behind retention, the features refused above) is listed
 in the design's §9.
+
+### Members under the nonroot service
+
+Members can run the [nonroot service](#the-nonroot-service)
+(`serve --init --rootless`). Run the `kronik cluster` commands as root, as
+above. `cluster init` and `cluster join` give up root for the data
+directory's owner, `kronik`, before they write in it, as `kronik restore`
+does, so nothing in it is root's. `join` writes the cluster's master key first, as root, to `[keys]
+master_key_file`; that must be a path only root controls, as
+`--init --rootless` requires, because the unit hands the file to the daemon
+as a credential. `token`, `status` and `leave` only read the member's
+files. On each member that joins:
+
+```sh
+kronik serve --init --rootless     # the user, the unit, a data directory and a key of its own
+systemctl stop kronik
+find /var/lib/kronik -mindepth 1 -delete    # keep the directory, which belongs to kronik
+rm /etc/kronik/master.key                   # join writes the cluster's
+kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 "$(cat token)"
+systemctl start kronik
+```
+
+The nonroot service binds its gateway, API socket, API TCP listener and
+admin listener as it starts, before it gives up its privileges. While a
+member follows shard 0, its gateway forwards to the leader on that
+listener. Its API socket answers `NOT_LEADER` at once (a root follower has
+no socket, which the CLI reports). Connections to its API TCP listener and
+to `admin_listen` are closed at once, so a health check of a follower fails
+at once with either kind of service. The cluster port is above 1024 and
+needs nothing from the unit. Three nonroot members (Debian 13 and Ubuntu
+24.04, systemd 257 and 255, 16 shards) passed `scripts/cluster-partition.py`,
+a rolling restart, `kill -9` of the leader of shard 0 under load, and a
+rejoin from an emptied data directory.
 
 ## kronik doctor
 

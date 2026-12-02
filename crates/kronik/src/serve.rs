@@ -766,7 +766,7 @@ fn gateway_config(config: &Config) -> GatewayConfig {
     }
 }
 
-async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<()> {
+async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Result<()> {
     // No core dumps or ptrace by other users: the process holds the master
     // key, secrets and plain subject data (PR_SET_DUMPABLE 0).
     if let Err(e) =
@@ -813,17 +813,33 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
         concurrency,
         connections_cap,
     );
+    // The nonroot service's acceptor holds the API socket from the start.
+    let mut accepted = early.acceptor.take().map(accept_channel).transpose()?;
     // A cluster member (M16, ADR 0169) runs the nodes of the shards above 0
     // it leads, and follows shard 0 until it leads it; then this node runs
-    // on shard 0's replicated log.
-    let cluster =
-        crate::cluster::Cluster::open(&env, &config, &node_config, gateway_config(&config)).await?;
-    if cluster.is_some() && early.ownership.is_some() {
-        anyhow::bail!("a cluster member does not run as `serve --rootless` in this version");
-    }
+    // on shard 0's replicated log. Under `--rootless` it takes the lock, and
+    // while it follows it serves its gateway on the listener bound above and
+    // refuses what the other early listeners accept (#1078).
+    let cluster = crate::cluster::Cluster::open(
+        &env,
+        &config,
+        &node_config,
+        gateway_config(&config),
+        &mut early.ownership,
+    )
+    .await?;
     if let Some(cluster) = &cluster {
         node_config.cluster = Some(cluster.handle());
-        node_config.replication = Some(cluster.lead(&config).await?);
+        let admin = early.admin.as_ref().and_then(|admin| admin.as_ref().ok());
+        let refusing = crate::cluster::refuse_while_following(
+            accepted.as_mut(),
+            [early.api_tcp.as_ref(), admin],
+        );
+        node_config.replication = Some(tokio::select! {
+            biased;
+            replicated = cluster.lead(&config, early.gateway.as_ref()) => replicated?,
+            refused = refusing => match refused? {},
+        });
     }
     // A cluster member locked the data directory before it opened the log.
     let ownership = match &cluster {
@@ -1039,8 +1055,8 @@ async fn serve(args: ServeArgs, config: Config, early: Early) -> anyhow::Result<
     }
     let api = Arc::new(api.with_event_feed(event_feed));
     let api_socket = &config.server.api_socket;
-    let unix = match early.acceptor {
-        Some(acceptor) => UnixApi::Accepted(accept_channel(acceptor)?),
+    let unix = match accepted {
+        Some(conns) => UnixApi::Accepted(conns),
         None => UnixApi::Listener(
             kronik_api::server::bind(api_socket)
                 .with_context(|| format!("binding the API on {}", api_socket.display()))?,

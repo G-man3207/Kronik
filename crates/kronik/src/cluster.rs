@@ -130,25 +130,15 @@ fn one() -> u32 {
 }
 
 pub fn run(cmd: ClusterCommand) -> std::process::ExitCode {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return std::process::ExitCode::FAILURE;
-        }
+    // `init` and `join` make their own runtimes, on either side of giving up
+    // root (M21).
+    let result = match cmd {
+        ClusterCommand::Init(a) => init(a),
+        ClusterCommand::Token(a) => token(a),
+        ClusterCommand::Join(a) => join(a),
+        ClusterCommand::Status(a) => runtime().and_then(|rt| rt.block_on(status(a))),
+        ClusterCommand::Leave(a) => runtime().and_then(|rt| rt.block_on(leave(a))),
     };
-    let result = rt.block_on(async move {
-        match cmd {
-            ClusterCommand::Init(a) => init(a).await,
-            ClusterCommand::Token(a) => token(a),
-            ClusterCommand::Join(a) => join(a).await,
-            ClusterCommand::Status(a) => status(a).await,
-            ClusterCommand::Leave(a) => leave(a).await,
-        }
-    });
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -158,8 +148,40 @@ pub fn run(cmd: ClusterCommand) -> std::process::ExitCode {
     }
 }
 
+/// A runtime on this thread alone: dropping it leaves the process with one
+/// thread, which giving up root needs.
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting the runtime")
+}
+
 fn load_config(path: &Path) -> anyhow::Result<Config> {
     Config::load(path).map_err(|e| anyhow!("{e}"))
+}
+
+/// The owner of a data directory that the nonroot service owns, when this
+/// runs as root: `init` and `join` write in it as that owner, so that they
+/// leave nothing of root's there (M21, as `restore` does).
+fn data_owner(config: &Config) -> anyhow::Result<Option<(u32, u32)>> {
+    crate::cli::userns::data_dir_owner(&config.server.data_dir).map_err(with_hint)
+}
+
+/// Gives up root for good, for the data directory's owner. The process must
+/// have one thread: no runtime may be running.
+fn become_owner(owner: Option<(u32, u32)>) -> anyhow::Result<()> {
+    match owner {
+        Some((uid, gid)) => crate::cli::userns::become_owner(uid, gid).map_err(with_hint),
+        None => Ok(()),
+    }
+}
+
+fn with_hint(e: kronik_core::error::ApiError) -> anyhow::Error {
+    match &e.hint {
+        Some(hint) => anyhow!("{e}\nhint: {hint}"),
+        None => anyhow!("{e}"),
+    }
 }
 
 fn cluster_dir(config: &Config) -> PathBuf {
@@ -354,8 +376,11 @@ fn lock(config: &Config) -> anyhow::Result<kronik_privacy::key_source::DataOwner
         .map_err(|e| anyhow!("{e} (stop the daemon first)"))
 }
 
-async fn init(args: InitArgs) -> anyhow::Result<()> {
+fn init(args: InitArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config.config)?;
+    // Nothing here needs root: as root over the nonroot service's directory,
+    // everything is written as its owner.
+    become_owner(data_owner(&config)?)?;
     let _lock = lock(&config)?;
     let dir = cluster_dir(&config);
     if dir.join("member.json").exists() {
@@ -379,7 +404,7 @@ async fn init(args: InitArgs) -> anyhow::Result<()> {
     // The shard map, and the actors the node has so far, which stay on
     // shard 0 with their history: committed records of the log's term 0.
     let pinned = if args.shards > 1 {
-        mark_shards(&config, args.shards).await?
+        runtime()?.block_on(mark_shards(&config, args.shards))?
     } else {
         0
     };
@@ -542,8 +567,16 @@ struct NotLeader {
     leader: Option<String>,
 }
 
-async fn join(args: JoinArgs) -> anyhow::Result<()> {
+fn join(args: JoinArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config.config)?;
+    let owner = data_owner(&config)?;
+    if owner.is_some() {
+        // Root writes the cluster's master key where the nonroot service's
+        // unit loads it from as a credential: only at a path that root alone
+        // controls, as `serve --init --rootless` requires.
+        crate::init::reject_key_in_data_directory(&config)?;
+        crate::init::reject_key_in_writable_place(&config)?;
+    }
     let _lock = lock(&config)?;
     let dir = cluster_dir(&config);
     if dir.join("member.json").exists() {
@@ -570,26 +603,8 @@ async fn join(args: JoinArgs) -> anyhow::Result<()> {
         advertise: args.advertise.clone(),
         gateway: gateway.clone(),
     })?);
-    let mut addr = t.address.clone();
-    let res = loop {
-        let (status, reply) = transport::call(&addr, tls.clone(), "/join", body.clone()).await?;
-        match status {
-            200 => break serde_json::from_slice::<JoinResponse>(&reply).context("join reply")?,
-            409 => {
-                let nl: NotLeader = serde_json::from_slice(&reply).context("join reply")?;
-                match nl.leader {
-                    Some(l) if l != addr => addr = l,
-                    _ => {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            }
-            _ => bail!(
-                "joining refused ({status}): {}",
-                String::from_utf8_lossy(&reply)
-            ),
-        }
-    };
+    // The runtime, and every thread it had, is gone before root is given up.
+    let res = runtime()?.block_on(ask_to_join(t.address.clone(), tls, body))?;
     if let Some(material) = &res.master_key {
         let path = config.keys.master_key_file.clone().ok_or_else(|| {
             anyhow!("the cluster uses a master key file: set [keys] master_key_file")
@@ -603,6 +618,8 @@ async fn join(args: JoinArgs) -> anyhow::Result<()> {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
+    // The rest goes into the data directory, as its owner.
+    become_owner(owner)?;
     std::fs::create_dir_all(&dir)?;
     write_private(&dir.join("ca.pem"), res.ca.as_bytes())?;
     write_private(&dir.join("ca.key"), res.ca_key.as_bytes())?;
@@ -638,6 +655,34 @@ async fn join(args: JoinArgs) -> anyhow::Result<()> {
         res.cluster_id, res.node
     );
     Ok(())
+}
+
+/// Asks the member in the token, and then the leader it names, to add this
+/// one.
+async fn ask_to_join(
+    mut addr: String,
+    tls: Arc<rustls::ClientConfig>,
+    body: Bytes,
+) -> anyhow::Result<JoinResponse> {
+    loop {
+        let (status, reply) = transport::call(&addr, tls.clone(), "/join", body.clone()).await?;
+        match status {
+            200 => return serde_json::from_slice(&reply).context("join reply"),
+            409 => {
+                let nl: NotLeader = serde_json::from_slice(&reply).context("join reply")?;
+                match nl.leader {
+                    Some(l) if l != addr => addr = l,
+                    _ => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+            _ => bail!(
+                "joining refused ({status}): {}",
+                String::from_utf8_lossy(&reply)
+            ),
+        }
+    }
 }
 
 async fn status(args: ConfigArg) -> anyhow::Result<()> {
@@ -1893,12 +1938,15 @@ impl Cluster {
     /// Starts the member when the data directory belongs to a cluster, and
     /// the nodes of the shards above 0 it comes to lead: each on
     /// `template`, with `gateway` for its gateway, sharing one code store and
-    /// `concurrency` turn permits with the others.
+    /// `concurrency` turn permits with the others. A member takes `held`,
+    /// the data directory's lock that `serve --rootless` took before it gave
+    /// up its privileges; otherwise it locks the directory itself.
     pub async fn open(
         env: &Env,
         config: &Config,
         template: &kronik_sched::NodeConfig,
         gateway: kronik_gateway::GatewayConfig,
+        held: &mut Option<kronik_privacy::key_source::DataOwnership>,
     ) -> anyhow::Result<Option<Cluster>> {
         let dir = cluster_dir(config);
         if !dir.join("member.json").exists() {
@@ -1907,9 +1955,11 @@ impl Cluster {
         let file = load_member(&dir)?;
         let id = identity(&dir)?;
         let data = config.server.data_dir.clone();
-        let ownership: Ownership = Arc::new(std::sync::Mutex::new(Some(
-            kronik_privacy::key_source::lock_data(&data).map_err(|e| anyhow!("{e}"))?,
-        )));
+        let lock = match held.take() {
+            Some(lock) => lock,
+            None => kronik_privacy::key_source::lock_data(&data).map_err(|e| anyhow!("{e}"))?,
+        };
+        let ownership: Ownership = Arc::new(std::sync::Mutex::new(Some(lock)));
         let links = Links::new(transport::client_config(&id)?);
         let code = data.join("code");
         let node: NodeSlot = Arc::new(OnceLock::new());
@@ -2067,9 +2117,20 @@ impl Cluster {
 
     /// Follows until this member leads shard 0 with everything committed,
     /// forwarding gateway requests to the leader meanwhile; then hands the
-    /// log to the node's writer.
-    pub async fn lead(&self, config: &Config) -> anyhow::Result<kronik_log::Replicated> {
-        let front = follow(self.member.clone(), config.http_listen());
+    /// log to the node's writer. The follower serves on `early`, the
+    /// gateway's listener that `serve --rootless` bound while it could
+    /// (ports 80 and 443), which the node's gateway takes over afterwards;
+    /// otherwise it binds the gateway's address until then.
+    pub async fn lead(
+        &self,
+        config: &Config,
+        early: Option<&std::net::TcpListener>,
+    ) -> anyhow::Result<kronik_log::Replicated> {
+        let early = early
+            .map(std::net::TcpListener::try_clone)
+            .transpose()
+            .context("sharing the gateway's listener with the follower")?;
+        let front = follow(self.member.clone(), config.http_listen(), early);
         tokio::pin!(front);
         loop {
             let meta = self.member.meta();
@@ -2515,10 +2576,16 @@ fn under_replicated(s: &GroupStatus) -> Option<bool> {
 }
 
 /// A follower's gateway: every request goes to the leader's gateway.
-async fn follow(member: Arc<Member>, listen: SocketAddr) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding the follower's gateway on {listen}"))?;
+async fn follow(
+    member: Arc<Member>,
+    listen: SocketAddr,
+    early: Option<std::net::TcpListener>,
+) -> anyhow::Result<()> {
+    let listener = match early {
+        Some(listener) => tokio::net::TcpListener::from_std(listener),
+        None => tokio::net::TcpListener::bind(listen).await,
+    }
+    .with_context(|| format!("binding the follower's gateway on {listen}"))?;
     tracing::info!(%listen, "following: gateway requests go to the leader");
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -2539,6 +2606,67 @@ async fn follow(member: Arc<Member>, listen: SocketAddr) -> anyhow::Result<()> {
                 .await;
         });
     }
+}
+
+/// The API socket's connections, as `serve --rootless` gets them from its
+/// acceptor, with the caller's uid.
+pub type ApiConnections = tokio::sync::mpsc::Receiver<(std::os::unix::net::UnixStream, u32)>;
+
+const FOLLOWER_API: &str = "this cluster member follows shard 0: the API answers on the member \
+     that leads shard 0, which `kronik cluster status` names as metadata.leader_member_id";
+
+/// Answers what `serve --rootless` accepts while this member follows shard
+/// 0, until the caller drops it once the member leads (#1078). A root member
+/// binds its API socket, its API's TCP listener and its admin listener only
+/// when it leads, so a client of a follower is refused at once; the nonroot
+/// service binds them at its start, and a client would otherwise wait until
+/// this member led, maybe never. The API socket's clients get `NOT_LEADER`;
+/// a connection to a TCP listener, which may speak TLS, is closed.
+pub async fn refuse_while_following(
+    mut api: Option<&mut ApiConnections>,
+    tcp: [Option<&std::net::TcpListener>; 2],
+) -> anyhow::Result<Infallible> {
+    let [first, second] = tcp.map(|l| {
+        l.map(|l| tokio::net::TcpListener::from_std(l.try_clone()?))
+            .transpose()
+    });
+    let (first, second) = (first?, second?);
+    async fn next(listener: Option<&tokio::net::TcpListener>) {
+        match listener {
+            // Dropped: closed.
+            Some(l) => drop(l.accept().await),
+            None => std::future::pending().await,
+        }
+    }
+    loop {
+        tokio::select! {
+            biased;
+            Some((stream, _)) = async {
+                match api.as_mut() {
+                    Some(conns) => conns.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tokio::spawn(not_leader_over(stream));
+            }
+            () = next(first.as_ref()) => {}
+            () = next(second.as_ref()) => {}
+        }
+    }
+}
+
+/// Answers every request on an API socket's connection with `NOT_LEADER`.
+async fn not_leader_over(stream: std::os::unix::net::UnixStream) {
+    let Ok(stream) = stream
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::UnixStream::from_std(stream))
+    else {
+        return;
+    };
+    let service = service_fn(|_| async { Ok::<_, Infallible>(not_leader(FOLLOWER_API)) });
+    let _ = http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
 }
 
 fn refused(code: kronik_core::error::ErrorCode, msg: &str) -> hyper::Response<Full<Bytes>> {

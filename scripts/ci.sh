@@ -554,6 +554,10 @@ step_foreign() {
     # user (no copy of the host's /etc).
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --bin kronik restore::tests
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --test restore_drop
+    # Cluster members under the nonroot service (#1078): `cluster init` and
+    # `join` as root over that user's directories, and two members as
+    # `serve --rootless`, in the same kind of mount namespace.
+    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --test cluster_nonroot
     # Issue #136: payments-platform dogfood scenarios need billing-ts WASM and
     # fake-payments in gVisor (same root + runsc gate as the tests above).
     local kronik
