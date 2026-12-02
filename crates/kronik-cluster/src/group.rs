@@ -1149,6 +1149,8 @@ fn delivered_kind(kind: u8) -> bool {
                 | k::SIMULATOR_CONFIG
                 | k::SECRET_VERSION
                 | k::SECRET_LINK
+                | k::PRIVACY_MODE
+                | k::ERASURE
         )
 }
 

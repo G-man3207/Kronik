@@ -1337,6 +1337,14 @@ fn cluster_records_v1() {
         }),
     );
     decoded(
+        "cluster-meta-keys-v1",
+        &Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Keys(pb::ClusterKeys {
+                revision: 12,
+            })),
+        }),
+    );
+    decoded(
         "outbox-delivered-v1",
         &Record::OutboxDelivered(pb::OutboxDelivered {
             shard: 2,
