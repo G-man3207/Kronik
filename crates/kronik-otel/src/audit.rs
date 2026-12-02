@@ -803,15 +803,18 @@ fn projected_lines(
                 ));
             }
         }
+        // A shard above 0 has copies of shard 0's secret records (ADR 0178).
         Record::SecretVersion(version) => {
-            let (action, details) = secret_version_details(version)?;
-            out.push(line(
-                "secret_version",
-                action,
-                version.audit.as_ref(),
-                None,
-                details,
-            ));
+            if !matches!(source, SourcePos::Actor { shard: Some(_), .. }) {
+                let (action, details) = secret_version_details(version)?;
+                out.push(line(
+                    "secret_version",
+                    action,
+                    version.audit.as_ref(),
+                    (version.epoch > 0).then_some(version.epoch),
+                    details,
+                ));
+            }
         }
         Record::SecretLink(link) => {
             if !matches!(source, SourcePos::Actor { shard: Some(_), .. }) {
