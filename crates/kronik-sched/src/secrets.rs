@@ -2,7 +2,7 @@
 //!
 //! A caller admitting a live turn must persist TurnBegin before calling
 //! `resolve_secret`; inventory and explicit management are separate I/O work.
-pub(crate) mod coverage;
+pub mod coverage;
 mod file_data;
 mod native_current;
 pub(crate) mod recovery;

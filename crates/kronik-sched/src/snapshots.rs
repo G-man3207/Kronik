@@ -293,6 +293,47 @@ pub fn retention_plan(
     RetentionPlan { base, keep }
 }
 
+/// The snapshots that a shard's leader keeps ([`retention_plan`]) for a
+/// start in its window: the base, or the base to be, and those after it.
+fn window_snapshots(
+    snapshots: &[SnapshotPoint],
+    plan: &RetentionPlan,
+    log_first: Lsn,
+    erasure_floor: Option<Lsn>,
+) -> Vec<SnapshotPoint> {
+    let from = plan.base.max(erasure_floor).unwrap_or(0);
+    snapshots
+        .iter()
+        .copied()
+        .filter(|s| plan.keep.contains(&s.lsn) && s.lsn >= from)
+        .filter(|s| log_first <= 1 || s.lsn + 1 >= log_first)
+        .collect()
+}
+
+/// Which of the snapshots `kept` in its leader's window a cluster's follower
+/// that holds `held` keeps copies of (M16): the first, the base, and one per
+/// step after it. Those it holds stay as long as they serve, so a base that
+/// moves costs one copy.
+pub fn copied_snapshots(
+    kept: &[SnapshotPoint],
+    held: &std::collections::BTreeSet<Lsn>,
+    step_ms: u64,
+) -> std::collections::BTreeSet<Lsn> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut next = kept.first();
+    while let Some(at) = next {
+        out.insert(at.lsn);
+        let after = |s: &&SnapshotPoint| s.lsn > at.lsn;
+        let since = |s: &SnapshotPoint| s.logical_time_ms.saturating_sub(at.logical_time_ms);
+        next = kept
+            .iter()
+            .filter(after)
+            .rfind(|s| since(s) <= step_ms && held.contains(&s.lsn))
+            .or_else(|| kept.iter().filter(after).find(|s| since(s) >= step_ms));
+    }
+    out
+}
+
 /// One file of a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFile {
@@ -432,6 +473,37 @@ fn hash_file(path: &Path) -> std::io::Result<(u64, String)> {
 }
 
 pub use crate::durable::write_synced;
+
+/// fsyncs the files `rel` of the snapshot directory `dir`, and every
+/// directory of it that holds one.
+fn sync_files<'a>(dir: &Path, rel: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for r in rel {
+        let path = dir.join(r);
+        crate::durable::sync(&path)?;
+        let mut above = path.parent();
+        while let Some(d) = above.filter(|d| d.starts_with(dir)) {
+            dirs.insert(d.to_path_buf());
+            above = d.parent();
+        }
+    }
+    dirs.iter().rev().try_for_each(|d| crate::durable::sync(d))
+}
+
+/// The segments of a log, whose segments start at `starts`, that a start from
+/// `snapshot` at `lsn` reads: the records after it, and the `TurnBegin` of a
+/// turn open in it (#35).
+fn start_segments(
+    snapshot: &Path,
+    lsn: Lsn,
+    starts: &[Lsn],
+) -> Result<Vec<String>, kronik_store::StoreError> {
+    let open = kronik_store::snapshot::open_turn_segment(snapshot)?;
+    let needed = open.map_or(lsn + 1, |segment| segment.min(lsn + 1));
+    let from = starts.iter().rposition(|s| *s <= needed).unwrap_or(0);
+    let names = starts.iter().skip(from);
+    Ok(names.map(|s| kronik_log::segment_name(*s)).collect())
+}
 
 /// What [`prepare_state`] decides, without doing it.
 #[derive(Debug)]
@@ -577,6 +649,224 @@ pub fn prepare_state(data: &Path, branch: &str) -> Result<Option<Lsn>, String> {
     tracing::warn!(lsn = m.lsn, snapshot = %m.id, "installed a snapshot as the branch's state");
     Ok(Some(m.lsn))
 }
+
+// ---- a cluster's follower (M16) ----------------------------------------------
+
+/// The name prefix of a snapshot that a follower fetched from its shard's
+/// leader and whose positions are still those of the leader's log.
+const INCOMING: &str = ".in-";
+const FETCHING: &str = ".tmp-fetch";
+
+/// The LSNs of the snapshots a follower holds: adopted, and fetched.
+pub fn held(data: &Path, branch: &str) -> std::collections::BTreeSet<Lsn> {
+    let mut out = complete(data, branch);
+    out.extend(incoming(data, branch).iter().map(|(lsn, _)| *lsn));
+    out
+}
+
+/// The LSNs of the branch's complete snapshots ([`list`] reads their
+/// manifests).
+pub fn complete(data: &Path, branch: &str) -> std::collections::BTreeSet<Lsn> {
+    named(data, branch, "").into_iter().map(|s| s.0).collect()
+}
+
+/// The fetched snapshots, oldest first.
+fn incoming(data: &Path, branch: &str) -> Vec<(Lsn, PathBuf)> {
+    named(data, branch, INCOMING)
+}
+
+fn named(data: &Path, branch: &str, prefix: &str) -> Vec<(Lsn, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(snapshots_dir(data, branch)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(Lsn, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let lsn = name.to_str()?.strip_prefix(prefix)?.parse().ok()?;
+            Some((lsn, e.path()))
+        })
+        .filter(|(_, dir)| dir.join("manifest.json").exists())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Deletes the snapshot directory `dir`, under another name: what a crash
+/// leaves of it is swept, and never taken for a snapshot.
+fn discard(dir: &Path) -> std::io::Result<()> {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let gone = dir.with_file_name(format!(".tmp-gone-{name}"));
+    if gone.exists() {
+        std::fs::remove_dir_all(&gone)?;
+    }
+    crate::durable::rename(dir, &gone)?;
+    crate::durable::sync(gone.parent().unwrap_or(&gone))?;
+    std::fs::remove_dir_all(&gone)
+}
+
+/// An empty directory to fetch a snapshot into.
+pub fn begin_fetch(data: &Path, branch: &str) -> std::io::Result<PathBuf> {
+    let root = snapshots_dir(data, branch);
+    crate::durable::create_dir_all(data, &root)?;
+    sweep_partial(&root);
+    let dir = root.join(FETCHING);
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// What a start from a snapshot needs beside it and the log after it.
+#[derive(Debug, Default)]
+pub struct Needs {
+    /// The code hashes of its deployments, in hex.
+    pub code: std::collections::BTreeSet<String>,
+    /// The blobs its state roots.
+    pub blobs: Vec<pb::BlobRef>,
+    /// The erasures it knows, through their key versions: no blob of theirs.
+    pub erasures: Vec<(String, u32)>,
+}
+
+/// The [`Needs`] of the snapshot whose files are in `dir`.
+pub fn needs(dir: &Path) -> Result<Needs, kronik_store::StoreError> {
+    use kronik_store::snapshot;
+    Ok(Needs {
+        code: snapshot::deployment_code_hashes(dir)?,
+        blobs: snapshot::state_blob_roots(&dir.join("state.db"))?,
+        erasures: snapshot::erasures(dir)?,
+    })
+}
+
+/// Names the snapshot fetched into `dir`, whose files are complete and
+/// checked against `manifest`, durably: [`adopt`] takes it from here.
+pub fn finish_fetch(
+    data: &Path,
+    branch: &str,
+    dir: &Path,
+    manifest: &Manifest,
+) -> std::io::Result<()> {
+    write_synced(
+        &dir.join("manifest.json"),
+        &serde_json::to_vec_pretty(manifest)?,
+    )?;
+    sync_files(dir, manifest.files.iter().map(|f| Path::new(&f.path)))?;
+    let root = snapshots_dir(data, branch);
+    let dest = root.join(format!("{INCOMING}{}", dir_name(manifest.lsn)));
+    if dest.exists() {
+        discard(&dest)?;
+    }
+    crate::durable::rename(dir, &dest)?;
+    crate::durable::sync(&root)
+}
+
+/// Deletes the snapshots a follower holds that are not in `keep`.
+pub fn drop_held(
+    data: &Path,
+    branch: &str,
+    keep: &std::collections::BTreeSet<Lsn>,
+) -> std::io::Result<()> {
+    let adopted = named(data, branch, "");
+    for (lsn, dir) in adopted.into_iter().chain(incoming(data, branch)) {
+        if !keep.contains(&lsn) {
+            discard(&dir)?;
+            tracing::info!(
+                lsn,
+                "deleted a snapshot that the shard's leader does not keep"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Makes the fetched snapshots through `upto`, up to which the log has
+/// committed, snapshots of this data directory: their records' positions
+/// become those of this log, which no node writes now. One that the log does
+/// not reach waits; one from before the log's first record is deleted. One
+/// that fails does not keep the others out; the first error is returned.
+// ponytail: reads the log from its start for each snapshot (one a thinning
+// step); read the segments' footers instead if a profile shows it.
+pub async fn adopt(
+    env: &kronik_core::env::Env,
+    data: &Path,
+    branch: &str,
+    upto: Lsn,
+) -> Result<(), String> {
+    let log = data.join("branches").join(branch).join("log");
+    let reader = kronik_log::LogReader::new(env.clone(), log.clone(), branch.to_owned());
+    let mut result = Ok(());
+    for (lsn, dir) in incoming(data, branch) {
+        if lsn > upto {
+            break;
+        }
+        let starts = kronik_log::segment_starts(&log).map_err(|e| e.to_string())?;
+        let first = starts.first().copied().unwrap_or(1);
+        let dest = snapshots_dir(data, branch).join(dir_name(lsn));
+        let adopted = if lsn + 1 < first || dest.join("manifest.json").exists() {
+            discard(&dir).map_err(|e| e.to_string())
+        } else {
+            relocate(&reader, &dir, lsn, &starts, &dest).await
+        };
+        if let Err(e) = adopted {
+            result = result.and(Err(format!("adopting the snapshot at lsn {lsn}: {e}")));
+        }
+    }
+    result
+}
+
+/// Adopts the snapshot fetched into `dir` as `dest`.
+async fn relocate(
+    reader: &kronik_log::LogReader,
+    dir: &Path,
+    lsn: Lsn,
+    starts: &[Lsn],
+    dest: &Path,
+) -> Result<(), String> {
+    let first = starts.first().copied().unwrap_or(1);
+    let state = dir.join("state.db");
+    let failed = |e: &dyn std::fmt::Display| format!("state.db: {e}");
+    let mut relocation =
+        kronik_store::snapshot::Relocation::begin(&state).map_err(|e| failed(&e))?;
+    let (mut next, mut error) = (first, None);
+    reader
+        .read(first, lsn, |c| {
+            if error.is_none() {
+                error = relocation.record(c.lsn, c.pos).err();
+            }
+            next = c.lsn + 1;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("reading the log: {e}"))?;
+    if let Some(e) = error {
+        return Err(failed(&e));
+    }
+    if next <= lsn {
+        return Err(format!("the log ends at {}", next - 1));
+    }
+    relocation.finish(first).map_err(|e| failed(&e))?;
+    let path = dir.join("manifest.json");
+    let mut manifest: Manifest = std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| format!("its manifest: {e}"))?;
+    manifest.segments = start_segments(dir, lsn, starts).map_err(|e| failed(&e))?;
+    for file in &mut manifest.files {
+        if file.path == "state.db" {
+            (file.size, file.blake3) = hash_file(&state).map_err(|e| failed(&e))?;
+        }
+    }
+    (|| {
+        write_synced(&path, &serde_json::to_vec_pretty(&manifest)?)?;
+        if dest.exists() {
+            discard(dest)?;
+        }
+        crate::durable::rename(dir, dest)?;
+        crate::durable::sync(dest.parent().unwrap_or(dest))
+    })()
+    .map_err(|e: std::io::Error| format!("naming it: {e}"))?;
+    tracing::info!(lsn, "adopted a snapshot of the shard's leader");
+    Ok(())
+}
+
 /// The newest StateRebase switch of `branch` as its state database has it:
 /// (its LSN, its base LSN). Read-only, also while the node runs.
 pub fn last_rebase_at(data: &Path, branch: &str) -> Option<(Lsn, Lsn)> {
@@ -626,6 +916,23 @@ impl Node {
     fn storage(&self) -> Result<&StorageConfig, ApiError> {
         self.storage_config()
             .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "this node keeps no snapshots"))
+    }
+
+    /// The snapshots that a follower of this node's shard chooses from
+    /// ([`copied_snapshots`]).
+    pub fn window_snapshots(&self) -> Result<Vec<SnapshotPoint>, ApiError> {
+        let storage = self.storage()?;
+        let all = list(&storage.data_dir, self.branch());
+        let first = self.log_first(storage)?;
+        let plan = self.retention_plan_now(storage, &all, first)?;
+        let (points, _, floor) = self.retention_inputs(storage, &all)?;
+        Ok(window_snapshots(&points, &plan, first, floor))
+    }
+
+    /// Waits for a snapshot or retention pass that runs: once the node's
+    /// tasks are stopped, no pass changes its files after this.
+    pub async fn snapshots_idle(&self) {
+        drop(self.snapshot_lock.lock().await);
     }
 
     /// The node's snapshots, oldest first.
@@ -764,10 +1071,10 @@ impl Node {
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")))?;
         let blobs = BlobTotals {
             count: roots.len() as u64,
-            bytes: roots.iter().map(|(_, size)| size).sum(),
+            bytes: roots.iter().map(|r| r.size).sum(),
         };
         if !roots.is_empty() {
-            let ids: Vec<String> = roots.into_iter().map(|(hash, _)| hash).collect();
+            let ids: Vec<String> = roots.into_iter().map(|r| r.hash).collect();
             crate::blob_gc::write_roots_file(&tmp.join(crate::blob_gc::SNAPSHOT_INDEX), None, &ids)
                 .map_err(|e| io_err("snapshot blob index", e))?;
             rel.push(PathBuf::from(crate::blob_gc::SNAPSHOT_INDEX));
@@ -783,16 +1090,8 @@ impl Node {
         }
         let log_dir = storage.data_dir.join("branches").join(branch).join("log");
         let starts = kronik_log::segment_starts(&log_dir).map_err(|e| io_err("log", e))?;
-        // What a start from this snapshot reads: the records after it, and
-        // the TurnBegin of a turn open in it (#35).
-        let open = kronik_store::snapshot::open_turn_segment(tmp)
+        let segments = start_segments(tmp, copy.lsn, &starts)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")))?;
-        let needed = open.map_or(copy.lsn + 1, |segment| segment.min(copy.lsn + 1));
-        let from = starts.iter().rposition(|s| *s <= needed).unwrap_or(0);
-        let segments = starts[from..]
-            .iter()
-            .map(|s| kronik_log::segment_name(*s))
-            .collect();
         let manifest = Manifest {
             format: 1,
             id: format!("{branch}-{:020}", copy.lsn),
@@ -813,19 +1112,8 @@ impl Node {
         // caller appends the snapshot's marker after this returns, and a
         // compaction may then delete the segments the snapshot replaces;
         // a power loss must not keep those deletions and lose the snapshot.
-        let mut dirs = std::collections::BTreeSet::new();
-        for r in &rel {
-            let path = tmp.join(r);
-            crate::durable::sync(&path).map_err(|e| io_err("syncing the snapshot", e))?;
-            let mut dir = path.parent();
-            while let Some(d) = dir.filter(|d| d.starts_with(tmp)) {
-                dirs.insert(d.to_path_buf());
-                dir = d.parent();
-            }
-        }
-        for dir in dirs.iter().rev() {
-            crate::durable::sync(dir).map_err(|e| io_err("syncing the snapshot", e))?;
-        }
+        sync_files(tmp, rel.iter().map(PathBuf::as_path))
+            .map_err(|e| io_err("syncing the snapshot", e))?;
         let dest = root.join(dir_name(copy.lsn));
         if dest.exists() {
             std::fs::remove_dir_all(&dest).map_err(|e| io_err("old snapshot", e))?;
@@ -1065,25 +1353,33 @@ impl Node {
         all: &[(PathBuf, Manifest)],
         log_first: Lsn,
     ) -> Result<RetentionPlan, ApiError> {
-        let db = self.store().db();
-        let hwm = db.time_hwm().map_err(crate::node::store_err)?;
-        let floor = db.erasure_floor().map_err(crate::node::store_err)?;
-        drop(db);
-        let points: Vec<SnapshotPoint> = all
-            .iter()
-            .map(|(_, m)| SnapshotPoint {
-                lsn: m.lsn,
-                logical_time_ms: m.logical_time_ms,
-            })
-            .collect();
+        let (points, cutoff, floor) = self.retention_inputs(storage, all)?;
         Ok(retention_plan(
             &points,
             log_first,
-            history_cutoff(hwm, storage.history),
+            cutoff,
             storage.snapshots_kept,
             thinning_step(storage),
             floor,
         ))
+    }
+
+    /// `all` as retention sees it, where the window starts, and the erasure
+    /// floor.
+    fn retention_inputs(
+        &self,
+        storage: &StorageConfig,
+        all: &[(PathBuf, Manifest)],
+    ) -> Result<(Vec<SnapshotPoint>, u64, Option<Lsn>), ApiError> {
+        let db = self.store().db();
+        let hwm = db.time_hwm().map_err(crate::node::store_err)?;
+        let floor = db.erasure_floor().map_err(crate::node::store_err)?;
+        let points = all.iter().map(|(_, m)| SnapshotPoint {
+            lsn: m.lsn,
+            logical_time_ms: m.logical_time_ms,
+        });
+        let cutoff = history_cutoff(hwm, storage.history);
+        Ok((points.collect(), cutoff, floor))
     }
 
     /// The first segment a start may still need for a turn that is open in
@@ -1513,6 +1809,9 @@ pub(crate) async fn snapshot_loop(node: std::sync::Weak<Node>, interval: Duratio
         }
     }
 }
+
+#[cfg(test)]
+mod follower_tests;
 
 #[cfg(test)]
 mod retention_tests;

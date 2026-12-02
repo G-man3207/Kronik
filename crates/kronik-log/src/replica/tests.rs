@@ -209,3 +209,38 @@ async fn a_follower_holds_the_leaders_entries_byte_for_byte() {
         .unwrap();
     assert_eq!(replica.next_lsn(), 1);
 }
+
+#[tokio::test]
+async fn a_followers_log_is_trimmed_by_whole_segments_and_reset_behind_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 200);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    for n in 1..=40 {
+        replica.append_record(&policy(n)).await.unwrap();
+    }
+    let starts = crate::segment_starts(&c.dir).unwrap();
+    assert!(starts.len() > 4, "{starts:?}");
+    // Nothing goes of the segment that holds the first entry to keep.
+    let (a, b) = (starts[2], starts[3]);
+    assert_eq!(replica.trim(a + 1, 9).await.unwrap(), a);
+    assert_eq!(replica.trim(1, 9).await.unwrap(), a);
+    assert_eq!(crate::segment_starts(&c.dir).unwrap()[0], a);
+    // No more segments at once than asked for.
+    let many = *starts.last().unwrap();
+    assert_eq!(replica.trim(many, 1).await.unwrap(), b);
+    // Never the active segment.
+    let active = many;
+    assert_eq!(replica.trim(1000, 99).await.unwrap(), active);
+    assert_eq!(replica.first_lsn(), active);
+    assert_eq!(replica.append_record(&policy(41)).await.unwrap().0, 41);
+
+    // A snapshot stands for everything before 100.
+    replica.reset(100).await.unwrap();
+    assert_eq!((replica.first_lsn(), replica.next_lsn()), (100, 100));
+    assert_eq!(replica.append_record(&policy(100)).await.unwrap().0, 100);
+    drop(replica);
+    let (replica, opened) = Replica::open(&env, c).await.unwrap();
+    assert_eq!((opened.first_lsn, opened.next_lsn), (100, 101));
+    assert_eq!(replica.first_lsn(), 100);
+}

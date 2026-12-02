@@ -903,18 +903,24 @@ impl StateDb {
     pub fn state_blob_roots(&self) -> Result<Vec<String>, StoreError> {
         Ok(Self::roots_of(&self.conn)?
             .into_iter()
-            .map(|(hash, _)| hash)
+            .map(|r| r.hash)
             .collect())
     }
 
     /// [`StateDb::state_blob_roots`] of any connection to a state database,
-    /// with each blob's size.
-    pub(crate) fn roots_of(conn: &Connection) -> Result<Vec<(String, u64)>, StoreError> {
+    /// as references.
+    pub(crate) fn roots_of(conn: &Connection) -> Result<Vec<pb::BlobRef>, StoreError> {
         let mut statement = conn.prepare(&format!(
-            "SELECT hash, size FROM blobs WHERE erased = 0 AND {KEPT_BY_STATE} ORDER BY hash"
+            "SELECT hash, size, subject, key_version FROM blobs \
+             WHERE erased = 0 AND {KEPT_BY_STATE} ORDER BY hash"
         ))?;
         let rows = statement.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            Ok(pb::BlobRef {
+                hash: r.get(0)?,
+                size: r.get::<_, i64>(1)? as u64,
+                subject: r.get(2)?,
+                key_version: r.get::<_, i64>(3)? as u32,
+            })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

@@ -49,6 +49,25 @@ pub struct Persistent {
     pub base: (Index, Term),
 }
 
+impl Persistent {
+    /// The term of entry `i`, which the log holds or held last.
+    pub fn term_of(&self, i: Index) -> Term {
+        let at = self.runs.partition_point(|(start, _)| *start <= i);
+        at.checked_sub(1)
+            .and_then(|k| self.runs.get(k))
+            .map_or(0, |(_, t)| *t)
+    }
+}
+
+/// What a snapshot stands for: the entries through `index`, which is of
+/// `term`, and the configuration they leave.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Base {
+    pub index: Index,
+    pub term: Term,
+    pub membership: Membership,
+}
+
 /// Who replicates a group: voters elect and count for commit; learners
 /// only receive entries, until a change promotes them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -207,7 +226,9 @@ struct Progress {
     inflight: VecDeque<Index>,
     /// Heard from since the last quorum check.
     active: bool,
-    /// The follower needs entries the log no longer holds.
+    /// The follower needs entries the log no longer holds. It is probed at
+    /// the log's base with each heartbeat, until it has installed a snapshot
+    /// that reaches it.
     needs_snapshot: bool,
 }
 
@@ -266,11 +287,12 @@ impl Raft {
         p.configs.retain(|(i, _)| *i <= last);
         let rng = cfg.seed ^ 0x9e37_79b9_7f4a_7c15 ^ cfg.id.wrapping_mul(0x2545_f491_4f6c_dd1d);
         let mut raft = Raft {
-            p,
             dirty: false,
             last,
             persisted: last,
-            commit: committed.min(last),
+            // Only committed entries are compacted.
+            commit: committed.max(p.base.0).min(last),
+            p,
             role: Role::Follower,
             leader: None,
             votes: BTreeMap::new(),
@@ -363,10 +385,7 @@ impl Raft {
     }
 
     fn run_term(&self, i: Index) -> Term {
-        let at = self.p.runs.partition_point(|(start, _)| *start <= i);
-        at.checked_sub(1)
-            .and_then(|k| self.p.runs.get(k))
-            .map_or(0, |(_, t)| *t)
+        self.p.term_of(i)
     }
 
     fn last_term(&self) -> Term {
@@ -782,19 +801,21 @@ impl Raft {
         let (base, last, commit) = (self.p.base.0, self.last, self.commit);
         let max = self.cfg.max_append_entries;
         let max_inflight = self.cfg.max_inflight;
-        let Some(pr) = self.progress.get(&to) else {
+        let Some(pr) = self.progress.get_mut(&to) else {
             return;
         };
         if (pr.probing && pr.paused) || (!pr.probing && pr.inflight.len() >= max_inflight) {
             return;
         }
-        let prev_index = pr.next.saturating_sub(1);
-        if prev_index < base {
-            if let Some(pr) = self.progress.get_mut(&to) {
-                pr.needs_snapshot = true;
-            }
-            return;
+        if pr.next <= base {
+            pr.next = base + 1;
+            pr.probing = true;
+            pr.inflight.clear();
+            pr.needs_snapshot = true;
         }
+        let prev_index = pr.next.saturating_sub(1);
+        // Nothing to write before the follower has a snapshot.
+        let max = if pr.needs_snapshot { 0 } else { max };
         let Some(prev_term) = self.term_at(prev_index) else {
             return;
         };
@@ -804,7 +825,6 @@ impl Raft {
             .collect();
         let configs = self.configs_in(prev_index + 1, prev_index + n);
         if let Some(pr) = self.progress.get_mut(&to) {
-            pr.needs_snapshot = false;
             if pr.probing {
                 pr.paused = true;
             } else if n > 0 {
@@ -1088,7 +1108,7 @@ impl Raft {
     }
 
     fn handle_append_reply(&mut self, from: NodeId, ok: bool, index: Index, hint: Index) {
-        let last = self.last;
+        let (last, base) = (self.last, self.p.base.0);
         let Some(pr) = self.progress.get_mut(&from) else {
             return;
         };
@@ -1097,6 +1117,7 @@ impl Raft {
             if index > pr.matched {
                 pr.matched = index;
             }
+            pr.needs_snapshot &= pr.matched < base;
             if pr.next <= index {
                 pr.next = index + 1;
             }
@@ -1132,6 +1153,14 @@ impl Raft {
             pr.paused = false;
             pr.inflight.clear();
             pr.next = hint.min(index).max(pr.matched + 1).max(1);
+            // It lacks entries that are gone: the next probe, at the base,
+            // goes with the next heartbeat.
+            pr.needs_snapshot = pr.next <= base;
+            if pr.needs_snapshot {
+                pr.next = base + 1;
+                pr.paused = true;
+                return;
+            }
             self.send_append(from);
         }
     }
@@ -1149,6 +1178,43 @@ impl Raft {
         if keep > 1 {
             self.p.runs.drain(..keep - 1);
         }
+        self.dirty = true;
+    }
+
+    /// The log's base, and the configuration there.
+    pub fn base(&self) -> Base {
+        let (index, term) = self.p.base;
+        let at = self.p.configs.iter().rev().find(|(i, _)| *i <= index);
+        Base {
+            index,
+            term,
+            membership: at.map(|(_, m)| m.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Whether this log lacks entry `index` of `term`, which a leader
+    /// committed, and so needs the snapshot that stands for it. A log that
+    /// holds the entry learns of the commit from the leader instead.
+    pub fn lacks(&self, index: Index, term: Term) -> bool {
+        self.role != Role::Leader && index > self.commit && self.term_at(index) != Some(term)
+    }
+
+    /// Takes a snapshot of what a leader committed in place of the log
+    /// ([`Raft::lacks`]): the driver replaces its entries, of which none
+    /// after the commit index can have committed (a majority holds
+    /// `base.index`, which this log does not).
+    pub fn install(&mut self, base: Base) {
+        let Base {
+            index,
+            term,
+            membership,
+        } = base;
+        self.p.base = (index, term);
+        self.p.runs = vec![(index, term)];
+        self.p.configs = vec![(index, membership)];
+        self.last = index;
+        self.persisted = index;
+        self.commit = index;
         self.dirty = true;
     }
 }

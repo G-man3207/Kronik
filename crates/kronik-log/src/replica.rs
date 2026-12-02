@@ -272,6 +272,38 @@ impl Replica {
         self.next_lsn = from;
         Ok(())
     }
+
+    /// Deletes the closed segments that hold nothing from `first` on, the
+    /// oldest first and at most `most` of them, and returns the first LSN the
+    /// log holds then: retention on a follower.
+    pub async fn trim(&mut self, first: Lsn, most: usize) -> Result<Lsn, LogError> {
+        let dir = self.cfg.dir.clone();
+        let starts = list_segments(&self.env, &dir).await?;
+        for w in starts.windows(2).take(most).take_while(|w| w[1] <= first) {
+            let path = dir.join(segment_name(w[0]));
+            self.env.fs.remove_file(path).await?;
+            // Each on its own: a power loss must not keep a segment before
+            // one that went.
+            self.env.fs.sync_dir(dir.clone()).await?;
+            self.first_lsn = w[1];
+        }
+        Ok(self.first_lsn)
+    }
+
+    /// Replaces the whole log with an empty one whose next entry is `first`:
+    /// a snapshot stands for what came before. The newest segments go first,
+    /// so a reset that a crash cut short leaves a shorter log, never a gap.
+    pub async fn reset(&mut self, first: Lsn) -> Result<(), LogError> {
+        let dir = self.cfg.dir.clone();
+        for s in list_segments(&self.env, &dir).await?.into_iter().rev() {
+            self.env.fs.remove_file(dir.join(segment_name(s))).await?;
+            self.env.fs.sync_dir(dir.clone()).await?;
+        }
+        self.seg = create_segment(&self.env, &self.cfg, first).await?;
+        self.first_lsn = first;
+        self.next_lsn = first;
+        Ok(())
+    }
 }
 
 /// Reads envelopes back from disk for a follower that is behind what a
@@ -290,6 +322,11 @@ impl EnvelopeReader {
             dir,
             cached: None,
         }
+    }
+
+    /// Forgets what it read: the log's segments were cut or replaced.
+    pub fn forget(&mut self) {
+        self.cached = None;
     }
 
     /// Envelopes from `from` through at most `upto`, within one segment and

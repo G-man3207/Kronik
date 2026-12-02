@@ -17,7 +17,7 @@ use kronik_proto::log::v1 as pb;
 use prost::Message as _;
 
 use crate::group::{BeforeWrite, Group, GroupConfig, GroupStatus, Outbox};
-use crate::raft::{self, Envelope, Membership, NodeId, Role};
+use crate::raft::{self, Base, Envelope, Membership, NodeId, Role};
 use crate::wire::{self, GroupId, WireMessage};
 
 /// The metadata group, and the shard of a single node's actors.
@@ -85,6 +85,64 @@ struct Book {
     barrier: Option<pb::ClusterBarrier>,
     /// Shard 0's configuration records by LSN.
     configs: BTreeMap<Lsn, Record>,
+    /// The book covers shard 0's log through here at least: a book taken
+    /// from a leader with a snapshot.
+    floor: Lsn,
+}
+
+impl Book {
+    fn from_file(file: BookFile) -> Result<Book, String> {
+        Ok(Book {
+            members: file.members.into_iter().map(|m| (m.node, m)).collect(),
+            shards: file.shards,
+            pinned: file
+                .pinned
+                .into_iter()
+                .map(|a| ActorRef {
+                    kind: a.kind,
+                    key: a.key,
+                })
+                .collect(),
+            barrier: file.barrier,
+            configs: file
+                .configs
+                .iter()
+                .map(|c| {
+                    let record = Record::decode(c.kind as u8, &c.record)
+                        .map_err(|e| format!("STORAGE_CORRUPT: a configuration in members: {e}"))?;
+                    Ok((c.lsn, record))
+                })
+                .collect::<Result<_, String>>()?,
+            floor: file.applied,
+        })
+    }
+
+    /// The book as a file that covers shard 0's log through `applied`.
+    fn to_file(&self, applied: Lsn) -> BookFile {
+        BookFile {
+            applied: applied.max(self.floor),
+            members: self.members.values().cloned().collect(),
+            shards: self.shards,
+            pinned: self
+                .pinned
+                .iter()
+                .map(|a| pb::ActorRef {
+                    kind: a.kind.clone(),
+                    key: a.key.clone(),
+                })
+                .collect(),
+            barrier: self.barrier.clone(),
+            configs: self
+                .configs
+                .iter()
+                .map(|(lsn, r)| ConfigEntry {
+                    lsn: *lsn,
+                    kind: u32::from(r.kind()),
+                    record: r.encode(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// The epoch of a configuration record the other shards copy from shard 0.
@@ -113,6 +171,9 @@ pub struct Member {
     dir: PathBuf,
     net: Arc<dyn Network>,
     book: Mutex<Book>,
+    /// The LSN through which the saved book covers shard 0's log; held
+    /// while the file is replaced.
+    saved: tokio::sync::Mutex<Lsn>,
     changes: tokio::sync::Mutex<()>,
     /// Signalled when the book changes.
     pub changed: tokio::sync::Notify,
@@ -168,32 +229,11 @@ impl Member {
             .await?;
             groups.push(Mutex::new(group));
         }
-        let book = Book {
-            members: file.members.into_iter().map(|m| (m.node, m)).collect(),
-            shards: if file.shards == 0 {
-                shards
-            } else {
-                file.shards
-            },
-            pinned: file
-                .pinned
-                .iter()
-                .map(|a| ActorRef {
-                    kind: a.kind.clone(),
-                    key: a.key.clone(),
-                })
-                .collect(),
-            barrier: file.barrier,
-            configs: file
-                .configs
-                .iter()
-                .map(|c| {
-                    let record = Record::decode(c.kind as u8, &c.record)
-                        .map_err(|e| format!("STORAGE_CORRUPT: a configuration in members: {e}"))?;
-                    Ok((c.lsn, record))
-                })
-                .collect::<Result<_, String>>()?,
-        };
+        let saved = file.applied;
+        let mut book = Book::from_file(file)?;
+        if book.shards == 0 {
+            book.shards = shards;
+        }
         let member = Arc::new(Member {
             id: cfg.id,
             groups,
@@ -203,6 +243,7 @@ impl Member {
             dir: cfg.dir,
             net,
             book: Mutex::new(book),
+            saved: tokio::sync::Mutex::new(saved),
             changes: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
         });
@@ -465,9 +506,7 @@ impl Member {
     /// Applies the committed cluster records of shard 0 to the book and
     /// saves it with the LSN it covers.
     async fn apply_records(&self) {
-        let path = self.dir.join("members");
         let meta = self.meta();
-        let mut saved = meta.delivered();
         loop {
             let next = meta.next_committed();
             let sleep = self.env.clock.sleep(Duration::from_secs(1));
@@ -488,43 +527,94 @@ impl Member {
             if changed {
                 self.changed.notify_waiters();
             }
-            if changed || delivered > saved {
-                let file = {
-                    let book = lock(&self.book);
-                    BookFile {
-                        applied: delivered,
-                        members: book.members.values().cloned().collect(),
-                        shards: book.shards,
-                        pinned: book
-                            .pinned
-                            .iter()
-                            .map(|a| pb::ActorRef {
-                                kind: a.kind.clone(),
-                                key: a.key.clone(),
-                            })
-                            .collect(),
-                        barrier: book.barrier.clone(),
-                        configs: book
-                            .configs
-                            .iter()
-                            .map(|(lsn, r)| ConfigEntry {
-                                lsn: *lsn,
-                                kind: u32::from(r.kind()),
-                                record: r.encode(),
-                            })
-                            .collect(),
-                    }
-                };
-                match wire::save_file(&self.env, &path, &file.encode_to_vec()).await {
-                    Ok(()) => saved = delivered,
-                    Err(e) => tracing::warn!(error = %e, "saving the cluster's members"),
+            let mut saved = self.saved.lock().await;
+            if changed || delivered > *saved {
+                let file = lock(&self.book).to_file(delivered);
+                if let Err(e) = self.save_book(&mut saved, file).await {
+                    tracing::warn!(error = %e, "saving the cluster's members");
                 }
             }
         }
     }
 
+    async fn save_book(&self, saved: &mut Lsn, file: BookFile) -> Result<(), String> {
+        let path = self.dir.join("members");
+        wire::save_file(&self.env, &path, &file.encode_to_vec())
+            .await
+            .map_err(|e| e.to_string())?;
+        *saved = file.applied;
+        Ok(())
+    }
+
+    /// The book as a file, which covers shard 0's log through the LSN the
+    /// saved one does: for a member that installs a snapshot of shard 0.
+    pub async fn book(&self) -> Vec<u8> {
+        let saved = self.saved.lock().await;
+        lock(&self.book).to_file(*saved).encode_to_vec()
+    }
+
+    /// [`Group::trim`] of `shard`'s group, as far as the saved book covers
+    /// shard 0's log.
+    pub async fn trim(&self, shard: GroupId, first: Lsn) -> Result<Base, String> {
+        let group = self.group(shard).ok_or("no such shard")?;
+        // A node's writer owns a leader's log: it is trimmed already.
+        let first = if shard == SHARD_0 && !group.status().writer {
+            first.min(*self.saved.lock().await + 1)
+        } else {
+            first
+        };
+        group.trim(first).await
+    }
+
+    /// [`Group::install`] of `shard`'s group. Shard 0's takes the leader's
+    /// `book` ([`Member::book`]) first, and saves it: the records that the
+    /// snapshot stands for are not delivered.
+    pub async fn install(
+        &self,
+        shard: GroupId,
+        base: Base,
+        book: Option<&[u8]>,
+    ) -> Result<bool, String> {
+        let group = self.group(shard).ok_or("no such shard")?;
+        if shard == SHARD_0 {
+            let file = BookFile::decode(book.unwrap_or_default())
+                .map_err(|e| format!("the leader's members: {e}"))?;
+            if file.applied < base.index {
+                return Err(format!(
+                    "the leader's members cover the log through {}, the snapshot {}",
+                    file.applied, base.index
+                ));
+            }
+            let book = Book::from_file(file.clone())?;
+            for m in book.members.values() {
+                if m.node != self.id && !m.removed {
+                    self.net.set_address(m.node, m.address.clone());
+                }
+            }
+            let mut saved = self.saved.lock().await;
+            {
+                // Records are applied under this lock: those applied so far
+                // are in the leader's book too, and later ones go on from it.
+                let mut mine = lock(&self.book);
+                if group.delivered() > file.applied {
+                    return Ok(false);
+                }
+                *mine = book;
+            }
+            self.changed.notify_waiters();
+            self.save_book(&mut saved, file).await?;
+        }
+        // All that has committed goes, a few segments at a time: the install
+        // itself has few left to delete.
+        group.trim(base.index + 1).await?;
+        group.install(base).await
+    }
+
     fn apply(&self, lsn: Lsn, record: Record) -> bool {
         let mut book = lock(&self.book);
+        if lsn <= book.floor {
+            return false;
+        }
         if config_epoch(&record).is_some() {
             book.configs.insert(lsn, record);
             return true;
@@ -819,6 +909,98 @@ mod tests {
         let book = [member(1, false), member(2, false), member(3, false)];
         let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
         assert_eq!(next_membership(1, &s, &book), None);
+    }
+
+    struct Deaf;
+    impl Network for Deaf {
+        fn send(&self, _to: NodeId, _msg: WireMessage) {}
+        fn set_address(&self, _id: NodeId, _addr: String) {}
+    }
+
+    async fn alone(dir: &std::path::Path, voters: &[NodeId]) -> Arc<Member> {
+        let env = Env::real(tokio::runtime::Handle::current());
+        std::fs::create_dir_all(dir).unwrap();
+        let state = state_file(dir, 0);
+        if !state.exists() {
+            let p = raft::Persistent {
+                configs: vec![(0, Membership::voters(voters.iter().copied()))],
+                ..Default::default()
+            };
+            wire::save_state(&env, &state, &p).await.unwrap();
+        }
+        let log = dir.join("log");
+        let cfg = MemberConfig {
+            id: 1,
+            dir: dir.to_owned(),
+            shards: 1,
+            tick: Duration::from_millis(10),
+            shard: Arc::new(move |_| ShardSetup {
+                log: LogConfig::new(log.clone(), "main".to_owned()),
+                committed: 0,
+                before_write: None,
+            }),
+        };
+        Member::start(&env, cfg, Arc::new(Deaf)).await.unwrap()
+    }
+
+    async fn saved_through(dir: &std::path::Path, lsn: Lsn) -> BookFile {
+        let env = Env::real(tokio::runtime::Handle::current());
+        loop {
+            let file = load_book(&env, &dir.join("members")).await.unwrap();
+            if file.applied >= lsn {
+                return file;
+            }
+            env.clock.sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A member that installs a snapshot of shard 0 takes the leader's book
+    /// with it, keeps it over a restart, and applies only what comes after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_takes_the_leaders_book_with_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader = alone(&dir.path().join("leader"), &[1]).await;
+        leader.meta().wait_for(|s| s.ready).await;
+        let record = |node| pb::cluster_meta::Change::Member(member(node, false));
+        for node in [7, 8] {
+            leader.record(record(node)).await.unwrap();
+        }
+        let lsn = leader
+            .record(pb::cluster_meta::Change::Shards(pb::ClusterShards {
+                count: 1,
+            }))
+            .await
+            .unwrap();
+        // A snapshot that the leader's saved book does not cover waits.
+        let base = Base {
+            index: lsn,
+            term: leader.status().term,
+            membership: leader.status().membership,
+        };
+        let behind = dir.path().join("behind");
+        let joiner = alone(&behind, &[2, 3]).await;
+        let old = initial_book(vec![member(7, false)], 1, Vec::new());
+        let refused = joiner.install(0, base.clone(), Some(&old)).await;
+        assert!(refused.unwrap_err().contains("cover the log through 0"));
+        assert_eq!(joiner.meta().status().last, 0);
+
+        saved_through(&dir.path().join("leader"), lsn).await;
+        let book = leader.book().await;
+        assert!(joiner.install(0, base.clone(), Some(&book)).await.unwrap());
+        let known: Vec<NodeId> = joiner.members().into_keys().collect();
+        assert_eq!(known, [7, 8]);
+        joiner.meta().wait_for(|s| s.commit == lsn).await;
+        // Durable before the log, and not applied again.
+        let file = saved_through(&behind, lsn).await;
+        assert_eq!(file.members.len(), 2);
+        assert!(!joiner.apply(
+            lsn,
+            Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(record(9)),
+            })
+        ));
+        assert!(!joiner.install(0, base, Some(&book)).await.unwrap());
+        assert_eq!(joiner.trim(0, 10_000).await.unwrap().index, lsn);
     }
 
     #[test]

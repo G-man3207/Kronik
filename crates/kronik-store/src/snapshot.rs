@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kronik_core::ids::Lsn;
 use kronik_core::sync::lock;
+use kronik_log::Position;
 use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, MAIN_DB};
@@ -860,10 +861,103 @@ pub fn oldest_open_turn(snapshot: &Path) -> Result<Option<(Lsn, String)>, StoreE
     })
 }
 
-/// The blob identities the state in `state_db` roots (M26 §7: pinned, not
-/// erased; M26 adds holds), sorted, with their sizes, read without changing
-/// the file. A state from before blobs has no blob tables and roots none.
-pub fn state_blob_roots(state_db: &Path) -> Result<Vec<(String, u64)>, StoreError> {
+/// Gives a snapshot's state the positions that its records have in another
+/// replica's log (M16): replicas hold the same records at the same LSNs, and
+/// each rolls its segments on its own. Nothing else of the state names a
+/// place in the log. The change is one transaction; dropped unfinished, it
+/// leaves the state as it was.
+pub struct Relocation {
+    conn: Connection,
+    /// The `TurnBegin`s of the turns open in the state, not yet met.
+    open: std::collections::BTreeSet<Lsn>,
+    /// The last record met of each segment.
+    segments: std::collections::BTreeMap<Lsn, Lsn>,
+}
+
+impl Relocation {
+    pub fn begin(state_db: &Path) -> Result<Relocation, StoreError> {
+        let conn = Connection::open(state_db)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let open = conn
+            .prepare("SELECT lsn FROM open_turns")?
+            .query_map([], |r| Ok(r.get::<_, i64>(0)? as Lsn))?
+            .collect::<Result<_, _>>()?;
+        Ok(Relocation {
+            conn,
+            open,
+            segments: Default::default(),
+        })
+    }
+
+    /// The next record of the log, up to the snapshot's LSN, is at `pos`.
+    pub fn record(&mut self, lsn: Lsn, pos: Position) -> Result<(), StoreError> {
+        let at = [lsn as i64, pos.segment as i64, pos.offset as i64];
+        self.conn
+            .prepare_cached("UPDATE turn_index SET segment = ?2, offset = ?3 WHERE lsn = ?1")?
+            .execute(at)?;
+        if self.open.remove(&lsn) {
+            self.conn
+                .prepare_cached("UPDATE open_turns SET segment = ?2, offset = ?3 WHERE lsn = ?1")?
+                .execute(at)?;
+        }
+        self.segments.insert(pos.segment, lsn);
+        Ok(())
+    }
+
+    /// All records are met, the first of them `first`: turns before it are
+    /// in no segment.
+    pub fn finish(self, first: Lsn) -> Result<(), StoreError> {
+        if let Some(lsn) = self.open.first() {
+            return Err(StoreError::Corrupt(format!(
+                "the snapshot needs the record at lsn {lsn}, where a turn open in it began, and \
+                 the log does not hold it"
+            )));
+        }
+        let conn = &self.conn;
+        conn.execute("DELETE FROM turn_index WHERE lsn < ?1", [first as i64])?;
+        // Until when a segment is in retention: the time of the first
+        // segment of the snapshot's log that reaches as far, never earlier
+        // than its own records'.
+        let reached: Vec<(i64, i64)> = conn
+            .prepare("SELECT last_lsn, last_time_ms FROM segments ORDER BY last_lsn")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        conn.execute("DELETE FROM segments", [])?;
+        let mut insert = conn
+            .prepare("INSERT INTO segments (start, last_lsn, last_time_ms) VALUES (?1, ?2, ?3)")?;
+        for (start, last) in &self.segments {
+            let last = *last as i64;
+            let time = reached
+                .iter()
+                .find(|(lsn, _)| *lsn >= last)
+                .or(reached.last())
+                .map_or(0, |(_, time)| *time);
+            insert.execute([*start as i64, last, time])?;
+        }
+        drop(insert);
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+}
+
+/// The erasures the snapshot's state knows, through their key versions, read
+/// without changing the snapshot.
+pub fn erasures(snapshot: &Path) -> Result<Vec<(String, u32)>, StoreError> {
+    let conn = rusqlite::Connection::open_with_flags(
+        snapshot.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut statement = conn.prepare("SELECT subject, key_version FROM erasures")?;
+    let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u32)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The blobs the state in `state_db` roots (M26 §7: pinned, not erased; M26
+/// adds holds), sorted, read without changing the file. A state from before
+/// blobs has no blob tables and roots none.
+pub fn state_blob_roots(
+    state_db: &Path,
+) -> Result<Vec<kronik_proto::log::v1::BlobRef>, StoreError> {
     let conn = rusqlite::Connection::open_with_flags(
         state_db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -1545,6 +1639,60 @@ mod tests {
             sql_budget: 1_000_000,
             max_bytes: 0,
         }
+    }
+
+    /// Turns open in a snapshot read their `TurnBegin` from the log: it moves
+    /// with the others, and a log without it is refused with the state as it
+    /// was.
+    #[test]
+    fn a_relocation_moves_open_turns_and_needs_their_records() {
+        let dir = tempfile::tempdir().unwrap();
+        store_with(dir.path(), 9, &[])
+            .snapshot_to(&dir.path().join("snapshot"))
+            .unwrap();
+        let path = dir.path().join("snapshot/state.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO turn_index VALUES (3, 'k', 'a', 1, 30, 1), (8, 'k', 'a', 5, 80, 1); \
+             INSERT INTO open_turns VALUES ('e', 7, 'k', 'a', 5, 70); \
+             INSERT INTO segments VALUES (1, 4, 100), (5, 9, 200);",
+        )
+        .unwrap();
+        drop(conn);
+        let rows = |sql: &str| -> Vec<(i64, i64, i64)> {
+            let conn = Connection::open(&path).unwrap();
+            let mut st = conn.prepare(sql).unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let all = || {
+            (
+                rows("SELECT lsn, segment, offset FROM turn_index ORDER BY lsn"),
+                rows("SELECT lsn, segment, offset FROM open_turns"),
+                rows("SELECT start, last_lsn, last_time_ms FROM segments ORDER BY start"),
+            )
+        };
+        let before = all();
+        let walk = |from: Lsn| {
+            let mut r = Relocation::begin(&path).unwrap();
+            for lsn in from..=9 {
+                let segment = if lsn < 9 { 4 } else { 9 };
+                let offset = lsn * 1000;
+                r.record(lsn, Position { segment, offset }).unwrap();
+            }
+            r.finish(from)
+        };
+        let e = walk(8).unwrap_err().to_string();
+        assert!(e.contains("lsn 7"), "{e}");
+        assert_eq!(all(), before);
+        walk(4).unwrap();
+        let (turns, open, segments) = all();
+        assert_eq!(turns, [(8, 4, 8000)]);
+        assert_eq!(open, [(7, 4, 7000)]);
+        // The segment through 8 is as old as the one that reached 9 was.
+        assert_eq!(segments, [(4, 8, 200), (9, 9, 200)]);
     }
 
     #[test]

@@ -370,7 +370,9 @@ impl Node {
                         "the original native source configuration changed before capture",
                     ));
                 }
-                if node.cfg.storage.is_some() {
+                // The directory of a shard above 0 is inside the one that the
+                // cluster member owns.
+                if node.cfg.storage.is_some() && node.cfg.shard == 0 {
                     let owner = node.clone();
                     node.env
                         .blocking("native-record-reader-roots", move || {
