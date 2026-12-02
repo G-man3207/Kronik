@@ -675,6 +675,210 @@ fn new_value_is_scrubbed_before_reserved_and_remains_redacted_after_restart() {
     });
 }
 
+/// #980, ADR 0177: a node whose secret store has no row for a recorded
+/// version, as after a restore from an older snapshot, cannot certify its
+/// inventory. `secret restore` with the exact value puts the row back, and
+/// the reads that scrub come back without a restart. It checks only a
+/// version the node lacks, and every outcome leaves an audit event.
+/// A data directory whose secret store has lost the row of the second of
+/// two versions of `token`, deleted afterwards when `delete` is set, and a
+/// node started on it. Returns the lost version.
+fn lost_version(delete: bool) -> (tempfile::TempDir, tokio::runtime::Runtime, Arc<Node>, u64) {
+    let start = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let runtime = start();
+    let (data, version, physical) = runtime.block_on(async {
+        let (data, node) = patient_node().await;
+        for value in ["first-value", "second-value"] {
+            node.secret_set(
+                "token",
+                value.as_bytes().to_vec(),
+                &audit(),
+                false,
+                revocable::lease(),
+            )
+            .await
+            .unwrap();
+        }
+        let second = node.secret_history("token").await.unwrap().pop().unwrap();
+        if delete {
+            node.secret_delete("token", &audit(), false, revocable::lease())
+                .await
+                .unwrap();
+        }
+        let physical: i64 = second.source_version.parse().unwrap();
+        (data, second.version, physical)
+    });
+    drop(runtime);
+    let store = rusqlite::Connection::open(data.path().join("keys/secrets.db")).unwrap();
+    store
+        .execute(
+            "DELETE FROM secrets WHERE name = 'token' AND version = ?1",
+            [physical],
+        )
+        .unwrap();
+    // As in a snapshot taken before the deletion.
+    store
+        .execute("DELETE FROM secret_deletion_floors", [])
+        .unwrap();
+    let runtime = start();
+    let node = runtime.block_on(async {
+        let mut config = crate::NodeConfig {
+            group_commit_window: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        config.secret_settings.fetch_timeout = Duration::from_secs(30);
+        crate::start_local(env(), data.path(), config)
+            .await
+            .unwrap()
+    });
+    (data, runtime, node, version)
+}
+
+#[test]
+fn a_restore_puts_back_a_lost_version_and_the_inventory_completes() {
+    let (_data, runtime, node, version) = lost_version(false);
+    runtime.block_on(async {
+        let restore = async |version: u64, value: &str| {
+            node.secret_restore(
+                "token",
+                version,
+                value.as_bytes().to_vec(),
+                &audit(),
+                false,
+                revocable::lease(),
+            )
+            .await
+        };
+        assert_eq!(
+            node.secret_values().unwrap_err().code,
+            ErrorCode::SecretUnavailable
+        );
+        // A version the node holds is not checked, whatever the value.
+        let held = restore(version - 1, "first-value").await.unwrap_err();
+        assert_eq!(held.code, ErrorCode::BadRequest);
+        assert!(held.message.contains("holds"), "{}", held.message);
+        assert_eq!(
+            restore(version + 1, "x").await.unwrap_err().code,
+            ErrorCode::SecretNotFound
+        );
+        // A dry run checks that the version qualifies, not the value.
+        let (planned, complete) = node
+            .secret_restore(
+                "token",
+                version,
+                b"not-the-value".to_vec(),
+                &audit(),
+                true,
+                revocable::lease(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((planned.version, complete), (version, false));
+        let wrong = restore(version, "not-the-value").await.unwrap_err();
+        assert!(
+            wrong.message.contains("does not match"),
+            "{}",
+            wrong.message
+        );
+        assert!(node.secret_values().is_err());
+
+        let (restored, complete) = restore(version, "second-value").await.unwrap();
+        assert!(complete);
+        assert_eq!(restored.version, version);
+        assert!(
+            node.secret_values()
+                .unwrap()
+                .iter()
+                .any(|(name, value)| name == "token" && value.as_slice() == b"second-value")
+        );
+        let current = node
+            .resolve_secret("token", None, &node.config_now(), revocable::lease())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.value, b"second-value");
+        assert_eq!(
+            restore(version, "second-value").await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+
+        let reader = node.capture_system_export_reader().await.unwrap();
+        let page = reader.page(0, 256, 256 * 1024).await.unwrap();
+        let events = page
+            .records
+            .iter()
+            .filter_map(|(_, committed)| match &committed.record {
+                Record::AuditEvent(event) if event.action.starts_with("secret.restore") => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.action.as_str())
+                .collect::<Vec<_>>(),
+            ["secret.restore.failed", "secret.restore"]
+        );
+        for event in &events {
+            let recorded = event.audit.as_ref().unwrap();
+            assert_eq!(event.target, "token");
+            assert_eq!(event.details["version"], version.to_string());
+            assert_eq!(recorded.token_id, "operator");
+        }
+        assert_eq!(events[0].details["code"], "BAD_REQUEST");
+        // The refusal could not scrub; the record after the rebuild could.
+        assert_eq!(
+            events[0].audit.as_ref().unwrap().reason,
+            crate::scrub::WITHHELD
+        );
+        assert_eq!(events[1].audit.as_ref().unwrap().reason, audit().reason);
+    });
+}
+
+/// ADR 0177: a lost version that a recorded deletion covers comes back
+/// deleted, a scrub needle only, and the store takes the deletion as well.
+#[test]
+fn a_restored_version_under_a_recorded_deletion_stays_deleted() {
+    let (_data, runtime, node, version) = lost_version(true);
+    runtime.block_on(async {
+        assert!(node.secret_values().is_err());
+        let (_, complete) = node
+            .secret_restore(
+                "token",
+                version,
+                b"second-value".to_vec(),
+                &audit(),
+                false,
+                revocable::lease(),
+            )
+            .await
+            .unwrap();
+        assert!(complete);
+        assert!(
+            node.secret_values()
+                .unwrap()
+                .iter()
+                .any(|(name, value)| name == "token" && value.as_slice() == b"second-value")
+        );
+        let store = node.secrets().unwrap();
+        assert!(store.current("token").unwrap().is_none());
+        assert!(store.stored_deletion_floor("token").unwrap().is_some());
+        assert!(
+            node.resolve_secret("token", None, &node.config_now(), revocable::lease())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
 #[tokio::test]
 async fn negative_cache_has_exact_scope_and_five_second_lifetime() {
     let (cache, clock) = cache();
