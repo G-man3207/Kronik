@@ -197,6 +197,11 @@ impl BlobStore {
         &self.env
     }
 
+    /// The data directory whose `blobs` is main's store.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn leases(&self) -> &Arc<Leases> {
         &self.leases
     }
@@ -578,6 +583,58 @@ impl BlobStore {
             let _ = fs.remove_file(part).await;
         }
         copied.map(|_claimed| ())
+    }
+
+    /// A new part file's path in main's `tmp`, for [`BlobStore::adopt`].
+    pub fn part_path(&self) -> PathBuf {
+        self.root(&Space::Main)
+            .join("tmp")
+            .join(format!("{}.part", hex(&self.env.random_bytes::<8>())))
+    }
+
+    /// Makes blob `meta` present in main's store and joins it to `lease`:
+    /// `part`, a whole blob file another cluster member sent (M16) that the
+    /// caller wrote at [`BlobStore::part_path`], synced and checked, is
+    /// named, or deleted when main has the blob already, which is then
+    /// claimed. Without `part`, only an object main has is claimed:
+    /// `Ok(false)` when there is none. Named durably only after
+    /// [`BlobStore::ensure_durable`].
+    pub async fn adopt(
+        &self,
+        part: Option<&Path>,
+        meta: &BlobMeta,
+        lease: &Lease,
+    ) -> Result<bool, BlobError> {
+        self.prepare(&Space::Main).await?;
+        let Some(part) = part else {
+            return self
+                .install_or_claim(&Space::Main, meta, false, None, lease)
+                .await;
+        };
+        self.check_reserve()?;
+        let file = self
+            .env
+            .fs
+            .open(part.to_path_buf(), OpenMode::Read)
+            .await
+            .map_err(|e| BlobError::io("opening a blob part file", e))?;
+        let head = file
+            .read_at(0, HEADER_LEN)
+            .await
+            .map_err(|e| BlobError::io("reading a blob header", e))?;
+        let corrupt = |why: String| BlobError::Corrupt { id: meta.id, why };
+        let header = Header::decode(&head).map_err(corrupt)?;
+        if header.identity != *meta.id.digest()
+            || header.size != meta.size
+            || header.subject != meta.subject
+            || header.key_version != meta.key_version
+        {
+            return Err(corrupt("the file is not the blob its name says".into()));
+        }
+        drop(file);
+        self.install_or_claim(&Space::Main, meta, header.sealed, Some(part), lease)
+            .await
+            .map(|_claimed| true)
     }
 
     /// Makes the names of `ids` in `space` durable: one `sync_dir` per
