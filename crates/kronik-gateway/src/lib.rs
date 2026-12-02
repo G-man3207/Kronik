@@ -1541,12 +1541,6 @@ impl Gateway {
             }
             (pb::ConnectionProtocol::Sse, m, None)
         };
-        if self.remote_shard(&m).is_some() {
-            return Err(ApiError::new(
-                ErrorCode::NotImplemented,
-                "WebSocket and SSE connections reach the actors of shard 0 only in this version",
-            ));
-        }
         let offered = kronik_proto::connection::offered_subprotocols(header_values(
             &req,
             "sec-websocket-protocol",
@@ -1632,16 +1626,8 @@ impl Gateway {
     /// The largest frame a connection's owner kind takes: its
     /// `message_bytes` under the current configuration.
     pub fn message_bytes_for_connection(&self, conn: &str) -> usize {
-        let kind = self
-            .node
-            .store()
-            .db()
-            .connection(conn)
-            .ok()
-            .flatten()
-            .map(|row| row.actor.kind);
-        let limits = match kind {
-            Some(kind) => self.node.config_now().limits(&kind),
+        let limits = match self.node.hub().owner(conn) {
+            Some(owner) => self.node.config_now().limits(&owner.kind),
             None => kronik_effects::KindLimits::default(),
         };
         usize::try_from(limits.message_bytes).unwrap_or(usize::MAX)

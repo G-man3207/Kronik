@@ -2569,6 +2569,7 @@ impl TurnFx {
             )),
             parent_time: self.spec.time,
             subject,
+            gateway: String::new(),
         };
         let env = self.node.env.clone();
         let run = async move {
@@ -2921,14 +2922,24 @@ impl TurnFx {
         }
         self.begin().await?;
         let hub = self.node.hub().clone();
-        let status = hub
-            .send_now(
-                &req.connection,
-                req.seq,
-                req.frame.clone(),
-                self.spec.limits.effect_timeout,
-            )
-            .await;
+        let timeout = self.spec.limits.effect_timeout;
+        let status = match self.node.edge() {
+            // The gateway of the cluster holds it (ADR 0180).
+            Some(edge) => {
+                edge.send_now(
+                    &self.node.env,
+                    &req.connection,
+                    req.seq,
+                    req.frame.clone(),
+                    timeout,
+                )
+                .await
+            }
+            None => {
+                hub.send_now(&req.connection, req.seq, req.frame.clone(), timeout)
+                    .await
+            }
+        };
         if status == crate::connections::SendNowStatus::Ok && self.node.hold_after_send_now() {
             hub.written_through(&req.connection, req.seq).await;
             std::future::pending::<()>().await;
@@ -2944,12 +2955,27 @@ impl TurnFx {
                     .into();
                 (pb::EffectStatus::Timeout, SendNowOutcome::Closed)
             }
+            crate::connections::SendNowStatus::Unreachable => {
+                rec.error = "the gateway that holds the connection was not reached within the \
+                             effect timeout; the frame was not sent"
+                    .into();
+                (pb::EffectStatus::Timeout, SendNowOutcome::Closed)
+            }
+            crate::connections::SendNowStatus::Unknown => {
+                rec.error = "outcome unknown: the answer of the gateway that holds the \
+                             connection was lost"
+                    .into();
+                (
+                    pb::EffectStatus::OutcomeUnknown,
+                    SendNowOutcome::OutcomeUnknown,
+                )
+            }
         };
         rec.status = status as i32;
-        rec.request = request(if status == pb::EffectStatus::Ok {
-            req.seq
-        } else {
-            0
+        // An unknown one may have been sent with its seq (§4.5).
+        rec.request = request(match status {
+            pb::EffectStatus::Ok | pb::EffectStatus::OutcomeUnknown => req.seq,
+            _ => 0,
         });
         self.record(rec).await?;
         send_now_metric(self.kind(), status);

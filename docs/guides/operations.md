@@ -1251,6 +1251,20 @@ every member that can lead shard 0. While shard 0 has no leader, such an
 effect waits for `[secrets] fetch_timeout` and then answers
 `SECRET_UNAVAILABLE`. Upgrade every member before the first secret is set.
 
+WebSocket and SSE connections reach the actors of every shard (ADR 0180). The
+member that leads shard 0 holds them all, within its `[connections]` caps, and
+clients must connect to that member: a follower forwards plain requests only.
+A connection stays open while the leader of its actor's shard changes; its
+frames wait until the new one runs. When the leader of shard 0 changes, every
+connection closes, the actors get a close with the cause `restart`, and
+clients connect again. An actor's frame that gets no answer from shard 0's
+leader is sent again from the log; a `send-now` whose answer is lost has an
+unknown outcome. `kronik connections list`, `inspect` and `close` cover every
+shard. Foreign actors run on the member that leads shard 0, so any member that
+can lead it needs `runsc`; calls from actors on every shard go there, and
+answer `FOREIGN_UNAVAILABLE` while shard 0 has no leader. A foreign actor's
+`/data` does not move with it. Upgrade every member.
+
 Each shard's leader takes the shard's snapshots and deletes its log past
 `[retention] history`, with the same settings as a single node (ADR 0179).
 Its followers copy the snapshots that a start within the window can need,

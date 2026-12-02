@@ -45,6 +45,9 @@ pub enum TransportError {
     Tls(String),
     #[error("cluster transport: {0}")]
     Io(String),
+    /// No connection: the request was not sent.
+    #[error("{0}")]
+    Connect(String),
 }
 
 fn tls_err(e: impl std::fmt::Display) -> TransportError {
@@ -457,7 +460,9 @@ pub async fn call_within(
     body: Bytes,
     wait: Option<Duration>,
 ) -> Result<(u16, Bytes), TransportError> {
-    let (mut send, mut pings) = connect(addr, cfg).await?;
+    let (mut send, mut pings) = connect(addr, cfg)
+        .await
+        .map_err(|e| TransportError::Connect(e.to_string()))?;
     if wait.is_some() {
         return post(&mut send, path, body, wait).await;
     }

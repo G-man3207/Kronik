@@ -1821,7 +1821,10 @@ export default actor({
 ## 17. Cluster forward compatibility
 
 This is not a cluster design. It records what M24 keeps open for M16 to
-M18:
+M18. [ADR 0180](../adr/0180-connections-and-foreign-calls-in-a-cluster.md) is
+what M16 made of it: one gateway for the cluster, so `ConnectionInput.gateway`
+stays empty; its loss closes with the cause `restart`, without a new one, and
+`restart_after_lsn` is the owner's shard's:
 
 - **The connection lives on the gateway node.** The hub is per node.
   `ConnectionInput.gateway` (empty on a single node) records which node

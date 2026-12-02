@@ -55,6 +55,7 @@ use kronik_runtime::{CodeStore, PoolSize, build_engine};
 use kronik_store::Store;
 use kronik_store::sql::{FileOpener, SqlPool};
 
+pub use connections::remote::{GatewayAnswer, GatewayCall};
 pub use erasure::Born;
 pub use gate::Drain;
 pub use node::cluster::{Cluster, ClusterLink, RemoteDone, RemoteJob, copied_epoch};

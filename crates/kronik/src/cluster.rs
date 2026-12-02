@@ -1179,6 +1179,41 @@ async fn call_leader(
     }
 }
 
+/// [`call_leader`] of shard 0, for what its node answers: `NOT_LEADER` when
+/// the request did not get there, another error when it may have.
+async fn call_shard_0(
+    member: &Member,
+    tls: Arc<rustls::ClientConfig>,
+    path: &str,
+    body: Bytes,
+    wait: Option<Duration>,
+) -> Result<Bytes, kronik_core::error::ApiError> {
+    use kronik_core::error::{ApiError, ErrorCode};
+    let not_leader = |why| ApiError::new(ErrorCode::NotLeader, why);
+    let leader = member
+        .leader_of(0)
+        .filter(|m| m.node != member.id)
+        .ok_or_else(|| not_leader("shard 0 has no leader now".into()))?;
+    let call = transport::call_within(&leader.address, tls, path, body, wait);
+    match member.while_leads(0, leader.node, call).await {
+        Some(Ok((200, reply))) => Ok(reply),
+        Some(Ok((503, _))) => Err(not_leader(format!(
+            "member {} does not lead shard 0",
+            leader.address
+        ))),
+        Some(Ok((_, reply))) => Err(ApiError::new(
+            ErrorCode::Internal,
+            String::from_utf8_lossy(&reply).into_owned(),
+        )),
+        Some(Err(e @ transport::TransportError::Connect(_))) => Err(not_leader(e.to_string())),
+        Some(Err(e)) => Err(ApiError::new(ErrorCode::Unavailable, e.to_string())),
+        None => Err(ApiError::new(
+            ErrorCode::Unavailable,
+            format!("member {} no longer leads shard 0", leader.node),
+        )),
+    }
+}
+
 /// The member's side of its shard nodes (kronik_sched::ClusterLink).
 struct Link {
     member: Arc<Member>,
@@ -1317,6 +1352,28 @@ impl kronik_sched::ClusterLink for Link {
                     format!("member {} answered {status}", leader.address),
                 )),
             }
+        })
+    }
+
+    fn gateway(
+        &self,
+        call: kronik_sched::GatewayCall,
+    ) -> BoxFuture<'static, Result<kronik_sched::GatewayAnswer, kronik_core::error::ApiError>> {
+        use prost::Message as _;
+        if let Some(node) = self.running.node(0) {
+            return Box::pin(async move { Ok(node.hub().answer(call).await) });
+        }
+        let (member, tls) = (self.member.clone(), self.links.client_config());
+        let wait = Some(REQUEST_TIMEOUT + call.wait());
+        Box::pin(async move {
+            let body = Bytes::from(call.encode_to_vec());
+            let reply = call_shard_0(&member, tls, "/connections", body, wait).await?;
+            kronik_sched::GatewayAnswer::decode(reply).map_err(|e| {
+                kronik_core::error::ApiError::new(
+                    kronik_core::error::ErrorCode::Internal,
+                    e.to_string(),
+                )
+            })
         })
     }
 
@@ -1751,6 +1808,7 @@ impl Handler for MemberHandler {
                 ("/keystore", Some(_)) => export_keystore(node.as_deref()),
                 ("/secrets", Some(_)) => export_secrets(node.as_deref(), &data),
                 ("/secret", Some(_)) => answer_secret(&running, body).await,
+                ("/connections", Some(_)) => answer_connections(&running, body).await,
                 ("/tokens", Some(_)) => export_tokens(&data),
                 (p, Some(_)) if p.starts_with("/blob/") => blobs::serve(&data, &p[6..], &body),
                 (p, Some(_)) if p.starts_with("/snapshots/") => {
@@ -2248,6 +2306,18 @@ async fn answer_secret(running: &Running, body: Bytes) -> anyhow::Result<(u16, B
     };
     let query = kronik_sched::secrets::SecretQuery::decode(body).context("secret query")?;
     let answer = node.answer_secret(query).await;
+    Ok((200, Bytes::from(answer.encode_to_vec())))
+}
+
+/// `/connections`: what the node of another shard asks the gateway about
+/// its actors' connections (ADR 0180).
+async fn answer_connections(running: &Running, body: Bytes) -> anyhow::Result<(u16, Bytes)> {
+    use prost::Message as _;
+    let Some(node) = running.node(0) else {
+        return Ok((503, Bytes::from_static(b"not the leader of shard 0")));
+    };
+    let call = kronik_sched::GatewayCall::decode(body).context("gateway call")?;
+    let answer = node.hub().answer(call).await;
     Ok((200, Bytes::from(answer.encode_to_vec())))
 }
 

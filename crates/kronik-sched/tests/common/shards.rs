@@ -1,0 +1,259 @@
+//! The nodes of shards 0 and 1 of a cluster of two in one process, with the
+//! cluster port between them as function calls, which a test can break.
+//! `kronik-api`'s tests include it too.
+
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use kronik_core::env::{BoxFuture, Env};
+use kronik_core::error::{ApiError, ErrorCode};
+use kronik_core::ids::ActorRef;
+use kronik_privacy::SecretStore;
+use kronik_proto::log::v1 as pb;
+use kronik_sched::secrets::{SecretAnswer, SecretQuery};
+use kronik_sched::{
+    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, RemoteDone, RemoteJob,
+};
+
+/// The cluster port. An actor whose key starts with `one` is shard 1's.
+#[derive(Default)]
+pub struct Link {
+    nodes: Mutex<Vec<Weak<Node>>>,
+    shards: AtomicU32,
+    barrier: AtomicU64,
+    /// Calls to the gateway do not get there.
+    pub gateway_down: AtomicBool,
+    /// Calls to the gateway get there, and their answers are lost.
+    pub answers_lost: AtomicBool,
+    /// Shard 1 has no leader.
+    pub one_down: AtomicBool,
+    /// A frame's turn fails inside its shard, without a record.
+    pub frames_fail: AtomicBool,
+    /// The frames that failed so.
+    pub failed_frames: AtomicU32,
+}
+
+fn is_frame(job: &RemoteJob) -> bool {
+    use pb::connection_input::Event;
+    let Some(pb::input::Kind::Connection(c)) = job.input.as_ref().and_then(|i| i.kind.as_ref())
+    else {
+        return false;
+    };
+    matches!(c.event, Some(Event::Frame(_)))
+}
+
+fn lost() -> ApiError {
+    ApiError::new(ErrorCode::Unavailable, "lost")
+}
+
+impl Link {
+    fn node(&self, shard: u32) -> Result<Arc<Node>, ApiError> {
+        let nodes = self.nodes.lock().unwrap();
+        nodes
+            .get(shard as usize)
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| ApiError::new(ErrorCode::NotLeader, "no leader"))
+    }
+
+    /// Another node is shard `shard`'s from here on.
+    pub fn replace(&self, shard: u32, node: &Arc<Node>) {
+        self.nodes.lock().unwrap()[shard as usize] = Arc::downgrade(node);
+    }
+}
+
+impl ClusterLink for Link {
+    fn shards(&self) -> u32 {
+        self.shards.load(Ordering::SeqCst)
+    }
+
+    fn shard_of(&self, actor: &ActorRef) -> u32 {
+        u32::from(actor.key.starts_with("one"))
+    }
+
+    fn barrier_epoch(&self) -> u64 {
+        self.barrier.load(Ordering::SeqCst)
+    }
+
+    fn run(
+        &self,
+        shard: u32,
+        jobs: Vec<RemoteJob>,
+    ) -> BoxFuture<'static, Result<Vec<RemoteDone>, ApiError>> {
+        let down = shard == 1 && self.one_down.load(Ordering::SeqCst);
+        let node = self.node(if down { u32::MAX } else { shard });
+        if self.frames_fail.load(Ordering::SeqCst) && jobs.iter().all(is_frame) {
+            self.failed_frames
+                .fetch_add(jobs.len() as u32, Ordering::SeqCst);
+            let failed = RemoteDone {
+                error_code: ErrorCode::Internal.as_str().into(),
+                ..RemoteDone::default()
+            };
+            return Box::pin(async move { Ok(vec![failed; jobs.len()]) });
+        }
+        Box::pin(async move { Ok(node?.run_remote(jobs).await) })
+    }
+
+    fn pace(&self, _key: String, _rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+
+    fn secrets(&self) -> BoxFuture<'static, Result<Arc<SecretStore>, ApiError>> {
+        Box::pin(async { Err(lost()) })
+    }
+
+    fn secret(&self, _query: SecretQuery) -> BoxFuture<'static, Result<SecretAnswer, ApiError>> {
+        Box::pin(async { Err(lost()) })
+    }
+
+    fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
+        let down = self.gateway_down.load(Ordering::SeqCst);
+        let answer_lost = self.answers_lost.load(Ordering::SeqCst);
+        let node = self.node(0);
+        Box::pin(async move {
+            if down {
+                return Err(ApiError::new(ErrorCode::NotLeader, "no leader"));
+            }
+            let answer = node?.hub().answer(call).await;
+            if answer_lost { Err(lost()) } else { Ok(answer) }
+        })
+    }
+}
+
+pub struct Two {
+    pub link: Arc<Link>,
+    pub zero: Arc<Node>,
+    pub one: Arc<Node>,
+    config: NodeConfig,
+}
+
+impl Two {
+    pub async fn start(dir: &Path) -> Two {
+        let link = Arc::new(Link::default());
+        let config = NodeConfig {
+            concurrency: 4,
+            cluster: Some(kronik_sched::Cluster {
+                link: link.clone(),
+                code: kronik_sched::shared_code(dir, 4).unwrap(),
+                permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            }),
+            ..NodeConfig::default()
+        };
+        // Shard 0's node starts without waiting for a barrier.
+        link.shards.store(1, Ordering::SeqCst);
+        let env = Env::real(tokio::runtime::Handle::current());
+        let zero = kronik_sched::start_local(env.clone(), dir, config.clone())
+            .await
+            .unwrap();
+        link.shards.store(2, Ordering::SeqCst);
+        let one = kronik_sched::start_shard(
+            env,
+            &dir.join("shards/1"),
+            NodeConfig {
+                shard: 1,
+                storage: None,
+                ..config.clone()
+            },
+        )
+        .await
+        .unwrap();
+        *link.nodes.lock().unwrap() = vec![Arc::downgrade(&zero), Arc::downgrade(&one)];
+        Two {
+            link,
+            zero,
+            one,
+            config,
+        }
+    }
+
+    /// A new node for shard 0, with a log of its own in `dir`.
+    pub async fn another_zero(&self, dir: &Path) -> Arc<Node> {
+        let env = Env::real(tokio::runtime::Handle::current());
+        self.link.shards.store(1, Ordering::SeqCst);
+        let config = NodeConfig {
+            cluster: self.config.cluster.clone(),
+            ..NodeConfig::default()
+        };
+        let node = kronik_sched::start_local(env, dir, config).await.unwrap();
+        self.link.shards.store(2, Ordering::SeqCst);
+        node
+    }
+
+    /// Copies shard 0's configuration to shard 1 and raises the barrier, as
+    /// the members do.
+    pub async fn copy(&self) {
+        let mut records = Vec::new();
+        let last = self.zero.applied_lsn();
+        let read = self.zero.reader().read(1, last, |c| {
+            records.push(c.record);
+            Ok(())
+        });
+        read.await.unwrap();
+        for record in records {
+            if kronik_sched::copied_epoch(&record).is_some() {
+                self.one.copy_config(record).await.unwrap();
+            }
+        }
+        assert_eq!(self.one.epoch(), self.zero.epoch());
+        self.link.barrier.store(self.zero.epoch(), Ordering::SeqCst);
+    }
+
+    /// Deploys the room, which may send now, on both shards.
+    pub async fn deploy_room(&self, room: &[u8]) {
+        let audit = || pb::Audit {
+            token_id: "test".into(),
+            reason: "test".into(),
+            wall_time_ms: 0,
+        };
+        let owner = || self.zero.local_operator_authority().unwrap();
+        let deploy = self.zero.deploy(room, audit(), false, owner());
+        deploy.await.unwrap();
+        let recorded = kronik_effects::InForks::Recorded;
+        let capability = "connection:send-now";
+        self.zero
+            .grant(
+                "room",
+                capability,
+                None,
+                None,
+                recorded,
+                audit(),
+                false,
+                owner(),
+            )
+            .await
+            .unwrap();
+        let limits = pb::Limits {
+            kind: "room".into(),
+            effect_timeout_ms: Some(1000),
+            ..Default::default()
+        };
+        self.zero
+            .set_limits(limits, audit(), false, owner())
+            .await
+            .unwrap();
+        self.copy().await;
+    }
+
+    pub fn room_one() -> ActorRef {
+        ActorRef {
+            kind: "room".into(),
+            key: "one".into(),
+        }
+    }
+}
+
+/// Waits up to 20 s for `f`.
+pub async fn until(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..2000 {
+        if f() {
+            return;
+        }
+        #[allow(clippy::disallowed_methods)]
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} did not happen");
+}

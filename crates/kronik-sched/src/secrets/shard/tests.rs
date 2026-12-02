@@ -38,6 +38,12 @@ impl ClusterLink for Link {
     fn pace(&self, _key: String, _rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
+    fn gateway(
+        &self,
+        _call: crate::GatewayCall,
+    ) -> BoxFuture<'static, Result<crate::GatewayAnswer, ApiError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
     fn secrets(&self) -> BoxFuture<'static, Result<Arc<SecretStore>, ApiError>> {
         let node = lock(&self.shard_0).upgrade().unwrap();
         let lost = self.copy_lost.load(Ordering::Relaxed);
