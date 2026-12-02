@@ -1008,12 +1008,8 @@ impl TurnFx {
     }
     /// Scrub-only hydration of an admitted identity. No provider I/O and no
     /// value is returned for a reveal, wire header, resend, or fork.
-    fn remember_recorded_secret(&self, reference: &pb::SecretRef) -> Result<(), GateError> {
-        let cache = self
-            .node
-            .secret_cache()
-            .ok_or(GateError::Prerequisite(ErrorCode::SecretUnavailable))?;
-        let bytes = cache.scrub_reference(reference).map_err(|error| {
+    async fn remember_recorded_secret(&self, reference: &pb::SecretRef) -> Result<(), GateError> {
+        let bytes = self.node.scrub_secret(reference).await.map_err(|error| {
             if error.code == ErrorCode::SecretUnavailable {
                 GateError::Prerequisite(error.code)
             } else {
@@ -1999,18 +1995,7 @@ impl TurnFx {
                         // Scrub-only bytes normalize an ALREADY recorded
                         // identity; they NEVER enter wire_secrets or authorize
                         // a fresh effect, resend, reveal, or fork.
-                        let cache = self
-                            .node
-                            .secret_cache()
-                            .ok_or(GateError::Prerequisite(ErrorCode::SecretUnavailable))?;
-                        let bytes = cache.scrub_reference(&reference).map_err(|error| {
-                            if error.code == ErrorCode::SecretUnavailable {
-                                GateError::Prerequisite(error.code)
-                            } else {
-                                GateError::Host(error.code.as_str().into())
-                            }
-                        })?;
-                        self.remember_secret(&reference, bytes);
+                        self.remember_recorded_secret(&reference).await?;
                     }
                     if !reference.is_unresolved() {
                         reference
@@ -2775,7 +2760,7 @@ impl TurnFx {
                         ));
                     }
                     if !reference.is_unresolved() {
-                        self.remember_recorded_secret(&reference)?;
+                        self.remember_recorded_secret(&reference).await?;
                     }
                 } else if rec.status == pb::EffectStatus::Ok as i32 {
                     return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));

@@ -537,9 +537,9 @@ gateway requests while this member leads (default: the advertised host and
 the gateway's port). `--shards` (default 256, 1 to 4096) is the number of
 shards, fixed for the cluster's life: actors are placed by a hash of
 `kind/key`, and the actors the node has so far stay on shard 0 with their
-history (ADR 0171). A cluster of more than one shard refuses secrets,
-privacy mode, erasure and state rebases with `NOT_IMPLEMENTED`;
-`--shards 1` keeps the whole node on one replicated log with all of them.
+history (ADR 0171). A cluster of more than one shard refuses privacy mode,
+erasure and state rebases with `NOT_IMPLEMENTED`; `--shards 1` keeps the
+whole node on one replicated log with all of them.
 Start the daemon afterwards; it leads shard 0, and the shards spread over
 the members as they join.
 

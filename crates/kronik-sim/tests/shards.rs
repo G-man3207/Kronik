@@ -10,13 +10,23 @@
 //! member runtime does (`crates/kronik/src/cluster.rs`). Raft itself is
 //! `cluster.rs`'s; here a shard's log is one replica.
 //!
+//! The operator also sets, replaces and deletes a secret on shard 0, and
+//! links another to a simulated OpenBao that only shard 0 reaches and that
+//! rotates it. Clients make counters of every shard HMAC with them, and
+//! reveal the first and send it to a counter of another shard (#1069). The
+//! nodes of shards above 0 read the first's values from the member's copy of
+//! shard 0's store, which is out of reach now and then, or ask shard 0's node.
+//!
 //! Invariants, per seed:
 //! - every acknowledged forward incremented its source once and its target
 //!   once: no message between shards lost or delivered twice;
 //! - no turn starts under an epoch before the barrier of that epoch, and
 //!   none under an epoch its shard's log does not hold yet;
 //! - an actor's logical time never goes back, and a message's receiver runs
-//!   no earlier than its sender.
+//!   no earlier than its sender;
+//! - a turn on a shard above 0 uses the version of the first secret in force
+//!   at its epoch, and a MAC is made with the value of the version its record
+//!   names; no shard's log holds a value.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -31,17 +41,21 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, Lsn};
 use kronik_gateway::{Gateway, GatewayConfig, HttpRequest};
 use kronik_log::{LogConfig, LogReader};
+use kronik_privacy::secret_backend::config::{Definition, Settings};
+use kronik_privacy::{MasterKey, SecretStore};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_runtime::{CodeStore, PoolSize, build_engine};
+use kronik_sched::secrets::{SecretAnswer, SecretCacheData, SecretQuery};
 use kronik_sched::{ClusterLink, Node, NodeConfig, NodeParts, RemoteDone, RemoteJob};
-use kronik_sim::bao::SimNet;
+use kronik_sim::bao::{self, SimBao, SimNet};
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
 use kronik_sim::scenario::COUNTER;
 use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
 use kronik_store::Store;
 use kronik_store::sql::{MemOpener, SqlPool};
+use prost::Message as _;
 use tokio::sync::oneshot;
 
 const SEEDS: u64 = 8;
@@ -55,6 +69,11 @@ const FSYNC_ERROR: f64 = 0.0005;
 const SOURCES: u64 = 6;
 const TARGETS: u64 = 6;
 const CLIENTS: u64 = 3;
+const SECRET: &str = "token";
+/// The secret linked to OpenBao, its path there and the file with the token.
+const LINKED: &str = "linked";
+const BAO_PATH: &str = "payments/linked";
+const TOKEN_FILE: &str = "/etc/kronik/credentials/bao.token";
 
 fn log_dir() -> PathBuf {
     PathBuf::from("/shard/log")
@@ -76,6 +95,28 @@ fn shard_of(kind: &str, key: &str) -> u32 {
         },
         SHARDS,
     )
+}
+
+/// Shard 0's `[secrets]` names the OpenBao; the others have no backend.
+fn secret_settings(s: u32) -> Settings {
+    let bao = Definition::Openbao {
+        address: bao::ADDRESS.into(),
+        allowed_refs: vec!["secret/payments/".into()],
+        auth: "token".into(),
+        token_file: Some(TOKEN_FILE.into()),
+        role_id_file: None,
+        secret_id_file: None,
+        cert_file: None,
+        key_file: None,
+        ca_file: None,
+        auth_mount: None,
+        role: None,
+    };
+    Settings {
+        backends: (s == 0).then(|| ("bao".into(), bao)).into_iter().collect(),
+        refresh: Duration::from_secs(2),
+        ..Settings::default()
+    }
 }
 
 /// A turn in a log, from its `TurnBegin` (a turn with effects) or its
@@ -122,6 +163,13 @@ struct World {
     reports: Mutex<BTreeMap<u32, BTreeMap<u64, Lsn>>>,
     /// Acknowledged forwards: (source key, target key).
     acked: Mutex<Vec<(String, String)>>,
+    /// Shard 0's data directory, for its secret store.
+    vault: tempfile::TempDir,
+    bao: Arc<SimBao>,
+    /// The values the operator gave the secrets, whatever became of them.
+    values: Mutex<Vec<String>>,
+    /// Answered HMACs with the secret: data and MAC.
+    macs: Mutex<Vec<(String, String)>>,
     breaches: Mutex<Vec<String>>,
     events: Mutex<Vec<String>>,
     quiet: AtomicBool,
@@ -143,6 +191,35 @@ impl ClusterLink for Link {
 
     fn barrier_epoch(&self) -> u64 {
         self.0.barrier.load(Ordering::Acquire)
+    }
+
+    fn secrets(&self) -> BoxFuture<'static, Result<Arc<SecretStore>, ApiError>> {
+        let w = self.0.clone();
+        Box::pin(async move {
+            if w.rng.chance(0.2) {
+                return Err(ApiError::new(ErrorCode::Unavailable, "no copy"));
+            }
+            Ok(Arc::new(w.copy()))
+        })
+    }
+
+    fn secret(&self, query: SecretQuery) -> BoxFuture<'static, Result<SecretAnswer, ApiError>> {
+        let w = self.0.clone();
+        Box::pin(async move {
+            let lost = || ApiError::new(ErrorCode::Unavailable, "the question was lost");
+            if w.rng.chance(LOSS) {
+                return Err(lost());
+            }
+            let answer = w
+                .on_shard(0, Some(Duration::from_secs(5)), move |node| {
+                    Box::pin(async move { node.answer_secret(query).await })
+                })
+                .await;
+            match answer {
+                Some(answer) if !w.rng.chance(LOSS) => Ok(answer),
+                _ => Err(lost()),
+            }
+        })
     }
 
     /// No grant here has a rate.
@@ -203,6 +280,27 @@ impl World {
     fn event(&self, msg: String) {
         let now = self.handle.now().as_millis();
         self.events.lock().unwrap().push(format!("{now} ms: {msg}"));
+    }
+
+    fn master() -> MasterKey {
+        MasterKey::from_bytes([7; 32]).unwrap()
+    }
+
+    fn new_value(&self) -> String {
+        let mut values = self.values.lock().unwrap();
+        let value = format!("sim-secret-value-{}", values.len() + 1);
+        values.push(value.clone());
+        value
+    }
+
+    /// The member's copy of shard 0's secret store.
+    fn copy(&self) -> SecretStore {
+        let conn = rusqlite::Connection::open_with_flags(
+            self.vault.path().join("keys/secrets.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        SecretStore::open_readonly(conn, &Self::master()).unwrap()
     }
 
     fn pid(&self) -> Pid {
@@ -275,7 +373,7 @@ impl World {
                 },
             )),
             net: Arc::new(SimNet {
-                bao: None,
+                bao: (s == 0).then(|| self.bao.clone()),
                 service: None,
             }),
             procs: Arc::new(SimProcs { clock }),
@@ -304,6 +402,20 @@ impl World {
                     Store::open(conn, SqlPool::new(Arc::new(MemOpener), usize::MAX)).unwrap();
                 let mut log = LogConfig::new(log_dir(), "main");
                 log.segment_max_bytes = 256 * 1024;
+                // The secret store is shard 0's, and survives its crashes.
+                let (secrets, ownership) = if s == 0 {
+                    let Ok(owner) = kronik_privacy::key_source::lock_data(w.vault.path()) else {
+                        w.event("shard 0's data directory is still locked".into());
+                        w.kill(s, false);
+                        return;
+                    };
+                    let store =
+                        SecretStore::open_owned(&owner, &World::master(), SecretCacheData::new())
+                            .unwrap();
+                    (Some(store), Some(owner))
+                } else {
+                    (None, None)
+                };
                 let parts = NodeParts {
                     env: env.clone(),
                     config: NodeConfig {
@@ -311,6 +423,7 @@ impl World {
                         concurrency: 4,
                         apply_batch: 64,
                         startup_decode_width: Some(4),
+                        secret_settings: secret_settings(s),
                         cluster: Some(kronik_sched::Cluster {
                             link: Arc::new(Link(w.clone())),
                             code: w.code.clone(),
@@ -321,10 +434,10 @@ impl World {
                     log,
                     store,
                     code: w.code.clone(),
-                    secrets: None,
+                    secrets,
                     sealer: None,
                     key_source: None,
-                    ownership: None,
+                    ownership,
                     blobs: None,
                 };
                 let node = match Node::start(parts).await {
@@ -467,8 +580,45 @@ async fn client(w: Arc<World>, c: u64) {
     w.clients_done.fetch_add(1, Ordering::AcqRel);
 }
 
+/// A client of the secret: HMACs with it on counters of every shard, and
+/// counters that reveal it, keep it and send it to `counter/sink`. Any answer
+/// to the latter will do: what it wrote is what is checked.
+async fn secret_client(w: Arc<World>) {
+    while w.barrier.load(Ordering::Acquire) == 0 {
+        w.handle.sleep(Duration::from_millis(50)).await;
+    }
+    let mut n = 0u64;
+    while !w.quiet.load(Ordering::Relaxed) {
+        n += 1;
+        let key = format!("h{}", w.rng.below(SOURCES));
+        let (op, data) = match w.rng.below(3) {
+            0 => ("hmac", format!("{SECRET}\ndata-{n}")),
+            1 => ("hmac", format!("{LINKED}\ndata-{n}")),
+            _ => ("reveal-persist", SECRET.to_owned()),
+        };
+        let answer = w
+            .request("POST", &key, Some(op), &data, Some(&format!("h-{n}")))
+            .await;
+        if let Some((200, body)) = answer
+            && op == "hmac"
+        {
+            w.macs
+                .lock()
+                .unwrap()
+                .push((format!("data-{n}"), body.trim().to_owned()));
+        }
+        w.handle
+            .sleep(
+                w.rng
+                    .duration(Duration::from_millis(5), Duration::from_millis(120)),
+            )
+            .await;
+    }
+    w.clients_done.fetch_add(1, Ordering::AcqRel);
+}
+
 /// The operator: deploys the counter on shard 0, then changes its limits
-/// now and then: each a new configuration epoch.
+/// and the secret now and then: each a new configuration epoch.
 async fn operator(w: Arc<World>) {
     let mut fuel = 1_000_000_000u64;
     while !w.quiet.load(Ordering::Relaxed) {
@@ -488,6 +638,79 @@ async fn operator(w: Arc<World>) {
                 })
                 .await;
             w.event(format!("deploy: {:?}", r.map(|r| r.map_err(|e| e.code))));
+            continue;
+        }
+        let ungranted = [
+            format!("secret:{SECRET}"),
+            format!("secret-reveal:{SECRET}"),
+            format!("secret:{LINKED}"),
+        ]
+        .into_iter()
+        .find(|c| node.config_now().grant("counter", c).is_none());
+        if let Some(capability) = ungranted {
+            let r = w
+                .on_shard(0, Some(Duration::from_secs(20)), move |n| {
+                    Box::pin(async move {
+                        let recorded = kronik_effects::InForks::Recorded;
+                        n.grant(
+                            "counter",
+                            &capability,
+                            None,
+                            None,
+                            recorded,
+                            audit(),
+                            false,
+                            authority,
+                        )
+                        .await
+                        .map(|_| ())
+                    })
+                })
+                .await;
+            w.event(format!("grant: {:?}", r.map(|r| r.map_err(|e| e.code))));
+            continue;
+        }
+        if !node.config_now().secret_is_linked(LINKED) {
+            w.bao.put(BAO_PATH, &w.new_value());
+            let r = w
+                .on_shard(0, Some(Duration::from_secs(20)), move |n| {
+                    Box::pin(async move {
+                        let path = format!("secret/{BAO_PATH}#key");
+                        n.secret_link(LINKED, "bao", &path, &audit(), false, authority)
+                            .await
+                            .map(|(link, _)| link.epoch)
+                    })
+                })
+                .await;
+            w.event(format!("link: {:?}", r.map(|r| r.map_err(|e| e.code))));
+            continue;
+        }
+        if w.rng.chance(0.1) {
+            let version = w.bao.put(BAO_PATH, &w.new_value());
+            w.event(format!("OpenBao rotates to version {version}"));
+        }
+        if w.rng.chance(0.15) {
+            let value = w.new_value();
+            let delete = w.rng.chance(0.2);
+            let r = w
+                .on_shard(0, Some(Duration::from_secs(20)), move |n| {
+                    Box::pin(async move {
+                        if delete {
+                            return n
+                                .secret_delete(SECRET, &audit(), false, authority)
+                                .await
+                                .map(|_| None);
+                        }
+                        n.secret_set(SECRET, value.into_bytes(), &audit(), false, authority)
+                            .await
+                            .map(|m| m.map(|m| m.version))
+                    })
+                })
+                .await;
+            w.event(format!(
+                "secret (delete: {delete}): {:?}",
+                r.map(|r| r.map_err(|e| e.code))
+            ));
             continue;
         }
         if w.rng.chance(0.15) {
@@ -683,7 +906,7 @@ async fn chaos(w: Arc<World>) {
             }
         }
     };
-    while w.clients_done.load(Ordering::Acquire) < CLIENTS {
+    while w.clients_done.load(Ordering::Acquire) < CLIENTS + 1 {
         restart(&w);
         w.handle.sleep(Duration::from_millis(100)).await;
     }
@@ -738,9 +961,113 @@ fn code() -> Arc<CodeStore> {
     .clone()
 }
 
+/// The secrets' invariants over every shard's log. Returns the HMACs that
+/// turns of shards above 0 made with each secret, and the scrubbed messages
+/// `counter/sink` got from other shards.
+fn check_secrets(
+    w: &World,
+    logs: &BTreeMap<u32, Vec<(Lsn, Record)>>,
+    breaches: &mut Vec<String>,
+) -> (usize, usize, usize) {
+    let store = w.copy();
+    let values = w.values.lock().unwrap().clone();
+    let macs: BTreeMap<_, _> = w
+        .macs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(data, mac)| (blake3::hash(data.as_bytes()), (data.clone(), mac.clone())))
+        .map(|(hash, answer)| (*hash.as_bytes(), answer))
+        .collect();
+    // The source version of every version of the secrets.
+    let sources: BTreeMap<(String, u64), u64> = logs[&0]
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::SecretVersion(v) if !v.name.is_empty() => Some((
+                (v.name.clone(), v.version),
+                v.source_version.parse().unwrap(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let (mut used, mut linked, mut scrubbed) = (0, 0, 0);
+    for (s, log) in logs {
+        // (epoch, version, deleted) of the first secret, as this log has them.
+        let mut versions: Vec<(u64, u64, bool)> = Vec::new();
+        for (lsn, record) in log {
+            let at = format!("shard {s} lsn {lsn}");
+            let bytes = record.encode();
+            let held = |v: &&String| bytes.windows(v.len()).any(|b| b == v.as_bytes());
+            if let Some(v) = values.iter().find(held) {
+                breaches.push(format!("{at} holds the value {v}"));
+            }
+            if let Record::SecretVersion(v) = record
+                && v.epoch > 0
+            {
+                versions.push((v.epoch, v.version, v.deleted));
+            }
+            let Record::TurnRecord(t) = record else {
+                continue;
+            };
+            let sink = t.actor.as_ref().is_some_and(|a| a.key == "sink");
+            if sink && bytes.windows(8).any(|b| b == b"[secret:") {
+                scrubbed += 1;
+            }
+            for e in &t.effects {
+                let ok = e.status == pb::EffectStatus::Ok as i32;
+                if *s == 0 || e.kind != "crypto.hmac-sha256" || !ok {
+                    continue;
+                }
+                let Some(pb::sealable::Value::Plain(request)) =
+                    e.request.as_ref().and_then(|r| r.value.as_ref())
+                else {
+                    panic!("{at}: an effect without its request");
+                };
+                let request = pb::CryptoEffectRequest::decode(request.as_slice()).unwrap();
+                let secret = request.secret.unwrap();
+                let version = secret.resolved_version().unwrap();
+                let in_force = versions.iter().rfind(|v| v.0 <= t.config_epoch);
+                if secret.name == LINKED {
+                    linked += 1;
+                } else if in_force.is_some_and(|v| v.1 == version && !v.2) {
+                    used += 1;
+                } else {
+                    breaches.push(format!(
+                        "{at}: version {version} used under epoch {}, {in_force:?} is in force",
+                        t.config_epoch
+                    ));
+                }
+                let source = sources[&(secret.name.clone(), version)];
+                let value = if secret.name == LINKED {
+                    w.bao.value(BAO_PATH, source).unwrap().into_bytes()
+                } else {
+                    let stored = store.retained_version_for_scrub(SECRET, source);
+                    stored.unwrap().unwrap().value
+                };
+                let hash: [u8; 32] = request.data_hash.as_slice().try_into().unwrap();
+                if let Some((data, mac)) = macs.get(&hash)
+                    && *mac
+                        != kronik_core::ids::hex(&kronik_effects::crypto::hmac_sha256(
+                            &value,
+                            data.as_bytes(),
+                        ))
+                {
+                    breaches.push(format!("{at}: a MAC of another value"));
+                }
+            }
+        }
+    }
+    (used, linked, scrubbed)
+}
+
 fn run_seed(seed: u64) {
     let exec = Executor::new(seed);
     let handle = exec.handle();
+    let clock = Arc::new(SimClock {
+        exec: handle.clone(),
+        wall_base_ms: 1_700_000_000_000,
+        wall_offset_ms: Arc::new(AtomicI64::new(0)),
+    });
     let w = Arc::new(World {
         seed,
         handle: handle.clone(),
@@ -769,18 +1096,28 @@ fn run_seed(seed: u64) {
         configs_read: AtomicU64::new(0),
         reports: Mutex::new(BTreeMap::new()),
         acked: Mutex::new(Vec::new()),
+        vault: tempfile::tempdir().unwrap(),
+        bao: SimBao::new(clock, SimRng::new(seed, b"bao")),
+        values: Mutex::new(Vec::new()),
+        macs: Mutex::new(Vec::new()),
         breaches: Mutex::new(Vec::new()),
         events: Mutex::new(Vec::new()),
         quiet: AtomicBool::new(false),
         clients_done: AtomicU64::new(0),
         done: AtomicBool::new(false),
     });
+    w.seats.lock().unwrap()[&0]
+        .disk
+        .lock()
+        .unwrap()
+        .install(std::path::Path::new(TOKEN_FILE), bao::TOKEN.as_bytes());
     for s in 0..SHARDS {
         w.start(s);
     }
     for c in 0..CLIENTS {
         handle.spawn(OUTSIDE, "client", Box::pin(client(w.clone(), c)));
     }
+    handle.spawn(OUTSIDE, "secrets", Box::pin(secret_client(w.clone())));
     handle.spawn(OUTSIDE, "operator", Box::pin(operator(w.clone())));
     handle.spawn(OUTSIDE, "copier", Box::pin(copier(w.clone())));
     handle.spawn(OUTSIDE, "watcher", Box::pin(watcher(w.clone())));
@@ -857,9 +1194,15 @@ fn run_seed(seed: u64) {
             breaches.push(format!("{at}: ran at {t}, before its sender at {sent}"));
         }
     }
+    let (used, linked, scrubbed) = check_secrets(&w, &logs, &mut breaches);
     assert!(
         breaches.is_empty(),
         "seed {seed}: {breaches:#?}\n{}",
+        story()
+    );
+    assert!(
+        used > 0 && linked > 0 && scrubbed > 0,
+        "seed {seed}: {used} and {linked} HMACs above shard 0, {scrubbed} scrubbed messages\n{}",
         story()
     );
     let acked = w.acked.lock().unwrap().len();
@@ -871,7 +1214,8 @@ fn run_seed(seed: u64) {
     );
     let deaths = story().matches("dies").count();
     println!(
-        "seed {seed}: {acked} forwards, barrier at epoch {barrier}, log entries {:?}, {deaths} deaths in the last events",
+        "seed {seed}: {acked} forwards, {used} and {linked} HMACs above shard 0, {scrubbed} scrubbed messages, \
+         barrier at epoch {barrier}, log entries {:?}, {deaths} deaths in the last events",
         logs.values().map(Vec::len).collect::<Vec<_>>()
     );
 }

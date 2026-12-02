@@ -2606,7 +2606,7 @@ impl Node {
     }
 
     /// The configuration of `epoch` and the kind's limits under it.
-    fn config_at(&self, epoch: u64) -> Arc<Config> {
+    pub(crate) fn config_at(&self, epoch: u64) -> Arc<Config> {
         lock(&self.config).at(epoch)
     }
 

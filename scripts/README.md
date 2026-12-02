@@ -99,6 +99,7 @@ The acceptance runs that the build brief's milestones name.
 | `cluster-failover.py` | Blobs (puts, uploads, and transfers between shards) and API tokens made through the leader of shard 0, read and used after that member fails on a real cluster; a revoked token stays refused (ADR 0175) |
 | `cluster-lists.py` | The API's lists on a real cluster: every shard's actors and dead letters, paged, a resend on another member's shard, and every shard's events, paged and followed (ADR 0176) |
 | `cluster-partition.py` | Forwards through a partition of the leader of shard 0 on a real cluster: exactly once, and no long waits (ADR 0172) |
+| `cluster-secrets.py` | A built-in secret on every shard of a real cluster: set, rotated and deleted, also after the leader of shard 0 fails, and its value in no file (ADR 0178) |
 | `cluster-slow-call.py` | A call to another shard's actor whose turn queues longer than 10 s on a real cluster: answered once, when its turn commits (ADR 0173) |
 | `runbook-drills.py` | Backup, restore, crash recovery and credential rotation drills |
 | `perf-m1.sh` | Throughput and latency of committed turns (`docs/perf.md`) |

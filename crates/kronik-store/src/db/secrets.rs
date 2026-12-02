@@ -99,10 +99,11 @@ fn check_secret_link(conn: &Connection, m: &pb::SecretVersion) -> Result<(), Sto
     Ok(())
 }
 
+/// Whether the record changed the catalogue: `false` when it holds it.
 pub(super) fn apply_secret_version(
     conn: &Connection,
     m: &pb::SecretVersion,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     use pb::secret_version::Phase;
     if m.phase == Phase::Fence as i32 {
         let old: Option<Vec<u8>> = conn
@@ -114,7 +115,7 @@ pub(super) fn apply_secret_version(
             if secret_version_decode(&old)? != *m {
                 return Err(corrupt("secret format fence changed"));
             }
-            return Ok(());
+            return Ok(false);
         }
         if m.version == 0 {
             let exists: bool =
@@ -129,7 +130,7 @@ pub(super) fn apply_secret_version(
             "INSERT INTO secret_format VALUES (1, ?1, ?2)",
             params![i(m.version), m.encode_to_vec()],
         )?;
-        return Ok(());
+        return Ok(true);
     }
     let old: Option<Vec<u8>> = conn
         .prepare_cached("SELECT record FROM secret_versions WHERE name = ?1 AND version = ?2")?
@@ -138,7 +139,7 @@ pub(super) fn apply_secret_version(
     if let Some(old) = old {
         let old = secret_version_decode(&old)?;
         if old == *m {
-            return Ok(());
+            return Ok(false);
         }
         if !same_secret_identity(&old, m)
             || old.phase != Phase::Reserved as i32
@@ -155,7 +156,7 @@ pub(super) fn apply_secret_version(
             "UPDATE secret_versions SET phase = ?3, record = ?4 WHERE name = ?1 AND version = ?2",
         )?
         .execute(params![m.name, i(m.version), m.phase, m.encode_to_vec()])?;
-        return Ok(());
+        return Ok(true);
     }
     let legacy_import = m.phase == Phase::Active as i32
         && m.backend == "file"
@@ -181,7 +182,7 @@ pub(super) fn apply_secret_version(
          ON CONFLICT(name) DO UPDATE SET version = max(version, excluded.version)",
     )?
     .execute(params![m.name, i(m.version)])?;
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn apply_secret_link(

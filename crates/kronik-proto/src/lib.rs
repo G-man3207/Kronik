@@ -409,6 +409,7 @@ pub fn validate_secret_version(m: &pb::SecretVersion) -> Result<(), DecodeError>
             || m.link_generation != 0
             || !m.canonical_ref.is_empty()
             || m.hash_revision != 0
+            || m.epoch != 0
             || audit.token_id != "system"
         {
             return Err(invalid(
@@ -448,6 +449,14 @@ pub fn validate_secret_version(m: &pb::SecretVersion) -> Result<(), DecodeError>
         return Err(invalid(
             "SecretVersion.provenance",
             "complete immutable provenance required",
+        ));
+    }
+    if m.epoch != 0
+        && (m.phase != Phase::Active as i32 || m.backend != "file" || m.epoch > i64::MAX as u64)
+    {
+        return Err(invalid(
+            "SecretVersion.epoch",
+            "only an active built-in version is a configuration epoch",
         ));
     }
     if m.backend == "file" {

@@ -334,6 +334,7 @@ fn secret_version(version: u64, phase: pb::secret_version::Phase) -> pb::SecretV
         canonical_ref: "key".into(),
         phase: phase as i32,
         hash_revision: if version <= u32::MAX as u64 { 1 } else { 2 },
+        epoch: 0,
     }
 }
 
@@ -360,6 +361,14 @@ fn secret_identity_committed_formats() {
         (
             "secret-version-max-v1",
             secret_version(9_007_199_254_740_991, Phase::Active),
+        ),
+        // A version that a cluster of several shards wrote as an epoch (#1069).
+        (
+            "secret-version-epoch-v1",
+            pb::SecretVersion {
+                epoch: 9,
+                ..secret_version(3, Phase::Active)
+            },
         ),
         (
             "secret-fence-fresh-v1",
@@ -451,6 +460,20 @@ fn secret_identity_rejects_invalid_boundaries_and_provenance() {
     let mut m = valid.clone();
     m.phase = Phase::Fence as i32;
     bad.push(m);
+    // Only an active built-in version is an epoch.
+    for phase in [Phase::Reserved, Phase::Failed] {
+        let mut m = secret_version(1, phase);
+        m.epoch = 1;
+        bad.push(m);
+    }
+    let mut m = secret_version(1, Phase::Active);
+    m.epoch = 1;
+    m.backend = "vault".into();
+    m.link_generation = 1;
+    bad.push(m);
+    let mut m = secret_version(1, Phase::Active);
+    m.epoch = i64::MAX as u64 + 1;
+    bad.push(m);
     for m in bad {
         let record = Record::SecretVersion(m);
         assert!(Record::decode(45, &record.encode()).is_err(), "{record:?}");
@@ -465,6 +488,9 @@ fn secret_identity_rejects_invalid_boundaries_and_provenance() {
         m.version = version;
         assert!(Record::SecretVersion(m).validate().is_err());
     }
+    let mut m = fence.clone();
+    m.epoch = 1;
+    assert!(Record::SecretVersion(m).validate().is_err());
     let mut m = fence.clone();
     m.audit.as_mut().unwrap().token_id = "admin".into();
     assert!(Record::SecretVersion(m).validate().is_err());

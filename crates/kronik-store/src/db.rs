@@ -900,7 +900,12 @@ impl StateDb {
                 }
                 Record::SecretVersion(m) => {
                     c.record.validate().map_err(|e| corrupt(e.to_string()))?;
-                    secrets::apply_secret_version(&tx, m)?;
+                    // In a cluster of several shards an active built-in
+                    // version is a configuration epoch (M16, ADR 0178).
+                    if secrets::apply_secret_version(&tx, m)? && m.epoch > 0 {
+                        epoch = epoch.max(m.epoch);
+                        config_insert(&tx, c.lsn, m.epoch, &c.record)?;
+                    }
                 }
                 Record::SecretLink(m) => {
                     c.record.validate().map_err(|e| corrupt(e.to_string()))?;
@@ -1545,7 +1550,8 @@ impl StateDb {
     }
 
     /// Grant, Limits, PrivacyMode, ForeignActor, SimulatorConfig and
-    /// SecretLink records with their LSN, in log order.
+    /// SecretLink records, and the SecretVersion records that are epochs,
+    /// with their LSN, in log order.
     pub fn config_records(&self) -> Result<Vec<(Lsn, Record)>, StoreError> {
         let mut st = self
             .conn

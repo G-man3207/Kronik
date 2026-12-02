@@ -351,6 +351,10 @@ message SecretVersion {
   }
   Phase phase = 12;
   uint32 hash_revision = 13;
+  // An ACTIVE built-in version that a cluster of several shards wrote is a
+  // configuration epoch, which the other shards copy (M16, ADR 0178); 0 on
+  // every other record.
+  uint64 epoch = 14;
 }
 
 // Link/unlink creates an ordinary configuration epoch. Empty backend unlinks;

@@ -75,7 +75,9 @@ must hold per shard and across them.
     (a `--shards 1` cluster has all of it): secrets, privacy mode, erasure
     and state rebases. Shards above 0 have no blobs, foreign actors,
     snapshots or retention, and serve no WebSocket or SSE connections.
-    Each is an issue (#1069–#1078, listed in the design's §9).
+    Each is an issue (#1069–#1078, listed in the design's §9). Secrets
+    work since [ADR 0178](0178-secrets-in-a-cluster-of-several-shards.md)
+    (#1069).
 
 ## Alternatives
 
