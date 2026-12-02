@@ -401,7 +401,12 @@ ADR 0171 records the decisions; this is how they run.
 - With more than one shard, refused with `NOT_IMPLEMENTED`:
   `rollback --by-replay` (#1071).
 - With more than one shard, `kronik propose` replays shard 0's history only
-  (#1076, M18).
+  (#1076, M18), and says so: `warnings` of the proposal and the promote,
+  `base.shards` in the diff. Its fork runs no turn of another shard as
+  production did. A message or call to another shard's actor runs that
+  actor in the fork without its state, and a turn whose input came from
+  another shard does not run, so the diff can show differences at those
+  places with the same code.
 - Clients of WebSocket and SSE connections connect to the member that leads
   shard 0: a follower's gateway forwards neither upgrades nor streams, and a
   change of that leader closes every connection. A foreign actor's `/data`

@@ -297,8 +297,10 @@ blake3(bytes)`. The JSON Schema is
 and tests validate real diffs against it. It includes the fields added as
 built: `live` (§11), `stubs`, `live_allowlist` and `no_pii` in `options`,
 `pii_masked` (M8), `kinds`, each actor kind on its own, after `summary`
-(M9, [m9-system-proposals.md](m9-system-proposals.md) §3, ADR 0012), and
-`preview_inputs` and `samples.preview` (M11, §11).
+(M9, [m9-system-proposals.md](m9-system-proposals.md) §3, ADR 0012),
+`preview_inputs` and `samples.preview` (M11, §11), and `base.shards`
+(`count`, `replayed`) on a cluster of more than one shard: which shards'
+history the replay covered, shard 0's until replays are distributed (M18).
 
 ```json
 {

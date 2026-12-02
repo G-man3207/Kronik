@@ -27,7 +27,7 @@ use prost::Message as _;
 #[derive(Default)]
 pub struct Link {
     nodes: Mutex<Vec<Weak<Node>>>,
-    shards: AtomicU32,
+    pub shards: AtomicU32,
     barrier: AtomicU64,
     /// Calls to the gateway do not get there.
     pub gateway_down: AtomicBool,

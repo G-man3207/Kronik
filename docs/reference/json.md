@@ -2500,6 +2500,28 @@ against both.
       "$ref": "#/components/schemas/DiffCount",
       "description": "The first main LSN of the window."
     },
+    "shards": {
+      "additionalProperties": false,
+      "description": "Present on a cluster of more than one shard: which shards' history was replayed. The diff does not cover the actors of the others, and where actors of different shards send to or call each other, it can show differences the code did not make.",
+      "properties": {
+        "count": {
+          "$ref": "#/components/schemas/DiffCount",
+          "description": "The cluster's number of shards."
+        },
+        "replayed": {
+          "description": "The shards whose history was replayed: shard 0.",
+          "items": {
+            "$ref": "#/components/schemas/DiffCount"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "count",
+        "replayed"
+      ],
+      "type": "object"
+    },
     "to_lsn": {
       "$ref": "#/components/schemas/DiffCount",
       "description": "The last main LSN of the window."
@@ -7331,7 +7353,7 @@ against both.
       "description": "Set for a rollback via replay (M13)."
     },
     "warnings": {
-      "description": "What the operator should know about the switch, such as a kind whose\nnew code does not handle connections while it holds open ones (M24).",
+      "description": "What the operator should know about the switch, such as a kind whose\nnew code does not handle connections while it holds open ones (M24),\nor the shards of a cluster that were not verified.",
       "items": {
         "type": "string"
       },
@@ -7454,7 +7476,7 @@ against both.
       "type": "integer"
     },
     "warnings": {
-      "description": "What a reader must know about how the proposal was verified, e.g.\nthat retention cut its window short.",
+      "description": "What a reader must know about how the proposal was verified, e.g.\nthat retention cut its window short, or that only shard 0 of a\ncluster of several shards was replayed.",
       "items": {
         "type": "string"
       },

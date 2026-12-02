@@ -1161,6 +1161,9 @@ fn by_simulator(m: &BTreeMap<String, u64>) -> String {
 fn diff_block(d: &Diff) -> String {
     let s = &d.summary;
     let mut out = String::new();
+    if let Some(shards) = &d.base.shards {
+        field(&mut out, "Shards", &[shards.short()], "");
+    }
 
     // Each actor kind on its own (M9): the kinds whose code or behavior
     // changed.
@@ -2308,11 +2311,24 @@ mod tests {
         ] {
             assert!(shown.contains(want), "{want}: {shown}");
         }
+        assert!(!shown.contains("  Shards "), "{shown}");
         // Only the kinds whose code changes are listed as code changes.
         assert_eq!(
             code_changes(&d),
             ["counter   b3:bf34162595e6 -> b3:06d907243ec0"]
         );
+    }
+
+    #[test]
+    fn a_diff_of_a_cluster_of_several_shards_names_the_one_it_covers() {
+        let mut d = fixture("diff-system-caller-alone");
+        d.base.shards = Some(kronik_fork::diff::ShardCoverage {
+            count: 16,
+            replayed: vec![0],
+        });
+        let shown = diff_block(&d);
+        let want = "  Shards        only shard 0 of the cluster's 16 shards was replayed\n";
+        assert!(shown.starts_with(want), "{shown}");
     }
 
     #[test]

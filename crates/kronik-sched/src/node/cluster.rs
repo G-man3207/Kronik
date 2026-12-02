@@ -273,6 +273,12 @@ impl Node {
             .map(|c| c.link.clone())
     }
 
+    /// The cluster's number of shards, when it has more than one: this node
+    /// then has one shard's history, not the cluster's.
+    pub fn cluster_shards(&self) -> Option<u32> {
+        self.sharded().map(|link| link.shards())
+    }
+
     /// NOT_IMPLEMENTED for what a cluster of more than one shard cannot do
     /// yet: replay is shard 0's (docs/design/m16-cluster.md §9).
     pub(crate) fn sharded_refusal(&self, record: &Record) -> Result<(), ApiError> {

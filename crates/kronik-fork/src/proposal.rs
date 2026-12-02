@@ -29,7 +29,7 @@ use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::diff::{self, DiffOptions};
+use crate::diff::{self, DiffOptions, ShardCoverage};
 use crate::index::ProductionIndex;
 use crate::replay::{self, Continuous, ForkKind, ReplaySetup, TreeResult};
 use crate::{CodeEntry, fork_kinds, markdown, sample};
@@ -199,8 +199,9 @@ impl Proposal {
         self.decode(&self.unchanged)
     }
 
-    /// What the proposal's reader must know about how it was verified.
-    pub fn warnings(&self) -> Vec<String> {
+    /// What retention kept the replay from covering
+    /// ([`Proposals::warnings`] has every warning).
+    fn warnings(&self) -> Vec<String> {
         self.window_cut
             .iter()
             .map(|c| {
@@ -1017,6 +1018,7 @@ impl Proposals {
         .map_err(internal)?;
         let mut d = d;
         d.base.window_cut = live.window_cut.clone();
+        d.base.shards = ShardCoverage::of(&self.node);
         d.summary.preview_inputs += live.preview_dropped;
         let bytes = d.to_bytes();
         let hash = diff::diff_hash(&bytes);
@@ -1619,6 +1621,19 @@ impl Proposals {
         Ok(meta)
     }
 
+    /// What the reader of `p` must know about how it was verified: what its
+    /// replay did not cover.
+    pub fn warnings(&self, p: &Proposal) -> Vec<String> {
+        let mut warnings = p.warnings();
+        warnings.extend(self.shard_warning());
+        warnings
+    }
+
+    /// The warning that replays do not cover the whole cluster, if so.
+    fn shard_warning(&self) -> Option<String> {
+        ShardCoverage::of(&self.node).map(|shards| shards.note())
+    }
+
     pub async fn list(&self) -> Vec<Proposal> {
         self.entries
             .lock()
@@ -2133,7 +2148,8 @@ impl Proposals {
             self.save_samples(id, live, &d).await?;
             copies::retire(entry.live.take()).await;
         }
-        let warnings = connection_warnings(&self.node, &kinds);
+        let mut warnings = connection_warnings(&self.node, &kinds);
+        warnings.extend(self.shard_warning());
         Ok(PromoteResult {
             epoch,
             lsn,
@@ -2863,7 +2879,7 @@ pub struct PromoteResult {
     pub rebase: Option<RebaseDone>,
     /// What the operator should know about the switch: a kind whose new
     /// code does not handle connections while it holds open ones (M24
-    /// §2.6).
+    /// §2.6), and on a cluster of several shards what was not verified.
     pub warnings: Vec<String>,
 }
 

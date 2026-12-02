@@ -365,7 +365,8 @@ fn a_young_nodes_first_deployment_survives_its_first_restart() {
     let props = open_props(&p, dir.path());
     let prop = propose_window(&p, &props);
     assert_eq!(prop.summary["root_inputs"], 12, "{}", prop.summary);
-    assert!(prop.warnings().is_empty(), "{:?}", prop.warnings());
+    let warnings = props.warnings(&prop);
+    assert!(warnings.is_empty(), "{warnings:?}");
     let (fork, _) =
         p.rt.block_on(props.create_fork(Some("at3".into()), 3, false, audit(), false, p.owner()))
             .unwrap();
@@ -419,7 +420,7 @@ fn a_window_cut_by_retention_is_reported() {
     assert_eq!(prop.summary["root_inputs"], 1, "{}", prop.summary);
     let cut = prop.window_cut.clone().expect("the cut is recorded");
     assert_eq!((cut.window_ms, cut.kept_from_lsn), expected_cut);
-    let warnings = prop.warnings();
+    let warnings = props.warnings(&prop);
     assert!(
         warnings.len() == 1 && warnings[0].contains("retention cut the window"),
         "{warnings:?}"
