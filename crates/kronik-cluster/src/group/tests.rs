@@ -50,7 +50,39 @@ fn policy(n: u32) -> Record {
 fn log_cfg(dir: &std::path::Path) -> LogConfig {
     let mut c = LogConfig::new(dir.join("log"), "main");
     c.group_commit_window = Duration::ZERO;
+    c.segment_max_bytes = 400;
     c
+}
+
+async fn open(
+    env: &Env,
+    net: &Arc<Net>,
+    dir: &std::path::Path,
+    id: NodeId,
+    deliver_from: Lsn,
+    before_write: Option<BeforeWrite>,
+) -> Group {
+    let mut raft = raft::Config::new(id, 42);
+    raft.election_ticks = 10;
+    Group::open(
+        env,
+        GroupConfig {
+            id: 0,
+            log: log_cfg(dir),
+            state: dir.join("raft.state"),
+            raft,
+            committed: 0,
+            deliver_from: Some(deliver_from),
+            before_write,
+            cache_bytes: CACHE_BYTES,
+        },
+        Arc::new(Port {
+            net: net.clone(),
+            me: id,
+        }),
+    )
+    .await
+    .unwrap()
 }
 
 impl Cluster {
@@ -65,33 +97,14 @@ impl Cluster {
         let mut dirs = Vec::new();
         for id in 1..=n {
             let dir = tempfile::tempdir().unwrap();
-            let state = dir.path().join("raft.state");
             let p = Persistent {
                 configs: vec![(0, Membership::voters(1..=n))],
                 ..Persistent::default()
             };
-            wire::save_state(&env, &state, &p).await.unwrap();
-            let mut raft = raft::Config::new(id, 42);
-            raft.election_ticks = 10;
-            let g = Group::open(
-                &env,
-                GroupConfig {
-                    id: 0,
-                    log: log_cfg(dir.path()),
-                    state,
-                    raft,
-                    committed: 0,
-                    deliver_from: Some(0),
-                    before_write: before_write(id),
-                    cache_bytes: CACHE_BYTES,
-                },
-                Arc::new(Port {
-                    net: net.clone(),
-                    me: id,
-                }),
-            )
-            .await
-            .unwrap();
+            wire::save_state(&env, &dir.path().join("raft.state"), &p)
+                .await
+                .unwrap();
+            let g = open(&env, &net, dir.path(), id, 0, before_write(id)).await;
             net.groups.lock().unwrap().insert(id, g);
             dirs.push(dir);
         }
@@ -392,4 +405,127 @@ async fn fetch_from_a_silent_leader() {
     for id in (1..=3).filter(|id| *id != leader) {
         committed_until(&c.group(id), lsn).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_away_past_retention_catches_up_from_a_snapshot() {
+    within(past_retention()).await.expect("in time");
+}
+
+async fn past_retention() {
+    let c = Cluster::start(3).await;
+    let leader = c.leader().await;
+    let away = (1..=3).find(|id| *id != leader).unwrap();
+    let near = 6 - leader - away;
+    let g = c.group(leader);
+    c.net.cut.lock().unwrap().insert(away);
+    for n in 1..=60 {
+        g.propose(policy(n)).await.unwrap();
+    }
+    let commit = g.commit();
+    committed_until(&c.group(near), commit).await;
+    let had = c.group(away).status().last;
+
+    // Retention: whole segments, the same on the leader and the follower,
+    // and never past the commit index.
+    let base = g.trim(40).await.unwrap();
+    assert!((had + 5..40).contains(&base.index), "{base:?}");
+    assert_eq!((base.term, &base.membership.voters), (1, &[1, 2, 3].into()));
+    assert_eq!(c.group(near).trim(40).await.unwrap(), base);
+    assert!(c.group(near).trim(10_000).await.unwrap().index < commit);
+    assert_eq!(c.group(away).trim(40).await.unwrap().index, 0);
+    let first = base.index + 1;
+    assert_eq!(c.records(leader).await[0].0, first);
+
+    // Back, the replica hears the leader and gets nothing it cannot write.
+    c.net.cut.lock().unwrap().remove(&away);
+    g.wait_for(|s| s.peers.iter().any(|p| p.id == away && p.needs_snapshot))
+        .await;
+    assert_eq!(c.group(away).status().last, had);
+    // With the snapshot it goes on from the leader's log.
+    assert!(c.group(away).install(base.clone()).await.unwrap());
+    committed_until(&c.group(away), commit).await;
+    assert_eq!(c.records(away).await, c.records(leader).await);
+    g.wait_for(|s| s.peers.iter().all(|p| !p.needs_snapshot))
+        .await;
+    assert!(!c.group(away).install(base.clone()).await.unwrap());
+    assert!(!g.install(base.clone()).await.unwrap(), "not on a leader");
+    // Only what comes after the snapshot is delivered.
+    let (mut seen, until) = (Vec::new(), c.group(away).delivered());
+    while let Some((lsn, _)) = c.group(away).try_committed() {
+        seen.push(lsn);
+    }
+    assert_eq!(until, commit);
+    seen.retain(|lsn| *lsn > had);
+    assert_eq!(seen, (first..=commit).collect::<Vec<_>>());
+
+    // It restarts there, and votes: without the third replica, the group
+    // commits with it.
+    c.group(away).stop();
+    c.group(away).wait_for(|s| s.fatal.is_some()).await;
+    let again = open(
+        &c.env,
+        &c.net,
+        c.dirs[(away - 1) as usize].path(),
+        away,
+        commit,
+        None,
+    )
+    .await;
+    assert!(again.commit() >= base.index);
+    c.net.groups.lock().unwrap().insert(away, again);
+    c.net.cut.lock().unwrap().insert(near);
+    let lsn = g.propose(policy(1000)).await.unwrap();
+    committed_until(&c.group(away), lsn).await;
+}
+
+/// A crash while a snapshot is installed leaves the state with the base and
+/// a log that ends before it; a crash while retention deletes segments leaves
+/// a log that starts after the state's base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_opens_after_a_crash_between_its_state_and_its_log() {
+    let env = Env::real(tokio::runtime::Handle::current());
+    let net = Arc::new(Net::default());
+    let dir = tempfile::tempdir().unwrap();
+    let (mut replica, _) = Replica::open(&env, log_cfg(dir.path())).await.unwrap();
+    for n in 1..=30 {
+        replica.append_record(&policy(n)).await.unwrap();
+    }
+    let first = replica.trim(20, 99).await.unwrap();
+    assert!(first > 1);
+    drop(replica);
+    let mut p = Persistent {
+        term: 7,
+        runs: vec![(1, 3), (first - 1, 5), (first + 1, 7)],
+        configs: vec![(0, Membership::voters(1..=3))],
+        ..Persistent::default()
+    };
+    let state = dir.path().join("raft.state");
+    wire::save_state(&env, &state, &p).await.unwrap();
+    let g = open(&env, &net, dir.path(), 1, 10_000, None).await;
+    let base = g.trim(1).await.unwrap();
+    assert_eq!((base.index, base.term), (first - 1, 5));
+    g.wait_for(|s| (s.last, s.commit) == (30, first - 1)).await;
+    g.stop();
+    g.wait_for(|s| s.fatal.is_some()).await;
+
+    // A state from before compaction names term 0 at a log's start.
+    p.base = (first - 1, 0);
+    wire::save_state(&env, &state, &p).await.unwrap();
+    let g = open(&env, &net, dir.path(), 1, 10_000, None).await;
+    let base = g.trim(1).await.unwrap();
+    assert_eq!((base.index, base.term), (first - 1, 5));
+    g.stop();
+    g.wait_for(|s| s.fatal.is_some()).await;
+
+    p.base = (1000, 7);
+    p.runs = vec![(1000, 7)];
+    p.configs = vec![(1000, Membership::voters(1..=3))];
+    wire::save_state(&env, &state, &p).await.unwrap();
+    let g = open(&env, &net, dir.path(), 1, 10_000, None).await;
+    let base = g.trim(1).await.unwrap();
+    assert_eq!((base.index, base.term), (1000, 7));
+    g.wait_for(|s| (s.last, s.commit) == (1000, 1000)).await;
+    let starts = kronik_log::segment_starts(&dir.path().join("log")).unwrap();
+    assert_eq!(starts, [1001]);
 }

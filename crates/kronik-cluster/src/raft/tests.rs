@@ -56,6 +56,10 @@ struct Sim {
     /// Per-mille chances per step of a crash and of a partition change.
     crash_per_mille: u64,
     cut_per_mille: u64,
+    /// Per-mille chance per step that a replica compacts its log.
+    compact_per_mille: u64,
+    /// How many snapshots were installed, when replicas install them.
+    installs: Option<u64>,
 }
 
 fn cfg(id: NodeId, seed: u64) -> Config {
@@ -104,6 +108,8 @@ impl Sim {
             proposing: true,
             crash_per_mille: [5, 20, 60][(seed / 81 % 3) as usize],
             cut_per_mille: [10, 40][(seed / 243 % 2) as usize],
+            compact_per_mille: 0,
+            installs: None,
         }
     }
 
@@ -163,6 +169,10 @@ impl Sim {
                 prev_index, terms, ..
             } = &env.msg
             {
+                assert!(
+                    terms.is_empty() || *prev_index >= raft.base().index,
+                    "{id} sends compacted entries"
+                );
                 for (k, t) in terms.iter().enumerate() {
                     assert_eq!(
                         *t,
@@ -283,8 +293,47 @@ impl Sim {
             }
             self.drive(id, Step::None, &[], 0);
             self.leader_work(id);
+            self.snapshots(id);
         }
         self.check_logs();
+    }
+
+    /// Compaction now and then, and the pull of a snapshot by a follower
+    /// that a leader it can reach no longer has the entries for. The logs
+    /// here stay whole; a leader must not send what it compacted.
+    fn snapshots(&mut self, id: NodeId) {
+        if self.rng.chance(self.compact_per_mille)
+            && let Some(rep) = self.nodes.get_mut(&id)
+            && let Some(raft) = rep.raft.as_mut()
+        {
+            raft.compact(raft.commit());
+            if let Some(p) = raft.take_persistent() {
+                rep.saved = p;
+            }
+        }
+        if self.installs.is_none() || !self.rng.chance(100) {
+            return;
+        }
+        let Some((base, log)) = self.nodes.iter().find_map(|(l, r)| {
+            let raft = r.raft.as_ref()?;
+            let reachable = !self.cut.contains(&(*l, id)) && !self.cut.contains(&(id, *l));
+            (*l != id && reachable && raft.role() == Role::Leader)
+                .then(|| (raft.base(), r.log.clone()))
+        }) else {
+            return;
+        };
+        let Some(rep) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if let Some(raft) = rep.raft.as_mut()
+            && raft.lacks(base.index, base.term)
+        {
+            rep.log = log[..base.index as usize].to_vec();
+            rep.durable = base.index;
+            raft.install(base);
+            self.installs = self.installs.map(|n| n + 1);
+            self.drive(id, Step::None, &[], 0);
+        }
     }
 
     /// A leader proposes now and then; its own fsync lags.
@@ -432,21 +481,31 @@ fn seeds() -> Vec<u64> {
 
 #[test]
 fn three_replicas_stay_safe_under_faults_and_converge() {
+    let mut installs = 0;
     for seed in seeds() {
         let mut sim = Sim::new(seed, &[1, 2, 3]);
+        sim.compact_per_mille = [0, 10, 100][(seed % 3) as usize];
+        sim.installs = Some(0);
         for _ in 0..1500 {
             sim.faults();
             sim.step();
         }
         sim.converge(seed);
         assert!(!sim.committed.is_empty(), "seed {seed}: nothing committed");
+        installs += sim.installs.unwrap_or(0);
     }
+    assert!(
+        installs > 0 || std::env::var("KRONIK_RAFT_SEED").is_ok(),
+        "no replica installed a snapshot"
+    );
 }
 
 #[test]
 fn five_replicas_stay_safe_under_faults_and_converge() {
     for seed in seeds().into_iter().take(243) {
         let mut sim = Sim::new(seed, &[1, 2, 3, 4, 5]);
+        sim.compact_per_mille = [0, 10, 100][(seed % 3) as usize];
+        sim.installs = Some(0);
         for _ in 0..1500 {
             sim.faults();
             sim.step();
@@ -793,4 +852,75 @@ fn a_follower_hears_its_leader_for_one_election_timeout() {
     assert_eq!(r.live_leader(), None, "silent for a whole election timeout");
     r.step(heartbeat).expect("a heartbeat");
     assert_eq!(r.live_leader(), Some(1));
+}
+
+/// A follower that was away past compaction is probed at the leader's base,
+/// once per heartbeat and without entries, until it has installed a snapshot;
+/// then the entries after the base follow.
+#[test]
+fn a_follower_past_compaction_catches_up_from_a_snapshot() {
+    let mut sim = Sim::new(5, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    sim.max_delay = 1;
+    sim.proposing = false;
+    while sim.leader().is_none() {
+        sim.step();
+    }
+    let l = sim.leader().unwrap();
+    let away = (1..=3).find(|id| *id != l).unwrap();
+    sim.crash(away);
+    sim.proposing = true;
+    for _ in 0..100 {
+        sim.step();
+    }
+    sim.proposing = false;
+    for _ in 0..20 {
+        sim.step();
+    }
+    assert_eq!(sim.leader(), Some(l));
+    let base = {
+        let raft = sim.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap();
+        raft.compact(raft.commit() - 3);
+        raft.base()
+    };
+    assert!(base.index > 10, "{base:?}");
+    // Back with an old log and no snapshot yet: it hears the leader, which
+    // probes once per heartbeat, and writes nothing.
+    sim.restart(away);
+    let state = |sim: &Sim, id: NodeId| {
+        let r = sim.nodes[&id].raft.as_ref().unwrap();
+        (r.commit(), r.last_index(), r.term())
+    };
+    let (_, last, term) = state(&sim, l);
+    let had = state(&sim, away).1;
+    assert!(had < base.index);
+    let mut probes = 0;
+    for _ in 0..50 {
+        sim.step();
+        let to_away = sim.net.iter().filter(|p| p.env.to == away);
+        probes += to_away
+            .filter(|p| matches!(p.env.msg, Msg::Append { .. }))
+            .count();
+    }
+    assert!((10..=60).contains(&probes), "{probes} probes");
+    assert_eq!(state(&sim, away).1, had);
+    assert!(
+        sim.nodes[&l]
+            .raft
+            .as_ref()
+            .unwrap()
+            .peers()
+            .iter()
+            .any(|p| p.id == away && p.needs_snapshot)
+    );
+    // With one it catches up, without an election.
+    sim.installs = Some(0);
+    for _ in 0..200 {
+        sim.step();
+    }
+    assert_eq!(sim.installs, Some(1));
+    assert_eq!(state(&sim, l), (last, last, term));
+    assert_eq!(state(&sim, away), (last, last, term));
+    let peers = sim.nodes[&l].raft.as_ref().unwrap().peers();
+    assert!(peers.iter().all(|p| !p.needs_snapshot));
 }

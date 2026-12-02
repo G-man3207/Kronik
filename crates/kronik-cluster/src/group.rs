@@ -25,7 +25,7 @@ use kronik_proto::log::v1 as pb;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::raft::{
-    self, Envelope, Index, Membership, Msg, NodeId, PeerStatus, Persistent, Raft, Role, Step,
+    self, Base, Envelope, Index, Membership, Msg, NodeId, PeerStatus, Persistent, Raft, Role, Step,
 };
 use crate::wire::{self, GroupId};
 
@@ -101,6 +101,11 @@ pub struct GroupConfig {
 pub type BeforeWrite =
     Arc<dyn Fn(NodeId, Bytes) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
+/// How many segments go between two other inputs: each is a delete and a
+/// directory's fsync, and a follower that answers no heartbeat for an
+/// election timeout costs its leader the lease.
+const TRIM_BATCH: usize = 8;
+
 enum Input {
     Tick,
     Stop,
@@ -121,6 +126,14 @@ enum Input {
         done: oneshot::Sender<Result<Lsn, String>>,
     },
     Transfer(NodeId),
+    Trim {
+        first: Lsn,
+        done: oneshot::Sender<Result<Base, String>>,
+    },
+    Install {
+        base: Base,
+        done: oneshot::Sender<Result<bool, String>>,
+    },
     AttachWriter {
         commits: mpsc::UnboundedSender<Result<Lsn, String>>,
         append: AppendFn,
@@ -170,23 +183,32 @@ impl Group {
         cfg: GroupConfig,
         outbox: Arc<dyn Outbox>,
     ) -> Result<Group, String> {
-        let saved = wire::load_state(env, &cfg.state).await?.unwrap_or_default();
-        let (replica, opened) = Replica::open(env, cfg.log.clone())
+        let mut p = wire::load_state(env, &cfg.state).await?.unwrap_or_default();
+        let (mut replica, _) = Replica::open(env, cfg.log.clone())
             .await
             .map_err(|e| e.to_string())?;
-        let last = opened.next_lsn.saturating_sub(1);
-        let mut p = saved;
-        if p.base.0 == 0 && opened.first_lsn > 1 {
-            // A single node's compacted log: what retention removed is
-            // committed history of term 0.
-            p.base = (opened.first_lsn - 1, 0);
+        if p.base.0 >= replica.next_lsn() {
+            // A crash between the state and the log of an install.
+            replica
+                .reset(p.base.0 + 1)
+                .await
+                .map_err(|e| e.to_string())?;
         }
+        let last = replica.next_lsn().saturating_sub(1);
+        // Retention deleted segments since the state was saved, or before
+        // this log was a group's: committed history of term 0. A state from
+        // before compaction has term 0 for any base.
+        p.base.0 = p.base.0.max(replica.first_lsn().saturating_sub(1));
+        p.base.1 = p.term_of(p.base.0);
+        // The records of that history are no cluster's.
+        let history = if p.base.1 == 0 { p.base.0 } else { 0 };
+        let deliver_from = cfg.deliver_from.map(|d| d.max(history));
         let raft = Raft::new(cfg.raft.clone(), p, last, cfg.committed);
         let shared = Arc::new(Shared {
             status: Mutex::new(GroupStatus::default()),
             changed: Notify::new(),
             commit: AtomicU64::new(raft.commit()),
-            delivered: AtomicU64::new(cfg.deliver_from.unwrap_or(0)),
+            delivered: AtomicU64::new(deliver_from.unwrap_or(0)),
             committed: Mutex::new(Default::default()),
         });
         let (tx, rx) = mpsc::unbounded_channel();
@@ -205,7 +227,7 @@ impl Group {
             },
             shared: shared.clone(),
             published: 0,
-            applied: cfg.deliver_from.unwrap_or(Lsn::MAX),
+            applied: deliver_from.unwrap_or(Lsn::MAX),
             before_write: cfg.before_write,
             held: None,
             fetching: false,
@@ -306,6 +328,32 @@ impl Group {
 
     pub fn transfer_leadership(&self, to: NodeId) {
         self.send(Input::Transfer(to));
+    }
+
+    /// Deletes the closed segments of this replica's log that hold nothing
+    /// from `first` on, as far as it has committed (and delivered), and
+    /// returns the log's base then. A log that a node's writer owns keeps
+    /// its files: the node's retention deleted what is below `first`.
+    pub async fn trim(&self, first: Lsn) -> Result<Base, String> {
+        let mut at = None;
+        loop {
+            let (done, rx) = oneshot::channel();
+            self.send(Input::Trim { first, done });
+            let base = rx.await.map_err(|_| "the group stopped".to_owned())??;
+            if at.replace(base.index) == Some(base.index) {
+                return Ok(base);
+            }
+        }
+    }
+
+    /// Replaces this replica's log with an empty one after `base`, which the
+    /// group's leader committed and compacted, unless the log holds it or
+    /// may still receive it ([`Raft::lacks`]; `false`). What stands for the
+    /// entries is durable before the call.
+    pub async fn install(&self, base: Base) -> Result<bool, String> {
+        let (done, rx) = oneshot::channel();
+        self.send(Input::Install { base, done });
+        rx.await.map_err(|_| "the group stopped".to_owned())?
     }
 
     /// Hands the log to a node's writer: this leader's first entry has
@@ -541,6 +589,35 @@ impl Driver {
             Input::Transfer(to) => {
                 if let Err(e) = self.raft.transfer_leadership(to) {
                     tracing::warn!(group = self.id, error = %e, "leadership transfer refused");
+                }
+            }
+            Input::Trim { first, done } => {
+                let first = match self.replica.as_mut() {
+                    Some(replica) => {
+                        let known = self.raft.commit().min(self.applied) + 1;
+                        match replica.trim(first.min(known), TRIM_BATCH).await {
+                            Ok(first) => first,
+                            Err(e) => {
+                                let _ = done.send(Err(e.to_string()));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    None => first,
+                };
+                self.raft.compact(first.saturating_sub(1));
+                let _ = done.send(Ok(self.raft.base()));
+            }
+            Input::Install { base, done } => {
+                let lacks = self.raft.lacks(base.index, base.term);
+                let result = match lacks {
+                    true => self.install(base).await.map(|()| true),
+                    false => Ok(false),
+                };
+                let failed = result.as_ref().err().cloned();
+                let _ = done.send(result);
+                if let Some(e) = failed {
+                    return Err(e);
                 }
             }
             Input::AttachWriter {
@@ -785,6 +862,7 @@ impl Driver {
         if let Some(t) = truncate {
             replica.truncate(t).await.map_err(|e| e.to_string())?;
             self.cache.cut(t);
+            self.reader.forget();
         }
         self.persist().await?;
         if let Some((lo, hi)) = range {
@@ -812,6 +890,37 @@ impl Driver {
             }
             self.raft.local_persisted(hi);
         }
+        Ok(())
+    }
+
+    /// The entries that did not commit go first, then the state names the
+    /// snapshot's base, then the log starts after it: a crash in between
+    /// leaves a log that ends before the base, which the next open resets.
+    async fn install(&mut self, base: Base) -> Result<(), String> {
+        let Some(replica) = self.replica.as_mut() else {
+            return Err("a node's writer owns this log".into());
+        };
+        let Base { index, term, .. } = base;
+        let had = self.raft.commit();
+        replica.truncate(had + 1).await.map_err(|e| e.to_string())?;
+        self.held = None;
+        self.cache.cut(0);
+        self.reader.forget();
+        self.raft.install(base);
+        self.persist().await?;
+        if let Some(replica) = self.replica.as_mut() {
+            replica.reset(index + 1).await.map_err(|e| e.to_string())?;
+        }
+        if self.applied != Lsn::MAX {
+            self.applied = self.applied.max(index);
+        }
+        tracing::info!(
+            group = self.id,
+            had,
+            base = index,
+            term,
+            "installed a snapshot: the log goes on after it"
+        );
         Ok(())
     }
 

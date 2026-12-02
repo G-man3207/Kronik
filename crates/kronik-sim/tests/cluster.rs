@@ -9,6 +9,11 @@
 //! - every entry a leader acknowledged (committed at a majority) is in every
 //!   replica's log at its LSN once the faults stop;
 //! - the replicas' logs are identical entry by entry.
+//!
+//! On odd seeds retention deletes the leader's old segments, the followers
+//! trim after it, and a member that was away too long installs the leader's
+//! base (a snapshot's LSN): the logs are then identical from where the
+//! shortest starts.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -207,7 +212,7 @@ impl World {
                 }
                 let mut log = LogConfig::new(PathBuf::from("/member/log"), "main");
                 log.group_commit_window = Duration::ZERO;
-                log.segment_max_bytes = 64 * 1024;
+                log.segment_max_bytes = if world.retains() { 1024 } else { 64 * 1024 };
                 let mut rc = raft::Config::new(m, world.rng.u64());
                 rc.election_ticks = 10;
                 let opened = Group::open(
@@ -239,6 +244,14 @@ impl World {
                     }
                 };
                 world.seats.lock().unwrap().get_mut(&m).unwrap().group = Some(group.clone());
+                if world.retains() {
+                    let w = world.clone();
+                    world.handle.spawn(
+                        pid,
+                        "retention",
+                        Box::pin(async move { retention(w, m).await }),
+                    );
+                }
                 let mut commit = 0;
                 loop {
                     env.clock.sleep(Duration::from_millis(10)).await;
@@ -288,6 +301,10 @@ impl World {
         self.event(format!("member {m} dies (power loss: {power})"));
     }
 
+    fn retains(&self) -> bool {
+        self.seed % 2 == 1
+    }
+
     fn leader(&self) -> Option<(Member, Group)> {
         let seats = self.seats.lock().unwrap();
         seats.iter().find_map(|(m, s)| {
@@ -305,6 +322,38 @@ async fn within<T>(h: &Handle, d: Duration, f: impl std::future::Future<Output =
         biased;
         v = f => Some(v),
         () = sleep => None,
+    }
+}
+
+/// Retention on member `m`: a leader keeps its last entries only; a follower
+/// trims after the leader it can reach, or takes its base when that is past
+/// what it has.
+async fn retention(w: Arc<World>, m: Member) {
+    loop {
+        let nap = w
+            .rng
+            .duration(Duration::from_millis(100), Duration::from_millis(600));
+        w.handle.sleep(nap).await;
+        let (Some(me), Some((l, leader))) = (w.group(m), w.leader()) else {
+            continue;
+        };
+        let first = leader.commit().saturating_sub(30).max(1);
+        if l == m {
+            let _ = me.trim(first).await;
+            continue;
+        }
+        // The leader's answer to a follower's request, at the follower.
+        let Ok(base) = leader.trim(0).await else {
+            continue;
+        };
+        if w.cut(l, m) {
+            continue;
+        }
+        if me.commit() >= base.index {
+            let _ = me.trim(base.index + 1).await;
+        } else if let Ok(true) = me.install(base.clone()).await {
+            w.event(format!("member {m} installed the base {}", base.index));
+        }
     }
 }
 
@@ -444,7 +493,7 @@ async fn chaos(w: Arc<World>) {
     w.done.store(true, Ordering::Relaxed);
 }
 
-fn run_seed(seed: u64) {
+fn run_seed(seed: u64) -> usize {
     let exec = Executor::new(seed);
     let handle = exec.handle();
     let world = Arc::new(World {
@@ -531,6 +580,15 @@ fn run_seed(seed: u64) {
         "seed {seed}: {breaches:#?}\n{}",
         story()
     );
+    if world.retains() {
+        let from = logs.values().filter_map(|l| l.first()).map(|(lsn, _)| *lsn);
+        let from = from.max().unwrap_or(1);
+        assert!(from > 1, "seed {seed}: retention deleted nothing");
+        for log in logs.values_mut() {
+            log.retain(|(lsn, _)| *lsn >= from);
+        }
+        world.acked.lock().unwrap().retain(|lsn, _| *lsn >= from);
+    }
     let first = &logs[&1];
     for (m, log) in &logs {
         if log != first {
@@ -552,7 +610,7 @@ fn run_seed(seed: u64) {
     }
     let acked = world.acked.lock().unwrap().clone();
     assert!(
-        acked.len() > 20,
+        acked.len() > if world.retains() { 5 } else { 20 },
         "seed {seed}: only {} entries acknowledged",
         acked.len()
     );
@@ -567,12 +625,14 @@ fn run_seed(seed: u64) {
         }
     }
     let crashes = story().matches("dies").count();
+    let installs = story().matches("installed the base").count();
     println!(
-        "seed {seed}: {} acknowledged, {} entries, {} terms, {crashes} deaths",
+        "seed {seed}: {} acknowledged, {} entries, {} terms, {crashes} deaths, {installs} installs",
         acked.len(),
         first.len(),
         world.leaders.lock().unwrap().len(),
     );
+    installs
 }
 
 #[test]
@@ -581,7 +641,7 @@ fn replicas_agree_and_keep_what_they_acknowledged_under_faults() {
         Ok(s) => vec![s.parse().unwrap()],
         Err(_) => (0..SEEDS).collect(),
     };
-    for seed in seeds {
-        run_seed(seed);
-    }
+    let some = seeds.len() > 1;
+    let installs: usize = seeds.into_iter().map(run_seed).sum();
+    assert!(installs > 0 || !some, "no member installed a snapshot");
 }
