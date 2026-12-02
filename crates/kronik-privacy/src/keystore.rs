@@ -160,12 +160,22 @@ pub struct Keystore {
     backup: ProtectedKey,
     check: [u8; 32],
     custody: Custody,
+    /// [`Keystore::store`].
+    store: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyRevision {
+    /// [`Keystore::store`]: a sealer's keystore can be replaced
+    /// ([`crate::sealer::KeystoreSlot`]).
+    store: u64,
     revision: u64,
     data_version: u64,
+}
+
+fn next_store() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn semantic_revision(conn: &Connection) -> Result<u64, PrivacyError> {
@@ -277,6 +287,7 @@ impl Keystore {
             backup: master.derive("kronik keystore backup v1")?,
             check: master.check_value(),
             custody,
+            store: next_store(),
         };
         {
             let conn = store.conn();
@@ -317,6 +328,7 @@ impl Keystore {
             backup: self.backup.clone(),
             check: self.check,
             custody,
+            store: next_store(),
         };
         drop(store.checked_conn()?);
         Ok(store)
@@ -353,10 +365,17 @@ impl Keystore {
         semantic_revision(&conn)
     }
 
+    /// This open store, unique in the process: another can have the same
+    /// revision of other keys.
+    pub fn store(&self) -> u64 {
+        self.store
+    }
+
     pub(crate) fn cache_revision(&self) -> Result<KeyRevision, PrivacyError> {
         let conn = self.checked_conn()?;
         let data_version = data_version(&conn)?;
         Ok(KeyRevision {
+            store: self.store,
             revision: semantic_revision(&conn)?,
             data_version,
         })
@@ -375,6 +394,7 @@ impl Keystore {
         self.check_master(&tx)?;
         let floor = Self::erased_through(&tx, subject)?;
         let revision = KeyRevision {
+            store: self.store,
             revision: semantic_revision(&tx)?,
             data_version,
         };
@@ -579,6 +599,7 @@ impl Keystore {
             self.insert_key(&tx, subject, version, fresh, nonce, wall_ms)?
         };
         let revision = KeyRevision {
+            store: self.store,
             revision: semantic_revision(&tx)?,
             data_version,
         };
@@ -601,6 +622,7 @@ impl Keystore {
         let tx = conn.transaction()?;
         self.check_master(&tx)?;
         let revision = KeyRevision {
+            store: self.store,
             revision: semantic_revision(&tx)?,
             data_version,
         };

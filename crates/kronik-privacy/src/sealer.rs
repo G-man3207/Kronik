@@ -72,10 +72,47 @@ pub enum Unreadable {
     Missing { subject: String, why: String },
 }
 
+/// A keystore that a newer one can replace: a cluster member's copy of shard
+/// 0's keystore, which its nodes of the other shards read (ADR 0181).
+#[derive(Default)]
+pub struct KeystoreSlot(Mutex<Option<Arc<Keystore>>>);
+
+impl KeystoreSlot {
+    pub fn get(&self) -> Option<Arc<Keystore>> {
+        lock(&self.0).clone()
+    }
+
+    pub fn set(&self, keystore: Arc<Keystore>) {
+        *lock(&self.0) = Some(keystore);
+    }
+}
+
+/// The keys a sealer uses.
+enum Keys {
+    /// None: tests and the simulator.
+    Without,
+    /// The node's own keystore, which it adds keys to and erases from.
+    Own(Arc<Keystore>),
+    /// Shard 0's keystore, read from a copy. Nothing is sealed with a key
+    /// shard 0 has not granted, and nothing is written.
+    Shared {
+        copy: Arc<KeystoreSlot>,
+        grants: Mutex<BTreeMap<String, KeyGrant>>,
+    },
+}
+
+/// The key versions of a subject that a shard may seal with, as shard 0's
+/// leader answered: the newest for values, the oldest one left for blobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyGrant {
+    pub newest: u32,
+    pub oldest: u32,
+}
+
 /// The node's sealing state: the mode and the keystore.
 pub struct Sealer {
     on: AtomicBool,
-    keystore: Option<Arc<Keystore>>,
+    keys: Keys,
     /// Keys, their newest-version index, and erasure history share one revision.
     cache: Mutex<KeyCache>,
     /// For `--no-pii` forks (§9).
@@ -113,7 +150,7 @@ impl std::fmt::Debug for Sealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sealer")
             .field("on", &self.is_on())
-            .field("keystore", &self.keystore.is_some())
+            .field("keystore", &self.has_keystore())
             .finish()
     }
 }
@@ -198,10 +235,53 @@ impl Sealer {
     pub fn new(keystore: Arc<Keystore>) -> Sealer {
         Sealer {
             on: AtomicBool::new(false),
-            keystore: Some(keystore),
+            keys: Keys::Own(keystore),
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
         }
+    }
+
+    /// A sealer that reads `copy`, a copy of shard 0's keystore, and seals
+    /// only with granted keys ([`Sealer::grant`]); starting `off`.
+    pub fn shared(copy: Arc<KeystoreSlot>) -> Sealer {
+        Sealer {
+            on: AtomicBool::new(false),
+            keys: Keys::Shared {
+                copy,
+                grants: Mutex::new(BTreeMap::new()),
+            },
+            cache: Mutex::new(KeyCache::default()),
+            pseudonyms: None,
+        }
+    }
+
+    /// Allows a [`Sealer::shared`] to seal `subject` with `grant`'s keys,
+    /// until [`Sealer::forget`] or an erasure of them.
+    pub fn grant(&self, subject: &str, grant: KeyGrant) {
+        if let Keys::Shared { grants, .. } = &self.keys {
+            let mut grants = lock(grants);
+            if grants.len() >= CACHE_KEYS {
+                grants.clear();
+            }
+            grants.insert(subject.to_owned(), grant);
+        }
+    }
+
+    /// A [`Sealer::shared`] like this one with `grants` alone, however many:
+    /// [`Sealer::grant`] keeps a limited number. `None` for another sealer.
+    pub fn with_grants(&self, grants: BTreeMap<String, KeyGrant>) -> Option<Sealer> {
+        let Keys::Shared { copy, .. } = &self.keys else {
+            return None;
+        };
+        let sealer = Sealer::shared(copy.clone());
+        sealer.set_on(self.is_on());
+        Some(Sealer {
+            keys: Keys::Shared {
+                copy: copy.clone(),
+                grants: Mutex::new(grants),
+            },
+            ..sealer
+        })
     }
 
     /// Adds the pseudonym key (derived from the master key).
@@ -254,14 +334,58 @@ impl Sealer {
     pub fn plain() -> Sealer {
         Sealer {
             on: AtomicBool::new(false),
-            keystore: None,
+            keys: Keys::Without,
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
         }
     }
 
+    /// The keystore this node writes. `None` for a [`Sealer::shared`] too.
     pub fn keystore(&self) -> Option<&Arc<Keystore>> {
-        self.keystore.as_ref()
+        match &self.keys {
+            Keys::Own(ks) => Some(ks),
+            Keys::Without | Keys::Shared { .. } => None,
+        }
+    }
+
+    /// Whether it can seal at all.
+    pub fn has_keystore(&self) -> bool {
+        !matches!(self.keys, Keys::Without)
+    }
+
+    /// The keystore to read now; `None` without one. A copy that has not
+    /// been made yet has no granted key of `subject`.
+    fn reading(&self, subject: &str) -> Result<Option<Arc<Keystore>>, PrivacyError> {
+        match &self.keys {
+            Keys::Without => Ok(None),
+            Keys::Own(ks) => Ok(Some(ks.clone())),
+            Keys::Shared { copy, .. } => match copy.get() {
+                None => Err(PrivacyError::KeyNotGranted(subject.to_owned())),
+                copy => Ok(copy),
+            },
+        }
+    }
+
+    /// The granted key of `subject`, for a [`Sealer::shared`]; `None` for a
+    /// sealer with its own keystore.
+    fn granted_key(
+        &self,
+        subject: &str,
+        pick: impl FnOnce(KeyGrant) -> u32,
+    ) -> Result<Option<SubjectKey>, PrivacyError> {
+        let Keys::Shared { grants, .. } = &self.keys else {
+            return Ok(None);
+        };
+        if !crate::keystore::valid_subject(subject) {
+            return Err(PrivacyError::InvalidSubject(subject.to_owned()));
+        }
+        let grant = lock(grants).get(subject).copied();
+        if let Some(grant) = grant
+            && let KeyLookup::Found(key) = self.opening_key(subject, pick(grant))?
+        {
+            return Ok(Some(key));
+        }
+        Err(PrivacyError::KeyNotGranted(subject.to_owned()))
     }
 
     /// The mode by time of writing (§3). One relaxed load.
@@ -272,12 +396,31 @@ impl Sealer {
 
     /// Turns sealing on or off; without a keystore it stays off.
     pub fn set_on(&self, on: bool) {
-        self.on
-            .store(on && self.keystore.is_some(), Ordering::Relaxed);
+        self.on.store(on && self.has_keystore(), Ordering::Relaxed);
     }
 
-    /// Drops a subject's cached keys (after erase or rotate).
+    /// The key versions of `subject` that another shard may seal with, for
+    /// [`Sealer::grant`] there: a subject without a key gets one.
+    pub fn key_grant(
+        &self,
+        subject: &str,
+        fill: Fill<'_>,
+        wall_ms: u64,
+    ) -> Result<KeyGrant, PrivacyError> {
+        let Some(ks) = self.keystore() else {
+            return Err(PrivacyError::KeyNotGranted(subject.to_owned()));
+        };
+        Ok(KeyGrant {
+            newest: self.sealing_key(ks, subject, fill, wall_ms)?.version,
+            oldest: self.blob_identity_key(ks, subject, fill, wall_ms)?.version,
+        })
+    }
+
+    /// Drops a subject's cached keys (after erase or rotate) and grant.
     pub fn forget(&self, subject: &str) {
+        if let Keys::Shared { grants, .. } = &self.keys {
+            lock(grants).remove(subject);
+        }
         let mut cache = lock(&self.cache);
         if let Some(versions) = cache.keys.remove(subject) {
             cache.key_count -= versions.len();
@@ -340,6 +483,9 @@ impl Sealer {
         fill: Fill<'_>,
         wall_ms: u64,
     ) -> Result<SubjectKey, PrivacyError> {
+        if let Some(key) = self.granted_key(subject, |g| g.newest)? {
+            return Ok(key);
+        }
         {
             let cache = self.cache_at_revision(ks)?;
             if let Some(version) = cache.newest.get(subject)
@@ -377,11 +523,11 @@ impl Sealer {
     }
 
     fn opening_key(&self, subject: &str, version: u32) -> Result<KeyLookup, PrivacyError> {
-        let Some(ks) = &self.keystore else {
+        let Ok(Some(ks)) = self.reading(subject) else {
             return Ok(KeyLookup::Missing);
         };
         {
-            let cache = self.cache_at_revision(ks)?;
+            let cache = self.cache_at_revision(&ks)?;
             if let Some(key) = cache
                 .keys
                 .get(subject)
@@ -390,7 +536,7 @@ impl Sealer {
                 return Ok(KeyLookup::Found(key.clone()));
             }
         }
-        self.load_opening_key(ks, subject, version)
+        self.load_opening_key(&ks, subject, version)
     }
 
     fn load_opening_key(
@@ -428,7 +574,7 @@ impl Sealer {
         if !crate::keystore::valid_subject(subject) {
             return Err(PrivacyError::InvalidSubject(subject.to_owned()));
         }
-        let Some(ks) = &self.keystore else {
+        let Some(ks) = self.reading(subject)? else {
             let key = crate::keystore::test_subject_key(subject);
             return Ok(BlobKeys {
                 subject: subject.to_owned(),
@@ -437,7 +583,7 @@ impl Sealer {
                 seal: None,
             });
         };
-        let key = self.blob_identity_key(ks, subject, fill, wall_ms)?;
+        let key = self.blob_identity_key(&ks, subject, fill, wall_ms)?;
         Ok(BlobKeys {
             subject: subject.to_owned(),
             key_version: key.version,
@@ -453,7 +599,7 @@ impl Sealer {
         if !crate::keystore::valid_subject(subject) {
             return Err(PrivacyError::InvalidSubject(subject.to_owned()));
         }
-        let key = match &self.keystore {
+        let key = match self.reading(subject)? {
             None => Some(crate::keystore::test_subject_key(subject)),
             Some(ks) => ks.existing_identity_key(subject)?,
         };
@@ -461,7 +607,7 @@ impl Sealer {
             subject: subject.to_owned(),
             key_version: key.version,
             identity: key.derive(BLOB_IDENTITY_LABEL),
-            seal: (self.keystore.is_some() && self.is_on()).then(|| key.derive(BLOB_SEAL_LABEL)),
+            seal: (self.has_keystore() && self.is_on()).then(|| key.derive(BLOB_SEAL_LABEL)),
         }))
     }
 
@@ -483,7 +629,7 @@ impl Sealer {
         if let Some(keys) = self.existing_blob_keys(subject)? {
             return Ok(Some(keys));
         }
-        if self.keystore.is_none() || !self.is_on() {
+        if !self.has_keystore() || !self.is_on() {
             return Sealer::plain()
                 .blob_keys(subject, &|bytes: &mut [u8]| bytes.fill(0), 0)
                 .map(Some);
@@ -501,6 +647,9 @@ impl Sealer {
         fill: Fill<'_>,
         wall_ms: u64,
     ) -> Result<SubjectKey, PrivacyError> {
+        if let Some(key) = self.granted_key(subject, |g| g.oldest)? {
+            return Ok(key);
+        }
         {
             let cache = self.cache_at_revision(ks)?;
             if let Some(version) = cache.oldest.get(subject)
@@ -541,7 +690,7 @@ impl Sealer {
         if version == 0 || !crate::keystore::valid_subject(subject) {
             return KeyAnswer::Missing;
         }
-        if self.keystore.is_none() {
+        if !self.has_keystore() {
             // Without a keystore nothing is sealed: a sealed blob needs a key
             // this sealer does not have (KEYSTORE_INCOMPLETE).
             let key = crate::keystore::test_subject_key(subject);
@@ -574,10 +723,10 @@ impl Sealer {
         else {
             return Ok(());
         };
-        let Some(ks) = &self.keystore else {
+        let Some(ks) = self.reading(subject)? else {
             return Ok(());
         };
-        let key = self.sealing_key(ks, subject, fill, wall_ms)?;
+        let key = self.sealing_key(&ks, subject, fill, wall_ms)?;
         let mut nonce = [0u8; 24];
         fill(&mut nonce);
         let sealed = seal(subject, &key, nonce, plain)?;
@@ -599,13 +748,13 @@ impl Sealer {
         if !crate::keystore::valid_subject(subject) {
             return Err(PrivacyError::InvalidSubject(subject.to_owned()));
         }
-        let Some(ks) = &self.keystore else {
+        let Some(ks) = self.reading(subject)? else {
             return Err(PrivacyError::Decrypt(
                 "erasure history needs a keystore".into(),
             ));
         };
         {
-            let cache = self.cache_at_revision(ks)?;
+            let cache = self.cache_at_revision(&ks)?;
             if let Some(floor) = cache.erasure_floors.get(subject) {
                 return Ok(*floor);
             }
@@ -636,9 +785,9 @@ impl Sealer {
     /// the fork rule, not a substitute for that provenance. Returns how many
     /// values it replaced.
     pub fn keep_erased_without_keys(&self, r: &mut Record) -> Result<u64, PrivacyError> {
-        let Some(ks) = &self.keystore else {
+        if !self.has_keystore() {
             return Ok(0);
-        };
+        }
         let mut err = None;
         let mut replaced = 0;
         kronik_proto::sealables::record_mut(r, &mut |s| {
@@ -656,7 +805,11 @@ impl Sealer {
                     return;
                 }
             };
-            match ks.newest_version(subject) {
+            let newest = self.reading(subject).and_then(|ks| match ks {
+                Some(ks) => ks.newest_version(subject),
+                None => Ok(None),
+            });
+            match newest {
                 Ok(None) => {}
                 Ok(Some(_)) => return,
                 Err(e) => {
@@ -722,14 +875,14 @@ impl Sealer {
         if !matches!(s.value, Some(pb::sealable::Value::Plain(_))) {
             return Ok(ResealOp::Unchanged);
         }
-        let Some(ks) = &self.keystore else {
+        let Some(ks) = self.reading(&subject)? else {
             return Err(PrivacyError::Decrypt("reseal needs a keystore".into()));
         };
         let plain = match &s.value {
             Some(pb::sealable::Value::Plain(b)) => b.clone(),
             _ => return Ok(ResealOp::Unchanged),
         };
-        let key = self.sealing_key(ks, &subject, fill, wall_ms)?;
+        let key = self.sealing_key(&ks, &subject, fill, wall_ms)?;
         let mut nonce = [0u8; 24];
         fill(&mut nonce);
         let sealed = seal(&subject, &key, nonce, &plain)?;
@@ -843,18 +996,19 @@ impl Sealer {
         failed
     }
 
-    /// Erases a subject (§6.1): its keys first, durably; returns the last
-    /// erased version (0 when it had none).
-    /// Every erased subject in the keystore (none without one).
+    /// Every erased subject in the keystore this node writes (none without
+    /// one).
     pub fn erasures(&self) -> Result<Vec<crate::keystore::ErasureInfo>, PrivacyError> {
-        match &self.keystore {
+        match self.keystore() {
             Some(ks) => ks.erasures(),
             None => Ok(Vec::new()),
         }
     }
 
+    /// Erases a subject (§6.1): its keys first, durably; returns the last
+    /// erased version (0 when it had none).
     pub fn erase(&self, subject: &str, wall_ms: u64) -> Result<u32, PrivacyError> {
-        let Some(ks) = &self.keystore else {
+        let Some(ks) = self.keystore() else {
             return Ok(0);
         };
         let result = ks.erase(subject, wall_ms);
@@ -940,6 +1094,86 @@ mod tests {
             s.open(t.writes[2].value.as_ref().unwrap()).bytes(),
             Some(&b"came back"[..])
         );
+    }
+
+    /// A shard's sealer uses a key of the shared keystore only once shard 0
+    /// granted it, and never again after an erasure; it writes nothing.
+    #[test]
+    fn a_shared_sealer_seals_only_with_granted_keys() {
+        let master = MasterKey::from_bytes([1; 32]).unwrap();
+        let own = Sealer::new(Arc::new(Keystore::open_memory(&master).unwrap()));
+        own.set_on(true);
+        let fill = counter_fill();
+        let copy = || {
+            let backup = own.keystore().unwrap().export_backup([9; 24]).unwrap();
+            Arc::new(Keystore::copy_of_backup(&master, &backup).unwrap())
+        };
+        let refused = |r: Result<(), PrivacyError>| {
+            assert!(
+                matches!(&r, Err(PrivacyError::KeyNotGranted(s)) if s == "user:1"),
+                "{r:?}"
+            );
+        };
+        let slot = Arc::new(KeystoreSlot::default());
+        let shard = Sealer::shared(slot.clone());
+        shard.set_on(true);
+        // A member that has copied no keystore yet, as before the cluster's
+        // first key.
+        let mut early = val(Some("user:1"), b"early");
+        refused(shard.seal_value(&mut early, &fill, 1));
+        refused(shard.reseal_value(&mut early, None, &fill, 1).map(drop));
+        refused(shard.blob_keys("user:1", &fill, 1).map(drop));
+        refused(shard.existing_blob_keys("user:1").map(drop));
+        refused(shard.erasure_floor("user:1").map(drop));
+        assert_eq!(early, val(Some("user:1"), b"early"));
+
+        slot.set(copy());
+        let mut theirs = val(Some("user:1"), b"theirs");
+        own.seal_value(&mut theirs, &fill, 1).unwrap();
+        assert!(matches!(shard.open(&theirs), Opened::Unreadable { .. }));
+        slot.set(copy());
+        assert_eq!(shard.open(&theirs).bytes(), Some(&b"theirs"[..]));
+        // The key is in the copy, but not granted.
+        let mut mine = val(Some("user:1"), b"mine");
+        refused(shard.seal_value(&mut mine, &fill, 1));
+        refused(shard.blob_keys("user:1", &fill, 1).map(drop));
+        assert_eq!(mine, val(Some("user:1"), b"mine"), "left as it was");
+
+        let grant = |v| KeyGrant {
+            newest: v,
+            oldest: v,
+        };
+        shard.grant("user:1", grant(1));
+        shard.seal_value(&mut mine, &fill, 1).unwrap();
+        assert_eq!(own.open(&mine).bytes(), Some(&b"mine"[..]));
+        assert_eq!(
+            shard.blob_keys("user:1", &fill, 1).unwrap().identity,
+            own.blob_keys("user:1", &fill, 1).unwrap().identity
+        );
+
+        // The copy has the erasure before the shard does: the grant ends.
+        own.erase("user:1", 2).unwrap();
+        slot.set(copy());
+        assert!(matches!(shard.open(&mine), Opened::Erased { .. }));
+        let mut late = val(Some("user:1"), b"late");
+        refused(shard.seal_value(&mut late, &fill, 2));
+        // The subject has a new key, which needs a grant of its own.
+        own.seal_value(&mut val(Some("user:1"), b"new"), &fill, 3)
+            .unwrap();
+        slot.set(copy());
+        refused(shard.seal_value(&mut late, &fill, 3));
+        shard.grant("user:1", grant(2));
+        shard.seal_value(&mut late, &fill, 3).unwrap();
+        let reseal = shard
+            .with_grants([("user:1".to_owned(), grant(2))].into())
+            .unwrap();
+        shard.forget("user:1");
+        let mut old = val(Some("user:1"), b"old");
+        reseal.reseal_value(&mut old, None, &fill, 3).unwrap();
+        assert_eq!(own.open(&old).bytes(), Some(&b"old"[..]));
+        assert!(own.with_grants(BTreeMap::new()).is_none());
+        refused(shard.seal_value(&mut val(Some("user:1"), b"x"), &fill, 3));
+        assert_eq!(slot.get().unwrap().stats().unwrap().keys, 1);
     }
 
     fn val(subject: Option<&str>, v: &[u8]) -> pb::Sealable {

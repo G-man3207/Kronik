@@ -172,6 +172,14 @@ impl Keystore {
         )
     }
 
+    /// A copy of the keystore `backup` was made of, in memory.
+    pub fn copy_of_backup(master: &MasterKey, backup: &[u8]) -> Result<Self, PrivacyError> {
+        let rows = Self::read_backup(master, backup)?;
+        let copy = Self::open_memory(master)?;
+        Self::replace_backup(&mut copy.conn(), master, &rows)?;
+        Ok(copy)
+    }
+
     /// A frozen/offline reader cannot create schema, keys or mutation authority.
     pub fn open_readonly(conn: Connection, master: &MasterKey) -> Result<Self, PrivacyError> {
         if !conn.is_readonly("main")? {

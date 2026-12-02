@@ -80,6 +80,8 @@ pub enum PrivacyError {
     },
     #[error("a subject is 1 to 256 bytes of printable ASCII without spaces, got {0:?}")]
     InvalidSubject(String),
+    #[error("shard 0 has not granted this shard a key of the subject")]
+    KeyNotGranted(String),
     #[error("not a keystore backup, or a damaged one")]
     BadBackup,
     #[error("MASTER_KEY_MISSING: {0}")]
