@@ -191,7 +191,9 @@ before anything moves into place.
   secret versions (ADR 0142); the operator restores the key from their own
   backup (`keys.master_key_file`). The privacy keystore backup joins in M8.
   A built-in secret's value has no other way to the bucket, so a node that
-  ships takes a snapshot after each `secret set` (#979).
+  ships takes a snapshot after each `secret set` (#979). A node restored
+  without a version's value is repaired with `kronik secret restore` and
+  the exact value (ADR 0177).
 
 ## 5. Retention and compaction
 

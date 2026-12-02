@@ -157,6 +157,10 @@ const COMMANDS: &[(&str, Output)] = &[
         Output::Api(&[("", "POST", "/v1/secrets/{name}/refresh")]),
     ),
     (
+        "secret restore",
+        Output::Api(&[("", "POST", "/v1/secrets/{name}/restore")]),
+    ),
+    (
         "secret history",
         Output::Api(&[("", "GET", "/v1/secrets/{name}/history")]),
     ),

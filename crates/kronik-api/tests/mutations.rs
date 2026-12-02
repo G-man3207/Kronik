@@ -302,6 +302,12 @@ fn cases() -> Vec<Case> {
         },
         Case {
             method: "POST",
+            path: "/v1/secrets/{name}/restore",
+            writes: &["secret.restore"],
+            extra: json!({"version": 1, "text": "s3cr3t-value"}),
+        },
+        Case {
+            method: "POST",
             path: "/v1/fleet/enroll",
             writes: &["fleet.enroll"],
             extra: json!({"url": "https://controller.test"}),
@@ -944,7 +950,9 @@ async fn audited_since(node: &kronik_sched::Node, after: u64) -> Vec<String> {
 // Provider-backed rewrap and its audit use real KMS in scripts/e2e-keys.py.
 // The external secret link needs a configured provider backend; the fleet
 // routes need an enrolled controller; the event replay needs a published
-// event feed. Each is refused before it writes.
+// event feed; a secret restore needs a node that lacks a recorded version's
+// value (crates/kronik/tests/master_key.rs restores one). Each is refused
+// before it writes.
 const UNDRIVEN: &[(&str, &str)] = &[
     ("POST", "/v1/foreign"),
     ("DELETE", "/v1/foreign/{name}"),
@@ -952,6 +960,7 @@ const UNDRIVEN: &[(&str, &str)] = &[
     ("PUT", "/v1/secrets/{name}/link"),
     ("DELETE", "/v1/secrets/{name}/link"),
     ("POST", "/v1/secrets/{name}/refresh"),
+    ("POST", "/v1/secrets/{name}/restore"),
     ("POST", "/v1/fleet/enroll"),
     ("POST", "/v1/fleet/revoke"),
     ("POST", "/v1/events/webhooks/{name}/replay"),
@@ -1081,6 +1090,12 @@ async fn every_mutation_writes_its_audited_record() {
             "/v1/secrets/{name}/refresh",
             "/v1/secrets/db/refresh",
             json!({}),
+        ),
+        (
+            "POST",
+            "/v1/secrets/{name}/restore",
+            "/v1/secrets/db/restore",
+            json!({"version": 1, "text": "s3cr3t-value"}),
         ),
         (
             "POST",

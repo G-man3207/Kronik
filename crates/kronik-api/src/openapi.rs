@@ -717,6 +717,14 @@ pub const OPERATIONS: &[Operation] = &[
         answer: Answer::Json(schema::<SecretResponse>),
     },
     Operation {
+        method: "POST",
+        path: "/v1/secrets/{name}/restore",
+        summary: "Put back the exact value of a recorded built-in version this node lacks (admin)",
+        query: &[],
+        request: Some(schema::<SecretRestoreRequest>),
+        answer: Answer::Json(schema::<SecretRestoreResponse>),
+    },
+    Operation {
         method: "GET",
         path: "/v1/secrets/{name}/history",
         summary: "Committed secret identities and publication outcomes, never values",

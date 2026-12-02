@@ -69,7 +69,8 @@ in the environment) to `--token`.
 
 Every mutation (`deploy`, `send`, `dead-letters resend`, `grant`, `revoke`,
 `limits set`, `secret set`, `secret delete`, `secret link`, `secret unlink`,
-`secret refresh`, `fork create`, `fork deploy`, `fork delete`, `propose`,
+`secret refresh`, `secret restore`, `fork create`, `fork deploy`,
+`fork delete`, `propose`,
 `approve`, `promote`, `rollback`, `watch`, `watches stop`, `policy set`,
 `preview create`, `preview delete`, `foreign add`, `foreign remove`,
 `stubs set`, `privacy mode`, `privacy erase`, `privacy reseal`, `keys wrap`,
@@ -1350,6 +1351,32 @@ Next     kronik secret delete stripe-key --reason 'rotated out'
 $ kronik secret delete stripe-key --reason "rotated out"
 Deleted secret stripe-key: 1 version
 Next     kronik secret list
+```
+
+## kronik secret restore
+
+`kronik secret restore <NAME> --version <N> --reason <REASON> [--dry-run]`
+
+Puts back the value of a recorded built-in version that this node lacks,
+read from stdin as for `secret set`; it needs the admin scope. A node
+restored from a snapshot older than the version, or whose `keys/secrets.db`
+lost the version's row, answers every read that scrubs with
+`SECRET_UNAVAILABLE`, and its log names the version (`failed_version`). The
+value must match the version's keyed hash in the log, so only the exact
+value is accepted (`BAD_REQUEST` otherwise), and only for a version whose
+value the node lacks (`BAD_REQUEST` for one it holds, whatever the value).
+`--dry-run` checks that the version qualifies, not the value. Each attempt
+is an audit event, `secret.restore` or `secret.restore.failed`; as for
+`secret set`, its reason is withheld while the inventory cannot be
+certified. The answer says whether the secret inventory is complete again;
+if not, the log names the next missing version.
+
+```text
+$ printf %s "$VALUE" | kronik secret restore api-key --version 3 --reason "lost with the old host"
+Restored the value of secret api-key, version 3
+  Version hash  4f1c09a2d7e3b5c86a90e1f2d3c4b5a6
+The secret inventory is complete again.
+Next     kronik secret backends
 ```
 
 ## M23 external-secret CLI commands

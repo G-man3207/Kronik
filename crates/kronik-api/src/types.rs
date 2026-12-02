@@ -749,6 +749,35 @@ pub struct SecretLinkRequest {
     pub dry_run: bool,
 }
 
+/// `POST /v1/secrets/{name}/restore` (ADR 0177): the exact value of a
+/// recorded built-in version that this node lacks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretRestoreRequest {
+    /// Kronik's version number, as `secret history` and the daemon's log
+    /// (`failed_version`) name it.
+    pub version: u64,
+    #[serde(flatten)]
+    pub value: Payload,
+    /// Required: missing or blank answers REASON_REQUIRED.
+    #[serde(default)]
+    pub reason: String,
+    /// Checks that the version qualifies, not the value, and writes nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretRestoreResponse {
+    pub dry_run: bool,
+    /// The version, as the log records it.
+    pub secret: SecretView,
+    /// Whether the node can again remove every recorded secret value from
+    /// what it shows. False while another recorded version is missing, or
+    /// while the rebuild has not finished: `kronik secret backends` shows
+    /// it.
+    pub inventory_complete: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretRefreshRequest {
     #[serde(default)]

@@ -132,8 +132,9 @@ new leader needs to run it:
   append (the keystore is outside the log so that erasure can destroy keys,
   I7); a follower installs the leader's backup as `kronik restore` does,
   which also carries erasures;
-- the secret store after a `SecretVersion` or `SecretLink`, whose values are
-  encrypted under the master key every member shares;
+- the secret store after a `SecretVersion` or `SecretLink`, or a
+  `secret.restore` event (ADR 0177), whose values are encrypted under the
+  master key every member shares;
 - every blob the entries reference that its copy of the shard's store
   lacks (`/blob/<name>`, the file as stored, checked as `kronik restore`
   checks one); a blob the leader lacks too is left out, and reads as

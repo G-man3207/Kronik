@@ -1665,6 +1665,7 @@ impl Api {
             ("PUT", ["v1", "secrets", name, "link"]) => self.secret_link(req, name).await,
             ("DELETE", ["v1", "secrets", name, "link"]) => self.secret_unlink(req, name).await,
             ("POST", ["v1", "secrets", name, "refresh"]) => self.secret_refresh(req, name).await,
+            ("POST", ["v1", "secrets", name, "restore"]) => self.secret_restore(req, name).await,
             ("GET", ["v1", "secrets", name, "history"]) => self.secret_history(name).await,
             ("GET", ["v1", "orphans"]) => self.orphans(&q),
             ("GET", ["v1", "actors", kind, key, "timers"]) => self.timers(kind, key),
@@ -2491,6 +2492,32 @@ impl Api {
         ok(&SecretResponse {
             dry_run: r.dry_run,
             secret: metadata.as_ref().map(Self::secret_view),
+        })
+    }
+    async fn secret_restore(&self, req: &AuthorizedRequest, name: &str) -> Result<ApiResponse> {
+        let r: SecretRestoreRequest = json(&req.body)?;
+        reason(&r.reason)?;
+        let value = r.value.to_bytes().map_err(bad)?;
+        if value.is_empty() {
+            return Err(bad("The secret value is empty"));
+        }
+        // The node scrubs the reason with the candidate and retained values.
+        let audit = self.node_scrubbed_audit(req, r.reason);
+        let (metadata, inventory_complete) = self
+            .node
+            .secret_restore(
+                name,
+                r.version,
+                value,
+                &audit,
+                r.dry_run,
+                req.authority.clone(),
+            )
+            .await?;
+        ok(&SecretRestoreResponse {
+            dry_run: r.dry_run,
+            secret: Self::secret_view(&metadata),
+            inventory_complete,
         })
     }
     async fn secret_history(&self, name: &str) -> Result<ApiResponse> {

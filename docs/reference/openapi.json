@@ -8087,6 +8087,64 @@
         ],
         "type": "object"
       },
+      "SecretRestoreRequest": {
+        "description": "`POST /v1/secrets/{name}/restore` (ADR 0177): the exact value of a\nrecorded built-in version that this node lacks.",
+        "properties": {
+          "base64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Checks that the version qualifies, not the value, and writes nothing.",
+            "type": "boolean"
+          },
+          "reason": {
+            "default": "",
+            "description": "Required: missing or blank answers REASON_REQUIRED.",
+            "type": "string"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Kronik's version number, as `secret history` and the daemon's log\n(`failed_version`) name it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      },
+      "SecretRestoreResponse": {
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "inventory_complete": {
+            "description": "Whether the node can again remove every recorded secret value from\nwhat it shows. False while another recorded version is missing, or\nwhile the rebuild has not finished: `kronik secret backends` shows\nit.",
+            "type": "boolean"
+          },
+          "secret": {
+            "$ref": "#/components/schemas/SecretView",
+            "description": "The version, as the log records it."
+          }
+        },
+        "required": [
+          "dry_run",
+          "secret",
+          "inventory_complete"
+        ],
+        "type": "object"
+      },
       "SecretSetRequest": {
         "description": "Bytes as JSON: `text` when valid UTF-8 (responses), and always `base64`.\nRequests give either one.",
         "properties": {
@@ -16629,6 +16687,84 @@
         ],
         "summary": "Observe the current immutable source version",
         "x-kronik-scope": "operate"
+      }
+    },
+    "/v1/secrets/{name}/restore": {
+      "post": {
+        "operationId": "post_v1_secrets_name_restore",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Required only for browser-session authentication: exact configured admin origin.",
+            "in": "header",
+            "name": "Origin",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "x-kronik-required-for": "browserSession"
+          },
+          {
+            "description": "Required only for browser-session authentication: the current CSRF token from /v1/auth/session.",
+            "in": "header",
+            "name": "X-Kronik-CSRF",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "x-kronik-required-for": "browserSession"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretRestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretRestoreResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An error: the stable error JSON."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "summary": "Put back the exact value of a recorded built-in version this node lacks (admin)",
+        "x-kronik-scope": "admin"
       }
     },
     "/v1/simulators": {

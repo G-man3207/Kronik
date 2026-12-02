@@ -607,6 +607,17 @@ fn every_mutation_reaches_the_file_sink_and_verify_reports_it_complete() {
                 // is inserted by `drive` below.
                 Some("secret.version"),
             ),
+            // A restore needs a node that lacks a version's value
+            // (ADR 0177); this node holds `db`'s, so the restore is refused
+            // before the value is looked at, and exports nothing.
+            // `crates/kronik/tests/master_key.rs` exports a restore.
+            step(
+                "POST",
+                "/v1/secrets/{name}/restore",
+                "/v1/secrets/db/restore",
+                json!({"version": 1, "text": SECRET}),
+                None,
+            ),
             step(
                 "POST",
                 "/v1/grants",
