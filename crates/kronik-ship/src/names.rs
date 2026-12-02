@@ -73,7 +73,7 @@ fn path_fault(path: &str) -> Option<&'static str> {
 /// `manifest.json`, which the restore writes itself, and none is an SQLite
 /// sidecar file. A path that passes is its own normal form, so comparing the
 /// strings compares the files.
-pub(crate) fn snapshot_destinations(
+pub fn snapshot_destinations(
     dir: &Path,
     files: &[SnapshotFile],
 ) -> Result<Vec<PathBuf>, ShipError> {

@@ -77,9 +77,15 @@ pub(super) fn serve(data: &Path, name: &str, body: &[u8]) -> anyhow::Result<(u16
     let Some(path) = find(data, &id) else {
         return Ok((404, Bytes::new()));
     };
-    let file = match std::fs::File::open(&path) {
+    chunk_of(&path, offset)
+}
+
+/// Up to [`CHUNK`] bytes of the file at `path` from `offset` on; 404 when it
+/// is gone.
+pub(super) fn chunk_of(path: &Path, offset: u64) -> anyhow::Result<(u16, Bytes)> {
+    let file = match std::fs::File::open(path) {
         Ok(f) => f,
-        // Collected or erased since it was found.
+        // Deleted since its name was given.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((404, Bytes::new())),
         Err(e) => return Err(e.into()),
     };
@@ -111,7 +117,7 @@ impl Drop for Part {
     }
 }
 
-fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(super) fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .write(true)
@@ -215,11 +221,20 @@ where
     Ok(())
 }
 
-/// Deletes the files of `subject`'s blobs through `key_version` from the
-/// store at `root`, which no node runs on: a follower's copies, when it
-/// writes the subject's erasure (I7). The number of files deleted.
-pub(super) fn erase(root: &Path, subject: &str, key_version: u32) -> std::io::Result<u64> {
+/// Deletes the files of the blobs of `erased` subjects, through their key
+/// versions, from the store at `root`, which no node runs on: a follower's
+/// copies, when it writes the subjects' erasures or takes a snapshot that
+/// knows them (I7). The number of files deleted.
+pub(super) fn erase(root: &Path, erased: &[(String, u32)]) -> std::io::Result<u64> {
     let mut deleted = 0;
+    if erased.is_empty() {
+        return Ok(0);
+    }
+    let mut through: std::collections::HashMap<&str, u32> = Default::default();
+    for (subject, version) in erased {
+        let v = through.entry(subject).or_default();
+        *v = (*v).max(*version);
+    }
     let Ok(shards) = std::fs::read_dir(root.join("objects")) else {
         return Ok(0);
     };
@@ -238,14 +253,15 @@ pub(super) fn erase(root: &Path, subject: &str, key_version: u32) -> std::io::Re
             }
             let mut head = vec![0; HEADER_LEN];
             let read = std::fs::File::open(&path).and_then(|f| f.read_exact_at(&mut head, 0));
-            let erased = match read {
+            let gone = match read {
                 Ok(()) => Header::decode(&head).is_ok_and(|h| {
-                    h.subject.as_deref() == Some(subject) && h.key_version <= key_version
+                    let through = h.subject.as_deref().and_then(|s| through.get(s));
+                    through.is_some_and(|through| h.key_version <= *through)
                 }),
                 // Too short for a header: never a blob the leader wrote.
                 Err(_) => false,
             };
-            if erased {
+            if gone {
                 std::fs::remove_file(&path)?;
                 here += 1;
             }
@@ -507,9 +523,15 @@ mod tests {
         let later = write(&format!("b3s-{}", hex(3)), Some("user:1"), 3);
         let other = write(&format!("b3s-{}", hex(4)), Some("user:2"), 1);
         let plain = write(&format!("b3-{}", hex(5)), None, 0);
-        assert_eq!(erase(&root, "user:1", 2).unwrap(), 2);
+        assert_eq!(
+            erase(&root, &[("user:1".into(), 1), ("user:1".into(), 2)]).unwrap(),
+            2
+        );
         assert!(!old.exists() && !current.exists());
         assert!(later.exists() && other.exists() && plain.exists());
-        assert_eq!(erase(&dir.path().join("none"), "user:1", 9).unwrap(), 0);
+        assert_eq!(
+            erase(&dir.path().join("none"), &[("user:1".into(), 9)]).unwrap(),
+            0
+        );
     }
 }

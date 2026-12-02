@@ -178,3 +178,4 @@
 - [ADR 0176: The API's lists ask every shard](adr/0176-lists-ask-every-shard.md)
 - [ADR 0177: Restoring the value of a recorded built-in secret version](adr/0177-restore-a-secret-versions-value.md)
 - [ADR 0178: Secrets in a cluster of several shards](adr/0178-secrets-in-a-cluster-of-several-shards.md)
+- [ADR 0179: A follower copies its leader's snapshots](adr/0179-a-follower-copies-its-leaders-snapshots.md)

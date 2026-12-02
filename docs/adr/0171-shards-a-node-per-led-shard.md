@@ -77,7 +77,8 @@ must hold per shard and across them.
     snapshots or retention, and serve no WebSocket or SSE connections.
     Each is an issue (#1069–#1078, listed in the design's §9). Secrets
     work since [ADR 0178](0178-secrets-in-a-cluster-of-several-shards.md)
-    (#1069).
+    (#1069), and shards above 0 have snapshots and retention since
+    [ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md) (#1072).
 
 ## Alternatives
 

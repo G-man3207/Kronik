@@ -52,8 +52,9 @@ that record would always copy it without the change.
    the member that sent it, and holds it with a lease until the records
    that reference it commit (ADR 0120). A transfer that fails answers the
    input `UNAVAILABLE`, and the sender tries again as when a leader moves.
-   Their collector runs with the log's first record as its floor: those
-   shards keep no snapshots and run no retention yet (#1072).
+   Their collector runs with the log's first record as its floor, which
+   retention moves since
+   [ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md) (#1072).
 4. **Tokens.** After each change of the token store, and before the
    request that made it is answered, the leader of shard 0 writes
    `ClusterMeta{tokens: ClusterTokens{revision}}` on shard 0 and waits
@@ -99,8 +100,8 @@ that record would always copy it without the change.
   leader's store; the follower's copy of the log keeps such values too
   until retention. `privacy reseal` on the new leader after a failover
   reseals them.
-- Shards above 0 collect only loose blobs until they run retention
-  (#1072); their stores grow with their logs.
+- Shards above 0 collected only loose blobs until they ran retention
+  (#1072, ADR 0179).
 - Verified by unit tests (the follower's fetch and check, erasure of
   copies, transfers between stores, the token store's copy and its
   `settle`) and on three VMs by `scripts/cluster-failover.py`: a blob and

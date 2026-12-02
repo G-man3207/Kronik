@@ -1251,8 +1251,23 @@ every member that can lead shard 0. While shard 0 has no leader, such an
 effect waits for `[secrets] fetch_timeout` and then answers
 `SECRET_UNAVAILABLE`. Upgrade every member before the first secret is set.
 
-What a cluster does not do yet (snapshot install for a member that falls
-behind retention, the features refused above) is listed in the design's §9.
+Each shard's leader takes the shard's snapshots and deletes its log past
+`[retention] history`, with the same settings as a single node (ADR 0179).
+Its followers copy the snapshots that a start within the window can need,
+about one per seventh of `history`, and trim their own logs behind the
+leader's, so plan a member's disk for the window and those snapshots of every
+shard. A copy that would take the disk below `[log] disk_reserve` is not
+fetched, with a warning, until there is room. A member that was stopped for longer than `history`, or that joins a
+cluster whose logs no longer reach back to their start, needs nothing from
+you: it fetches a snapshot of each shard from the shard's leader and goes on
+with the log after it (`installed a snapshot` in its log). While one does,
+`backfilling` is true in `kronik cluster status` on the leader of shard 0.
+With `--shards` above 1, `kronik cluster init` refuses a node whose retention
+has already deleted the start of its log. Upgrade every member: followers of
+an older leader keep their whole log.
+
+What a cluster does not do yet (the features refused above) is listed in the
+design's §9.
 
 ### Members under the nonroot service
 

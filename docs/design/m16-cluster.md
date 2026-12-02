@@ -20,7 +20,9 @@ follower's fetch runs beside its group, while its leader is heard from) and
 [ADR 0175](../adr/0175-blobs-and-tokens-reach-a-majority.md) (blobs and API
 tokens reach a majority before their entries commit) and
 [ADR 0176](../adr/0176-lists-ask-every-shard.md) (the API's lists ask
-every shard).
+every shard) and
+[ADR 0179](../adr/0179-a-follower-copies-its-leaders-snapshots.md) (snapshots
+and retention on every replica, and the member that was away past it).
 
 How this design upholds the invariants it touches:
 
@@ -65,6 +67,12 @@ first entry of its term is a `ClusterTerm` record, the core keeps the runs
 of equal terms, and `raft.state` persists them before the entries they
 describe, and a replica rebuilds them from the log when the file is
 older. Entries a node wrote before it became a cluster have term 0.
+
+A replica's log starts after its compaction base: an entry it has committed
+and, with everything before it, deleted (§5). A leader whose base is at or
+after what a follower needs next sends it one empty append a heartbeat, at
+the base, until the follower holds that entry: from a snapshot, which it
+fetches itself.
 
 `ClusterConfig` records carry the voters and learners of a group. A
 configuration takes effect when a replica appends it.
@@ -152,7 +160,28 @@ fetch does not get a working leader deposed, and a fetch from a leader that
 dies ends with the leader's lease, not after the transport's timeouts.
 
 A follower's `state.db` is not kept current: a new leader replays the log
-from its last snapshot as any start does.
+from its last snapshot as any start does. The snapshots are its leader's,
+which takes them and deletes the log past retention. Every 15 s a follower
+asks for `/snapshots/<s>`, per shard
+([ADR 0179](../adr/0179-a-follower-copies-its-leaders-snapshots.md)):
+
+- Of the snapshots listed it keeps the first, the window's base, and one per
+  thinning step after it. It fetches those it lacks, one at a time and above
+  `[log] disk_reserve`, checked file by file as `kronik restore` checks a
+  downloaded one, with the code and the blobs their state needs. Once its
+  log has committed as far, the positions in `state.db` are rewritten to its
+  own segments', and the snapshot is one that a start here can use. The
+  others it holds are deleted.
+- It deletes the closed segments of its log before the leader's first, which
+  is behind its commit index, once a snapshot here reaches what is left. On
+  shard 0 it has copied the leader's `secret-coverage.json` before: a node
+  whose log no longer starts at its beginning certifies its secret inventory
+  from what that file says has been read (ADR 0164).
+- If it has not committed the leader's base, because it was away past
+  retention or has just joined, it takes the newest snapshot first, and for
+  shard 0 the keystore, the secrets, the tokens and the members' book. Its
+  log is then emptied to start after the base, and the leader's appends go
+  on from there.
 
 ## 6. Membership
 
@@ -185,7 +214,8 @@ member its certificate names, whatever its messages say. Only `POST /join`
 is served without a client certificate, and it needs a valid token. Raft
 messages travel in batches (`POST /raft`), one connection per pair of
 members. The other member paths are `/status`, `/code/<hash>`, `/keystore`,
-`/secrets`, `/tokens` and `/blob/<name>` (§5).
+`/secrets`, `/tokens`, `/blob/<name>`, `/snapshots/<s>` and `/snapshot`
+(§5).
 
 ## 8. Shards
 
@@ -210,8 +240,9 @@ ADR 0171 records the decisions; this is how they run.
    leads it with its log caught up, attaches the node's writer to the group
    (as phase A does for shard 0) and starts a `kronik_sched::Node` on the
    shard's directory (`start_shard`: its own blob store,
-   `shards/<s>/blobs`, and no keystore, secret store, snapshots or foreign
-   actors). The nodes of a process share one Wasm engine,
+   `shards/<s>/blobs`, its own snapshots and retention, and no keystore,
+   secret store or foreign actors). While it leads the shard its node owns
+   the shard's files; otherwise the copying of §5 does. The nodes of a process share one Wasm engine,
    code store and set of turn permits. A node runs on a scoped environment
    (`kronik_cluster::scope`): when the member loses the shard, the group
    stops, the scope drops every task the node started, fails its later file
@@ -308,14 +339,13 @@ ADR 0171 records the decisions; this is how they run.
 
 ## 9. Not covered yet
 
-- Snapshot install: a member catches up from the leader's log, so a member
-  that joins, or comes back, after the leader's retention deleted segments
-  it needs cannot catch up. Followers run no retention, and shards above 0
-  run none at all (#1072).
+- `cluster init --shards N` with N above 1 refuses a node whose retention
+  has deleted the start of its log: the other shards' configuration and the
+  actors to keep on shard 0 are read from it (ADR 0179).
 - A follower's copies of a subject's blobs written while privacy mode was
   `off` stay plain after `kronik privacy reseal`, which reseals the
-  leader's store; `privacy reseal` on a new leader reseals them. The blobs
-  of shards above 0 are collected only once retention runs there (#1072).
+  leader's store; `privacy reseal` on a new leader reseals them. Blobs that
+  only a follower still holds are collected once it leads the shard.
 - With more than one shard, refused with `NOT_IMPLEMENTED`: privacy mode
   and erasure (#1070), and `rollback --by-replay` (#1071).
 - With more than one shard: WebSocket and SSE connections reach shard 0's

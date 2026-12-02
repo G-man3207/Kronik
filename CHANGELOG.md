@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): snapshots and retention on every shard, and members that
+  were away past it (#1072, ADR 0179).** Each shard's leader takes the
+  shard's snapshots and deletes its log past `[retention] history`; before,
+  shards above 0 kept everything. Followers copy the leader's snapshots over
+  the cluster port and trim their logs behind the leader's; before, they
+  kept every record. A member that joins, or comes back, after the leaders
+  deleted entries it needs fetches a snapshot of each shard, checked as
+  `kronik restore` checks one, with the code, blobs, keys and secrets that
+  go with it, and catches up from the log after it; before, it never caught
+  up. `backfilling` in `GET /v1/cluster/status` is true on the leader of
+  shard 0 meanwhile. `kronik cluster init --shards N` (N above 1) refuses a
+  node whose retention has deleted the start of its log. Upgrade every
+  member.
 - **Cluster (M16): secrets with more than one shard (#1069, ADR 0178).**
   Actors on every shard reveal, sign and send with secrets, and scrub them.
   `kronik secret set` and `secret delete` are configuration epochs there,
