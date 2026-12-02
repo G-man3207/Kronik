@@ -53,14 +53,19 @@ impl TokenStore {
         .await?;
         let store = self.clone();
         let env = node.env().clone();
-        node.authorized_effect(authority, move || async move {
-            env.blocking("token-change", move || {
-                store.insert_prepared(meta, secret, digest)
+        let created = node
+            .authorized_effect(authority, move || async move {
+                env.blocking("token-change", move || {
+                    store.insert_prepared(meta, secret, digest)
+                })
+                .await
+                .ok_or_else(|| {
+                    ApiError::new(ErrorCode::Unavailable, "token change worker stopped")
+                })?
             })
-            .await
-            .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "token change worker stopped"))?
-        })
-        .await
+            .await?;
+        self.settle().await?;
+        Ok(created)
     }
 
     pub(crate) async fn revoke_authorized(
@@ -100,21 +105,26 @@ impl TokenStore {
         .await?;
         let (store, name) = (self.clone(), name.to_owned());
         let env = node.env().clone();
-        node.authorized_effect(authority, move || async move {
-            env.blocking("token-change", move || {
-                store.revoke(
-                    &name,
-                    &Change {
-                        by: &audit.token_id,
-                        reason: &audit.reason,
-                        wall_ms: audit.wall_time_ms,
-                    },
-                    false,
-                )
+        let revoked = node
+            .authorized_effect(authority, move || async move {
+                env.blocking("token-change", move || {
+                    store.revoke(
+                        &name,
+                        &Change {
+                            by: &audit.token_id,
+                            reason: &audit.reason,
+                            wall_ms: audit.wall_time_ms,
+                        },
+                        false,
+                    )
+                })
+                .await
+                .ok_or_else(|| {
+                    ApiError::new(ErrorCode::Unavailable, "token change worker stopped")
+                })?
             })
-            .await
-            .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "token change worker stopped"))?
-        })
-        .await
+            .await?;
+        self.settle().await?;
+        Ok(revoked)
     }
 }

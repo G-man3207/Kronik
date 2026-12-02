@@ -86,6 +86,11 @@ pub struct Change<'a> {
     pub reason: &'a str,
 }
 
+/// Records a change of the store beyond this daemon, with the store's
+/// revision after it ([`TokenStore::replicate_with`]).
+pub type Replicate =
+    Arc<dyn Fn(u64) -> kronik_core::env::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
 /// `keys/tokens.db`, with the live tokens' hashes in memory.
 pub struct TokenStore {
     inner: Mutex<Inner>,
@@ -97,6 +102,8 @@ pub struct TokenStore {
     issuer_started: AtomicBool,
     domain_bound: bool,
     execution: OnceLock<kronik_core::authority::AuthLease>,
+    /// Set on the leader of a cluster's shard 0 (M16, #1073).
+    replicate: OnceLock<Replicate>,
 }
 
 struct Inner {
@@ -349,6 +356,53 @@ impl TokenStore {
             issuer_started: AtomicBool::new(false),
             domain_bound: false,
             execution: OnceLock::new(),
+            replicate: OnceLock::new(),
+        })
+    }
+
+    /// Has every change of the store recorded through `replicate` before
+    /// it is answered ([`TokenStore::settle`]): on the leader of a
+    /// cluster's shard 0, which writes the revision to shard 0's log, and
+    /// each follower copies the store before it writes that entry (#1073).
+    pub fn replicate_with(&self, replicate: Replicate) {
+        let _ = self.replicate.set(replicate);
+    }
+
+    /// The store's revision: its tokens plus its revocations. Names are
+    /// never reused and no row is deleted, so each change adds one.
+    pub fn revision(&self) -> Result<u64, ApiError> {
+        self.inner()
+            .conn
+            .query_row(
+                "SELECT count(*) + count(revoked_wall_ms) FROM tokens",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as u64)
+            .map_err(internal)
+    }
+
+    /// Waits until the changes so far are recorded beyond this daemon
+    /// ([`TokenStore::replicate_with`]); at once outside a cluster. Called
+    /// after a change and before its answer: a token the API returned, or
+    /// a revocation it confirmed, outlasts a failover.
+    pub async fn settle(&self) -> Result<(), ApiError> {
+        let Some(replicate) = self.replicate.get().cloned() else {
+            return Ok(());
+        };
+        let revision = self.revision()?;
+        replicate(revision).await.map_err(|why| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "the token change was made on this cluster member, but the other \
+                     members did not record it: {why}"
+                ),
+            )
+            .with_hint(
+                "`kronik token list` shows the tokens the leader has now. Revoke a token \
+                 whose creation failed this way, and create another.",
+            )
         })
     }
 
@@ -1221,6 +1275,46 @@ mod tests {
             token_id: token_id.into(),
             bearer: bearer.map(str::to_owned),
         }
+    }
+
+    /// #1073: each change adds one to the revision, and a cluster member's
+    /// hook records it before the change is answered; its failure is the
+    /// answer.
+    #[tokio::test]
+    async fn settle_records_the_revision_through_the_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::open_file(&dir.path().join("keys/tokens.db")).unwrap();
+        store.settle().await.unwrap();
+        assert_eq!(store.revision().unwrap(), 0);
+        let scopes = parse_scopes(&["read"]).unwrap();
+        for (name, random) in [("a", [9; 32]), ("b", [10; 32])] {
+            store
+                .create(name, scopes.clone(), random, &change("make"), false)
+                .unwrap();
+        }
+        store.revoke("a", &change("gone"), false).unwrap();
+        assert_eq!(store.revision().unwrap(), 3);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let (seen, failing) = (recorded.clone(), fail.clone());
+        store.replicate_with(Arc::new(move |revision| {
+            lock(&seen).push(revision);
+            let failed = failing.load(Ordering::Relaxed);
+            Box::pin(async move {
+                if failed {
+                    Err("shard 0 has no leader".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }));
+        store.settle().await.unwrap();
+        store.revoke("b", &change("gone"), false).unwrap();
+        fail.store(true, Ordering::Relaxed);
+        let e = store.settle().await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unavailable);
+        assert!(e.message.contains("shard 0 has no leader"), "{}", e.message);
+        assert_eq!(*lock(&recorded), [3, 4]);
     }
 
     #[test]

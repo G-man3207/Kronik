@@ -2441,6 +2441,9 @@ impl Api {
             )
             .await?
         };
+        if !r.dry_run {
+            self.token_store()?.settle().await?;
+        }
         self.ok_scrubbed_committed(TokenCreateResponse {
             dry_run: r.dry_run,
             token: Self::token_view(&meta),
@@ -2489,6 +2492,7 @@ impl Api {
                     )
                 })
                 .await?;
+            self.token_store()?.settle().await?;
         }
         self.ok_scrubbed_committed(TokenRevokeResponse {
             dry_run: r.dry_run,
