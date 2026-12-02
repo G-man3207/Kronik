@@ -240,18 +240,19 @@ ADR 0171 records the decisions; this is how they run.
    stream (`events tail`) follows them all; a source read up to the commit
    index this member knows for its shard is not asked again until that
    moves. Every request to a shard's leader (`/gateway/<s>`, `/api/<s>`,
-   `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/pace`, `/barrier`) is
-   bound to that leader as §5 describes; a request for another shard's
-   gateway waits for its answer up to the gateway timeout, as one for
-   this member's own shards does, and inputs for another shard's actors
+   `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/pace`, `/barrier`, `/secret`)
+   is bound to that leader as §5 describes; a request for another shard's
+   gateway waits for its answer up to the gateway timeout, as one for this
+   member's own shards does, and inputs for another shard's actors
    (`/run/<s>`) and resends (`/resend/<s>`) wait for their turns with no
-   answer timeout of their own (items 6 and 7). Their connection is
-   pinged every 5 s instead, so one that stops answering is given up
-   within 10 s (ADR 0173).
+   answer timeout of their own (items 6 and 7). Their connection is pinged
+   every 5 s instead, so one that stops answering is given up within 10 s
+   (ADR 0173).
 5. **Configuration epochs.** Configuration is written on shard 0, as on a
    single node. The member book collects shard 0's committed configuration
    records (`Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
-   `SimulatorConfig`). The leader of every other shard copies each record
+   `SimulatorConfig`, `SecretLink` and the built-in `SecretVersion`s that
+   are epochs, item 9). The leader of every other shard copies each record
    it lacks into its own log, in order, under its turn gate's switch lock
    (`Node::copy_config`), and reports the LSN of each epoch its log holds
    to the leader of shard 0. Once every shard holds an epoch, that leader
@@ -288,9 +289,22 @@ ADR 0171 records the decisions; this is how they run.
    full in each term it leads; its sliding bound has a 250 ms margin, and a
    member whose admission spent longer than that on the network asks again
    instead of sending, so no window of the period holds more than N sends.
-9. **`kronik cluster leave`** marks the member removed on shard 0. The
-   member then hands over every shard it leads, and each shard's leader
-   takes it out of the group; the command returns once no shard has it.
+9. **Secrets** ([ADR 0178](../adr/0178-secrets-in-a-cluster-of-several-shards.md)).
+   Shard 0's node holds the secrets and is the only one that asks the secret
+   backends. With several shards, a built-in version that `secret set` or
+   `secret delete` writes is a configuration epoch (`SecretVersion.epoch`),
+   copied to every shard by item 5 as a `SecretLink` is. A turn on another
+   shard uses the version its epoch names: the value is in the member's copy
+   of shard 0's store (§5), checked against the record's hash. The values
+   of external backends, versions that are not epochs, and a version that
+   this member's copy lacks are asked of shard 0's leader (`/secret`), which
+   answers for the asking turn's epoch, until `[secrets] fetch_timeout`. A
+   turn's record, messages and calls are scrubbed with the values it used
+   before they leave its node; a turn run again scrubs with the versions its
+   records name.
+10. **`kronik cluster leave`** marks the member removed on shard 0. The
+    member then hands over every shard it leads, and each shard's leader
+    takes it out of the group; the command returns once no shard has it.
 
 ## 9. Not covered yet
 
@@ -302,9 +316,8 @@ ADR 0171 records the decisions; this is how they run.
   `off` stay plain after `kronik privacy reseal`, which reseals the
   leader's store; `privacy reseal` on a new leader reseals them. The blobs
   of shards above 0 are collected only once retention runs there (#1072).
-- With more than one shard, refused with `NOT_IMPLEMENTED`: secrets
-  (#1069), privacy mode and erasure (#1070), and `rollback --by-replay`
-  (#1071).
+- With more than one shard, refused with `NOT_IMPLEMENTED`: privacy mode
+  and erasure (#1070), and `rollback --by-replay` (#1071).
 - With more than one shard: WebSocket and SSE connections reach shard 0's
   actors only, and foreign actors run on shard 0 only (#1075); `kronik
   propose` replays shard 0's history only (#1076, M18).

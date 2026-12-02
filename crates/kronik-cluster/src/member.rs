@@ -96,6 +96,8 @@ pub fn config_epoch(record: &Record) -> Option<u64> {
         Record::Policy(p) => Some(p.epoch),
         Record::ForeignActor(f) => Some(f.epoch),
         Record::SimulatorConfig(c) => Some(c.epoch),
+        Record::SecretLink(l) => Some(l.epoch),
+        Record::SecretVersion(v) if v.epoch > 0 => Some(v.epoch),
         _ => None,
     }
 }

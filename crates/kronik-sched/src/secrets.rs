@@ -7,8 +7,10 @@ mod file_data;
 mod native_current;
 pub(crate) mod recovery;
 mod scan;
+mod shard;
 pub use file_data::SecretCacheData;
 use file_data::{ReadStamp, StampedFetched};
+pub use shard::{SecretAnswer, SecretQuery};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1977,6 +1979,34 @@ impl Node {
         self.runtime()?.cache.register(row);
         Ok(())
     }
+    /// The deploy lock, in a cluster of several shards: a change of a
+    /// built-in secret is a configuration epoch there, which the other shards
+    /// copy (ADR 0178). Take it before the name's lock, as a link does.
+    async fn secret_epoch_lock(
+        &self,
+        auth: &AuthLease,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, ApiError> {
+        match self.sharded() {
+            Some(_) => Ok(Some(self.lock_deploy_authorized(auth).await?)),
+            None => Ok(None),
+        }
+    }
+    /// [`Node::secret_publish`] of an active built-in version, as the next
+    /// configuration epoch when [`Node::secret_epoch_lock`] gave the lock.
+    async fn secret_publish_epoch(
+        &self,
+        row: &mut pb::SecretVersion,
+        deploy: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), ApiError> {
+        let Some(deploy) = deploy else {
+            return self.secret_publish(row.clone()).await;
+        };
+        row.epoch = self.epoch() + 1;
+        self.commit_config(deploy, row.epoch, Record::SecretVersion(row.clone()))
+            .await?;
+        self.runtime()?.cache.register(row.clone());
+        Ok(())
+    }
     async fn next_secret_version(&self, name: &str) -> Result<u64, ApiError> {
         let store = self.store().clone();
         let name = name.to_owned();
@@ -2057,6 +2087,21 @@ impl Node {
         }
         Ok(row)
     }
+    /// [`Node::finish_secret`] of a set or delete that succeeded, with the
+    /// lock of [`Node::secret_epoch_lock`].
+    async fn finish_file_change(
+        &self,
+        admitted: AdmittedSecret,
+        deploy: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<pb::SecretVersion, ApiError> {
+        let mut row = admitted.0;
+        row.phase = Phase::Active as i32;
+        self.secret_publish_epoch(&mut row, deploy).await?;
+        if !row.deleted {
+            kronik_metrics::inc("kronik_secret_versions_total", &[("backend", "file")]);
+        }
+        Ok(row)
+    }
 
     /// Local-only format migration and reconciliation; never contacts a provider.
     pub async fn initialize_secret_versions(
@@ -2115,11 +2160,11 @@ impl Node {
             row.phase = Phase::Active as i32;
             self.secret_publish(row).await?;
         }
-        for mut pending in self
-            .secret_rows(None)
-            .await?
-            .into_iter()
+        let rows = self.secret_rows(None).await?;
+        for mut pending in rows
+            .iter()
             .filter(|row| row.phase == Phase::Reserved as i32)
+            .cloned()
         {
             let matching = if pending.backend != "file" {
                 false
@@ -2167,7 +2212,16 @@ impl Node {
             } else {
                 Phase::Failed as i32
             };
-            self.secret_publish(pending).await?;
+            // Behind a newer version it is not in force: no epoch, as the
+            // other shards may have the newer one (ADR 0178).
+            let superseded = rows.iter().any(|row| {
+                active(row) && row.name == pending.name && row.version > pending.version
+            });
+            let deploy = match matching && !superseded {
+                true => self.secret_epoch_lock(&original).await?,
+                false => None,
+            };
+            self.secret_publish_epoch(&mut pending, deploy).await?;
         }
         // A copy whose version never became active (written before a crash
         // that stopped its record at RESERVED) goes; the rest are known.
@@ -2262,6 +2316,7 @@ impl Node {
         self.wait_out_rebuild_window().await;
         owned(self, move |node| async move {
             let runtime = node.runtime()?;
+            let deploy = node.secret_epoch_lock(&auth).await?;
             let _guard = runtime.name_lock(&name).lock_owned().await;
             auth.check()?;
             let config = node.config_now();
@@ -2357,7 +2412,7 @@ impl Node {
                     return Err(error);
                 }
             };
-            let row = node.finish_secret(admitted, true).await?;
+            let row = node.finish_file_change(admitted, deploy).await?;
             node.after_secret_change();
             let stamp = runtime.finish_owned_file_change(&row).await?;
             runtime.cache.clear_negative(&scope);
@@ -2389,6 +2444,7 @@ impl Node {
         self.wait_out_rebuild_window().await;
         owned(self, move |node| async move {
             let runtime = node.runtime()?;
+            let deploy = node.secret_epoch_lock(&auth).await?;
             let _guard = runtime.name_lock(&name).lock_owned().await;
             auth.check()?;
             let config = node.config_now();
@@ -2506,7 +2562,7 @@ impl Node {
                 .ok_or_else(unavailable)?;
             // A failed dirsync does not prove that the physical DELETE never committed.
             let count = deleted?;
-            let row = node.finish_secret(admitted, true).await?;
+            let row = node.finish_file_change(admitted, deploy).await?;
             runtime.finish_owned_file_change(&row).await?;
             drop(_guard);
             node.wait_secret_inventory(wait_auth)
@@ -3222,7 +3278,13 @@ impl Node {
         original.check()?;
         invalid_name(name)?;
         let Some(runtime) = &self.secret_runtime else {
-            return Ok(None);
+            return match self.shard_link() {
+                Some(link) => {
+                    self.shard_secret(link, name, version, config, original)
+                        .await
+                }
+                None => Ok(None),
+            };
         };
         runtime.ready()?;
         let scope = Scope::config(name, config);

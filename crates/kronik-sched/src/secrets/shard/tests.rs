@@ -1,0 +1,350 @@
+//! The node of shard 1 beside shard 0's, with a link that can lose the
+//! member's copy of the secret store, or shard 0's leader.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+use super::*;
+use crate::test_support::env;
+use kronik_core::env::BoxFuture;
+use kronik_core::ids::ActorRef;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+#[derive(Default)]
+struct Link {
+    /// A node that starts without a cluster has the shards of one.
+    shards: AtomicU32,
+    shard_0: Mutex<std::sync::Weak<Node>>,
+    copy_lost: AtomicBool,
+    leader_lost: AtomicBool,
+    asked: AtomicUsize,
+}
+
+impl ClusterLink for Link {
+    fn shards(&self) -> u32 {
+        self.shards.load(Ordering::Relaxed)
+    }
+    fn shard_of(&self, _actor: &ActorRef) -> u32 {
+        0
+    }
+    fn barrier_epoch(&self) -> u64 {
+        0
+    }
+    fn run(
+        &self,
+        _shard: u32,
+        _jobs: Vec<crate::RemoteJob>,
+    ) -> BoxFuture<'static, Result<Vec<crate::RemoteDone>, ApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn pace(&self, _key: String, _rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+    fn secrets(&self) -> BoxFuture<'static, Result<Arc<SecretStore>, ApiError>> {
+        let node = lock(&self.shard_0).upgrade().unwrap();
+        let lost = self.copy_lost.load(Ordering::Relaxed);
+        Box::pin(async move {
+            match lost {
+                true => Err(unavailable()),
+                false => Ok(node.secrets().unwrap().clone()),
+            }
+        })
+    }
+    fn secret(&self, query: SecretQuery) -> BoxFuture<'static, Result<SecretAnswer, ApiError>> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let node = lock(&self.shard_0).upgrade().unwrap();
+        let lost = self.leader_lost.load(Ordering::Relaxed);
+        Box::pin(async move {
+            match lost {
+                true => Err(ApiError::new(ErrorCode::NotLeader, "no leader")),
+                // Over the wire, as the cluster port takes it.
+                false => {
+                    let query = SecretQuery::decode(query.encode_to_vec().as_slice()).unwrap();
+                    let answer = node.answer_secret(query).await.encode_to_vec();
+                    Ok(SecretAnswer::decode(answer.as_slice()).unwrap())
+                }
+            }
+        })
+    }
+}
+
+struct Shards {
+    _data: tempfile::TempDir,
+    link: Arc<Link>,
+    zero: Arc<Node>,
+    one: Arc<Node>,
+}
+
+impl Shards {
+    async fn start() -> Shards {
+        let data = tempfile::tempdir().unwrap();
+        let link = Arc::new(Link {
+            shards: AtomicU32::new(1),
+            ..Link::default()
+        });
+        let mut config = crate::NodeConfig {
+            group_commit_window: Some(Duration::ZERO),
+            cluster: Some(crate::Cluster {
+                link: link.clone(),
+                code: crate::shared_code(data.path(), 1).unwrap(),
+                permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            }),
+            ..Default::default()
+        };
+        // A set waits this long for the inventory: long, for a loaded machine.
+        config.secret_settings.fetch_timeout = Duration::from_secs(30);
+        let zero = crate::start_local(env(), data.path(), config.clone())
+            .await
+            .unwrap();
+        *lock(&link.shard_0) = Arc::downgrade(&zero);
+        config.shard = 1;
+        config.storage = None;
+        config.secret_settings.fetch_timeout = Duration::from_millis(300);
+        let one = crate::start_shard(env(), &data.path().join("shards/1"), config)
+            .await
+            .unwrap();
+        Shards {
+            _data: data,
+            link,
+            zero,
+            one,
+        }
+    }
+
+    async fn set(&self, name: &str, value: &str) -> u64 {
+        let authority = self.zero.local_operator_authority().unwrap();
+        let audit = system_audit(&self.zero.env, "test");
+        self.zero
+            .secret_set(name, value.into(), &audit, false, authority)
+            .await
+            .unwrap()
+            .unwrap()
+            .version
+    }
+
+    async fn delete(&self, name: &str) {
+        let authority = self.zero.local_operator_authority().unwrap();
+        let audit = system_audit(&self.zero.env, "test");
+        self.zero
+            .secret_delete(name, &audit, false, authority)
+            .await
+            .unwrap();
+    }
+
+    /// Copies shard 0's configuration to shard 1, as its member does.
+    async fn copy(&self) {
+        let records = self.zero.store().db().config_records().unwrap();
+        for (_, record) in records {
+            self.one.copy_config(record).await.unwrap();
+        }
+        assert_eq!(self.one.epoch(), self.zero.epoch());
+    }
+
+    /// The secret's value on shard 1 at its epoch, from the copy of the store
+    /// and then from shard 0's leader: they agree.
+    async fn both(&self, name: &str, version: Option<u64>) -> Result<Option<Vec<u8>>, ErrorCode> {
+        let mut answers = Vec::new();
+        for lost in [false, true] {
+            self.link.copy_lost.store(lost, Ordering::Relaxed);
+            answers.push(self.resolve(name, version).await);
+        }
+        self.link.copy_lost.store(false, Ordering::Relaxed);
+        assert_eq!(answers[0], answers[1], "{name} {version:?}");
+        answers.remove(0)
+    }
+
+    async fn resolve(
+        &self,
+        name: &str,
+        version: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, ErrorCode> {
+        let authority = self.one.local_operator_authority().unwrap();
+        let config = self.one.config_now();
+        self.one
+            .resolve_secret(name, version, &config, authority)
+            .await
+            .map(|s| s.map(|s| s.value))
+            .map_err(|e| e.code)
+    }
+
+    async fn both_scrub(&self, reference: &pb::SecretRef) -> Result<Vec<u8>, ErrorCode> {
+        let mut answers = Vec::new();
+        for lost in [false, true] {
+            self.link.copy_lost.store(lost, Ordering::Relaxed);
+            let found = self.one.scrub_secret(reference).await;
+            answers.push(found.map(|v| v.to_vec()).map_err(|e| e.code));
+        }
+        self.link.copy_lost.store(false, Ordering::Relaxed);
+        assert_eq!(answers[0], answers[1], "{reference:?}");
+        answers.remove(0)
+    }
+
+    async fn reference(&self, name: &str, version: u64) -> pb::SecretRef {
+        let rows = self.zero.secret_rows(Some(name)).await.unwrap();
+        let row = rows.into_iter().find(|r| r.version == version).unwrap();
+        pb::SecretRef {
+            name: name.into(),
+            version: version as u32,
+            version_hash: row.version_hash,
+            ..Default::default()
+        }
+    }
+}
+
+fn some(value: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
+    Ok(Some(value.into()))
+}
+
+/// #1069: shard 1 uses the version in force at its own epoch, whatever shard
+/// 0 has since; a recorded version stays usable and scrubbable.
+#[tokio::test]
+async fn a_shard_uses_the_version_of_its_epoch() {
+    let s = Shards::start().await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    assert_eq!(s.both("token", None).await, Ok(None));
+
+    assert_eq!(s.set("token", "first-value").await, 1);
+    assert_eq!(s.zero.epoch(), 1, "a set is a configuration epoch");
+    assert_eq!(s.both("token", None).await, Ok(None), "not copied yet");
+    s.copy().await;
+    let asked = s.link.asked.load(Ordering::Relaxed);
+    assert_eq!(s.resolve("token", None).await, some("first-value"));
+    assert_eq!(
+        s.link.asked.load(Ordering::Relaxed),
+        asked,
+        "shard 0 was asked"
+    );
+    assert_eq!(s.both("token", None).await, some("first-value"));
+
+    assert_eq!(s.set("token", "second-value").await, 2);
+    assert_eq!(s.both("token", None).await, some("first-value"));
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("second-value"));
+    assert_eq!(s.both("token", Some(1)).await, some("first-value"));
+
+    let first = s.reference("token", 1).await;
+    assert_eq!(s.both_scrub(&first).await, Ok(b"first-value".to_vec()));
+    let wrong = pb::SecretRef {
+        version_hash: vec![1; 16],
+        ..first.clone()
+    };
+    assert_eq!(s.both_scrub(&wrong).await, Err(ErrorCode::StorageCorrupt));
+
+    // A deleted value is not used or revealed again, only scrubbed.
+    s.delete("token").await;
+    assert_eq!(
+        s.both("token", None).await,
+        Err(ErrorCode::SecretVersionGone),
+        "the version in force at shard 1's epoch"
+    );
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, Ok(None));
+    assert_eq!(
+        s.both("token", Some(2)).await,
+        Err(ErrorCode::SecretVersionGone)
+    );
+    assert_eq!(s.both_scrub(&first).await, Ok(b"first-value".to_vec()));
+
+    assert_eq!(s.set("token", "third-value").await, 4);
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("third-value"));
+}
+
+/// Without the copy and without shard 0's leader, a secret is unavailable
+/// within the fetch timeout: never missing, never another value.
+#[tokio::test]
+async fn a_secret_out_of_reach_is_unavailable() {
+    let s = Shards::start().await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    s.set("token", "first-value").await;
+    s.copy().await;
+    s.link.leader_lost.store(true, Ordering::Relaxed);
+    assert_eq!(s.resolve("token", None).await, some("first-value"));
+    s.link.copy_lost.store(true, Ordering::Relaxed);
+    let unavailable = ErrorCode::SecretUnavailable;
+    assert_eq!(s.resolve("token", None).await, Err(unavailable));
+    assert_eq!(s.resolve("token", Some(1)).await, Err(unavailable));
+    let first = s.reference("token", 1).await;
+    let scrub = s.one.scrub_secret(&first).await;
+    assert_eq!(scrub.unwrap_err().code, unavailable);
+}
+
+/// A version from before the node became a cluster of several shards is no
+/// epoch: shard 1 asks shard 0's leader for it.
+#[tokio::test]
+async fn a_version_from_before_the_shards_is_shard_0s_to_give() {
+    let s = Shards::start().await;
+    assert_eq!(s.set("old", "old-value").await, 1);
+    assert_eq!(s.zero.epoch(), 0);
+    s.link.shards.store(2, Ordering::Relaxed);
+    assert_eq!(s.both("old", None).await, some("old-value"));
+    assert_eq!(s.both("old", Some(1)).await, some("old-value"));
+    let old = s.reference("old", 1).await;
+    assert_eq!(s.both_scrub(&old).await, Ok(b"old-value".to_vec()));
+    s.set("old", "new-value").await;
+    assert_eq!(s.both("old", None).await, some("old-value"));
+    s.copy().await;
+    assert_eq!(s.both("old", None).await, some("new-value"));
+}
+
+/// A set that stopped before its version became active is finished at the
+/// next start of shard 0's node, as an epoch too.
+#[tokio::test]
+async fn a_set_finished_at_start_is_an_epoch() {
+    let s = Shards::start().await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    s.set("token", "first-value").await;
+    // What a set leaves when it stops between its value and its record.
+    let file = s.zero.secrets().unwrap().clone();
+    let hash = file.version_hash("token", 2, b"second-value").unwrap();
+    let audit = system_audit(&s.zero.env, "test");
+    let row = s
+        .zero
+        .secret_record(&Scope::file("token", 0), 2, "2".into(), hash, false, audit);
+    s.zero.commit(Record::SecretVersion(row)).await.unwrap();
+    file.set_at("token", 2, b"second-value", [9; 24], 1, "test", "test")
+        .unwrap();
+    let authority = s.zero.local_operator_authority().unwrap();
+    s.zero
+        .initialize_secret_versions(false, authority)
+        .await
+        .unwrap();
+    assert_eq!(s.zero.epoch(), 2);
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("second-value"));
+}
+
+/// A delete that failed half-way and was made again is finished at the next
+/// start behind the newer one: it is not in force, so it is no epoch, and the
+/// other shards, which have the newer one, are not sent it.
+#[tokio::test]
+async fn an_older_version_finished_at_start_is_no_epoch() {
+    let s = Shards::start().await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    s.set("token", "first-value").await;
+    // What the delete that failed leaves: the next one takes version 3.
+    let audit = system_audit(&s.zero.env, "test");
+    let row = s.zero.secret_record(
+        &Scope::file("token", 0),
+        2,
+        "1".into(),
+        Vec::new(),
+        true,
+        audit,
+    );
+    s.zero.commit(Record::SecretVersion(row)).await.unwrap();
+    s.delete("token").await;
+    assert_eq!(s.set("token", "second-value").await, 4);
+    s.copy().await;
+    let authority = s.zero.local_operator_authority().unwrap();
+    s.zero
+        .initialize_secret_versions(false, authority)
+        .await
+        .unwrap();
+    let rows = s.zero.secret_rows(Some("token")).await.unwrap();
+    assert!(rows.iter().any(|row| row.version == 2 && active(row)));
+    assert_eq!(s.zero.epoch(), 3);
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("second-value"));
+    s.set("token", "third-value").await;
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("third-value"));
+}

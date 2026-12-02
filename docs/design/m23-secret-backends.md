@@ -490,7 +490,9 @@ message SecretVersion {
 
 As built, `version` is a `uint64`, and the record also carries `ref`,
 `binding`, `link_generation`, `canonical_ref`, a `phase` (reserved, active,
-failed, or the format fence) and `hash_revision`.
+failed, or the format fence), `hash_revision` and, on an active built-in
+version of a cluster of several shards, the configuration `epoch` it is
+(ADR 0178).
 
 - **The hash** is the built-in one: `version_hash = BLAKE3_keyed(k,
   name ‖ 0 ‖ version_le ‖ 0 ‖ value)[..16]`, with k derived from the master

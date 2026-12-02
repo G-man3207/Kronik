@@ -1038,6 +1038,8 @@ fn delivered_kind(kind: u8) -> bool {
                 | k::POLICY
                 | k::FOREIGN_ACTOR
                 | k::SIMULATOR_CONFIG
+                | k::SECRET_VERSION
+                | k::SECRET_LINK
         )
 }
 

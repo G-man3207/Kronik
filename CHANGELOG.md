@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): secrets with more than one shard (#1069, ADR 0178).**
+  Actors on every shard reveal, sign and send with secrets, and scrub them.
+  `kronik secret set` and `secret delete` are configuration epochs there,
+  as `secret link` is: the record (`SecretVersion.epoch`, new) is copied to
+  every shard, and the request answers once the epoch's barrier has
+  committed. A turn uses the built-in version in force at its epoch, read
+  from its member's copy of `keys/secrets.db` and checked against the
+  record's hash; versions of external backends, and what the copy lacks,
+  are asked of the leader of shard 0. Upgrade every member before the first
+  secret is set. Before, a cluster of more than one shard refused secrets
+  with `NOT_IMPLEMENTED`.
 - **`kronik secret restore` repairs a node that lacks a secret version's
   value (#980, ADR 0177).** A node restored from a snapshot older than a
   built-in secret version, or whose `keys/secrets.db` lost the version's

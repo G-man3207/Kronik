@@ -1169,6 +1169,7 @@ struct Link {
     running: Arc<Running>,
     pacer: Arc<Pacer>,
     data: PathBuf,
+    prerequisites: Arc<Prerequisites>,
 }
 
 impl kronik_sched::ClusterLink for Link {
@@ -1244,6 +1245,59 @@ impl kronik_sched::ClusterLink for Link {
                 _ => Err(ApiError::new(
                     ErrorCode::Internal,
                     String::from_utf8_lossy(&reply).into_owned(),
+                )),
+            }
+        })
+    }
+
+    fn secrets(
+        &self,
+    ) -> BoxFuture<'static, Result<Arc<kronik_privacy::SecretStore>, kronik_core::error::ApiError>>
+    {
+        use kronik_core::error::{ApiError, ErrorCode};
+        let own = self.running.node(0).and_then(|n| n.secrets().cloned());
+        let p = self.prerequisites.clone();
+        Box::pin(async move {
+            if let Some(store) = own {
+                return Ok(store);
+            }
+            let unavailable = |e| ApiError::new(ErrorCode::Unavailable, e);
+            p.master().await.map_err(unavailable)?;
+            let env = p.env.clone();
+            env.blocking("secret-copy", move || p.secret_copy())
+                .await
+                .unwrap_or_else(|| Err("the worker stopped".into()))
+                .map(Arc::new)
+                .map_err(unavailable)
+        })
+    }
+
+    fn secret(
+        &self,
+        query: kronik_sched::secrets::SecretQuery,
+    ) -> BoxFuture<'static, Result<kronik_sched::secrets::SecretAnswer, kronik_core::error::ApiError>>
+    {
+        use kronik_core::error::{ApiError, ErrorCode};
+        use prost::Message as _;
+        if let Some(node) = self.running.node(0) {
+            return Box::pin(async move { Ok(node.answer_secret(query).await) });
+        }
+        let leader = self.member.leader().filter(|m| m.node != self.member.id);
+        let (member, tls) = (self.member.clone(), self.links.client_config());
+        Box::pin(async move {
+            let leader = leader
+                .ok_or_else(|| ApiError::new(ErrorCode::NotLeader, "shard 0 has no leader now"))?;
+            let body = Bytes::from(query.encode_to_vec());
+            let wait = Some(REQUEST_TIMEOUT);
+            let (status, reply) = call_leader(&member, tls, 0, &leader, "/secret", body, wait)
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
+            match status {
+                200 => kronik_sched::secrets::SecretAnswer::decode(reply)
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string())),
+                _ => Err(ApiError::new(
+                    ErrorCode::NotLeader,
+                    format!("member {} answered {status}", leader.address),
                 )),
             }
         })
@@ -1677,6 +1731,7 @@ impl Handler for MemberHandler {
                 (p, Some(_)) if p.starts_with("/code/") => serve_code(&code, &p[6..]),
                 ("/keystore", Some(_)) => export_keystore(node.as_deref()),
                 ("/secrets", Some(_)) => export_secrets(node.as_deref(), &data),
+                ("/secret", Some(_)) => answer_secret(&running, body).await,
                 ("/tokens", Some(_)) => export_tokens(&data),
                 (p, Some(_)) if p.starts_with("/blob/") => blobs::serve(&data, &p[6..], &body),
                 (p, Some(from)) if p.starts_with("/run/") => {
@@ -2161,6 +2216,18 @@ fn export_secrets(node: Option<&kronik_sched::Node>, data: &Path) -> anyhow::Res
     Ok((200, Bytes::from(std::fs::read(staged.database_path())?)))
 }
 
+/// `/secret`: a secret that the node of another shard needs and its member's
+/// copy of the store does not give it (ADR 0178).
+async fn answer_secret(running: &Running, body: Bytes) -> anyhow::Result<(u16, Bytes)> {
+    use prost::Message as _;
+    let Some(node) = running.node(0) else {
+        return Ok((503, Bytes::from_static(b"not the leader of shard 0")));
+    };
+    let query = kronik_sched::secrets::SecretQuery::decode(body).context("secret query")?;
+    let answer = node.answer_secret(query).await;
+    Ok((200, Bytes::from(answer.encode_to_vec())))
+}
+
 /// `/tokens`: a consistent copy of the API token store (`keys/tokens.db`:
 /// names, scopes and hashes, never a token). Empty when there is none.
 fn export_tokens(data: &Path) -> anyhow::Result<(u16, Bytes)> {
@@ -2177,7 +2244,8 @@ fn export_tokens(data: &Path) -> anyhow::Result<(u16, Bytes)> {
 }
 
 /// Replaces this follower's `keys/<name>` (an SQLite database) with the
-/// leader's copy. No node runs here, so nothing holds the database open.
+/// leader's copy. Shard 0's node does not run here, and the nodes of other
+/// shards read the secret store under the lock that its caller holds.
 fn install_db(data: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     let keys = data.join("keys");
@@ -2258,9 +2326,43 @@ struct Prerequisites {
     /// The erasures this follower wrote, by subject, through their key
     /// versions: a later reference to an erased blob is not fetched (I7).
     erased: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    /// Held while this follower's copy of the secret store is replaced or
+    /// opened.
+    secrets: std::sync::Mutex<()>,
 }
 
 impl Prerequisites {
+    async fn master(&self) -> Result<&kronik_privacy::MasterKey, String> {
+        self.master
+            .get_or_try_init(|| async {
+                kronik_privacy::key_source::KeySource::load_master(
+                    &self.env,
+                    self.keys.clone(),
+                    &self.data,
+                )
+                .await
+                .map_err(|e| format!("the master key: {e}"))
+            })
+            .await
+    }
+
+    /// Opens this follower's copy of the secret store, once
+    /// [`Prerequisites::master`] has the key.
+    // ponytail: opened for each use; keep it open between installs if a
+    // profile shows it.
+    fn secret_copy(&self) -> Result<kronik_privacy::SecretStore, String> {
+        let master = self.master.get().ok_or("no master key")?;
+        let _held = locked(&self.secrets);
+        let path = self.data.join("keys").join("secrets.db");
+        rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(kronik_privacy::PrivacyError::from)
+        .and_then(|conn| kronik_privacy::SecretStore::open_readonly(conn, master))
+        .map_err(|e| format!("the copy of the secret store: {e}"))
+    }
+
     /// Brings the keystore up to the revision the sender's appends
     /// announced, from the sender.
     async fn keystore(&self, from: NodeId) -> Result<(), String> {
@@ -2287,18 +2389,7 @@ impl Prerequisites {
             return Err(format!("keystore: the leader answered {status}"));
         }
         let revision = u64::from_le_bytes(body[..8].try_into().map_err(|_| "keystore")?);
-        let master = self
-            .master
-            .get_or_try_init(|| async {
-                kronik_privacy::key_source::KeySource::load_master(
-                    &self.env,
-                    self.keys.clone(),
-                    &self.data,
-                )
-                .await
-                .map_err(|e| format!("the master key: {e}"))
-            })
-            .await?;
+        let master = self.master().await?;
         {
             let owner = locked(&self.ownership);
             let owner = owner.as_ref().ok_or("the node owns the data directory")?;
@@ -2444,6 +2535,7 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
                         .map_err(|e| e.to_string())?;
                 match status {
                     200 => {
+                        let _held = locked(&p.secrets);
                         install_db(&p.data, "secrets.db", &bytes)
                             .map_err(|e| format!("installing the secret store: {e:#}"))?;
                         tracing::info!(bytes = bytes.len(), "secret store synced from the leader");
@@ -2546,7 +2638,9 @@ impl Cluster {
             env: env.clone(),
             keys: config.keys.clone(),
             erased: std::sync::Mutex::default(),
+            secrets: std::sync::Mutex::default(),
         });
+        let opened = prerequisites.clone();
         let (segment_bytes, segment_age) = (
             config.log.segment_max_mb * 1024 * 1024,
             Duration::from_secs(config.log.segment_max_age_s),
@@ -2599,6 +2693,7 @@ impl Cluster {
             running: running.clone(),
             pacer,
             data: data.clone(),
+            prerequisites: opened,
         });
         let ctx = Arc::new(Ctx {
             env: env.clone(),
@@ -2840,6 +2935,8 @@ impl Ctx {
             cfg.replication = Some(replication);
             cfg.cluster = Some(self.handle.clone());
             cfg.storage = None;
+            // Shard 0's node reaches the secret backends (ADR 0178).
+            cfg.secret_settings.backends.clear();
             cfg.foreign = kronik_effects::foreign::ForeignSlot::default();
             let started = kronik_sched::start_shard(env, &shard_dir(&self.data, s), cfg).await;
             let node = match started {

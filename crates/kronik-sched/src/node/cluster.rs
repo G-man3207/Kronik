@@ -37,6 +37,14 @@ pub trait ClusterLink: Send + Sync + 'static {
     /// Waits until a send under `rate` for `key` (grant and target) may go
     /// out, paced for the whole cluster by the leader of shard 0.
     fn pace(&self, key: String, rate: kronik_effects::config::Rate) -> BoxFuture<'static, ()>;
+    /// The member's copy of shard 0's secret store: shard 0's own where
+    /// shard 0's node runs.
+    fn secrets(&self) -> BoxFuture<'static, Result<Arc<SecretStore>, ApiError>>;
+    /// Asks the node that leads shard 0 for a secret.
+    fn secret(
+        &self,
+        query: crate::secrets::SecretQuery,
+    ) -> BoxFuture<'static, Result<crate::secrets::SecretAnswer, ApiError>>;
 }
 
 /// [`NodeConfig::cluster`]: the member's link, and the code store and turn
@@ -125,7 +133,7 @@ impl RemoteDone {
 
 /// Whether a failure is worth another try: the shard's leader moves, starts
 /// or is out of reach.
-fn transient(e: &ApiError) -> bool {
+pub(crate) fn transient(e: &ApiError) -> bool {
     matches!(
         e.code,
         ErrorCode::Unavailable | ErrorCode::NotLeader | ErrorCode::Internal
@@ -164,6 +172,8 @@ pub fn copied_epoch(record: &Record) -> Option<u64> {
         Record::Policy(p) => Some(p.epoch),
         Record::ForeignActor(f) => Some(f.epoch),
         Record::SimulatorConfig(c) => Some(c.epoch),
+        Record::SecretLink(l) => Some(l.epoch),
+        Record::SecretVersion(v) if v.epoch > 0 => Some(v.epoch),
         _ => None,
     }
 }
@@ -179,8 +189,8 @@ impl Node {
     }
 
     /// NOT_IMPLEMENTED for what a cluster of more than one shard cannot do
-    /// yet: shards above 0 have no key or secret store of their own, and
-    /// replay is shard 0's (docs/design/m16-cluster.md §9).
+    /// yet: shards above 0 have no key store of their own, and replay is
+    /// shard 0's (docs/design/m16-cluster.md §9).
     pub(crate) fn sharded_refusal(&self, record: &Record) -> Result<(), ApiError> {
         if self.sharded().is_none() {
             return Ok(());
@@ -188,9 +198,6 @@ impl Node {
         let what = match record {
             Record::PrivacyMode(m) if m.mode == pb::PrivacyState::On as i32 => "privacy mode",
             Record::Erasure(_) => "erasure",
-            // The node's own format record (no name) still goes.
-            Record::SecretVersion(v) if !v.name.is_empty() => "a secret",
-            Record::SecretLink(_) => "a secret",
             Record::StateRebase(_) => "a promote that rebases state",
             _ => return Ok(()),
         };
@@ -267,6 +274,7 @@ impl Node {
                 .collect::<Result<Vec<_>, ApiError>>()?,
             _ => Vec::new(),
         };
+        self.prepare_secret_copy(&record).await?;
         let _gate = self.gate.switch().await;
         let lsn = self
             .commit_origin(record.clone(), OperationOrigin::Internal)

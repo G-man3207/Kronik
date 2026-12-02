@@ -1177,10 +1177,9 @@ acknowledged, and the member that leads a shard runs its turns. The
 leaderships spread over the members, and another member takes a shard over
 within a few seconds when its leader fails. Messages between actors of
 different shards arrive once, and a grant's `--rate` holds for the whole
-cluster. A cluster of more than one shard refuses secrets, privacy mode,
-erasure and state rebases (`NOT_IMPLEMENTED`); `--shards 1` keeps one
-replicated log with all of them, for durability and failover without more
-throughput.
+cluster. A cluster of more than one shard refuses privacy mode, erasure and
+state rebases (`NOT_IMPLEMENTED`); `--shards 1` keeps one replicated log
+with all of them, for durability and failover without more throughput.
 
 Each member needs:
 
@@ -1239,9 +1238,21 @@ source `actor-<s>` (`kronik events list --source actor-3`); without
 `--source`, a page is the first shard's, in order, with events at the
 cursor, so paging with the returned cursor reads them all, and `kronik
 events tail` follows every shard. A list fails with `NOT_LEADER` while a
-shard it needs has no leader. What a cluster does not
-do yet (snapshot install for a member that falls behind retention, the
-features refused above) is listed in the design's §9.
+shard it needs has no leader.
+
+Secrets work on every shard (ADR 0178). `kronik secret set`, `delete`,
+`link` and `unlink` are configuration of the whole cluster, like a grant:
+the command answers once every shard has the change, at most 10 s later
+while a shard has no leader. An actor on a shard above 0 gets a built-in
+secret from its member's copy of `keys/secrets.db`; a secret of an external
+backend it gets from the leader of shard 0, the only member that asks the
+backends, so `[secrets.backends]` and their credentials must be there on
+every member that can lead shard 0. While shard 0 has no leader, such an
+effect waits for `[secrets] fetch_timeout` and then answers
+`SECRET_UNAVAILABLE`. Upgrade every member before the first secret is set.
+
+What a cluster does not do yet (snapshot install for a member that falls
+behind retention, the features refused above) is listed in the design's §9.
 
 ### Members under the nonroot service
 

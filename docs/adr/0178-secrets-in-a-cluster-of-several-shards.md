@@ -1,0 +1,117 @@
+# 0178. Secrets in a cluster of several shards
+
+- **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling,
+  chiefly on the new field of `SecretVersion` (point 1) and on values asked
+  of shard 0's leader over the cluster port (point 4).
+- **Date:** 2026-12-02
+
+## Context
+
+A cluster of more than one shard refused secrets (ADR 0171, point 10). The
+nodes of the shards above 0 have no secret store, no records of the secrets
+and no clients of the secret backends. #1069 asked for them: the records are
+configuration of shard 0, copied by the configuration barrier as grants are;
+the values are the member's copy of shard 0's store (ADR 0170); and a turn
+reveals and scrubs with the secrets in force at its epoch.
+
+A `SecretLink` is already a configuration epoch. A `SecretVersion` is not:
+on one node a new version is in force as soon as its record commits, between
+two effects of the same turn. On several shards that is not enough, because
+two shards would use different versions for as long as the copy takes.
+
+## Decision
+
+1. **A built-in version is an epoch.** In a cluster of several shards, the
+   `ACTIVE` record of a `kronik secret set` or `secret delete` (and of one
+   that a start finishes after a crash, unless a newer version is active)
+   takes the next configuration epoch, under the deploy lock, as a link
+   does. `SecretVersion` gains `epoch` (field 14, 0 for none), set on these
+   records only. The request answers once the epoch's barrier has committed
+   (ADR 0171, point 6). On one node, and with `--shards 1`, nothing changes
+   and the field is 0.
+2. **Copies.** Shard 0's barrier copies `SecretLink` and `SecretVersion`
+   epochs to the other shards as it copies the rest. Before the first, the
+   copying shard writes the secret format's floor, and before an `ACTIVE`
+   record its reservation, so a shard's log obeys the rules of §5.1 of the
+   M23 design unchanged. The copies are not changes: a shard above 0 makes
+   no audit line of them. Versions of external backends, and built-in
+   versions from before the cluster had several shards, are not epochs and
+   stay on shard 0.
+3. **Built-in values.** A turn on a shard above 0 uses the version that its
+   epoch's configuration names, if the configuration has the name under the
+   built-in store. The value is read from the member's copy of shard 0's
+   store (`keys/secrets.db`; shard 0's own store on the member that leads
+   shard 0) and checked against the hash in the record. A deleted version is
+   no secret.
+4. **Everything else is asked of shard 0's leader** (`/secret` on the cluster
+   port, bound to that leader as every request to a shard's leader is): the
+   versions of external backends, which only shard 0's node fetches and
+   numbers (one allocator, M23 §5.1); versions that are not epochs; and a
+   built-in version that the member's copy does not have, since a copy may
+   be behind a majority. The leader answers a query for a turn's secret with
+   the newest built-in version whose epoch is not above the turn's; a name
+   unlinked and not used since has none under its new generation, and gives
+   its newest version, as on one node. A leader that moves is asked again
+   until `[secrets] fetch_timeout`, and then the effect fails as it does when
+   a backend does not answer (`SECRET_UNAVAILABLE`). `[secrets.backends]` is
+   shard 0's alone.
+5. **Scrubbing.** A turn scrubs with the values it revealed or sent, before
+   its record, its messages, its calls and its response leave the node, so a
+   message reaches the other shard scrubbed. A turn run again scrubs with
+   the versions its records name: the member's copy of the store, or shard
+   0's leader, as above. The API of shard 0 scrubs what it reads of another
+   shard, and its events, with shard 0's secrets, as before (ADR 0176).
+6. **Shard 0's own turns** still use the newest version, as a single node's
+   do, for the turns that are in progress when a version is written. No turn
+   starts there before the barrier either.
+
+## Alternatives
+
+- **A secret store per shard.** Each value would be sealed and stored once
+  per shard, `secret restore` and `secret delete` would have to reach them
+  all, and versions would have an allocator per shard.
+- **Every value asked of shard 0's leader.** Simpler, but each built-in
+  secret of each turn would cost a request to one member, and shard 0
+  without a leader would stop the turns of every shard. The copy is there
+  already.
+- **Every value from the member's copy.** The copy has no values of external
+  backends for use (ADR 0142 keeps them for scrubbing only), and it may lack
+  a version: a follower copies it before it writes the record, but the
+  version's value is needed on every member, not on a majority.
+- **External versions as epochs.** The refresher and a first use would each
+  stop new turns on every shard until a barrier, in order to pin a version
+  that the backend may have dropped by then.
+- **`epoch` on every `SecretVersion`.** A change of what the record means on
+  one node, where there is no barrier.
+
+## Consequences
+
+- `secret set` and `secret delete` wait for the barrier, at most 10 s while
+  a shard has no leader, as a grant does. The cluster's other configuration
+  changes wait for them.
+- The values that shard 0's leader answers cross the network inside the
+  cluster port's mutually authenticated TLS 1.3. Every member already holds
+  the master key and every sealed built-in value.
+- While shard 0 has no leader, turns on other shards that need an external
+  secret fail after `fetch_timeout`.
+- A delete removes the value before its epoch. A turn on a shard above 0 that
+  is in progress under the old epoch then gets `SECRET_UNAVAILABLE`, where a
+  turn on shard 0 gets `SECRET_NOT_FOUND`.
+- An external version can change between two effects of one turn, on any
+  shard, as on one node.
+- The log format stays v1 (an additive field, with a fixture). An older
+  version ignores the field and would miss the epoch, so every member of a
+  cluster of several shards is upgraded before its first secret is set. A
+  cluster that an unreleased build made from a node with linked secrets did
+  not copy their links, and has to be made again.
+- Verified by the unit tests of the store, the records and the shards
+  (`crates/kronik-sched/src/secrets/shard/tests.rs`); by the simulation
+  (`crates/kronik-sim/tests/shards.rs`: a built-in secret set and deleted and
+  an external one rotated under crashes, lost calls and leader changes; every
+  turn above shard 0 used the version in force at its epoch, and no shard's
+  log has a value); and on three members with 16 shards by
+  `scripts/cluster-secrets.py`: MACs of 48 actors on every shard through a
+  rotation, `kill -9` of the leader of shard 0, a `secret set` on the new
+  leader and a deletion, and no value in a file of any member. By hand on the
+  same members, the same actors with a secret linked to OpenBao: rotated,
+  through a failover, and with the backend stopped.
