@@ -794,3 +794,66 @@ async fn import_copies_a_fork_blob_into_main_as_it_is() {
         Err(BlobError::NotFound(_))
     ));
 }
+
+/// M16 (#1073): a whole blob file another cluster member sent is named in
+/// main's store as it is and leased; one main has already is claimed and the
+/// part deleted; without a part only an existing object is claimed; a file
+/// that is not the blob its reference names is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn adopt_names_a_received_file_as_it_is() {
+    let from_dir = tempfile::tempdir().unwrap();
+    let from = open(from_dir.path()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let keys = TestKeys::default();
+    let plain = put(&from, None, &content(31, 2 * FRAME_SIZE + 3), usize::MAX).await;
+    let sealed = put(
+        &from,
+        Some(keys.keys("user:5", 1, true)),
+        &content(32, 700),
+        usize::MAX,
+    )
+    .await;
+    let lease = store.leases().take("cluster");
+    assert!(
+        !store.adopt(None, &plain, &lease).await.unwrap(),
+        "none yet"
+    );
+    for meta in [&plain, &sealed] {
+        let sent = std::fs::read(object(from_dir.path(), meta)).unwrap();
+        let part = store.part_path();
+        std::fs::write(&part, &sent).unwrap();
+        assert!(store.adopt(Some(&part), meta, &lease).await.unwrap());
+        store
+            .ensure_durable(&Space::Main, &[meta.id])
+            .await
+            .unwrap();
+        assert!(!part.exists());
+        assert!(std::fs::read(object(dir.path(), meta)).unwrap() == sent);
+        assert!(store.leases().is_leased(&meta.id));
+        // Sent again: claimed, the part deleted.
+        let again = store.part_path();
+        std::fs::write(&again, &sent).unwrap();
+        assert!(store.adopt(Some(&again), meta, &lease).await.unwrap());
+        assert!(!again.exists());
+    }
+    let r = store.reader(&Space::Main, &sealed, &keys).await.unwrap();
+    assert_eq!(r.read_at(0, 700).await.unwrap(), content(32, 700)[..]);
+    let claim = store.leases().take("claim");
+    assert!(store.adopt(None, &plain, &claim).await.unwrap());
+    assert!(store.leases().is_leased(&plain.id));
+    // Another blob's file under this reference.
+    let other = put(&from, None, &content(33, 10), usize::MAX).await;
+    let part = store.part_path();
+    std::fs::write(
+        &part,
+        std::fs::read(object(from_dir.path(), &other)).unwrap(),
+    )
+    .unwrap();
+    let mut wrong = plain.clone();
+    wrong.id = kronik_blob::BlobId::parse(&format!("b3:{}", "0a".repeat(32))).unwrap();
+    assert!(matches!(
+        store.adopt(Some(&part), &wrong, &lease).await,
+        Err(BlobError::Corrupt { .. })
+    ));
+}

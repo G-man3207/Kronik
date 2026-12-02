@@ -670,8 +670,9 @@ pub(crate) fn finish(staged: StagedBlobs, allow_missing: bool) -> Result<BlobRes
 /// frame's CRC, a sealed one's authentication with the subject's key); and
 /// its identity: BLAKE3 of the content for `b3:`, and BLAKE3 keyed with the
 /// subject's `K_id` for `b3s:` when `keys` has it. `Err(None)` for a blob
-/// of an erased subject.
-pub(crate) fn check_file(
+/// of an erased subject. A cluster member checks the copies it fetches
+/// from another with it (M16).
+pub fn check_file(
     path: &Path,
     meta: &BlobMeta,
     keys: &dyn KeyAccess,

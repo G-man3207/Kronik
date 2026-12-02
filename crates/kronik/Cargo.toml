@@ -19,6 +19,8 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client"] }
 hyper-util = { workspace = true }
 kronik-api = { workspace = true, features = ["server"] }
+# Blob files a cluster member copies from another (M16, #1073).
+kronik-blob = { workspace = true }
 # The cluster's members and their transport (M16).
 kronik-cluster = { workspace = true, features = ["server"] }
 kronik-core = { workspace = true, features = ["real"] }

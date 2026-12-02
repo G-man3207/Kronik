@@ -47,6 +47,7 @@ message ClusterMeta {
     ClusterShards shards = 2;
     ClusterPinned pinned = 3;
     ClusterBarrier barrier = 4;
+    ClusterTokens tokens = 5;
   }
 }
 
@@ -72,6 +73,14 @@ message ClusterBarrier {
   // The configuration epoch: every shard's record of it is at its LSN in
   // `lsns`, and turns start under it from here on.
   uint64 epoch = 3;
+}
+
+// The leader of shard 0 changed its API token store (`keys/tokens.db`,
+// which is outside the log): a follower copies the leader's store before it
+// writes this entry, so a committed change is on a majority (#1073).
+message ClusterTokens {
+  // The store's revision after the change: its tokens plus its revocations.
+  uint64 revision = 1;
 }
 
 // Messages from this shard's actors that a leader of another shard has

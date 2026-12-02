@@ -994,6 +994,9 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         .bind_execution_before_any_issuer(&publication, configured_original.clone())
         .map_err(|error| anyhow::anyhow!(error.message))?;
     let tokens = Arc::new(tokens);
+    if let Some(cluster) = &cluster {
+        tokens.replicate_with(cluster.token_replication());
+    }
     // The same captured ACTIVE startup operation owns recovery and initial grants.
     let fleet = crate::fleet::open(
         node.clone(),

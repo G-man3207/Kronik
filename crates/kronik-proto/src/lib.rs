@@ -232,10 +232,11 @@ impl Record {
                 {
                     Ok(())
                 }
+                Some(pb::cluster_meta::Change::Tokens(t)) if t.revision != 0 => Ok(()),
                 _ => Err(invalid(
                     "ClusterMeta",
-                    "needs a member with a node id, a shard count, pinned actors or a barrier \
-                     with shard 0's LSN first",
+                    "needs a member with a node id, a shard count, pinned actors, a barrier \
+                     with shard 0's LSN first or a token store revision",
                 )),
             },
             Record::OutboxDelivered(o) => {

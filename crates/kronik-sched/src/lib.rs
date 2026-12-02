@@ -475,22 +475,7 @@ pub async fn start_local_locked(
     private_files(&keys, &["secrets.db", "keystore.db"])
         .map_err(|e| StartError::Log(kronik_log::LogError::Io(e)))?;
     // `<data>/blobs` (ADR 0117 §1), before `data` names the secret data.
-    let blobs = match &config.blobs {
-        None => None,
-        Some(b) => Some(
-            kronik_blob::BlobStore::open(
-                env.clone(),
-                data,
-                kronik_blob::StoreConfig {
-                    reserve: b.disk_reserve,
-                    lease_ttl: b.lease_ttl,
-                    ..kronik_blob::StoreConfig::default()
-                },
-            )
-            .await
-            .map_err(|e| StartError::Corrupt(format!("opening the blob store: {e}")))?,
-        ),
-    };
+    let blobs = open_blobs(&env, data, &config).await?;
     let data = kronik_privacy::SecretStore::owned_data(&ownership)
         .map_err(key_error)?
         .unwrap_or_else(|| secrets::SecretCacheData::new());
@@ -517,6 +502,29 @@ pub async fn start_local_locked(
     .await
 }
 
+/// `<data>/blobs` (ADR 0117 §1) when `config` has blobs.
+async fn open_blobs(
+    env: &Env,
+    data: &Path,
+    config: &NodeConfig,
+) -> Result<Option<Arc<kronik_blob::BlobStore>>, StartError> {
+    let Some(b) = &config.blobs else {
+        return Ok(None);
+    };
+    kronik_blob::BlobStore::open(
+        env.clone(),
+        data,
+        kronik_blob::StoreConfig {
+            reserve: b.disk_reserve,
+            lease_ttl: b.lease_ttl,
+            ..kronik_blob::StoreConfig::default()
+        },
+    )
+    .await
+    .map(Some)
+    .map_err(|e| StartError::Corrupt(format!("opening the blob store: {e}")))
+}
+
 /// A code store over `<data>/code` with an engine sized for `concurrency`
 /// turns: one per process, which a cluster member's nodes share.
 pub fn shared_code(data: &Path, concurrency: usize) -> Result<Arc<CodeStore>, StartError> {
@@ -532,8 +540,9 @@ pub fn shared_code(data: &Path, concurrency: usize) -> Result<Arc<CodeStore>, St
 /// The node of shard `config.shard` of a cluster member (M16), on the
 /// shard's data directory `data` (`<member data>/shards/<shard>`): its own
 /// log, `state.db` and actor databases, the member's code store
-/// (`config.cluster`), and no key or secret store, snapshots or blobs of its
-/// own (docs/design/m16-cluster.md §8).
+/// (`config.cluster`), its own blob store (`<shard>/blobs`, when `config`
+/// has blobs), and no key or secret store or snapshots of its own
+/// (docs/design/m16-cluster.md §8).
 pub async fn start_shard(
     env: Env,
     data: &Path,
@@ -564,6 +573,7 @@ pub async fn start_shard(
         log.group_commit_window = w;
     }
     log.replication = config.replication.clone();
+    let blobs = open_blobs(&env, data, &config).await?;
     Node::start(NodeParts {
         env,
         config,
@@ -574,7 +584,7 @@ pub async fn start_shard(
         sealer: None,
         key_source: None,
         ownership: None,
-        blobs: None,
+        blobs,
     })
     .await
 }

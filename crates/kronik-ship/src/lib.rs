@@ -35,7 +35,7 @@ mod credential_tests;
 #[cfg(test)]
 mod install_tests;
 
-pub use blobs::{BlobRestore, missing_blob_names, shipped_blob_names};
+pub use blobs::{BlobRestore, check_file, missing_blob_names, shipped_blob_names};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShipError {

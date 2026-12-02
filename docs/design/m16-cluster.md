@@ -16,7 +16,9 @@ long a request forwarded to a leader may wait) and
 [ADR 0173](../adr/0173-inputs-for-another-shard-wait-for-their-turns.md)
 (inputs for another shard wait for their turns) and
 [ADR 0174](../adr/0174-a-follower-fetches-beside-its-group.md) (a
-follower's fetch runs beside its group, while its leader is heard from).
+follower's fetch runs beside its group, while its leader is heard from) and
+[ADR 0175](../adr/0175-blobs-and-tokens-reach-a-majority.md) (blobs and API
+tokens reach a majority before their entries commit).
 
 How this design upholds the invariants it touches:
 
@@ -129,7 +131,15 @@ new leader needs to run it:
   I7); a follower installs the leader's backup as `kronik restore` does,
   which also carries erasures;
 - the secret store after a `SecretVersion` or `SecretLink`, whose values are
-  encrypted under the master key every member shares.
+  encrypted under the master key every member shares;
+- every blob the entries reference that its copy of the shard's store
+  lacks (`/blob/<name>`, the file as stored, checked as `kronik restore`
+  checks one); a blob the leader lacks too is left out, and reads as
+  `BLOB_MISSING` there as well. Before it writes an `Erasure`, the follower
+  deletes its copies of the subject's blobs (ADR 0175);
+- the API token store (`keys/tokens.db`) before any `ClusterMeta` entry of
+  shard 0. The leader writes `ClusterMeta{tokens}` after each change of the
+  store and answers the change once that entry has committed (ADR 0175).
 
 The append waits for its fetch beside the group's driver, which goes on
 ticking, voting and answering the leader's heartbeats, and the fetch lasts
@@ -171,8 +181,8 @@ cluster CA and carries its member id as the serial number; a peer is the
 member its certificate names, whatever its messages say. Only `POST /join`
 is served without a client certificate, and it needs a valid token. Raft
 messages travel in batches (`POST /raft`), one connection per pair of
-members. The other member paths are `/status`, `/code/<hash>`, `/keystore`
-and `/secrets` (§5).
+members. The other member paths are `/status`, `/code/<hash>`, `/keystore`,
+`/secrets`, `/tokens` and `/blob/<name>` (§5).
 
 ## 8. Shards
 
@@ -196,8 +206,9 @@ ADR 0171 records the decisions; this is how they run.
 3. **A node per led shard.** A supervisor per shard waits until the member
    leads it with its log caught up, attaches the node's writer to the group
    (as phase A does for shard 0) and starts a `kronik_sched::Node` on the
-   shard's directory (`start_shard`: no keystore, secret store, snapshots,
-   blobs or foreign actors). The nodes of a process share one Wasm engine,
+   shard's directory (`start_shard`: its own blob store,
+   `shards/<s>/blobs`, and no keystore, secret store, snapshots or foreign
+   actors). The nodes of a process share one Wasm engine,
    code store and set of turn permits. A node runs on a scoped environment
    (`kronik_cluster::scope`): when the member loses the shard, the group
    stops, the scope drops every task the node started, fails its later file
@@ -246,7 +257,11 @@ ADR 0171 records the decisions; this is how they run.
    `OutboxDelivered`, which removes the rows. A crash on either side, a
    lost answer or a leader change leaves the rows; they go again and are
    answered as delivered. Messages carry the sender's logical time, and the
-   receiver's turn does not go below it (I15).
+   receiver's turn does not go below it (I15). The blobs a message, a call
+   or a call's answer references are brought into the receiving node's
+   store before it runs the input or records the answer: from another store
+   of the member, or else from the member that sent it, leased until the
+   records that reference them commit (ADR 0175).
 7. **Calls between shards.** A `call` to an actor on another shard is an
    RPC to that shard's leader, which runs the callee's turn, or answers the
    recorded outcome of the call's message id. It waits for the callee's
@@ -268,10 +283,10 @@ ADR 0171 records the decisions; this is how they run.
   that joins, or comes back, after the leader's retention deleted segments
   it needs cannot catch up. Followers run no retention, and shards above 0
   run none at all (#1072).
-- Blobs and API tokens are each member's own: shard 0's node keeps blobs in
-  its member's `blobs/` and nothing copies them, the nodes of shards above
-  0 have no blob store, and `keys/tokens.db` is not replicated, so after a
-  failover the new leader lacks both (#1073).
+- A follower's copies of a subject's blobs written while privacy mode was
+  `off` stay plain after `kronik privacy reseal`, which reseals the
+  leader's store; `privacy reseal` on a new leader reseals them. The blobs
+  of shards above 0 are collected only once retention runs there (#1072).
 - With more than one shard, refused with `NOT_IMPLEMENTED`: secrets
   (#1069), privacy mode and erasure (#1070), and `rollback --by-replay`
   (#1071).
