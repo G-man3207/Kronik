@@ -26,7 +26,8 @@ use kronik_cluster::member::{Member, MemberConfig, Network};
 use kronik_cluster::raft::{NodeId, Role};
 use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT};
 use kronik_cluster::wire::WireMessage;
-use kronik_core::env::{BoxFuture, Env};
+use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
+use kronik_effects::foreign::{ForeignHost, ForeignSlot};
 use kronik_gateway::Gateway;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -791,6 +792,8 @@ struct Ctx {
     template: kronik_sched::NodeConfig,
     gateway: kronik_gateway::GatewayConfig,
     handle: kronik_sched::Cluster,
+    /// The way of the nodes of shards above 0 to the foreign actors.
+    foreign: Arc<dyn ForeignHost>,
     prerequisites: Arc<Prerequisites>,
     /// Per shard: held by who may change the shard's files besides its log,
     /// the node while this member leads the shard, else the copying of its
@@ -1214,7 +1217,9 @@ async fn call_shard_0(
     }
 }
 
-/// The member's side of its shard nodes (kronik_sched::ClusterLink).
+/// The member's side of its shard nodes (kronik_sched::ClusterLink), and
+/// their way to the foreign actors, which run on the member that leads
+/// shard 0 (ADR 0180).
 struct Link {
     member: Arc<Member>,
     links: Arc<Links>,
@@ -1432,6 +1437,186 @@ impl kronik_sched::ClusterLink for Link {
                 }
                 clock.sleep(Duration::from_millis(50)).await;
             }
+        })
+    }
+}
+
+/// `/foreign`: a call to a foreign actor, for the member that runs it.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ForeignCall {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    method: String,
+    #[prost(string, tag = "3")]
+    url: String,
+    #[prost(message, repeated, tag = "4")]
+    headers: Vec<WireHeader>,
+    #[prost(bytes = "bytes", tag = "5")]
+    body: Bytes,
+    #[prost(uint64, tag = "6")]
+    max_response_bytes: u64,
+    /// After which the caller has given up.
+    #[prost(uint64, tag = "7")]
+    timeout_ms: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ForeignAnswer {
+    #[prost(uint32, tag = "1")]
+    status: u32,
+    #[prost(message, repeated, tag = "2")]
+    headers: Vec<WireHeader>,
+    #[prost(bytes = "bytes", tag = "3")]
+    body: Bytes,
+    /// The error in place of a response: not sent, outcome unknown, or too
+    /// large a response.
+    #[prost(string, optional, tag = "4")]
+    connect: Option<String>,
+    #[prost(string, optional, tag = "5")]
+    io: Option<String>,
+    #[prost(bool, tag = "6")]
+    too_large: bool,
+}
+
+impl ForeignAnswer {
+    fn new(answered: Result<HttpResponse, NetError>) -> ForeignAnswer {
+        let mut answer = ForeignAnswer::default();
+        match answered {
+            Ok(r) => {
+                answer.status = u32::from(r.status);
+                answer.headers = wire_headers(r.headers);
+                answer.body = r.body;
+            }
+            Err(NetError::Connect(e)) => answer.connect = Some(e),
+            Err(NetError::Io(e)) => answer.io = Some(e),
+            Err(NetError::TooLarge) => answer.too_large = true,
+        }
+        answer
+    }
+
+    fn answered(self) -> Result<HttpResponse, NetError> {
+        if let Some(e) = self.connect {
+            return Err(NetError::Connect(e));
+        }
+        if let Some(e) = self.io {
+            return Err(NetError::Io(e));
+        }
+        if self.too_large {
+            return Err(NetError::TooLarge);
+        }
+        Ok(HttpResponse {
+            status: u16::try_from(self.status)
+                .map_err(|e| NetError::Io(format!("a response's status: {e}")))?,
+            headers: plain_headers(self.headers),
+            body: self.body,
+        })
+    }
+}
+
+fn wire_headers(headers: Vec<(String, String)>) -> Vec<WireHeader> {
+    headers
+        .into_iter()
+        .map(|(name, value)| WireHeader { name, value })
+        .collect()
+}
+
+fn plain_headers(headers: Vec<WireHeader>) -> Vec<(String, String)> {
+    headers.into_iter().map(|h| (h.name, h.value)).collect()
+}
+
+/// The foreign actors of the node of shard 0, as it reaches them.
+async fn foreign_http(
+    node: &kronik_sched::Node,
+    name: &str,
+    req: HttpRequest,
+) -> Result<HttpResponse, NetError> {
+    match node.foreign_host() {
+        Some(host) => host.http(name, req).await,
+        None => Err(kronik_effects::foreign::unavailable(
+            name,
+            "foreign actors are not available on the member that leads shard 0",
+        )),
+    }
+}
+
+/// `/foreign`: a call from an actor of another shard ([`Link`]).
+async fn serve_foreign(running: &Running, body: Bytes) -> anyhow::Result<(u16, Bytes)> {
+    use prost::Message as _;
+    let Some(node) = running.node(0) else {
+        return Ok((503, Bytes::from_static(b"not the leader of shard 0")));
+    };
+    let call = ForeignCall::decode(body).context("foreign call")?;
+    let req = HttpRequest {
+        method: call.method,
+        url: call.url,
+        headers: plain_headers(call.headers),
+        body: call.body,
+        max_response_bytes: call.max_response_bytes,
+    };
+    let timeout = Duration::from_millis(call.timeout_ms);
+    let answered = foreign_http(&node, &call.name, req);
+    let answered = match node.env().timeout(timeout, answered).await {
+        Ok(answered) => answered,
+        Err(_) => Err(NetError::Io("the caller has given up".into())),
+    };
+    let answer = ForeignAnswer::new(answered);
+    Ok((200, Bytes::from(answer.encode_to_vec())))
+}
+
+impl ForeignHost for Link {
+    /// Shard 0's node starts and stops them.
+    fn reconcile(
+        &self,
+        _declared: Vec<pb::ForeignActor>,
+        _secrets: Option<kronik_effects::foreign::SecretSource>,
+    ) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+
+    fn http(
+        &self,
+        name: &str,
+        req: HttpRequest,
+    ) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
+        self.http_within(name, req, REQUEST_TIMEOUT)
+    }
+
+    fn http_within(
+        &self,
+        name: &str,
+        req: HttpRequest,
+        timeout: Duration,
+    ) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
+        use prost::Message as _;
+        let name = name.to_owned();
+        if let Some(node) = self.running.node(0) {
+            return Box::pin(async move { foreign_http(&node, &name, req).await });
+        }
+        let (member, tls) = (self.member.clone(), self.links.client_config());
+        Box::pin(async move {
+            let call = ForeignCall {
+                name: name.clone(),
+                method: req.method,
+                url: req.url,
+                headers: wire_headers(req.headers),
+                body: req.body,
+                max_response_bytes: req.max_response_bytes,
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            };
+            let body = Bytes::from(call.encode_to_vec());
+            // The call's effect timeout, around this, bounds the wait.
+            let reply = call_shard_0(&member, tls, "/foreign", body, None)
+                .await
+                .map_err(|e| match e.code {
+                    kronik_core::error::ErrorCode::NotLeader => {
+                        kronik_effects::foreign::unavailable(&name, &e.message)
+                    }
+                    _ => NetError::Io(e.message),
+                })?;
+            ForeignAnswer::decode(reply)
+                .map_err(|e| NetError::Io(e.to_string()))?
+                .answered()
         })
     }
 }
@@ -1809,6 +1994,7 @@ impl Handler for MemberHandler {
                 ("/secrets", Some(_)) => export_secrets(node.as_deref(), &data),
                 ("/secret", Some(_)) => answer_secret(&running, body).await,
                 ("/connections", Some(_)) => answer_connections(&running, body).await,
+                ("/foreign", Some(_)) => serve_foreign(&running, body).await,
                 ("/tokens", Some(_)) => export_tokens(&data),
                 (p, Some(_)) if p.starts_with("/blob/") => blobs::serve(&data, &p[6..], &body),
                 (p, Some(_)) if p.starts_with("/snapshots/") => {
@@ -2836,6 +3022,7 @@ impl Cluster {
             data,
             template: template.clone(),
             gateway,
+            foreign: link.clone(),
             handle: kronik_sched::Cluster {
                 link,
                 code,
@@ -3084,7 +3271,8 @@ impl Ctx {
             }
             // Shard 0's node reaches the secret backends (ADR 0178).
             cfg.secret_settings.backends.clear();
-            cfg.foreign = kronik_effects::foreign::ForeignSlot::default();
+            // As the foreign actors, which its node runs.
+            cfg.foreign = ForeignSlot(Some(self.foreign.clone()));
             let started = kronik_sched::start_shard(env, &data, cfg).await;
             let node = match started {
                 Ok(node) => node,
@@ -3588,6 +3776,36 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// ADR 0180: what a foreign actor answered, and how a call failed, reach
+    /// another member as they are: a request that was not sent stays one
+    /// that can be sent again.
+    #[test]
+    fn a_foreign_answer_crosses_members_unchanged() {
+        use prost::Message as _;
+        let over = |answered| {
+            let wire = ForeignAnswer::new(answered).encode_to_vec();
+            ForeignAnswer::decode(wire.as_slice()).unwrap().answered()
+        };
+        let response = over(Ok(HttpResponse {
+            status: 404,
+            headers: vec![("a".into(), "1".into()), ("a".into(), "2".into())],
+            body: Bytes::from_static(b"\0none"),
+        }))
+        .unwrap();
+        assert_eq!(response.status, 404);
+        let values: Vec<_> = response.headers.iter().map(|h| h.1.as_str()).collect();
+        assert_eq!(values, ["1", "2"]);
+        assert_eq!(response.body.as_ref(), b"\0none");
+        for e in [
+            NetError::Connect(String::new()),
+            NetError::Io("reset".into()),
+            NetError::TooLarge,
+        ] {
+            let want = format!("{e:?}");
+            assert_eq!(format!("{:?}", over(Err(e)).unwrap_err()), want);
+        }
+    }
 
     /// #1073: the leader's token store, open and in use, copies whole to a
     /// follower, whose copy authenticates the token and knows the

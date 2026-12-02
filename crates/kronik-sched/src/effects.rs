@@ -1710,7 +1710,10 @@ impl TurnFx {
                             .env
                             .net
                             .http_authorized(wire, self.original_execution.clone()),
-                        (true, Some(host)) => host.http(&target.host, wire),
+                        (true, Some(host)) => {
+                            let timeout = self.spec.limits.effect_timeout;
+                            host.http_within(&target.host, wire, timeout)
+                        }
                         (true, None) => {
                             let e = kronik_effects::foreign::unavailable(
                                 &target.host,

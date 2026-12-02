@@ -12,12 +12,14 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
 use kronik_core::sync::lock;
 use kronik_effects::foreign::{Checkpoint, CopySpec, ForeignCopy};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{RwLock, RwLockWriteGuard};
 
 use crate::bridge::{Dialer, Pool};
 use crate::layout::private_dir;
@@ -208,17 +210,11 @@ impl Foreign {
         if let Some(c) = self.checkpoints(name).into_iter().find(|c| c.lsn == lsn) {
             return Ok(c);
         }
-        // No call is in flight (main is drained); from here main's calls to
-        // `name` wait for the checkpoint, and main's other turns run. Not
-        // waited for: only an earlier checkpoint still running (its snapshot
-        // request gone, H1) holds the gate now, and waiting would keep main
-        // drained for the rest of it (review M14 P1).
-        let Ok(_calls) = a.calls.try_write() else {
+        let Some(_calls) = close_gate(&a.calls, hold).await else {
             return Err(format!(
                 "an earlier checkpoint of {name} is still running: none at lsn {lsn}"
             ));
         };
-        drop(hold);
         // Measured with main running again (review M14 M1). The checkpoint
         // holds the data and the sandbox's memory, which its limit bounds
         // (review M14 M2).
@@ -646,9 +642,65 @@ impl ForeignCopy for Copy {
     }
 }
 
+/// Closes an actor's call gate and drops `hold`, which keeps main's turns
+/// drained: main has no call in flight, from here its calls wait for the
+/// checkpoint, and its other turns run. In a cluster, calls of other shards'
+/// actors can be in flight (ADR 0180): the gate closes behind them, which
+/// end with their callers' timeouts, with main's later calls behind it.
+/// `None`: an earlier checkpoint still holds it (its snapshot request gone,
+/// H1), and waiting would hold main's calls for that one too (review M14
+/// P1).
+async fn close_gate(
+    calls: &RwLock<()>,
+    hold: Box<dyn std::any::Any + Send>,
+) -> Option<RwLockWriteGuard<'_, ()>> {
+    if calls.try_read().is_err() {
+        return None;
+    }
+    let mut write = std::pin::pin!(calls.write());
+    // The first poll takes the gate, or a place in its queue.
+    let first = std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+    drop(hold);
+    match first {
+        Poll::Ready(gate) => Some(gate),
+        Poll::Pending => Some(write.await),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR 0180: a call of another shard's actor in flight delays the
+    /// checkpoint, not main's turns, whose calls wait behind the gate; a
+    /// second checkpoint does not wait.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // spawn
+    async fn the_gate_closes_behind_the_calls_in_flight() {
+        let calls = Arc::new(RwLock::new(()));
+        let call = calls.read().await;
+        let hold = Arc::new(());
+        let (gate, held) = (calls.clone(), hold.clone());
+        let checkpoint = tokio::spawn(async move {
+            let gate = close_gate(&gate, Box::new(held)).await;
+            assert!(gate.is_some());
+            std::future::pending::<()>().await;
+        });
+        while Arc::strong_count(&hold) > 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!checkpoint.is_finished());
+        assert!(calls.try_read().is_err(), "main's calls wait");
+        assert!(close_gate(&calls, Box::new(())).await.is_none());
+        drop(call);
+        while calls.try_write().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        assert!(close_gate(&calls, Box::new(())).await.is_none());
+        checkpoint.abort();
+        let _ = checkpoint.await;
+        assert!(close_gate(&calls, Box::new(())).await.is_some());
+    }
 
     /// As images are unpacked (oci.rs): a checkpoint's or a copy's data keeps
     /// modes and the sticky bit, never setuid or setgid.

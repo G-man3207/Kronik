@@ -1208,7 +1208,8 @@ impl Node {
     pub async fn checkpoint_foreign(
         &self,
     ) -> Vec<(String, Result<kronik_effects::foreign::Checkpoint, String>)> {
-        let Some(host) = self.foreign.clone() else {
+        // Those of a cluster run on the member of shard 0's node.
+        let Some(host) = self.foreign.clone().filter(|_| self.cfg.shard == 0) else {
             return Vec::new();
         };
         let names: Vec<String> = self
