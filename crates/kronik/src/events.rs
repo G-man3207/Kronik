@@ -246,5 +246,6 @@ fn expected_version(pin: &SecretVersion) -> pb::SecretVersion {
         phase: pb::secret_version::Phase::Active as i32,
         deleted: false,
         audit: None,
+        epoch: 0,
     }
 }

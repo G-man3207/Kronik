@@ -66,6 +66,7 @@ fn row(version: u64, generation: u64) -> pb::SecretVersion {
         canonical_ref: "token".into(),
         phase: Phase::Active as i32,
         hash_revision: revision(version),
+        epoch: 0,
     }
 }
 fn link(name: &str, generation: u64, reference: &str) -> pb::SecretLink {
