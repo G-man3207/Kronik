@@ -266,24 +266,25 @@ impl Roots for NodeRoots {
 }
 
 impl Node {
+    /// The data directory: the storage config's, or the blob store's on a
+    /// node that keeps no snapshots (a cluster's shard above 0, M16).
     fn blob_data_dir(&self) -> Result<PathBuf, ApiError> {
         self.storage_config()
             .map(|s| s.data_dir.clone())
+            .or_else(|| self.blobs.as_ref().map(|b| b.data_dir().to_path_buf()))
             .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "the node has no data directory"))
     }
 
     /// The floor of a pass now (M26 §6.2).
     pub fn blob_floor(&self) -> Result<Lsn, ApiError> {
-        let storage = self.storage_config().ok_or_else(|| {
-            ApiError::new(ErrorCode::Unavailable, "the node has no data directory")
-        })?;
-        let mut floor = self.log_first(storage)?;
+        let data = self.blob_data_dir()?;
+        let mut floor = crate::snapshots::log_first_in(&data, self.branch())?;
         // Tests and the simulator only: retention as if compaction had kept
         // the last `lag` records (a lag over the log changes nothing).
         if let Some(lag) = self.cfg.blobs.as_ref().and_then(|b| b.gc_floor_lag) {
             floor = floor.max(self.applied_lsn().saturating_add(1).saturating_sub(lag));
         }
-        for fork in forks(&storage.data_dir, self.branch()) {
+        for fork in forks(&data, self.branch()) {
             // A fork whose point cannot be read keeps every record the log
             // holds: the floor goes to the start.
             floor = floor.min(fork.fork_lsn.map_or(1, |lsn| lsn + 1));

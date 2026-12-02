@@ -409,6 +409,16 @@ pub fn sweep_partial(root: &Path) {
     }
 }
 
+/// The first LSN `branch`'s log in `data` holds (the first retained record).
+pub(crate) fn log_first_in(data: &Path, branch: &str) -> Result<Lsn, ApiError> {
+    let dir = data.join("branches").join(branch).join("log");
+    Ok(kronik_log::segment_starts(&dir)
+        .map_err(|e| io_err("log", e))?
+        .first()
+        .copied()
+        .unwrap_or(1))
+}
+
 fn io_err(what: &str, e: std::io::Error) -> ApiError {
     ApiError::new(ErrorCode::Internal, format!("{what}: {e}"))
 }
@@ -1044,16 +1054,7 @@ impl Node {
 
     /// The first LSN the branch's log holds (the first retained record).
     pub fn log_first(&self, storage: &StorageConfig) -> Result<Lsn, ApiError> {
-        let dir = storage
-            .data_dir
-            .join("branches")
-            .join(self.branch())
-            .join("log");
-        Ok(kronik_log::segment_starts(&dir)
-            .map_err(|e| io_err("log", e))?
-            .first()
-            .copied()
-            .unwrap_or(1))
+        log_first_in(&storage.data_dir, self.branch())
     }
 
     /// The retention plan for `all` (this branch's snapshots, oldest first)
