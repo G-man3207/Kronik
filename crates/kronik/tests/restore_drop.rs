@@ -14,6 +14,8 @@
 
 #[path = "support/bucket.rs"]
 mod bucket;
+#[path = "support/played_user.rs"]
+mod played_user;
 #[path = "support/s3_stub.rs"]
 mod s3_stub;
 
@@ -24,8 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// The uid and the gid of the `kronik` user that the tests add to their `/etc`.
-const OWNER: u32 = 64_999;
+use played_user::{OWNER, chown, mkdir, synthetic_etc};
 
 fn skip(why: &str) -> bool {
     assert!(
@@ -70,74 +71,6 @@ struct World {
     tmp: PathBuf,
     /// A directory of root's with a file in it, outside the service's tree.
     outside: PathBuf,
-}
-
-fn chown(path: &Path, uid: u32, gid: u32) {
-    std::os::unix::fs::chown(path, Some(uid), Some(gid)).unwrap();
-}
-
-fn mkdir(path: &Path, mode: u32) {
-    std::fs::create_dir_all(path).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-/// The CA bundles of the common distributions, relative to `/etc`: the TLS
-/// client loads the system's roots when it starts, and finds them at one of
-/// these.
-const CA_BUNDLES: [&str; 4] = [
-    "ssl/certs/ca-certificates.crt",
-    "pki/tls/certs/ca-bundle.crt",
-    "ssl/ca-bundle.pem",
-    "ssl/cert.pem",
-];
-
-/// Makes the `/etc` that the binary sees in its mount namespace: the identity
-/// files with the played `kronik` user and its ranges, `localhost`, a name
-/// service that reads only those files, and two public files of the host's,
-/// the dynamic loader's cache and the CA bundle. Root's and the played
-/// user's alone (0750): the binary reads it before and after the drop, and
-/// nobody else needs it.
-fn synthetic_etc(etc: &Path) {
-    mkdir(etc, 0o750);
-    chown(etc, 0, OWNER);
-    let write = |name: &str, bytes: &[u8]| {
-        let path = etc.join(name);
-        let parent = path.parent().unwrap();
-        if !parent.exists() {
-            mkdir(parent, 0o755);
-        }
-        std::fs::write(&path, bytes).unwrap();
-        chown(&path, 0, 0);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    };
-    write(
-        "passwd",
-        format!(
-            "root:x:0:0:root:/root:/usr/sbin/nologin\n\
-             kronik:x:{OWNER}:{OWNER}::/nonexistent:/usr/sbin/nologin\n"
-        )
-        .as_bytes(),
-    );
-    write(
-        "group",
-        format!("root:x:0:\nkronik:x:{OWNER}:\n").as_bytes(),
-    );
-    write("subuid", b"kronik:300000:65536\n");
-    write("subgid", b"kronik:300000:65536\n");
-    write("hosts", b"127.0.0.1 localhost\n::1 localhost\n");
-    write(
-        "nsswitch.conf",
-        b"passwd: files\ngroup: files\nhosts: files\n",
-    );
-    for name in ["ld.so.cache"].into_iter().chain(CA_BUNDLES) {
-        if let Ok(bytes) = std::fs::read(Path::new("/etc").join(name)) {
-            write(name, &bytes);
-        }
-    }
-    assert!(
-        CA_BUNDLES.iter().any(|bundle| etc.join(bundle).is_file()),
-        "no CA bundle found under /etc ({CA_BUNDLES:?})"
-    );
 }
 
 impl World {
