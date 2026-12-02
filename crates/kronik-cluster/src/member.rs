@@ -553,6 +553,9 @@ impl Member {
                     book.barrier = Some(b);
                 }
             }
+            // The token store is copied before the entry is written (the
+            // member's `before_write`); the book keeps nothing of it.
+            pb::cluster_meta::Change::Tokens(_) => {}
         }
         true
     }

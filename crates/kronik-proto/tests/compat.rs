@@ -1303,6 +1303,14 @@ fn cluster_records_v1() {
         }),
     );
     decoded(
+        "cluster-meta-tokens-v1",
+        &Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Tokens(pb::ClusterTokens {
+                revision: 3,
+            })),
+        }),
+    );
+    decoded(
         "outbox-delivered-v1",
         &Record::OutboxDelivered(pb::OutboxDelivered {
             shard: 2,
@@ -1314,6 +1322,15 @@ fn cluster_records_v1() {
         (51, pb::ClusterConfig::default().encode_to_vec()),
         (52, pb::ClusterMeta::default().encode_to_vec()),
         (53, pb::OutboxDelivered::default().encode_to_vec()),
+        (
+            52,
+            pb::ClusterMeta {
+                change: Some(pb::cluster_meta::Change::Tokens(
+                    pb::ClusterTokens::default(),
+                )),
+            }
+            .encode_to_vec(),
+        ),
     ] {
         assert!(
             Record::decode(kind, &bytes).is_err(),
