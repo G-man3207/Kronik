@@ -1436,7 +1436,7 @@ fn check_key_of_owned_directory(
 /// user: a key file inside it would be a path the service user controls
 /// (a link planted there would be read with the privilege of the service
 /// manager), and would not be root-only. The key stays outside.
-fn reject_key_in_data_directory(config: &Config) -> anyhow::Result<()> {
+pub(crate) fn reject_key_in_data_directory(config: &Config) -> anyhow::Result<()> {
     let data = &config.server.data_dir;
     let key = config.keys.key_path(data);
     let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
@@ -1477,7 +1477,7 @@ fn reject_key_in_data_directory(config: &Config) -> anyhow::Result<()> {
 /// does not exist yet is made by this installer, as root, in the nearest
 /// directory that does, and the key goes there, so that directory must be
 /// closed to the group and others whether or not it is sticky.
-fn reject_key_in_writable_place(config: &Config) -> anyhow::Result<()> {
+pub(crate) fn reject_key_in_writable_place(config: &Config) -> anyhow::Result<()> {
     use kronik_privacy::owned_tree::Dir;
     let key = std::path::absolute(config.keys.key_path(&config.server.data_dir))
         .context("resolving the master key path")?;

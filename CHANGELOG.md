@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): members under the nonroot service (#1078).** A member
+  can run `kronik serve --rootless` (M21). Before, the nonroot daemon
+  refused to run as a member, and `kronik cluster init` and `join`, run as
+  root, left the member's files root's in the service user's data
+  directory, where the daemon could not read them. They now give up root
+  for the directory's owner before they write in it, as `kronik restore`
+  does; `join` writes the cluster's master key as root, only at a path that
+  root alone controls. While a nonroot member follows shard 0, its gateway
+  forwards on the listener it bound at its start, its API socket answers
+  `NOT_LEADER` at once, and its API's and admin's TCP listeners close
+  connections at once: a root follower has none of them.
 - **Admin UI:** a proposal's sample turns take one row per category, with
   the turn ids on wrapping lines. Before, each of the up to 20 turn ids of
   a category had a line of its own, and the section, between the diff and

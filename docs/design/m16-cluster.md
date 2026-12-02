@@ -101,7 +101,11 @@ A follower runs no node. It replicates shard 0 and serves its gateway's
 address, which forwards each request to the leader's gateway and answers
 `NOT_LEADER` when no leader is known or the leader cannot be reached. The
 API socket and the API's listener are the leader's alone;
-`kronik cluster status` works on every member over the cluster port.
+`kronik cluster status` works on every member over the cluster port. A
+member under the nonroot service (M21) binds its listeners before it gives
+up its privileges: while it follows, it serves the gateway on that
+listener, answers the API socket's clients `NOT_LEADER`, and closes
+connections to the API's and the admin's TCP listeners (#1078).
 
 A request goes only to a leader this member has heard from within an
 election timeout, and a forward lasts only while it still hears from that
@@ -153,6 +157,9 @@ from its last snapshot as any start does.
   key (only a `[keys] source = "file"` master key can be sent). When a
   learner has caught up, the leader promotes it to voter, one at a time.
 - `kronik cluster status` prints what `GET /v1/cluster/status` answers.
+- Run as root over the nonroot service's data directory, `init` and `join`
+  give up root for its owner before they write in it; `join` writes the
+  master key, which is outside it, first.
 - `kronik cluster leave` (not built yet) will hand the member's leadership
   to another, remove it from the configuration and mark it removed.
 
@@ -274,7 +281,6 @@ ADR 0171 records the decisions; this is how they run.
   propose` replays shard 0's history only (#1076, M18).
 - Placement: every member holds every shard. A cluster of many members
   would place each shard on a few of them (M17).
-- Members under the nonroot daemon (M21) have not been tried (#1078).
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`) and the
   shards' nodes with their outboxes and barrier (`tests/shards.rs`)
   separately; the whole member runtime is tested on real machines.
