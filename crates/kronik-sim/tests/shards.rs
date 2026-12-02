@@ -17,6 +17,12 @@
 //! nodes of shards above 0 read the first's values from the member's copy of
 //! shard 0's store, which is out of reach now and then, or ask shard 0's node.
 //!
+//! Clients write values of a few subjects and send them to counters of every
+//! shard, while the operator turns privacy mode on and erases the subjects,
+//! now and then with a shard's crash right after (#1070). Shard 0's node has
+//! the keystore; the nodes of the others read their member's copy of it,
+//! which is as old as what the member last needed of shard 0.
+//!
 //! Invariants, per seed:
 //! - every acknowledged forward incremented its source once and its target
 //!   once: no message between shards lost or delivered twice;
@@ -26,7 +32,12 @@
 //!   no earlier than its sender;
 //! - a turn on a shard above 0 uses the version of the first secret in force
 //!   at its epoch, and a MAC is made with the value of the version its record
-//!   names; no shard's log holds a value.
+//!   names; no shard's log holds a value;
+//! - every shard's log has shard 0's privacy modes and erasures, in order;
+//!   behind the record that turned the mode on, every value of a subject is
+//!   sealed, with a key of shard 0's keystore; behind an erasure, none is
+//!   sealed with a key it erased (I7); and none with a newer key is in a log
+//!   before the erasure is. No shard's state has an erased value.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -41,6 +52,8 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, Lsn};
 use kronik_gateway::{Gateway, GatewayConfig, HttpRequest};
 use kronik_log::{LogConfig, LogReader};
+use kronik_privacy::keystore::{KeyLookup, Keystore};
+use kronik_privacy::sealer::{KeystoreSlot, Sealer, is_erased};
 use kronik_privacy::secret_backend::config::{Definition, Settings};
 use kronik_privacy::{MasterKey, SecretStore};
 use kronik_proto::Record;
@@ -48,7 +61,8 @@ use kronik_proto::log::v1 as pb;
 use kronik_runtime::{CodeStore, PoolSize, build_engine};
 use kronik_sched::secrets::{SecretAnswer, SecretCacheData, SecretQuery};
 use kronik_sched::{
-    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, NodeParts, RemoteDone, RemoteJob,
+    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, NodeParts, PrivacyAnswer,
+    PrivacyQuery, RemoteDone, RemoteJob,
 };
 use kronik_sim::bao::{self, SimBao, SimNet};
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
@@ -76,6 +90,11 @@ const SECRET: &str = "token";
 const LINKED: &str = "linked";
 const BAO_PATH: &str = "payments/linked";
 const TOKEN_FILE: &str = "/etc/kronik/credentials/bao.token";
+const SUBJECTS: [&str; 3] = ["user:1", "user:2", "user:3"];
+/// What a value of a subject begins with.
+const PERSONAL: &str = "personal-";
+/// The counters that `counter/p*` send a subject's value to.
+const NOTED: u64 = 4;
 
 fn log_dir() -> PathBuf {
     PathBuf::from("/shard/log")
@@ -141,6 +160,8 @@ fn turn(record: &Record) -> Option<(u64, String, u64, String)> {
 struct Seat {
     disk: Arc<Mutex<Disk>>,
     wall_offset: Arc<AtomicI64>,
+    /// The copy of shard 0's keystore of the member that leads the shard.
+    keystore: Arc<KeystoreSlot>,
     pid: Option<Pid>,
     node: Option<Arc<Node>>,
     gateway: Option<Arc<Gateway>>,
@@ -165,13 +186,15 @@ struct World {
     reports: Mutex<BTreeMap<u32, BTreeMap<u64, Lsn>>>,
     /// Acknowledged forwards: (source key, target key).
     acked: Mutex<Vec<(String, String)>>,
-    /// Shard 0's data directory, for its secret store.
+    /// Shard 0's data directory, for its secret store and its keystore.
     vault: tempfile::TempDir,
     bao: Arc<SimBao>,
     /// The values the operator gave the secrets, whatever became of them.
     values: Mutex<Vec<String>>,
     /// Answered HMACs with the secret: data and MAC.
     macs: Mutex<Vec<(String, String)>>,
+    /// The subjects' values that were written and answered.
+    noted: AtomicU64,
     breaches: Mutex<Vec<String>>,
     events: Mutex<Vec<String>>,
     quiet: AtomicBool,
@@ -179,8 +202,8 @@ struct World {
     done: AtomicBool,
 }
 
-/// The cluster port, from the shard nodes' side.
-struct Link(Arc<World>);
+/// The cluster port, from the side of the node of a shard.
+struct Link(Arc<World>, u32);
 
 impl ClusterLink for Link {
     fn shards(&self) -> u32 {
@@ -224,6 +247,33 @@ impl ClusterLink for Link {
         })
     }
 
+    fn privacy(
+        &self,
+        shard: u32,
+        query: PrivacyQuery,
+    ) -> BoxFuture<'static, Result<PrivacyAnswer, ApiError>> {
+        let (w, me) = (self.0.clone(), self.1);
+        Box::pin(async move {
+            let lost = || ApiError::new(ErrorCode::Unavailable, "the question was lost");
+            if w.rng.chance(LOSS) {
+                return Err(lost());
+            }
+            let limit = Some(Duration::from_secs(5));
+            let ask = w.on_shard(shard, limit, move |node| {
+                Box::pin(async move { node.answer_privacy(query).await })
+            });
+            match ask.await {
+                Some(answer) if !w.rng.chance(LOSS) => {
+                    if answer.lsn > 0 {
+                        w.sync_keystore(me);
+                    }
+                    Ok(answer)
+                }
+                _ => Err(lost()),
+            }
+        })
+    }
+
     /// No actor here has connections (`shard_connections.rs`).
     fn gateway(&self, _call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
         Box::pin(async { Err(ApiError::new(ErrorCode::NotLeader, "no gateway")) })
@@ -237,9 +287,10 @@ impl ClusterLink for Link {
     fn run(
         &self,
         shard: u32,
-        jobs: Vec<RemoteJob>,
+        mut jobs: Vec<RemoteJob>,
     ) -> BoxFuture<'static, Result<Vec<RemoteDone>, ApiError>> {
         let w = self.0.clone();
+        w.bring_keys(shard, &mut jobs);
         Box::pin(async move {
             let lost = || ApiError::new(ErrorCode::Unavailable, "the call was lost");
             w.handle
@@ -308,6 +359,56 @@ impl World {
         )
         .unwrap();
         SecretStore::open_readonly(conn, &Self::master()).unwrap()
+    }
+
+    /// The keystore of shard 0, as it has it on disk.
+    fn keystore(&self) -> Option<Keystore> {
+        let conn = rusqlite::Connection::open_with_flags(
+            self.vault.path().join("keys/keystore.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        Keystore::open_readonly(conn, &Self::master()).ok()
+    }
+
+    fn slot(&self, s: u32) -> Arc<KeystoreSlot> {
+        self.seats.lock().unwrap()[&s].keystore.clone()
+    }
+
+    /// The member that leads shard `s` has shard 0's log as it is now.
+    fn sync_keystore(&self, s: u32) {
+        if s == 0 {
+            return;
+        }
+        let keystore = self.keystore().unwrap();
+        // A leader announces no keystore that has had no key.
+        if keystore.revision().unwrap() == 0 {
+            return;
+        }
+        let backup = keystore.export_backup([1; 24]).unwrap();
+        let copy = Keystore::copy_of_backup(&Self::master(), &backup).unwrap();
+        self.slot(s).set(Arc::new(copy));
+    }
+
+    /// As the member that leads shard `s` waits for the keys of its input.
+    fn bring_keys(&self, s: u32, jobs: &mut [RemoteJob]) {
+        let copy = self.slot(s).get();
+        let mut missing = false;
+        for job in jobs {
+            kronik_proto::sealables::input_mut(job.input.as_mut(), &mut |v| {
+                if let (Some(subject), Some(pb::sealable::Value::Sealed(sealed))) =
+                    (&v.subject, &v.value)
+                {
+                    missing |= copy.as_ref().is_none_or(|copy| {
+                        let key = copy.key(subject, sealed.key_version).unwrap();
+                        matches!(key, KeyLookup::Missing)
+                    });
+                }
+            });
+        }
+        if missing {
+            self.sync_keystore(s);
+        }
     }
 
     fn pid(&self) -> Pid {
@@ -409,8 +510,9 @@ impl World {
                     Store::open(conn, SqlPool::new(Arc::new(MemOpener), usize::MAX)).unwrap();
                 let mut log = LogConfig::new(log_dir(), "main");
                 log.segment_max_bytes = 256 * 1024;
-                // The secret store is shard 0's, and survives its crashes.
-                let (secrets, ownership) = if s == 0 {
+                // The secret store and the keystore are shard 0's, and
+                // survive its crashes.
+                let (secrets, ownership, sealer, keystore) = if s == 0 {
                     let Ok(owner) = kronik_privacy::key_source::lock_data(w.vault.path()) else {
                         w.event("shard 0's data directory is still locked".into());
                         w.kill(s, false);
@@ -419,9 +521,21 @@ impl World {
                     let store =
                         SecretStore::open_owned(&owner, &World::master(), SecretCacheData::new())
                             .unwrap();
-                    (Some(store), Some(owner))
+                    let keystore = Keystore::open_owned(&owner, &World::master()).unwrap();
+                    let sealer = Sealer::new(keystore);
+                    (Some(store), Some(owner), sealer, Arc::default())
                 } else {
-                    (None, None)
+                    let link = Link(w.clone(), s);
+                    loop {
+                        let query = PrivacyQuery::keystore();
+                        let answer = link.privacy(0, query).await;
+                        if answer.and_then(PrivacyAnswer::result).is_ok() {
+                            break;
+                        }
+                        w.handle.sleep(Duration::from_millis(200)).await;
+                    }
+                    let slot = w.slot(s);
+                    (None, None, Sealer::shared(slot.clone()), slot)
                 };
                 let parts = NodeParts {
                     env: env.clone(),
@@ -432,9 +546,11 @@ impl World {
                         startup_decode_width: Some(4),
                         secret_settings: secret_settings(s),
                         cluster: Some(kronik_sched::Cluster {
-                            link: Arc::new(Link(w.clone())),
+                            link: Arc::new(Link(w.clone(), s)),
                             code: w.code.clone(),
                             permits: Arc::new(tokio::sync::Semaphore::new(4)),
+                            snapshots: Arc::new(tokio::sync::Semaphore::new(1)),
+                            keystore,
                         }),
                         ..NodeConfig::default()
                     },
@@ -442,7 +558,7 @@ impl World {
                     store,
                     code: w.code.clone(),
                     secrets,
-                    sealer: None,
+                    sealer: Some(Arc::new(sealer)),
                     key_source: None,
                     ownership,
                     blobs: None,
@@ -624,6 +740,103 @@ async fn secret_client(w: Arc<World>) {
     w.clients_done.fetch_add(1, Ordering::AcqRel);
 }
 
+/// A client with values of a few subjects: counters of every shard note
+/// them, and send one on to counters of every shard.
+async fn subject_client(w: Arc<World>) {
+    while w.barrier.load(Ordering::Acquire) == 0 {
+        w.handle.sleep(Duration::from_millis(50)).await;
+    }
+    let mut n = 0u64;
+    while !w.quiet.load(Ordering::Relaxed) {
+        n += 1;
+        let key = format!("p{}", w.rng.below(SOURCES));
+        let subject = SUBJECTS[w.rng.below(SUBJECTS.len() as u64) as usize];
+        let (name, body) = match w.rng.below(2) {
+            0 => ("note", format!("{PERSONAL}{n}")),
+            _ => ("fanout", NOTED.to_string()),
+        };
+        let msg = pb::Message {
+            name: name.into(),
+            content_type: "text/plain".into(),
+            body: Some(pb::Sealable::new_plain(
+                Some(subject.into()),
+                body.into_bytes(),
+            )),
+            ..Default::default()
+        };
+        let s = shard_of("counter", &key);
+        let sent = w.on_shard(s, Some(Duration::from_secs(20)), move |node| {
+            Box::pin(async move {
+                let to = ActorRef {
+                    kind: "counter".into(),
+                    key,
+                };
+                let owner = node.local_operator_authority()?;
+                node.send(to, msg, audit(), false, owner).await
+            })
+        });
+        if let Some(Ok(_)) = sent.await {
+            w.noted.fetch_add(1, Ordering::Relaxed);
+        }
+        w.handle
+            .sleep(
+                w.rng
+                    .duration(Duration::from_millis(5), Duration::from_millis(120)),
+            )
+            .await;
+    }
+    w.clients_done.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The operator turns privacy mode on, then erases a subject, and a shard
+/// may die before the others have copied it.
+async fn privacy_step(w: &Arc<World>, node: &Node) {
+    let Ok(authority) = node.local_operator_authority() else {
+        return;
+    };
+    let on = pb::PrivacyState::On;
+    if node.privacy_mode().0 != on {
+        let r = w
+            .on_shard(0, Some(Duration::from_secs(20)), move |n| {
+                Box::pin(async move {
+                    let set = n.set_privacy_mode(on, audit(), false, authority);
+                    set.await.map(|c| c.epoch)
+                })
+            })
+            .await;
+        w.event(format!("mode on: {:?}", r.map(|r| r.map_err(|e| e.code))));
+        return;
+    }
+    let subject = SUBJECTS[w.rng.below(SUBJECTS.len() as u64) as usize];
+    let (dies, after) = (w.rng.chance(0.6), w.rng.below(150));
+    if dies {
+        let (w, s) = (w.clone(), w.rng.below(u64::from(SHARDS)) as u32);
+        let handle = w.handle.clone();
+        handle.spawn(
+            OUTSIDE,
+            "crash",
+            Box::pin(async move {
+                w.handle.sleep(Duration::from_millis(after)).await;
+                if !w.quiet.load(Ordering::Relaxed) {
+                    w.kill(s, true);
+                }
+            }),
+        );
+    }
+    let r = w
+        .on_shard(0, Some(Duration::from_secs(20)), move |n| {
+            Box::pin(async move {
+                let erase = n.erase_subject(subject, audit(), false, authority);
+                erase.await.map(|d| (d.epoch, d.key_version))
+            })
+        })
+        .await;
+    w.event(format!(
+        "erase {subject} (a shard dies: {dies}): {:?}",
+        r.map(|r| r.map_err(|e| e.code))
+    ));
+}
+
 /// The operator: deploys the counter on shard 0, then changes its limits
 /// and the secret now and then: each a new configuration epoch.
 async fn operator(w: Arc<World>) {
@@ -690,6 +903,10 @@ async fn operator(w: Arc<World>) {
                 })
                 .await;
             w.event(format!("link: {:?}", r.map(|r| r.map_err(|e| e.code))));
+            continue;
+        }
+        if w.rng.chance(0.15) {
+            privacy_step(&w, &node).await;
             continue;
         }
         if w.rng.chance(0.1) {
@@ -765,15 +982,20 @@ async fn copier(w: Arc<World>) {
         }
         let barrier = w.barrier.load(Ordering::Acquire);
         for s in 0..SHARDS {
-            let configs: Vec<Record> = w.configs.lock().unwrap().values().cloned().collect();
+            let mut configs: Vec<Record> = w.configs.lock().unwrap().values().cloned().collect();
+            if let Some((_, node)) = w.node(s) {
+                configs.retain(|r| kronik_sched::copied_epoch(r).unwrap_or(0) > node.epoch());
+            }
+            // A member has the keys that a record of shard 0 needs first.
+            if s > 0 && !configs.is_empty() {
+                w.sync_keystore(s);
+            }
             let held = w
                 .on_shard(s, Some(Duration::from_secs(5)), move |node| {
                     Box::pin(async move {
                         if s > 0 {
                             for r in configs {
-                                if kronik_sched::copied_epoch(&r).unwrap_or(0) > node.epoch()
-                                    && node.copy_config(r).await.is_err()
-                                {
+                                if node.copy_config(r).await.is_err() {
                                     break;
                                 }
                             }
@@ -913,7 +1135,7 @@ async fn chaos(w: Arc<World>) {
             }
         }
     };
-    while w.clients_done.load(Ordering::Acquire) < CLIENTS + 1 {
+    while w.clients_done.load(Ordering::Acquire) < CLIENTS + 2 {
         restart(&w);
         w.handle.sleep(Duration::from_millis(100)).await;
     }
@@ -954,7 +1176,55 @@ async fn chaos(w: Arc<World>) {
         }
         w.handle.sleep(Duration::from_millis(200)).await;
     }
+    // Every shard holds shard 0's epoch, and what its erasures delete is
+    // gone from its state.
+    loop {
+        restart(&w);
+        let left = erased_rows(&w).await;
+        if left.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
+        if w.handle.now() > calm + Duration::from_secs(180) {
+            w.breach(format!("the erasures did not settle: {left:?}"));
+            break;
+        }
+        w.handle.sleep(Duration::from_millis(200)).await;
+    }
     w.done.store(true, Ordering::Relaxed);
+}
+
+/// The erased values in the shards' states; `None` while a shard has not
+/// copied shard 0's configuration.
+async fn erased_rows(w: &World) -> Option<Vec<String>> {
+    let (_, zero) = w.node(0)?;
+    let mut left = Vec::new();
+    for s in 0..SHARDS {
+        let (_, node) = w.node(s)?;
+        if node.epoch() != zero.epoch() || w.barrier.load(Ordering::Acquire) != zero.epoch() {
+            return None;
+        }
+        let db = node.store().db();
+        let erased = db.erasures().unwrap();
+        let keys = (0..SOURCES).map(|n| format!("p{n}"));
+        for key in keys.chain((0..NOTED).map(|n| format!("f{n}"))) {
+            let Some((value, _)) = db.kv_get_written("counter", &key, "last").unwrap() else {
+                continue;
+            };
+            let subject = value.subject.clone().unwrap_or_default();
+            let Some((_, through)) = erased.iter().find(|(s, _)| *s == subject) else {
+                continue;
+            };
+            let has = match &value.value {
+                Some(pb::sealable::Value::Sealed(_)) if is_erased(&value) => false,
+                Some(pb::sealable::Value::Sealed(v)) => v.key_version <= *through,
+                _ => true,
+            };
+            if has {
+                left.push(format!("shard {s}: {key} has a value of {subject}"));
+            }
+        }
+    }
+    Some(left)
 }
 
 fn code() -> Arc<CodeStore> {
@@ -1067,6 +1337,123 @@ fn check_secrets(
     (used, linked, scrubbed)
 }
 
+/// The privacy invariants over every shard's log. Returns how many erasures
+/// there were, and how many sealed values the shards above 0 have.
+fn check_privacy(
+    w: &World,
+    logs: &BTreeMap<u32, Vec<(Lsn, Record)>>,
+    breaches: &mut Vec<String>,
+) -> (usize, usize) {
+    let keystore = w.keystore().unwrap();
+    let modes = |log: &[(Lsn, Record)]| {
+        let mut out = Vec::new();
+        for (_, record) in log {
+            match record {
+                Record::PrivacyMode(m) => out.push((m.epoch, String::new(), 0)),
+                Record::Erasure(e) => out.push((e.epoch, e.subject.clone(), e.key_version)),
+                _ => {}
+            }
+        }
+        out
+    };
+    let want = modes(&logs[&0]);
+    let mut sealed = 0;
+    for (s, log) in logs {
+        if modes(log) != want {
+            breaches.push(format!(
+                "shard {s} has {:?}, shard 0 has {want:?}",
+                modes(log)
+            ));
+        }
+        let mut on = false;
+        let mut erased: Vec<(String, u32)> = Vec::new();
+        for (lsn, record) in log {
+            match record {
+                Record::PrivacyMode(m) => on = m.mode == pb::PrivacyState::On as i32,
+                Record::Erasure(e) => erased.push((e.subject.clone(), e.key_version)),
+                _ => {}
+            }
+            let at = format!("shard {s} lsn {lsn}");
+            let bytes = record.encode();
+            if on
+                && bytes
+                    .windows(PERSONAL.len())
+                    .any(|b| b == PERSONAL.as_bytes())
+            {
+                breaches.push(format!("{at} holds a subject's value"));
+            }
+            kronik_proto::sealables::record_mut(&mut record.clone(), &mut |v| {
+                let Some(subject) = v.subject.clone() else {
+                    return;
+                };
+                let known = erased.iter().filter(|(of, _)| *of == subject);
+                let version = match &v.value {
+                    Some(pb::sealable::Value::Sealed(_)) if is_erased(v) => return,
+                    Some(pb::sealable::Value::Sealed(v)) => v.key_version,
+                    _ if on => {
+                        return breaches.push(format!("{at}: a plain value of {subject}"));
+                    }
+                    _ => return,
+                };
+                sealed += usize::from(*s > 0);
+                if !on {
+                    breaches.push(format!("{at}: a sealed value of {subject} in off mode"));
+                }
+                if matches!(keystore.key(&subject, version).unwrap(), KeyLookup::Missing) {
+                    breaches.push(format!("{at}: {subject}'s key {version} is lost"));
+                }
+                if known.clone().any(|(_, through)| version <= *through) {
+                    breaches.push(format!("{at}: {subject}'s erased key {version}"));
+                }
+                // The erasures before this key was made.
+                let before = want
+                    .iter()
+                    .filter(|(_, of, v)| *of == subject && *v < version);
+                if known.filter(|(_, v)| *v < version).count() < before.count() {
+                    breaches.push(format!(
+                        "{at}: {subject}'s key {version}, before the erasure that it came after"
+                    ));
+                }
+            });
+        }
+    }
+    // A value that a counter sent on is under its subject's same key where it
+    // arrived, or the tombstone: an erasure in between made no new one of it.
+    let key = |m: Option<&pb::Message>| {
+        let body = m.and_then(|m| m.body.as_ref())?;
+        match &body.value {
+            Some(pb::sealable::Value::Sealed(v)) => {
+                Some((!is_erased(body)).then_some(v.key_version))
+            }
+            _ => None,
+        }
+    };
+    let turns = || {
+        logs.values().flatten().filter_map(|(_, r)| match r {
+            Record::TurnRecord(t) => Some(t),
+            _ => None,
+        })
+    };
+    let sent: BTreeMap<&str, Option<u32>> = turns()
+        .flat_map(|t| &t.messages)
+        .filter_map(|m| Some((m.message_id.as_str(), key(m.msg.as_ref())?)))
+        .collect();
+    for t in turns() {
+        if let Some(pb::input::Kind::Message(m)) = t.input.as_ref().and_then(|i| i.kind.as_ref())
+            && let Some(before) = sent.get(m.message_id.as_str())
+            && let Some(Some(after)) = key(m.msg.as_ref())
+            && *before != Some(after)
+        {
+            breaches.push(format!(
+                "message {} was sent under key {before:?} and taken under key {after}",
+                m.message_id
+            ));
+        }
+    }
+    let erasures = want.iter().filter(|(_, subject, _)| !subject.is_empty());
+    (erasures.count(), sealed)
+}
+
 fn run_seed(seed: u64) {
     let exec = Executor::new(seed);
     let handle = exec.handle();
@@ -1088,6 +1475,7 @@ fn run_seed(seed: u64) {
                         Seat {
                             disk: Arc::new(Mutex::new(Disk::default())),
                             wall_offset: Arc::new(AtomicI64::new(0)),
+                            keystore: Arc::default(),
                             pid: None,
                             node: None,
                             gateway: None,
@@ -1107,6 +1495,7 @@ fn run_seed(seed: u64) {
         bao: SimBao::new(clock, SimRng::new(seed, b"bao")),
         values: Mutex::new(Vec::new()),
         macs: Mutex::new(Vec::new()),
+        noted: AtomicU64::new(0),
         breaches: Mutex::new(Vec::new()),
         events: Mutex::new(Vec::new()),
         quiet: AtomicBool::new(false),
@@ -1125,6 +1514,7 @@ fn run_seed(seed: u64) {
         handle.spawn(OUTSIDE, "client", Box::pin(client(w.clone(), c)));
     }
     handle.spawn(OUTSIDE, "secrets", Box::pin(secret_client(w.clone())));
+    handle.spawn(OUTSIDE, "subjects", Box::pin(subject_client(w.clone())));
     handle.spawn(OUTSIDE, "operator", Box::pin(operator(w.clone())));
     handle.spawn(OUTSIDE, "copier", Box::pin(copier(w.clone())));
     handle.spawn(OUTSIDE, "watcher", Box::pin(watcher(w.clone())));
@@ -1202,6 +1592,7 @@ fn run_seed(seed: u64) {
         }
     }
     let (used, linked, scrubbed) = check_secrets(&w, &logs, &mut breaches);
+    let (erasures, sealed) = check_privacy(&w, &logs, &mut breaches);
     assert!(
         breaches.is_empty(),
         "seed {seed}: {breaches:#?}\n{}",
@@ -1210,6 +1601,12 @@ fn run_seed(seed: u64) {
     assert!(
         used > 0 && linked > 0 && scrubbed > 0,
         "seed {seed}: {used} and {linked} HMACs above shard 0, {scrubbed} scrubbed messages\n{}",
+        story()
+    );
+    let noted = w.noted.load(Ordering::Relaxed);
+    assert!(
+        erasures > 0 && sealed > 20 && noted > 20,
+        "seed {seed}: {erasures} erasures, {sealed} sealed values above shard 0, {noted} notes\n{}",
         story()
     );
     let acked = w.acked.lock().unwrap().len();
@@ -1222,7 +1619,7 @@ fn run_seed(seed: u64) {
     let deaths = story().matches("dies").count();
     println!(
         "seed {seed}: {acked} forwards, {used} and {linked} HMACs above shard 0, {scrubbed} scrubbed messages, \
-         barrier at epoch {barrier}, log entries {:?}, {deaths} deaths in the last events",
+         {erasures} erasures, {sealed} sealed values above shard 0 of {noted} notes, barrier at epoch {barrier}, log entries {:?}, {deaths} deaths in the last events",
         logs.values().map(Vec::len).collect::<Vec<_>>()
     );
 }

@@ -108,7 +108,14 @@ struct Inner {
     /// Whether a subject was erased since the turn began
     /// ([`TurnBlobs::guard_erasures`]).
     erased_since: std::sync::OnceLock<ErasedSince>,
+    /// Waits for a key that another shard grants ([`TurnBlobs::grant_keys`]).
+    grant_key: std::sync::OnceLock<GrantKey>,
 }
+
+/// Waits until this shard may use a key of the subject ([`Node::grant_key`]).
+///
+/// [`Node::grant_key`]: crate::Node::grant_key
+pub type GrantKey = Arc<dyn Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
 /// Whether a subject was erased since a turn began: what the turn holds of
 /// it predates the erasure (docs/design/m8-privacy.md §6.8).
@@ -169,6 +176,7 @@ impl TurnBlobs {
             holds,
             after_finish: std::sync::OnceLock::new(),
             erased_since: std::sync::OnceLock::new(),
+            grant_key: std::sync::OnceLock::new(),
         });
         // The lease lives as long as the host, renewed while the turn runs,
         // however long it waits (ADR 0120 §4); the loop ends with the host.
@@ -205,6 +213,11 @@ impl TurnBlobs {
         let _ = self.0.erased_since.set(check);
     }
 
+    /// On the node of a shard above 0, whose keys shard 0 grants (ADR 0181).
+    pub(crate) fn grant_keys(&self, grant: GrantKey) {
+        let _ = self.0.grant_key.set(grant);
+    }
+
     /// The secret values of a turn's effect state, for its blob host. It
     /// holds the turn's effects weakly: the gate holds the host, and a
     /// strong reference here would keep both, the turn's secrets and its
@@ -233,13 +246,13 @@ impl TurnBlobs {
         limit: u64,
     ) -> Result<pb::BlobRef, StreamError> {
         let inner = &self.0;
-        let keys = match subject {
-            None => None,
-            Some(subject) => Some(
-                inner
-                    .keys(subject)
-                    .map_err(|e| StreamError::Store(format!("{e:?}")))?,
-            ),
+        let keys_error = |e: BlobHostError| StreamError::Store(format!("{e:?}"));
+        let keys = loop {
+            let Some(subject) = subject else { break None };
+            match inner.keys(subject).map_err(keys_error)? {
+                Some(keys) => break Some(keys),
+                None => inner.granted(subject).await.map_err(keys_error)?,
+            }
         };
         let writer = inner
             .store
@@ -453,8 +466,9 @@ fn scrub_error(error: ScrubError) -> BlobHostError {
 impl Inner {
     /// The keys of a subject's new blob: created when the host may, else
     /// the subject's existing key, else a fork-local test key (never
-    /// sealed), so a fork never changes the keystore.
-    fn keys(&self, subject: &str) -> Result<kronik_blob::BlobKeys, BlobHostError> {
+    /// sealed), so a fork never changes the keystore. `None`: shard 0 has
+    /// not granted this shard one.
+    fn keys(&self, subject: &str) -> Result<Option<kronik_blob::BlobKeys>, BlobHostError> {
         let privacy = |e: kronik_privacy::PrivacyError| match e {
             kronik_privacy::PrivacyError::KeyMissing(s) => BlobHostError::KeyMissing(s),
             other => BlobHostError::Host(other.to_string()),
@@ -462,10 +476,11 @@ impl Inner {
         if self.options.create_keys {
             let entropy = self.env.entropy.clone();
             let fill = move |bytes: &mut [u8]| entropy.fill(bytes);
-            return self
-                .sealer
-                .blob_keys(subject, &fill, self.env.clock.wall_ms())
-                .map_err(privacy);
+            let wall_ms = self.env.clock.wall_ms();
+            return match self.sealer.blob_keys(subject, &fill, wall_ms) {
+                Err(kronik_privacy::PrivacyError::KeyNotGranted(_)) => Ok(None),
+                keys => keys.map(Some).map_err(privacy),
+            };
         }
         // A fork's blob is sealed as the fork's record that names it is
         // (review P-1): never plain on disk with privacy on.
@@ -476,7 +491,7 @@ impl Inner {
             .fork_blob_keys(subject, &fill, self.env.clock.wall_ms())
             .map_err(privacy)?
         {
-            Some(keys) => Ok(keys),
+            Some(keys) => Ok(Some(keys)),
             None => {
                 // An erased subject: no new key version in a fork (M8 §6.8),
                 // and the turn cannot be checked against production's.
@@ -484,6 +499,14 @@ impl Inner {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 Err(BlobHostError::Erased)
             }
+        }
+    }
+
+    /// Waits for the grant that [`Inner::keys`] lacks.
+    async fn granted(&self, subject: &str) -> Result<(), BlobHostError> {
+        match self.grant_key.get() {
+            Some(grant) => grant(subject.to_owned()).await.map_err(BlobHostError::Host),
+            None => Err(BlobHostError::Host("no key of the subject".into())),
         }
     }
 
@@ -600,21 +623,24 @@ impl BlobHost for TurnBlobs {
     fn create(&self, subject: Option<String>) -> BoxFuture<'static, Result<u64, BlobHostError>> {
         let inner = self.0.clone();
         Box::pin(async move {
-            if inner.erased_since(subject.as_deref()) {
-                let id = inner.next.fetch_add(1, Ordering::Relaxed);
-                lock(&inner.writers).insert(
-                    id,
-                    Slot {
-                        writer: None,
-                        scrub: None,
-                        refused: true,
-                    },
-                );
-                return Ok(id);
-            }
-            let keys = match &subject {
-                None => None,
-                Some(subject) => Some(inner.keys(subject)?),
+            let keys = loop {
+                if inner.erased_since(subject.as_deref()) {
+                    let id = inner.next.fetch_add(1, Ordering::Relaxed);
+                    lock(&inner.writers).insert(
+                        id,
+                        Slot {
+                            writer: None,
+                            scrub: None,
+                            refused: true,
+                        },
+                    );
+                    return Ok(id);
+                }
+                let Some(subject) = &subject else { break None };
+                match inner.keys(subject)? {
+                    Some(keys) => break Some(keys),
+                    None => inner.granted(subject).await?,
+                }
             };
             let writer = inner
                 .store

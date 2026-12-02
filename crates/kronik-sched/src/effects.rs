@@ -2562,9 +2562,20 @@ impl TurnFx {
         GateError,
     > {
         let subject = crate::body_subject(Some(&msg));
+        let mut input = self.call_input(msg, message_id);
+        let erasures = self.node.leaves_shard(&mut input, self.spec.born);
+        // A blob the turn made names a key that no record of it carries yet.
+        let mut blobs = Vec::new();
+        kronik_proto::blobs::input(Some(&input), &mut blobs);
+        if self.node.shard() == 0 && blobs.iter().any(|b| b.subject.is_some()) {
+            self.node
+                .settle_keys(false)
+                .await
+                .map_err(|e| GateError::Host(e.code.as_str().into()))?;
+        }
         let job = crate::RemoteJob {
             to: Some(to.to_pb()),
-            input: Some(self.call_input(msg, message_id)),
+            input: Some(input),
             causal_key: Some(causal::child(
                 &self.spec.causal_key,
                 &self.spec.actor,
@@ -2573,6 +2584,7 @@ impl TurnFx {
             parent_time: self.spec.time,
             subject,
             gateway: String::new(),
+            erasures,
         };
         let env = self.node.env.clone();
         let run = async move {

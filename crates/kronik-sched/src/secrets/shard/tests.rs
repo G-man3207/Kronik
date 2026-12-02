@@ -38,6 +38,13 @@ impl ClusterLink for Link {
     fn pace(&self, _key: String, _rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
+    fn privacy(
+        &self,
+        _shard: u32,
+        _query: crate::PrivacyQuery,
+    ) -> BoxFuture<'static, Result<crate::PrivacyAnswer, ApiError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
     fn gateway(
         &self,
         _call: crate::GatewayCall,
@@ -92,6 +99,8 @@ impl Shards {
                 link: link.clone(),
                 code: crate::shared_code(data.path(), 1).unwrap(),
                 permits: Arc::new(tokio::sync::Semaphore::new(1)),
+                snapshots: Arc::new(tokio::sync::Semaphore::new(1)),
+                keystore: Arc::default(),
             }),
             ..Default::default()
         };
@@ -104,7 +113,7 @@ impl Shards {
         config.shard = 1;
         config.storage = None;
         config.secret_settings.fetch_timeout = Duration::from_millis(300);
-        let one = crate::start_shard(env(), &data.path().join("shards/1"), config)
+        let one = crate::start_shard(env(), &data.path().join("shards/1"), config, None)
             .await
             .unwrap();
         Shards {
@@ -353,4 +362,32 @@ async fn an_older_version_finished_at_start_is_no_epoch() {
     s.set("token", "third-value").await;
     s.copy().await;
     assert_eq!(s.both("token", None).await, some("third-value"));
+}
+
+/// A record that is sealed but not yet in the log is before a `PrivacyMode`
+/// or an `Erasure` that this shard copies (ADR 0181, point 4).
+#[tokio::test]
+async fn a_copied_privacy_record_waits_for_the_records_being_sealed() {
+    let s = Shards::start().await;
+    let mode = pb::PrivacyMode {
+        epoch: 1,
+        mode: pb::PrivacyState::On as i32,
+        ..Default::default()
+    };
+    let erasure = pb::Erasure {
+        epoch: 2,
+        subject: "user:1".into(),
+        ..Default::default()
+    };
+    for record in [Record::PrivacyMode(mode), Record::Erasure(erasure)] {
+        let before = s.one.epoch();
+        let sealing = s.one.erase_lock.clone().read_owned().await;
+        let one = s.one.clone();
+        let copy = tokio::spawn(async move { one.copy_config(record).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!copy.is_finished() && s.one.epoch() == before);
+        drop(sealing);
+        assert!(copy.await.unwrap().unwrap().is_some());
+        assert_eq!(s.one.epoch(), before + 1);
+    }
 }

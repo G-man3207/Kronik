@@ -237,6 +237,13 @@ key checks are deferred until every delete of that subject has run
    A subject can come back after its erasure: a value that arrives after the
    erasure began is new data, sealed under a new key version (§2).
 
+In a cluster of several shards every shard copies the `Erasure` through the
+configuration barrier, under the same fence, and runs steps 3 to 6 itself;
+the keystore is shard 0's, and shard 0's leader grants the other shards their
+keys ([ADR 0181](../adr/0181-privacy-mode-and-erasure-in-a-cluster.md),
+[m16-cluster](m16-cluster.md) §8). The provenance of an input from another
+shard is the configuration epoch of the newest erasure its sender had.
+
 Erasing a subject that has no key still records the erasure and runs the SQL
 deletion, and it works in `off` mode too (there are no keys, version 0).
 

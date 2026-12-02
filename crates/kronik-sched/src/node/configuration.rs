@@ -153,7 +153,7 @@ impl Node {
         }
         let lsn = committed?;
         if let Some((subject, key_version)) = &erasure {
-            self.erasure_applied(subject, *key_version, lsn);
+            self.erasure_applied(subject, *key_version, lsn, epoch);
         }
         drop(fence);
         drop(_privacy_gate);

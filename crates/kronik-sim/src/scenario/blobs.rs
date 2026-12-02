@@ -1288,8 +1288,8 @@ impl World {
         let done: Vec<(String, u32)> = match node.store().db().erasure_records() {
             Ok(rows) => rows
                 .into_iter()
-                .filter(|(_, _, lsn)| *lsn <= swept)
-                .map(|(subject, version, _)| (subject, version))
+                .filter(|(_, _, lsn, _)| *lsn <= swept)
+                .map(|(subject, version, ..)| (subject, version))
                 .collect(),
             Err(e) => {
                 self.violation(format!("{when}: reading the erasures: {e}"));
@@ -1675,7 +1675,7 @@ impl World {
             .erasure_records()
             .unwrap_or_default()
             .into_iter()
-            .map(|(_, _, lsn)| lsn)
+            .map(|(_, _, lsn, _)| lsn)
             .max();
         if let Some(newest) = newest
             && self.erasures_swept() < newest

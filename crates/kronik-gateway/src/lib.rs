@@ -1237,7 +1237,7 @@ impl Gateway {
             .clone();
         let keys = match &who.subject {
             None => None,
-            Some(subject) => Some(self.upload_keys(subject, space)?),
+            Some(subject) => Some(self.upload_keys(subject, space).await?),
         };
         // Renewed until the turn's result arrives, however long the upload
         // and the turn's wait take.
@@ -1310,7 +1310,7 @@ impl Gateway {
     /// P-1): with privacy on, the subject's key, created when it was never
     /// erased, and SUBJECT_ERASED for an erased subject; with it off, the
     /// existing key, else a test key, and nothing sealed.
-    fn upload_keys(
+    async fn upload_keys(
         &self,
         subject: &str,
         space: &kronik_blob::Space,
@@ -1321,9 +1321,16 @@ impl Gateway {
         if *space == kronik_blob::Space::Main {
             let entropy = self.node.env().entropy.clone();
             let fill = move |bytes: &mut [u8]| entropy.fill(bytes);
-            return sealer
-                .blob_keys(subject, &fill, self.node.env().clock.wall_ms())
-                .map_err(internal);
+            loop {
+                let wall_ms = self.node.env().clock.wall_ms();
+                match sealer.blob_keys(subject, &fill, wall_ms) {
+                    // A shard above 0: shard 0 grants its keys (ADR 0181).
+                    Err(kronik_privacy::PrivacyError::KeyNotGranted(_)) => {
+                        self.node.grant_key(subject).await?;
+                    }
+                    keys => return keys.map_err(internal),
+                }
+            }
         }
         let entropy = self.node.env().entropy.clone();
         let fill = move |bytes: &mut [u8]| entropy.fill(bytes);

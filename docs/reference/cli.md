@@ -537,9 +537,9 @@ gateway requests while this member leads (default: the advertised host and
 the gateway's port). `--shards` (default 256, 1 to 4096) is the number of
 shards, fixed for the cluster's life: actors are placed by a hash of
 `kind/key`, and the actors the node has so far stay on shard 0 with their
-history (ADR 0171). A cluster of more than one shard refuses privacy mode,
-erasure and state rebases with `NOT_IMPLEMENTED`; `--shards 1` keeps the
-whole node on one replicated log with all of them.
+history (ADR 0171). A cluster of more than one shard refuses state rebases
+with `NOT_IMPLEMENTED`; `--shards 1` keeps the whole node on one replicated
+log with them.
 Start the daemon afterwards; it leads shard 0, and the shards spread over
 the members as they join.
 
@@ -2678,7 +2678,10 @@ values was sealed. Values that were written with privacy mode off are
 still plain in the log until they are resealed, and the command warns with
 their count. When `complete_after_ms` is set, the command prints that wall
 time: the erasure counts as complete after it, once reseal and snapshot
-replacement have run. Needs `operate`.
+replacement have run. In a cluster of several shards (M16, ADR 0181) the
+erasure takes effect on every shard before the command answers; with a shard
+that has no leader it fails with `UNAVAILABLE`, and nothing is erased. Needs
+`operate`.
 
 ```text
 $ kronik privacy erase user:42 --reason "GDPR art. 17 request #1182" --dry-run

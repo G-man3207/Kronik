@@ -29,6 +29,8 @@ use kronik_cluster::wire::WireMessage;
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
 use kronik_effects::foreign::{ForeignHost, ForeignSlot};
 use kronik_gateway::Gateway;
+use kronik_privacy::keystore::Keystore;
+use kronik_privacy::sealer::KeystoreSlot;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
@@ -777,7 +779,7 @@ pub struct Cluster {
     ownership: Ownership,
     ctx: Arc<Ctx>,
     /// Shard 0's files, from when this member leads it.
-    files: OnceLock<tokio::sync::OwnedMutexGuard<()>>,
+    files: OnceLock<snapshots::Files>,
 }
 
 /// What the member's shard nodes share.
@@ -908,12 +910,18 @@ struct Reports(
 struct Jobs {
     #[prost(message, repeated, tag = "1")]
     jobs: Vec<kronik_sched::RemoteJob>,
+    /// A commit of shard 0 that has the keys the inputs are sealed with.
+    #[prost(uint64, tag = "2")]
+    keys: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct Dones {
     #[prost(message, repeated, tag = "1")]
     dones: Vec<kronik_sched::RemoteDone>,
+    /// As [`Jobs::keys`], for the answers.
+    #[prost(uint64, tag = "2")]
+    keys: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1182,11 +1190,12 @@ async fn call_leader(
     }
 }
 
-/// [`call_leader`] of shard 0, for what its node answers: `NOT_LEADER` when
+/// [`call_leader`] of `shard`, for what its node answers: `NOT_LEADER` when
 /// the request did not get there, another error when it may have.
-async fn call_shard_0(
+async fn call_shard(
     member: &Member,
     tls: Arc<rustls::ClientConfig>,
+    shard: u32,
     path: &str,
     body: Bytes,
     wait: Option<Duration>,
@@ -1194,14 +1203,14 @@ async fn call_shard_0(
     use kronik_core::error::{ApiError, ErrorCode};
     let not_leader = |why| ApiError::new(ErrorCode::NotLeader, why);
     let leader = member
-        .leader_of(0)
+        .leader_of(shard)
         .filter(|m| m.node != member.id)
-        .ok_or_else(|| not_leader("shard 0 has no leader now".into()))?;
+        .ok_or_else(|| not_leader(format!("shard {shard} has no leader now")))?;
     let call = transport::call_within(&leader.address, tls, path, body, wait);
-    match member.while_leads(0, leader.node, call).await {
+    match member.while_leads(shard, leader.node, call).await {
         Some(Ok((200, reply))) => Ok(reply),
         Some(Ok((503, _))) => Err(not_leader(format!(
-            "member {} does not lead shard 0",
+            "member {} does not lead shard {shard}",
             leader.address
         ))),
         Some(Ok((_, reply))) => Err(ApiError::new(
@@ -1212,7 +1221,7 @@ async fn call_shard_0(
         Some(Err(e)) => Err(ApiError::new(ErrorCode::Unavailable, e.to_string())),
         None => Err(ApiError::new(
             ErrorCode::Unavailable,
-            format!("member {} no longer leads shard 0", leader.node),
+            format!("member {} no longer leads shard {shard}", leader.node),
         )),
     }
 }
@@ -1269,6 +1278,7 @@ impl kronik_sched::ClusterLink for Link {
             .leader_of(shard)
             .filter(|m| m.node != self.member.id);
         let (member, tls) = (self.member.clone(), self.links.client_config());
+        let slot = self.prerequisites.slot.clone();
         Box::pin(async move {
             let leader = leader.ok_or_else(|| {
                 ApiError::new(
@@ -1276,7 +1286,8 @@ impl kronik_sched::ClusterLink for Link {
                     format!("shard {shard} has no leader now"),
                 )
             })?;
-            let body = Bytes::from(Jobs { jobs }.encode_to_vec());
+            let keys = member.meta().commit();
+            let body = Bytes::from(Jobs { jobs, keys }.encode_to_vec());
             let path = format!("/run/{shard}");
             // No answer timeout: the inputs wait for their turns to commit,
             // as on the caller's own shard. A call is bounded by its effect
@@ -1288,9 +1299,9 @@ impl kronik_sched::ClusterLink for Link {
                     .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
             match status {
                 200 => {
-                    let dones = Dones::decode(reply)
-                        .map(|d| d.dones)
+                    let Dones { mut dones, keys } = Dones::decode(reply)
                         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                    wait_keys(&member, &slot, keys_of_dones(&mut dones), keys).await;
                     let callee = blob_from(leader.address.clone(), tls);
                     bring_answers(&running, &data, &callers, &dones, Some(callee)).await?;
                     Ok(dones)
@@ -1360,6 +1371,35 @@ impl kronik_sched::ClusterLink for Link {
         })
     }
 
+    fn privacy(
+        &self,
+        shard: u32,
+        query: kronik_sched::PrivacyQuery,
+    ) -> BoxFuture<'static, Result<kronik_sched::PrivacyAnswer, kronik_core::error::ApiError>> {
+        use prost::Message as _;
+        let node = self.running.node(shard);
+        let (member, tls) = (self.member.clone(), self.links.client_config());
+        Box::pin(async move {
+            let answer = match node {
+                Some(node) => node.answer_privacy(query).await,
+                None => {
+                    let path = format!("/privacy/{shard}");
+                    let wait = query.is_short().then_some(REQUEST_TIMEOUT);
+                    let body = Bytes::from(query.encode_to_vec());
+                    let reply = call_shard(&member, tls, shard, &path, body, wait).await?;
+                    kronik_sched::PrivacyAnswer::decode(reply).map_err(|e| {
+                        kronik_core::error::ApiError::new(
+                            kronik_core::error::ErrorCode::Internal,
+                            e.to_string(),
+                        )
+                    })?
+                }
+            };
+            member.wait_committed(answer.lsn).await;
+            Ok(answer)
+        })
+    }
+
     fn gateway(
         &self,
         call: kronik_sched::GatewayCall,
@@ -1372,7 +1412,7 @@ impl kronik_sched::ClusterLink for Link {
         let wait = Some(REQUEST_TIMEOUT + call.wait());
         Box::pin(async move {
             let body = Bytes::from(call.encode_to_vec());
-            let reply = call_shard_0(&member, tls, "/connections", body, wait).await?;
+            let reply = call_shard(&member, tls, 0, "/connections", body, wait).await?;
             kronik_sched::GatewayAnswer::decode(reply).map_err(|e| {
                 kronik_core::error::ApiError::new(
                     kronik_core::error::ErrorCode::Internal,
@@ -1606,7 +1646,7 @@ impl ForeignHost for Link {
             };
             let body = Bytes::from(call.encode_to_vec());
             // The call's effect timeout, around this, bounds the wait.
-            let reply = call_shard_0(&member, tls, "/foreign", body, None)
+            let reply = call_shard(&member, tls, 0, "/foreign", body, None)
                 .await
                 .map_err(|e| match e.code {
                     kronik_core::error::ErrorCode::NotLeader => {
@@ -1879,23 +1919,29 @@ impl kronik_gateway::ShardRouter for Router {
 
 struct Net {
     links: Arc<Links>,
-    node: NodeSlot,
+    keystore: Arc<KeystoreSlot>,
+    boot: u64,
 }
 
-/// The leader's keystore revision now.
-fn keystore_revision(node: &NodeSlot) -> u64 {
-    node.get()
-        .and_then(|n| n.sealer().keystore().cloned())
-        .and_then(|k| k.revision().ok())
-        .unwrap_or(0)
+/// What a member's keystore is now, for the members that copy it: the open
+/// store, which no other of this or another start of the member is (`boot`),
+/// and its revision.
+fn keystore_now(boot: u64, keystore: &Keystore) -> Option<(u64, u64)> {
+    let revision = keystore.revision().ok()?;
+    Some((boot.wrapping_add(keystore.store()), revision))
 }
 
 impl Network for Net {
     fn send(&self, to: NodeId, mut msg: WireMessage) {
         // An append's entries can hold values sealed with keys created just
         // before them: the follower syncs its keystore up to this revision.
-        if !msg.entries.is_empty() {
-            msg.keystore_revision = keystore_revision(&self.node);
+        // The other shards' keys are shard 0's, granted in its log.
+        if msg.group == 0
+            && !msg.entries.is_empty()
+            && let Some(keystore) = self.keystore.get()
+            && let Some((store, revision)) = keystore_now(self.boot, &keystore)
+        {
+            (msg.keystore, msg.keystore_revision) = (store, revision);
         }
         self.links.send(to, msg);
     }
@@ -1906,11 +1952,87 @@ impl Network for Net {
 }
 
 /// The keystore revisions followers must reach: per leader, the newest an
-/// append announced, and the newest installed.
+/// append announced, and the newest installed, each of a store
+/// ([`keystore_now`]).
 #[derive(Default)]
 struct KeystoreSync {
-    required: std::sync::Mutex<std::collections::HashMap<NodeId, u64>>,
-    synced: std::sync::Mutex<std::collections::HashMap<NodeId, u64>>,
+    required: std::sync::Mutex<std::collections::HashMap<NodeId, (u64, u64)>>,
+    synced: std::sync::Mutex<std::collections::HashMap<NodeId, (u64, u64)>>,
+}
+
+impl KeystoreSync {
+    /// An append of `from` announced `revision` of `store`.
+    fn announce(&self, from: NodeId, store: u64, revision: u64) {
+        let mut required = locked(&self.required);
+        let r = required.entry(from).or_insert((store, revision));
+        *r = match r.0 == store {
+            true => (store, revision.max(r.1)),
+            false => (store, revision),
+        };
+    }
+
+    /// Whether what `from` announced is not installed.
+    fn behind(&self, from: NodeId) -> bool {
+        let Some((store, revision)) = locked(&self.required).get(&from).copied() else {
+            return false;
+        };
+        locked(&self.synced)
+            .get(&from)
+            .is_none_or(|(s, r)| *s != store || *r < revision)
+    }
+}
+
+/// The subjects and key versions that a value or a blob is sealed with.
+type KeyNames = Vec<(String, u32)>;
+
+fn sealed_keys(out: &mut KeyNames) -> impl FnMut(&mut pb::Sealable) {
+    |s| {
+        if let (Some(subject), Some(pb::sealable::Value::Sealed(v))) = (&s.subject, &s.value) {
+            out.push((subject.clone(), v.key_version));
+        }
+    }
+}
+
+fn blob_keys(refs: Vec<&pb::BlobRef>, out: &mut KeyNames) {
+    let named = |r: &pb::BlobRef| Some((r.subject.clone()?, r.key_version));
+    out.extend(refs.into_iter().filter_map(named));
+}
+
+/// The keys that `jobs`' inputs need.
+fn keys_of_jobs(jobs: &mut [kronik_sched::RemoteJob]) -> KeyNames {
+    let mut keys = KeyNames::new();
+    for job in jobs {
+        kronik_proto::sealables::input_mut(job.input.as_mut(), &mut sealed_keys(&mut keys));
+        let mut refs = Vec::new();
+        kronik_proto::blobs::input(job.input.as_ref(), &mut refs);
+        blob_keys(refs, &mut keys);
+    }
+    keys
+}
+
+/// The keys that `dones`' answers need.
+fn keys_of_dones(dones: &mut [kronik_sched::RemoteDone]) -> KeyNames {
+    let mut keys = KeyNames::new();
+    for done in dones {
+        kronik_proto::sealables::outcome_mut(done.outcome.as_mut(), &mut sealed_keys(&mut keys));
+        let mut refs = Vec::new();
+        kronik_proto::blobs::outcome(done.outcome.as_ref(), &mut refs);
+        blob_keys(refs, &mut keys);
+    }
+    keys
+}
+
+/// Waits until this member's keystore has `keys`, which a member whose log
+/// of shard 0 had committed through `lsn` sent values under.
+async fn wait_keys(member: &Member, slot: &KeystoreSlot, keys: KeyNames, lsn: u64) {
+    use kronik_privacy::keystore::KeyLookup;
+    let missing = |keystore: Arc<Keystore>| {
+        let mut keys = keys.iter();
+        keys.any(|(s, v)| matches!(keystore.key(s, *v), Ok(KeyLookup::Missing)))
+    };
+    if !keys.is_empty() && slot.get().is_none_or(missing) {
+        member.wait_committed(lsn).await;
+    }
 }
 
 fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1927,6 +2049,8 @@ struct MemberHandler {
     member: OnceLock<Arc<Member>>,
     node_slot: NodeSlot,
     keystore: Arc<KeystoreSync>,
+    slot: Arc<KeystoreSlot>,
+    boot: u64,
     dir: PathBuf,
     code: PathBuf,
     cluster_id: String,
@@ -1938,15 +2062,11 @@ struct MemberHandler {
 
 impl Handler for MemberHandler {
     fn raft(&self, from: NodeId, messages: Vec<WireMessage>) {
-        let newest = messages
-            .iter()
-            .map(|m| m.keystore_revision)
-            .max()
-            .unwrap_or(0);
-        if newest > 0 {
-            let mut required = locked(&self.keystore.required);
-            let r = required.entry(from).or_default();
-            *r = (*r).max(newest);
+        for m in &messages {
+            if m.group == 0 && m.keystore_revision > 0 {
+                self.keystore
+                    .announce(from, m.keystore, m.keystore_revision);
+            }
         }
         if let Some(m) = self.member.get() {
             m.receive(from, messages);
@@ -1977,6 +2097,7 @@ impl Handler for MemberHandler {
         let pacer = self.pacer.clone();
         let links = self.links.clone();
         let windows = self.windows.clone();
+        let (slot, boot) = (self.slot.clone(), self.boot);
         Box::pin(async move {
             let Some(member) = member else {
                 return (503, Bytes::from_static(b"starting"));
@@ -1990,7 +2111,7 @@ impl Handler for MemberHandler {
                     Bytes::from(status_json(&member, &cluster_id, me, age).to_string()),
                 )),
                 (p, Some(_)) if p.starts_with("/code/") => serve_code(&code, &p[6..]),
-                ("/keystore", Some(_)) => export_keystore(node.as_deref()),
+                ("/keystore", Some(_)) => export_keystore(boot, &slot),
                 ("/secrets", Some(_)) => export_secrets(node.as_deref(), &data),
                 ("/secret", Some(_)) => answer_secret(&running, body).await,
                 ("/connections", Some(_)) => answer_connections(&running, body).await,
@@ -2005,7 +2126,10 @@ impl Handler for MemberHandler {
                     let sender = links
                         .address(from)
                         .map(|a| blob_from(a, links.client_config()));
-                    run_jobs(&running, &data, sender, &p[5..], body).await
+                    run_jobs(&member, &slot, &running, &data, sender, &p[5..], body).await
+                }
+                (p, Some(_)) if p.starts_with("/privacy/") => {
+                    answer_privacy(&running, &p[9..], body).await
                 }
                 (p, Some(_)) if p.starts_with("/gateway/") => {
                     serve_forwarded(&running, &p[9..], body).await
@@ -2105,6 +2229,8 @@ async fn handle_join(
 /// blobs they reference are in this node's store, fetched with `sender`
 /// from the member that sent them (#1073).
 async fn run_jobs(
+    member: &Member,
+    slot: &KeystoreSlot,
     running: &Running,
     data: &Path,
     sender: Option<BlobFrom>,
@@ -2115,7 +2241,8 @@ async fn run_jobs(
     let Some(node) = shard.parse().ok().and_then(|s| running.node(s)) else {
         return Ok((503, Bytes::from_static(b"not the shard's leader")));
     };
-    let jobs = Jobs::decode(body).context("jobs")?.jobs;
+    let Jobs { mut jobs, keys } = Jobs::decode(body).context("jobs")?;
+    wait_keys(member, slot, keys_of_jobs(&mut jobs), keys).await;
     let dones = match bring_inputs(&node, data, &jobs, sender).await {
         Ok(_lease) => node.run_remote(jobs).await,
         // The sender tries again, as when the shard's leader moves.
@@ -2132,7 +2259,8 @@ async fn run_jobs(
             vec![failed; jobs.len()]
         }
     };
-    Ok((200, Bytes::from(Dones { dones }.encode_to_vec())))
+    let keys = member.meta().commit();
+    Ok((200, Bytes::from(Dones { dones, keys }.encode_to_vec())))
 }
 
 /// Fetches chunks of a blob's file from a member (`/blob/<name>`).
@@ -2458,19 +2586,24 @@ fn take_report(member: &Member, reports: &Reports, body: Bytes) -> anyhow::Resul
     Ok((200, Bytes::new()))
 }
 
-/// `/keystore`: the revision, then the keystore's backup (`KRKSTOR1`,
-/// encrypted under the master key).
-fn export_keystore(node: Option<&kronik_sched::Node>) -> anyhow::Result<(u16, Bytes)> {
-    let Some(keys) = node.and_then(|n| n.sealer().keystore().cloned()) else {
+/// `/keystore`: the store and its revision ([`keystore_now`]), then the
+/// keystore's backup (`KRKSTOR1`, encrypted under the master key).
+fn export_keystore(boot: u64, slot: &KeystoreSlot) -> anyhow::Result<(u16, Bytes)> {
+    let Some(keys) = slot.get() else {
         return Ok((404, Bytes::from_static(b"no keystore")));
     };
-    let revision = keys.revision()?;
-    let nonce: [u8; 24] = random32()?[..24].try_into().map_err(|_| anyhow!("nonce"))?;
-    let backup = keys.export_backup(nonce)?;
-    let mut out = Vec::with_capacity(8 + backup.len());
+    let (store, revision) = keystore_now(boot, &keys).context("the keystore's revision")?;
+    let backup = keystore_backup(&keys)?;
+    let mut out = Vec::with_capacity(16 + backup.len());
+    out.extend_from_slice(&store.to_le_bytes());
     out.extend_from_slice(&revision.to_le_bytes());
     out.extend_from_slice(&backup);
     Ok((200, Bytes::from(out)))
+}
+
+fn keystore_backup(keys: &Keystore) -> anyhow::Result<Vec<u8>> {
+    let nonce: [u8; 24] = random32()?[..24].try_into().map_err(|_| anyhow!("nonce"))?;
+    Ok(keys.export_backup(nonce)?)
 }
 
 /// `/secrets`: a consistent copy of the secret store (its values are
@@ -2504,6 +2637,32 @@ async fn answer_connections(running: &Running, body: Bytes) -> anyhow::Result<(u
     };
     let call = kronik_sched::GatewayCall::decode(body).context("gateway call")?;
     let answer = node.hub().answer(call).await;
+    Ok((200, Bytes::from(answer.encode_to_vec())))
+}
+
+/// Deletes the state that a node of shard `s` left here, if it may hold what
+/// an erasure deletes (ADR 0181): no node here finishes it (I7).
+fn discard_marked_state(data: &Path, s: u32) -> Result<(), String> {
+    let data = snapshots::data_of(data, s);
+    if kronik_sched::snapshots::discard_marked_state(&data, snapshots::BRANCH)? {
+        tracing::info!(shard = s, "deleted the state from before an erasure");
+    }
+    Ok(())
+}
+
+/// `/privacy/<shard>`: what the node of another shard asks about privacy
+/// (ADR 0181).
+async fn answer_privacy(
+    running: &Running,
+    shard: &str,
+    body: Bytes,
+) -> anyhow::Result<(u16, Bytes)> {
+    use prost::Message as _;
+    let Some(node) = shard.parse().ok().and_then(|s| running.node(s)) else {
+        return Ok((503, Bytes::from_static(b"not the shard's leader")));
+    };
+    let query = kronik_sched::PrivacyQuery::decode(body).context("privacy query")?;
+    let answer = node.answer_privacy(query).await;
     Ok((200, Bytes::from(answer.encode_to_vec())))
 }
 
@@ -2555,7 +2714,6 @@ fn install_keystore(
     master: &kronik_privacy::MasterKey,
     backup: &[u8],
 ) -> anyhow::Result<()> {
-    use kronik_privacy::keystore::Keystore;
     let stage = Path::new(".cluster-keystore");
     let restore = owner.begin_keystore_restore()?;
     let staged = Keystore::restore_staged(&restore, stage, master, backup)?;
@@ -2598,6 +2756,9 @@ struct Prerequisites {
     data: PathBuf,
     links: Arc<Links>,
     keystore: Arc<KeystoreSync>,
+    /// This member's copy of shard 0's keystore, as `keys/keystore.db` has
+    /// it; shard 0's own while this member leads that (ADR 0181).
+    slot: Arc<KeystoreSlot>,
     ownership: Ownership,
     master: tokio::sync::OnceCell<kronik_privacy::MasterKey>,
     env: Env,
@@ -2605,6 +2766,8 @@ struct Prerequisites {
     /// The erasures this follower wrote, by subject, through their key
     /// versions: a later reference to an erased blob is not fetched (I7).
     erased: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    /// By shard: held by its node here, and while a follower's state goes.
+    states: Vec<Arc<tokio::sync::Mutex<()>>>,
     /// Held while this follower's copy of the secret store is replaced or
     /// opened, and its copy of the token store replaced.
     secrets: std::sync::Mutex<()>,
@@ -2647,21 +2810,30 @@ impl Prerequisites {
         .map_err(|e| format!("the copy of the secret store: {e}"))
     }
 
+    /// Reads the keystore that an earlier run of this member left.
+    async fn load_keystore(&self) -> Result<(), String> {
+        if !self.data.join("keys").join("keystore.db").exists() {
+            return Ok(());
+        }
+        let master = self.master().await?;
+        let owner = locked(&self.ownership);
+        let owner = owner.as_ref().ok_or("the node owns the data directory")?;
+        let copy = Keystore::open_owned(owner, master)
+            .map_err(anyhow::Error::from)
+            .and_then(|k| keystore_backup(&k))
+            .and_then(|b| Ok(Keystore::copy_of_backup(master, &b)?))
+            .map_err(|e| format!("the keystore: {e:#}"))?;
+        self.slot.set(Arc::new(copy));
+        Ok(())
+    }
+
     /// Brings the keystore up to the revision the sender's appends
     /// announced, from the sender.
     async fn keystore(&self, from: NodeId) -> Result<(), String> {
-        let required = locked(&self.keystore.required)
-            .get(&from)
-            .copied()
-            .unwrap_or(0);
-        let synced = locked(&self.keystore.synced)
-            .get(&from)
-            .copied()
-            .unwrap_or(0);
-        if required <= synced {
-            return Ok(());
+        match self.keystore.behind(from) {
+            true => self.copy_keystore(from).await,
+            false => Ok(()),
         }
-        self.copy_keystore(from).await
     }
 
     /// `path` on the member `from`, a leader.
@@ -2679,18 +2851,26 @@ impl Prerequisites {
     async fn copy_keystore(&self, from: NodeId) -> Result<(), String> {
         let _copy = self.copies.lock().await;
         let (status, body) = self.ask(from, "/keystore").await?;
-        if status != 200 || body.len() < 8 {
+        if status != 200 || body.len() < 16 {
             return Err(format!("keystore: the leader answered {status}"));
         }
-        let revision = u64::from_le_bytes(body[..8].try_into().map_err(|_| "keystore")?);
+        let (head, backup) = body.split_at(16);
+        let number = |at: usize| {
+            let bytes = head[at..at + 8].try_into().map_err(|_| "keystore");
+            bytes.map(u64::from_le_bytes)
+        };
+        let (store, revision) = (number(0)?, number(8)?);
         let master = self.master().await?;
+        let copy = Keystore::copy_of_backup(master, backup)
+            .map_err(|e| format!("reading the keystore: {e}"))?;
         {
             let owner = locked(&self.ownership);
             let owner = owner.as_ref().ok_or("the node owns the data directory")?;
-            install_keystore(owner, &self.data, master, &body[8..])
+            install_keystore(owner, &self.data, master, backup)
                 .map_err(|e| format!("installing the keystore: {e:#}"))?;
+            self.slot.set(Arc::new(copy));
         }
-        locked(&self.keystore.synced).insert(from, revision);
+        locked(&self.keystore.synced).insert(from, (store, revision));
         tracing::info!(leader = from, revision, "keystore synced from the leader");
         Ok(())
     }
@@ -2783,6 +2963,27 @@ impl Prerequisites {
         blobs::follow(&root, metas, |meta, offset| get(meta, offset)).await
     }
 
+    /// Deletes the state of `shard` that this member's node of it left, when
+    /// it led the shard before: it has what the log had then of a subject
+    /// erased since, and no node here scrubs it (I7). A node that starts
+    /// here again begins with a snapshot and the log.
+    async fn discard_state(&self, shard: u32) -> Result<(), String> {
+        let data = snapshots::data_of(&self.data, shard);
+        let state = self.states.get(shard as usize).ok_or("no such shard")?;
+        let state = state.clone().lock_owned().await;
+        // Every shard writes an erasure at one time. It goes on when the wait
+        // for it is dropped.
+        let discard = move || {
+            let _state = state;
+            kronik_sched::snapshots::discard_state(&data, snapshots::BRANCH)
+        };
+        tokio::task::spawn_blocking(discard)
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|done| done)
+            .map_err(|e| format!("deleting the state from before an erasure: {e}"))
+    }
+
     /// Deletes this follower's copies of the blobs of `erased` subjects,
     /// through their key versions, and fetches none of them any more.
     fn erase_blobs(&self, shard: u32, erased: Vec<(String, u32)>) -> Result<(), String> {
@@ -2810,8 +3011,9 @@ impl Prerequisites {
 /// secret store after a secret's change or restore and the token store before a
 /// `ClusterMeta` entry: a committed entry's keys, code, blobs, secrets and
 /// tokens are on a majority (ADR 0170, ADR 0175). It deletes its copies of
-/// an erased subject's blobs before it writes the erasure. Shards above 0
-/// have no key, secret or token store: only code and blobs.
+/// an erased subject's blobs, and state that a node here left, before it
+/// writes the erasure. Shards above 0 have no key, secret or token store:
+/// only code and blobs.
 fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
     Arc::new(move |from: NodeId, entries: Bytes| {
         let p = p.clone();
@@ -2848,7 +3050,12 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
                     {
                         secrets_changed = true;
                     }
-                    kronik_proto::kind::CLUSTER_META => meta_changed = true,
+                    // A grant of keys changes no token.
+                    kronik_proto::kind::CLUSTER_META => {
+                        meta_changed |= !matches!(Record::decode(kind, payload),
+                            Ok(Record::ClusterMeta(m))
+                                if matches!(m.change, Some(pb::cluster_meta::Change::Keys(_))));
+                    }
                     kronik_proto::kind::DEPLOYMENT => {
                         if let Ok(Record::Deployment(d)) = Record::decode(kind, payload) {
                             code.extend(d.kinds.iter().map(|k| hex(&k.code_hash)));
@@ -2872,6 +3079,9 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
             }
             p.copy_code(from, code).await?;
             p.copy_blobs(from, shard, referenced).await?;
+            if !erasures.is_empty() {
+                p.discard_state(shard).await?;
+            }
             p.erase_blobs(shard, erasures)?;
             if secrets_changed && shard == 0 {
                 p.copy_secrets(from).await?;
@@ -2916,6 +3126,9 @@ impl Cluster {
         let code = data.join("code");
         let node: NodeSlot = Arc::new(OnceLock::new());
         let keystore = Arc::new(KeystoreSync::default());
+        let slot = Arc::new(KeystoreSlot::default());
+        let boot = random32()?[..8].try_into().context("boot")?;
+        let boot = u64::from_le_bytes(boot);
         let running = Arc::new(Running::default());
         let reports = Arc::new(Reports::default());
         let pacer = Arc::new(Pacer {
@@ -2932,6 +3145,8 @@ impl Cluster {
             member: OnceLock::new(),
             node_slot: node.clone(),
             keystore: keystore.clone(),
+            slot: slot.clone(),
+            boot,
             dir: dir.clone(),
             code: code.clone(),
             cluster_id: file.cluster_id.clone(),
@@ -2949,16 +3164,26 @@ impl Cluster {
             data: data.clone(),
             links: links.clone(),
             keystore,
+            slot: slot.clone(),
             ownership: ownership.clone(),
             master: tokio::sync::OnceCell::new(),
             env: env.clone(),
             keys: config.keys.clone(),
             erased: std::sync::Mutex::default(),
+            states: (0..file.shards).map(|_| Arc::default()).collect(),
             secrets: std::sync::Mutex::default(),
             code_files: std::sync::Mutex::default(),
             copies: tokio::sync::Mutex::default(),
         });
         let opened = prerequisites.clone();
+        if let Err(e) = opened.load_keystore().await {
+            // The leader's copy replaces it.
+            tracing::warn!(error = %e, "this member's copy of the keystore is not read");
+        }
+        // Every shard begins as a follower's.
+        for s in 0..file.shards {
+            discard_marked_state(&data, s).map_err(anyhow::Error::msg)?;
+        }
         let (segment_bytes, segment_age) = (
             config.log.segment_max_mb * 1024 * 1024,
             Duration::from_secs(config.log.segment_max_age_s),
@@ -2990,7 +3215,8 @@ impl Cluster {
             },
             Arc::new(Net {
                 links: links.clone(),
-                node: node.clone(),
+                keystore: slot.clone(),
+                boot,
             }),
         )
         .await
@@ -3027,6 +3253,8 @@ impl Cluster {
                 link,
                 code,
                 permits: Arc::new(tokio::sync::Semaphore::new(template.concurrency.max(1))),
+                snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+                keystore: slot,
             },
             prerequisites: opened,
             files: (0..member.shards()).map(|_| Arc::default()).collect(),
@@ -3218,6 +3446,7 @@ impl Ctx {
     /// configuration and reports its epochs, and when the leadership goes
     /// the node stops as a crash would and the group opens again from disk.
     async fn supervise(self: Arc<Self>, s: u32) {
+        let mut synced = None;
         loop {
             let Some(group) = self.member.group(s) else {
                 return;
@@ -3239,6 +3468,16 @@ impl Ctx {
                 }
                 continue;
             }
+            // The log has no key that shard 0 grants later on: of the shard's
+            // leaders, only this one's records commit now.
+            let Some((_, sealer)) = synced.take_if(|(term, _)| *term == status.term) else {
+                tokio::select! {
+                    biased;
+                    _ = group.wait_for(|st| st.fatal.is_some() || st.term != status.term) => {}
+                    sealer = self.sealer(s) => synced = Some((status.term, sealer)),
+                }
+                continue;
+            };
             let slot: NodeSlot = Arc::new(OnceLock::new());
             let writer = slot.clone();
             let append: kronik_cluster::group::AppendFn = Arc::new(move |record| {
@@ -3273,7 +3512,7 @@ impl Ctx {
             cfg.secret_settings.backends.clear();
             // As the foreign actors, which its node runs.
             cfg.foreign = ForeignSlot(Some(self.foreign.clone()));
-            let started = kronik_sched::start_shard(env, &data, cfg).await;
+            let started = kronik_sched::start_shard(env, &data, cfg, Some(sealer)).await;
             let node = match started {
                 Ok(node) => node,
                 Err(e) => {
@@ -3281,6 +3520,7 @@ impl Ctx {
                     group.stop();
                     scope.stop().await;
                     group.wait_for(|st| st.fatal.is_some()).await;
+                    self.discard_marked_state(s);
                     let _ = self.member.restart(s).await;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
@@ -3317,10 +3557,44 @@ impl Ctx {
             node.snapshots_idle().await;
             drop(node);
             group.wait_for(|st| st.fatal.is_some()).await;
+            self.discard_marked_state(s);
             tracing::info!(shard = s, "the shard's node stopped; following it");
             if let Err(e) = self.member.restart(s).await {
                 tracing::error!(shard = s, error = %e, "reopening a shard's group failed");
                 tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+
+    /// [`discard_marked_state`], once the node of shard `s` has stopped.
+    fn discard_marked_state(&self, s: u32) {
+        if let Err(e) = discard_marked_state(&self.data, s) {
+            // The next start of this member, or of the shard's node, does it.
+            tracing::error!(shard = s, error = %e, "deleting the state from before an erasure failed");
+        }
+    }
+
+    /// What the node of shard `s` seals with, once this member's copy of the
+    /// keystore has every key shard 0 has granted.
+    async fn sealer(&self, s: u32) -> Arc<kronik_privacy::sealer::Sealer> {
+        use kronik_privacy::{keystore::Pseudonyms, sealer::Sealer};
+        loop {
+            let synced = async {
+                let master = self.prerequisites.master().await?;
+                let pseudonyms = Pseudonyms::new(master).map_err(|e| e.to_string())?;
+                let query = kronik_sched::PrivacyQuery::keystore();
+                let answer = self.handle.link.privacy(0, query).await;
+                let answer = answer.and_then(kronik_sched::PrivacyAnswer::result);
+                answer.map_err(|e| e.message)?;
+                let sealer = Sealer::shared(self.handle.keystore.clone());
+                Ok::<_, String>(Arc::new(sealer.with_pseudonyms(pseudonyms)))
+            };
+            match synced.await {
+                Ok(sealer) => return sealer,
+                Err(e) => {
+                    tracing::debug!(shard = s, error = %e, "the shard waits for shard 0's keystore");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
             }
         }
     }
@@ -3805,6 +4079,79 @@ mod tests {
             let want = format!("{e:?}");
             assert_eq!(format!("{:?}", over(Err(e)).unwrap_err()), want);
         }
+    }
+
+    /// #1070: a follower copies a keystore when the leader it follows has
+    /// another one than it copied, also one that has reached no more than
+    /// the same revision.
+    #[test]
+    fn a_follower_copies_each_keystore_of_a_leader() {
+        let sync = KeystoreSync::default();
+        assert!(!sync.behind(1), "nothing announced");
+        sync.announce(1, 10, 3);
+        sync.announce(1, 10, 2);
+        assert!(sync.behind(1));
+        locked(&sync.synced).insert(1, (10, 3));
+        assert!(!sync.behind(1));
+        assert!(!sync.behind(2), "another leader's");
+        sync.announce(1, 10, 4);
+        assert!(sync.behind(1));
+        locked(&sync.synced).insert(1, (10, 5));
+        assert!(!sync.behind(1), "copied after more keys were made");
+        sync.announce(1, 11, 5);
+        assert!(sync.behind(1), "the leader's node has its own store now");
+        locked(&sync.synced).insert(1, (11, 5));
+        assert!(!sync.behind(1));
+    }
+
+    /// #1070: the keys an input from another shard needs: of its values, of
+    /// the sealed ones only, and of its blobs.
+    #[test]
+    fn the_keys_of_an_input_are_those_of_its_values_and_blobs() {
+        let sealed = pb::Sealable {
+            subject: Some("user:1".into()),
+            value: Some(pb::sealable::Value::Sealed(pb::Sealed {
+                key_version: 2,
+                ..Default::default()
+            })),
+        };
+        let blob = pb::BlobRef {
+            hash: format!("b3s:{}", "0".repeat(64)),
+            size: 1,
+            subject: Some("user:2".into()),
+            key_version: 3,
+        };
+        let message = |body| pb::Message {
+            name: "m".into(),
+            body: Some(body),
+            blobs: vec![blob.clone()],
+            ..Default::default()
+        };
+        let want = vec![("user:1".to_owned(), 2), ("user:2".to_owned(), 3)];
+        let mut job = kronik_sched::RemoteJob {
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                    msg: Some(message(sealed.clone())),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(keys_of_jobs(std::slice::from_mut(&mut job)), want);
+        let mut done = kronik_sched::RemoteDone {
+            outcome: Some(pb::Outcome {
+                output: Some(pb::outcome::Output::Reply(message(sealed))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(keys_of_dones(std::slice::from_mut(&mut done)), want);
+        let plain = pb::Sealable::new_plain(Some("user:1".into()), b"x".to_vec());
+        done.outcome.as_mut().unwrap().output = Some(pb::outcome::Output::Reply(pb::Message {
+            body: Some(plain),
+            ..Default::default()
+        }));
+        assert_eq!(keys_of_dones(&mut [done]), []);
     }
 
     /// #1073: the leader's token store, open and in use, copies whole to a

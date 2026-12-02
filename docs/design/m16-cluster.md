@@ -24,13 +24,16 @@ every shard) and
 [ADR 0179](../adr/0179-a-follower-copies-its-leaders-snapshots.md) (snapshots
 and retention on every replica, and the member that was away past it) and
 [ADR 0180](../adr/0180-connections-and-foreign-calls-in-a-cluster.md)
-(connections and foreign calls of actors on every shard).
+(connections and foreign calls of actors on every shard) and
+[ADR 0181](../adr/0181-privacy-mode-and-erasure-in-a-cluster.md) (privacy
+mode and erasure on every shard).
 
 How this design upholds the invariants it touches:
 
 | Invariant | How |
 | --- | --- |
 | I4 | The log stays the truth. A replica's `state.db` is derived from its own copy of the log, which holds the same entries at the same LSNs. |
+| I7 | The keys are in one keystore, which a follower copies before it writes what they seal. An erasure deletes them there, and is a configuration epoch that every shard copies; a member deletes the state it has of a shard before it writes one (ADR 0181). |
 | I14 | `TurnBegin` resolves only when a majority has fsynced it, so an effect never runs before a new leader could re-run its turn. |
 | I15 | Logical time's high-water mark is in the log; a new leader starts from it, whatever its clock says. |
 | I16 | The segment format is unchanged. Four record kinds are added (50–53): `OutboxDelivered` (53) is written by a node of a cluster of several shards; a single-node log never holds any of them. |
@@ -138,10 +141,13 @@ new leader needs to run it:
 
 - the code of a `Deployment` (`code/<hash>.wasm`, checked against its
   hash);
-- the privacy keystore, up to the revision the leader stamps on every
-  append (the keystore is outside the log so that erasure can destroy keys,
-  I7); a follower installs the leader's backup as `kronik restore` does,
-  which also carries erasures;
+- the privacy keystore of shard 0's leader, up to the revision the leader
+  stamps on every append of shard 0 (the keystore is outside the log so that
+  erasure can destroy keys, I7); a follower installs the leader's backup as
+  `kronik restore` does, which also carries erasures. The stamp names the
+  open store as well as its revision, since two leaders' stores can differ
+  at one revision. The member's nodes of other shards seal with this copy
+  (§8, item 12);
 - the secret store after a `SecretVersion` or `SecretLink`, or a
   `secret.restore` event (ADR 0177), whose values are encrypted under the
   master key every member shares;
@@ -149,10 +155,16 @@ new leader needs to run it:
   lacks (`/blob/<name>`, the file as stored, checked as `kronik restore`
   checks one); a blob the leader lacks too is left out, and reads as
   `BLOB_MISSING` there as well. Before it writes an `Erasure`, the follower
-  deletes its copies of the subject's blobs (ADR 0175);
+  deletes its copies of the subject's blobs (ADR 0175), and the `state.db`
+  and actor databases of the shard that a node here left when this member
+  led it (ADR 0181). A node marks its own before it writes an `Erasure` and
+  while it builds it anew, and a member deletes a marked state when its node
+  has stopped or the member starts: the node may have lost the shard before
+  it had applied the record;
 - the API token store (`keys/tokens.db`) before any `ClusterMeta` entry of
-  shard 0. The leader writes `ClusterMeta{tokens}` after each change of the
-  store and answers the change once that entry has committed (ADR 0175).
+  shard 0, except the grant of keys (`ClusterMeta{keys}`). The leader writes
+  `ClusterMeta{tokens}` after each change of the store and answers the change
+  once that entry has committed (ADR 0175).
 
 The append waits for its fetch beside the group's driver, which goes on
 ticking, voting and answering the leader's heartbeats, and the fetch lasts
@@ -181,9 +193,10 @@ asks for `/snapshots/<s>`, per shard
   from what that file says has been read (ADR 0164).
 - If it has not committed the leader's base, because it was away past
   retention or has just joined, it takes the newest snapshot first, and for
-  shard 0 the keystore, the secrets, the tokens and the members' book. Its
-  log is then emptied to start after the base, and the leader's appends go
-  on from there.
+  shard 0 the keystore, the secrets, the tokens and the members' book. The
+  state a node here left is deleted first, since an erasure can be among what
+  was missed. Its log is then emptied to start after the base, and the
+  leader's appends go on from there.
 
 ## 6. Membership
 
@@ -241,17 +254,17 @@ ADR 0171 records the decisions; this is how they run.
 3. **A node per led shard.** A supervisor per shard waits until the member
    leads it with its log caught up, attaches the node's writer to the group
    (as phase A does for shard 0) and starts a `kronik_sched::Node` on the
-   shard's directory (`start_shard`: its own blob store,
-   `shards/<s>/blobs`, its own snapshots and retention, and no keystore,
-   secret store or foreign actors of its own: items 9 and 11). While it leads the shard its node owns
-   the shard's files; otherwise the copying of §5 does. The nodes of a process share one Wasm engine,
-   code store and set of turn permits. A node runs on a scoped environment
-   (`kronik_cluster::scope`): when the member loses the shard, the group
-   stops, the scope drops every task the node started, fails its later file
-   operations and waits for the running ones, and the group opens again
-   from disk as a follower. The member's other shards keep running. Turn ids
-   of shards above 0 are `<branch>:<shard>:<lsn>`; shard 0's stay
-   `<branch>:<lsn>`.
+   shard's directory (`start_shard`: its own blob store, `shards/<s>/blobs`,
+   its own snapshots and retention, and no keystore, secret store or foreign
+   actors of its own: items 9, 11 and 12). While it leads the shard its node
+   owns the shard's files; otherwise the copying of §5 does. The nodes of a
+   process share one Wasm engine, code store and set of turn permits. A node
+   runs on a scoped environment (`kronik_cluster::scope`): when the member
+   loses the shard, the group stops, the scope drops every task the node
+   started, fails its later file operations and waits for the running ones,
+   and the group opens again from disk as a follower. The member's other
+   shards keep running. Turn ids of shards above 0 are
+   `<branch>:<shard>:<lsn>`; shard 0's stay `<branch>:<lsn>`.
 4. **Routing.** Shard 0's gateway matches the route and computes the
    actor's shard; a request for another shard's actor goes to the local
    node of that shard, or over the cluster port (`/gateway/<s>`) to the
@@ -273,8 +286,8 @@ ADR 0171 records the decisions; this is how they run.
    stream (`events tail`) follows them all; a source read up to the commit
    index this member knows for its shard is not asked again until that
    moves. Every request to a shard's leader (`/gateway/<s>`, `/api/<s>`,
-   `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/pace`, `/barrier`, `/secret`,
-   `/connections`, `/foreign`)
+   `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/privacy/<s>`, `/pace`,
+   `/barrier`, `/secret`, `/connections`, `/foreign`)
    is bound to that leader as §5 describes; a request for another shard's
    gateway waits for its answer up to the gateway timeout, as one for this
    member's own shards does, and inputs for another shard's actors
@@ -285,18 +298,18 @@ ADR 0171 records the decisions; this is how they run.
 5. **Configuration epochs.** Configuration is written on shard 0, as on a
    single node. The member book collects shard 0's committed configuration
    records (`Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
-   `SimulatorConfig`, `SecretLink` and the built-in `SecretVersion`s that
-   are epochs, item 9). The leader of every other shard copies each record
-   it lacks into its own log, in order, under its turn gate's switch lock
-   (`Node::copy_config`), and reports the LSN of each epoch its log holds
-   to the leader of shard 0. Once every shard holds an epoch, that leader
-   writes `ClusterBarrier{epoch, source_lsn, lsns}` on shard 0. A node of a
-   cluster of several shards starts a turn only when its epoch is the
-   committed barrier's, so no turn anywhere starts with the new
-   configuration while another shard can still start one with the old.
+   `SimulatorConfig`, `SecretLink`, the built-in `SecretVersion`s that are
+   epochs, item 9, and `PrivacyMode` and `Erasure`, item 12). The leader of
+   every other shard copies each record it lacks into its own log, in order,
+   under its turn gate's switch lock (`Node::copy_config`), and reports the
+   LSN of each epoch its log holds to the leader of shard 0. Once every shard
+   holds an epoch, that leader writes
+   `ClusterBarrier{epoch, source_lsn, lsns}` on shard 0. A node of a cluster
+   of several shards starts a turn only when its epoch is the committed barrier's, so no turn anywhere starts with
+   the new configuration while another shard can still start one with the old.
    Turns in progress finish under the epoch they began with, as during a
-   deploy on one node. A request that changes the configuration answers
-   once its barrier has committed (at most 10 s later, while a shard has no
+   deploy on one node. A request that changes the configuration answers once
+   its barrier has committed (at most 10 s later, while a shard has no
    leader), so the change is in force everywhere when the command returns.
 6. **Messages between shards.** A message to an actor on another shard
    stays in the sender's mailbox. The sender's node keeps an ordered outbox
@@ -352,7 +365,22 @@ ADR 0171 records the decisions; this is how they run.
 11. **Foreign actors** run on the member that leads shard 0 (ADR 0180). Calls
    from the other shards' actors go there (`/foreign`), until the call's
    effect timeout.
-12. **`kronik cluster leave`** marks the member removed on shard 0. The
+12. **Privacy and erasure** ([ADR 0181](../adr/0181-privacy-mode-and-erasure-in-a-cluster.md)).
+   The keystore is shard 0's; the nodes of other shards read their member's
+   copy of it (§5) and seal only under keys that shard 0's leader has granted
+   them (`/privacy/0`). The leader makes the key, commits `ClusterMeta{keys}`
+   so that a majority has it, and answers with that entry's LSN, which the
+   asking member waits for. It grants nothing to a shard whose epoch is older
+   than the subject's erasure. Messages, calls and answers between shards
+   carry their sender's commit of shard 0, which a receiver that lacks a key
+   waits for, and their sender's newest erasure epoch, which is their
+   provenance (ADR 0123). `PrivacyMode` and `Erasure` are copied by item 5
+   under the node's erasure fence; each node then scrubs its shard and takes
+   the snapshot that follows. An erasure is checked on every shard first.
+   `kronik privacy status` and `reseal` ask every shard (`/privacy/<s>`). A
+   node of a shard above 0 starts once shard 0's leader has confirmed that the
+   member's copy has every key granted.
+13. **`kronik cluster leave`** marks the member removed on shard 0. The
     member then hands over every shard it leads, and each shard's leader
     takes it out of the group; the command returns once no shard has it.
 
@@ -365,8 +393,13 @@ ADR 0171 records the decisions; this is how they run.
   `off` stay plain after `kronik privacy reseal`, which reseals the
   leader's store; `privacy reseal` on a new leader reseals them. Blobs that
   only a follower still holds are collected once it leads the shard.
-- With more than one shard, refused with `NOT_IMPLEMENTED`: privacy mode
-  and erasure (#1070), and `rollback --by-replay` (#1071).
+- A shard that can no longer delete a subject's rows when it copies the
+  erasure (`ERASURE_BLOCKED`, checked before on every shard) holds the
+  barrier until it can, with an error in its leader's log. While shard 0 has
+  no leader, a turn that needs a key its shard has not used in this term
+  waits, and a shard above 0 that changed leaders does not start (ADR 0181).
+- With more than one shard, refused with `NOT_IMPLEMENTED`:
+  `rollback --by-replay` (#1071).
 - With more than one shard, `kronik propose` replays shard 0's history only
   (#1076, M18).
 - Clients of WebSocket and SSE connections connect to the member that leads

@@ -1177,9 +1177,9 @@ acknowledged, and the member that leads a shard runs its turns. The
 leaderships spread over the members, and another member takes a shard over
 within a few seconds when its leader fails. Messages between actors of
 different shards arrive once, and a grant's `--rate` holds for the whole
-cluster. A cluster of more than one shard refuses privacy mode, erasure and
-state rebases (`NOT_IMPLEMENTED`); `--shards 1` keeps one replicated log
-with all of them, for durability and failover without more throughput.
+cluster. A cluster of more than one shard refuses state rebases
+(`NOT_IMPLEMENTED`); `--shards 1` keeps one replicated log with them, for
+durability and failover without more throughput.
 
 Each member needs:
 
@@ -1250,6 +1250,22 @@ backends, so `[secrets.backends]` and their credentials must be there on
 every member that can lead shard 0. While shard 0 has no leader, such an
 effect waits for `[secrets] fetch_timeout` and then answers
 `SECRET_UNAVAILABLE`. Upgrade every member before the first secret is set.
+
+Privacy mode and erasure work on every shard (ADR 0181). `kronik privacy mode`
+and `privacy erase` are configuration of the whole cluster and answer once
+every shard has the change, at most 10 s later while a shard has no leader.
+`erase` first asks every shard, and with a shard that cannot be asked
+(`UNAVAILABLE`) or that cannot delete the subject's rows (`ERASURE_BLOCKED`)
+it erases nothing. If it fails because the leader of shard 0 went away, run
+it again on the new leader. `privacy status` counts an erasure as pending
+until every shard has finished it, and `privacy reseal` reseals every shard.
+A member that was away when a subject was erased copies the keystore without
+its keys, and deletes the state it had, before it writes the erasure. A
+shard's first value of a subject waits for shard 0's leader, which makes the
+key. A shard's later `ERASURE_BLOCKED` (a row written between the check and
+the erasure) stops new turns until that row goes: look for `a row keeps this
+shard from copying an erasure` in the log of the shard's leader. Upgrade every
+member before privacy mode is turned on.
 
 WebSocket and SSE connections reach the actors of every shard (ADR 0180). The
 member that leads shard 0 holds them all, within its `[connections]` caps, and

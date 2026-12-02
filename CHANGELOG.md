@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): privacy mode and erasure with more than one shard (#1070,
+  ADR 0181).** Actors on every shard keep subjects' values sealed, under keys
+  of one keystore, which the leader of shard 0 grants to the other shards
+  once a majority of the members has them. `kronik privacy mode` and `privacy
+  erase` are copied to every shard by the configuration barrier: an erasure
+  destroys the keys on every member and deletes the subject's values on every
+  shard, and no turn starts between the two. A value on its way between
+  shards fails with `SUBJECT_ERASED`, as on one node. A member deletes the
+  state it had of a shard before it writes an erasure, also when it was away.
+  An erasure that a shard cannot run, or with a shard that has no leader,
+  erases nothing (`ERASURE_BLOCKED`, `UNAVAILABLE`). `privacy status` and
+  `privacy reseal` cover every shard. A follower now copies the keystore of
+  each new leader, also one at the same revision as the copy it has. Before,
+  a cluster of more than one shard refused privacy mode and erasure with
+  `NOT_IMPLEMENTED`. Upgrade every member.
 - **Cluster (M16): connections and foreign calls on every shard (#1075, ADR
   0180).** An actor on any shard accepts WebSocket and SSE connections, which
   the member that leads shard 0 holds: its frames, each once and in order,
@@ -147,8 +162,8 @@ until the v1.0 compatibility promise takes effect.
   turns start only once every shard has it. A grant's `--rate` holds for
   the whole cluster. `kronik cluster leave` takes a member out. The API
   reads another shard's actors and turns from its leader. With more than one
-  shard, secrets, privacy mode, erasure and state rebases are refused with
-  `NOT_IMPLEMENTED`; `--shards 1` keeps them.
+  shard, state rebases are refused with `NOT_IMPLEMENTED`; `--shards 1` keeps
+  them.
 - **Cluster (M16, phase A):** `kronik cluster init`, `token`, `join` and
   `status` make a node and two or more others a cluster that replicates the
   node's log over Raft (our own core on Kronik's log, ADR 0168), between

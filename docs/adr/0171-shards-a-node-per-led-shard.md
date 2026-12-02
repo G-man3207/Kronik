@@ -81,6 +81,8 @@ must hold per shard and across them.
     [ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md) (#1072).
     Connections and foreign calls reach their actors since
     [ADR 0180](0180-connections-and-foreign-calls-in-a-cluster.md) (#1075).
+    Privacy mode and erasure work since
+    [ADR 0181](0181-privacy-mode-and-erasure-in-a-cluster.md) (#1070).
 
 ## Alternatives
 

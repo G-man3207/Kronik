@@ -506,6 +506,9 @@ pub struct Node {
     /// stays pending while a turn that may hold its subject's values runs.
     running_born: Mutex<HashMap<u64, Born>>,
     next_running: AtomicU64,
+    /// The keystore revision a majority of shard 0's members have, and the
+    /// LSN of the entry they have it by ([`Node::settle_keys`]).
+    pub(crate) keys_settled: tokio::sync::Mutex<Option<(u64, Lsn)>>,
     /// The blob store (M25), when the node runs with blobs.
     pub(crate) blobs: Option<Arc<kronik_blob::BlobStore>>,
     /// The blob collector's state (M26 §6).
@@ -866,6 +869,10 @@ impl Node {
                 db.erasure_records()?,
             )
         };
+        // Erasures that the replay above applied count until the state is
+        // durable, which it is at no known time.
+        let replayed = erasures.iter().any(|(_, _, lsn, _)| *lsn > from);
+        crate::snapshots::settle_mark(&config, replayed)?;
         // Counts of starts whose `UNAVAILABLE` re-run was given up on are
         // bookkeeping, not state: only an open turn can use one, and a turn
         // this start removes may leave the last count behind.
@@ -985,6 +992,7 @@ impl Node {
             erase_lock: Arc::new(tokio::sync::RwLock::new(())),
             running_born: Mutex::new(HashMap::new()),
             next_running: AtomicU64::new(0),
+            keys_settled: tokio::sync::Mutex::new(None),
             blobs,
             blob_gc: Default::default(),
             blob_waits: Mutex::new(HashMap::new()),
@@ -1082,6 +1090,8 @@ impl Node {
         // And the files of erased subjects that no record references, which
         // a stop may have left: the collector's first pass (M26 §9.3).
         node.wake_for_loose_erasures().await;
+        node.erasure_snapshot_at_start()
+            .map_err(|e| node.start_failure(StartError::Erasure(e.message)))?;
         node.initialize_secret_versions(last == 0, node.native_recovery.clone())
             .await
             .map_err(|e| node.start_failure(e.into()))?;
@@ -1325,14 +1335,14 @@ impl Node {
     /// keystore made without a record yet.
     fn erasure_marks_at_start(
         sealer: &Sealer,
-        erasures: Vec<(String, u32, Lsn)>,
+        erasures: Vec<(String, u32, Lsn, u64)>,
     ) -> Result<crate::erasure::Marks, StartError> {
         let unrecorded: Vec<(String, u32)> = sealer
             .erasures()
             .map_err(|e| StartError::Erasure(format!("keystore: {e}")))?
             .into_iter()
             .filter(|k| {
-                !erasures.iter().any(|(subject, version, _)| {
+                !erasures.iter().any(|(subject, version, ..)| {
                     *subject == k.subject && *version >= k.last_version
                 })
             })
@@ -1345,7 +1355,7 @@ impl Node {
     /// `RESEAL_FIX_AT_START`. A failure is logged and leaves the reseal
     /// pending.
     async fn fix_reseals_at_start(&self) {
-        if self.sealer.keystore().is_some() {
+        if self.sealer.has_keystore() {
             let fixed = match self
                 .env
                 .timeout(RESEAL_FIX_AT_START, self.finish_reseal_fixes())
@@ -3269,6 +3279,14 @@ impl Node {
                 node.upgrade()
                     .is_some_and(|n| lock(&n.erasure_marks).predates(subject, born).is_some())
             }));
+            let node = self.me.clone();
+            blobs.grant_keys(Arc::new(move |subject: String| {
+                let node = node.clone();
+                Box::pin(async move {
+                    let node = node.upgrade().ok_or("the node stopped")?;
+                    node.grant_key(&subject).await.map_err(|e| e.message)
+                })
+            }));
             fx.attach_blobs(blobs.clone());
         }
         turn_blobs
@@ -3476,12 +3494,19 @@ impl Node {
         record: &mut Record,
         born: Born,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ApiError> {
-        let fence = self.erase_lock.read().await;
-        lock(&self.erasure_marks).tombstone(born, |f| {
-            kronik_proto::sealables::record_mut(record, &mut *f);
-        });
-        self.seal(record)?;
-        Ok(fence)
+        loop {
+            let fence = self.erase_lock.read().await;
+            lock(&self.erasure_marks).tombstone(born, |f| {
+                kronik_proto::sealables::record_mut(record, &mut *f);
+            });
+            let Some(subject) = self.try_seal(record)? else {
+                return Ok(fence);
+            };
+            // Without the fence: shard 0 may refuse until this shard has
+            // copied the subject's erasure.
+            drop(fence);
+            self.grant_key(&subject).await?;
+        }
     }
 
     /// Registers a turn that runs with values born at `born` until the guard
@@ -3515,10 +3540,10 @@ impl Node {
     /// The `Erasure` record of `subject` is applied at `lsn`: queued inputs
     /// lose their values of the subject from before it to its tombstones,
     /// so no plaintext of it stays in this process's queues.
-    pub(crate) fn erasure_applied(&self, subject: &str, key_version: u32, lsn: Lsn) {
+    pub(crate) fn erasure_applied(&self, subject: &str, key_version: u32, lsn: Lsn, epoch: u64) {
         let marks = {
             let mut marks = lock(&self.erasure_marks);
-            marks.recorded(subject, key_version, lsn);
+            marks.recorded(subject, key_version, lsn, epoch);
             marks.clone()
         };
         let mut actors = lock(&self.actors);
@@ -3685,7 +3710,7 @@ impl Node {
     }
 
     pub(crate) async fn commit(&self, mut record: Record) -> Result<Lsn, ApiError> {
-        self.seal(&mut record)?;
+        self.seal_granted(&mut record).await?;
         self.decodable(&record)?;
         let erased_blobs = self.refs_erased_blobs(&record);
         if let Record::TurnRecord(turn) = &record {
@@ -3801,7 +3826,7 @@ impl Node {
         mut record: Record,
         authority: AuthLease,
     ) -> Result<Record, ApiError> {
-        if !self.sealer.is_on() || self.sealer.keystore().is_none() {
+        if !self.sealer.is_on() || !self.sealer.has_keystore() {
             return Ok(record);
         }
         let mut tagged = false;
@@ -3814,7 +3839,7 @@ impl Node {
         }
         let node = self.arc()?;
         self.authorized_effect(authority, move || async move {
-            node.seal(&mut record)?;
+            node.seal_granted(&mut record).await?;
             Ok(record)
         })
         .await
@@ -3825,6 +3850,9 @@ impl Node {
         record: Record,
         origin: OperationOrigin,
     ) -> Result<Lsn, ApiError> {
+        if matches!(record, Record::Erasure(_)) {
+            self.mark_state()?;
+        }
         match origin {
             OperationOrigin::Internal => self.commit(record).await,
             OperationOrigin::Request(authority) => self.commit_authorized(record, authority).await,
@@ -4043,7 +4071,7 @@ impl Node {
     /// Appends a record and resolves after its fsync (not its apply).
     pub(crate) async fn append(&self, mut record: Record) -> Result<Lsn, ApiError> {
         self.sharded_refusal(&record)?;
-        self.seal(&mut record)?;
+        self.seal_granted(&mut record).await?;
         self.decodable(&record)?;
         self.log.append(record).await.map_err(|e| {
             if e.is_refusal() {

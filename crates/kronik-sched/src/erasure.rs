@@ -37,6 +37,9 @@ pub enum Born {
     /// Read back from the record at this LSN, or from a `state.db` row it
     /// wrote.
     Lsn(Lsn),
+    /// Sent by another shard of the cluster, whose newest erasure then was
+    /// of this configuration epoch (ADR 0181).
+    Epoch(u64),
 }
 
 /// One subject's latest erasure.
@@ -49,6 +52,8 @@ struct Mark {
     /// Its `Erasure` record's LSN, `None` while its keys are gone but the
     /// record is not applied yet.
     lsn: Option<Lsn>,
+    /// The configuration epoch its `Erasure` record made.
+    epoch: u64,
     /// The last key version it erased: what its tombstones name.
     key_version: u32,
 }
@@ -57,6 +62,8 @@ struct Mark {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marks {
     generation: u64,
+    /// The newest erasure's epoch.
+    epoch: u64,
     subjects: HashMap<String, Mark>,
 }
 
@@ -64,14 +71,19 @@ impl Marks {
     /// At start: `recorded` erasures (subject, key version, record LSN), and
     /// `unrecorded` ones whose keys the keystore erased but whose record a
     /// stop kept from the log (`Node::recover_erasures` commits it).
-    pub(crate) fn load(recorded: Vec<(String, u32, Lsn)>, unrecorded: Vec<(String, u32)>) -> Marks {
+    pub(crate) fn load(
+        recorded: Vec<(String, u32, Lsn, u64)>,
+        unrecorded: Vec<(String, u32)>,
+    ) -> Marks {
         let mut subjects = HashMap::new();
-        for (subject, key_version, lsn) in recorded {
+        let newest = recorded.iter().map(|r| r.3).max().unwrap_or(0);
+        for (subject, key_version, lsn, epoch) in recorded {
             subjects.insert(
                 subject,
                 Mark {
                     generation: 0,
                     lsn: Some(lsn),
+                    epoch,
                     key_version,
                 },
             );
@@ -82,12 +94,14 @@ impl Marks {
                 Mark {
                     generation: 1,
                     lsn: None,
+                    epoch: 0,
                     key_version,
                 },
             );
         }
         Marks {
             generation: 1,
+            epoch: newest,
             subjects,
         }
     }
@@ -114,6 +128,7 @@ impl Marks {
             Mark {
                 generation: self.generation,
                 lsn: None,
+                epoch: 0,
                 key_version: 0,
             },
         );
@@ -138,17 +153,25 @@ impl Marks {
         }
     }
 
-    /// The `Erasure` record of `subject` is applied at `lsn`.
-    pub(crate) fn recorded(&mut self, subject: &str, key_version: u32, lsn: Lsn) {
+    /// The `Erasure` record of `subject` is applied at `lsn`; it made `epoch`.
+    pub(crate) fn recorded(&mut self, subject: &str, key_version: u32, lsn: Lsn, epoch: u64) {
         let generation = self.subjects.get(subject).map_or(0, |m| m.generation);
+        self.epoch = self.epoch.max(epoch);
         self.subjects.insert(
             subject.to_owned(),
             Mark {
                 generation,
                 lsn: Some(lsn),
+                epoch,
                 key_version,
             },
         );
+    }
+
+    /// The newest erasure's epoch: what a value sent to another shard, free
+    /// of what predates these erasures, is stamped with ([`Born::Epoch`]).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// The key version of the erasure that a value of `subject` born at
@@ -158,8 +181,17 @@ impl Marks {
         let before = match born {
             Born::Gen(generation) => mark.generation > generation,
             Born::Lsn(lsn) => mark.lsn.is_none_or(|erased| erased > lsn),
+            Born::Epoch(epoch) => mark.lsn.is_none() || mark.epoch > epoch,
         };
         before.then_some(mark.key_version)
+    }
+
+    /// Whether a shard whose configuration epoch is `epoch` knows of every
+    /// erasure of `subject`.
+    pub(crate) fn known_at(&self, subject: &str, epoch: u64) -> bool {
+        self.subjects
+            .get(subject)
+            .is_none_or(|m| m.lsn.is_some() && m.epoch <= epoch)
     }
 
     /// The last key version of `subject` whose keys are gone, if any: its
@@ -280,7 +312,7 @@ mod tests {
     /// the subject does.
     #[test]
     fn values_predate_the_erasures_after_they_were_born() {
-        let mut marks = Marks::load(vec![("user:old".into(), 3, 50)], vec![]);
+        let mut marks = Marks::load(vec![("user:old".into(), 3, 50, 7)], vec![]);
         let before = marks.now();
         assert_eq!(marks.predates("user:old", before), None, "erased before");
         assert_eq!(marks.predates("user:old", Born::Lsn(49)), Some(3));
@@ -295,7 +327,7 @@ mod tests {
             marks.erased_after(during).collect::<Vec<_>>(),
             [&"user:1".to_owned()]
         );
-        marks.recorded("user:1", 2, 60);
+        marks.recorded("user:1", 2, 60, 8);
         let after = marks.now();
         assert_eq!(marks.predates("user:1", before), Some(2));
         assert_eq!(marks.predates("user:1", during), Some(2));
@@ -314,7 +346,7 @@ mod tests {
         let early = marks.now();
         assert_eq!(marks.predates("user:1", early), Some(4));
         assert_eq!(marks.predates("user:1", Born::Lsn(u64::MAX)), Some(4));
-        marks.recorded("user:1", 4, 70);
+        marks.recorded("user:1", 4, 70, 3);
         assert_eq!(marks.predates("user:1", marks.now()), None);
         assert_eq!(marks.predates("user:1", early), Some(4));
     }
@@ -322,7 +354,7 @@ mod tests {
     /// The keystore refused: the mark goes, and an earlier one comes back.
     #[test]
     fn an_erasure_that_did_not_happen_leaves_no_mark() {
-        let mut marks = Marks::load(vec![("user:1".into(), 1, 10)], vec![]);
+        let mut marks = Marks::load(vec![("user:1".into(), 1, 10, 2)], vec![]);
         let undo = marks.begin("user:1");
         marks.undo(undo);
         assert_eq!(marks.predates("user:1", Born::Lsn(9)), Some(1));
@@ -402,7 +434,7 @@ mod tests {
         assert_eq!(data(&ops[1]), value("user:2"));
         assert_eq!(data(&ops[2]).value, tomb);
         // A turn born after the erasure's record keeps its values.
-        marks.recorded("user:1", 4, 9);
+        marks.recorded("user:1", 4, 9, 3);
         let mut later = [send("user:1")];
         assert_eq!(marks.tombstone_connection_ops(marks.now(), &mut later), 0);
     }

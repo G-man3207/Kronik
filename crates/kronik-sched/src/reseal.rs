@@ -17,36 +17,59 @@ use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
 
 use crate::Node;
-use crate::node::OperationOrigin;
+use crate::node::{OperationOrigin, store_err};
 
-/// What `kronik privacy reseal` did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What `kronik privacy reseal` did, and a shard's part of it between the
+/// members of a cluster.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub struct ResealDone {
     /// False for a dry run, and when nothing needed rewriting.
+    #[prost(bool, tag = "1")]
     pub started: bool,
     /// Closed segments rewritten, or that a dry run would rewrite.
+    #[prost(uint64, tag = "2")]
     pub segments: u64,
+    #[prost(uint64, tag = "3")]
     pub values_sealed: u64,
+    #[prost(uint64, tag = "4")]
     pub tombstones: u64,
     /// Subjects' blob files sealed in place (M26 §9.4), or that a dry run
     /// would seal.
+    #[prost(uint64, tag = "5")]
     pub blobs_sealed: u64,
+}
+
+impl ResealDone {
+    pub(crate) fn add(&mut self, other: ResealDone) {
+        self.started |= other.started;
+        self.segments += other.segments;
+        self.values_sealed += other.values_sealed;
+        self.tombstones += other.tombstones;
+        self.blobs_sealed += other.blobs_sealed;
+    }
 }
 
 /// Last reseal's progress, plus segments whose shipped copy is still the
 /// pre-reseal bytes (docs/design/m8-privacy.md §8).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, prost::Message)]
 pub struct ResealProgress {
+    #[prost(uint64, tag = "1")]
     pub segments_done: u64,
+    #[prost(uint64, tag = "2")]
     pub segments_total: u64,
+    #[prost(uint64, tag = "3")]
     pub values_sealed: u64,
+    #[prost(uint64, tag = "4")]
     pub tombstones: u64,
     /// Rewritten segments whose reseal is not finished: not yet replaced in
     /// object storage, or their rows in state.db not fixed yet.
+    #[prost(uint64, tag = "5")]
     pub pending_segments: u64,
     /// Subjects' blob files the last reseal sealed (M26 §9.4).
+    #[prost(uint64, tag = "6")]
     pub blobs_sealed: u64,
     /// Sealed blobs whose shipped object is still the plain file.
+    #[prost(uint64, tag = "7")]
     pub pending_blobs: u64,
 }
 
@@ -273,6 +296,12 @@ fn reseal_record(
 
 impl Node {
     fn erasure_versions(&self) -> Result<HashMap<String, u32>, ApiError> {
+        // A shard above 0 has what it has copied (ADR 0181): the keystore's
+        // newer erasures leave no key to seal with.
+        if self.cfg.shard > 0 {
+            let erased = self.store().db().erasures().map_err(store_err)?;
+            return Ok(erased.into_iter().collect());
+        }
         self.sealer
             .erasures()
             .map(|rows| {
@@ -449,7 +478,7 @@ impl Node {
     /// Closed segments that still hold a tagged plain value, or a value of
     /// an erased subject that is not yet a tombstone. The active segment is
     /// never included.
-    async fn segments_to_reseal(&self) -> Result<Vec<Lsn>, ApiError> {
+    pub(crate) async fn segments_to_reseal(&self) -> Result<Vec<Lsn>, ApiError> {
         let log_dir = self.reader().dir();
         let starts = kronik_log::segment_starts(log_dir)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("log: {e}")))?;
@@ -476,7 +505,7 @@ impl Node {
     /// Waits until every closed segment's records are applied, so the offset
     /// fix cannot race the applier. Turns may still append to the active
     /// segment; a roll during the wait is waited out.
-    async fn wait_closed_applied(&self) -> Result<Lsn, ApiError> {
+    pub(crate) async fn wait_closed_applied(&self) -> Result<Lsn, ApiError> {
         let log_dir = self.reader().dir();
         loop {
             let starts = kronik_log::segment_starts(log_dir)
@@ -514,21 +543,16 @@ impl Node {
             )
             .with_hint("kronik privacy mode on --reason '...'"));
         }
-        if self.sealer.keystore().is_none() {
+        if !self.sealer.has_keystore() {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
                 "this node has no keystore, so reseal cannot seal history",
             ));
         }
         if dry_run {
-            let n = self.segments_to_reseal().await?.len() as u64;
-            return Ok(ResealDone {
-                started: false,
-                segments: n,
-                values_sealed: 0,
-                tombstones: 0,
-                blobs_sealed: self.plain_subject_blobs().await?,
-            });
+            let mut done = self.reseal_dry_run().await?;
+            done.add(self.reseal_shards(self.epoch(), true).await?);
+            return Ok(done);
         }
         let held = self.lock_deploy_authorized(&authority).await?;
         if self.privacy_mode().0 != pb::PrivacyState::On {
@@ -555,33 +579,68 @@ impl Node {
             // The exact request and segment set were admitted together.
             node.commit_config_locked(&held, epoch, request, OperationOrigin::Internal, None)
                 .await?;
-            // What an earlier pass renamed into place without fixing
-            // state.db for it (it stopped, or failed, in between).
-            node.finish_reseal_fixes().await?;
-            let mut done = if todo.is_empty() {
-                ResealDone {
-                    started: false,
-                    segments: 0,
-                    values_sealed: 0,
-                    tombstones: 0,
-                    blobs_sealed: 0,
-                }
-            } else {
-                node.reseal_closed(todo).await?
-            };
-            // Then the blobs (M26 §9.4).
-            done.blobs_sealed = node.reseal_blobs().await?;
-            if done.blobs_sealed > 0 {
-                done.started = true;
-                if let Some(data) = node.data_dir() {
-                    let mut p = load_progress(data);
-                    p.blobs_sealed = done.blobs_sealed;
-                    save_progress(data, &p)?;
-                }
-            }
+            let mut done = node.reseal_now(todo).await?;
+            node.settle_epoch().await;
+            done.add(node.reseal_shards(epoch, false).await?);
             Ok(done)
         })
         .await
+    }
+
+    /// The subjects whose plain values a reseal of these records seals.
+    async fn plain_subjects(
+        &self,
+        from: Lsn,
+        upto: Lsn,
+        erased: &HashMap<String, u32>,
+    ) -> Result<BTreeSet<String>, ApiError> {
+        let mut out = BTreeSet::new();
+        let read = self.reader().read(from, upto, |mut c| {
+            kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
+                if let (Some(subject), Some(pb::sealable::Value::Plain(_))) = (&s.subject, &s.value)
+                    && !erased.contains_key(subject)
+                {
+                    out.insert(subject.clone());
+                }
+            });
+            Ok(())
+        });
+        read.await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reading the log: {e}")))?;
+        Ok(out)
+    }
+
+    /// What a reseal of this node would rewrite.
+    pub(crate) async fn reseal_dry_run(&self) -> Result<ResealDone, ApiError> {
+        Ok(ResealDone {
+            segments: self.segments_to_reseal().await?.len() as u64,
+            blobs_sealed: self.plain_subject_blobs().await?,
+            ..ResealDone::default()
+        })
+    }
+
+    /// Reseals the closed segments `todo` and this node's blobs; the caller
+    /// holds the deploy lock.
+    pub(crate) async fn reseal_now(&self, todo: Vec<Lsn>) -> Result<ResealDone, ApiError> {
+        // What an earlier pass renamed into place without fixing
+        // state.db for it (it stopped, or failed, in between).
+        self.finish_reseal_fixes().await?;
+        let mut done = if todo.is_empty() {
+            ResealDone::default()
+        } else {
+            self.reseal_closed(todo).await?
+        };
+        // Then the blobs (M26 §9.4).
+        done.blobs_sealed = self.reseal_blobs().await?;
+        if done.blobs_sealed > 0 {
+            done.started = true;
+            if let Some(data) = self.data_dir() {
+                let mut p = load_progress(data);
+                p.blobs_sealed = done.blobs_sealed;
+                save_progress(data, &p)?;
+            }
+        }
+        Ok(done)
     }
 
     async fn reseal_closed(&self, todo: Vec<Lsn>) -> Result<ResealDone, ApiError> {
@@ -617,6 +676,13 @@ impl Node {
                 self.store().applied.wait(next - 1).await;
             }
             let path = log_dir.join(kronik_log::segment_name(start));
+            let granted = match (self.cfg.shard, starts.iter().find(|s| **s > start)) {
+                (1.., Some(next)) => {
+                    let subjects = self.plain_subjects(start, next - 1, &erased).await?;
+                    Some(self.granted_sealer(subjects).await?)
+                }
+                _ => None,
+            };
             let mut counts = (0u64, 0u64);
             // The changed turns: fix_reseal rewrites the state.db rows
             // they still own (kv, queued timer and message bodies, saved
@@ -638,7 +704,8 @@ impl Node {
             let rewritten = kronik_log::rewrite_segment_marked(
                 &path,
                 |lsn, record| {
-                    reseal_record(self.sealer(), record, &erased, &fill, wall).map(|(s, t)| {
+                    let sealer = granted.as_ref().unwrap_or(self.sealer());
+                    reseal_record(sealer, record, &erased, &fill, wall).map(|(s, t)| {
                         counts.0 += s;
                         counts.1 += t;
                         // A rebased turn owns the state rows it wrote, as a turn

@@ -159,7 +159,7 @@ impl Node {
             .erasure_records()
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
             .into_iter()
-            .map(|(_, _, at)| at)
+            .map(|(_, _, at, _)| at)
             .max()
             .unwrap_or(0);
         if lsn > newest {
@@ -183,8 +183,8 @@ impl Node {
             .erasure_records()
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
             .into_iter()
-            .filter(|(_, _, lsn)| *lsn > swept)
-            .map(|(subject, version, lsn)| (lsn, subject, version))
+            .filter(|(_, _, lsn, _)| *lsn > swept)
+            .map(|(subject, version, lsn, _)| (lsn, subject, version))
             .collect();
         out.sort();
         Ok(out)

@@ -962,6 +962,12 @@ fn a_cross_subject_reference_does_not_append_an_erasure() {
                 "{err}"
             );
             assert!(!err.to_string().contains("STORAGE_CORRUPT"), "{err}");
+            // As a shard answers shard 0's node, which asks it first (#1070).
+            let ask = crate::privacy::shard::Ask::Erase("user:1".into());
+            let query = crate::PrivacyQuery { ask: Some(ask) };
+            let answer = node.answer_privacy(query).await.encode_to_vec();
+            let answer = crate::PrivacyAnswer::decode(answer.as_slice()).unwrap();
+            assert_eq!(answer.result().unwrap_err(), err);
             assert_eq!(node.fatal(), None);
             assert!(
                 node.sealer().erasures().unwrap().is_empty(),
