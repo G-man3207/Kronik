@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): blobs and API tokens outlast a failover (#1073,
+  ADR 0175).** Before a follower writes a leader's entries, it fetches the
+  blobs they reference from that leader, checks them and names them in its
+  copy of the shard's blob store; before it writes an `Erasure`, it
+  deletes its copies of the subject's blobs. The nodes of shards above 0
+  have a blob store of their own, and a blob that an input or a call's
+  answer carries to another shard is copied into the receiving node's
+  store before it is used. A token's creation or revocation is answered
+  once a majority of the members has the leader's token store: the leader
+  of shard 0 commits a `ClusterMeta` entry after the change, and each
+  follower copies the store before it writes it. Before, the new leader of
+  a shard read the blobs written through the old one as `BLOB_MISSING`,
+  refused the tokens made through it, and accepted the tokens revoked
+  through it.
 - **Cluster (M16): members under the nonroot service (#1078).** A member
   can run `kronik serve --rootless` (M21). Before, the nonroot daemon
   refused to run as a member, and `kronik cluster init` and `join`, run as

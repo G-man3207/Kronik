@@ -1221,9 +1221,15 @@ safe to retry with the same `Idempotency-Key`.
 
 To take a member out, run `kronik cluster leave` on it while its daemon
 runs; it returns once every shard has removed the member, and then you stop
-the daemon. What a cluster does not do yet (blobs, snapshot install for a
-member that falls behind retention, the features refused above) is listed
-in the design's §9.
+the daemon. API tokens made or revoked through the leader of shard 0, and
+the blobs the log refers to, are on a majority of members before the request
+that made them is answered, so they outlast a failover: a token keeps
+working, and a revoked token stays refused, through any member that becomes
+the leader. If the leader loses shard 0 during `kronik token create` or
+`revoke`, the command fails with `UNAVAILABLE`; run `kronik token list` on
+the new leader to see whether the change is there. What a cluster does not
+do yet (snapshot install for a member that falls behind retention, the
+features refused above) is listed in the design's §9.
 
 ### Members under the nonroot service
 
@@ -1256,7 +1262,9 @@ at once with either kind of service. The cluster port is above 1024 and
 needs nothing from the unit. Three nonroot members (Debian 13 and Ubuntu
 24.04, systemd 257 and 255, 16 shards) passed `scripts/cluster-partition.py`,
 a rolling restart, `kill -9` of the leader of shard 0 under load, and a
-rejoin from an emptied data directory.
+rejoin from an emptied data directory, and `scripts/cluster-failover.py`:
+blobs and tokens made through the leader of shard 0, read and used after
+`kill -9` of that member.
 
 ## kronik doctor
 

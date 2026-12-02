@@ -174,3 +174,4 @@
 - [ADR 0172: A forward lasts while its leader is heard from](adr/0172-a-forward-lasts-while-its-leader-is-heard.md)
 - [ADR 0173: Inputs for another shard wait for their turns](adr/0173-inputs-for-another-shard-wait-for-their-turns.md)
 - [ADR 0174: A follower fetches beside its group, while its leader is heard from](adr/0174-a-follower-fetches-beside-its-group.md)
+- [ADR 0175: Blobs and API tokens reach a majority before their entries commit](adr/0175-blobs-and-tokens-reach-a-majority.md)
