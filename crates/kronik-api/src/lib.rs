@@ -110,11 +110,17 @@ impl std::ops::Deref for AuthorizedRequest {
     }
 }
 
-/// Reads of the actors and turns of a cluster's other shards (M16): the API
-/// runs on the leader of shard 0, and `GET /v1/actors/{kind}/{key}[/…]` and
+/// What the API reaches of a cluster's other shards (M16). The API runs on
+/// the leader of shard 0: `GET /v1/actors/{kind}/{key}[/…]` and
 /// `GET /v1/turns/{id}` for another shard go to the node that leads it,
-/// which answers with [`Api::read_shard`].
+/// which answers with [`Api::read_shard`]; the lists of actors and dead
+/// letters ask every shard's node the same way and merge the answers, a
+/// resend goes to the dead letter's shard ([`Api::resend_shard`]), and the
+/// events of a shard's source are made here from the records its node reads
+/// ([`events::shard_records`]).
 pub trait ApiShards: Send + Sync + 'static {
+    /// How many shards the cluster has.
+    fn count(&self) -> u32;
     /// The shard of `actor` when it is not this node's.
     fn remote(&self, actor: &ActorRef) -> Option<u32>;
     /// `GET path?query`, answered by `shard`'s node with or without the
@@ -128,6 +134,25 @@ pub trait ApiShards: Send + Sync + 'static {
         pii: bool,
         secrets: SecretInventory,
     ) -> kronik_core::env::BoxFuture<'static, ApiResponse>;
+    /// `POST /v1/dead-letters/{id}/resend` of a dead letter of `shard`,
+    /// authorized and audited here, answered by its node.
+    fn resend(
+        &self,
+        shard: u32,
+        id: String,
+        audit: pb::Audit,
+        dry_run: bool,
+    ) -> kronik_core::env::BoxFuture<'static, ApiResponse>;
+    /// The committed records of `shard`'s log from LSN `next` on (from the
+    /// start of its retention without one), read by its node.
+    fn records(
+        &self,
+        shard: u32,
+        next: Option<u64>,
+    ) -> kronik_core::env::BoxFuture<'static, Result<events::ShardRecords>>;
+    /// The last LSN this member knows `shard`'s group committed: a source
+    /// read up to it has nothing new to read until it moves.
+    fn committed(&self, shard: u32) -> Option<u64>;
 }
 
 /// Secret names and values, to scrub output of.
@@ -237,6 +262,16 @@ impl Query {
 
     fn limit(&self) -> Result<usize> {
         Ok(self.num("limit")?.unwrap_or(100).clamp(1, 1000) as usize)
+    }
+
+    /// The query string that [`Query::parse`] reads back as this one.
+    fn encode(&self) -> String {
+        use kronik_core::http::percent_encode;
+        self.0
+            .iter()
+            .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
     }
 }
 
@@ -1009,7 +1044,9 @@ impl Api {
         }
     }
 
-    /// Sends the reads of other shards' actors and turns to `shards` (M16).
+    /// Sends the reads of other shards' actors and turns, and the resends
+    /// of their dead letters, to `shards`, and lists every shard's actors
+    /// and dead letters (M16).
     pub fn with_shards(mut self, shards: Arc<dyn ApiShards>) -> Api {
         self.shards = Some(shards);
         self
@@ -1017,7 +1054,8 @@ impl Api {
 
     /// A read shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::read`]), already authorized there: an actor's state,
-    /// history or timers, or a turn, scrubbed of `secrets`.
+    /// history or timers, a turn, or a page of the shard's actors or dead
+    /// letters, scrubbed of `secrets`.
     pub async fn read_shard(
         node: Arc<Node>,
         path: &str,
@@ -1044,11 +1082,33 @@ impl Api {
                 ["v1", "actors", kind, key, "history"] => self.history(kind, key, &q, pii).await,
                 ["v1", "actors", kind, key, "timers"] => self.timers(kind, key),
                 ["v1", "turns", id] => self.main_turn(id, pii).await,
+                ["v1", "actors"] => self.actors(&q),
+                ["v1", "dead-letters"] => self.dead_letters(&q, pii),
                 _ => Err(ApiError::new(
                     ErrorCode::NotImplemented,
                     format!("{path} is not served for an actor of another shard in this version"),
                 )),
             }
+        }
+        .await;
+        Self::answer(result)
+    }
+
+    /// A resend shard 0's API sent to `node`, a shard above 0's
+    /// ([`ApiShards::resend`]), authorized and audited there: the node
+    /// runs it as the local operator would.
+    pub async fn resend_shard(
+        node: Arc<Node>,
+        id: &str,
+        audit: pb::Audit,
+        dry_run: bool,
+    ) -> ApiResponse {
+        let api = Api::new(node);
+        let result = async {
+            let lsn = api.turn_id(id)?;
+            let authority = api.node.local_operator_authority()?;
+            let t = api.node.resend(lsn, audit, dry_run, authority).await?;
+            ok(&turn_response(t)?)
         }
         .await;
         Self::answer(result)
@@ -1561,7 +1621,10 @@ impl Api {
             ("POST", ["v1", "deployments"]) => self.deploy(req).await,
             ("GET", ["v1", "deployments"]) => self.deployments(),
             ("POST", ["v1", "actors", kind, key, "messages"]) => self.send(req, kind, key).await,
-            ("GET", ["v1", "actors"]) => self.actors(&q),
+            ("GET", ["v1", "actors"]) => match self.sharded() {
+                Some(shards) => self.cluster_actors(shards, &q).await,
+                None => self.actors(&q),
+            },
             ("GET", ["v1", "actors", kind, key]) => {
                 self.inspect(kind, key, caller.has(auth::Scope::PiiRead))
             }
@@ -1571,7 +1634,11 @@ impl Api {
             }
             ("GET", ["v1", "turns", id]) => self.turn(id, caller).await,
             ("GET", ["v1", "dead-letters"]) => {
-                self.dead_letters(&q, caller.has(auth::Scope::PiiRead))
+                let pii = caller.has(auth::Scope::PiiRead);
+                match self.sharded() {
+                    Some(shards) => self.cluster_dead_letters(shards, &q, pii).await,
+                    None => self.dead_letters(&q, pii),
+                }
             }
             ("POST", ["v1", "dead-letters", id, "resend"]) => self.resend(req, id).await,
             ("GET", ["v1", "connections"]) => {
@@ -1794,6 +1861,10 @@ impl Api {
     }
 
     fn actors(&self, q: &Query) -> Result<ApiResponse> {
+        ok(&self.actors_page(q)?)
+    }
+
+    fn actors_page(&self, q: &Query) -> Result<ActorsResponse> {
         let limit = q.limit()?;
         let after = q
             .get("after")
@@ -1811,10 +1882,130 @@ impl Api {
         let next = (rows.len() == limit)
             .then(|| rows.last().map(|a| format!("{}/{}", a.kind, a.key)))
             .flatten();
-        ok(&ActorsResponse {
+        Ok(ActorsResponse {
             actors: rows.iter().map(|a| self.actor_view(a)).collect(),
             next,
         })
+    }
+
+    /// The cluster's shards, when it has several (M16).
+    fn sharded(&self) -> Option<&Arc<dyn ApiShards>> {
+        self.shards.as_ref().filter(|s| s.count() > 1)
+    }
+
+    /// `GET /v1/actors` on a cluster of several shards (M16): every
+    /// shard's page after the same `kind/key`, merged. An actor lives on one
+    /// shard, so `kind/key` orders the cluster's actors as it orders a
+    /// node's, and `next` stays the one cursor for all of them.
+    async fn cluster_actors(&self, shards: &Arc<dyn ApiShards>, q: &Query) -> Result<ApiResponse> {
+        let limit = q.limit()?;
+        let query = q.encode();
+        // Every shard answers at once; nothing in an actor's summary is
+        // scrubbed.
+        let reads: Vec<_> = (0..shards.count())
+            .filter(|s| *s != self.node.shard())
+            .map(|s| {
+                let read = shards.read(s, "/v1/actors".into(), query.clone(), false, Vec::new());
+                self.node.env().spawn("api-shard-actors", read)
+            })
+            .collect();
+        let mut actors = self.actors_page(q)?.actors;
+        for read in reads {
+            let answer = read.await.ok_or_else(Self::stopping)?;
+            match Self::shard_page::<ActorsResponse>(answer) {
+                Ok(page) => actors.extend(page.actors),
+                Err(failed) => return Ok(failed),
+            }
+        }
+        actors.sort_by(|a, b| (&a.kind, &a.key).cmp(&(&b.kind, &b.key)));
+        actors.truncate(limit);
+        let next = (actors.len() == limit)
+            .then(|| actors.last().map(|a| format!("{}/{}", a.kind, a.key)))
+            .flatten();
+        ok(&ActorsResponse { actors, next })
+    }
+
+    /// `GET /v1/dead-letters` on a cluster of several shards (M16): shard
+    /// 0's dead letters in LSN order, then shard 1's, and so on. A dead
+    /// letter's id names its shard, so `after` (the last id of a page) says
+    /// where the next page goes on: after it on its shard, then from the
+    /// start of each later one.
+    async fn cluster_dead_letters(
+        &self,
+        shards: &Arc<dyn ApiShards>,
+        q: &Query,
+        pii: bool,
+    ) -> Result<ApiResponse> {
+        let limit = q.limit()?;
+        let mut after = q.get("after").map(str::to_owned);
+        let first = match &after {
+            Some(id) => self.cluster_turn_id(shards.count(), id)?.shard,
+            None => 0,
+        };
+        let secrets = self.node.secret_values()?;
+        let mut dead_letters = Vec::new();
+        // shortcut: one shard after another, each asked for what the page
+        // still lacks; ask them at once if a long listing gets slow.
+        for shard in first..shards.count() {
+            let want = limit - dead_letters.len();
+            if want == 0 {
+                break;
+            }
+            let mut page = Query(vec![("limit".into(), want.to_string())]);
+            page.0
+                .extend(after.take().map(|id| ("after".to_owned(), id)));
+            let page = if shard == self.node.shard() {
+                self.dead_letters_page(&page, pii)?
+            } else {
+                let read = shards.read(
+                    shard,
+                    "/v1/dead-letters".into(),
+                    page.encode(),
+                    pii,
+                    secrets.clone(),
+                );
+                match Self::shard_page::<DeadLettersResponse>(read.await) {
+                    Ok(page) => page,
+                    Err(failed) => return Ok(failed),
+                }
+            };
+            dead_letters.extend(page.dead_letters);
+        }
+        self.ok_scrubbed(DeadLettersResponse { dead_letters })
+    }
+
+    /// A shard's page of a list, or its answer as it is when that is an
+    /// error (`NOT_LEADER` while the shard has no leader, say).
+    fn shard_page<T: DeserializeOwned>(answer: ApiResponse) -> std::result::Result<T, ApiResponse> {
+        if answer.status != 200 {
+            return Err(answer);
+        }
+        serde_json::from_slice(&answer.body)
+            .map_err(|e| Self::answer(Err(internal(format!("a shard's page: {e}")))))
+    }
+
+    fn stopping() -> ApiError {
+        ApiError::new(ErrorCode::Unavailable, "the node is stopping")
+    }
+
+    /// A turn id of this node's branch and of one of the cluster's `count`
+    /// shards.
+    fn cluster_turn_id(&self, count: u32, id: &str) -> Result<TurnId> {
+        let t = TurnId::parse(id)
+            .ok_or_else(|| bad(format!("{id:?} is not a turn id (<branch>:<lsn>)")))?;
+        if t.branch != self.node.branch() {
+            return Err(ApiError::new(
+                ErrorCode::TurnNotFound,
+                format!("branch {:?} is not served here", t.branch),
+            ));
+        }
+        if t.shard >= count {
+            return Err(ApiError::new(
+                ErrorCode::TurnNotFound,
+                format!("{id} names shard {}; the cluster has {count}", t.shard),
+            ));
+        }
+        Ok(t)
     }
 
     fn not_found(kind: &str, key: &str) -> ApiError {
@@ -2641,6 +2832,10 @@ impl Api {
     }
 
     fn dead_letters(&self, q: &Query, pii: bool) -> Result<ApiResponse> {
+        self.ok_scrubbed(self.dead_letters_page(q, pii)?)
+    }
+
+    fn dead_letters_page(&self, q: &Query, pii: bool) -> Result<DeadLettersResponse> {
         let after = match q.get("after") {
             Some(a) => self.turn_id(a)?,
             None => 0,
@@ -2653,7 +2848,7 @@ impl Api {
             .map_err(internal)?;
         let branch = self.node.branch();
         let id = |lsn| TurnId::on(branch, self.node.shard(), lsn).to_string();
-        self.ok_scrubbed(DeadLettersResponse {
+        Ok(DeadLettersResponse {
             dead_letters: rows
                 .iter()
                 .map(|d| DeadLetter {
@@ -2678,6 +2873,18 @@ impl Api {
     }
 
     async fn resend(&self, req: &AuthorizedRequest, id: &str) -> Result<ApiResponse> {
+        // A dead letter of another shard is resent by that shard's node
+        // (M16), with the audit made here.
+        if let Some(shards) = &self.shards
+            && TurnId::parse(id).is_some_and(|t| t.shard != self.node.shard())
+        {
+            let shard = self.cluster_turn_id(shards.count(), id)?.shard;
+            let r: ResendRequest = json(&req.body)?;
+            reason(&r.reason)?;
+            let audit = self.audit(req, r.reason).await;
+            req.authority.check()?;
+            return Ok(shards.resend(shard, id.to_owned(), audit, r.dry_run).await);
+        }
         let lsn = self.turn_id(id)?;
         let r: ResendRequest = json(&req.body)?;
         reason(&r.reason)?;

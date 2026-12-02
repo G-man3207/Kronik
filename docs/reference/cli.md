@@ -795,7 +795,8 @@ Next     kronik diff show try
 `kronik actors list [--kind <KIND>] [--after <KIND/KEY>] [--limit <N>]`
 
 Lists actors by kind and key, 100 per page by default. When a page is full,
-the last `Next` line fetches the next one.
+the last `Next` line fetches the next one. A cluster of several shards
+lists every shard's actors in the same order (M16, ADR 0176).
 
 ```text
 $ kronik actors list
@@ -1039,6 +1040,9 @@ Next     kronik history counter/f1
 
 Lists dead letters, oldest first: inputs whose turn failed. A dead letter's
 id is the turn id of the failed turn; `RESENT AS` is the turn that resent it.
+A cluster of several shards lists shard 0's dead letters, then shard 1's
+(ids `main:1:<lsn>`), and so on; `--after` goes on after the shard and LSN of
+the id it names (M16, ADR 0176).
 
 ```text
 $ kronik dead-letters list
@@ -1056,7 +1060,9 @@ Next     kronik dead-letters resend main:7 --reason "..."
 Runs a dead letter's input again as a new root input and waits for its
 turn. A dead letter can be resent once (`DEAD_LETTER_ALREADY_RESENT`); if the
 new turn fails too, it is a dead letter of its own, and the command exits
-with 1.
+with 1. On a cluster, the dead letter's shard runs the resend; if the
+command fails with `NOT_LEADER`, `RESENT AS` in `kronik dead-letters list`
+shows whether it ran.
 
 ```text
 $ kronik dead-letters resend main:6 --reason "retry after the fix"
@@ -3156,6 +3162,10 @@ consensus index. Cursor keys are canonical `actor-native`, `actor-<u32>` or
 `metadata`, not arbitrary shard labels.
 `--source` selects only an actual configured source. An unavailable source fails;
 it is never substituted with actor zero, a native node or an empty metadata feed.
+Without `--source`, the page is the first configured source's, in order, with
+events at the cursor: on a cluster of several shards, `actor-native` (shard 0),
+then `actor-1`, and so on, so paging with each returned cursor until `more` is
+false reads every shard (M16, ADR 0176).
 The response exposes history gaps rather than claiming uninterrupted delivery.
 Both `events list` and `events tail` send `--cursor` in the standard
 `Last-Event-ID` header, never in the URL. This preserves the complete bounded

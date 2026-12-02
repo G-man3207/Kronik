@@ -10,10 +10,10 @@ use kronik_fleet::events::{self, Identity, Page, Position, ResumeCursor};
 use kronik_otel::audit::{Keys, Mapper};
 use kronik_otel::follow::{RetainedDisclosure, Stream};
 use kronik_sched::secrets::CertifiedSecretSnapshot;
-use kronik_sched::{Node, ShardReader};
+use kronik_sched::{Node, ShardReadPoint, ShardReader, ShardRecordPage};
 use serde::{Deserialize, Serialize};
 
-use crate::{Api, ApiResponse, Query, Result, bad, internal, json, ok, reason};
+use crate::{Api, ApiResponse, ApiShards, Query, Result, bad, internal, json, ok, reason};
 
 /// Canonical HTTP endpoints served by the event streaming transport.
 pub const STREAM_PATHS: [&str; 2] = ["/v1/events/stream", "/v1/events/ws"];
@@ -25,6 +25,87 @@ pub struct Events {
     pub identity: Identity,
     node: Arc<Node>,
     webhooks: BTreeMap<String, Arc<Stream>>,
+    /// The sources: the node's own, then (M16) `actor-<s>` for each shard
+    /// `s` above 0 of a cluster.
+    sources: Vec<String>,
+    shards: Option<Arc<dyn ApiShards>>,
+}
+
+/// Another shard's committed records, as its node read them for a page of
+/// its events (M16), labelled with that shard's source: where its log
+/// stands, and the records after the LSN the page reads from, when it reads
+/// any.
+pub struct ShardRecords {
+    pub point: ShardReadPoint,
+    pub scanned: Option<(u64, ShardRecordPage)>,
+}
+
+impl events::Records for ShardRecords {
+    fn point(&self) -> &ShardReadPoint {
+        &self.point
+    }
+
+    /// The shard's node checked its reader before it answered.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn scan(&self, after: u64) -> impl Future<Output = Result<ShardRecordPage>> + Send {
+        std::future::ready(match &self.scanned {
+            Some((at, page)) if *at == after => Ok(ShardRecordPage {
+                records: page.records.clone(),
+                scanned_through: page.scanned_through,
+                retention_gap: page.retention_gap,
+            }),
+            _ => Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "a shard's records were read from another position; retry shortly",
+            )),
+        })
+    }
+}
+
+/// The records of `node`'s log that a page of its events reads from LSN
+/// `next` on (from the start of its retention without one), labelled with
+/// the node's shard: shard 0's API asks a shard's node for them
+/// ([`ApiShards::records`]) and makes the events itself, with its keys and
+/// secrets (M16).
+pub async fn shard_records(node: &Arc<Node>, next: Option<u64>) -> Result<ShardRecords> {
+    let reader = node.capture_system_export_reader().await?;
+    let mut point = reader.point().clone();
+    let SourcePos::Actor {
+        shard: None,
+        lsn: applied,
+    } = point.source
+    else {
+        return Err(ApiError::new(
+            ErrorCode::StorageCorrupt,
+            "a shard's reader lost its native domain",
+        ));
+    };
+    // What events::page reads: nothing below retention (a gap) or above
+    // the head (a cursor ahead).
+    let first = point.retained_from.max(1);
+    let next = next.unwrap_or(first);
+    let scanned = if next >= first && next <= applied.saturating_add(1) {
+        let after = next - 1;
+        Some((after, events::Records::scan(&reader, after).await?))
+    } else {
+        None
+    };
+    reader.check()?;
+    let shard = Some(node.shard());
+    point.source = SourcePos::Actor {
+        shard,
+        lsn: applied,
+    };
+    let scanned = scanned.map(|(after, mut page)| {
+        for (source, _) in &mut page.records {
+            source.shard = shard;
+        }
+        (after, page)
+    });
+    Ok(ShardRecords { point, scanned })
 }
 
 /// One request's held source and certified values, captured before its public
@@ -32,25 +113,15 @@ pub struct Events {
 pub(crate) struct PreparedEventPage {
     feed: Arc<Events>,
     reader: Arc<ShardReader>,
+    /// The shard above 0 whose source the page reads (M16); the reader is
+    /// then this node's, for the disclosure.
+    shard: Option<u32>,
     snapshot: Arc<CertifiedSecretSnapshot>,
     mapper: Mapper,
     disclosure: AuthLease,
 }
 
 impl PreparedEventPage {
-    pub(crate) async fn response(
-        self,
-        q: &Query,
-        header_cursor: Option<&str>,
-    ) -> Result<ApiResponse> {
-        let cursor = self.feed.cursor(header_cursor.or(q.get("cursor")))?;
-        let limit = q.num("limit")?.unwrap_or(100);
-        if limit == 0 || limit > events::MAX_EVENTS as u64 {
-            return Err(bad("event limit must be between 1 and 256"));
-        }
-        ok(&self.read(&cursor, limit as usize).await?)
-    }
-
     pub(crate) async fn read(self, cursor: &ResumeCursor, limit: usize) -> Result<Page> {
         self.disclosure.check()?;
         let patterns = self
@@ -59,11 +130,35 @@ impl PreparedEventPage {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_slice()))
             .collect::<Vec<_>>();
+        let page = async {
+            let Some(shard) = self.shard else {
+                return events::page(
+                    self.reader.as_ref(),
+                    &self.mapper,
+                    &self.feed.identity,
+                    cursor,
+                    &patterns,
+                    limit,
+                )
+                .await;
+            };
+            let shards = self.feed.shards.as_ref().ok_or_else(unavailable_source)?;
+            let records = shards.records(shard, self.feed.next(cursor, shard)).await?;
+            events::page(
+                &records,
+                &self.mapper,
+                &self.feed.identity,
+                cursor,
+                &patterns,
+                limit,
+            )
+            .await
+        };
         tokio::select! {
             biased;
             () = self.disclosure.cancelled() => Err(ApiError::new(ErrorCode::Unauthenticated,
                 "event page authority was revoked while reading")),
-            page = events::page(&self.reader, &self.mapper, &self.feed.identity, cursor, &patterns, limit) => page,
+            page = page => page,
         }
     }
 }
@@ -109,7 +204,57 @@ impl Events {
             identity,
             node,
             webhooks: BTreeMap::new(),
+            sources: vec![NATIVE.to_owned()],
+            shards: None,
         })
+    }
+
+    /// Adds the source `actor-<s>` of each shard `s` above 0 of a cluster
+    /// (M16): its events are made here from the records its node reads.
+    pub fn with_shards(mut self, shards: Arc<dyn ApiShards>) -> Self {
+        self.sources.truncate(1);
+        self.sources.extend(
+            (1..shards.count()).map(|s| events::domain(Self::shard_source(s)).into_owned()),
+        );
+        self.shards = Some(shards);
+        self
+    }
+
+    fn shard_source(shard: u32) -> SourcePos {
+        SourcePos::Actor {
+            shard: Some(shard),
+            lsn: 1,
+        }
+    }
+
+    /// The shard above 0 that `source` names, if it is one of this feed's.
+    fn source_shard(&self, source: &str) -> Option<u32> {
+        let shard = source.strip_prefix("actor-")?.parse().ok()?;
+        self.sources
+            .iter()
+            .skip(1)
+            .any(|s| s == source)
+            .then_some(shard)
+    }
+
+    /// The next LSN `cursor` reads of `shard`'s source, if it has read it.
+    fn next(&self, cursor: &ResumeCursor, shard: u32) -> Option<u64> {
+        cursor
+            .streams
+            .get(events::domain(Self::shard_source(shard)).as_ref())
+            .map(|p| events::coordinate(p.source))
+    }
+
+    /// `source` is a shard's that `cursor` has read up to what this member
+    /// knows its group committed: a page would read nothing new, so the
+    /// stream does not ask its node (M16).
+    pub fn idle(&self, source: &str, cursor: &ResumeCursor) -> bool {
+        let (Some(shard), Some(shards)) = (self.source_shard(source), &self.shards) else {
+            return false;
+        };
+        let read = cursor.streams.get(source).is_some_and(|p| p.subindex == 0);
+        read && matches!((self.next(cursor, shard), shards.committed(shard)),
+            (Some(next), Some(committed)) if next > committed)
     }
 
     pub fn with_webhooks(mut self, webhooks: BTreeMap<String, Arc<Stream>>) -> Self {
@@ -118,7 +263,7 @@ impl Events {
     }
 
     pub fn source_names(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(NATIVE)
+        self.sources.iter().map(String::as_str)
     }
 
     pub fn cursor(&self, raw: Option<&str>) -> Result<ResumeCursor> {
@@ -132,7 +277,11 @@ impl Events {
         cursor
             .validate(&self.identity)
             .map_err(|_| bad("event cursor belongs to another installation or branch"))?;
-        if cursor.streams.keys().any(|source| source != NATIVE) {
+        if cursor
+            .streams
+            .keys()
+            .any(|source| !self.sources.contains(source))
+        {
             return Err(bad("event cursor names an unavailable source"));
         }
         Ok(cursor)
@@ -159,12 +308,15 @@ impl Events {
         original: AuthLease,
     ) -> Result<(PreparedEventPage, AuthLease)> {
         original.check()?;
-        if source != NATIVE {
+        let shard = self.source_shard(source);
+        if source != NATIVE && shard.is_none() {
             return Err(bad("unknown event source"));
         }
         let (snapshot, publication) = self.node.native_secret_snapshot_with_publication()?;
+        // A shard's page is made here as well: this node's reader, keys and
+        // secrets hold its disclosure.
         let reader = self.capture(original.clone()).await?;
-        if events::domain(reader.point().source).as_ref() != source {
+        if events::domain(reader.point().source).as_ref() != NATIVE {
             return Err(bad("captured event reader belongs to another source"));
         }
         let disclosure =
@@ -178,6 +330,7 @@ impl Events {
         let prepared = PreparedEventPage {
             feed: self.clone(),
             reader,
+            shard,
             snapshot,
             mapper,
             disclosure: disclosure.clone(),
@@ -284,16 +437,43 @@ impl Api {
     ) -> Result<(ApiResponse, AuthLease)> {
         original.check()?;
         let feed = self.event_feed()?;
-        let source = query
-            .get("source")
-            .or_else(|| feed.source_names().next())
-            .ok_or_else(|| {
-                ApiError::new(ErrorCode::Unavailable, "event sources are unavailable")
-            })?;
-        let (prepared, original) = feed.prepare(source, original).await?;
-        let response = prepared.response(query, header_cursor).await?;
-        original.check()?;
-        Ok((response, original))
+        let mut cursor = feed.cursor(header_cursor.or(query.get("cursor")))?;
+        let limit = query.num("limit")?.unwrap_or(100);
+        if limit == 0 || limit > events::MAX_EVENTS as u64 {
+            return Err(bad("event limit must be between 1 and 256"));
+        }
+        // Without a source, the page is the first source's, in order, that
+        // has anything to read at the cursor: with a cluster's shards
+        // (M16), shard 0's, then shard 1's, and so on; a shard this member
+        // knows has nothing new is not asked. When none has, the page is
+        // the last one read, caught up. A node has one source.
+        let walk = query.get("source").is_none();
+        let sources: Vec<&str> = match query.get("source") {
+            Some(source) => vec![source],
+            None => feed.source_names().collect(),
+        };
+        let last = sources.len().saturating_sub(1);
+        let mut caught_up = None;
+        for (i, source) in sources.into_iter().enumerate() {
+            if walk && feed.idle(source, &cursor) {
+                continue;
+            }
+            let (prepared, disclosure) = feed.prepare(source, original.clone()).await?;
+            let mut page = prepared.read(&cursor, limit as usize).await?;
+            if walk && page.events.is_empty() && page.gap.is_none() && !page.more {
+                cursor = page.cursor.clone();
+                caught_up = Some((page, disclosure));
+                continue;
+            }
+            // The later sources may have more.
+            page.more |= i < last;
+            caught_up = Some((page, disclosure));
+            break;
+        }
+        let (page, disclosure) = caught_up.ok_or_else(unavailable_source)?;
+        let response = ok(&page)?;
+        disclosure.check()?;
+        Ok((response, disclosure))
     }
 
     pub(crate) async fn event_page(
@@ -374,6 +554,10 @@ impl Api {
             cursor,
         })
     }
+}
+
+fn unavailable_source() -> ApiError {
+    ApiError::new(ErrorCode::Unavailable, "event sources are unavailable")
 }
 
 fn range_gone() -> ApiError {

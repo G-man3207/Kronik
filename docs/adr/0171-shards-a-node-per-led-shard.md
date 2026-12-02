@@ -105,4 +105,5 @@ must hold per shard and across them.
 - Every member holds every shard's data. Snapshot install and placement on
   fewer members come with M18's work on catch-up.
 - Lists in the API (actors, dead letters, events) show shard 0's, and
-  `kronik propose` replays shard 0's history only.
+  `kronik propose` replays shard 0's history only. The lists ask every
+  shard since ADR 0176 (#1074).

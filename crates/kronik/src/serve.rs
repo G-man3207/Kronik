@@ -1006,12 +1006,19 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     )
     .await
     .map_err(|error| anyhow::anyhow!("fleet startup: {}", error.message))?;
+    // Where the API reaches a cluster's other shards, when it has several
+    // (M16): their actors, dead letters and events.
+    let api_shards = cluster
+        .as_ref()
+        .filter(|c| c.member.shards() > 1)
+        .map(|c| c.api_shards());
     let (event_feed, event_streams) = crate::events::start_native(
         node.clone(),
         &installation,
         &config.events,
         cursors.clone(),
         configured_original.clone(),
+        api_shards.clone(),
     )
     .await
     .map_err(|error| anyhow::anyhow!("event startup: {}", error.message))?;
@@ -1052,9 +1059,9 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     }
     if let Some(cluster) = &cluster {
         api = api.with_cluster(cluster.status_fn());
-        if cluster.member.shards() > 1 {
-            api = api.with_shards(cluster.api_shards());
-        }
+    }
+    if let Some(shards) = api_shards {
+        api = api.with_shards(shards);
     }
     let api = Arc::new(api.with_event_feed(event_feed));
     let api_socket = &config.server.api_socket;

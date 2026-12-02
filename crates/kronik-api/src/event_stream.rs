@@ -432,6 +432,9 @@ async fn pump(
                 .as_deref()
                 .is_none_or(|selected| selected == *source)
         }) {
+            if first.is_none() && feed.idle(source, &cursor) {
+                continue;
+            }
             let page = match first.take() {
                 Some(page) => Ok(page),
                 None => tokio::select! {
