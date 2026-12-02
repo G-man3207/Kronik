@@ -951,6 +951,160 @@ struct WireSecret {
     value: Vec<u8>,
 }
 
+/// `/resend/<shard>`: a resend of one of the shard's dead letters, which
+/// shard 0's API authorized.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ApiResend {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(message, optional, tag = "2")]
+    audit: Option<pb::Audit>,
+    #[prost(bool, tag = "3")]
+    dry_run: bool,
+}
+
+/// `/records/<shard>`: the shard's records from LSN `next` on, for a page
+/// of its events that shard 0's API makes.
+#[derive(Clone, PartialEq, prost::Message)]
+struct RecordsRequest {
+    #[prost(uint64, optional, tag = "1")]
+    next: Option<u64>,
+}
+
+/// The answer to [`RecordsRequest`] ([`kronik_api::events::ShardRecords`]).
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireRecords {
+    #[prost(string, tag = "1")]
+    branch: String,
+    #[prost(uint64, tag = "2")]
+    applied: u64,
+    #[prost(uint64, tag = "3")]
+    retained_from: u64,
+    /// The records after `after` were read.
+    #[prost(bool, tag = "4")]
+    scanned: bool,
+    #[prost(uint64, tag = "5")]
+    after: u64,
+    #[prost(uint64, tag = "6")]
+    scanned_through: u64,
+    #[prost(message, repeated, tag = "7")]
+    records: Vec<WireRecord>,
+    /// The first and last LSN of the retention gap the read stepped over.
+    #[prost(uint64, repeated, tag = "8")]
+    gap: Vec<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireRecord {
+    #[prost(message, optional, tag = "1")]
+    source: Option<pb::ActorSource>,
+    #[prost(uint64, tag = "2")]
+    segment: u64,
+    #[prost(uint64, tag = "3")]
+    offset: u64,
+    #[prost(uint32, tag = "4")]
+    kind: u32,
+    #[prost(bytes = "vec", tag = "5")]
+    record: Vec<u8>,
+}
+
+impl WireRecords {
+    fn from_records(r: kronik_api::events::ShardRecords) -> WireRecords {
+        let mut wire = WireRecords {
+            branch: r.point.branch,
+            applied: kronik_fleet::events::coordinate(r.point.source),
+            retained_from: r.point.retained_from,
+            ..WireRecords::default()
+        };
+        if let Some((after, page)) = r.scanned {
+            wire.scanned = true;
+            wire.after = after;
+            wire.scanned_through = page.scanned_through;
+            wire.gap = page
+                .retention_gap
+                .map(|(a, b)| vec![a, b])
+                .unwrap_or_default();
+            wire.records = page
+                .records
+                .into_iter()
+                .map(|(source, c)| WireRecord {
+                    source: Some(source),
+                    segment: c.pos.segment,
+                    offset: c.pos.offset,
+                    kind: u32::from(c.record.kind()),
+                    record: c.record.encode(),
+                })
+                .collect();
+        }
+        wire
+    }
+
+    /// The records `shard`'s leader read: their source is that shard's.
+    fn into_records(
+        self,
+        shard: u32,
+    ) -> Result<kronik_api::events::ShardRecords, kronik_core::error::ApiError> {
+        use kronik_core::error::{ApiError, ErrorCode};
+        let corrupt = |what: &str| {
+            ApiError::new(
+                ErrorCode::StorageCorrupt,
+                format!("shard {shard}'s records: {what}"),
+            )
+        };
+        let point = kronik_sched::ShardReadPoint {
+            branch: self.branch,
+            source: kronik_core::ids::SourcePos::Actor {
+                shard: Some(shard),
+                lsn: self.applied,
+            },
+            retained_from: self.retained_from,
+        };
+        if !self.scanned {
+            return Ok(kronik_api::events::ShardRecords {
+                point,
+                scanned: None,
+            });
+        }
+        let retention_gap = match self.gap.as_slice() {
+            [] => None,
+            [a, b] => Some((*a, *b)),
+            _ => return Err(corrupt("a gap that is not one range")),
+        };
+        let records = self
+            .records
+            .into_iter()
+            .map(|w| {
+                let source = w
+                    .source
+                    .ok_or_else(|| corrupt("a record without a source"))?;
+                let kind = u8::try_from(w.kind).map_err(|_| corrupt("a record kind"))?;
+                let record =
+                    Record::decode(kind, &w.record).map_err(|e| corrupt(&e.to_string()))?;
+                let committed = kronik_log::Committed {
+                    lsn: source.lsn,
+                    pos: kronik_log::Position {
+                        segment: w.segment,
+                        offset: w.offset,
+                    },
+                    record,
+                };
+                Ok((source, committed))
+            })
+            .collect::<Result<_, ApiError>>()?;
+        Ok(kronik_api::events::ShardRecords {
+            point,
+            scanned: Some((
+                self.after,
+                kronik_sched::ShardRecordPage {
+                    records,
+                    scanned_through: self.scanned_through,
+                    retention_gap,
+                },
+            )),
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 struct EpochReport {
     #[prost(uint32, tag = "1")]
@@ -1154,10 +1308,134 @@ impl kronik_sched::ClusterLink for Link {
     }
 }
 
+/// `NOT_LEADER` with `msg`, as the API answers it.
+fn api_not_leader(msg: String) -> kronik_api::ApiResponse {
+    let e = kronik_core::error::ApiError::new(kronik_core::error::ErrorCode::NotLeader, msg);
+    kronik_api::ApiResponse {
+        status: e.code.http_status(),
+        content_type: "application/json",
+        body: e.to_json().to_string().into_bytes(),
+    }
+}
+
+/// The API's answer a shard's leader sent back ([`WireResponse`]).
+fn api_answer(reply: Bytes) -> kronik_api::ApiResponse {
+    use prost::Message as _;
+    match WireResponse::decode(reply) {
+        Ok(r) => kronik_api::ApiResponse {
+            status: r.status as u16,
+            content_type: if r.headers.iter().any(|h| h.value == "text/markdown") {
+                "text/markdown"
+            } else {
+                "application/json"
+            },
+            body: r.body,
+        },
+        Err(_) => api_not_leader("a shard's leader answered badly; retry shortly".into()),
+    }
+}
+
 impl kronik_api::ApiShards for Router {
+    fn count(&self) -> u32 {
+        self.member.shards()
+    }
+
     fn remote(&self, actor: &kronik_core::ids::ActorRef) -> Option<u32> {
         let shard = self.member.shard_of(actor);
         (shard != 0).then_some(shard)
+    }
+
+    fn committed(&self, shard: u32) -> Option<u64> {
+        self.member.group(shard).map(|g| g.status().commit)
+    }
+
+    fn resend(
+        &self,
+        shard: u32,
+        id: String,
+        audit: pb::Audit,
+        dry_run: bool,
+    ) -> BoxFuture<'static, kronik_api::ApiResponse> {
+        use prost::Message as _;
+        if let Some(node) = self.running.node(shard) {
+            return Box::pin(async move {
+                kronik_api::Api::resend_shard(node, &id, audit, dry_run).await
+            });
+        }
+        let leader = self
+            .member
+            .leader_of(shard)
+            .filter(|m| m.node != self.member.id);
+        let (member, tls) = (self.member.clone(), self.links.client_config());
+        Box::pin(async move {
+            let Some(leader) = leader else {
+                return api_not_leader(format!("shard {shard} has no leader now; retry shortly"));
+            };
+            let body = ApiResend {
+                id,
+                audit: Some(audit),
+                dry_run,
+            };
+            let path = format!("/resend/{shard}");
+            // No answer timeout: the resend waits for its turn, as an input
+            // for another shard does (ADR 0173).
+            let body = Bytes::from(body.encode_to_vec());
+            match call_leader(&member, tls, shard, &leader, &path, body, None).await {
+                Ok((200, reply)) => api_answer(reply),
+                _ => api_not_leader(format!(
+                    "the leader of shard {shard} did not answer, and the resend may have \
+                     run; `kronik dead-letters list` shows whether it did"
+                )),
+            }
+        })
+    }
+
+    fn records(
+        &self,
+        shard: u32,
+        next: Option<u64>,
+    ) -> BoxFuture<'static, Result<kronik_api::events::ShardRecords, kronik_core::error::ApiError>>
+    {
+        use kronik_core::error::{ApiError, ErrorCode};
+        use prost::Message as _;
+        if let Some(node) = self.running.node(shard) {
+            return Box::pin(async move { kronik_api::events::shard_records(&node, next).await });
+        }
+        let leader = self
+            .member
+            .leader_of(shard)
+            .filter(|m| m.node != self.member.id);
+        let (member, tls) = (self.member.clone(), self.links.client_config());
+        Box::pin(async move {
+            let not_leader = |msg: String| ApiError::new(ErrorCode::NotLeader, msg);
+            let leader = leader.ok_or_else(|| {
+                not_leader(format!("shard {shard} has no leader now; retry shortly"))
+            })?;
+            let body = Bytes::from(RecordsRequest { next }.encode_to_vec());
+            let path = format!("/records/{shard}");
+            match call_leader(
+                &member,
+                tls,
+                shard,
+                &leader,
+                &path,
+                body,
+                Some(REQUEST_TIMEOUT),
+            )
+            .await
+            {
+                Ok((200, reply)) => WireRecords::decode(reply)
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+                    .into_records(shard),
+                // The shard's node refused: its error as it gave it.
+                Ok((422, reply)) => Err(serde_json::from_slice(&reply).unwrap_or_else(|_| {
+                    ApiError::new(ErrorCode::Internal, "a shard's leader answered badly")
+                })),
+                _ => Err(not_leader(format!(
+                    "the leader of shard {shard} did not answer; retry shortly"
+                ))),
+            }
+        })
     }
 
     fn read(
@@ -1169,15 +1447,6 @@ impl kronik_api::ApiShards for Router {
         secrets: kronik_api::SecretInventory,
     ) -> BoxFuture<'static, kronik_api::ApiResponse> {
         use prost::Message as _;
-        let unavailable = |msg: String| {
-            let e =
-                kronik_core::error::ApiError::new(kronik_core::error::ErrorCode::NotLeader, msg);
-            kronik_api::ApiResponse {
-                status: e.code.http_status(),
-                content_type: "application/json",
-                body: e.to_json().to_string().into_bytes(),
-            }
-        };
         if let Some(node) = self.running.node(shard) {
             return Box::pin(async move {
                 kronik_api::Api::read_shard(node, &path, &query, pii, secrets).await
@@ -1190,7 +1459,7 @@ impl kronik_api::ApiShards for Router {
         let (member, tls) = (self.member.clone(), self.links.client_config());
         Box::pin(async move {
             let Some(leader) = leader else {
-                return unavailable(format!("shard {shard} has no leader now; retry shortly"));
+                return api_not_leader(format!("shard {shard} has no leader now; retry shortly"));
             };
             let read = ApiRead {
                 path,
@@ -1217,19 +1486,8 @@ impl kronik_api::ApiShards for Router {
             )
             .await
             {
-                Ok((200, reply)) => match WireResponse::decode(reply) {
-                    Ok(r) => kronik_api::ApiResponse {
-                        status: r.status as u16,
-                        content_type: if r.headers.iter().any(|h| h.value == "text/markdown") {
-                            "text/markdown"
-                        } else {
-                            "application/json"
-                        },
-                        body: r.body,
-                    },
-                    Err(_) => unavailable("a shard's leader answered badly; retry shortly".into()),
-                },
-                _ => unavailable(format!(
+                Ok((200, reply)) => api_answer(reply),
+                _ => api_not_leader(format!(
                     "the leader of shard {shard} did not answer; retry shortly"
                 )),
             }
@@ -1431,6 +1689,12 @@ impl Handler for MemberHandler {
                     serve_forwarded(&running, &p[9..], body).await
                 }
                 (p, Some(_)) if p.starts_with("/api/") => serve_read(&running, &p[5..], body).await,
+                (p, Some(_)) if p.starts_with("/resend/") => {
+                    serve_resend(&running, &p[8..], body).await
+                }
+                (p, Some(_)) if p.starts_with("/records/") => {
+                    serve_records(&running, &p[9..], body).await
+                }
                 ("/barrier", Some(_)) => take_report(&member, &reports, body),
                 ("/pace", Some(_)) => pace(&pacer, &member, body).await,
                 ("/leave", Some(from)) if from == me => leaving(&member, me, &links).await,
@@ -1810,20 +2074,51 @@ async fn serve_read(running: &Running, shard: &str, body: Bytes) -> anyhow::Resu
         .map(|w| (w.name, Arc::new(zeroize::Zeroizing::new(w.value))))
         .collect();
     let res = kronik_api::Api::read_shard(node, &r.path, &r.query, r.pii, secrets).await;
-    Ok((
-        200,
-        Bytes::from(
-            WireResponse {
-                status: u32::from(res.status),
-                headers: vec![WireHeader {
-                    name: "content-type".into(),
-                    value: res.content_type.into(),
-                }],
-                body: res.body,
-            }
-            .encode_to_vec(),
-        ),
-    ))
+    Ok((200, Bytes::from(wire_response(res).encode_to_vec())))
+}
+
+fn wire_response(res: kronik_api::ApiResponse) -> WireResponse {
+    WireResponse {
+        status: u32::from(res.status),
+        headers: vec![WireHeader {
+            name: "content-type".into(),
+            value: res.content_type.into(),
+        }],
+        body: res.body,
+    }
+}
+
+/// `/resend/<shard>`: a resend of one of the shard's dead letters, which
+/// shard 0's API authorized and audited.
+async fn serve_resend(running: &Running, shard: &str, body: Bytes) -> anyhow::Result<(u16, Bytes)> {
+    use prost::Message as _;
+    let Some(node) = shard.parse().ok().and_then(|s| running.node(s)) else {
+        return Ok((503, Bytes::from_static(b"not the shard's leader")));
+    };
+    let r = ApiResend::decode(body).context("resend")?;
+    let audit = r.audit.context("a resend without its audit")?;
+    let res = kronik_api::Api::resend_shard(node, &r.id, audit, r.dry_run).await;
+    Ok((200, Bytes::from(wire_response(res).encode_to_vec())))
+}
+
+/// `/records/<shard>`: the shard's records for a page of its events.
+async fn serve_records(
+    running: &Running,
+    shard: &str,
+    body: Bytes,
+) -> anyhow::Result<(u16, Bytes)> {
+    use prost::Message as _;
+    let Some(node) = shard.parse().ok().and_then(|s| running.node(s)) else {
+        return Ok((503, Bytes::from_static(b"not the shard's leader")));
+    };
+    let r = RecordsRequest::decode(body).context("records")?;
+    match kronik_api::events::shard_records(&node, r.next).await {
+        Ok(records) => Ok((
+            200,
+            Bytes::from(WireRecords::from_records(records).encode_to_vec()),
+        )),
+        Err(e) => Ok((422, Bytes::from(e.to_json().to_string()))),
+    }
 }
 
 /// `/barrier`: a shard's leader reports the epochs its log holds.

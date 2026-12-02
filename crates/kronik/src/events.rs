@@ -161,6 +161,7 @@ pub(crate) async fn start_native(
     config: &crate::config::Events,
     cursors: Arc<Cursors>,
     execution: AuthLease,
+    shards: Option<Arc<dyn kronik_api::ApiShards>>,
 ) -> Result<(Arc<kronik_api::events::Events>, Vec<Arc<Stream>>), ApiError> {
     let streams = start(node.clone(), installation, config, cursors, execution).await?;
     let identity = Identity {
@@ -169,7 +170,10 @@ pub(crate) async fn start_native(
     };
     match kronik_api::events::Events::native(identity, node) {
         Ok(events) => {
-            let events = events.with_webhooks(streams.clone());
+            let mut events = events.with_webhooks(streams.clone());
+            if let Some(shards) = shards {
+                events = events.with_shards(shards);
+            }
             Ok((Arc::new(events), streams.into_values().collect()))
         }
         Err(mut error) => {

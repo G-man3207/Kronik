@@ -18,7 +18,9 @@ long a request forwarded to a leader may wait) and
 [ADR 0174](../adr/0174-a-follower-fetches-beside-its-group.md) (a
 follower's fetch runs beside its group, while its leader is heard from) and
 [ADR 0175](../adr/0175-blobs-and-tokens-reach-a-majority.md) (blobs and API
-tokens reach a majority before their entries commit).
+tokens reach a majority before their entries commit) and
+[ADR 0176](../adr/0176-lists-ask-every-shard.md) (the API's lists ask
+every shard).
 
 How this design upholds the invariants it touches:
 
@@ -224,12 +226,24 @@ ADR 0171 records the decisions; this is how they run.
    actors only. The API is the leader of shard 0's: reads of another
    shard's actor (state, history, timers) or turn go to that shard's leader
    (`/api/<s>`), scrubbed of shard 0's secrets; other requests act through
-   shard 0's node, and `kronik send` reaches any actor (item 6). Every
-   request to a shard's leader (`/gateway/<s>`, `/api/<s>`, `/run/<s>`,
-   `/pace`, `/barrier`) is bound to that leader as §5 describes; a
-   request for another shard's gateway waits for its answer up to the
-   gateway timeout, as one for this member's own shards does, and inputs
-   for another shard's actors (`/run/<s>`) wait for their turns with no
+   shard 0's node, and `kronik send` reaches any actor (item 6). The lists
+   ask every shard ([ADR 0176](../adr/0176-lists-ask-every-shard.md)):
+   `GET /v1/actors` merges each shard's page after the same `kind/key`;
+   `GET /v1/dead-letters` lists shard 0's dead letters, then shard 1's,
+   and so on, and goes on after the shard and LSN of its `after` id; a
+   resend goes to the dead letter's shard (`/resend/<s>`), audited on
+   shard 0. Each shard `s > 0` is the event source `actor-<s>`: its leader
+   reads its records (`/records/<s>`), and shard 0's API makes the events
+   with its own keys and secrets. A page of events without a `source` is
+   the first source's, in order, that has anything at the cursor, and the
+   stream (`events tail`) follows them all; a source read up to the commit
+   index this member knows for its shard is not asked again until that
+   moves. Every request to a shard's leader (`/gateway/<s>`, `/api/<s>`,
+   `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/pace`, `/barrier`) is
+   bound to that leader as §5 describes; a request for another shard's
+   gateway waits for its answer up to the gateway timeout, as one for
+   this member's own shards does, and inputs for another shard's actors
+   (`/run/<s>`) and resends (`/resend/<s>`) wait for their turns with no
    answer timeout of their own (items 6 and 7). Their connection is
    pinged every 5 s instead, so one that stops answering is given up
    within 10 s (ADR 0173).
@@ -290,8 +304,7 @@ ADR 0171 records the decisions; this is how they run.
 - With more than one shard, refused with `NOT_IMPLEMENTED`: secrets
   (#1069), privacy mode and erasure (#1070), and `rollback --by-replay`
   (#1071).
-- With more than one shard: the API's lists (actors, dead letters, events)
-  are shard 0's (#1074); WebSocket and SSE connections reach shard 0's
+- With more than one shard: WebSocket and SSE connections reach shard 0's
   actors only, and foreign actors run on shard 0 only (#1075); `kronik
   propose` replays shard 0's history only (#1076, M18).
 - Placement: every member holds every shard. A cluster of many members

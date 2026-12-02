@@ -12566,7 +12566,7 @@
         "operationId": "get_v1_dead_letters",
         "parameters": [
           {
-            "description": "Start after this dead letter id.",
+            "description": "Start after this dead letter id, the previous page's last. A cluster lists shard 0's dead letters, then each later shard's.",
             "in": "query",
             "name": "after",
             "required": false,
@@ -13051,7 +13051,7 @@
             }
           },
           {
-            "description": "One actual configured actor-native, actor-N or metadata source; defaults to the first configured source.",
+            "description": "One actual configured actor-native, actor-N or metadata source; defaults to the first configured source, in order, with events at the cursor.",
             "in": "query",
             "name": "source",
             "required": false,

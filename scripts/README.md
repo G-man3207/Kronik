@@ -97,6 +97,7 @@ The acceptance runs that the build brief's milestones name.
 | `chaos.py` | The crash test: `kill -9` under load |
 | `chaos-retention.py` | Retention under `kill -9` |
 | `cluster-failover.py` | Blobs (puts, uploads, and transfers between shards) and API tokens made through the leader of shard 0, read and used after that member fails on a real cluster; a revoked token stays refused (ADR 0175) |
+| `cluster-lists.py` | The API's lists on a real cluster: every shard's actors and dead letters, paged, a resend on another member's shard, and every shard's events, paged and followed (ADR 0176) |
 | `cluster-partition.py` | Forwards through a partition of the leader of shard 0 on a real cluster: exactly once, and no long waits (ADR 0172) |
 | `cluster-slow-call.py` | A call to another shard's actor whose turn queues longer than 10 s on a real cluster: answered once, when its turn commits (ADR 0173) |
 | `runbook-drills.py` | Backup, restore, crash recovery and credential rotation drills |

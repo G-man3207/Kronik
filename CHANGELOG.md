@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): the API's lists show every shard (#1074, ADR 0176).**
+  `GET /v1/actors` (`kronik actors list`) merges every shard's actors in
+  `kind/key` order. `GET /v1/dead-letters` lists shard 0's dead letters,
+  then shard 1's, and so on; `after` goes on from the shard and LSN of the
+  id it names. A resend of another shard's dead letter is audited on shard
+  0 and runs on the dead letter's shard. Each shard `s` above 0 is the
+  event source `actor-<s>`: shard 0's API makes its events from the
+  records its leader reads, with shard 0's keys and secrets. A page of
+  events without `source` is the first source's, in order, that has events
+  at the cursor, and `kronik events tail` follows every shard. Before, the
+  lists showed shard 0's node only, and a resend could not reach another
+  shard's dead letter.
 - **Cluster (M16): blobs and API tokens outlast a failover (#1073,
   ADR 0175).** Before a follower writes a leader's entries, it fetches the
   blobs they reference from that leader, checks them and names them in its

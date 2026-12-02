@@ -1227,7 +1227,19 @@ that made them is answered, so they outlast a failover: a token keeps
 working, and a revoked token stays refused, through any member that becomes
 the leader. If the leader loses shard 0 during `kronik token create` or
 `revoke`, the command fails with `UNAVAILABLE`; run `kronik token list` on
-the new leader to see whether the change is there. What a cluster does not
+the new leader to see whether the change is there.
+
+The leader of shard 0's API lists every shard (ADR 0176): `kronik actors
+list` in `kind/key` order, and `kronik dead-letters list` with shard 0's
+dead letters first, then shard 1's, and so on, each page going on after
+the id `--after` names. `kronik dead-letters resend` runs on the dead
+letter's shard; if it fails with `NOT_LEADER`, the dead letter's `RESENT
+AS` column shows whether it ran. The events of shard `s` above 0 are the
+source `actor-<s>` (`kronik events list --source actor-3`); without
+`--source`, a page is the first shard's, in order, with events at the
+cursor, so paging with the returned cursor reads them all, and `kronik
+events tail` follows every shard. A list fails with `NOT_LEADER` while a
+shard it needs has no leader. What a cluster does not
 do yet (snapshot install for a member that falls behind retention, the
 features refused above) is listed in the design's §9.
 
