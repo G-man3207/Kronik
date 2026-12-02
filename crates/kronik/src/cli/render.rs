@@ -9,8 +9,8 @@ use kronik_api::types::{
     ForkTurnResponse, GrantResponse, GrantsResponse, HistoryResponse, InspectResponse,
     LimitsListResponse, LimitsResponse, LimitsView, OrphansResponse, Outcome, Payload, Reply,
     RevokeResponse, Route, SecretBackendsResponse, SecretDeleteResponse, SecretHistoryResponse,
-    SecretLinkResponse, SecretResponse, SecretVersionPhase, SecretsResponse, TimersResponse,
-    TraceNode, TraceResponse, TurnResponse, TurnSummary,
+    SecretLinkResponse, SecretResponse, SecretRestoreResponse, SecretVersionPhase, SecretsResponse,
+    TimersResponse, TraceNode, TraceResponse, TurnResponse, TurnSummary,
 };
 use kronik_core::error::ApiError;
 use kronik_core::explain::{Topic, TopicKind};
@@ -1300,6 +1300,39 @@ pub fn secret_link(r: &SecretLinkResponse, rerun: &str) -> String {
         ),
         format!("kronik secret history {}", shell_quote(&link.name)),
     ]));
+    out
+}
+
+pub fn secret_restored(r: &SecretRestoreResponse, rerun: &str) -> String {
+    let secret = &r.secret;
+    if r.dry_run {
+        let mut out = format!(
+            "Dry run: this node lacks version {} of secret {}, which can be restored; \
+             the value was not checked and nothing was written\n",
+            secret.version, secret.name
+        );
+        out.push_str(&next(&[rerun.to_owned()]));
+        return out;
+    }
+    let mut out = format!(
+        "Restored the value of secret {}, version {}\n",
+        secret.name, secret.version
+    );
+    field(
+        &mut out,
+        "Version hash",
+        std::slice::from_ref(&secret.version_hash),
+        "",
+    );
+    if r.inventory_complete {
+        out.push_str("The secret inventory is complete again.\n");
+    } else {
+        out.push_str(
+            "The secret inventory is not complete yet. The daemon's log names a version \
+             that is still missing (failed_version): restore it too.\n",
+        );
+    }
+    out.push_str(&next(&["kronik secret backends".to_owned()]));
     out
 }
 

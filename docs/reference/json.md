@@ -80,6 +80,7 @@ against both.
 | `kronik secret link` | [`SecretLinkResponse`](#secretlinkresponse) (`PUT /v1/secrets/{name}/link`) |
 | `kronik secret unlink` | [`SecretLinkResponse`](#secretlinkresponse) (`DELETE /v1/secrets/{name}/link`) |
 | `kronik secret refresh` | [`SecretResponse`](#secretresponse) (`POST /v1/secrets/{name}/refresh`) |
+| `kronik secret restore` | [`SecretRestoreResponse`](#secretrestoreresponse) (`POST /v1/secrets/{name}/restore`) |
 | `kronik secret history` | [`SecretHistoryResponse`](#secrethistoryresponse) (`GET /v1/secrets/{name}/history`) |
 | `kronik secret backends` | [`SecretBackendsResponse`](#secretbackendsresponse) (`GET /v1/secrets/backends`) |
 | `kronik keys status` | [`KeyStatus`](#keystatus) (`GET /v1/keys`) |
@@ -8568,6 +8569,32 @@ against both.
   },
   "required": [
     "dry_run"
+  ],
+  "type": "object"
+}
+```
+
+### SecretRestoreResponse
+
+```json
+{
+  "properties": {
+    "dry_run": {
+      "type": "boolean"
+    },
+    "inventory_complete": {
+      "description": "Whether the node can again remove every recorded secret value from\nwhat it shows. False while another recorded version is missing, or\nwhile the rebuild has not finished: `kronik secret backends` shows\nit.",
+      "type": "boolean"
+    },
+    "secret": {
+      "$ref": "#/components/schemas/SecretView",
+      "description": "The version, as the log records it."
+    }
+  },
+  "required": [
+    "dry_run",
+    "secret",
+    "inventory_complete"
   ],
   "type": "object"
 }

@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik secret restore` repairs a node that lacks a secret version's
+  value (#980, ADR 0177).** A node restored from a snapshot older than a
+  built-in secret version, or whose `keys/secrets.db` lost the version's
+  row, answered every read that scrubs with 503 `SECRET_UNAVAILABLE`, with
+  no repair. `printf %s "$VALUE" | kronik secret restore <name> --version
+  <N> --reason '...'` (admin; `POST /v1/secrets/{name}/restore`) puts the
+  value back when it matches the version's keyed hash in the log, and only
+  for a version whose value the node lacks; a version that a `secret
+  delete` covers comes back deleted. The inventory is rebuilt and the reads
+  come back without a restart; the answer's `inventory_complete` says
+  whether another version is still missing. Each attempt is an audit
+  event, `secret.restore` or `secret.restore.failed`, whose reason is
+  withheld while the inventory cannot be certified; a dry run checks the
+  version, not the value. In a cluster, each follower copies the leader's
+  secret store when it writes the `secret.restore` event.
 - **Cluster (M16): the API's lists show every shard (#1074, ADR 0176).**
   `GET /v1/actors` (`kronik actors list`) merges every shard's actors in
   `kind/key` order. `GET /v1/dead-letters` lists shard 0's dead letters,

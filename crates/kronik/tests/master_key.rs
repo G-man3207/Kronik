@@ -508,6 +508,125 @@ fn a_secret_set_on_a_node_that_ships_reaches_the_bucket_in_a_snapshot() {
     b.api("GET", "/v1/secrets/api-key/history", Value::Null);
 }
 
+/// #980: the machine is lost after a `secret set` and before the snapshot
+/// that holds the new value is shipped (here, that snapshot is taken out of
+/// the bucket). The restored node's log records the version, its secret
+/// store lacks the value, and every read that scrubs answers 503
+/// `SECRET_UNAVAILABLE`. `kronik secret restore` with the exact value
+/// repairs it without a restart; a value that does not match is refused.
+#[test]
+fn a_restored_node_lacking_a_secret_version_is_repaired_with_its_value() {
+    let key = KeyAt::File;
+    let tmp = tempfile::Builder::new()
+        .prefix("kronik-mk-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("etc")).unwrap();
+    std::fs::write(dir.join("etc/master.key"), format!("{KEY_HEX}\n")).unwrap();
+    let bucket = dir.join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let a_data = dir.join("a/data");
+
+    let shipping = config(dir, "a", key, Some(&bucket));
+    let mut a = Daemon::start(dir, "a", &shipping, key);
+    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(COUNTER).unwrap());
+    a.api(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "master key test"}),
+    );
+    a.api(
+        "PUT",
+        "/v1/secrets/api-key",
+        json!({"text": SECRET, "reason": "master key test"}),
+    );
+    a.api(
+        "POST",
+        "/v1/grants",
+        json!({"kind": "counter", "capability": "secret:api-key", "reason": "master key test"}),
+    );
+    let snap = a.api(
+        "POST",
+        "/v1/snapshots",
+        json!({"reason": "master key test"}),
+    );
+    let lsn = snap["snapshot"]["lsn"].as_u64().unwrap();
+    assert!(shipped(&a_data, lsn), "snapshot {lsn} was not shipped");
+    let rotated = "rotated-before-the-loss-3d9a";
+    let set = a.api(
+        "PUT",
+        "/v1/secrets/api-key",
+        json!({"text": rotated, "reason": "master key test"}),
+    );
+    let version = set["secret"]["version"].as_u64().unwrap();
+    let mac = a.hmac();
+    // A round that ships a later snapshot ships the log before it.
+    assert!(
+        wait(60, || shipped_after(&a_data, lsn)),
+        "no later snapshot reached the bucket"
+    );
+    a.kill();
+    for name in objects(&bucket, "main/snapshots") {
+        if name.parse::<u64>().unwrap() > lsn {
+            std::fs::remove_dir_all(bucket.join("main/snapshots").join(name)).unwrap();
+        }
+    }
+
+    let b_config = config(dir, "b", key, None);
+    let (ok, report, text) = restore(&bucket, &b_config, key, &[]);
+    assert!(ok, "restore: {text}");
+    assert_eq!(report["snapshot_lsn"].as_u64(), Some(lsn), "{report}");
+    let b = Daemon::start(dir, "b", &b_config, key);
+    let history = "/v1/secrets/api-key/history";
+    let (status, body) = common::try_api(&b.socket, "GET", history, &Value::Null, None).unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "SECRET_UNAVAILABLE", "{body}");
+
+    let secret_restore = |value: &str| {
+        let mut child = command(key)
+            .args(["--json", "secret", "restore", "api-key", "--version"])
+            .arg(version.to_string())
+            .args(["--reason", "lost with the source machine"])
+            .arg("--socket")
+            .arg(&b.socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), value.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (
+            out.status.success(),
+            serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+        )
+    };
+    let (ok, refused) = secret_restore("not-the-value");
+    assert!(!ok, "{refused}");
+    assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
+    let (ok, restored) = secret_restore(rotated);
+    assert!(ok, "{restored}");
+    assert_eq!(restored["secret"]["version"].as_u64(), Some(version));
+    assert_eq!(restored["inventory_complete"], true, "{restored}");
+
+    b.api("GET", history, Value::Null);
+    assert_eq!(b.hmac(), mac, "the restored value is not the one set");
+    let audit = b.api("GET", "/v1/audit?limit=1000", Value::Null);
+    let actions: Vec<&str> = audit["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line["action"].as_str())
+        .filter(|action| action.starts_with("secret.restore"))
+        .collect();
+    assert_eq!(
+        actions,
+        ["secret.restore.failed", "secret.restore"],
+        "{audit}"
+    );
+}
+
 /// Quickstart walk 4: the bucket holds an empty keystore backup, shipped
 /// after an early snapshot, and a later one with the subject's key, shipped
 /// after the snapshot that holds the subject's sealed value. Restore must

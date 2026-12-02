@@ -41,8 +41,8 @@ use kronik_api::types::{
     InspectResponse, LimitsListResponse, LimitsRequest, LimitsResponse, OrphansResponse, Payload,
     ResendRequest, RevokeRequest, RevokeResponse, SecretBackendsResponse, SecretDeleteRequest,
     SecretDeleteResponse, SecretHistoryResponse, SecretLinkRequest, SecretLinkResponse,
-    SecretRefreshRequest, SecretResponse, SecretSetRequest, SecretsResponse, SendRequest,
-    TimersResponse, TraceResponse, TurnResponse,
+    SecretRefreshRequest, SecretResponse, SecretRestoreRequest, SecretRestoreResponse,
+    SecretSetRequest, SecretsResponse, SendRequest, TimersResponse, TraceResponse, TurnResponse,
 };
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::explain;
@@ -609,6 +609,19 @@ pub enum SecretCommand {
         #[command(flatten)]
         mutation: Mutation,
     },
+    /// Put back the exact value of a recorded built-in version that this
+    /// node lacks, from stdin as for `set` (admin). The value must match the
+    /// version hash in the log; a node restored from a snapshot older than
+    /// the version needs it. A dry run does not check the value.
+    Restore {
+        /// The secret's name.
+        name: String,
+        /// The version, as the daemon's log names it (`failed_version`).
+        #[arg(long)]
+        version: u64,
+        #[command(flatten)]
+        mutation: Mutation,
+    },
     /// Show committed immutable versions and their provenance, never values.
     History { name: String },
     /// List configured secret managers without contacting them.
@@ -702,6 +715,11 @@ pub fn run(command: Command, global: &Global) -> ExitCode {
         Command::Secret(SecretCommand::Refresh { name, mutation }) => {
             secret_refresh(&ctx, &name, mutation)
         }
+        Command::Secret(SecretCommand::Restore {
+            name,
+            version,
+            mutation,
+        }) => secret_restore(&ctx, &name, version, mutation),
         Command::Secret(SecretCommand::History { name }) => secret_history(&ctx, &name),
         Command::Secret(SecretCommand::Backends) => secret_backends(&ctx),
         Command::Keys(c) => keys::keys(&ctx, c),
@@ -1838,6 +1856,37 @@ fn secret_refresh(ctx: &Ctx, name: &str, mutation: Mutation) -> Result<ExitCode,
             shell_quote(name)
         );
         render::secret_refreshed(name, &response, &rerun)
+    })
+}
+
+fn secret_restore(
+    ctx: &Ctx,
+    name: &str,
+    version: u64,
+    mutation: Mutation,
+) -> Result<ExitCode, Error> {
+    let reason = reason(&mutation)?;
+    let value = read_secret(name)?;
+    let body = ctx.send_json(
+        "POST",
+        &format!("{}/restore", secret_path(name)),
+        &SecretRestoreRequest {
+            version,
+            value: Payload {
+                text: None,
+                base64: Some(STANDARD.encode(&value)),
+            },
+            reason: reason.to_owned(),
+            dry_run: mutation.dry_run,
+        },
+    )?;
+    ctx.show(&body, |r: SecretRestoreResponse| {
+        let rerun = format!(
+            "kronik secret restore {} --version {version} --reason {}",
+            shell_quote(name),
+            shell_quote(reason)
+        );
+        render::secret_restored(&r, &rerun)
     })
 }
 

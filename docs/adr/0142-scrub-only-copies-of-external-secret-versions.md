@@ -154,7 +154,9 @@ Consequences:
 - The window shrinks from up to `snapshot_interval` to the snapshot's time
   plus about a shipping round. A loss within it still leaves the restored
   node in the state above. The operations guide says so and tells the
-  operator to check `ship.json` after a change; #980 is the repair.
+  operator to check `ship.json` after a change. `kronik secret restore`
+  repairs a node in that state with the exact value
+  ([ADR 0177](0177-restore-a-secret-versions-value.md), #980).
 - A burst of `secret set` takes a snapshot for each change that something
   followed. Retention thins snapshots as before (`snapshots_kept`, one a day
   in the window), so a burst replaces older snapshots in the newest slots.

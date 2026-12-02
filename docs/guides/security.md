@@ -120,8 +120,12 @@ Secrets arrive with M2.
 - **Operations.** `kronik secret set` reads the value from stdin, never
   from the command line, and does not echo it on a terminal;
   `kronik secret list` shows names, versions and version hashes but never
-  values; `kronik secret delete` marks every version deleted. Every
-  operation needs a reason.
+  values; `kronik secret delete` marks every version deleted;
+  `kronik secret restore` (admin) gives a node back the value of a recorded
+  version it lacks, read from stdin as well. It accepts only a value that
+  matches the version's keyed hash in the log, checks no value for a
+  version the node holds nor in a dry run, and records each attempt
+  (ADR 0177). Every operation needs a reason.
 - **A secret that cannot be fetched.** A secret from an external backend
   that is not cached and cannot be fetched within `[secrets] fetch_timeout`,
   or that the backend refuses, fails the effect that asked for it with

@@ -2152,9 +2152,28 @@ before then, the restored node's log records a version whose value it does
 not have. Every read that scrubs then answers 503 `SECRET_UNAVAILABLE`, and
 the daemon log repeats `secret rebuild failed` with `failed_version` naming
 the version, `on file: the retained file value cannot be read`. Neither
-`secret set` nor `secret delete` repairs that (#979; a repair is #980), so
-after changing a secret on a node you may have to restore, check that
-`ship.json` lists a snapshot taken after the change. In a checkout,
+`secret set` nor `secret delete` repairs that (#979). If you still have the
+value, give it back to the node, with an admin token:
+
+```sh
+printf %s "$VALUE" | kronik secret restore api-key --version 3 \
+  --reason "lost with the old host"
+```
+
+The version is the `N` of `failed_version` (`api-key@v3`). The node checks
+the value against the version's keyed hash in the log, so only the exact
+value is accepted, never a substitute, and it accepts one only for a version
+whose value it lacks. It writes the value to `keys/secrets.db` (deleted, if a
+`secret delete` came after it), rebuilds the inventory and answers whether
+the inventory is complete; the reads come back without a restart. While
+`inventory_complete` is `false`, the log names the next missing version.
+Each attempt is an audit event, `secret.restore` or `secret.restore.failed`,
+whose reason is withheld while the inventory cannot be certified; a dry run
+checks the version, not the value
+([ADR 0177](../adr/0177-restore-a-secret-versions-value.md)).
+Without the value nothing repairs the node, so after changing a secret on a
+node you may have to restore, check that `ship.json` lists a snapshot taken
+after the change. In a checkout,
 `demo/vps-restore.sh` does this with two data directories and one bucket
 (`scripts/s3.sh demo/vps-restore.sh` uses a local S3 server, moto's, in
 Docker).

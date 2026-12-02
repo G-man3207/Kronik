@@ -2314,7 +2314,7 @@ impl Prerequisites {
 /// Before a follower writes a leader's entries, it brings its keystore up
 /// to the revision the leader announced, fetches the code every
 /// `Deployment` names and the blobs the entries reference, and copies the
-/// secret store after a secret's change and the token store before a
+/// secret store after a secret's change or restore and the token store before a
 /// `ClusterMeta` entry: a committed entry's keys, code, blobs, secrets and
 /// tokens are on a majority (ADR 0170, ADR 0175). It deletes its copies of
 /// an erased subject's blobs before it writes the erasure. Shards above 0
@@ -2347,6 +2347,15 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
                 at = end;
                 match kind {
                     kronik_proto::kind::SECRET_VERSION | kronik_proto::kind::SECRET_LINK => {
+                        secrets_changed = true;
+                    }
+                    // `secret restore` put a value back in the leader's
+                    // store and changes no record of the secret (ADR 0177).
+                    kronik_proto::kind::AUDIT_EVENT
+                        if matches!(Record::decode(kind, payload),
+                            Ok(Record::AuditEvent(e))
+                                if e.action == kronik_sched::secrets::SECRET_RESTORE_ACTION) =>
+                    {
                         secrets_changed = true;
                     }
                     kronik_proto::kind::CLUSTER_META => meta_changed = true,

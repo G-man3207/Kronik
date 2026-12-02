@@ -173,6 +173,8 @@ pub fn required_scope(method: &str, segs: &[&str]) -> Scope {
         (_, ["v1", "audit"]) => Scope::Admin,
         ("POST", ["v1", "keys", "rewrap"]) => Scope::Admin,
         ("PUT" | "DELETE", ["v1", "secrets", _, "link"]) => Scope::Admin,
+        // A refusal tells whether a value matches a version's hash.
+        ("POST", ["v1", "secrets", _, "restore"]) => Scope::Admin,
         ("GET" | "HEAD", ["v1", "foreign", _, "logs"]) => Scope::Operate,
         ("GET" | "HEAD", _) => Scope::Read,
         ("PUT", ["v1", "policy"]) => Scope::Admin,
@@ -229,6 +231,7 @@ mod tests {
         assert_eq!(need("POST", "/v1/tokens"), Scope::Admin);
         assert_eq!(need("POST", "/v1/tokens/agent-1/revoke"), Scope::Admin);
         assert_eq!(need("GET", "/v1/audit"), Scope::Admin);
+        assert_eq!(need("POST", "/v1/secrets/token/restore"), Scope::Admin);
         assert_eq!(need("POST", "/v1/export/audit/rewind"), Scope::Operate);
         assert_eq!(need("GET", "/v1/foreign/pdf/logs"), Scope::Operate);
         assert_eq!(

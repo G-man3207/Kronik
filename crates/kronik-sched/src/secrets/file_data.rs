@@ -376,6 +376,27 @@ impl SecretRuntime {
         };
         self.finish_current_file_change(row, ticket).await
     }
+    /// After `secret restore` (ADR 0177): settles the name's write against
+    /// `newest`, the log's newest active built-in row, as `secret set` and
+    /// `secret delete` settle theirs. When the store's current version is
+    /// another one, as when an older version comes back while a newer one is
+    /// still missing, this fails and the rebuild settles the write with that
+    /// version's row.
+    pub(super) async fn finish_restored_file_change(
+        &self,
+        newest: &pb::SecretVersion,
+    ) -> Result<(), ApiError> {
+        let ticket = lock(&self.cache.state)
+            .names
+            .get(&newest.canonical_ref)
+            .and_then(|slot| slot.file_mutation.as_ref())
+            .filter(|pending| !pending.running && pending.sql_committed)
+            .map(|pending| pending.ticket)
+            .ok_or_else(unavailable)?;
+        self.finish_current_file_change(newest, ticket)
+            .await
+            .map(drop)
+    }
     async fn finish_current_file_change(
         &self,
         row: &pb::SecretVersion,

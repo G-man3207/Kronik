@@ -34,6 +34,10 @@ use zeroize::Zeroizing;
 
 use crate::Node;
 
+/// The action of the audit event of a `secret restore` that wrote its value
+/// (ADR 0177). A cluster's follower copies the leader's secret store when it
+/// meets one.
+pub const SECRET_RESTORE_ACTION: &str = "secret.restore";
 const NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const MAX_CATALOGUE_PAGES: usize = 1024;
 const MAX_INVENTORY_VALUES: usize = 65_536;
@@ -2713,6 +2717,233 @@ impl Node {
         })
         .await
     }
+
+    /// `secret restore` (ADR 0177): puts back the value of a recorded
+    /// built-in version that `keys/secrets.db` has no row for, as on a node
+    /// restored from a snapshot older than the version (#980). The value
+    /// must match the version hash the log records, so it is the value the
+    /// version had, never a substitute. Only a version without a row is
+    /// checked: a candidate cannot be tested against a value the node holds.
+    /// A dry run checks that the version qualifies, not the value.
+    ///
+    /// It writes no `SecretVersion`. It records the attempt as an audit event
+    /// with the caller's token and reason: `secret.restore` once the value is
+    /// written and the inventory rebuilt, or `secret.restore.failed` for a
+    /// value that does not match. As for `secret set`, the reason is withheld
+    /// while the inventory cannot be certified. It answers whether the
+    /// inventory is complete; another missing version leaves it incomplete.
+    pub async fn secret_restore(
+        &self,
+        name: &str,
+        version: u64,
+        value: Vec<u8>,
+        audit: &pb::Audit,
+        dry_run: bool,
+        auth: AuthLease,
+    ) -> Result<(SecretMeta, bool), ApiError> {
+        let value = Zeroizing::new(value);
+        auth.check()?;
+        invalid_name(name)?;
+        self.runtime()?.ready()?;
+        if audit.reason.trim().is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "An audit reason is required",
+            ));
+        }
+        let audit = audit.clone();
+        let name = name.to_owned();
+        owned(self, move |node| async move {
+            let runtime = node.runtime()?;
+            let guard = runtime.name_lock(&name).lock_owned().await;
+            auth.check()?;
+            let rows = node.secret_rows(Some(&name)).await?;
+            let row = rows
+                .iter()
+                .find(|row| {
+                    row.version == version
+                        && active(row)
+                        && !row.deleted
+                        && !row.version_hash.is_empty()
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::SecretNotFound,
+                        format!("The log records no version {version} of secret {name}"),
+                    )
+                })?;
+            if row.backend != "file" {
+                return Err(ApiError::new(
+                    ErrorCode::SecretExternal,
+                    format!(
+                        "Version {version} of secret {name} came from the {} backend; \
+                         only a built-in version can be restored",
+                        row.backend
+                    ),
+                ));
+            }
+            let physical = row
+                .source_version
+                .parse::<u64>()
+                .ok()
+                .filter(|physical| physical.to_string() == row.source_version)
+                .ok_or_else(unavailable)?;
+            let file = runtime.file.clone();
+            let held_name = name.clone();
+            let held = node
+                .env
+                .blocking("secret-restore-held", move || {
+                    file.has_version(&held_name, physical)
+                })
+                .await
+                .ok_or_else(unavailable)?
+                .map_err(|_| unavailable())?;
+            if held {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "This node holds version {version} of secret {name}; \
+                         only a version whose value it lacks can be restored"
+                    ),
+                ));
+            }
+            if dry_run {
+                auth.check()?;
+                return Ok((meta(&row), runtime.cache.complete(node.epoch())));
+            }
+            if runtime
+                .file
+                .version_hash(&name, version, &value)
+                .map_err(|_| unavailable())?
+                != row.version_hash
+            {
+                node.record_secret_restore(
+                    "secret.restore.failed",
+                    &name,
+                    version,
+                    &value,
+                    audit,
+                    Some(ErrorCode::BadRequest),
+                    auth,
+                )
+                .await?;
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "The value does not match the recorded hash of version {version} \
+                         of secret {name}"
+                    ),
+                ));
+            }
+            // A recorded deletion that covers the version: the value comes
+            // back deleted, a scrub needle, as the source store held it.
+            let through = rows
+                .iter()
+                .filter(|row| active(row) && row.deleted && row.backend == "file")
+                .filter_map(|row| row.source_version.parse::<u64>().ok())
+                .filter(|through| *through >= physical)
+                .max();
+            let file = runtime.file.clone();
+            let write_name = name.clone();
+            let written = value.clone();
+            let nonce = node.env.random_bytes::<24>();
+            let worker_env = node.env.clone();
+            let (token, wall) = (audit.token_id.clone(), audit.wall_time_ms);
+            node.env
+                .blocking("secret-file-restore", move || {
+                    let deletion = match through {
+                        Some(through) => Some(
+                            file.stored_deletion_floor(&write_name)?
+                                .filter(|floor| floor.through_version >= through)
+                                .unwrap_or(kronik_privacy::SecretDeletionFloor {
+                                    through_version: through,
+                                    applied_wall_ms: worker_env.clock.wall_ms(),
+                                }),
+                        ),
+                        None => None,
+                    };
+                    file.restore_at(
+                        &write_name,
+                        physical,
+                        &written,
+                        nonce,
+                        wall,
+                        &token,
+                        "kronik secret restore",
+                        deletion,
+                    )?;
+                    file.sync_parent_directory()
+                })
+                .await
+                .ok_or_else(unavailable)?
+                .map_err(|_| unavailable())?;
+            // A fetch that met the missing row left a negative entry; the
+            // row is back, as after `secret set`.
+            for scope in [Scope::row(&row), Scope::config(&name, &node.config_now())] {
+                if scope.backend == "file" {
+                    runtime.cache.clear_negative(&scope);
+                    runtime
+                        .cache
+                        .clear_negative_version(&scope, Some(&row.source_version));
+                }
+            }
+            if let Some(newest) = rows
+                .iter()
+                .rev()
+                .find(|row| active(row) && row.backend == "file")
+            {
+                let _ = runtime.finish_restored_file_change(newest).await;
+            }
+            drop(guard);
+            // The record follows the rebuild, so that its reason is kept
+            // when this version was the last one missing.
+            let complete = node.wait_secret_inventory(auth.clone()).await.is_ok();
+            node.record_secret_restore(
+                SECRET_RESTORE_ACTION,
+                &name,
+                version,
+                &value,
+                audit,
+                None,
+                auth,
+            )
+            .await?;
+            Ok((meta(&row), complete))
+        })
+        .await
+    }
+
+    /// Records a `secret restore` attempt: the caller's token and reason and
+    /// the version. The reason is scrubbed against the inventory and the
+    /// candidate `value`, as `secret set` scrubs its reason, and withheld
+    /// while the inventory cannot be certified.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_secret_restore(
+        &self,
+        action: &str,
+        name: &str,
+        version: u64,
+        value: &[u8],
+        audit: pb::Audit,
+        code: Option<ErrorCode>,
+        auth: AuthLease,
+    ) -> Result<(), ApiError> {
+        let mut details = BTreeMap::from([("version".to_owned(), version.to_string())]);
+        if let Some(code) = code {
+            details.insert("code".into(), code.as_str().into());
+        }
+        let values = self.secret_values().ok();
+        let patterns = values.as_ref().map(|values| {
+            let mut patterns = crate::effects::secret_patterns(values);
+            patterns.push((name, value));
+            patterns
+        });
+        let record =
+            self.audit_event_record_scrubbed(action, name, details, audit, patterns.as_deref())?;
+        self.commit_authorized(record, auth).await.map(drop)
+    }
+
     pub async fn secret_history(&self, name: &str) -> Result<Vec<pb::SecretVersion>, ApiError> {
         invalid_name(name)?;
         self.secret_rows(Some(name)).await
