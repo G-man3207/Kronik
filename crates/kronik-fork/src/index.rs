@@ -116,6 +116,7 @@ fn config_view(r: &Record) -> Option<Record> {
         | Record::PrivacyMode(_)
         | Record::SimulatorConfig(_)
         | Record::SecretLink(_) => Some(r.clone()),
+        Record::SecretVersion(v) if v.epoch > 0 => Some(r.clone()),
         _ => r
             .rebase_switch()
             .and_then(|(_, sw)| sw.deployment.clone())

@@ -225,6 +225,30 @@ fn legacy_fence_preserves_known_max_value_and_floors_unknown_names() {
     );
 }
 
+/// A cluster of several shards writes an active built-in version as a
+/// configuration epoch, which the other shards copy (#1069).
+#[test]
+fn an_active_version_with_an_epoch_is_configuration() {
+    let mut db = memory();
+    apply(&mut db, fence(0)).unwrap();
+    let reserved = version("key", 1, Phase::Reserved);
+    apply(&mut db, Record::SecretVersion(reserved)).unwrap();
+    assert_eq!(db.config_epoch().unwrap(), 0);
+    let first = pb::SecretVersion {
+        epoch: 4,
+        ..version("key", 1, Phase::Active)
+    };
+    apply(&mut db, Record::SecretVersion(first.clone())).unwrap();
+    // The same record again changes nothing.
+    apply(&mut db, Record::SecretVersion(first.clone())).unwrap();
+    assert_eq!(db.config_epoch().unwrap(), 4);
+    assert_eq!(db.epoch_lsn(4).unwrap(), Some(3));
+    let records = db.config_records().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1, Record::SecretVersion(first.clone()));
+    assert_eq!(current(&db, "key"), Some(first));
+}
+
 #[test]
 fn links_are_configuration_barriers_with_monotone_history_and_bound_provenance() {
     let mut db = memory();

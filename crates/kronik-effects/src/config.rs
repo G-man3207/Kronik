@@ -432,6 +432,9 @@ pub struct Config {
     simulators: BTreeMap<String, pb::SimulatorConfig>,
     /// Links are configuration: even unlink retains its admitted generation.
     secret_links: BTreeMap<String, pb::SecretLink>,
+    /// The newest built-in version of each secret that is an epoch: in a
+    /// cluster of several shards, every version written (ADR 0178).
+    secret_versions: BTreeMap<String, pb::SecretVersion>,
     /// Installation default for `sql_bytes_per_actor` when a kind has no
     /// value in a `Limits` record. `None` keeps [`KindLimits::default`]
     /// (1 GiB), which DST and tests rely on.
@@ -502,6 +505,10 @@ impl Config {
                 self.epoch = self.epoch.max(link.epoch);
                 self.secret_links.insert(link.name.clone(), link.clone());
             }
+            Record::SecretVersion(v) if v.epoch > 0 => {
+                self.epoch = self.epoch.max(v.epoch);
+                self.secret_versions.insert(v.name.clone(), v.clone());
+            }
             _ => {}
         }
     }
@@ -516,6 +523,12 @@ impl Config {
     pub fn secret_is_linked(&self, name: &str) -> bool {
         self.secret_link(name)
             .is_some_and(|link| !link.backend.is_empty())
+    }
+
+    /// The built-in version of `name` in force on every shard of a cluster;
+    /// `None` outside one, and for a version that is not an epoch.
+    pub fn secret_version(&self, name: &str) -> Option<&pb::SecretVersion> {
+        self.secret_versions.get(name)
     }
 
     pub fn secret_links(&self) -> impl Iterator<Item = &pb::SecretLink> {
@@ -668,6 +681,7 @@ impl ConfigHistory {
                 Record::PrivacyMode(p) => p.epoch,
                 Record::SimulatorConfig(m) => m.epoch,
                 Record::SecretLink(link) => link.epoch,
+                Record::SecretVersion(v) if v.epoch > 0 => v.epoch,
                 _ => continue,
             };
             if e <= epoch {
