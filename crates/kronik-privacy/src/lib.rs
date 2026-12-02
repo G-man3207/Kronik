@@ -62,6 +62,8 @@ pub enum PrivacyError {
     SecretRowIncomplete,
     #[error("secret version is covered by a retained deletion floor")]
     SecretDeleted,
+    #[error("the secret store already has a row for this secret version")]
+    SecretVersionPresent,
     #[error("secret store is not backed by a database file")]
     FileStoreRequired,
     #[error("the original secret-store writer is busy")]
@@ -1407,6 +1409,78 @@ impl SecretStore {
         Ok(n)
     }
 
+    /// Whether the store has a row for `name` at physical `version`, deleted
+    /// or not, whether or not it can be decrypted. Reads no value.
+    pub fn has_version(&self, name: &str, version: u64) -> Result<bool, PrivacyError> {
+        let version = sql_version(version)?;
+        let present: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM secrets WHERE name = ?1 AND version = ?2",
+                params![name, version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(present.is_some())
+    }
+
+    /// Puts back the value of a recorded version that this store has no
+    /// row for, at its physical `version` (ADR 0177). The caller has checked
+    /// `value` against the version hash the log records. Refused with
+    /// [`PrivacyError::SecretVersionPresent`] when a row exists, whatever it
+    /// holds. `deletion` is a recorded deletion that covers the version and
+    /// that the store may lack: it is applied as [`Self::delete`] applies
+    /// one. A version under a deletion floor is stored deleted, a scrub
+    /// needle only, as the source store held it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_at(
+        &self,
+        name: &str,
+        version: u64,
+        value: &[u8],
+        nonce: [u8; 24],
+        wall_ms: u64,
+        token_id: &str,
+        reason: &str,
+        deletion: Option<SecretDeletionFloor>,
+    ) -> Result<SecretMeta, PrivacyError> {
+        if !valid_name(name) {
+            return Err(PrivacyError::InvalidName(name.to_owned()));
+        }
+        let sql_version = sql_version(version)?;
+        let wall = i64::try_from(wall_ms).map_err(|_| PrivacyError::InvalidTimestamp)?;
+        let mutation = self.begin_mutation(name, version)?;
+        if self.has_version(name, version)? {
+            return Err(PrivacyError::SecretVersionPresent);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let ciphertext = self.encrypt(name, version, value, nonce)?;
+        let version_hash = self.version_hash(name, version, value)?;
+        tx.execute(
+            "INSERT INTO secrets (name, version, nonce, ciphertext, version_hash, created_wall_ms, token_id, reason) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![name, sql_version, &nonce[..], ciphertext, version_hash, wall, token_id, reason],
+        )?;
+        if let Some(deletion) = deletion {
+            apply_deletion(&tx, name, deletion)?;
+        }
+        if let Some(floor) = deletion_floor(&tx, name)? {
+            apply_deletion(&tx, name, floor)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        if let Some(mutation) = mutation {
+            mutation.committed()?;
+        }
+        Ok(SecretMeta {
+            name: name.to_owned(),
+            version,
+            version_hash,
+            created_wall_ms: wall_ms,
+        })
+    }
+
     /// Every stored secret value, every version of it (a rotated value can
     /// still be in logs and outputs written before the rotation), for
     /// scanning outputs (scrubbing), including deleted encrypted versions and
@@ -1481,6 +1555,70 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         assert!(!SecretStore::open(conn, &master).unwrap().fresh_at_open());
+    }
+
+    /// ADR 0177: a restore fills only a missing row, stored as `set_at`
+    /// stores one, and deleted when a deletion covers it.
+    #[test]
+    fn a_restore_fills_only_a_missing_row_and_keeps_deletions() {
+        let s = store(5);
+        let held = s
+            .set_at("token", 1, b"first", [1; 24], 10, "op", "set")
+            .unwrap();
+        assert!(s.has_version("token", 1).unwrap());
+        assert!(!s.has_version("token", 2).unwrap());
+        assert!(matches!(
+            s.restore_at("token", 1, b"other", [2; 24], 11, "op", "r", None),
+            Err(PrivacyError::SecretVersionPresent)
+        ));
+        assert_eq!(s.version("token", 1).unwrap().unwrap().meta, held);
+
+        // A live version comes back as `set_at` would have stored it.
+        let restored = s
+            .restore_at("token", 2, b"second", [3; 24], 12, "op", "r", None)
+            .unwrap();
+        assert_eq!(
+            restored.version_hash,
+            s.version_hash("token", 2, b"second").unwrap()
+        );
+        assert_eq!(s.current("token").unwrap().unwrap().value, b"second");
+
+        // A recorded deletion the store lacks is applied with the row: the
+        // value is a scrub needle only, and the earlier versions go too.
+        let floor = SecretDeletionFloor {
+            through_version: 3,
+            applied_wall_ms: 13,
+        };
+        s.restore_at("token", 3, b"third", [4; 24], 13, "op", "r", Some(floor))
+            .unwrap();
+        assert!(s.current("token").unwrap().is_none());
+        assert!(s.version("token", 3).unwrap().is_none());
+        assert_eq!(
+            s.retained_version_for_scrub("token", 3)
+                .unwrap()
+                .unwrap()
+                .value,
+            b"third"
+        );
+        assert_eq!(s.stored_deletion_floor("token").unwrap(), Some(floor));
+
+        // Under the store's own floor a row comes back deleted as well.
+        s.set_at("other", 1, b"gone", [5; 24], 14, "op", "set")
+            .unwrap();
+        s.delete("other", 2, 15).unwrap();
+        s.conn()
+            .execute("DELETE FROM secrets WHERE name = 'other'", [])
+            .unwrap();
+        s.restore_at("other", 1, b"gone", [6; 24], 16, "op", "r", None)
+            .unwrap();
+        assert!(s.current("other").unwrap().is_none());
+        assert_eq!(
+            s.retained_version_for_scrub("other", 1)
+                .unwrap()
+                .unwrap()
+                .value,
+            b"gone"
+        );
     }
 
     #[test]
