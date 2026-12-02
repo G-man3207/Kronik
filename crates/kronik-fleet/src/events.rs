@@ -7,7 +7,7 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{SourcePos, hex};
 use kronik_otel::audit::{Line, Mapper};
 use kronik_proto::{Record, log::v1 as pb};
-use kronik_sched::ShardReader;
+use kronik_sched::{ShardReadPoint, ShardReader, ShardRecordPage};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "kronik.event/v1";
@@ -335,10 +335,50 @@ pub struct Page {
     pub more: bool,
 }
 
+/// The committed records a page reads: a node's own [`ShardReader`], or
+/// the records another shard's leader read with its own (M16).
+pub trait Records: Sync {
+    /// Where the source stands: its domain, applied LSN and retention.
+    fn point(&self) -> &ShardReadPoint;
+    /// The source is still the one captured.
+    fn check(&self) -> Result<(), ApiError>;
+    /// The records after `after`, at most [`MAX_SCAN_RECORDS`] and about
+    /// [`MAX_PAGE_BYTES`] of them.
+    fn scan(&self, after: u64) -> impl Future<Output = Result<ShardRecordPage, ApiError>> + Send;
+}
+
+impl Records for ShardReader {
+    fn point(&self) -> &ShardReadPoint {
+        ShardReader::point(self)
+    }
+
+    fn check(&self) -> Result<(), ApiError> {
+        ShardReader::check(self)
+    }
+
+    fn scan(&self, after: u64) -> impl Future<Output = Result<ShardRecordPage, ApiError>> + Send {
+        self.local_export_page(after, MAX_SCAN_RECORDS as usize, MAX_PAGE_BYTES)
+    }
+}
+
+impl<R: Records + Send> Records for std::sync::Arc<R> {
+    fn point(&self) -> &ShardReadPoint {
+        R::point(self)
+    }
+
+    fn check(&self) -> Result<(), ApiError> {
+        R::check(self)
+    }
+
+    fn scan(&self, after: u64) -> impl Future<Output = Result<ShardRecordPage, ApiError>> + Send {
+        R::scan(self, after)
+    }
+}
+
 /// Bounded actor-log page.
 /// A gap is acknowledged explicitly before reading events at its returned cursor.
 pub async fn page(
-    reader: &ShardReader,
+    reader: &impl Records,
     mapper: &Mapper,
     identity: &Identity,
     cursor: &ResumeCursor,
@@ -398,9 +438,7 @@ pub async fn page(
         result.more = first <= applied;
         return Ok(result);
     }
-    let scan = reader
-        .local_export_page(next_lsn - 1, MAX_SCAN_RECORDS as usize, MAX_PAGE_BYTES)
-        .await?;
+    let scan = reader.scan(next_lsn - 1).await?;
     let mut bytes = 0;
     let mut complete = true;
     'records: for (source, committed) in scan.records {
