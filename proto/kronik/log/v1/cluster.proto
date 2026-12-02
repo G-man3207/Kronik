@@ -48,6 +48,7 @@ message ClusterMeta {
     ClusterPinned pinned = 3;
     ClusterBarrier barrier = 4;
     ClusterTokens tokens = 5;
+    ClusterKeys keys = 6;
   }
 }
 
@@ -80,6 +81,14 @@ message ClusterBarrier {
 // writes this entry, so a committed change is on a majority (#1073).
 message ClusterTokens {
   // The store's revision after the change: its tokens plus its revocations.
+  uint64 revision = 1;
+}
+
+// The privacy keystore of shard 0's leader (`keys/keystore.db`, which is
+// outside the log), as a follower copies it before it writes this entry: the
+// subject keys that the leader grants other shards are on a majority (#1070).
+message ClusterKeys {
+  // The store's revision.
   uint64 revision = 1;
 }
 

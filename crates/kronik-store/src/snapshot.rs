@@ -1571,6 +1571,50 @@ pub fn discard_interrupted_bulk_replay(branch_dir: &Path) -> Result<bool, StoreE
     Ok(true)
 }
 
+/// Removes `state.db` and the actor databases of a branch whose node does
+/// not run, and what an install or an integrity hash left of them: the next
+/// start rebuilds them from a snapshot and the log. An interrupted removal
+/// is finished by that start.
+pub fn discard_state(branch_dir: &Path) -> Result<(), StoreError> {
+    recover_interrupted_install(branch_dir)?;
+    let state = branch_dir.join("state.db");
+    if !state.exists() && !branch_dir.join("sql").exists() {
+        return Ok(());
+    }
+    mark_state(branch_dir)?;
+    discard_interrupted_bulk_replay(branch_dir)?;
+    Ok(())
+}
+
+/// Marks the state of a node that starts or runs, durably: once it does not,
+/// [`discard_marked_state`] removes it, and a start begins without it.
+pub fn mark_state(branch_dir: &Path) -> Result<(), StoreError> {
+    let state = branch_dir.join("state.db");
+    if bulk_marker(&state).exists() {
+        return Ok(());
+    }
+    write_bulk_marker(&state, 0)
+}
+
+/// Takes the mark away.
+pub fn unmark_state(branch_dir: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(bulk_marker(&branch_dir.join("state.db"))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(bulk_io(e)),
+        _ => Ok(()),
+    }
+}
+
+/// [`discard_state`], if the state is marked ([`mark_state`], or an
+/// interrupted bulk replay). Returns whether it is.
+pub fn discard_marked_state(branch_dir: &Path) -> Result<bool, StoreError> {
+    let marked = bulk_marker(&branch_dir.join("state.db")).exists();
+    if marked {
+        discard_state(branch_dir)?;
+        discard_interrupted_bulk_replay(branch_dir)?;
+    }
+    Ok(marked)
+}
+
 #[cfg(test)]
 mod tests {
     //! The applied LSN of an actor database is where its last change was; an
@@ -1587,6 +1631,46 @@ mod tests {
 
     use super::*;
     use crate::sql::TurnOpts;
+
+    /// A follower's state from before an erasure goes whole, also when a
+    /// crash cut the removal short (#1070).
+    #[test]
+    fn discarded_state_is_gone_after_a_crash_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        discard_state(dir.path()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let fill = || {
+            std::fs::create_dir_all(path("sql/ab")).unwrap();
+            for f in ["state.db", "state.db-wal", "state.db-shm", "sql/ab/x.db"] {
+                std::fs::write(path(f), "a row").unwrap();
+            }
+        };
+        fill();
+        std::fs::create_dir(path("log")).unwrap();
+        discard_state(dir.path()).unwrap();
+        fill();
+        std::fs::remove_file(path("state.db")).unwrap();
+        discard_state(dir.path()).unwrap();
+        // A removal that a crash cut short.
+        fill();
+        mark_state(dir.path()).unwrap();
+        std::fs::remove_file(path("state.db")).unwrap();
+        assert!(discard_marked_state(dir.path()).unwrap());
+        assert!(!discard_marked_state(dir.path()).unwrap());
+        // A node that marked its state twice, and one that left nothing.
+        fill();
+        mark_state(dir.path()).unwrap();
+        mark_state(dir.path()).unwrap();
+        assert!(discard_marked_state(dir.path()).unwrap());
+        mark_state(dir.path()).unwrap();
+        assert!(discard_marked_state(dir.path()).unwrap());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["log"]);
+    }
 
     /// A store over files in `dir` (`state.db`, `sql/`), as the daemon opens
     /// one, with `actors` registered as SQL actors whose databases have the

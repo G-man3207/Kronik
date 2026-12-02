@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS trees (
 CREATE TABLE IF NOT EXISTS segments (
   start INTEGER PRIMARY KEY, last_lsn INTEGER NOT NULL, last_time_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS erasures (
-  subject TEXT PRIMARY KEY, key_version INTEGER NOT NULL, lsn INTEGER NOT NULL) WITHOUT ROWID;
+  subject TEXT PRIMARY KEY, key_version INTEGER NOT NULL, lsn INTEGER NOT NULL,
+  epoch INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sql_subjects (
   subject TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
   PRIMARY KEY (subject, kind, key)) WITHOUT ROWID;
@@ -415,6 +416,16 @@ impl StateDb {
         )?;
         if !has_sealed {
             conn.execute_batch("ALTER TABLE kv ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // #1070: a value another shard sent predates an erasure by its epoch;
+        // older databases, all of one shard, gain the column.
+        let has_epoch: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('erasures') WHERE name = 'epoch'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_epoch {
+            conn.execute_batch("ALTER TABLE erasures ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")?;
         }
         add_queued_subjects(&conn, false)?;
         add_subject_columns(&conn)?;
@@ -925,9 +936,14 @@ impl StateDb {
                     // (M26 §9.3).
                     blobs::erase_blobs(&tx, &e.subject, e.key_version, c.lsn)?;
                     tx.prepare_cached(
-                        "INSERT OR REPLACE INTO erasures (subject, key_version, lsn) VALUES (?1, ?2, ?3)",
+                        "INSERT OR REPLACE INTO erasures (subject, key_version, lsn, epoch) VALUES (?1, ?2, ?3, ?4)",
                     )?
-                    .execute(rusqlite::params![e.subject, e.key_version, c.lsn as i64])?;
+                    .execute(rusqlite::params![
+                        e.subject,
+                        e.key_version,
+                        c.lsn as i64,
+                        i(e.epoch)
+                    ])?;
                 }
                 Record::EngineUpgrade(u) => {
                     epoch = epoch.max(u.epoch);
@@ -1537,12 +1553,13 @@ impl StateDb {
     }
 
     /// The LSN of the record that made configuration epoch `epoch`: a
-    /// `Deployment`, `Policy` or configuration record.
+    /// `Deployment`, `Policy`, `Erasure` or configuration record.
     pub fn epoch_lsn(&self, epoch: u64) -> Result<Option<Lsn>, StoreError> {
         let lsn: Option<i64> = self.conn.query_row(
             "SELECT max(lsn) FROM (SELECT lsn FROM deployments WHERE epoch = ?1 \
              UNION ALL SELECT lsn FROM config_records WHERE epoch = ?1 \
-             UNION ALL SELECT lsn FROM policies WHERE epoch = ?1)",
+             UNION ALL SELECT lsn FROM policies WHERE epoch = ?1 \
+             UNION ALL SELECT lsn FROM erasures WHERE epoch = ?1)",
             [i(epoch)],
             |r| r.get(0),
         )?;
@@ -1718,14 +1735,21 @@ impl StateDb {
         Ok(rows.collect::<Result<_, _>>()?)
     }
     /// Every subject with an applied `Erasure` record: the last key version
-    /// it erased and the record's LSN. A value of the subject recorded at a
-    /// lower LSN predates the erasure (docs/design/m8-privacy.md §6.8).
-    pub fn erasure_records(&self) -> Result<Vec<(String, u32, Lsn)>, StoreError> {
+    /// it erased, the record's LSN and its epoch (0 before the epoch was
+    /// kept). A value of the subject recorded at a lower LSN, or sent by
+    /// another shard that had not applied the epoch, predates the erasure
+    /// (docs/design/m8-privacy.md §6.8).
+    pub fn erasure_records(&self) -> Result<Vec<(String, u32, Lsn, u64)>, StoreError> {
         let mut st = self
             .conn
-            .prepare_cached("SELECT subject, key_version, lsn FROM erasures")?;
+            .prepare_cached("SELECT subject, key_version, lsn, epoch FROM erasures")?;
         let rows = st.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as Lsn))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, i64>(2)? as Lsn,
+                r.get::<_, i64>(3)? as u64,
+            ))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -3853,6 +3877,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&released.message_id]
         );
+    }
+
+    /// #1070: a shard knows the epoch of each erasure it has, which a value
+    /// from another shard is compared with; a `state.db` from before the
+    /// column opens with epoch 0.
+    #[test]
+    fn an_erasure_keeps_its_epoch() {
+        let erasure = |subject: &str, epoch| {
+            Record::Erasure(pb::Erasure {
+                subject: subject.into(),
+                key_version: 1,
+                epoch,
+                ..Default::default()
+            })
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE erasures (subject TEXT PRIMARY KEY, key_version INTEGER NOT NULL, \
+             lsn INTEGER NOT NULL) WITHOUT ROWID; \
+             INSERT INTO erasures VALUES ('user:old', 2, 0);",
+        )
+        .unwrap();
+        let mut db = StateDb::open(conn).unwrap();
+        let old = ("user:old".to_owned(), 2, 0, 0);
+        assert_eq!(db.erasure_records().unwrap(), vec![old.clone()]);
+
+        db.apply(&[
+            committed(1, erasure("user:1", 4)),
+            committed(2, erasure("user:1", 6)),
+        ])
+        .unwrap();
+        assert_eq!(
+            db.erasure_records().unwrap(),
+            vec![("user:1".to_owned(), 1, 2, 6), old]
+        );
+        assert_eq!(db.epoch_lsn(6).unwrap(), Some(2));
+        assert_eq!(db.epoch_lsn(5).unwrap(), None);
+        assert_eq!(db.config_epoch().unwrap(), 6);
     }
 
     /// An unreadable saved answer cannot keep plaintext or a failure: the

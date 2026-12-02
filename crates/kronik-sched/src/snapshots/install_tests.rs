@@ -112,3 +112,32 @@ fn prepare_state_restores_an_actor_tree_an_install_left_aside() {
     );
     assert!(!branch.join(".snapshot-install-old").exists());
 }
+
+/// The state a cluster's node installs can be from before an erasure in the
+/// log: a member that stops here, at whatever point, deletes it (I7).
+#[test]
+fn what_a_clusters_node_installs_is_marked_before() {
+    let dir = tempfile::tempdir().unwrap();
+    snapshot_dir(dir.path());
+    let left = || discard_marked_state(dir.path(), "main").unwrap();
+    let state = dir.path().join("branches/main/state.db");
+    prepare_state(dir.path(), "main").unwrap();
+    assert!(state.exists() && !left(), "a single node");
+    std::fs::remove_file(&state).unwrap();
+
+    let keys = dir.path().join("keys");
+    std::fs::remove_dir_all(&keys).unwrap();
+    let failing = watch(dir.path(), move |op| *op == Op::Sync(keys.clone()));
+    prepare_member_state(dir.path(), "main", true).unwrap_err();
+    drop(failing);
+    assert!(left(), "not marked before the install");
+    prepare_member_state(dir.path(), "main", true).unwrap();
+    assert!(state.exists() && left() && !state.exists());
+    // A state that is there has nothing that an erasure in the log deletes.
+    prepare_state(dir.path(), "main").unwrap();
+    assert_eq!(
+        prepare_member_state(dir.path(), "main", true).unwrap(),
+        None
+    );
+    assert!(state.exists() && !left());
+}

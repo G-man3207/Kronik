@@ -39,7 +39,8 @@ use kronik_runtime::{CodeStore, PoolSize, build_engine};
 use kronik_sched::connections::RecordingTransport;
 use kronik_sched::secrets::{SecretAnswer, SecretQuery};
 use kronik_sched::{
-    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, NodeParts, RemoteDone, RemoteJob,
+    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, NodeParts, PrivacyAnswer,
+    PrivacyQuery, RemoteDone, RemoteJob,
 };
 use kronik_sim::bao::SimNet;
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
@@ -186,6 +187,15 @@ impl ClusterLink for Link {
             let jobs = jobs.clone();
             Box::pin(async move { node.run_remote(jobs).await })
         })
+    }
+
+    /// Privacy mode is off here (`shards.rs`).
+    fn privacy(
+        &self,
+        _shard: u32,
+        _query: PrivacyQuery,
+    ) -> BoxFuture<'static, Result<PrivacyAnswer, ApiError>> {
+        Box::pin(async { Err(ApiError::new(ErrorCode::NotLeader, "no keystore")) })
     }
 
     fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
@@ -351,6 +361,8 @@ impl World {
                             link: Arc::new(Link(w.clone())),
                             code: w.code.clone(),
                             permits: Arc::new(tokio::sync::Semaphore::new(4)),
+                            snapshots: Arc::new(tokio::sync::Semaphore::new(1)),
+                            keystore: Arc::default(),
                         }),
                         ..NodeConfig::default()
                     },

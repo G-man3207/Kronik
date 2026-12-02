@@ -17,7 +17,7 @@ impl Sealer {
         if !crate::keystore::valid_subject(subject) {
             return Err(PrivacyError::InvalidSubject(subject.to_owned()));
         }
-        let ks = self.keystore.as_ref().ok_or_else(|| {
+        let ks = self.keystore().ok_or_else(|| {
             PrivacyError::Decrypt("source key preparation needs a keystore".into())
         })?;
         let mut fresh = Zeroizing::new([0u8; 32]);
@@ -64,7 +64,7 @@ impl Sealer {
                 "prepared sealing requires its own tagged plaintext".into(),
             ));
         }
-        let ks = self.keystore.as_ref().ok_or_else(|| {
+        let ks = self.keystore().ok_or_else(|| {
             PrivacyError::Decrypt("prepared sealing needs its physical keystore".into())
         })?;
         ks.with_current_prepared(prepared, || {

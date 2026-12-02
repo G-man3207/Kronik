@@ -21,6 +21,7 @@ use prost::Message as _;
 
 use super::*;
 use crate::connections::remote::{Edge, GatewayAnswer, GatewayCall};
+use crate::privacy::shard::{PrivacyAnswer, PrivacyQuery};
 use kronik_core::env::BoxFuture;
 
 /// The most messages one delivery to a shard carries.
@@ -57,19 +58,33 @@ pub trait ClusterLink: Send + Sync + 'static {
         &self,
         query: crate::secrets::SecretQuery,
     ) -> BoxFuture<'static, Result<crate::secrets::SecretAnswer, ApiError>>;
+    /// Asks the node that leads `shard` about privacy. An answer with an LSN
+    /// resolves once this member's log of shard 0 has committed through it:
+    /// its copy of the keystore is as new as the answer.
+    fn privacy(
+        &self,
+        shard: u32,
+        query: PrivacyQuery,
+    ) -> BoxFuture<'static, Result<PrivacyAnswer, ApiError>>;
     /// Asks the gateway (the node that leads shard 0) about the connections
     /// it holds. `NOT_LEADER`: the call did not get there; after any other
     /// error it may have.
     fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>>;
 }
 
-/// [`NodeConfig::cluster`]: the member's link, and the code store and turn
+/// [`NodeConfig::cluster`]: the member's link, and the code store and
 /// permits its nodes share.
 #[derive(Clone)]
 pub struct Cluster {
     pub link: Arc<dyn ClusterLink>,
     pub code: Arc<CodeStore>,
     pub permits: Arc<Semaphore>,
+    /// The snapshots after an erasure that the nodes of shards above 0 take
+    /// at once: every shard the member leads copies an erasure at one time.
+    pub snapshots: Arc<Semaphore>,
+    /// What the nodes of the shards above 0 read shard 0's keystore from:
+    /// shard 0's node puts its own there.
+    pub keystore: Arc<kronik_privacy::sealer::KeystoreSlot>,
 }
 
 impl std::fmt::Debug for Cluster {
@@ -95,6 +110,10 @@ pub struct RemoteJob {
     /// The session of the hub that sends a connection's open (ADR 0180).
     #[prost(string, tag = "6")]
     pub gateway: String,
+    /// The epoch of the sender's newest erasure: what the input has of a
+    /// subject erased since predates it ([`Born::Epoch`]).
+    #[prost(uint64, tag = "7")]
+    pub erasures: u64,
 }
 
 /// What became of a [`RemoteJob`].
@@ -238,6 +257,8 @@ pub fn copied_epoch(record: &Record) -> Option<u64> {
         Record::SimulatorConfig(c) => Some(c.epoch),
         Record::SecretLink(l) => Some(l.epoch),
         Record::SecretVersion(v) if v.epoch > 0 => Some(v.epoch),
+        Record::PrivacyMode(m) => Some(m.epoch),
+        Record::Erasure(e) => Some(e.epoch),
         _ => None,
     }
 }
@@ -253,24 +274,15 @@ impl Node {
     }
 
     /// NOT_IMPLEMENTED for what a cluster of more than one shard cannot do
-    /// yet: shards above 0 have no key store of their own, and replay is
-    /// shard 0's (docs/design/m16-cluster.md §9).
+    /// yet: replay is shard 0's (docs/design/m16-cluster.md §9).
     pub(crate) fn sharded_refusal(&self, record: &Record) -> Result<(), ApiError> {
-        if self.sharded().is_none() {
+        if self.sharded().is_none() || !matches!(record, Record::StateRebase(_)) {
             return Ok(());
         }
-        let what = match record {
-            Record::PrivacyMode(m) if m.mode == pb::PrivacyState::On as i32 => "privacy mode",
-            Record::Erasure(_) => "erasure",
-            Record::StateRebase(_) => "a promote that rebases state",
-            _ => return Ok(()),
-        };
         Err(ApiError::new(
             ErrorCode::NotImplemented,
-            format!(
-                "{what} is not available in a cluster of more than one shard in this version; \
-                 a cluster made with `kronik cluster init --shards 1` has it"
-            ),
+            "a promote that rebases state is not available in a cluster of more than one shard \
+             in this version; a cluster made with `kronik cluster init --shards 1` has it",
         ))
     }
 
@@ -339,19 +351,76 @@ impl Node {
             _ => Vec::new(),
         };
         self.prepare_secret_copy(&record).await?;
+        // A turn's record is sealed and appended under this fence: one after
+        // a `PrivacyMode` is sealed by it, and one after an `Erasure` knows
+        // of it (crate::erasure).
+        let fence = match &record {
+            Record::PrivacyMode(_) | Record::Erasure(_) => {
+                Some(self.erase_lock.clone().write_owned().await)
+            }
+            _ => None,
+        };
+        let mut undo = None;
+        if let Record::Erasure(e) = &record {
+            self.check_erasure(&e.subject).inspect_err(|blocked| {
+                tracing::error!(
+                    shard = self.cfg.shard,
+                    epoch,
+                    error = %blocked.message,
+                    "a row keeps this shard from copying an erasure: no turn of a shard that \
+                     has copied it starts until the row goes"
+                );
+            })?;
+            let mut marks = lock(&self.erasure_marks);
+            undo = Some(marks.begin(&e.subject));
+            marks.keys_erased(&e.subject, e.key_version);
+        }
         let _gate = self.gate.switch().await;
-        let lsn = self
+        let committed = self
             .commit_origin(record.clone(), OperationOrigin::Internal)
-            .await?;
+            .await;
+        let lsn = match (committed, undo) {
+            (Ok(lsn), _) => lsn,
+            (Err(e), undo) => {
+                if let Some(undo) = undo {
+                    lock(&self.erasure_marks).undo(undo);
+                }
+                return Err(e);
+            }
+        };
+        let mut erased = None;
         match record {
             Record::Deployment(d) => {
                 lock(&self.config).push(Record::Deployment(d));
                 self.install_code(installs, epoch);
             }
             other => {
+                match &other {
+                    Record::PrivacyMode(m) => {
+                        self.sealer.set_on(m.mode == pb::PrivacyState::On as i32);
+                    }
+                    Record::Erasure(e) => {
+                        self.sealer.forget(&e.subject);
+                        self.erasure_applied(&e.subject, e.key_version, lsn, epoch);
+                        erased = self.me();
+                    }
+                    _ => {}
+                }
                 lock(&self.config).push(other);
                 self.publish_secret_config_epoch(|| self.epoch.store(epoch, Ordering::Release));
             }
+        }
+        drop(fence);
+        if let Some(node) = erased {
+            // In the background: the barrier waits for this copy, not for
+            // the snapshot.
+            self.env.spawn("erasure", async move {
+                node.delete_erased_blobs_logged().await;
+                node.wake_for_loose_erasures().await;
+                if let Err(e) = node.after_erasure(lsn).await {
+                    tracing::warn!(lsn, error = %e.message, "the snapshot after an erasure failed");
+                }
+            });
         }
         tracing::info!(
             shard = self.cfg.shard,
@@ -365,7 +434,13 @@ impl Node {
     /// The LSN of this shard's record of configuration epoch `epoch`, if
     /// the log has one.
     pub fn epoch_lsn(&self, epoch: u64) -> Result<Option<Lsn>, ApiError> {
-        self.store.db().epoch_lsn(epoch).map_err(store_err)
+        let db = self.store.db();
+        let lsn = match db.epoch_lsn(epoch) {
+            // A `state.db` from before the column keeps no erasure's epoch.
+            Ok(None) if epoch == self.epoch() => db.last_erasure_lsn(),
+            lsn => lsn,
+        };
+        lsn.map_err(store_err)
     }
 
     /// The shard `actor` belongs to when it is not this node's.
@@ -382,6 +457,17 @@ impl Node {
         (shard != self.cfg.shard).then_some((link, shard))
     }
 
+    /// Replaces what an input for another shard has of a subject erased since
+    /// `born` with the erasure's tombstone, and returns the erasures that
+    /// the rest of it knows of ([`RemoteJob::erasures`]).
+    pub(crate) fn leaves_shard(&self, input: &mut pb::Input, born: Born) -> u64 {
+        let marks = lock(&self.erasure_marks);
+        marks.tombstone(born, |f| {
+            kronik_proto::sealables::input_mut(Some(input), f);
+        });
+        marks.epoch()
+    }
+
     /// Hands a job for an actor of `shard` to that shard: a message to its
     /// outbox, a connection's input to its connection's, anything else with
     /// a reply (a root input, a call) to the shard at once.
@@ -392,6 +478,8 @@ impl Node {
         to: ActorRef,
         job: Job,
     ) {
+        let mut job = job;
+        let erasures = self.leaves_shard(&mut job.input, job.born);
         let message = mailbox_message(&job.input);
         let connection = connection_event(Some(&job.input));
         let gateway = match connection {
@@ -405,6 +493,7 @@ impl Node {
             parent_time: job.parent_time,
             subject: job.subject,
             gateway,
+            erasures,
         };
         if let Some((id, _)) = connection {
             let Some(me) = self.me() else { return };
@@ -789,7 +878,7 @@ impl Node {
                 reply: Some(tx),
                 rerun: None,
                 origin: OperationOrigin::Internal,
-                born: self.born_now(),
+                born: Born::Epoch(job.erasures),
             },
         );
         Ok(Started::Running(rx, check))

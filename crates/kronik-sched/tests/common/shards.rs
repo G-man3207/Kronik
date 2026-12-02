@@ -13,11 +13,15 @@ use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::ActorRef;
 use kronik_privacy::SecretStore;
+use kronik_privacy::sealer::{KeystoreSlot, Sealer};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::secrets::{SecretAnswer, SecretQuery};
+use kronik_sched::snapshots::StorageConfig;
 use kronik_sched::{
-    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, RemoteDone, RemoteJob,
+    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, PrivacyAnswer, PrivacyQuery,
+    RemoteDone, RemoteJob,
 };
+use prost::Message as _;
 
 /// The cluster port. An actor whose key starts with `one` is shard 1's.
 #[derive(Default)]
@@ -109,6 +113,22 @@ impl ClusterLink for Link {
         Box::pin(async { Err(lost()) })
     }
 
+    /// Over the wire, as the cluster port takes it. Shard 1's copy of the
+    /// keystore is shard 0's own.
+    fn privacy(
+        &self,
+        shard: u32,
+        query: PrivacyQuery,
+    ) -> BoxFuture<'static, Result<PrivacyAnswer, ApiError>> {
+        let down = shard == 1 && self.one_down.load(Ordering::SeqCst);
+        let node = self.node(if down { u32::MAX } else { shard });
+        Box::pin(async move {
+            let query = PrivacyQuery::decode(query.encode_to_vec().as_slice()).unwrap();
+            let answer = node?.answer_privacy(query).await.encode_to_vec();
+            Ok(PrivacyAnswer::decode(answer.as_slice()).unwrap())
+        })
+    }
+
     fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
         let down = self.gateway_down.load(Ordering::SeqCst);
         let answer_lost = self.answers_lost.load(Ordering::SeqCst);
@@ -132,13 +152,22 @@ pub struct Two {
 
 impl Two {
     pub async fn start(dir: &Path) -> Two {
+        Two::start_with(dir, None).await
+    }
+
+    /// Logs with segments of this size.
+    pub async fn start_with(dir: &Path, segment_max_bytes: Option<u64>) -> Two {
         let link = Arc::new(Link::default());
+        let keystore = Arc::new(KeystoreSlot::default());
         let config = NodeConfig {
             concurrency: 4,
+            segment_max_bytes,
             cluster: Some(kronik_sched::Cluster {
                 link: link.clone(),
                 code: kronik_sched::shared_code(dir, 4).unwrap(),
                 permits: Arc::new(tokio::sync::Semaphore::new(4)),
+                snapshots: Arc::new(tokio::sync::Semaphore::new(1)),
+                keystore: keystore.clone(),
             }),
             ..NodeConfig::default()
         };
@@ -154,9 +183,10 @@ impl Two {
             &dir.join("shards/1"),
             NodeConfig {
                 shard: 1,
-                storage: None,
+                storage: Some(StorageConfig::new(dir.join("shards/1"))),
                 ..config.clone()
             },
+            Some(Arc::new(Sealer::shared(keystore))),
         )
         .await
         .unwrap();

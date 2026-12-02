@@ -608,6 +608,16 @@ fn unread_actor_databases(unread: usize) -> String {
 /// older binary compacted has them behind). A `state.db` an interrupted bulk
 /// replay left counts as missing. Returns the installed snapshot's LSN.
 pub fn prepare_state(data: &Path, branch: &str) -> Result<Option<Lsn>, String> {
+    prepare_member_state(data, branch, false)
+}
+
+/// [`prepare_state`] of a cluster's node (`member`): a state that it builds
+/// anew is marked until the log is replayed ([`settle_mark`]).
+pub(crate) fn prepare_member_state(
+    data: &Path,
+    branch: &str,
+    member: bool,
+) -> Result<Option<Lsn>, String> {
     let branch_dir = data.join("branches").join(branch);
     // Copies a crash left mid-snapshot: before anything reads the list.
     sweep_partial(&snapshots_dir(data, branch));
@@ -629,6 +639,9 @@ pub fn prepare_state(data: &Path, branch: &str) -> Result<Option<Lsn>, String> {
         tracing::info!(swept, "deleted copies an interrupted state hash left");
     }
     let plan = plan_state(data, branch, false)?;
+    if member && (plan.install.is_some() || plan.state.is_none()) {
+        kronik_store::snapshot::mark_state(&branch_dir).map_err(|e| e.to_string())?;
+    }
     let Some((dir, m)) = plan.install else {
         return Ok(None);
     };
@@ -651,6 +664,37 @@ pub fn prepare_state(data: &Path, branch: &str) -> Result<Option<Lsn>, String> {
 }
 
 // ---- a cluster's follower (M16) ----------------------------------------------
+
+/// Deletes the state a node left: the next one starts as for a missing
+/// `state.db` ([`prepare_state`]).
+pub fn discard_state(data: &Path, branch: &str) -> Result<(), String> {
+    kronik_store::snapshot::discard_state(&data.join("branches").join(branch))
+        .map_err(|e| e.to_string())
+}
+
+/// [`discard_state`], if the state is marked ([`settle_mark`]): the node may
+/// have stopped before it had deleted everything, and as a follower this
+/// member writes no erasure that its log has.
+pub fn discard_marked_state(data: &Path, branch: &str) -> Result<bool, String> {
+    kronik_store::snapshot::discard_marked_state(&data.join("branches").join(branch))
+        .map_err(|e| e.to_string())
+}
+
+/// Marks the state of a cluster's node, or not: whether it may hold what an
+/// erasure in its log deletes, should the node stop now or lose power.
+pub(crate) fn settle_mark(
+    cfg: &crate::NodeConfig,
+    marked: bool,
+) -> Result<(), kronik_store::StoreError> {
+    let (Some(_), Some(storage)) = (&cfg.cluster, &cfg.storage) else {
+        return Ok(());
+    };
+    let branch_dir = storage.data_dir.join("branches").join(&cfg.branch);
+    match marked {
+        true => kronik_store::snapshot::mark_state(&branch_dir),
+        false => kronik_store::snapshot::unmark_state(&branch_dir),
+    }
+}
 
 /// The name prefix of a snapshot that a follower fetched from its shard's
 /// leader and whose positions are still those of the leader's log.
@@ -1291,6 +1335,35 @@ impl Node {
         Ok(())
     }
 
+    /// Before an `Erasure` record of a cluster's node, which can lose the
+    /// shard before it has applied the record ([`discard_marked_state`], I7).
+    pub(crate) fn mark_state(&self) -> Result<(), ApiError> {
+        settle_mark(&self.cfg, true).map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
+    }
+
+    /// At start: [`Node::after_erasure`] for an erasure whose older snapshots
+    /// are still here, as a stop or a lost leadership left them (I7).
+    pub(crate) fn erasure_snapshot_at_start(&self) -> Result<(), ApiError> {
+        let Some(storage) = self.storage_config() else {
+            return Ok(());
+        };
+        let last = self.store().db().last_erasure_lsn();
+        let Some(erased) = last.map_err(crate::node::store_err)? else {
+            return Ok(());
+        };
+        let older = |(_, m): &(PathBuf, Manifest)| m.lsn < erased;
+        if list(&storage.data_dir, self.branch()).iter().any(older)
+            && let Some(node) = self.me()
+        {
+            self.env.spawn("erasure-snapshot", async move {
+                if let Err(e) = node.after_erasure(erased).await {
+                    tracing::warn!(lsn = erased, error = %e.message, "the snapshot after an erasure failed");
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// When the node ships, a snapshot in the background after a built-in
     /// secret's new version is committed. The value reaches the bucket only
     /// inside a snapshot, and a node restored from a bucket without it
@@ -1315,6 +1388,11 @@ impl Node {
     }
 
     async fn erasure_snapshot(&self, erasure_lsn: Lsn) -> Result<(), ApiError> {
+        let snapshots = self.cfg.cluster.as_ref().map(|c| c.snapshots.clone());
+        let _one = match snapshots.filter(|_| self.cfg.shard > 0) {
+            Some(s) => s.acquire_owned().await.ok(),
+            None => None,
+        };
         let manifest = self.take_snapshot("erasure").await?;
         if manifest.lsn < erasure_lsn {
             return Err(ApiError::new(

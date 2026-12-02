@@ -10,6 +10,7 @@
 
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::sync::lock;
+use kronik_privacy::PrivacyError;
 use kronik_privacy::sealer::Unreadable;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -66,17 +67,38 @@ impl Node {
     /// Seals a record before it is appended (no-op while the mode is off).
     /// Forks seal what they write to disk with it, too.
     pub fn seal(&self, record: &mut Record) -> Result<(), ApiError> {
+        self.seal_with_keys(record)
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("sealing: {e}")))
+    }
+
+    fn seal_with_keys(&self, record: &mut Record) -> Result<(), PrivacyError> {
         if !self.sealer.is_on() {
             return Ok(());
         }
         let entropy = self.env.entropy.clone();
-        self.sealer
-            .seal_record(
-                record,
-                &|b: &mut [u8]| entropy.fill(b),
-                self.env.clock.wall_ms(),
-            )
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("sealing: {e}")))
+        self.sealer.seal_record(
+            record,
+            &|b: &mut [u8]| entropy.fill(b),
+            self.env.clock.wall_ms(),
+        )
+    }
+
+    /// [`Node::seal`]; a subject that this shard has no key of, for
+    /// [`Node::grant_key`], leaves the record sealed in part.
+    pub(crate) fn try_seal(&self, record: &mut Record) -> Result<Option<String>, ApiError> {
+        match self.seal_with_keys(record) {
+            Ok(()) => Ok(None),
+            Err(PrivacyError::KeyNotGranted(subject)) => Ok(Some(subject)),
+            Err(e) => Err(ApiError::new(ErrorCode::Internal, format!("sealing: {e}"))),
+        }
+    }
+
+    /// [`Node::seal`], once shard 0 has granted the keys it needs.
+    pub(crate) async fn seal_granted(&self, record: &mut Record) -> Result<(), ApiError> {
+        while let Some(subject) = self.try_seal(record)? {
+            self.grant_key(&subject).await?;
+        }
+        Ok(())
     }
 
     /// Replaces every value of `record` that predates its subject's erasure

@@ -64,6 +64,7 @@ pub use node::{
     NodeParts, Probe, RouteEntry, ShardReadPoint, ShardReader, ShardRecordPage, StartError,
     SystemAudit, Waiter, body_subject,
 };
+pub use privacy::shard::{PrivacyAnswer, PrivacyQuery};
 pub use privacy::{ErasureDone, PrivacyModeChange};
 pub use reseal::{
     ResealDone, ResealProgress, clear_reupload, keystore_retention_ms, reupload_ready,
@@ -440,7 +441,8 @@ pub async fn start_local_locked(
     if config.storage.is_none() {
         config.storage = Some(snapshots::StorageConfig::new(data.to_path_buf()));
     }
-    snapshots::prepare_state(data, &config.branch).map_err(StartError::Corrupt)?;
+    snapshots::prepare_member_state(data, &config.branch, config.cluster.is_some())
+        .map_err(StartError::Corrupt)?;
     let state = rusqlite::Connection::open(branch_dir.join("state.db"))
         .map_err(|e| StartError::Store(e.into()))?;
     let pool = SqlPool::for_node(Arc::new(FileOpener {
@@ -484,6 +486,10 @@ pub async fn start_local_locked(
         kronik_privacy::SecretStore::open_owned(&ownership, master, data).map_err(key_error)?;
     let keystore =
         kronik_privacy::keystore::Keystore::open_owned(&ownership, master).map_err(key_error)?;
+    // Before the node appends anything that needs a key of it (ADR 0181).
+    if let Some(c) = &config.cluster {
+        c.keystore.set(keystore.clone());
+    }
     Node::start(NodeParts {
         env,
         config,
@@ -543,11 +549,13 @@ pub fn shared_code(data: &Path, concurrency: usize) -> Result<Arc<CodeStore>, St
 /// log, `state.db` and actor databases, the member's code store
 /// (`config.cluster`), its own blob store (`<shard>/blobs`, when `config`
 /// has blobs) and snapshots (when `config` has storage), and no key or secret
-/// store of its own (docs/design/m16-cluster.md §8).
+/// store of its own (docs/design/m16-cluster.md §8). It seals with `sealer`,
+/// which reads the member's copy of shard 0's keystore.
 pub async fn start_shard(
     env: Env,
     data: &Path,
     config: NodeConfig,
+    sealer: Option<Arc<kronik_privacy::sealer::Sealer>>,
 ) -> Result<Arc<Node>, StartError> {
     let code = config
         .cluster
@@ -557,7 +565,8 @@ pub async fn start_shard(
     let branch_dir = data.join("branches").join(&config.branch);
     std::fs::create_dir_all(&branch_dir)
         .map_err(|e| StartError::Log(kronik_log::LogError::Io(e)))?;
-    snapshots::prepare_state(data, &config.branch).map_err(StartError::Corrupt)?;
+    snapshots::prepare_member_state(data, &config.branch, config.cluster.is_some())
+        .map_err(StartError::Corrupt)?;
     let state = rusqlite::Connection::open(branch_dir.join("state.db"))
         .map_err(|e| StartError::Store(e.into()))?;
     let pool = SqlPool::for_node(Arc::new(FileOpener {
@@ -583,7 +592,7 @@ pub async fn start_shard(
         store,
         code,
         secrets: None,
-        sealer: None,
+        sealer,
         key_source: None,
         ownership: None,
         blobs,

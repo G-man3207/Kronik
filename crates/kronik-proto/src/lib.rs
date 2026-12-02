@@ -233,10 +233,12 @@ impl Record {
                     Ok(())
                 }
                 Some(pb::cluster_meta::Change::Tokens(t)) if t.revision != 0 => Ok(()),
+                // A keystore without a key yet has revision 0.
+                Some(pb::cluster_meta::Change::Keys(_)) => Ok(()),
                 _ => Err(invalid(
                     "ClusterMeta",
                     "needs a member with a node id, a shard count, pinned actors, a barrier \
-                     with shard 0's LSN first or a token store revision",
+                     with shard 0's LSN first, a token store revision or a keystore's",
                 )),
             },
             Record::OutboxDelivered(o) => {

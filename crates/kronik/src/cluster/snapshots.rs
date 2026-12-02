@@ -31,7 +31,11 @@ use super::{Ctx, Running, blobs, locked, shard_dir};
 
 /// How often a follower asks a shard's leader for its snapshots.
 const EVERY: Duration = Duration::from_secs(15);
-const BRANCH: &str = "main";
+pub(super) const BRANCH: &str = "main";
+
+/// What a shard's node here holds while it runs: the shard's files, which
+/// the copying follows, and its state ([`super::Prerequisites`]).
+pub(super) type Files = [tokio::sync::OwnedMutexGuard<()>; 2];
 
 /// A shard's snapshots, and those among them that followers choose from.
 type Window = (BTreeSet<Lsn>, Vec<SnapshotPoint>);
@@ -92,7 +96,7 @@ struct FileRequest {
 }
 
 /// The directory of shard `s`, 0 or above, in a member's data directory.
-fn data_of(data: &Path, s: u32) -> PathBuf {
+pub(super) fn data_of(data: &Path, s: u32) -> PathBuf {
     if s == 0 {
         data.to_owned()
     } else {
@@ -291,14 +295,15 @@ impl Ctx {
     /// member leads the shard, and takes its place: the shard's files are
     /// its node's, from its snapshots on. Those fetched are adopted first,
     /// the log having committed through `commit`.
-    pub(super) async fn take_files(&self, s: u32, commit: Lsn) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn take_files(&self, s: u32, commit: Lsn) -> Files {
         let files = self.files[s as usize].clone().lock_owned().await;
         let data = data_of(&self.data, s);
         if let Err(e) = snapshots::adopt(&self.env, &data, BRANCH, commit).await {
             // The node starts from the state it has, or says what is missing.
             tracing::warn!(shard = s, error = %e, "a fetched snapshot is not used");
         }
-        files
+        let state = self.prerequisites.states[s as usize].clone();
+        [files, state.lock_owned().await]
     }
 
     /// Follows the snapshots and the retention of shard `s`'s leader while
@@ -429,6 +434,8 @@ impl Ctx {
                 p.copy_secrets(leader.node).await?;
                 p.copy_tokens(leader.node).await?;
             }
+            // Erasures can be among what the log goes on after.
+            p.discard_state(s).await?;
             let book = Some(&listing.book[..]);
             self.member.install(s, base.clone(), book).await?;
         }

@@ -58,6 +58,10 @@ pub struct WireMessage {
     /// writes them, so a committed sealed value's key is on a majority.
     #[prost(uint64, tag = "12")]
     pub keystore_revision: u64,
+    /// The keystore of that revision among those the sender's processes have
+    /// opened: the revisions of two are not comparable.
+    #[prost(uint64, tag = "13")]
+    pub keystore: u64,
 }
 
 /// Messages from one member to another. The receiver takes the sender from

@@ -117,6 +117,24 @@ impl Book {
         })
     }
 
+    fn raise_barrier(&mut self, barrier: pb::ClusterBarrier) {
+        if (self.barrier.as_ref()).is_some_and(|old| old.epoch >= barrier.epoch) {
+            return;
+        }
+        // Every shard's log has these: they are not copied again, and the
+        // book does not keep the subjects they erased.
+        self.configs
+            .retain(|_, r| !matches!(r, Record::Erasure(e) if e.epoch <= barrier.epoch));
+        self.barrier = Some(barrier);
+    }
+
+    /// The highest configuration epoch.
+    fn epoch(&self) -> u64 {
+        let barrier = self.barrier.as_ref().map_or(0, |b| b.epoch);
+        let configs = self.configs.values().filter_map(config_epoch);
+        configs.max().unwrap_or(0).max(barrier)
+    }
+
     /// The book as a file that covers shard 0's log through `applied`.
     fn to_file(&self, applied: Lsn) -> BookFile {
         BookFile {
@@ -156,6 +174,8 @@ pub fn config_epoch(record: &Record) -> Option<u64> {
         Record::SimulatorConfig(c) => Some(c.epoch),
         Record::SecretLink(l) => Some(l.epoch),
         Record::SecretVersion(v) if v.epoch > 0 => Some(v.epoch),
+        Record::PrivacyMode(m) => Some(m.epoch),
+        Record::Erasure(e) => Some(e.epoch),
         _ => None,
     }
 }
@@ -408,12 +428,16 @@ impl Member {
 
     /// The highest configuration epoch of shard 0 this member has read.
     pub fn config_epoch(&self) -> u64 {
-        lock(&self.book)
-            .configs
-            .values()
-            .filter_map(config_epoch)
-            .max()
-            .unwrap_or(0)
+        lock(&self.book).epoch()
+    }
+
+    /// Waits until this member's log of shard 0 has committed through `lsn`:
+    /// the member has what its records need ([`GroupConfig::before_write`]),
+    /// their keys among it.
+    ///
+    /// [`GroupConfig::before_write`]: crate::group::GroupConfig::before_write
+    pub async fn wait_committed(&self, lsn: Lsn) {
+        self.meta().wait_for(|s| s.commit >= lsn).await;
     }
 
     /// The id a new member gets.
@@ -640,14 +664,11 @@ impl Member {
                     key: a.key,
                 }));
             }
-            pb::cluster_meta::Change::Barrier(b) => {
-                if book.barrier.as_ref().is_none_or(|old| old.epoch < b.epoch) {
-                    book.barrier = Some(b);
-                }
-            }
+            pb::cluster_meta::Change::Barrier(b) => book.raise_barrier(b),
             // The token store is copied before the entry is written (the
             // member's `before_write`); the book keeps nothing of it.
-            pb::cluster_meta::Change::Tokens(_) => {}
+            // Nor of the keystore.
+            pb::cluster_meta::Change::Tokens(_) | pb::cluster_meta::Change::Keys(_) => {}
         }
         true
     }
@@ -884,6 +905,41 @@ mod tests {
             removed,
             ..Default::default()
         }
+    }
+
+    /// The book names an erased subject no longer than the shards need it.
+    #[test]
+    fn the_book_keeps_an_erasure_until_its_barrier() {
+        let erasure = |epoch| {
+            Record::Erasure(pb::Erasure {
+                epoch,
+                subject: format!("user:{epoch}"),
+                key_version: 1,
+                ..Default::default()
+            })
+        };
+        let mode = Record::PrivacyMode(pb::PrivacyMode {
+            epoch: 1,
+            mode: pb::PrivacyState::On as i32,
+            ..Default::default()
+        });
+        let mut book = Book {
+            configs: [(5, mode), (6, erasure(2)), (8, erasure(3))].into(),
+            ..Book::default()
+        };
+        let barrier = |epoch| pb::ClusterBarrier {
+            epoch,
+            ..Default::default()
+        };
+        assert_eq!(book.epoch(), 3);
+        book.raise_barrier(barrier(2));
+        assert_eq!(book.configs.keys().copied().collect::<Vec<_>>(), [5, 8]);
+        // An older one, delivered late, takes nothing back.
+        book.raise_barrier(barrier(1));
+        assert_eq!(book.barrier, Some(barrier(2)));
+        book.raise_barrier(barrier(3));
+        assert_eq!(book.configs.keys().copied().collect::<Vec<_>>(), [5]);
+        assert_eq!(book.epoch(), 3);
     }
 
     #[test]

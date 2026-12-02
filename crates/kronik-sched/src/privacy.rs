@@ -10,6 +10,8 @@ use kronik_proto::log::v1 as pb;
 
 use crate::Node;
 
+pub mod shard;
+
 /// What `kronik privacy mode on|off` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrivacyModeChange {
@@ -137,7 +139,7 @@ impl Node {
                 ),
             ));
         }
-        let plain_values = self.plain_values_of(subject).await?;
+        let mut plain_values = self.plain_values_of(subject).await?;
         let guard = self.lock_deploy_authorized(&authority).await?;
         let epoch = self.epoch() + 1;
         let complete_after_ms = self
@@ -145,13 +147,8 @@ impl Node {
             .clock
             .wall_ms()
             .saturating_add(self.cfg.keystore_backup_retention.as_millis() as u64);
-        if let Some(why) = self
-            .store()
-            .erasure_blocked(subject)
-            .map_err(crate::node::store_err)?
-        {
-            return Err(ApiError::new(ErrorCode::ErasureBlocked, why));
-        }
+        self.check_erasure(subject)?;
+        plain_values += self.check_erasure_elsewhere(subject).await?;
         if dry_run {
             return Ok(ErasureDone {
                 key_version: 0,
@@ -300,9 +297,17 @@ impl Node {
     /// process from before the erasure: an input still queued, or a turn that
     /// runs across it (§6.8); or while one of its blobs has a file on this
     /// node or an object in the bucket, or the collector has not yet deleted
-    /// the files of its blobs that no record references (M26 §9.3). The
-    /// count names no subject.
+    /// the files of its blobs that no record references (M26 §9.3); or, in
+    /// a cluster, on another shard, or one that is not on every shard yet.
+    /// The count names no subject.
     pub async fn pending_erasures(&self) -> Result<u64, ApiError> {
+        let mut pending = self.pending_subjects().await?;
+        pending.extend(self.pending_elsewhere().await?);
+        Ok(pending.len() as u64)
+    }
+
+    /// This node's part of [`Node::pending_erasures`].
+    async fn pending_subjects(&self) -> Result<std::collections::HashSet<String>, ApiError> {
         let erased: std::collections::HashSet<String> = self
             .store()
             .db()
@@ -312,7 +317,7 @@ impl Node {
             .map(|(s, _)| s)
             .collect();
         if erased.is_empty() {
-            return Ok(0);
+            return Ok(erased);
         }
         let mut pending: std::collections::HashSet<String> =
             kronik_store::db::plain_subjects(self.store().db().conn())
@@ -343,7 +348,7 @@ impl Node {
         );
         let upto = self.applied_lsn();
         if upto < 1 {
-            return Ok(pending.len() as u64);
+            return Ok(pending);
         }
         self.reader()
             .read(1, upto, |mut c| {
@@ -359,11 +364,16 @@ impl Node {
             })
             .await
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reading the log: {e}")))?;
-        Ok(pending.len() as u64)
+        Ok(pending)
     }
 
     /// Reseal progress for `GET /v1/privacy`.
     pub async fn reseal_progress(&self) -> crate::ResealProgress {
+        let own = self.own_reseal_progress().await;
+        self.reseal_elsewhere(own).await
+    }
+
+    async fn own_reseal_progress(&self) -> crate::ResealProgress {
         match self.cfg.storage.as_ref() {
             Some(s) => {
                 // The journal through the node's file system, as at start.
