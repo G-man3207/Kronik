@@ -1,6 +1,7 @@
 //! The API's lists on a cluster of several shards (M16, #1074): every
 //! shard's actors, dead letters and events, and a resend on the dead
-//! letter's own shard. Two local nodes stand in for the nodes of shards 0
+//! letter's own shard; and the connections of every shard, with an
+//! operator's close (#1075). Two local nodes stand in for the nodes of shards 0
 //! and 1; `Shards` sends shard 0's requests to shard 1's node as the
 //! cluster's members do over the cluster port.
 
@@ -18,10 +19,13 @@ use kronik_core::error::ApiError;
 use kronik_core::ids::ActorRef;
 use kronik_fleet::events::Identity;
 use kronik_proto::log::v1 as pb;
+use kronik_sched::connections::RecordingTransport;
 use kronik_sched::{Node, NodeConfig, start_local};
 use serde_json::{Value, json};
 
 mod common;
+#[path = "../../kronik-sched/tests/common/shards.rs"]
+mod two;
 
 use common::{call, start_node, wasm};
 
@@ -37,8 +41,8 @@ impl ApiShards for Shards {
         self.nodes.len() as u32
     }
 
-    fn remote(&self, _actor: &ActorRef) -> Option<u32> {
-        None
+    fn remote(&self, actor: &ActorRef) -> Option<u32> {
+        actor.key.starts_with("one").then_some(1)
     }
 
     fn read(
@@ -321,4 +325,118 @@ async fn lists_and_resends_reach_every_shard() {
     let events = v["events"].as_array().unwrap();
     assert!(!events.is_empty(), "{v}");
     assert!(events.iter().all(|e| e["source"]["shard"] == 1), "{v}");
+}
+
+/// Opens a connection to `room/<key>` and attaches a client to it.
+async fn open(two: &two::Two, key: &str) -> (String, Arc<RecordingTransport>) {
+    let actor = ActorRef {
+        kind: "room".into(),
+        key: key.into(),
+    };
+    let request = pb::HttpInput {
+        method: "GET".into(),
+        path: format!("/room/{key}/ws"),
+        query: format!("user={key}"),
+        params: vec![pb::Param {
+            name: "key".into(),
+            value: key.into(),
+            sealed_value: None,
+        }],
+        route: "/room/{key}/ws".into(),
+        ..Default::default()
+    };
+    let protocol = pb::ConnectionProtocol::Websocket;
+    let (id, waiter) = two
+        .zero
+        .connection_open(actor, request, protocol, None, None, false)
+        .unwrap();
+    assert!(waiter.wait().await.unwrap().committed());
+    let transport = RecordingTransport::attach(two.zero.hub(), &id).unwrap();
+    (id, transport)
+}
+
+/// #1075: shard 0's API lists the connections of every shard, shows one and
+/// closes one wherever its owner is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_of_every_shard_are_listed_and_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = two::Two::start(dir.path()).await;
+    let room = std::fs::read(format!("{}/room.wasm", common::GUESTS)).unwrap();
+    two.deploy_room(&room).await;
+    let shards = Arc::new(Shards {
+        nodes: vec![two.zero.clone(), two.one.clone()],
+        records: AtomicUsize::new(0),
+    });
+    let api = Api::new(two.zero.clone()).with_shards(shards);
+    let (here, _a) = open(&two, "zero").await;
+    let (there, client) = open(&two, "one").await;
+    two.zero.hub().incoming(&there, text("echo hi")).await;
+    two::until("the echo", || client.recording().frames.len() == 2).await;
+
+    let mut want = [here.clone(), there.clone()];
+    want.sort();
+    let (s, v) = call(&api, "GET", "/v1/connections", Value::Null).await;
+    assert_eq!((s, ids(&v["connections"], "id")), (200, want.to_vec()));
+    for c in v["connections"].as_array().unwrap() {
+        assert_eq!(c["state"], "open", "{v}");
+        assert!(c["live"].is_object(), "{v}");
+    }
+    let (_, v) = call(&api, "GET", "/v1/connections?limit=1", Value::Null).await;
+    assert_eq!(v["next"], want[0].as_str(), "{v}");
+    let next = format!("/v1/connections?after={}", want[0]);
+    let (_, v) = call(&api, "GET", &next, Value::Null).await;
+    assert_eq!(ids(&v["connections"], "id"), [want[1].as_str()], "{v}");
+    let path = "/v1/connections?actor=room/one";
+    let (_, v) = call(&api, "GET", path, Value::Null).await;
+    assert_eq!(ids(&v["connections"], "id"), [there.as_str()], "{v}");
+
+    let one = format!("/v1/connections/{there}");
+    let (s, v) = call(&api, "GET", &one, Value::Null).await;
+    assert_eq!((s, &v["actor"]), (200, &json!("room/one")), "{v}");
+    assert_eq!(v["frames"]["in"], 1, "{v}");
+    assert_eq!(v["frames"]["written"], 2, "{v}");
+    let opened = v["opened"]["turn_id"].as_str().unwrap();
+    assert!(opened.starts_with("main:1:"), "{v}");
+    let unknown = format!("/v1/connections/c-{}", "0".repeat(32));
+    let (s, v) = call(&api, "GET", &unknown, Value::Null).await;
+    assert_eq!(s, 404, "{v}");
+    assert_eq!(v["error"]["code"], "CONNECTION_NOT_FOUND", "{v}");
+    // The owner's history knows what became of its frames.
+    let history = "/v1/actors/room/one/history";
+    let (s, v) = settled(&api, "GET", history, Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let fates = &v["turns"][0]["connection_ops"][0]["fates"];
+    assert_eq!(fates["written"], 1, "{v}");
+
+    let close = format!("{one}/close");
+    let body = json!({"reason": "spam", "message": "no", "dry_run": true});
+    let (s, v) = call(&api, "POST", &close, body).await;
+    assert_eq!((s, &v["connection"]["state"]), (200, &json!("open")), "{v}");
+    let body = json!({"reason": "spam", "message": "no", "code": 4001});
+    let (s, v) = call(&api, "POST", &close, body.clone()).await;
+    assert_eq!((s, &v["connection"]["id"]), (200, &json!(there)), "{v}");
+    let closed = client.recording().closed;
+    assert_eq!(closed, Some((4001, "no".to_owned())));
+    two::until("the close", || {
+        let row = two.one.store().db().connection_any(&there);
+        row.unwrap().unwrap().closed_lsn.is_some()
+    })
+    .await;
+    let (_, v) = call(&api, "GET", &one, Value::Null).await;
+    assert_eq!(v["closed"]["cause"], "operator", "{v}");
+    let (s, v) = call(&api, "POST", &close, body).await;
+    assert_eq!(s, 404, "{v}");
+    let (_, v) = call(&api, "GET", "/v1/connections", Value::Null).await;
+    assert_eq!(ids(&v["connections"], "id"), [here.as_str()], "{v}");
+    let all = "/v1/connections?state=all";
+    let (_, v) = call(&api, "GET", all, Value::Null).await;
+    assert_eq!(ids(&v["connections"], "id"), want, "{v}");
+}
+
+fn text(s: &str) -> pb::Frame {
+    pb::Frame {
+        kind: pb::frame::Kind::Text as i32,
+        data: Some(pb::Sealable::new_plain(None, s.as_bytes().to_vec())),
+        ..Default::default()
+    }
 }

@@ -4,10 +4,14 @@
 //!
 //! A view joins the connection's row in state.db (live, or closed until
 //! retention's base passes its close) with what the hub knows of the ones
-//! this node holds. Its only personal data is the subject, which needs
+//! it holds. Its only personal data is the subject, which needs
 //! `pii:read` (§8); routes and counts are not personal data.
+//!
+//! In a cluster of several shards the hub of shard 0's node holds them all
+//! and each row is on its owner's shard (ADR 0180).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::ActorRef;
@@ -21,7 +25,9 @@ use crate::types::{
     ConnectionFrames, ConnectionLive, ConnectionOpSummary, ConnectionOpened, ConnectionsResponse,
     TurnSummary,
 };
-use crate::{Api, ApiResponse, AuthorizedRequest, Query, Result, bad, internal, json, ok, reason};
+use crate::{
+    Api, ApiResponse, ApiShards, AuthorizedRequest, Query, Result, bad, internal, json, ok, reason,
+};
 
 /// How many target ids an operation's summary lists.
 const OP_TARGETS_SHOWN: usize = 20;
@@ -96,7 +102,7 @@ pub(crate) fn touches(t: &pb::TurnRecord, id: &str) -> bool {
 }
 
 /// The connections that one history request looked up: a row (none when
-/// retention removed it) and the hub's counts while this node holds it.
+/// retention removed it) and the hub's counts while it holds it.
 pub(crate) type FateCache = HashMap<String, Option<(ConnectionRow, Option<LiveStats>)>>;
 
 impl Api {
@@ -108,13 +114,29 @@ impl Api {
     /// one it was dropped, as when no live connection had the id. After a
     /// restart, the frames of turns up to the restart's LSN have an unknown
     /// fate, and later ones were dropped.
-    pub(crate) fn fill_fates(
+    pub(crate) async fn fill_fates(
         &self,
         summary: &mut TurnSummary,
         t: &pb::TurnRecord,
         lsn: u64,
         cache: &mut FateCache,
     ) {
+        let new: BTreeSet<&String> = t
+            .connection_ops
+            .iter()
+            .filter(|op| matches!(op.op, Some(pb::connection_op::Op::Send(_))))
+            .flat_map(|op| &op.connections)
+            .filter(|id| !cache.contains_key(*id))
+            .collect();
+        if !new.is_empty() {
+            let ids: Vec<String> = new.into_iter().cloned().collect();
+            let stats = self.node.live_stats(&ids).await;
+            for id in ids {
+                let row = self.node.store().db().connection_any(&id).ok().flatten();
+                let entry = row.map(|row| (row, stats.get(&id).copied()));
+                cache.insert(id, entry);
+            }
+        }
         for (s, op) in summary.connection_ops.iter_mut().zip(&t.connection_ops) {
             if !matches!(op.op, Some(pb::connection_op::Op::Send(_))) {
                 continue;
@@ -124,12 +146,7 @@ impl Api {
                 ..ConnectionFates::default()
             };
             for (id, &seq) in op.connections.iter().zip(&op.seqs) {
-                let entry = cache.entry(id.clone()).or_insert_with(|| {
-                    let row = self.node.store().db().connection_any(id).ok().flatten()?;
-                    let stats = self.node.hub().live_stats(id);
-                    Some((row, stats))
-                });
-                let fate = match entry {
+                let fate = match cache.get(id).and_then(Option::as_ref) {
                     None => &mut fates.unknown,
                     Some((row, stats)) => match (row.closed_lsn, stats, row.frames_written) {
                         (None, Some(s), _) if seq < s.frames_written => &mut fates.written,
@@ -160,6 +177,26 @@ impl Api {
 
     /// `GET /v1/connections`: open connections by default, in id order.
     pub(crate) async fn connections(&self, q: &Query, pii: bool) -> Result<ApiResponse> {
+        let mut page = self.connections_page(q, pii).await?;
+        if let Some(shards) = self.sharded() {
+            // Every shard's page after the same id, merged.
+            for answer in self.ask_shards(shards, "/v1/connections", q, pii).await? {
+                match Self::shard_page::<ConnectionsResponse>(answer) {
+                    Ok(other) => page.connections.extend(other.connections),
+                    Err(failed) => return Ok(failed),
+                }
+            }
+            let limit = q.limit()?;
+            page.connections.sort_by(|a, b| a.id.cmp(&b.id));
+            page.connections.truncate(limit);
+            page.next = (page.connections.len() == limit)
+                .then(|| page.connections.last().map(|c| c.id.clone()))
+                .flatten();
+        }
+        ok(&page)
+    }
+
+    async fn connections_page(&self, q: &Query, pii: bool) -> Result<ConnectionsResponse> {
         let state = match q.get("state") {
             None | Some("open") => ConnectionState::Open,
             Some("closed") => ConnectionState::Closed,
@@ -191,14 +228,21 @@ impl Api {
             .db()
             .connections(owner, state, after, limit)
             .map_err(internal)?;
+        let live: Vec<String> = rows
+            .iter()
+            .filter(|r| r.closed_lsn.is_none())
+            .map(|r| r.id.clone())
+            .collect();
+        let stats = self.node.live_stats(&live).await;
         let mut connections = Vec::with_capacity(rows.len());
         for row in &rows {
-            connections.push(self.connection_view(row, pii).await);
+            let stats = stats.get(&row.id).copied();
+            connections.push(self.connection_view(row, stats, pii).await);
         }
         let next = (rows.len() == limit)
             .then(|| rows.last().map(|r| r.id.clone()))
             .flatten();
-        ok(&ConnectionsResponse { connections, next })
+        Ok(ConnectionsResponse { connections, next })
     }
 
     /// `GET /v1/connections/{id}`.
@@ -209,9 +253,48 @@ impl Api {
             .store()
             .db()
             .connection_any(id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found(id, "does not exist"))?;
-        ok(&self.connection_view(&row, pii).await)
+            .map_err(internal)?;
+        if let Some(row) = row {
+            return ok(&self.connection_now(&row, pii).await);
+        }
+        if let Some(shards) = self.sharded().filter(|_| conn::valid_id(id)) {
+            let path = format!("/v1/connections/{id}");
+            let answers = self
+                .ask_shards(shards, &path, &Query(Vec::new()), pii)
+                .await?;
+            // A shard that could not be asked may be the one that has it.
+            if let Some(answer) = answers
+                .into_iter()
+                .filter(|a| a.status != 404)
+                .min_by_key(|a| a.status)
+            {
+                return Ok(answer);
+            }
+        }
+        Err(not_found(id, "does not exist"))
+    }
+
+    /// `GET path` of every other shard, at once, in shard order.
+    pub(crate) async fn ask_shards(
+        &self,
+        shards: &Arc<dyn ApiShards>,
+        path: &str,
+        q: &Query,
+        pii: bool,
+    ) -> Result<Vec<ApiResponse>> {
+        // Nothing in what these reads answer is scrubbed.
+        let reads: Vec<_> = (0..shards.count())
+            .filter(|s| *s != self.node.shard())
+            .map(|s| {
+                let read = shards.read(s, path.to_owned(), q.encode(), pii, Vec::new());
+                self.node.env().spawn("api-shard-read", read)
+            })
+            .collect();
+        let mut answers = Vec::with_capacity(reads.len());
+        for read in reads {
+            answers.push(read.await.ok_or_else(Self::stopping)?);
+        }
+        Ok(answers)
     }
 
     /// `POST /v1/connections/{id}/close`: the operator closes an open
@@ -241,13 +324,17 @@ impl Api {
                 r.message.len()
             )));
         }
-        let row = self
-            .node
-            .store()
-            .db()
-            .connection(id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found(id, "is not open"))?;
+        let row = self.node.store().db().connection(id).map_err(internal)?;
+        // The gateway's hub holds it; its row can be another shard's.
+        let shard = self.sharded().and_then(|shards| {
+            let shard = shards.remote(&self.node.hub().owner(id)?)?;
+            Some((shards, shard))
+        });
+        let actor = match (&row, self.node.hub().owner(id)) {
+            (Some(row), _) => row.actor.clone(),
+            (None, Some(owner)) if shard.is_some() => owner,
+            _ => return Err(not_found(id, "is not open")),
+        };
         if !self.node.hub().live_stats(id).is_some_and(|s| s.open) {
             return Err(not_found(id, "is not open on this node"));
         }
@@ -264,23 +351,50 @@ impl Api {
                 req,
                 "connection.close",
                 id,
-                &[("actor", row.actor.to_string()), ("code", code.to_string())],
+                &[("actor", actor.to_string()), ("code", code.to_string())],
                 &r.reason,
                 move || hub.close_operator(&conn, code, &message, audit),
             )
             .await?;
         }
-        let connection = self.connection_view(&row, pii).await;
+        let connection = match (&row, shard) {
+            (Some(row), _) => self.connection_now(row, pii).await,
+            (None, Some((shards, shard))) => {
+                let path = format!("/v1/connections/{id}");
+                let read = shards.read(shard, path, String::new(), pii, Vec::new());
+                match Self::shard_page::<Connection>(read.await) {
+                    Ok(connection) => connection,
+                    Err(failed) => return Ok(failed),
+                }
+            }
+            (None, None) => return Err(not_found(id, "is not open")),
+        };
         ok(&ConnectionCloseResponse {
             dry_run: r.dry_run,
             connection,
         })
     }
 
+    async fn connection_now(&self, row: &ConnectionRow, pii: bool) -> Connection {
+        let stats = match row.closed_lsn {
+            None => self
+                .node
+                .live_stats(std::slice::from_ref(&row.id))
+                .await
+                .remove(&row.id),
+            Some(_) => None,
+        };
+        self.connection_view(row, stats, pii).await
+    }
+
     /// A connection as the API shows it: its row, the open turn's logical
-    /// time, and the hub's counts while this node holds it.
-    async fn connection_view(&self, row: &ConnectionRow, pii: bool) -> Connection {
-        let stats = self.node.hub().live_stats(&row.id);
+    /// time, and the hub's counts while it holds it.
+    async fn connection_view(
+        &self,
+        row: &ConnectionRow,
+        stats: Option<LiveStats>,
+        pii: bool,
+    ) -> Connection {
         // The open turn's record; gone once retention removed it.
         let logical_time_ms = match self.node.read_record(row.opened_lsn).await {
             Ok(Some(c)) => c.record.turn().map(|t| t.logical_time_ms),
