@@ -1,0 +1,327 @@
+//! Connections of an actor of shard 1 whose gateway is shard 0's node (ADR
+//! 0180): what a lost gateway, a lost answer and an input sent again do.
+//! `kronik-sim`'s `shard_connections.rs` runs them under crashes and losses.
+
+// Test helpers outside #[test] functions may unwrap too.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+#[path = "common/shards.rs"]
+mod shards;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use kronik_proto::log::v1 as pb;
+use kronik_sched::connections::RecordingTransport;
+use kronik_sched::connections::remote::{Ask, SendNow};
+use kronik_sched::{GatewayCall, RemoteJob, Waiter};
+use shards::{Two, until};
+
+async fn start(dir: &std::path::Path) -> Two {
+    let two = Two::start(dir).await;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/room.wasm");
+    two.deploy_room(&std::fs::read(path).unwrap()).await;
+    two
+}
+
+fn text(s: &str) -> pb::Frame {
+    pb::Frame {
+        kind: pb::frame::Kind::Text as i32,
+        data: Some(pb::Sealable::new_plain(None, s.as_bytes().to_vec())),
+        ..Default::default()
+    }
+}
+
+/// Starts the open of a connection to `room/one`.
+fn begin(two: &Two) -> (String, Arc<Waiter>) {
+    let request = pb::HttpInput {
+        method: "GET".into(),
+        path: "/room/one/ws".into(),
+        query: "user=ada".into(),
+        params: vec![pb::Param {
+            name: "key".into(),
+            value: "one".into(),
+            sealed_value: None,
+        }],
+        route: "/room/{key}/ws".into(),
+        ..Default::default()
+    };
+    let protocol = pb::ConnectionProtocol::Websocket;
+    two.zero
+        .connection_open(Two::room_one(), request, protocol, None, None, false)
+        .unwrap()
+}
+
+/// Opens a connection to `room/one`.
+async fn open(two: &Two) -> (String, Arc<RecordingTransport>) {
+    let (id, waiter) = begin(two);
+    let r = waiter.wait().await.unwrap();
+    assert!(r.committed(), "{:?}", r.outcome);
+    assert_eq!(r.turn_id.shard, 1, "the open ran on the owner's shard");
+    let transport = RecordingTransport::attach(two.zero.hub(), &id).unwrap();
+    (id, transport)
+}
+
+async fn pause(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// What the client got after the welcome, as text, with the seqs in order.
+fn got(t: &RecordingTransport) -> Vec<String> {
+    let frames = t.recording().frames;
+    for (i, (seq, _)) in frames.iter().enumerate() {
+        assert_eq!(*seq, i as u64, "{frames:?}");
+    }
+    frames
+        .iter()
+        .skip(1)
+        .map(|(_, f)| match f.data.as_ref().unwrap().value.as_ref() {
+            Some(pb::sealable::Value::Plain(b)) => String::from_utf8_lossy(b).into_owned(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn row(two: &Two, id: &str) -> kronik_store::db::ConnectionRow {
+    two.one.store().db().connection_any(id).unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_gateway_missed_goes_from_the_log_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    two.zero.hub().incoming(&id, text("echo a")).await;
+    until("the first echo", || got(&client) == ["a"]).await;
+
+    // The turns commit while the gateway is out of reach, or its answers.
+    for lost in [&two.link.gateway_down, &two.link.answers_lost] {
+        lost.store(true, Ordering::SeqCst);
+        let ran = row(&two, &id).frames_in;
+        two.zero.hub().incoming(&id, text("echo b")).await;
+        two.zero.hub().incoming(&id, text("burst 3")).await;
+        until("the frames' turns", || row(&two, &id).frames_in == ran + 2).await;
+        lost.store(false, Ordering::SeqCst);
+    }
+    two.zero.hub().incoming(&id, text("echo z")).await;
+    let want = ["a", "b", "0", "1", "2", "b", "0", "1", "2", "z"];
+    until("every frame", || got(&client) == want).await;
+
+    // The operator's view comes from the gateway, and the client's close
+    // reaches the actor.
+    let stats = two.one.live_stats(std::slice::from_ref(&id)).await;
+    assert_eq!(stats[&id].frames_written, want.len() as u64 + 1);
+    assert!(stats[&id].open);
+    client.client_close(Some((1000, "done".into())));
+    until("the close", || row(&two, &id).closed_lsn.is_some()).await;
+    let row = row(&two, &id);
+    assert_eq!(row.cause, Some(pb::CloseCause::Client as i32));
+    assert_eq!(row.frames_written, Some(want.len() as u64 + 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_now_goes_out_at_most_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    let now = |data: &str| text(&format!("now-to {id} {data}"));
+    two.zero.hub().incoming(&id, now("x")).await;
+    until("the first send-now", || got(&client) == ["x", "now ok"]).await;
+
+    // Its answer lost: the client has it, and the actor does not know.
+    two.link.answers_lost.store(true, Ordering::SeqCst);
+    two.zero.hub().incoming(&id, now("y")).await;
+    until("the second send-now", || got(&client).len() > 2).await;
+    until("the frame's turn", || row(&two, &id).frames_in == 2).await;
+    two.link.answers_lost.store(false, Ordering::SeqCst);
+    let want = ["x", "now ok", "y", "now unknown"];
+    until("its answer", || got(&client) == want).await;
+
+    // Not reached within the effect timeout: not sent.
+    two.link.gateway_down.store(true, Ordering::SeqCst);
+    two.zero.hub().incoming(&id, now("z")).await;
+    until("the frame's turn", || row(&two, &id).frames_in == 3).await;
+    two.link.gateway_down.store(false, Ordering::SeqCst);
+    let want = ["x", "now ok", "y", "now unknown", "now closed"];
+    until("the last answer", || got(&client) == want).await;
+    let mut statuses = Vec::new();
+    let last = two.one.applied_lsn();
+    two.one
+        .reader()
+        .read(1, last, |c| {
+            let effects = c.record.turn().map(|t| t.effects.clone());
+            statuses.extend(effects.into_iter().flatten().map(|e| e.status()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [
+            pb::EffectStatus::Ok,
+            pb::EffectStatus::OutcomeUnknown,
+            pb::EffectStatus::Timeout
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_input_sent_again_runs_once_and_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    let job = |event| RemoteJob {
+        to: Some(Two::room_one().to_pb()),
+        input: Some(pb::Input {
+            kind: Some(pb::input::Kind::Connection(pb::ConnectionInput {
+                connection: id.clone(),
+                protocol: pb::ConnectionProtocol::Websocket as i32,
+                route: "/room/{key}/ws".into(),
+                event: Some(event),
+                ..Default::default()
+            })),
+        }),
+        causal_key: Some(pb::CausalKey {
+            root: "00".repeat(16),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let frame = |seq: u64| {
+        job(pb::connection_input::Event::Frame(pb::ConnectionFrame {
+            seq,
+            frame: Some(text(&format!("echo {seq}"))),
+        }))
+    };
+    let answers = |jobs: Vec<RemoteJob>| async {
+        let dones = two.one.run_remote(jobs).await;
+        dones
+            .into_iter()
+            .map(|d| match (d.error(), d.delivered) {
+                (Some(e), _) => e.code.as_str().to_owned(),
+                (None, true) => "before".into(),
+                (None, false) => "ran".into(),
+            })
+            .collect::<Vec<_>>()
+    };
+    // The same frame twice in one batch, and one ahead of its predecessor.
+    let first = answers(vec![frame(0), frame(0), frame(2)]).await;
+    assert_eq!(first, ["ran", "before", "UNAVAILABLE"]);
+    let again = answers(vec![frame(0), frame(1), frame(2)]).await;
+    assert_eq!(again, ["before", "ran", "ran"]);
+    until("the echoes", || got(&client) == ["0", "1", "2"]).await;
+    let close = job(pb::connection_input::Event::Close(pb::ConnectionClose {
+        cause: pb::CloseCause::Client as i32,
+        code: 1000,
+        reason: Some(pb::Sealable::new_plain(None, Vec::new())),
+        frames_written_known: true,
+        ..Default::default()
+    }));
+    let closed = answers(vec![close.clone(), close, frame(3)]).await;
+    assert_eq!(closed, ["ran", "before", "before"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_gateway_closes_what_the_last_one_held() {
+    let (dir, dir2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let two = start(dir.path()).await;
+    let (id, _client) = open(&two).await;
+    let opened = row(&two, &id).opened_lsn;
+    let next = two.another_zero(dir2.path()).await;
+    two.link.replace(0, &next);
+    until("the close", || row(&two, &id).closed_lsn.is_some()).await;
+    let row = row(&two, &id);
+    assert_eq!(row.cause, Some(pb::CloseCause::Restart as i32));
+    assert_eq!(row.frames_written, None);
+    assert!(row.restart_after_lsn.is_some_and(|l| l >= opened));
+}
+
+/// A turn that failed inside its shard can have performed effects: its frame
+/// is not sent again, and the connection closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_fails_inside_its_shard_closes_its_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    two.link.frames_fail.store(true, Ordering::SeqCst);
+    two.zero.hub().incoming(&id, text("echo a")).await;
+    until("the close", || row(&two, &id).closed_lsn.is_some()).await;
+    assert_eq!(two.link.failed_frames.load(Ordering::SeqCst), 1);
+    let row = row(&two, &id);
+    assert_eq!(row.cause, Some(pb::CloseCause::Unavailable as i32));
+    assert_eq!(row.frames_in, 0);
+    assert_eq!(client.recording().closed.unwrap().0, 1013);
+}
+
+/// An open's answer waits until the hub has it, or its client would be told
+/// that it is open, and find it gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_out_of_step_reaches_its_gateway_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (first, _client) = open(&two).await;
+    two.link.gateway_down.store(true, Ordering::SeqCst);
+    let link = two.link.clone();
+    tokio::spawn(async move {
+        pause(300).await;
+        link.gateway_down.store(false, Ordering::SeqCst);
+    });
+    let (id, client) = open(&two).await;
+    two.zero.hub().incoming(&id, text("echo a")).await;
+    until("the echo", || got(&client) == ["a"]).await;
+    assert!(row(&two, &first).closed_lsn.is_none());
+}
+
+/// An open waits for its shard only as long as its client does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_whose_client_left_is_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    two.link.one_down.store(true, Ordering::SeqCst);
+    let (id, waiter) = begin(&two);
+    pause(100).await;
+    two.zero.hub().abandon(&id);
+    assert!(waiter.wait().await.is_err());
+    until("the slot is free", || two.zero.hub().live() == 0).await;
+    two.link.one_down.store(false, Ordering::SeqCst);
+    let (_, client) = open(&two).await;
+    assert_eq!(client.recording().frames.len(), 1, "its welcome");
+    assert!(two.one.store().db().connection_any(&id).unwrap().is_none());
+}
+
+/// A send-now that waited for room while later frames were queued goes out
+/// no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_now_does_not_overtake_backwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    client.stall(true);
+    let hub = two.zero.hub().clone();
+    let send = move |seq, bytes| {
+        let (hub, id) = (hub.clone(), id.clone());
+        async move {
+            let send = Ask::SendNow(SendNow {
+                connection: id,
+                seq,
+                frame: Some(text(&"x".repeat(bytes))),
+                timeout_ms: 10_000,
+            });
+            let call = GatewayCall {
+                session: String::new(),
+                ask: Some(send),
+            };
+            hub.answer(call).await.sent
+        }
+    };
+    assert_eq!(send(1, 900 << 10).await, 0);
+    let waits = tokio::spawn(send(2, 500 << 10));
+    pause(100).await;
+    assert!(!waits.is_finished());
+    assert_eq!(send(3, 10).await, 0);
+    client.stall(false);
+    assert_eq!(waits.await.unwrap(), 1, "closed: not sent");
+    let seqs: Vec<u64> = client.recording().frames.iter().map(|f| f.0).collect();
+    assert_eq!(seqs, [0, 1, 3]);
+}

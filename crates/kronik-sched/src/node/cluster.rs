@@ -10,12 +10,24 @@
 //! then writes `OutboxDelivered`, which removes the rows. A node that stops
 //! before that sends them again from its mailbox when it starts, and the
 //! receiver answers the ones it has as delivered: each runs once.
+//!
+//! The inputs of a connection whose owner is on another shard wait in a
+//! queue of their own, in the order the gateway's hub admitted them
+//! (`connections/remote.rs`, ADR 0180).
+
+use std::collections::VecDeque;
+
+use prost::Message as _;
 
 use super::*;
+use crate::connections::remote::{Edge, GatewayAnswer, GatewayCall};
 use kronik_core::env::BoxFuture;
 
 /// The most messages one delivery to a shard carries.
 const BATCH: usize = 256;
+/// No frame is added to a connection's batch past this: the cluster port
+/// takes 64 MiB.
+const BATCH_BYTES: usize = 16 << 20;
 
 /// What the node of a shard needs from its cluster member.
 pub trait ClusterLink: Send + Sync + 'static {
@@ -45,6 +57,10 @@ pub trait ClusterLink: Send + Sync + 'static {
         &self,
         query: crate::secrets::SecretQuery,
     ) -> BoxFuture<'static, Result<crate::secrets::SecretAnswer, ApiError>>;
+    /// Asks the gateway (the node that leads shard 0) about the connections
+    /// it holds. `NOT_LEADER`: the call did not get there; after any other
+    /// error it may have.
+    fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>>;
 }
 
 /// [`NodeConfig::cluster`]: the member's link, and the code store and turn
@@ -76,6 +92,9 @@ pub struct RemoteJob {
     pub parent_time: u64,
     #[prost(string, optional, tag = "5")]
     pub subject: Option<String>,
+    /// The session of the hub that sends a connection's open (ADR 0180).
+    #[prost(string, tag = "6")]
+    pub gateway: String,
 }
 
 /// What became of a [`RemoteJob`].
@@ -155,10 +174,55 @@ fn mailbox_message(input: &pb::Input) -> Option<String> {
     }
 }
 
-/// The outboxes of a node: one per shard it sends messages to.
+/// An input of a connection, as its gateway sends it.
+enum ConnectionEvent {
+    Open,
+    /// The frame's incoming seq.
+    Frame(u64),
+    Close,
+}
+
+/// The connection of an input its gateway sends, and which input it is.
+fn connection_event(input: Option<&pb::Input>) -> Option<(String, ConnectionEvent)> {
+    use pb::connection_input::Event;
+    let Some(pb::input::Kind::Connection(c)) = input.and_then(|i| i.kind.as_ref()) else {
+        return None;
+    };
+    if !c.resend_of.is_empty() {
+        return None;
+    }
+    let event = match c.event.as_ref()? {
+        Event::Open(_) => ConnectionEvent::Open,
+        Event::Frame(f) => ConnectionEvent::Frame(f.seq),
+        Event::Close(_) => ConnectionEvent::Close,
+    };
+    Some((c.connection.clone(), event))
+}
+
+/// The way to the gateway's hub for the node of a shard above 0.
+pub(super) fn edge(cfg: &NodeConfig) -> Option<Arc<Edge>> {
+    let link = &cfg.cluster.as_ref()?.link;
+    (cfg.shard > 0 && link.shards() > 1).then(|| Arc::new(Edge::new(link.clone())))
+}
+
+type Reply = oneshot::Sender<Result<TurnResult, ApiError>>;
+
+/// The inputs of a connection that wait for its owner's shard, in order.
+#[derive(Default)]
+struct ConnectionQueue {
+    jobs: VecDeque<(RemoteJob, Option<Reply>)>,
+    running: bool,
+    /// The shard refused a frame: the connection closes, and the frames
+    /// after it do not run. Kept until the close is there.
+    refused: bool,
+}
+
+/// The outboxes of a node: one per shard it sends messages to, and one per
+/// connection whose owner is on another shard.
 #[derive(Default)]
 pub(crate) struct Outboxes {
     to: std::sync::Mutex<HashMap<u32, mpsc::UnboundedSender<(RemoteJob, String)>>>,
+    connections: std::sync::Mutex<HashMap<String, ConnectionQueue>>,
 }
 
 /// The epoch of a configuration record that shard 0 copies to the other
@@ -319,8 +383,8 @@ impl Node {
     }
 
     /// Hands a job for an actor of `shard` to that shard: a message to its
-    /// outbox, anything with a reply (a root input, a call) to the shard at
-    /// once.
+    /// outbox, a connection's input to its connection's, anything else with
+    /// a reply (a root input, a call) to the shard at once.
     pub(super) fn send_remote(
         &self,
         link: Arc<dyn ClusterLink>,
@@ -329,13 +393,30 @@ impl Node {
         job: Job,
     ) {
         let message = mailbox_message(&job.input);
+        let connection = connection_event(Some(&job.input));
+        let gateway = match connection {
+            Some((_, ConnectionEvent::Open)) => self.hub.session().to_owned(),
+            _ => String::new(),
+        };
         let remote = RemoteJob {
             to: Some(to.to_pb()),
             input: Some(job.input),
             causal_key: Some(job.causal_key),
             parent_time: job.parent_time,
             subject: job.subject,
+            gateway,
         };
+        if let Some((id, _)) = connection {
+            let Some(me) = self.me() else { return };
+            let mut queues = lock(&self.outboxes.connections);
+            let queue = queues.entry(id.clone()).or_default();
+            queue.jobs.push_back((remote, job.reply));
+            if !std::mem::replace(&mut queue.running, true) {
+                let outbox = me.connection_outbox(link, shard, id);
+                drop(self.env.spawn("connection-outbox", outbox));
+            }
+            return;
+        }
         if let (Some(id), None) = (message, &job.reply) {
             let mut outboxes = lock(&self.outboxes.to);
             let tx = outboxes.entry(shard).or_insert_with(|| {
@@ -454,13 +535,170 @@ impl Node {
         }
     }
 
+    /// Takes a connection's inputs to `shard` in order: its frames in
+    /// batches, each until the shard has run it, then the close. An open
+    /// that may have run is not sent again, nor one whose client is gone:
+    /// it gets the error.
+    async fn connection_outbox(
+        self: Arc<Self>,
+        link: Arc<dyn ClusterLink>,
+        shard: u32,
+        id: String,
+    ) {
+        let first = Duration::from_millis(20);
+        let mut wait = first;
+        let mut batch: Vec<(RemoteJob, Option<Reply>)> = Vec::new();
+        loop {
+            {
+                let mut queues = lock(&self.outboxes.connections);
+                let Some(queue) = queues.get_mut(&id) else {
+                    return;
+                };
+                let frame = |job: &RemoteJob| {
+                    matches!(
+                        connection_event(job.input.as_ref()),
+                        Some((_, ConnectionEvent::Frame(_)))
+                    )
+                };
+                if queue.refused {
+                    batch.retain(|(job, _)| !frame(job));
+                    queue.jobs.retain(|(job, _)| !frame(job));
+                }
+                let mut bytes: usize = batch.iter().map(|(j, _)| j.encoded_len()).sum();
+                while batch.len() < BATCH
+                    && bytes < BATCH_BYTES
+                    && let Some((next, _)) = queue.jobs.front()
+                    && (batch.is_empty() || frame(next))
+                    && batch.first().is_none_or(|(job, _)| frame(job))
+                {
+                    bytes += next.encoded_len();
+                    batch.extend(queue.jobs.pop_front());
+                }
+                queue.running = !batch.is_empty() && self.check_alive().is_ok();
+                if !queue.running {
+                    if !queue.refused {
+                        queues.remove(&id);
+                    }
+                    return;
+                }
+            }
+            let jobs: Vec<RemoteJob> = batch.iter().map(|(j, _)| j.clone()).collect();
+            let of = |event: fn(&ConnectionEvent) -> bool| {
+                jobs.iter()
+                    .any(|j| connection_event(j.input.as_ref()).is_some_and(|(_, e)| event(&e)))
+            };
+            let open = of(|e| matches!(e, ConnectionEvent::Open));
+            let close = of(|e| matches!(e, ConnectionEvent::Close));
+            let answers = link.run(shard, jobs).await.and_then(|a| {
+                if a.len() == batch.len() {
+                    Ok(a)
+                } else {
+                    Err(internal("a shard answered a connection's inputs in part"))
+                }
+            });
+            let reached = answers.is_ok();
+            let answers = match answers {
+                Ok(answers) => answers.into_iter().map(Ok).collect(),
+                Err(e) => vec![Err(e); batch.len()],
+            };
+            let mut again = Vec::new();
+            for ((job, reply), done) in batch.drain(..).zip(answers) {
+                let error = match &done {
+                    Ok(done) => done.error(),
+                    Err(e) => Some(e.clone()),
+                };
+                let retry = error.as_ref().is_some_and(|e| {
+                    if open {
+                        e.code == ErrorCode::NotLeader && self.hub.opening(&id)
+                    } else {
+                        // The shard's own INTERNAL is the turn's: it can
+                        // have performed effects.
+                        transient(e) && !(reached && e.code == ErrorCode::Internal)
+                    }
+                });
+                if retry {
+                    again.push((job, reply));
+                    continue;
+                }
+                if let Some(e) = error
+                    && !open
+                {
+                    tracing::info!(shard, connection = %id, error = %e.message, "a shard refused a connection's input: closing it");
+                    if let Some(queue) = lock(&self.outboxes.connections).get_mut(&id) {
+                        queue.refused = true;
+                    }
+                    self.hub.close_host(&id, pb::CloseCause::Unavailable);
+                }
+                // One that ran before has no result: what waits for it ends
+                // without one.
+                if let Some(reply) = reply
+                    && !done.as_ref().is_ok_and(|d| d.delivered)
+                {
+                    let _ = reply.send(done.and_then(RemoteDone::result));
+                }
+            }
+            if !again.is_empty() {
+                self.env.clock.sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(2));
+            } else if close {
+                lock(&self.outboxes.connections).remove(&id);
+                return;
+            } else {
+                wait = first;
+            }
+            batch = again;
+        }
+    }
+
+    /// Whether this shard has run a connection's input (ADR 0180). A
+    /// connection it does not know was refused, or closed before its
+    /// retention's base.
+    fn connection_input_ran(&self, id: &str, event: &ConnectionEvent) -> Result<bool, ApiError> {
+        let row = self.store.db().connection_any(id).map_err(store_err)?;
+        Ok(match (event, row) {
+            (ConnectionEvent::Open, row) => row.is_some(),
+            (_, None) => true,
+            (ConnectionEvent::Frame(seq), Some(row)) => {
+                row.closed_lsn.is_some() || *seq < row.frames_in
+            }
+            (ConnectionEvent::Close, Some(row)) => row.closed_lsn.is_some(),
+        })
+    }
+
+    /// A connection's input from the gateway, before its turn: an error for
+    /// one that ran before, and for a frame whose predecessor has not run.
+    pub(super) fn check_connection_input(&self, input: &pb::Input) -> Result<(), ApiError> {
+        let Some((id, event)) = connection_event(Some(input)) else {
+            return Ok(());
+        };
+        if self.connection_input_ran(&id, &event)? {
+            return Err(internal(format!("an input of connection {id} ran before")));
+        }
+        if let ConnectionEvent::Frame(seq) = event
+            && let Some(row) = self.store.db().connection(&id).map_err(store_err)?
+            && seq > row.frames_in
+        {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                format!("a frame of connection {id} before frame {seq} has not run"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Runs inputs another shard sent, in order, and answers each once its
-    /// turn has committed: a message delivered before is answered as such,
-    /// a call answered before with its saved outcome.
+    /// turn has committed: a message delivered before, and a connection's
+    /// input that ran before, is answered as such, a call answered before
+    /// with its saved outcome.
     pub async fn run_remote(&self, jobs: Vec<RemoteJob>) -> Vec<RemoteDone> {
         let mut started = Vec::with_capacity(jobs.len());
         for job in jobs {
-            started.push(self.start_remote(job));
+            // What another gateway held closes before this one's opens.
+            let ready = match &self.edge {
+                Some(edge) if !job.gateway.is_empty() => edge.ready(&self.env, &job.gateway).await,
+                _ => Ok(()),
+            };
+            started.push(ready.and_then(|()| self.start_remote(job)));
         }
         let mut out = Vec::with_capacity(started.len());
         for s in started {
@@ -509,14 +747,36 @@ impl Node {
                     key: causal_key.clone(),
                     message_id: m.message_id.clone(),
                 });
+                drop(db);
                 Check {
                     message_id: mailbox_message(&input),
                     call,
+                    connection: None,
                 }
             }
-            _ => Check::default(),
+            _ => {
+                drop(db);
+                let connection = match connection_event(Some(&input)) {
+                    Some(c) if self.edge.is_some() => Some(c),
+                    _ => None,
+                };
+                if let Some((id, event)) = &connection {
+                    if self.connection_input_ran(id, event)? {
+                        return Ok(Started::Done(RemoteDone {
+                            delivered: true,
+                            ..RemoteDone::default()
+                        }));
+                    }
+                    if !matches!(event, ConnectionEvent::Close) {
+                        self.check_running()?;
+                    }
+                }
+                Check {
+                    connection,
+                    ..Check::default()
+                }
+            }
         };
-        drop(db);
         let subject = job.subject;
         let (tx, rx) = oneshot::channel();
         self.enqueue_local(
@@ -563,6 +823,17 @@ impl Node {
                     ..RemoteDone::default()
                 }
             }
+            Err(_)
+                if check
+                    .connection
+                    .as_ref()
+                    .is_some_and(|(id, e)| self.connection_input_ran(id, e).unwrap_or(false)) =>
+            {
+                RemoteDone {
+                    delivered: true,
+                    ..RemoteDone::default()
+                }
+            }
             // The same message, queued twice, ran once: the second found it
             // delivered.
             Err(e) => match check
@@ -606,6 +877,7 @@ enum Started {
 struct Check {
     message_id: Option<String>,
     call: Option<CallCheck>,
+    connection: Option<(String, ConnectionEvent)>,
 }
 
 struct CallCheck {

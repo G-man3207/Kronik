@@ -21,10 +21,10 @@
 //! `state.db` holds open gets a close input from the node's start, not from
 //! here (§4.8).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use kronik_core::env::Env;
@@ -36,6 +36,8 @@ use kronik_proto::log::v1 as pb;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::node::Node;
+
+pub mod remote;
 
 /// The queue slots a drained connection keeps.
 const QUEUE_KEPT: usize = 16;
@@ -157,6 +159,11 @@ pub enum SendNowStatus {
     /// Its queue stayed full for the effect timeout: the connection closes
     /// as a slow consumer, and the frame is not sent.
     Timeout,
+    /// The gateway that holds the connection of an actor on another shard
+    /// was not reached within the effect timeout: not sent (M16).
+    Unreachable,
+    /// Its answer was lost: sent or not (M16).
+    Unknown,
 }
 
 /// What a connection's writer sends next.
@@ -210,6 +217,12 @@ struct Live {
     frames_received: u64,
     /// The next incoming seq.
     next_in: u64,
+    /// The seq after the last outgoing frame queued.
+    next_out: u64,
+    /// An owner on another shard (`remote`): the last record whose
+    /// operations are here, and the seq after its last buffered frame.
+    delivered_lsn: u64,
+    delivered_seq: u64,
     inflight: Arc<Semaphore>,
     bucket: Bucket,
     transport: Option<Arc<dyn Transport>>,
@@ -239,6 +252,8 @@ struct Inner {
     /// The operator's audit of a close the operator asked for, by
     /// connection, until its close input takes it (§12).
     operator_audits: HashMap<String, pb::Audit>,
+    /// The connections whose close input is on its way to another shard.
+    leaving: BTreeSet<String>,
 }
 
 impl Inner {
@@ -316,6 +331,11 @@ pub struct Hub {
     env: Env,
     cfg: ConnectionsConfig,
     node: Mutex<Weak<Node>>,
+    /// Names this hub to the other shards' nodes (`remote`).
+    session: OnceLock<String>,
+    /// Held while a record of another shard is delivered (`remote`): the
+    /// same one, sent again, waits and finds it there.
+    delivering: Mutex<()>,
     inner: Mutex<Inner>,
     /// Signals a finished connection (for [`Hub::shutdown`]).
     gone: Notify,
@@ -349,6 +369,8 @@ impl Hub {
             env,
             cfg,
             node: Mutex::new(Weak::new()),
+            session: OnceLock::new(),
+            delivering: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
             gone: Notify::new(),
             queued: AtomicUsize::new(0),
@@ -467,6 +489,9 @@ impl Hub {
                 frames_written: 0,
                 frames_received: 0,
                 next_in: 0,
+                next_out: 0,
+                delivered_lsn: 0,
+                delivered_seq: 0,
                 inflight: Arc::new(Semaphore::new(self.cfg.inflight_frames.max(1))),
                 bucket: Bucket {
                     tokens: f64::from(self.cfg.inbound_rate),
@@ -558,6 +583,8 @@ impl Hub {
         );
         let mut abandoned = false;
         let mut unattached = false;
+        // Another shard closes its own (`remote`).
+        let local = self.node().is_none_or(|n| n.remote_shard(owner).is_none());
         let (restart, gauges) = {
             let mut inner = lock(&self.inner);
             let mut opened = None;
@@ -576,7 +603,7 @@ impl Hub {
                     None
                 }
                 Some(_) => None,
-                None => accept.map(|_| inner.restart_after_lsn),
+                None => accept.filter(|_| local).map(|_| inner.restart_after_lsn),
             };
             if let Some(protocol) = opened {
                 inner.count_open(&owner.kind, protocol, true);
@@ -634,6 +661,14 @@ impl Hub {
                 hub.abandon(&conn);
             }
         }));
+    }
+
+    /// Whether a client still waits for the open of `conn`.
+    pub(crate) fn opening(&self, conn: &str) -> bool {
+        lock(&self.inner)
+            .live
+            .get(conn)
+            .is_some_and(|l| l.state == State::Opening && !l.abandoned)
     }
 
     /// The open turn of `conn` finished. One that did not settle the open
@@ -699,6 +734,7 @@ impl Hub {
                                 seq: *seq,
                                 frame: frame.clone(),
                             });
+                            live.next_out = live.next_out.max(seq.saturating_add(1));
                             live.queued_bytes += bytes;
                             let total = self.queued.fetch_add(bytes, Ordering::Relaxed) + bytes;
                             if live.queued_bytes > self.cfg.outbound_queue_bytes
@@ -946,13 +982,20 @@ impl Hub {
         let bytes = conn::frame_bytes(&frame);
         let frame = Arc::new(frame);
         let deadline = self.env.clock.monotonic() + timeout;
+        let node = self.node();
         loop {
             let room = {
                 let mut inner = lock(&self.inner);
                 let Some(live) = inner.live.get_mut(conn) else {
                     return SendNowStatus::Closed;
                 };
-                if live.state != State::Open {
+                // Of another shard's actor, a seq below what is queued comes
+                // too late: from a leader that lost the shard, after its
+                // successor's frames, or from a call whose answer was given
+                // up meanwhile (ADR 0180).
+                let late = seq < live.next_out
+                    && (node.as_ref()).is_some_and(|n| n.remote_shard(&live.owner).is_some());
+                if live.state != State::Open || late {
                     return SendNowStatus::Closed;
                 }
                 let total = self.queued.load(Ordering::Relaxed);
@@ -968,6 +1011,7 @@ impl Hub {
                         seq,
                         frame: frame.clone(),
                     });
+                    live.next_out = live.next_out.max(seq.saturating_add(1));
                     live.queued_bytes += bytes;
                     self.queued.fetch_add(bytes, Ordering::Relaxed);
                     let transport = live.transport.clone();
@@ -1019,8 +1063,10 @@ impl Hub {
     pub fn written(&self, conn: &str, seq: u64) {
         let mut inner = lock(&self.inner);
         if let Some(live) = inner.live.get_mut(conn) {
+            // With an owner on another shard, a frame sent now by a leader
+            // that lost the shard can have had the seq.
             debug_assert!(
-                seq >= live.frames_written,
+                seq >= live.frames_written || live.delivered_lsn > 0,
                 "frames are written in seq order"
             );
             live.frames_written = live.frames_written.max(seq.saturating_add(1));
@@ -1157,11 +1203,19 @@ impl Hub {
     /// frames were written; during a graceful stop the node's next start
     /// admits it instead (§5.9).
     pub fn finished(&self, conn: &str, client: Option<(u16, String)>) {
+        let remote = match (self.node(), self.owner(conn)) {
+            (Some(node), Some(owner)) => node.remote_shard(&owner).is_some(),
+            _ => false,
+        };
         let (live, stopping, gauges) = {
             let mut inner = lock(&self.inner);
             let Some(live) = self.remove(&mut inner, conn) else {
                 return;
             };
+            // Its close input goes to another shard: held until it is there.
+            if remote && !inner.stopping && live.state != State::Opening {
+                inner.leaving.insert(conn.to_owned());
+            }
             (live, inner.stopping, inner.take_gauges())
         };
         self.publish(gauges);
@@ -1248,9 +1302,13 @@ impl Hub {
                 "the node is stopping",
             )),
         };
-        if let Err(e) = result {
-            // The row stays open in state.db: the next start closes it.
-            tracing::warn!(connection = %id, error = %e, "cannot admit a connection's close input now; the next start closes it");
+        match result {
+            Ok(done) => self.leave_with(&id, done),
+            Err(e) => {
+                lock(&self.inner).leaving.remove(&id);
+                // The row stays open in state.db: the next start closes it.
+                tracing::warn!(connection = %id, error = %e, "cannot admit a connection's close input now; the next start closes it");
+            }
         }
     }
 

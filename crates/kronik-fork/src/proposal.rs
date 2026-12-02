@@ -2879,6 +2879,8 @@ pub fn connection_warnings(node: &kronik_sched::Node, kinds: &[pb::KindVersion])
                 return None;
             }
             let open = node.store().db().open_connection_count(&v.kind).ok()?;
+            // The hub holds those of the cluster's other shards too.
+            let open = open.max(node.hub().open_of_kind(&v.kind));
             (open > 0).then(|| {
                 format!(
                     "kind {} has {open} open {}; the new code does not handle connections, \

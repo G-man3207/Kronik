@@ -347,6 +347,13 @@ impl StateDb {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    pub fn any_open_connection(&self) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM connections)")?
+            .query_row([], |r| r.get(0))?)
+    }
+
     /// How many live connections `kind` holds (deploy's warning, M24
     /// §2.6).
     pub fn open_connection_count(&self, kind: &str) -> Result<u64, StoreError> {

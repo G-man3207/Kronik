@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): connections and foreign calls on every shard (#1075, ADR
+  0180).** An actor on any shard accepts WebSocket and SSE connections, which
+  the member that leads shard 0 holds: its frames, each once and in order,
+  go to the leader of the actor's shard and back, and the connection stays
+  open when that leader changes. A `send-now` goes out at most once; its
+  lost answer is `outcome-unknown`. A change of shard 0's leader closes
+  every connection with the cause `restart`. `kronik connections list`,
+  `inspect` and `close` cover every shard. `foreign://` calls of actors on
+  every shard go to the foreign actors, which run on the member that leads
+  shard 0. Before, connections reached shard 0's actors only
+  (`NOT_IMPLEMENTED` for the others), and calls from other shards answered
+  `FOREIGN_UNAVAILABLE`. Upgrade every member.
 - **Cluster (M16): snapshots and retention on every shard, and members that
   were away past it (#1072, ADR 0179).** Each shard's leader takes the
   shard's snapshots and deletes its log past `[retention] history`; before,

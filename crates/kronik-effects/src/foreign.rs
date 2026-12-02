@@ -58,6 +58,18 @@ pub trait ForeignHost: Send + Sync + 'static {
         req: HttpRequest,
     ) -> BoxFuture<'static, Result<HttpResponse, NetError>>;
 
+    /// [`ForeignHost::http`] for a caller that gives up after `timeout`. A
+    /// host that passes the call on to another process ends it there too.
+    fn http_within(
+        &self,
+        name: &str,
+        req: HttpRequest,
+        timeout: std::time::Duration,
+    ) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
+        let _ = timeout;
+        self.http(name, req)
+    }
+
     /// Checkpoints the running actor `name` at main's LSN `lsn` (M14, ADR
     /// 0019). `hold` keeps main's turns drained: the host drops it as soon
     /// as main's calls to `name` wait in the daemon, so main is not held

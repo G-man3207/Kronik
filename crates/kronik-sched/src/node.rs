@@ -529,6 +529,9 @@ pub struct Node {
     pub(crate) retention_pin: Mutex<crate::snapshots::PinState>,
     /// The live WebSocket and SSE connections of this node (M24).
     pub(crate) hub: Arc<crate::connections::Hub>,
+    /// The way to the gateway's hub, which holds the connections of this
+    /// node's actors, on a shard above 0 (M16).
+    edge: Option<Arc<crate::connections::remote::Edge>>,
     /// Messages on their way to other shards (M16).
     outboxes: cluster::Outboxes,
     /// How often retention compacted the index rows (`db.compact`).
@@ -994,6 +997,7 @@ impl Node {
             retention_pin: Default::default(),
             db_compactions: Default::default(),
             hub: crate::connections::Hub::new(env.clone(), config.connections.clone()),
+            edge: cluster::edge(&config),
             outboxes: cluster::Outboxes::default(),
             me: me.clone(),
             foreign: config.foreign.0.clone(),
@@ -1181,12 +1185,22 @@ impl Node {
         // last process: a host close with the reason `restart` (M24 §4.8),
         // after the re-runs and the mailbox and before the gateway takes
         // traffic, so in each actor the old connections close before new
-        // ones open.
-        let open_connections = node
-            .store
-            .db()
-            .open_connections()
-            .map_err(|e| node.start_failure(e.into()))?;
+        // ones open. On a shard above 0 the gateway holds them: those it
+        // lost close once the node is in step with it (ADR 0180).
+        let open_connections = match &node.edge {
+            Some(_) => {
+                env.spawn(
+                    "edge",
+                    crate::connections::remote::Edge::run(Arc::downgrade(&node)),
+                );
+                Vec::new()
+            }
+            None => node
+                .store
+                .db()
+                .open_connections()
+                .map_err(|e| node.start_failure(e.into()))?,
+        };
         let restart_closes = open_connections.len();
         for row in open_connections {
             if rerun_closes.contains(&row.id) {
@@ -2521,6 +2535,11 @@ impl Node {
             {
                 return Err(dead_letter_gone(of.lsn));
             }
+            // The gateway sends an input until this shard has run it, each
+            // once and the frames in order (ADR 0180).
+            Some(pb::input::Kind::Connection(_)) if rerun.is_none() && self.edge.is_some() => {
+                self.check_connection_input(input)?;
+            }
             _ => {}
         }
         Ok(None)
@@ -3134,13 +3153,22 @@ impl Node {
         // M24 §4.3: the record is fsynced and applied; the connection
         // opens (or not), and the buffered frames and closes go to their
         // writers, before messages, timers and the turn's result.
-        if let Some(c) = &connection_input
-            && matches!(c.event, Some(pb::connection_input::Event::Open(_)))
-        {
-            self.hub.settle_open(actor, c, &outcome);
-        }
-        if !connection_ops.is_empty() && !delivered_early {
-            self.hub.deliver(actor, &connection_ops);
+        let open = connection_input
+            .as_ref()
+            .filter(|c| matches!(c.event, Some(pb::connection_input::Event::Open(_))));
+        if let Some(edge) = &self.edge {
+            if open.is_some() || !connection_ops.is_empty() {
+                let open = open.map(|c| (c, &outcome));
+                // Boxed: most turns send nothing.
+                Box::pin(edge.deliver(self, actor, lsn, open, &connection_ops)).await;
+            }
+        } else {
+            if let Some(c) = open {
+                self.hub.settle_open(actor, c, &outcome);
+            }
+            if !connection_ops.is_empty() && !delivered_early {
+                self.hub.deliver(actor, &connection_ops);
+            }
         }
         for m in messages {
             self.deliver(actor, &key, time, m, pb::MessageSource::Actor, "", born);

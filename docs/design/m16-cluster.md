@@ -22,7 +22,9 @@ tokens reach a majority before their entries commit) and
 [ADR 0176](../adr/0176-lists-ask-every-shard.md) (the API's lists ask
 every shard) and
 [ADR 0179](../adr/0179-a-follower-copies-its-leaders-snapshots.md) (snapshots
-and retention on every replica, and the member that was away past it).
+and retention on every replica, and the member that was away past it) and
+[ADR 0180](../adr/0180-connections-and-foreign-calls-in-a-cluster.md)
+(connections and foreign calls of actors on every shard).
 
 How this design upholds the invariants it touches:
 
@@ -215,7 +217,7 @@ is served without a client certificate, and it needs a valid token. Raft
 messages travel in batches (`POST /raft`), one connection per pair of
 members. The other member paths are `/status`, `/code/<hash>`, `/keystore`,
 `/secrets`, `/tokens`, `/blob/<name>`, `/snapshots/<s>` and `/snapshot`
-(§5).
+(§5), and those of the shards (§8).
 
 ## 8. Shards
 
@@ -241,7 +243,7 @@ ADR 0171 records the decisions; this is how they run.
    (as phase A does for shard 0) and starts a `kronik_sched::Node` on the
    shard's directory (`start_shard`: its own blob store,
    `shards/<s>/blobs`, its own snapshots and retention, and no keystore,
-   secret store or foreign actors). While it leads the shard its node owns
+   secret store or foreign actors of its own: items 9 and 11). While it leads the shard its node owns
    the shard's files; otherwise the copying of §5 does. The nodes of a process share one Wasm engine,
    code store and set of turn permits. A node runs on a scoped environment
    (`kronik_cluster::scope`): when the member loses the shard, the group
@@ -254,8 +256,8 @@ ADR 0171 records the decisions; this is how they run.
    actor's shard; a request for another shard's actor goes to the local
    node of that shard, or over the cluster port (`/gateway/<s>`) to the
    member that leads it. Followers of shard 0 forward their gateway to its
-   leader (§5). WebSocket and SSE connections are served for shard 0's
-   actors only. The API is the leader of shard 0's: reads of another
+   leader (§5). WebSocket and SSE connections are shard 0's gateway's
+   (item 10). The API is the leader of shard 0's: reads of another
    shard's actor (state, history, timers) or turn go to that shard's leader
    (`/api/<s>`), scrubbed of shard 0's secrets; other requests act through
    shard 0's node, and `kronik send` reaches any actor (item 6). The lists
@@ -271,7 +273,8 @@ ADR 0171 records the decisions; this is how they run.
    stream (`events tail`) follows them all; a source read up to the commit
    index this member knows for its shard is not asked again until that
    moves. Every request to a shard's leader (`/gateway/<s>`, `/api/<s>`,
-   `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/pace`, `/barrier`, `/secret`)
+   `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/pace`, `/barrier`, `/secret`,
+   `/connections`, `/foreign`)
    is bound to that leader as §5 describes; a request for another shard's
    gateway waits for its answer up to the gateway timeout, as one for this
    member's own shards does, and inputs for another shard's actors
@@ -333,7 +336,23 @@ ADR 0171 records the decisions; this is how they run.
    turn's record, messages and calls are scrubbed with the values it used
    before they leave its node; a turn run again scrubs with the versions its
    records name.
-10. **`kronik cluster leave`** marks the member removed on shard 0. The
+10. **Connections** ([ADR 0180](../adr/0180-connections-and-foreign-calls-in-a-cluster.md)).
+   The hub of shard 0's node holds every WebSocket and SSE connection; the
+   open's turn, the row and every input are the owner's shard's. A
+   connection's inputs go to the shard's leader in order (`/run/<s>`), each
+   until it is answered, and the shard runs each once: a frame by its incoming
+   seq, the close by the row. A committed turn's frames and closes go to the
+   hub with the LSN of their record (`/connections`), which takes a record once
+   per connection; a delivery that failed, and a new leader of the shard, make
+   the node ask the hub what it has and send the rest from its log. A
+   `send-now` is sent once, and a lost answer is an unknown outcome (I17). The
+   hub's session names its process: the node closes what a new gateway does
+   not hold, with the cause `restart`, before that gateway's connections open.
+   `GET /v1/connections` merges every shard's page after the same id.
+11. **Foreign actors** run on the member that leads shard 0 (ADR 0180). Calls
+   from the other shards' actors go there (`/foreign`), until the call's
+   effect timeout.
+12. **`kronik cluster leave`** marks the member removed on shard 0. The
     member then hands over every shard it leads, and each shard's leader
     takes it out of the group; the command returns once no shard has it.
 
@@ -348,11 +367,14 @@ ADR 0171 records the decisions; this is how they run.
   only a follower still holds are collected once it leads the shard.
 - With more than one shard, refused with `NOT_IMPLEMENTED`: privacy mode
   and erasure (#1070), and `rollback --by-replay` (#1071).
-- With more than one shard: WebSocket and SSE connections reach shard 0's
-  actors only, and foreign actors run on shard 0 only (#1075); `kronik
-  propose` replays shard 0's history only (#1076, M18).
+- With more than one shard, `kronik propose` replays shard 0's history only
+  (#1076, M18).
+- Clients of WebSocket and SSE connections connect to the member that leads
+  shard 0: a follower's gateway forwards neither upgrades nor streams, and a
+  change of that leader closes every connection. A foreign actor's `/data`
+  stays on the member that ran it.
 - Placement: every member holds every shard. A cluster of many members
   would place each shard on a few of them (M17).
-- The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`) and the
-  shards' nodes with their outboxes and barrier (`tests/shards.rs`)
-  separately; the whole member runtime is tested on real machines.
+- The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`), the
+  shards' nodes with their outboxes and barrier (`tests/shards.rs`) and the
+  connections of every shard (`tests/shard_connections.rs`) separately; the whole member runtime is tested on real machines.

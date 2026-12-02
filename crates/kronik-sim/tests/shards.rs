@@ -47,7 +47,9 @@ use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_runtime::{CodeStore, PoolSize, build_engine};
 use kronik_sched::secrets::{SecretAnswer, SecretCacheData, SecretQuery};
-use kronik_sched::{ClusterLink, Node, NodeConfig, NodeParts, RemoteDone, RemoteJob};
+use kronik_sched::{
+    ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, NodeParts, RemoteDone, RemoteJob,
+};
 use kronik_sim::bao::{self, SimBao, SimNet};
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
@@ -220,6 +222,11 @@ impl ClusterLink for Link {
                 _ => Err(lost()),
             }
         })
+    }
+
+    /// No actor here has connections (`shard_connections.rs`).
+    fn gateway(&self, _call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
+        Box::pin(async { Err(ApiError::new(ErrorCode::NotLeader, "no gateway")) })
     }
 
     /// No grant here has a rate.

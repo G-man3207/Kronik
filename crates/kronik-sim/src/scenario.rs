@@ -59,7 +59,7 @@ mod connections;
 mod secrets;
 use crate::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, Trace};
 pub use blobs::{BlobMutation, BlobWorkload};
-pub use connections::ConnWorkload;
+pub use connections::{ConnWorkload, ROOM};
 use kronik_effects::{Delivery, Rate};
 use secrets::SecretState;
 pub use secrets::SecretWorkload;

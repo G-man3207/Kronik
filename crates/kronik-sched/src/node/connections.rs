@@ -7,6 +7,57 @@ impl Node {
         &self.hub
     }
 
+    /// The way to the gateway's hub, on a shard above 0 (M16).
+    pub(crate) fn edge(&self) -> Option<&Arc<crate::connections::remote::Edge>> {
+        self.edge.as_ref()
+    }
+
+    /// What the hub that holds them knows of `ids` (§12): this node's, or
+    /// the gateway's on a shard above 0.
+    pub async fn live_stats(
+        &self,
+        ids: &[String],
+    ) -> HashMap<String, crate::connections::LiveStats> {
+        match &self.edge {
+            Some(edge) => edge.stats(ids).await,
+            None => ids
+                .iter()
+                .filter_map(|id| Some((id.clone(), self.hub.live_stats(id)?)))
+                .collect(),
+        }
+    }
+
+    /// Closes the connections `ids` of this shard that the gateway does not
+    /// hold (ADR 0180): for `Restart` as a start closes those its last
+    /// process held, for `Abandoned` those that never had a client.
+    pub(crate) fn close_lost(&self, ids: &[String], cause: pb::CloseCause) {
+        let Some(edge) = &self.edge else { return };
+        for id in ids {
+            let row = match self.store.db().connection(id) {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(connection = %id, error = %e, "cannot read a connection the gateway does not hold");
+                    continue;
+                }
+            };
+            // Not again while its close is queued: the turns before it can
+            // name it too.
+            if !lock(&edge.closing).insert(id.clone()) {
+                continue;
+            }
+            tracing::info!(connection = %id, owner = %row.actor, cause = kronik_proto::connection::cause_name(cause as i32), "closing a connection the gateway does not hold");
+            let done = self.admit_host_close(row, cause, self.applied_lsn());
+            let (edge, id) = (edge.clone(), id.clone());
+            drop(self.env.spawn("connection-lost", async move {
+                if let Some(done) = done {
+                    let _ = done.await;
+                }
+                lock(&edge.closing).remove(&id);
+            }));
+        }
+    }
+
     /// Admits the open of a long-lived connection (M24 §5.3, §5.4): a root
     /// input of `actor` with the upgrade request or the GET, registered
     /// with the hub within its caps (`CONNECTION_LIMIT`; `cap_exempt` for a
@@ -163,25 +214,37 @@ impl Node {
     }
 
     pub(super) fn admit_restart_close(&self, row: kronik_store::db::ConnectionRow, last: Lsn) {
+        self.admit_host_close(row, pb::CloseCause::Restart, last);
+    }
+
+    fn admit_host_close(
+        &self,
+        row: kronik_store::db::ConnectionRow,
+        cause: pb::CloseCause,
+        last: Lsn,
+    ) -> Option<oneshot::Receiver<Result<TurnResult, ApiError>>> {
+        let restart = cause == pb::CloseCause::Restart;
         let input = pb::ConnectionInput {
             connection: row.id.clone(),
             protocol: row.protocol,
             route: row.route.clone(),
             event: Some(pb::connection_input::Event::Close(pb::ConnectionClose {
-                cause: pb::CloseCause::Restart as i32,
-                code: u32::from(crate::connections::RESTART_CODE),
+                cause: cause as i32,
+                code: u32::from(crate::connections::host_code(cause)),
                 // Empty, tagged with the connection's subject: the close
                 // turn's default subject (§4.10).
                 reason: Some(pb::Sealable::new_plain(row.subject.clone(), Vec::new())),
                 frames_written: 0,
-                frames_written_known: false,
+                frames_written_known: !restart,
                 frames_received: 0,
-                restart_after_lsn: last,
+                restart_after_lsn: if restart { last } else { 0 },
             })),
             ..Default::default()
         };
-        if let Err(e) = self.admit_connection(row.actor, input, row.subject, true) {
-            tracing::warn!(connection = %row.id, error = %e, "cannot admit a restart close");
-        }
+        self.admit_connection(row.actor, input, row.subject, true)
+            .inspect_err(|e| {
+                tracing::warn!(connection = %row.id, error = %e, "cannot admit a host close");
+            })
+            .ok()
     }
 }

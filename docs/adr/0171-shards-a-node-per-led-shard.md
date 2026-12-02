@@ -79,6 +79,8 @@ must hold per shard and across them.
     work since [ADR 0178](0178-secrets-in-a-cluster-of-several-shards.md)
     (#1069), and shards above 0 have snapshots and retention since
     [ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md) (#1072).
+    Connections and foreign calls reach their actors since
+    [ADR 0180](0180-connections-and-foreign-calls-in-a-cluster.md) (#1075).
 
 ## Alternatives
 

@@ -1054,8 +1054,8 @@ impl Api {
 
     /// A read shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::read`]), already authorized there: an actor's state,
-    /// history or timers, a turn, or a page of the shard's actors or dead
-    /// letters, scrubbed of `secrets`.
+    /// history or timers, a turn, a connection, or a page of the shard's
+    /// actors, dead letters or connections, scrubbed of `secrets`.
     pub async fn read_shard(
         node: Arc<Node>,
         path: &str,
@@ -1084,6 +1084,8 @@ impl Api {
                 ["v1", "turns", id] => self.main_turn(id, pii).await,
                 ["v1", "actors"] => self.actors(&q),
                 ["v1", "dead-letters"] => self.dead_letters(&q, pii),
+                ["v1", "connections"] => self.connections(&q, pii).await,
+                ["v1", "connections", id] => self.connection(id, pii).await,
                 _ => Err(ApiError::new(
                     ErrorCode::NotImplemented,
                     format!("{path} is not served for an actor of another shard in this version"),
@@ -1900,19 +1902,8 @@ impl Api {
     /// node's, and `next` stays the one cursor for all of them.
     async fn cluster_actors(&self, shards: &Arc<dyn ApiShards>, q: &Query) -> Result<ApiResponse> {
         let limit = q.limit()?;
-        let query = q.encode();
-        // Every shard answers at once; nothing in an actor's summary is
-        // scrubbed.
-        let reads: Vec<_> = (0..shards.count())
-            .filter(|s| *s != self.node.shard())
-            .map(|s| {
-                let read = shards.read(s, "/v1/actors".into(), query.clone(), false, Vec::new());
-                self.node.env().spawn("api-shard-actors", read)
-            })
-            .collect();
         let mut actors = self.actors_page(q)?.actors;
-        for read in reads {
-            let answer = read.await.ok_or_else(Self::stopping)?;
+        for answer in self.ask_shards(shards, "/v1/actors", q, false).await? {
             match Self::shard_page::<ActorsResponse>(answer) {
                 Ok(page) => actors.extend(page.actors),
                 Err(failed) => return Ok(failed),
@@ -2152,7 +2143,7 @@ impl Api {
                         .as_ref()
                         .is_some_and(|v| redact::is_erased(v, self.node.sealer()));
                 }
-                self.fill_fates(&mut s, t, c.lsn, &mut fates);
+                self.fill_fates(&mut s, t, c.lsn, &mut fates).await;
                 turns.push(s);
                 if turns.len() == limit {
                     break 'pages Some(c.lsn);
