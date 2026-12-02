@@ -1084,8 +1084,8 @@ impl Node {
         node.start_secret_refresh(node.native_recovery.clone());
         // For the shipper, after the records the start appends itself: a
         // file of the data directory, written through the node's file
-        // system.
-        if let Some(storage) = &node.cfg.storage {
+        // system. Shard 0's node has the keystore.
+        if let Some(storage) = node.cfg.storage.as_ref().filter(|_| node.cfg.shard == 0) {
             crate::reseal::publish_keystore_retention(
                 &node.env,
                 &storage.data_dir,
@@ -1279,7 +1279,8 @@ impl Node {
 
     /// The engine upgrade this start records: `Some` when another engine
     /// wrote the data and a passing `kronik upgrade check` allows this one;
-    /// an error when it does not.
+    /// an error when it does not. Shard 0's start decides for the member: the
+    /// check's report is in its data directory.
     fn upgrade_at_start(
         env: &Env,
         config: &NodeConfig,
@@ -1289,7 +1290,8 @@ impl Node {
             let db = store.db();
             (db.engine_version()?, db.config_epoch()?)
         };
-        Ok(match &config.storage {
+        let storage = config.storage.as_ref().filter(|_| config.shard == 0);
+        Ok(match storage {
             Some(s) => match crate::upgrade::gate(
                 &s.data_dir,
                 recorded.as_deref(),

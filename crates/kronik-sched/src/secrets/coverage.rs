@@ -13,7 +13,10 @@
 //! artifact may cost re-scan time; it may never cost availability or
 //! correctness, and it must never block startup. The file is daemon-local:
 //! it is never shipped and never restored (a restored store's generation
-//! voids any copy that could have survived anyway).
+//! voids any copy that could have survived anyway). A cluster's follower
+//! copies its leader's (ADR 0179): its log holds the same records, its
+//! secret store is a copy with the same generation, and a leader whose log
+//! no longer starts at its beginning needs a watermark (ADR 0164).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,8 +116,11 @@ pub async fn persist(env: &Env, data_dir: &Path, watermark: &CoverageWatermark) 
     }
 }
 
+/// The watermark's file, in the data directory.
+pub const FILE: &str = "secret-coverage.json";
+
 fn path(data_dir: &Path) -> PathBuf {
-    data_dir.join("secret-coverage.json")
+    data_dir.join(FILE)
 }
 
 async fn read(env: &Env, path: &Path) -> Result<CoverageWatermark, String> {

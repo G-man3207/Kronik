@@ -541,8 +541,8 @@ pub fn shared_code(data: &Path, concurrency: usize) -> Result<Arc<CodeStore>, St
 /// shard's data directory `data` (`<member data>/shards/<shard>`): its own
 /// log, `state.db` and actor databases, the member's code store
 /// (`config.cluster`), its own blob store (`<shard>/blobs`, when `config`
-/// has blobs), and no key or secret store or snapshots of its own
-/// (docs/design/m16-cluster.md §8).
+/// has blobs) and snapshots (when `config` has storage), and no key or secret
+/// store of its own (docs/design/m16-cluster.md §8).
 pub async fn start_shard(
     env: Env,
     data: &Path,
@@ -556,6 +556,7 @@ pub async fn start_shard(
     let branch_dir = data.join("branches").join(&config.branch);
     std::fs::create_dir_all(&branch_dir)
         .map_err(|e| StartError::Log(kronik_log::LogError::Io(e)))?;
+    snapshots::prepare_state(data, &config.branch).map_err(StartError::Corrupt)?;
     let state = rusqlite::Connection::open(branch_dir.join("state.db"))
         .map_err(|e| StartError::Store(e.into()))?;
     let pool = SqlPool::for_node(Arc::new(FileOpener {
