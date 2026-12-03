@@ -1369,7 +1369,7 @@ impl World {
         self.check_written(&facts, &sockets);
         self.check_send_now(&records, &facts);
         if w.identity_replay {
-            self.check_identity_replay(node, &records).await;
+            self.check_identity_replay("C8", node, &records).await;
         }
         // What closed the connections, for the report line.
         let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1727,9 +1727,14 @@ impl World {
         }
     }
 
-    /// C8: identity replay of the log, from before the first turn, is empty
-    /// in both modes.
-    async fn check_identity_replay(&self, node: &Arc<Node>, records: &[(Lsn, Record)]) {
+    /// Identity replay of the log, from before the first turn, is empty in
+    /// both modes; `what` names the check (C8 here).
+    pub(super) async fn check_identity_replay(
+        &self,
+        what: &str,
+        node: &Arc<Node>,
+        records: &[(Lsn, Record)],
+    ) {
         use kronik_fork::diff::{DiffOptions, Mode};
         let Some(first) = records
             .iter()
@@ -1742,13 +1747,13 @@ impl World {
         let to = node.applied_lsn();
         let original = match node.local_operator_authority() {
             Ok(a) => a,
-            Err(e) => return self.violation(format!("C8: operator authority: {}", e.code)),
+            Err(e) => return self.violation(format!("{what}: operator authority: {}", e.code)),
         };
         let index = match kronik_fork::ProductionIndex::load_from(node.reader(), None, fork_lsn, to)
             .await
         {
             Ok(index) => Arc::new(index),
-            Err(e) => return self.violation(format!("C8: loading the production index: {e}")),
+            Err(e) => return self.violation(format!("{what}: loading the production index: {e}")),
         };
         let code = node.code().clone();
         let fc = match kronik_fork::fork_kinds(
@@ -1758,7 +1763,7 @@ impl World {
             &[],
         ) {
             Ok(fc) => fc,
-            Err(e) => return self.violation(format!("C8: the fork's kinds: {e}")),
+            Err(e) => return self.violation(format!("{what}: the fork's kinds: {e}")),
         };
         let config = kronik_fork::config_at(&index, fork_lsn);
         let mut setup = kronik_fork::ReplaySetup::new(
@@ -1790,24 +1795,24 @@ impl World {
                 let s = &out.diff.summary;
                 if s.changed || s.divergent_turns > 0 {
                     // The whole diff goes to a file; the violation names it.
-                    let path =
-                        std::env::temp_dir().join(format!("kronik-dst-c8-seed{}.json", self.seed));
+                    let path = std::env::temp_dir()
+                        .join(format!("kronik-dst-identity-seed{}.json", self.seed));
                     let kept = match std::fs::write(&path, &out.bytes) {
                         Ok(()) => path.display().to_string(),
                         Err(e) => format!("(not kept: {e})"),
                     };
                     self.violation(format!(
-                        "C8: identity replay from lsn {fork_lsn} to {to} is not empty: {} of {} turns diverge; the diff: {kept}",
+                        "{what}: identity replay from lsn {fork_lsn} to {to} is not empty: {} of {} turns diverge; the diff: {kept}",
                         s.divergent_turns, s.turns_prod
                     ));
                 } else {
                     self.event(format!(
-                        "C8: identity replay of {} root inputs is empty",
+                        "{what}: identity replay of {} root inputs is empty",
                         s.root_inputs
                     ));
                 }
             }
-            Err(e) => self.violation(format!("C8: identity replay failed: {e}")),
+            Err(e) => self.violation(format!("{what}: identity replay failed: {e}")),
         }
     }
 }

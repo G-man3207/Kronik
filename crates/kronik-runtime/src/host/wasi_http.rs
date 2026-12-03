@@ -767,7 +767,11 @@ impl poll::HostPollable for TurnHost {
         .await?
     }
     async fn ready(&mut self, p: Resource<DynPollable>) -> wasmtime::Result<bool> {
-        poll::HostPollable::ready(&mut self.table, p).await
+        // Asks once, as the waits do: with no waker, which the tokio task of
+        // a response not driven yet would keep and wake from its thread, and
+        // outside tokio's budget, which must not answer for the pollable.
+        poll_noop(pin!(poll::HostPollable::ready(&mut self.table, p)))
+            .unwrap_or_else(|| Err(never_ready("ready")))
     }
     fn drop(&mut self, p: Resource<DynPollable>) -> wasmtime::Result<()> {
         poll::HostPollable::drop(&mut self.table, p)

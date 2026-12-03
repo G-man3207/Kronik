@@ -1,8 +1,9 @@
 # 0070. Standard `fetch` through `wasi:http/outgoing-handler` as an `http.fetch` effect
 
 - **Status:** Accepted (the M22 spike proved §2 and §3's secret mapping for TypeScript `fetch`; §5 blocked on Wasmtime)
-- **Date:** 2026-10-27, amended 2026-11-07 (the gate of §5) and 2026-11-26
-  (the gate is checked by hand)
+- **Date:** 2026-10-27, amended 2026-11-07 (the gate of §5), 2026-11-26
+  (the gate is checked by hand) and 2026-12-03 (a turn under `kronik-sim`,
+  and `pollable.ready`)
 
 ## Current decision
 
@@ -20,6 +21,10 @@
   the turn at once with `TURN_FAILED` instead of hanging until the effect
   timeout, and a turn may have 32 requests it has not waited for, the 33rd
   `handle` returning `connection-limit-reached` (§2).
+- `pollable.ready` asks once, with a no-op waker: it drives nothing, and only
+  the effect a turn waits for holds the turn's waker. So a turn needs no tokio
+  runtime of its caller's and is deterministic under `kronik-sim`
+  (amendment 2026-12-03).
 - A request through `wasi:http/outgoing-handler` is an `http.fetch` effect,
   with no second kind and no second HTTP stack: capability `http:<host>` and
   the same `FetchRequest` → `HttpEffectRequest`, fingerprint, `EffectRecord`,
@@ -333,9 +338,10 @@ a tokio runtime), forks and simulators. Those are M22's implementation.
   blobs. `fetch` and `ctx.http.fetch` fingerprints can differ (headers added
   by StarlingMonkey), so switching an actor between them breaks matching.
 - No response goes through a tokio task: drive writes it into the table
-  (§2). `handle` itself still spawns one (aborted unanswered), so a turn
-  needs a tokio runtime context, also under `kronik-sim` [to check in the
-  implementation].
+  (§2). `handle` itself still spawns one (aborted unanswered), but a turn
+  needs no tokio runtime of its caller's, under `kronik-sim` either (checked
+  on 2026-12-03; see the
+  [amendment](#amendment-2026-12-03-m22-a-turn-under-kronik-sim)).
 - A guest that never finishes a request body fails its turn at its first
   blocking wait (§2), deterministically.
 - **Verification (M22 acceptance):** a TS actor with `fetch` (string body,
@@ -550,3 +556,39 @@ met), when the p3 banner or the tiers document changes, or when the
 maintainers settle the reading of part (b). When the gate opens, record that
 in a further amendment here, decide the async-handler ABI in its own ADR,
 and then follow §5.
+
+## Amendment (2026-12-03, M22): a turn under `kronik-sim`
+
+Consequences left open whether a `wasi:http` turn runs under `kronik-sim`,
+whose executor is not tokio's. It does. `wasmtime_wasi::runtime::spawn` finds
+no runtime there and spawns on a process-wide one of `wasmtime-wasi`'s own,
+which its first use starts with one thread per CPU.
+
+**What keeps a run deterministic.** Those threads run two kinds of tasks,
+and neither may reach the turn. The task of `handle` awaits a future that
+never resolves, and the empty worker task of a response is never awaited.
+Every wait polls with a no-op waker. One call did not: `pollable.ready` went
+to wasmtime-wasi-io, which polls once with the waker of the turn. Asked of a
+response that had not been driven, it left that waker with the task of
+`handle`, and the task's abort, on a thread of its own, could wake the
+simulator's executor at any moment. 961 of 10,000 seeds then gave two traces
+(8 processes, 8 CPUs).
+
+**The same call was wrong in the daemon.** That poll also spent tokio's
+cooperative budget of 128. Past it, `ready` said no of a body that took
+bytes, until the turn's task had yielded, which depends on whether an effect
+really waited. A replay, where effects are matched at once, could see another
+answer than the recorded turn. `ready` now polls with a no-op waker and
+outside the budget, as the waits do.
+
+**Evidence.** The scenario `wasi-http` of `kronik-sim` (part of `all`) is the
+effects workload with the guest `counter-wasi-http`: one and two requests,
+one-byte writes, `ready`, dropped and abandoned requests, under crashes, lost
+responses and rate limits. Its trace has the hash of every turn's record,
+fuel included, and every run's log is replayed, which must diverge nowhere.
+Seeds 0 to 9,999, each twice: no violation, no nondeterminism. It fails when
+the drive order depends on the clock and when an effect runs before its
+request's body is complete (both planted by hand). In `kronik-runtime`,
+`only_the_effect_a_turn_waits_for_can_wake_it` and
+`asking_whether_a_response_is_ready_runs_no_request` pin the two halves of
+`ready`.

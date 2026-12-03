@@ -10,8 +10,10 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use common::{Map, message, request, store};
@@ -58,8 +60,11 @@ impl EffectGate for Gate {
         self.jitter.store(x, Ordering::Relaxed);
         let delay = Duration::from_micros(x % 3000);
         Box::pin(async move {
-            tokio::time::sleep(delay).await;
             let host = req.url.split('/').nth(2).unwrap_or("").to_owned();
+            if host == "held.example" {
+                return std::future::pending().await;
+            }
+            tokio::time::sleep(delay).await;
             Ok(match host.as_str() {
                 "denied.example" => {
                     FetchOutcome::Denied("CAPABILITY_NOT_GRANTED: http:denied.example".into())
@@ -351,6 +356,45 @@ async fn a_dropped_request_is_never_sent() {
     let urls: Vec<&str> = r.effects.iter().map(|(_, q)| q.url.as_str()).collect();
     assert_eq!(urls, ["http://second.example/"]);
     assert_eq!(r.effects[0].0, 0);
+}
+
+/// `pollable.ready` runs no request and waits for nothing: the response is
+/// not ready until the guest waits for it, and the empty body takes bytes
+/// however often the guest asks (tokio's cooperative budget, which an effect
+/// that takes its time renews, must not answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_whether_a_response_is_ready_runs_no_request() {
+    let p = program();
+    let r = run(&p, "wready", "POST http://a.example/\n\nbody", seed(0)).await;
+    assert_eq!(
+        r.reply, "ready false then false, writable 200: 200 POST http://a.example/ body",
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(r.effects.len(), 1);
+}
+
+/// A turn needs no tokio runtime of its caller's, and nothing but the effect
+/// it waits for holds its waker: not the task that `handle` spawned either,
+/// whose threads would wake the executor of `kronik-sim` (ADR 0070).
+#[test]
+fn only_the_effect_a_turn_waits_for_can_wake_it() {
+    struct Turn(AtomicU64);
+    impl Wake for Turn {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let p = program();
+    for op in ["wfetch", "wready"] {
+        let held = Arc::new(Turn(AtomicU64::new(0)));
+        let waker = Waker::from(held.clone());
+        let mut turn = pin!(run(&p, op, "GET http://held.example/\n\n", 0));
+        let polled = turn.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending(), "{op}");
+        assert_eq!(Arc::strong_count(&held), 2, "{op} keeps the turn's waker");
+        assert_eq!(held.0.load(Ordering::Relaxed), 0, "{op} wakes the turn");
+    }
 }
 
 /// Effect errors as `wasi:http` error codes (ADR 0070 §3).

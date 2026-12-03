@@ -928,6 +928,8 @@ acceptance scripts at the end of the list with the commands below. It does not r
   `scripts/dst.sh [SEEDS] [JOBS] [harness options]`; it drives kronik-sim's
   harness over a range of seeds, split across processes.
   - `--twice` runs every seed twice and compares the traces.
+  - `--scenario wasi-http`, part of the default, is the effects workload
+    through `wasi:http` (ADR 0070). It replays every run's log.
   - With `--scenario webhook` and
     `KRONIK_DST_RELAY=examples/dist/webhook-relay-ts.wasm`, the webhook
     workload uses the TypeScript relay.

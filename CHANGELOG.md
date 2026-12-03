@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Fetch: `pollable.ready` depends only on what the guest did (#1110, ADR
+  0070).** A guest that asked `wasi:io/poll`'s `pollable.ready` more than 128
+  times between two of its effects was told that a request body which took
+  bytes was not ready, until the turn had really waited for something. The
+  answer, and so the turn, could differ in a replay. It no longer does.
+- **DST scenario `--scenario wasi-http` (#1110).** The effects workload with a
+  guest that fetches through `wasi:http`, part of `--scenario all`: identical
+  turn records and fuel for a seed, and identity replay of every run. Without
+  the fix above, 961 of 10,000 seeds gave two traces.
 - **Privacy: no turn gets between an erasure's check and its deletes (#1120,
   ADR 0159).** `kronik privacy erase` checks for rows of other subjects that
   reference the subject's again while every turn's record is held back, right
