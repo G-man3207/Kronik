@@ -991,6 +991,20 @@ acceptance scripts at the end of the list with the commands below. It does not r
   a start writes only the envelope, a secret survives a restart and a
   `keys rewrap`, the seed is found nowhere on disk or in the output, and a
   wrong PIN fails the start closed (M23 B6, ADR 0093).
+- **KMS master key:** the `kms` job builds the static musl `kronik` with the
+  release's pinned zig and runs `scripts/e2e-keys.py` as root against OpenBao,
+  moto and the GCP and Azure emulators, pinned by digest: the master key is
+  wrapped by the KMS and never written to disk, and survives a rewrap, an
+  outage of the KMS, a restore from the bucket and a migration (M23 B1,
+  [ADR 0092](adr/0092-master-key-wrapped-by-a-kms.md)). It is not a run
+  against a real cloud.
+- **External secrets:** the `secret-backends` job runs `scripts/e2e-secrets.py`
+  as root with the release build against OpenBao (token and AppRole), moto and
+  the GCP and Azure emulators: criteria 2 and 3 and the outages of M23 (B4 and
+  B5, [m23-secret-backends.md](design/m23-secret-backends.md) §9). It first
+  reserves the script's fixed ports, 47100 to 47199, from the kernel's
+  ephemeral range. `--cloud` runs by hand only. Both jobs keep `results.json`
+  and the logs as an artifact.
 - **Admin UI in Chrome:** the `ui-oidc` job runs `scripts/e2e-ui-oidc.py`
   with the release build, `ui/`'s pinned `@playwright/test` and `axe-core`
   and the runner's Chrome, through `scripts/e2e-ui-oidc-sandbox.sh`: a

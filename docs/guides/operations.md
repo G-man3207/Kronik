@@ -2063,8 +2063,8 @@ KRONIK_BIN=target/x86_64-unknown-linux-musl/release/kronik \
   flock -w 20 /var/tmp/kronik-vps.lock python3 scripts/e2e-keys.py
 ```
 
-The VPS lock is the existing convention on the shared test VPS: do not run
-another suite concurrently. Each run creates a fresh private directory beneath
+The `nightly` workflow's `kms` job runs it too. The VPS lock is the existing
+convention on the shared test VPS: do not run another suite concurrently. Each run creates a fresh private directory beneath
 `/var/tmp`, prints its `results.json` path and retains logs/test data there.
 On exit the driver removes only its owned containers, reports removal
 failures and records a filtered post-cleanup observation. Existing services

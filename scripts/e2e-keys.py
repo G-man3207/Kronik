@@ -13,6 +13,7 @@ The provider and Kronik containers share an otherwise empty network namespace.
 The trusted driver briefly enters it; the tested binary never gets host network,
 Docker socket, host credentials, or writable files outside this run's directory.
 A probe-only run establishes emulator capabilities, not a Kronik acceptance pass.
+The `nightly` workflow's `kms` job runs it in full with a static release build.
 """
 import argparse
 import base64

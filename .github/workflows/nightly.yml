@@ -21,6 +21,10 @@ name: nightly
 #   complete).
 # - scripts/e2e-pkcs11.py (M23 B6: the PKCS#11 master key against SoftHSM2,
 #   from Ubuntu's packages).
+# - scripts/e2e-keys.py (M23 B1: the master key in a KMS, against OpenBao and
+#   emulators of the AWS, GCP and Azure KMS).
+# - scripts/e2e-secrets.py (M23 B4 and B5: secrets in an external backend,
+#   against OpenBao and emulators of the AWS, GCP and Azure services).
 # - scripts/e2e-ui-oidc-sandbox.sh (M27: the admin UI in Chrome with the
 #   synthetic OIDC provider, in a transient systemd service, up to the
 #   cluster gate, which needs M16).
@@ -244,6 +248,88 @@ jobs:
           sudo python3 scripts/e2e-pkcs11.py
           --bin target/release/kronik
           --helper target/release/kronik-keyhelper
+
+  kms:
+    name: KMS master key against OpenBao and emulators
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The proof runs the static binary in a container, so it is built as
+      # scripts/release.sh builds it, with the pinned zig.
+      - name: Build the static kronik
+        run: |
+          tools="$PWD/target/tools"
+          zig_dir="$(scripts/install-zig.sh "$tools")"
+          PATH="$zig_dir:$tools/bin:$PATH" cargo zigbuild --locked --release \
+            -p kronik --target x86_64-unknown-linux-musl
+      # As root, to enter the containers' network namespace. The images are
+      # pinned by digest in the script, and their containers have no external
+      # network; every credential is the run's own.
+      - name: Lifecycle of a wrapped master key, per provider
+        run: sudo python3 scripts/e2e-keys.py --dir /var/tmp/kronik-m23-keys
+      # results.json and the logs only, not the run's keys and data.
+      - name: Collect the evidence
+        if: always()
+        run: >-
+          sudo rsync -rm --chown="$(id -u):$(id -g)"
+          --include='*/' --include='*.log' --include=results.json --exclude='*'
+          /var/tmp/kronik-m23-keys/ "$RUNNER_TEMP/evidence/"
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kms
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 14
+
+  secret-backends:
+    name: External secret backends against OpenBao and emulators
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build kronik
+        run: cargo build --locked --release -p kronik
+      # The services' ports are fixed and lie in the kernel's ephemeral range:
+      # a local connection that holds one would fail the run.
+      - name: Reserve the services' ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=47100-47199
+      # As root: OpenBao's container reads the run's private files. The images
+      # are pinned by digest in the script and listen on 127.0.0.1 only. Not
+      # --cloud, which needs accounts and costs money.
+      - name: Criteria 2 and 3 and the outages, per service
+        run: >-
+          sudo python3 scripts/e2e-secrets.py --bin target/release/kronik
+          --dir /var/tmp/kronik-m23-secrets
+      # results.json and the logs only, not the run's keys and data.
+      - name: Collect the evidence
+        if: always()
+        run: >-
+          sudo rsync -rm --chown="$(id -u):$(id -g)"
+          --include='*/' --include='*.log' --include=results.json --exclude='*'
+          /var/tmp/kronik-m23-secrets/ "$RUNNER_TEMP/evidence/"
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secret-backends
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 14
 
   ui-oidc:
     name: Admin UI in Chrome with OIDC sign-in

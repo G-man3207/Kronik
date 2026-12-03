@@ -146,6 +146,8 @@ readers and must use the provider-aware source too.
   provider matrix independently verifies a real RS256 service-account JWT.
 - Exact commands, binary hashes, pinned emulator images and reports are
   recorded on [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status).
+  Since 2026-12-03 the `kms` job of the `nightly` workflow repeats the
+  provider matrix (`scripts/e2e-keys.py`) and keeps its report (#1107).
   These are emulator and Linux-host results, not real-cloud IAM, macOS
   runtime, SoftHSM or PKCS#11 verification.
 

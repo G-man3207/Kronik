@@ -11,11 +11,11 @@ the code; a plan is not a pass.
 
 | Slice | In the code | Has run | Not done |
 | --- | --- | --- | --- |
-| B1 master key in a KMS | OpenBao, AWS, GCP and Azure wrapping; `file` and `env` seeds; `keys wrap`, `rewrap`, `status` | `scripts/e2e-keys.py` on pinned service images (the status page has the runs) | |
+| B1 master key in a KMS | OpenBao, AWS, GCP and Azure wrapping; `file` and `env` seeds; `keys wrap`, `rewrap`, `status` | `scripts/e2e-keys.py` on pinned service images (the status page has the runs); the `nightly` workflow's `kms` job runs it; see below | |
 | B2 trait, links, versions | `SecretBackend`; `SecretVersion` (kind 45) and `SecretLink` (kind 46); `secret link`, `unlink`, `refresh`, `history`, `backends`; effects resolve through links; re-runs fetch by `source_version`; `secrets` in the effects of `history` | `crates/kronik/tests/secret_backends.rs` (§9, criteria 2 and 3, steps 1 to 7, against a stand-in for OpenBao's KV v2); the DST scenario `allocator` ("one allocator", step 8): `scripts/dst.sh 0..10000 6 --scenario allocator` passes (release), and seeds 0..300 give the same trace twice | |
 | B3 cache and outages | the cache and the refresher; `fetch_timeout`; `max_stale`; the failure cache of 5 s; an error result for an effect that cannot get its secret; scrubbing that fails closed; foreign actors through the cache; forks that use only a held value and never fetch; the four metrics and `kronik doctor`'s `secrets` check (§6); encrypted scrub-only copies of recorded versions (ADR 0142) | the same file (outage, refusal, restart and crash re-run cases, a fork and `foreign add` with a linked name, a version the backend destroyed scrubbed from its copy after a restart); the DST scenario `secret-outage`: `scripts/dst.sh 0..2000 6 --scenario secret-outage` passes (release), seeds 0..100 give the same trace twice, and 4 of seeds 0..16 fail without the stale fallback of this release; `scripts/e2e-secrets.py` with each real service paused, and OpenBao also stopped | a foreign actor's start with a linked name has run only in unit tests and through `foreign add` (a start needs a sandbox) |
 | B4 providers | clients for `env`, `openbao` (KV v2, token, AppRole, certificate), `aws` (Secrets Manager), `gcp` and `azure` | unit tests for each; `scripts/e2e-secrets.py` against the real services below, all passing on one run | OpenBao's certificate login and token renewal, and the cloud metadata/IMDS logins, against a real service; any real cloud |
-| B5 proof and docs | `secret_backends.rs`; `scripts/e2e-secrets.py`; `scripts/e2e-secrets.py --cloud`; the `[secrets]` table and the troubleshooting sections of the operations guide; the CLI, JSON, OpenAPI and error references | `scripts/e2e-secrets.py`, see below | `scripts/e2e-secrets.py --cloud` has **not been run**: the project has no AWS, GCP or Azure account for it |
+| B5 proof and docs | `secret_backends.rs`; `scripts/e2e-secrets.py`; `scripts/e2e-secrets.py --cloud`; the `[secrets]` table and the troubleshooting sections of the operations guide; the CLI, JSON, OpenAPI and error references | `scripts/e2e-secrets.py`, see below; the `nightly` workflow's `secret-backends` job runs it | `scripts/e2e-secrets.py --cloud` has **not been run**: the project has no AWS, GCP or Azure account for it |
 | B6 PKCS#11 | the `kronik-keyhelper` crate and its default-off release asset (ADR 0093); `[keys] source = "pkcs11"`; `keys enroll` | `scripts/e2e-pkcs11.py` against SoftHSM2 2.6.1 with a **development build** of `kronik` and `kronik-keyhelper --features pkcs11`, and with the **v0.6.0 release artifacts** (musl daemon, glibc helper asset); the `nightly` workflow's `pkcs11` job builds and runs both; see below | a physical HSM; the rest of ADR 0093's acceptance list (staged restore, migration with `keys wrap`, helper crash/timeout/overflow drills) |
 
 **`scripts/e2e-secrets.py`, 2026-11-13** (a development build of `kronik`,
@@ -52,6 +52,15 @@ run predates them). The run found and this release
 fixes three defects: a re-run's older version became the current value after
 a restart, moto's empty `NextToken` was refused, and a Key Vault answer
 without `attributes.enabled` was refused.
+
+**`scripts/e2e-keys.py` and `scripts/e2e-secrets.py`, 2026-12-03** (release
+builds of `main` at 0309caf9, static musl for the first; the same pins): pass
+on all four and all five services. `e2e-keys.py` needed one correction first:
+it still read `ship.json`'s `keystore_stamp`, which became
+`keystore_revision` on 2026-11-01, so a full run had failed on every provider
+since then. `e2e-secrets.py` must run as root: OpenBao's container cannot read
+another user's private files. The `nightly` workflow's `kms` and
+`secret-backends` jobs run both and keep `results.json` and the logs.
 
 **`scripts/e2e-pkcs11.py`, 2026-11-13** (development builds: `kronik`
 `55fe5dd7…cb38514`, `kronik-keyhelper` `e7b8a3eb…3ef99781`; Debian
