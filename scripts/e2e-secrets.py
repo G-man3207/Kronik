@@ -9,13 +9,17 @@ Against the services in Docker, it runs the external-secret criteria of
 docs/design/m23-secret-backends.md section 9 (criteria 2 and 3) and the outages:
 OpenBao (KV v2, token and AppRole), moto (AWS Secrets Manager), the Blackwell
 Systems GCP Secret Manager emulator and the rokeller Azure Key Vault emulator,
-every image pinned by digest below. Needs Docker, Python 3.11+ and openssl. Does
+every image pinned by digest below. Needs root on Linux (OpenBao's container
+reads the run's private files), Docker, Python 3.11+ and openssl. Does
 not build or install anything: KRONIK_BIN is an already-built kronik (a
 development or a release build; the results record which file ran). The services
 publish their ports on 127.0.0.1 only, in 47100-47199, as do the script's own
-fixtures; the daemons talk to them over loopback. Only containers this run
+fixtures; the daemons talk to them over loopback. The ports lie in the kernel's
+ephemeral range: on a busy host, reserve them with
+`sysctl -w net.ipv4.ip_local_reserved_ports=47100-47199`. Only containers this run
 created are removed, also when it fails. Writes its evidence to results.json in
-the run directory, which it prints.
+the run directory, which it prints. The `nightly` workflow's `secret-backends`
+job runs it with a release build.
 
 With --cloud, the same criteria against the real AWS Secrets Manager, GCP Secret
 Manager and Azure Key Vault, with the operator's own credentials, except the

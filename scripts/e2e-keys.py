@@ -13,6 +13,7 @@ The provider and Kronik containers share an otherwise empty network namespace.
 The trusted driver briefly enters it; the tested binary never gets host network,
 Docker socket, host credentials, or writable files outside this run's directory.
 A probe-only run establishes emulator capabilities, not a Kronik acceptance pass.
+The `nightly` workflow's `kms` job runs it in full with a static release build.
 """
 import argparse
 import base64
@@ -602,12 +603,12 @@ def product(runtime, counter):
     wait_for("independent encrypted wrapper upload", lambda: bool(list((root / "bucket/wrapped").glob("*.wrapped"))))
     ship_file = root / "a/data/ship.json"
     ship_state = json.loads(ship_file.read_text())
-    assert ship_state["keystore_backup_ms"] is None and ship_state["keystore_stamp"] is None
+    assert ship_state["keystore_backup_ms"] is None and ship_state["keystore_revision"] is None
     (root / "bucket/keystore").unlink()
     wait_for("unchanged keystore retries failed publication", lambda: bool(list((root / "bucket/keystore").glob("*.bin"))))
     for backup in (root / "bucket/keystore").glob("*.bin"):
         assert backup.with_suffix(".wrapped").exists(), "keystore .bin committed before its wrapper"
-    checks.append("failed paired wrapper publication does not commit .bin/stamp; unchanged keystore retries")
+    checks.append("failed paired wrapper publication does not commit .bin/revision; unchanged keystore retries")
 
     bins_before = set((root / "bucket/keystore").glob("*.bin"))
     independent_before = (root / "bucket/wrapped/current.wrapped").read_bytes()

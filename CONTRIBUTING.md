@@ -207,6 +207,12 @@ locally, and start the GitHub workflow by hand when a hosted run is needed.
 The Release workflow was already manual. See
 [ADR 0110](docs/adr/0110-manual-github-workflows.md).
 
+One nightly run starts every job of the workflow; `docs/perf.md` describes
+each. Those that run M23's proofs are `kms` (`scripts/e2e-keys.py`),
+`secret-backends` (`scripts/e2e-secrets.py`, without `--cloud`) and `pkcs11`
+(`scripts/e2e-pkcs11.py`). A new `scripts/e2e-*` script goes into a workflow
+or into the table below; a test (`scripts/ci.sh action`) fails until it does.
+
 A pull request's description lists the `scripts/ci.sh` steps that were run
 and their results. Before each release, a maintainer runs `ci.yml` on the
 commit to be tagged, and the wiki's Project status page records the date and

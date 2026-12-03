@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Nightly workflow: the key and secret backends of M23 (#1107).** The `kms`
+  job runs `scripts/e2e-keys.py` with a static build and the
+  `secret-backends` job runs `scripts/e2e-secrets.py`, against OpenBao and the
+  emulators they pin. Neither ran in a workflow before, and a full
+  `e2e-keys.py` run had failed since a field of `ship.json` was renamed on
+  2026-11-01: the script now reads `keystore_revision`. A test fails when a
+  `scripts/e2e-*` script is neither run by a workflow nor listed as run by
+  hand.
 - **DST: the mutation suite (#1102, ADR 0004 §7).** `--mutants` of the
   simulator's harness plants each of 14 deliberate bugs in the log, the
   scheduler and the blob store and fails unless the check that is there for it

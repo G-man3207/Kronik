@@ -92,7 +92,9 @@ remain opt-in maintainer work; emulator evidence does not claim those checks.
   B1 requires published signing vectors and real emulator acceptance;
   permanent tests focus on uncertain integrity/security boundaries, not
   mock-echo round trips. Actual commands and outcomes are recorded on
-  [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status).
+  [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status);
+  since 2026-12-03 the `kms` and `secret-backends` jobs of the `nightly`
+  workflow repeat the emulator runs (#1107).
 - Emulators prove protocol and cryptographic operation, not real IAM. Paid
   cloud checks remain the maintainers' choice. The original no-GCP-KMS-emulator
   assumption is historical; the B1 verification work evaluates the available
