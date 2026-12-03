@@ -145,19 +145,24 @@ pub struct ShardCoverage {
 
 impl ShardCoverage {
     /// What a replay on `node` covers: the history of its own shard, until
-    /// replays are distributed (M18). `None` without other shards.
-    pub fn of(node: &kronik_sched::Node) -> Option<ShardCoverage> {
-        node.cluster_shards().map(|count| ShardCoverage {
-            count,
+    /// replays are distributed (M18). A single node has that one only.
+    pub fn of(node: &kronik_sched::Node) -> ShardCoverage {
+        ShardCoverage {
+            count: node.cluster_shards().unwrap_or(1),
             replayed: vec![node.shard()],
-        })
+        }
     }
 
-    /// What was replayed, in short.
+    /// The coverage when it leaves shards out.
+    pub fn partial(self) -> Option<ShardCoverage> {
+        (self.replayed.len() < self.count as usize).then_some(self)
+    }
+
+    /// What the replay covers, in short.
     pub fn short(&self) -> String {
         let replayed: Vec<String> = self.replayed.iter().map(u32::to_string).collect();
         format!(
-            "only shard {} of the cluster's {} shards was replayed",
+            "the replay covers only shard {} of the cluster's {} shards",
             replayed.join(", "),
             self.count
         )
@@ -166,7 +171,7 @@ impl ShardCoverage {
     /// What a reader of the diff must know about it.
     pub fn note(&self) -> String {
         format!(
-            "{}: the diff and the policy evaluation do not cover the actors of the other \
+            "{}: the diff, and any policy evaluation of it, leaves out the actors of the other \
              shards, and where actors of different shards send to or call each other, the \
              diff can show differences the code did not make",
             self.short()

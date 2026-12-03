@@ -234,6 +234,7 @@ impl Proposals {
                     irreversible_effects: d.irreversible.as_ref().map_or(0, |i| i.count),
                     switch_lsn: None,
                 }),
+                shards: Some(diff::ShardCoverage::of(&this.node)),
                 ..Default::default()
             };
             if req.dry_run {

@@ -145,9 +145,9 @@ code, evaluates the policy, and returns:
 
 - `proposal.warnings`, when present: what you must know about how it was
   verified. "retention cut the window" means less history was replayed
-  than `window_ms` asked for; "only shard 0 of the cluster's ... shards was
-  replayed" means the diff says nothing about actors of the other shards.
-  Say so when you ask for approval.
+  than `window_ms` asked for; "the replay covers only shard 0" means the diff
+  says nothing about actors of the other shards. Say so when you ask for
+  approval.
 - `next`: the exact commands that follow, in order.
 
 ### 5. Read the diff

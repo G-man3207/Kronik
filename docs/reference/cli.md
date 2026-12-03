@@ -1830,9 +1830,9 @@ the replay starts at the oldest usable snapshot and the output says so in a
 `base.window_cut` in the diff).
 
 On a cluster of more than one shard the replay covers shard 0's history
-only, and the output says so in a `Warning: only shard 0 ...` line, as does
-`kronik promote`'s (`warnings` in the JSON, `base.shards` in the diff); see
-[a cluster](../guides/operations.md#a-cluster).
+only, and the output says so in a `Warning: the replay covers only shard 0 ...`
+line, as does `kronik promote`'s (`warnings` in the JSON, `base.shards` in the
+diff); see [a cluster](../guides/operations.md#a-cluster).
 
 The checks run at once; the replay runs as a job in the daemon (M10,
 [ADR 0022](../adr/0022-proposal-jobs.md)), so a long replay survives the

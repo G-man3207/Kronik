@@ -132,6 +132,11 @@ pub struct Proposal {
     /// `base.window_cut`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_cut: Option<diff::WindowCut>,
+    /// The shards its replay covers (a single node's is its only one), so a
+    /// node made into a cluster later does not change what is said of it.
+    /// `None` for a proposal saved before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<ShardCoverage>,
     /// Why a `failed` proposal failed (M10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
@@ -1018,7 +1023,7 @@ impl Proposals {
         .map_err(internal)?;
         let mut d = d;
         d.base.window_cut = live.window_cut.clone();
-        d.base.shards = ShardCoverage::of(&self.node);
+        d.base.shards = ShardCoverage::of(&self.node).partial();
         d.summary.preview_inputs += live.preview_dropped;
         let bytes = d.to_bytes();
         let hash = diff::diff_hash(&bytes);
@@ -1310,6 +1315,7 @@ impl Proposals {
             reason: p.reason.clone(),
             unchanged: p.unchanged.iter().map(encode_kind).collect(),
             window_cut: p.window_cut.clone(),
+            shards: Some(ShardCoverage::of(&self.node)),
             ..Default::default()
         };
         let details: BTreeMap<String, String> = [
@@ -1603,6 +1609,7 @@ impl Proposals {
             reason: p.reason.clone(),
             unchanged: p.unchanged.iter().map(encode_kind).collect(),
             window_cut: p.window_cut.clone(),
+            shards: Some(ShardCoverage::of(&self.node)),
             ..Default::default()
         };
         if dry_run {
@@ -1625,13 +1632,10 @@ impl Proposals {
     /// replay did not cover.
     pub fn warnings(&self, p: &Proposal) -> Vec<String> {
         let mut warnings = p.warnings();
-        warnings.extend(self.shard_warning());
+        let shards = p.shards.clone();
+        let shards = shards.unwrap_or_else(|| ShardCoverage::of(&self.node));
+        warnings.extend(shards.partial().map(|s| s.note()));
         warnings
-    }
-
-    /// The warning that replays do not cover the whole cluster, if so.
-    fn shard_warning(&self) -> Option<String> {
-        ShardCoverage::of(&self.node).map(|shards| shards.note())
     }
 
     pub async fn list(&self) -> Vec<Proposal> {
@@ -1905,6 +1909,7 @@ impl Proposals {
         meta.policy = policy.clone();
         meta.summary = serde_json::to_value(&d.summary).map_err(internal)?;
         meta.sampled = Some(sampled.clone());
+        meta.shards = Some(ShardCoverage::of(&self.node));
         if outcome == "deny" {
             if !dry_run {
                 meta.status = "rejected".into();
@@ -2149,7 +2154,7 @@ impl Proposals {
             copies::retire(entry.live.take()).await;
         }
         let mut warnings = connection_warnings(&self.node, &kinds);
-        warnings.extend(self.shard_warning());
+        warnings.extend(ShardCoverage::of(&self.node).partial().map(|s| s.note()));
         Ok(PromoteResult {
             epoch,
             lsn,

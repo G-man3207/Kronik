@@ -1242,11 +1242,11 @@ shard it needs has no leader.
 
 A fork and its replay (`kronik propose`, `replay`, `promote`'s catch-up) have
 shard 0's history only, until replays are distributed (M18). `kronik propose`
-and `promote` say so: `Warning: only shard 0 of the cluster's 256 shards was
-replayed ...` (`warnings` in their JSON, and the diff's `base.shards`, with
-the `count` of shards and those `replayed`). Neither the diff nor the policy
-evaluation covers the actors of the other shards, and the unverified inputs
-that `promote` counts are shard 0's. Where actors of different shards send to
+and `promote` say so: `Warning: the replay covers only shard 0 of the
+cluster's 256 shards ...` (`warnings` in their JSON, and the diff's
+`base.shards`, with the `count` of shards and those `replayed`). Neither the
+diff nor the policy evaluation covers the actors of the other shards, and the
+unverified inputs that `promote` counts are shard 0's. Where actors of different shards send to
 or call each other, the diff can show differences with the same code. A rule
 can hold every such proposal for an approval:
 

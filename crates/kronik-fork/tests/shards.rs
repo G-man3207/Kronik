@@ -21,7 +21,7 @@ use kronik_fork::proposal::{Proposals, ProposeRequest, RebaseRequest};
 use serde_json::{Value, json};
 use shards::Two;
 
-const COVERED: &str = "only shard 0 of the cluster's 2 shards was replayed";
+const COVERED: &str = "the replay covers only shard 0 of the cluster's 2 shards";
 
 fn owner(two: &Two) -> AuthLease {
     two.zero.local_operator_authority().unwrap()
@@ -103,11 +103,13 @@ async fn a_proposal_says_that_it_covers_shard_0_only() {
     replayed.await.unwrap();
     assert_eq!(diff(&props, "f").await["base"]["shards"], coverage);
 
-    // After a restart of the daemon, and at the switch.
+    // After a restart of the daemon, and at the switch, also in its dry run.
     drop(props);
     let props = open(&two, dir.path());
     let prop = props.get(&prop.id).await.unwrap();
     said(&props.warnings(&prop));
+    let dry = props.promote(&prop.id, audit(), true, owner(&two)).await;
+    said(&dry.unwrap().warnings);
     let promoted = props.promote(&prop.id, audit(), false, owner(&two)).await;
     said(&promoted.unwrap().warnings);
 }
@@ -143,6 +145,32 @@ async fn a_cluster_of_one_shard_has_nothing_to_say() {
     assert_eq!(props.warnings(&prop), Vec::<String>::new());
     let base = &diff(&props, &prop.id).await["base"];
     assert!(base.get("shards").is_none(), "{base}");
+}
+
+/// What is said of a proposal is what its replay covered, not what the node
+/// is now: a single node's stays whole once the node is made into a cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_keeps_the_coverage_of_its_replay() {
+    let dir = tempdir();
+    let two = start(dir.path()).await;
+    let props = open(&two, dir.path());
+    two.link.shards.store(1, Ordering::SeqCst);
+    let (whole, _) = props.propose(request(), owner(&two)).await.unwrap();
+    two.link.shards.store(2, Ordering::SeqCst);
+    let (part, _) = props.propose(request(), owner(&two)).await.unwrap();
+    drop(props);
+    let props = open(&two, dir.path());
+    let whole = props.get(&whole.id).await.unwrap();
+    assert_eq!(props.warnings(&whole), Vec::<String>::new());
+    let mut part = props.get(&part.id).await.unwrap();
+    two.link.shards.store(1, Ordering::SeqCst);
+    assert_eq!(props.warnings(&part).len(), 1);
+
+    // Saved before the coverage was: the node's is all there is to go by.
+    part.shards = None;
+    assert_eq!(props.warnings(&part), Vec::<String>::new());
+    two.link.shards.store(2, Ordering::SeqCst);
+    assert_eq!(props.warnings(&part).len(), 1);
 }
 
 /// A rollback via replay is refused before it replays, and one made on a

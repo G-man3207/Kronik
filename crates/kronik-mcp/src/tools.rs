@@ -346,12 +346,13 @@ const TOOLS: &[Spec] = &[
             components of every actor kind the change touches in one list: they are replayed \
             together in one fork, the diff reports each kind under `kinds`, and promote and \
             rollback switch them as one. A component whose code already runs is skipped and \
-            listed in `proposal.unchanged`. Returns the proposal with its diff summary and policy \
-            outcome, and in `next` the exact commands that follow: a human runs `kronik approve` \
-            when the policy requires approval. Without pii:read, turns that ran on pseudonyms are \
-            counted in `summary.pii_masked` (differing) and `summary.pii_unverified` (identical, of \
-            changed code): they are not verified, so the policy then requires approval (rule \
-            pii-masked-needs-approval).",
+            listed in `proposal.unchanged`. `proposal.warnings`, when present, says what the replay \
+            did not cover, such as the other shards of a cluster: tell the human who decides. \
+            Returns the proposal with its diff summary and policy outcome, and in `next` the exact \
+            commands that follow: a human runs `kronik approve` when the policy requires approval. \
+            Without pii:read, turns that ran on pseudonyms are counted in `summary.pii_masked` \
+            (differing) and `summary.pii_unverified` (identical, of changed code): they are not \
+            verified, so the policy then requires approval (rule pii-masked-needs-approval).",
         mutates: true,
         dry_run: true,
         destructive: false,
@@ -378,7 +379,7 @@ const TOOLS: &[Spec] = &[
         output: || {
             result(json!({
                 "dry_run": {"type": "boolean"},
-                "proposal": {"type": "object", "description": "{id, fork, status, verified_through_lsn, diff_hash, policy: {outcome, fired, errors}, summary, kinds, unchanged}"},
+                "proposal": {"type": "object", "description": "{id, fork, status, verified_through_lsn, diff_hash, policy: {outcome, fired, errors}, summary, kinds, unchanged, warnings}"},
                 "next": {"type": "array", "items": {"type": "string"}, "description": "The exact commands that follow, in order."}
             }))
         },
@@ -454,7 +455,8 @@ const TOOLS: &[Spec] = &[
             result(json!({
                 "dry_run": {"type": "boolean"},
                 "deployment": {"type": "object", "description": "{epoch, lsn, effective_lsn, verified_through_lsn, unverified_inputs, kinds}"},
-                "policy": {"type": "object", "description": "{outcome, fired, errors}"}
+                "policy": {"type": "object", "description": "{outcome, fired, errors}"},
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "What to know about the switch, such as the shards of a cluster that were not verified; absent when there is nothing."}
             }))
         },
     },
