@@ -38,7 +38,7 @@
   and an `InstancePre` per kind), and a turn never compiles (§2; §6).
 - TypeScript kinds keep the brief's defaults of 50 million fuel and 64 MiB,
   and the SDK docs and `kronik explain FUEL_EXHAUSTED` state the cost model
-  and point to `kronik limits set <kind> --fuel` (§7).
+  and point to `kronik limits set <kind> --fuel` (§7; amendment 2026-12-03).
 - The engine sets Wasmtime's `linear_memory_keep_resident` to 2 MiB and
   `table_keep_resident` to 64 KiB instead of the default 0, and the resident
   memory is still cleared before a slot is reused, so I3 holds (§6;
@@ -284,7 +284,8 @@ The brief's defaults stay as they are for TypeScript kinds: 50 million fuel
 and 64 MiB. Memory is ample: the snapshot is 9.06 MiB and building, writing
 and parsing 669 KB of JSON peaks at 15,424 KiB. Fuel is what TypeScript
 actors will hit first, so the SDK docs and `kronik explain FUEL_EXHAUSTED`
-state the cost model and point to `kronik limits set <kind> --fuel`:
+state the cost model and point to `kronik limits set <kind> --fuel` (the
+spike's figures; the amendment of 2026-12-03 says which are current):
 
 - about 1 million fuel per turn before the handler does anything;
 - about 2,000 fuel per `Math.random()` call;
@@ -399,3 +400,25 @@ moved on:
   unit of concurrency. [ADR 0140](0140-default-concurrency-follows-the-cpus.md)
   has since made the default follow the CPUs, so the bound is 4 MiB times the
   daemon's concurrency.
+
+## Amendment (2026-12-03): which fuel figures are current
+
+The list in section 7 is the spike's: its probe actor, without `@kronik/sdk`
+and without the `http` feature. The current figures are the table in the
+actor guide
+([Fuel in JavaScript](https://github.com/G-man3207/Kronik/wiki/Writing-actors#fuel-in-javascript)),
+which `kronik explain FUEL_EXHAUSTED` repeats. Measured on 2026-12-03 with
+actors that `kronik build` built from the SDK, on a development machine (fuel
+is the same on every machine, section 5; it differs a little between builds):
+
+| Section 7 says | Now |
+| --- | --- |
+| About 1 million before the handler does anything | Replaced: an empty request costs 1.9 to 2.1 million, one that answers with a text or JSON 2.5 million. The guide says 2.3 million |
+| About 2,000 per `Math.random()` call | Holds: 2,007 for each iteration of a loop that adds them up |
+| JSON built, stringified and parsed: 4.3 million for 6 KB, 28.8 million for 64 KB, 295 million for 669 KB | Holds in size: 4.3 million for 6 KB, 22.4 million for 64 KB, and 200 KB is over the default. A body parsed and written back costs 4.0 million for 6 KB, 16.8 million for 64 KB and 46.5 million for 200 KB; one that is only parsed, 42.1 million for 300 KB. So a 1 MiB message still cannot be handled as JSON under the default |
+| 50 million fuel is about 12 ms on the VPS | Not measured again |
+
+The rest of the guide's table holds as well: `ctx.now()` costs about 35,000,
+`ctx.state.get` 65,000 to 100,000, a value of a SQL result 24,000 to 50,000,
+and an iteration of a loop with one statement 730. A call that converts a whole
+message costs more: `ctx.send` about 290,000.

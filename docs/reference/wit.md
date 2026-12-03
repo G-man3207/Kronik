@@ -634,7 +634,9 @@ host either records it or derives it from what it recorded (I1, I2):
 
 - **Time** is the turn's logical time: `context.now-ms`, WASI's wall clock
   and monotonic clock, and SQL's `'now'`. It does not move during a turn,
-  and a WASI sleep returns at once.
+  and a WASI sleep returns at once. The actor guide says what that means in
+  each language, and how to wait with a timer
+  ([Time inside a turn](https://github.com/G-man3207/Kronik/wiki/Writing-actors#time-inside-a-turn)).
 - **Randomness** comes from the turn's recorded 32-byte seed, in separate
   ChaCha20 streams for `context.random-bytes`, `wasi:random/random`,
   `wasi:random/insecure`, `wasi:random/insecure-seed` and SQL's `random()`,
