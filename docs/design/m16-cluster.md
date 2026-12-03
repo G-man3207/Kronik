@@ -415,4 +415,6 @@ ADR 0171 records the decisions; this is how they run.
   would place each shard on a few of them (M17).
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`), the
   shards' nodes with their outboxes and barrier (`tests/shards.rs`) and the
-  connections of every shard (`tests/shard_connections.rs`) separately; the whole member runtime is tested on real machines.
+  connections of every shard (`tests/shard_connections.rs`) separately; the
+  whole member runtime is tested on real machines, and its copy of the secret
+  store also by `kronik/tests/cluster_secrets.rs`, with three members on one.

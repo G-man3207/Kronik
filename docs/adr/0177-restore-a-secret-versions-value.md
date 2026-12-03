@@ -3,7 +3,7 @@
 - **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling on
   its answers to the questions of #980, chiefly that attempts are recorded
   but neither counted nor throttled (point 3).
-- **Date:** 2026-12-02
+- **Date:** 2026-12-02, amended 2026-12-03 (the test on a cluster)
 
 ## Context
 
@@ -117,4 +117,7 @@ not a substitute, so a repair keeps the rule behind `SECRET_VERSION_GONE`.
   `keys/secrets.db` without the version's row: the leader answered
   `SECRET_UNAVAILABLE`, a restore made both followers copy its store at the
   `secret.restore` event, and after the leader stopped, the new leader
-  answered the reads that scrub.
+  answered the reads that scrub. Since 2026-12-03 the same is a test of three
+  members of the real binary on one machine,
+  `a_restored_secret_version_reaches_every_member`
+  (`crates/kronik/tests/cluster_secrets.rs`, #1109).

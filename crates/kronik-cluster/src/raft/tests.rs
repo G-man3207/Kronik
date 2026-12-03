@@ -60,6 +60,7 @@ struct Sim {
     compact_per_mille: u64,
     /// How many snapshots were installed, when replicas install them.
     installs: Option<u64>,
+    planted: Option<Planted>,
 }
 
 fn cfg(id: NodeId, seed: u64) -> Config {
@@ -110,6 +111,15 @@ impl Sim {
             cut_per_mille: [10, 40][(seed / 243 % 2) as usize],
             compact_per_mille: 0,
             installs: None,
+            planted: None,
+        }
+    }
+
+    /// Plants `bug` in every replica, also after it restarts.
+    fn plant(&mut self, bug: Planted) {
+        self.planted = Some(bug);
+        for raft in self.nodes.values_mut().filter_map(|r| r.raft.as_mut()) {
+            raft.planted = Some(bug);
         }
     }
 
@@ -245,6 +255,7 @@ impl Sim {
 
     fn step(&mut self) {
         self.now += 1;
+        assert!(self.net.len() < 1_000, "the replicas flood the network");
         // Deliver what is due, in a seeded order.
         let mut due = Vec::new();
         let mut keep = Vec::new();
@@ -380,7 +391,9 @@ impl Sim {
         {
             rep.seed = rep.seed.wrapping_add(1);
             let last = rep.log.len() as u64;
-            rep.raft = Some(Raft::new(cfg(id, rep.seed), rep.saved.clone(), last, 0));
+            let mut raft = Raft::new(cfg(id, rep.seed), rep.saved.clone(), last, 0);
+            raft.planted = self.planted;
+            rep.raft = Some(raft);
             rep.durable = last;
         }
     }
@@ -479,18 +492,27 @@ fn seeds() -> Vec<u64> {
     }
 }
 
+/// One seed's faults over `ids`, then their end, with `bug` planted.
+fn run(seed: u64, ids: &[NodeId], bug: Option<Planted>) -> Sim {
+    let mut sim = Sim::new(seed, ids);
+    if let Some(bug) = bug {
+        sim.plant(bug);
+    }
+    sim.compact_per_mille = [0, 10, 100][(seed % 3) as usize];
+    sim.installs = Some(0);
+    for _ in 0..1500 {
+        sim.faults();
+        sim.step();
+    }
+    sim.converge(seed);
+    sim
+}
+
 #[test]
 fn three_replicas_stay_safe_under_faults_and_converge() {
     let mut installs = 0;
     for seed in seeds() {
-        let mut sim = Sim::new(seed, &[1, 2, 3]);
-        sim.compact_per_mille = [0, 10, 100][(seed % 3) as usize];
-        sim.installs = Some(0);
-        for _ in 0..1500 {
-            sim.faults();
-            sim.step();
-        }
-        sim.converge(seed);
+        let sim = run(seed, &[1, 2, 3], None);
         assert!(!sim.committed.is_empty(), "seed {seed}: nothing committed");
         installs += sim.installs.unwrap_or(0);
     }
@@ -503,15 +525,70 @@ fn three_replicas_stay_safe_under_faults_and_converge() {
 #[test]
 fn five_replicas_stay_safe_under_faults_and_converge() {
     for seed in seeds().into_iter().take(243) {
-        let mut sim = Sim::new(seed, &[1, 2, 3, 4, 5]);
-        sim.compact_per_mille = [0, 10, 100][(seed % 3) as usize];
-        sim.installs = Some(0);
-        for _ in 0..1500 {
-            sim.faults();
-            sim.step();
-        }
-        sim.converge(seed);
+        run(seed, &[1, 2, 3, 4, 5], None);
     }
+}
+
+/// A simulation that a known bug passes checks nothing: for each safety
+/// property it checks, some seed of a planted bug must break it (ADR 0168).
+/// The scan ends at the first one; Figure 8's is the 454th.
+#[test]
+fn the_simulation_catches_planted_bugs() {
+    for (bug, broken) in [
+        (Planted::CommitsEarlierTerms, "committed another entry"),
+        (Planted::VotesForAnyLog, "committed another entry"),
+        (Planted::VotesForAnyLog, "diverge before"),
+        (Planted::ForgetsItsVote, "two leaders in term"),
+    ] {
+        let caught = (1..=3_400).any(|seed| {
+            let Err(panic) = std::panic::catch_unwind(|| run(seed, &[1, 2, 3], Some(bug))) else {
+                return false;
+            };
+            let what = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            eprintln!("{bug:?}: seed {seed}: {what}");
+            what.contains(broken)
+        });
+        assert!(caught, "no seed of {bug:?}: {broken}");
+    }
+}
+
+/// A vote is persisted before its answer goes out and holds after a restart.
+/// The simulation hardly finds a vote that only a restart forgets: the voter
+/// has to crash between the votes for two candidates of one term.
+#[test]
+fn a_restarted_replica_keeps_its_vote() {
+    let vote = |from| Envelope {
+        from,
+        to: 1,
+        term: 1,
+        msg: Msg::Vote {
+            last_index: 0,
+            last_term: 0,
+            force: false,
+        },
+    };
+    let answer = |raft: &mut Raft, from| {
+        raft.step(vote(from)).expect("a vote is answered");
+        let out = raft.take_messages();
+        assert_eq!(out.len(), 1);
+        matches!(out[0].msg, Msg::VoteReply { granted: true })
+    };
+    let saved = Persistent {
+        term: 1,
+        configs: vec![(0, Membership::voters([1, 2, 3]))],
+        ..Persistent::default()
+    };
+    let mut raft = Raft::new(cfg(1, 31), saved, 0, 0);
+    assert!(answer(&mut raft, 2), "the first candidate's vote");
+    let saved = raft.take_persistent().expect("a vote is persisted");
+    assert_eq!((saved.term, saved.vote), (1, Some(2)));
+    let mut raft = Raft::new(cfg(1, 32), saved, 0, 0);
+    assert!(!answer(&mut raft, 3), "a second vote in the term");
+    assert!(answer(&mut raft, 2), "the same vote again");
 }
 
 #[test]

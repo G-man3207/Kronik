@@ -844,31 +844,33 @@ struct Pacer {
 }
 
 impl Pacer {
-    fn limiter(&self, member: &Member) -> Option<(u64, Arc<kronik_effects::rate::RateLimiter>)> {
-        let status = member.status();
-        if status.role != Some(Role::Leader) {
-            return None;
-        }
+    fn limiter(&self, term: u64) -> Arc<kronik_effects::rate::RateLimiter> {
         let mut current = locked(&self.current);
         match &*current {
-            Some((term, l)) if *term == status.term => Some((*term, l.clone())),
+            Some((t, l)) if *t == term => l.clone(),
             _ => {
                 let l = Arc::new(kronik_effects::rate::RateLimiter::with_slack(
                     self.env.clock.monotonic(),
                     PACE_SLACK,
                 ));
-                *current = Some((status.term, l.clone()));
-                Some((status.term, l))
+                *current = Some((term, l.clone()));
+                l
             }
         }
     }
 
-    /// Admits one send under `rate` for `key`; false when this member does
-    /// not lead shard 0, or stopped leading it while the send waited.
-    async fn admit(&self, member: &Member, key: &str, rate: kronik_effects::Rate) -> bool {
-        let Some((term, limiter)) = self.limiter(member) else {
-            return false;
-        };
+    /// Admits one send under `rate` for `key`: how long it waited, or `None`
+    /// when this member does not lead shard 0, or stopped leading it while
+    /// the send waited. `led` is the term in which it leads it now.
+    async fn admit(
+        &self,
+        led: impl Fn() -> Option<u64>,
+        key: &str,
+        rate: kronik_effects::Rate,
+    ) -> Option<Duration> {
+        let term = led()?;
+        let limiter = self.limiter(term);
+        let asked = self.env.clock.monotonic();
         // At most a few seconds, well inside the cluster port's request
         // timeout: a send not admitted by then asks again. A wait given up
         // admits nothing.
@@ -879,11 +881,37 @@ impl Pacer {
                 limiter.acquire(self.env.clock.as_ref(), key, rate),
             )
             .await;
-        if admitted.is_err() {
-            return false;
+        if admitted.is_err() || led() != Some(term) {
+            return None;
         }
-        let now = member.status();
-        now.role == Some(Role::Leader) && now.term == term
+        Some(self.env.clock.monotonic().saturating_sub(asked))
+    }
+}
+
+/// The term in which `member` leads shard 0, while it does.
+fn led_term(member: &Member) -> Option<u64> {
+    let status = member.status();
+    (status.role == Some(Role::Leader)).then_some(status.term)
+}
+
+/// Returns once a send is admitted: `ask` asks the leader of shard 0 once,
+/// which answers how long the send waited there, or nothing.
+async fn paced<F>(clock: &dyn kronik_core::env::Clock, ask: impl Fn() -> F)
+where
+    F: Future<Output = Option<Duration>>,
+{
+    loop {
+        let asked = clock.monotonic();
+        // The rest of the round trip is the network's. An answer that came
+        // back later than the slack after its admission is not used: the
+        // send could fall in a window the leader already filled.
+        if let Some(waited) = ask().await {
+            let trip = clock.monotonic().saturating_sub(asked);
+            if trip.saturating_sub(waited) <= PACE_SLACK {
+                return;
+            }
+        }
+        clock.sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -895,6 +923,24 @@ struct PaceRequest {
     count: u32,
     #[prost(uint64, tag = "3")]
     per_ms: u64,
+}
+
+impl PaceRequest {
+    fn body(key: &str, rate: kronik_effects::Rate) -> Bytes {
+        use prost::Message as _;
+        let request = PaceRequest {
+            key: key.to_owned(),
+            count: rate.count,
+            per_ms: rate.per.as_millis() as u64,
+        };
+        Bytes::from(request.encode_to_vec())
+    }
+
+    /// How long the send waited, from `/pace`'s answer to it.
+    fn waited((status, body): (u16, Bytes)) -> Option<Duration> {
+        let waited = <[u8; 8]>::try_from(body.as_ref()).ok()?;
+        (status == 200).then(|| Duration::from_micros(u64::from_be_bytes(waited)))
+    }
 }
 
 /// The epochs each shard's log holds, as its leader reported them to the
@@ -1423,60 +1469,24 @@ impl kronik_sched::ClusterLink for Link {
     }
 
     fn pace(&self, key: String, rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {
-        use prost::Message as _;
         let (member, pacer, tls) = (
             self.member.clone(),
             self.pacer.clone(),
             self.links.client_config(),
         );
         Box::pin(async move {
-            let clock = pacer.env.clock.clone();
-            loop {
-                match member.leader() {
-                    Some(l) if l.node == member.id => {
-                        if pacer.admit(&member, &key, rate).await {
-                            return;
-                        }
-                    }
-                    Some(l) => {
-                        let body = Bytes::from(
-                            PaceRequest {
-                                key: key.clone(),
-                                count: rate.count,
-                                per_ms: rate.per.as_millis() as u64,
-                            }
-                            .encode_to_vec(),
-                        );
-                        let asked = clock.monotonic();
-                        let answer = call_leader(
-                            &member,
-                            tls.clone(),
-                            0,
-                            &l,
-                            "/pace",
-                            body,
-                            Some(REQUEST_TIMEOUT),
-                        )
-                        .await;
-                        // The answer says how long the send waited at the
-                        // leader; the rest of the round trip is the
-                        // network's. An answer that came back later than the
-                        // slack after its admission is not used: the send
-                        // could fall in a window the leader already filled.
-                        if let Ok((200, waited)) = answer
-                            && let Ok(waited) = <[u8; 8]>::try_from(waited.as_ref())
-                        {
-                            let waited = Duration::from_micros(u64::from_be_bytes(waited));
-                            let trip = clock.monotonic().saturating_sub(asked);
-                            if trip.saturating_sub(waited) <= PACE_SLACK {
-                                return;
-                            }
-                        }
-                    }
-                    None => {}
+            let ask = || async {
+                let leader = member.leader()?;
+                if leader.node == member.id {
+                    return pacer.admit(|| led_term(&member), &key, rate).await;
                 }
-                clock.sleep(Duration::from_millis(50)).await;
-            }
+                let body = PaceRequest::body(&key, rate);
+                let wait = Some(REQUEST_TIMEOUT);
+                let answer =
+                    call_leader(&member, tls.clone(), 0, &leader, "/pace", body, wait).await;
+                PaceRequest::waited(answer.ok()?)
+            };
+            paced(pacer.env.clock.as_ref(), ask).await;
         })
     }
 }
@@ -2142,7 +2152,7 @@ impl Handler for MemberHandler {
                     serve_records(&running, &p[9..], body).await
                 }
                 ("/barrier", Some(_)) => take_report(&member, &reports, body),
-                ("/pace", Some(_)) => pace(&pacer, &member, body).await,
+                ("/pace", Some(_)) => pace(&pacer, || led_term(&member), body).await,
                 ("/leave", Some(from)) if from == me => leaving(&member, me, &links).await,
                 ("/remove", Some(from)) => remove(&member, from).await,
                 _ => Ok((404, Bytes::new())),
@@ -2401,22 +2411,23 @@ async fn serve_forwarded(
 
 /// `/pace`: one send of a rate-limited grant, admitted by the leader of
 /// shard 0 for the whole cluster.
-async fn pace(pacer: &Pacer, member: &Member, body: Bytes) -> anyhow::Result<(u16, Bytes)> {
+async fn pace(
+    pacer: &Pacer,
+    led: impl Fn() -> Option<u64>,
+    body: Bytes,
+) -> anyhow::Result<(u16, Bytes)> {
     use prost::Message as _;
     let r = PaceRequest::decode(body).context("pace")?;
     let rate = kronik_effects::Rate {
         count: r.count.max(1),
         per: Duration::from_millis(r.per_ms.max(1)),
     };
-    let asked = pacer.env.clock.monotonic();
-    Ok(if pacer.admit(member, &r.key, rate).await {
-        let waited = pacer.env.clock.monotonic().saturating_sub(asked);
-        (
+    Ok(match pacer.admit(led, &r.key, rate).await {
+        Some(waited) => (
             200,
             Bytes::copy_from_slice(&(waited.as_micros() as u64).to_be_bytes()),
-        )
-    } else {
-        (503, Bytes::from_static(b"not the leader of shard 0"))
+        ),
+        None => (503, Bytes::from_static(b"not the leader of shard 0")),
     })
 }
 
@@ -4049,6 +4060,8 @@ async fn relay(gateway: &str, req: hyper::Request<Full<Bytes>>) -> hyper::Respon
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use kronik_core::env::Clock as _;
+
     use super::*;
 
     /// ADR 0180: what a foreign actor answered, and how a call failed, reach
@@ -4197,6 +4210,205 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A pacer on `clock`, as each member has one.
+    fn pacer(clock: &Arc<kronik_testhost::ManualClock>) -> Arc<Pacer> {
+        let mut env = Env::real(tokio::runtime::Handle::current());
+        env.clock = clock.clone();
+        Arc::new(Pacer {
+            env,
+            current: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Moves `clock` by `ms` in steps of 1 ms; the tasks each one wakes run.
+    async fn pass(clock: &kronik_testhost::ManualClock, ms: u64) {
+        for _ in 0..ms {
+            clock.advance(Duration::from_millis(1));
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// What `fut` gave, and after how many ms of `clock`.
+    async fn timed<T: Send + 'static>(
+        clock: &Arc<kronik_testhost::ManualClock>,
+        fut: impl Future<Output = T> + Send + 'static,
+    ) -> (T, u64) {
+        let task = tokio::spawn(fut);
+        tokio::task::yield_now().await;
+        let mut after = 0;
+        while !task.is_finished() {
+            assert!(after < 60_000, "not done within 60 s");
+            pass(clock, 1).await;
+            after += 1;
+        }
+        (task.await.unwrap(), after)
+    }
+
+    /// ADR 0171 §7 (#1109): a key's rate holds for the sends of all members
+    /// together, whatever their answers take on the network and while
+    /// another member comes to lead shard 0.
+    #[tokio::test]
+    async fn a_rate_holds_for_all_members_together() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let clock = kronik_testhost::ManualClock::new(0);
+        let rate = kronik_effects::Rate::parse("2/s").unwrap();
+        let pacers: Vec<_> = (0..3).map(|_| pacer(&clock)).collect();
+        // The term: member `term % 3` leads shard 0 in it.
+        let term = Arc::new(AtomicU64::new(3));
+        let led = |term: &AtomicU64, member: usize| {
+            let term = term.load(Ordering::SeqCst);
+            (term % 3 == member as u64).then_some(term)
+        };
+        let sends = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // How long a message takes: mostly little, at times past the slack.
+        let trips = Arc::new(AtomicU64::new(0));
+        let trip = |trips: &AtomicU64| match trips.fetch_add(7, Ordering::SeqCst) % 11 {
+            n @ 0..=6 => n * 4,
+            n @ 7..=9 => n * 27,
+            _ => 400,
+        };
+        for task in 0..12 {
+            let member = task % 3;
+            let (clock, term, sends) = (clock.clone(), term.clone(), sends.clone());
+            let (pacers, trips) = (pacers.clone(), trips.clone());
+            tokio::spawn(async move {
+                loop {
+                    let ask = || async {
+                        let leader = (term.load(Ordering::SeqCst) % 3) as usize;
+                        if leader == member {
+                            let led = || led(&term, member);
+                            return pacers[member].admit(led, "k", rate).await;
+                        }
+                        let body = PaceRequest::body("k", rate);
+                        clock.sleep(ms(trip(&trips))).await;
+                        let led = || led(&term, leader);
+                        let answer = pace(&pacers[leader], led, body).await;
+                        clock.sleep(ms(trip(&trips))).await;
+                        PaceRequest::waited(answer.ok()?)
+                    };
+                    paced(clock.as_ref(), ask).await;
+                    locked(&sends).push((clock.monotonic(), member));
+                }
+            });
+        }
+        for _ in 0..6 {
+            pass(&clock, 10_000).await;
+            term.fetch_add(1, Ordering::SeqCst);
+        }
+        let sends = locked(&sends).clone();
+        for w in sends.windows(3) {
+            assert!(
+                w[2].0 - w[0].0 >= Duration::from_secs(1),
+                "three sends within 1 s: {w:?}"
+            );
+        }
+        // Two in each period and slack, but for the late answers' ones and
+        // each leader's first period.
+        assert!(sends.len() > 60, "{} sends in 60 s", sends.len());
+        for member in 0..3 {
+            assert!(sends.iter().any(|s| s.1 == member), "none of {member}");
+        }
+    }
+
+    /// ADR 0171 §7 (#1109): a member that leads shard 0 in a new term paces
+    /// from a full window, and a wait that began in the old one admits
+    /// nothing; a member that does not lead admits nothing.
+    #[tokio::test]
+    async fn each_terms_limiter_starts_full() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let clock = kronik_testhost::ManualClock::new(0);
+        let rate = kronik_effects::Rate::parse("2/s").unwrap();
+        let pacer = pacer(&clock);
+        let term = Arc::new(AtomicU64::new(0));
+        let admit = || {
+            let (pacer, term) = (pacer.clone(), term.clone());
+            async move {
+                let led = || Some(term.load(Ordering::SeqCst)).filter(|t| *t > 0);
+                pacer.admit(led, "k", rate).await
+            }
+        };
+        assert_eq!(timed(&clock, admit()).await, (None, 0), "does not lead");
+        for leads in [1, 4] {
+            term.store(leads, Ordering::SeqCst);
+            assert_eq!(
+                timed(&clock, admit()).await,
+                (Some(ms(1000)), 1000),
+                "the first send of term {leads} waits a period"
+            );
+            assert_eq!(timed(&clock, admit()).await, (Some(ms(500)), 500));
+            // The margin on the sliding bound: 1250 ms after the first.
+            assert_eq!(timed(&clock, admit()).await, (Some(ms(750)), 750));
+        }
+        let waiting = tokio::spawn(admit());
+        pass(&clock, 100).await;
+        term.store(5, Ordering::SeqCst);
+        pass(&clock, 5000).await;
+        assert_eq!(waiting.await.unwrap(), None, "it waited in term 4");
+        // Term 5's window starts with its first send, not with the wait.
+        assert_eq!(timed(&clock, admit()).await, (Some(ms(1000)), 1000));
+    }
+
+    /// ADR 0171 §7 (#1109): an admission older than 250 ms when its answer
+    /// is back is not used, and the send asks again, as when none came.
+    #[tokio::test]
+    async fn a_send_admitted_too_long_ago_asks_again() {
+        let clock = kronik_testhost::ManualClock::new(0);
+        // The network's part of each round trip, after the leader's wait.
+        let asked = |trips: &'static [Option<u64>]| {
+            let clock = clock.clone();
+            async move {
+                let asks = std::sync::Mutex::new(trips.iter());
+                paced(clock.as_ref(), || async {
+                    let trip = *locked(&asks).next().expect("asked too often");
+                    clock.sleep(ms(700)).await;
+                    clock.sleep(ms(trip?)).await;
+                    Some(ms(700))
+                })
+                .await;
+                locked(&asks).len()
+            }
+        };
+        let (left, after) = timed(&clock, asked(&[Some(250), None])).await;
+        assert_eq!((left, after), (1, 950), "in time");
+        let (left, after) = timed(&clock, asked(&[Some(251), None, Some(1), None])).await;
+        // 951 and 700 ms without an admission, 50 ms after each, then 701.
+        assert_eq!((left, after), (1, 951 + 50 + 700 + 50 + 701), "late");
+    }
+
+    /// ADR 0171 §7 (#1109): a wait is cut at 5 s and admits nothing then;
+    /// asked again, it is admitted when it would have been.
+    #[tokio::test]
+    async fn a_paced_wait_is_cut_at_five_seconds() {
+        let clock = kronik_testhost::ManualClock::new(0);
+        let rate = kronik_effects::Rate {
+            count: 1,
+            per: ms(12_000),
+        };
+        let pacer = pacer(&clock);
+        let ask = || {
+            let (pacer, body) = (pacer.clone(), PaceRequest::body("k", rate));
+            async move {
+                let answer = pace(&pacer, || Some(1), body).await.unwrap();
+                (answer.0, PaceRequest::waited(answer))
+            }
+        };
+        // The window is full for 12 s from the first ask.
+        for _ in 0..2 {
+            assert_eq!(timed(&clock, ask()).await, ((503, None), 5000));
+        }
+        assert_eq!(
+            timed(&clock, ask()).await,
+            ((200, Some(ms(2000))), 2000),
+            "the waits before it admitted nothing"
+        );
     }
 
     /// #1072: a node whose retention deleted its first records has no full
