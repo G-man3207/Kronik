@@ -543,8 +543,10 @@ the node deletes every file of an erased row, in main's store and in every
 fork space, under each shard's claim lock, and writes nothing else; it does
 so again at every start, for files a stop in between left. The rows stay
 until the collector forgets them, which it does only once the shipper no
-longer holds their objects. The shipper deletes the remote objects in its
-next round (ADR 0122 §3, step 6).
+longer holds their objects and, as for any row, no hold, pin or record at or
+above the floor names the blob: until then a read answers that it is erased.
+The shipper deletes the remote objects in its next round (ADR 0122 §3,
+step 6).
 
 A turn that runs across the erasure (m8-privacy §6.8) neither reads nor
 writes a blob of the subject from then on: `get` and a `wasi:http` body
@@ -567,6 +569,10 @@ the collector (review of the blob DST, as ruled):
   answers `erased`. The pass also deletes every file of an erased subject in
   every fork space, by its header (`BlobStore::delete_erased_subjects`): a
   fork's blob has no row of main's index, and no collector sweeps a fork.
+  Known gap: a blob a fork wrote with the mode `off` for a subject without a
+  key has version 1 of the fork-local key (M25 §9), which the erasure of a
+  subject that never had a key does not cover. Its file stays until the fork
+  is deleted.
 - A writer of the subject that began before the pass may still name a blob
   (`BlobStore::live_writers`). Its erasure waits for a pass after the writer
   ended. The collector looks again every 30 seconds, or every quarter of
@@ -912,7 +918,7 @@ turn at that point and signal the harness, which `kill -9`s the daemon.
 | 9 | `blobs_kill.rs` `a_crash_before_apply_rebuilds_the_edge` | hold `record-appended` (the turn record is fsynced, not applied); `kill -9`; restart: the hold exists, the blob reads, a pass keeps it; also with `state.db` deleted before the restart |
 | 10 | `kronik-sched/tests/blobs.rs` `bytes_in_state_keep_nothing` | blob 1's hash in state and SQL only, blob 2 retained; after its record leaves retention, two passes delete 1 and keep 2 |
 | 11 | same file, `the_dry_run_lists_exactly_the_unrooted` | a store with one blob for each root kind and five without a root (loose, released, out of retention, fork deleted, and an erased-and-deleted control); the dry run's set equals the five, with their reasons |
-| 12 | `kronik/tests/privacy_mode.rs` `erasing_a_subject_erases_its_blobs` | mode `on`: a subject's upload and `put`, a second subject's blob from the same turn; erase the first; reads give `SUBJECT_ERASED`, the files are gone, a scan of the data directory finds no plaintext; delete `state.db`, restart: still erased, the second subject's blob still reads; again in mode `off` (files deleted, identity unlinkable) |
+| 12 | `kronik/tests/privacy_mode.rs` `erasing_a_subject_erases_its_blobs`; `kronik-fork/tests/blobs.rs` `an_erasure_deletes_the_blobs_that_only_a_forks_records_reference`; also `kronik-sched/tests/blob_erasure.rs` | with a real `kronik serve`, mode `on` and again mode `off`: a subject's retained upload, its `put` and a blob only a record references, and a second subject's upload; erase the first; a guest reads `erased` and the API answers `SUBJECT_ERASED`, the files are gone, a scan of the data directory finds neither plaintext nor the subject's wrapped key; the same after a pass of the collector, and after `state.db` is deleted and rebuilt; the second subject's blob still reads. In a fork, mode `on`: a subject whose only blob a fork's record references; erase it; the file is gone, the fork's guest reads `erased`, and the fork's next replay stores none and marks the turn unverifiable |
 | 13 | `kronik/tests/blobs.rs` `restore_keeps_a_timer_only_blob` (a real `kronik serve`, a `file://` bucket, `kronik restore`), and `kronik-ship/tests/blobs.rs` `restore_keeps_a_timer_only_blob_from_a_directory_bucket` and `..._from_s3` (an S3 server: `scripts/s3.sh`) | a blob whose only root is a timer; the creating and releasing records compacted away; shipping; `restore` into a new directory reports no missing blob; the restored node's timer fires and its turn reads the right bytes; a check over every reference in the bucket finds none missing |
 
 DST (§14) covers criteria 3, 4, 5, 6, 8 and 9 under random crashes as well.

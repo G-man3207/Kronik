@@ -482,12 +482,22 @@ fn an_upload_waiting_past_the_lease_ttl_is_kept() {
 
 /// An erased blob's index row stays while the shipper's record says its
 /// object is still in the bucket (privacy status ties the object to its
-/// subject through the row), and goes once the shipper has deleted it.
+/// subject through the row), also when its records are below the floor, and
+/// goes once the shipper has deleted it.
 #[test]
 fn an_erased_row_stays_while_its_object_is_shipped() {
     let dir = tempfile::tempdir().unwrap();
-    let p = start(dir.path());
+    let p = start_blobs(
+        dir.path(),
+        BlobsConfig {
+            gc_interval: Duration::ZERO,
+            gc_floor_lag: Some(1),
+            ..BlobsConfig::default()
+        },
+    );
     let blob = p.blob_turn(40_000, "");
+    // Puts the floor above the blob's records.
+    p.traffic(1);
     // Stand-ins for an erasure (B15) and a shipped object (ADR 0122).
     p.node
         .store()
