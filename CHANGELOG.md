@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): tests of three claims (#1109).** The limits of a grant's
+  `--rate` over a cluster (ADR 0171) have unit tests. The Raft simulation's
+  planted bugs (ADR 0168) run with the tests, and the ADR gives the seeds that
+  run. `kronik secret restore` on a cluster (ADR 0177) is tested with three
+  members of the real binary.
 - **Fetch: `pollable.ready` depends only on what the guest did (#1110, ADR
   0070).** A guest that asked `wasi:io/poll`'s `pollable.ready` more than 128
   times between two of its effects was told that a request body which took
