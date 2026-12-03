@@ -3067,18 +3067,18 @@ impl Node {
             input_cost,
         );
         let mut outcome = record.outcome.clone().unwrap_or_default();
-        let committed = outcome.kind == pb::OutcomeKind::Committed as i32;
+        let mut committed = outcome.kind == pb::OutcomeKind::Committed as i32;
         // The stripping ladder may have left the compensations out of the
         // record, for a failed turn an earlier release began: then its
         // committed calls are orphans, and a compensation must not be
         // delivered as if the record held it.
-        let deliver_compensations = !record.compensations.is_empty();
+        let mut deliver_compensations = !record.compensations.is_empty();
         let mut messages = if committed {
             record.messages.clone()
         } else {
             Vec::new()
         };
-        let timers = if committed {
+        let mut timers = if committed {
             record.timers.clone()
         } else {
             Vec::new()
@@ -3136,7 +3136,28 @@ impl Node {
         // another party than the subject (ADR 0123). A saved response that an
         // idempotent retry gets holds the same tombstones.
         let mut record = Record::TurnRecord(record);
-        let fence = self.seal_born(&mut record, born).await?;
+        let mut fence = self.seal_born(&mut record, born).await?;
+        // Its SQL may reference or change rows that went with the erasure
+        // (ADR 0159): then its record could not be applied, so it fails.
+        if let Some(why) = self.erased_under(&record, born)? {
+            drop(fence);
+            if let Record::TurnRecord(t) = &mut record {
+                tracing::warn!(
+                    actor = %actor,
+                    execution_id = %t.execution_id,
+                    error = %why,
+                    "the turn's SQL depends on rows of a subject erased while it ran: it fails"
+                );
+                crate::record_budget::erased(t, &fxs.compensations);
+                outcome = t.outcome.clone().unwrap_or_default();
+                deliver_compensations = !t.compensations.is_empty();
+            }
+            committed = false;
+            messages.clear();
+            timers.clear();
+            connection_ops.clear();
+            fence = self.seal_born(&mut record, born).await?;
+        }
         self.tombstone_outbound(&mut messages, born);
         let mut compensations = fxs.compensations;
         self.tombstone_outbound(&mut compensations, born);
@@ -3462,13 +3483,22 @@ impl Node {
     /// the erasure fence: what the node holds from before is marked as
     /// predating the erasure, and the mark goes again when the keystore
     /// refuses. The fence returned is held until the `Erasure` record is
-    /// applied ([`Node::commit_erasure`]).
+    /// applied ([`Node::commit_erasure`]): no turn commits from the check
+    /// here, over every record in the log, until then (ADR 0159).
     pub(crate) async fn erase_keys(
         &self,
         subject: &str,
         erase: impl FnOnce() -> Result<u32, ApiError>,
     ) -> Result<(u32, ErasureFence), ApiError> {
         let fence = ErasureFence(self.erase_lock.clone().write_owned().await);
+        // A turn whose append outlived its caller let go of the fence early.
+        let head = self.log_barrier().await?;
+        tokio::select! {
+            biased;
+            () = self.store.applied.wait(head) => {}
+            msg = self.fatal.wait() => return Err(ApiError::new(ErrorCode::Unavailable, msg)),
+        }
+        self.check_erasure(subject)?;
         let undo = lock(&self.erasure_marks).begin(subject);
         match erase() {
             Ok(key_version) => {
@@ -3507,6 +3537,22 @@ impl Node {
             drop(fence);
             self.grant_key(&subject).await?;
         }
+    }
+
+    /// Why a turn's sealed record cannot be applied after an erasure that
+    /// began since `born`. Hold the fence of [`Node::seal_born`].
+    fn erased_under(&self, record: &Record, born: Born) -> Result<Option<String>, ApiError> {
+        let Record::TurnRecord(t) = record else {
+            return Ok(None);
+        };
+        if lock(&self.erasure_marks)
+            .erased_after(born)
+            .next()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.store.sql_apply_error(t).map_err(store_err)
     }
 
     /// Registers a turn that runs with values born at `born` until the guard

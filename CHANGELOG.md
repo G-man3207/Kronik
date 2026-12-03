@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Privacy: no turn gets between an erasure's check and its deletes (#1120,
+  ADR 0159).** `kronik privacy erase` checks for rows of other subjects that
+  reference the subject's again while every turn's record is held back, right
+  before it deletes the keys, and answers `ERASURE_BLOCKED`. Before, a turn
+  that committed such a reference in between left an `Erasure` record in the
+  log that no start could apply, and the node did not start again. The check
+  also counts a running turn that may hide a reference (its deletes are rolled
+  back before the erasure's run), so an erasure can fail until that turn has
+  ended. A turn that ran across an erasure and whose SQL depends on a row that
+  went fails with `SUBJECT_ERASED`; before, its record stopped the node with
+  `STORAGE_CORRUPT`. Such a turn is unverifiable in a replay. The operations
+  guide says what to do about a blocked erasure.
 - **Init: a configuration that the service cannot read is warned about
   (#1125, ADR 0150).** `kronik serve --init` with a `--config` under `/home`,
   `/root`, `/run/user`, `/tmp` or `/var/tmp` prints a warning on stderr before

@@ -2681,11 +2681,13 @@ Erases a subject (M8), such as `user:42`, for a request under GDPR article
 anywhere: in the log, in the state, in replays and in forks. It also
 deletes the subject's SQL rows. If another subject's row references one of
 those rows, the command fails with `ERASURE_BLOCKED` and writes nothing:
-the keys stay, and no `Erasure` record is appended. An input that held a
-value of the subject
+the keys stay, and no `Erasure` record is appended. A turn that is running
+and changes such rows blocks it the same way until it has ended, also after a
+dry run that succeeded. An input that held a value of the subject
 before the erasure fails its turn with `SUBJECT_ERASED` instead of
 reaching the actor, and a turn that runs across the erasure records the
-erased marker in place of the subject's values. An `Erasure` record keeps
+erased marker in place of the subject's values; if its SQL depends on a row
+that went, it fails with `SUBJECT_ERASED`. An `Erasure` record keeps
 the reason and the caller. `key version 0` means the subject had no key: none of its
 values was sealed. Values that were written with privacy mode off are
 still plain in the log until they are resealed, and the command warns with

@@ -495,6 +495,8 @@ Default hint: Delete or reassign that row, then run `kronik privacy erase <subje
 
 `kronik privacy erase` would delete a row of the subject that another subject's row, or a row with no subject, still references. Deleting it would either fail the foreign-key check or, if the reference cascades or sets itself to null, change that other row. Nothing was written: the subject's keys are still there, and no `Erasure` record was appended.
 
+A turn that is running can block an erasure too: one that has inserted such a reference, or that has deleted or changed rows which take part in one, or that drops or renames a part of the schema. It is not recorded yet and may still fail, and the erasure would delete the rows as they are without it. Run the erasure again when the turn has ended. A dry run can succeed and the erasure fail, because the check is made again right before the keys are deleted.
+
 Find the referencing row (the error names the actor and the tables), delete it or point it at a row that stays, and run the erasure again. A parent and a child that both belong to the subject are deleted together; this code is only the other subject's reference. In a cluster of several shards (M16), every shard is checked before anything is erased, and the error names the shard (ADR 0181).
 
 See also: [`SUBJECT_ERASED`](#subject_erased).
@@ -1298,6 +1300,8 @@ HTTP status 410, milestone M8. The subject's data was erased.
 Default hint: The subject was erased; its data cannot be read.
 
 The data belongs to a subject that was erased with `kronik privacy erase`. Erasure deletes the subject's key, so its sealed values are unreadable everywhere: in the log, state, snapshots and shipped copies. Diffs and history show such values as `[erased]`. The subject's blobs go the same way (M26): their files are deleted at once, `kronik blobs get` answers this code, and in a turn the blob functions answer `erased`, which the SDKs raise as this code.
+
+A turn fails with this code when its input, or a result it recorded, belongs to an erased subject. So does one that ran while the subject was erased and whose SQL depends on a row that went: what it wrote, sent and scheduled is dropped, and its effects and compensations stay.
 
 This is permanent by design. Do not retry: the data cannot be recovered, and code that needs it must handle its absence.
 

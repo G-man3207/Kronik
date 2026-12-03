@@ -116,7 +116,10 @@ impl Node {
     ///
     /// If a row that is not the subject's references a row the erasure
     /// would delete, the call fails with `ERASURE_BLOCKED` before the keys
-    /// are deleted and before an `Erasure` record is appended.
+    /// are deleted and before an `Erasure` record is appended. It is checked
+    /// here, for a dry run and the other shards, and again behind the fence
+    /// that holds the turns' records back until step 3 is done
+    /// ([`Node::erase_keys`]).
     ///
     /// Values of other subjects, also those written in the same turns, are
     /// separate and stay. Plain values the subject wrote in `off` mode stay

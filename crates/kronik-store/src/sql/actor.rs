@@ -1559,9 +1559,40 @@ impl SqlActor {
 
     /// Why erasing `subject` would change or dangle a row that is not
     /// theirs. `None` when every referencing row is also theirs.
+    ///
+    /// While a turn has its savepoint open, the connection shows the turn's
+    /// changes, and the erasure's deletes run on the rows without them, right
+    /// after the turn's end rolls them back. So a change of the turn that may
+    /// hide a reference blocks too, until the turn ends.
     pub(crate) fn erasure_blocked_by(&self, subject: &str) -> Result<Option<String>, String> {
         lock(&self.shared).host = true;
-        other_subject_reference(&self.conn, subject)
+        if let Some(why) = other_subject_reference(&self.conn, subject)? {
+            return Ok(Some(why));
+        }
+        match &self.session {
+            Some(session) if !self.poisoned => {
+                let cs = session.changeset().map_err(|e| e.to_string())?;
+                let changes = ffi::changes(&cs).map_err(|e| e.to_string())?;
+                hidden_reference(&self.conn, subject, &changes, &self.ddl)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Why [`SqlActor::apply`] of `t` would fail on the database as it is.
+    /// Changes nothing. Not while a turn has its savepoint open.
+    pub(crate) fn apply_error(&mut self, t: &TurnSql) -> Result<Option<String>, String> {
+        self.host_batch("SAVEPOINT kronik_try")
+            .map_err(|e| e.to_string())?;
+        // A scan that the apply would confirm is confirmed by the real one.
+        let pending = self.pending_scrub.take();
+        let tried = self.apply(t, 0, &BTreeSet::new());
+        self.pending_scrub = pending;
+        let undone = self.host_batch("ROLLBACK TO kronik_try; RELEASE kronik_try");
+        self.subject_cols.clear();
+        self.has_triggers = None;
+        undone.map_err(|e| e.to_string())?;
+        Ok(tried.err())
     }
 
     /// H11: truncate the WAL after an erasure. A caller that holds the apply
@@ -2300,6 +2331,114 @@ fn other_subject_reference(conn: &Connection, subject: &str) -> Result<Option<St
         }
     }
     Ok(None)
+}
+
+/// Why the changes of an open turn may hide a reference of
+/// [`other_subject_reference`]: the connection shows the database with them,
+/// and the turn's end rolls them back.
+///
+/// ponytail: it does not look at which row is referenced, so a change of an
+/// unrelated row blocks as well, as long as the turn runs. Compare the old
+/// key values if that refuses too many erasures.
+fn hidden_reference(
+    conn: &Connection,
+    subject: &str,
+    changes: &[Change],
+    ddl: &[String],
+) -> Result<Option<String>, String> {
+    let hides = |s: &String| match first_keyword(s).to_ascii_uppercase().as_str() {
+        "DROP" => true,
+        "ALTER" => {
+            let s = s.to_ascii_uppercase();
+            s.contains("DROP") || s.contains("RENAME")
+        }
+        _ => false,
+    };
+    if ddl.iter().any(hides) {
+        return Ok(Some(
+            "a turn that is running drops or renames a part of the schema; erase again when \
+             the turn has ended"
+                .into(),
+        ));
+    }
+    let parents = tables_with_subject_column(conn)?;
+    for child in user_tables(conn).map_err(|e| e.to_string())? {
+        for fk in foreign_keys(conn, &child)? {
+            if !parents.iter().any(|t| t.eq_ignore_ascii_case(&fk.parent)) {
+                continue;
+            }
+            let (from, to): (Vec<String>, Vec<String>) = fk.pairs.into_iter().unzip();
+            let theirs = |old: Option<&str>| old.is_none_or(|s| s == subject);
+            let others = |old: Option<&str>| old.is_none_or(|s| s != subject);
+            let changed = if key_changes(conn, changes, &fk.parent, &to, theirs)? {
+                &fk.parent
+            } else if key_changes(conn, changes, &child, &from, others)?
+                && has_rows_of(conn, &fk.parent, subject)?
+            {
+                &child
+            } else {
+                continue;
+            };
+            return Ok(Some(format!(
+                "a turn that is running changes rows of {changed}, and {child} references {}; \
+                 erase again when the turn has ended",
+                fk.parent
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a change deletes a row of `table`, or changes one of the columns
+/// `key` or the row's subject, of a row whose subject before was one that
+/// `of` accepts (`None`: the change does not say).
+fn key_changes(
+    conn: &Connection,
+    changes: &[Change],
+    table: &str,
+    key: &[String],
+    of: impl Fn(Option<&str>) -> bool,
+) -> Result<bool, String> {
+    let mut changes = changes
+        .iter()
+        .filter(|c| c.op != Op::Insert && c.table.eq_ignore_ascii_case(table))
+        .peekable();
+    if changes.peek().is_none() {
+        return Ok(false);
+    }
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+        .and_then(|mut st| st.query_map([table], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    Ok(changes.any(|c| {
+        // A changeset of a table without a key has the rowid first.
+        let first = c.old.len().saturating_sub(names.len());
+        let column = |i: usize| first + i;
+        let before = names
+            .iter()
+            .position(|n| is_subject_column(n))
+            .and_then(|i| c.old.get(column(i))?.as_ref())
+            .map(|v| match v {
+                Val::Text(s) => s.as_str(),
+                _ => "",
+            });
+        // An update has new values of the columns it changes only.
+        let changed = c.op == Op::Delete
+            || names.iter().enumerate().any(|(i, n)| {
+                c.new.get(column(i)).is_some_and(Option::is_some)
+                    && (is_subject_column(n) || key.iter().any(|k| k.eq_ignore_ascii_case(n)))
+            });
+        changed && of(before)
+    }))
+}
+
+fn has_rows_of(conn: &Connection, table: &str, subject: &str) -> Result<bool, String> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM {} WHERE _subject = ?1)",
+        quote_ident(table)
+    );
+    conn.query_row(&sql, [subject], |r| r.get(0))
+        .map_err(|e| e.to_string())
 }
 
 fn references_other(

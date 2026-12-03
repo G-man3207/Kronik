@@ -350,7 +350,7 @@ impl Node {
 
     /// The last LSN every append queued before this has. Writes nothing; the
     /// caller serializes the appends it wants behind it.
-    async fn log_barrier(&self) -> Result<Lsn, ApiError> {
+    pub(super) async fn log_barrier(&self) -> Result<Lsn, ApiError> {
         self.log.barrier().await.map_err(|e| {
             self.fatal.set(e.to_string());
             ApiError::new(ErrorCode::Unavailable, e.to_string())

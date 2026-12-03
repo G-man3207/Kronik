@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kronik_core::env::Env;
+use kronik_core::error::ErrorCode;
 use kronik_core::ids::ActorRef;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -1095,5 +1096,259 @@ fn an_erasure_reaches_what_an_older_release_wrote_in_between() {
             !msg.windows(MARKER.len()).any(|w| w == MARKER),
             "the older release's timer body kept its plaintext"
         );
+    });
+}
+
+/// The `notes` actor of the ADR 0159 window tests: user:1's account in
+/// `notes/n`, `line` rows that reference one, and a note (what the guest
+/// inserts) that changes `line` through a trigger.
+async fn line_node(dir: &std::path::Path, guest: &str, trigger: &str, hold: bool) -> Arc<Node> {
+    let config = NodeConfig {
+        test_hold_after_call: hold,
+        ..NodeConfig::default()
+    };
+    let env = Env::real(tokio::runtime::Handle::current());
+    let node = crate::start_local(env, dir, config).await.unwrap();
+    let authority = node.local_operator_authority().unwrap();
+    for wasm in [COUNTER.to_owned(), COUNTER.replace("counter", guest)] {
+        let component = std::fs::read(wasm).unwrap();
+        node.deploy(&component, audit(), false, authority.clone())
+            .await
+            .unwrap();
+    }
+    // The guest's own migration first, then the tables beside it.
+    assert!(note(&node, "add", "first").await.unwrap().committed());
+    let mut schema = FK_SCHEMA.to_vec();
+    schema.push(trigger);
+    let record = host_turn(&node, "fk-schema", true, &schema);
+    node.commit(record).await.unwrap();
+    let record = host_turn(
+        &node,
+        "fk-account",
+        false,
+        &["INSERT INTO account(id, _subject) VALUES (1, 'user:1')"],
+    );
+    node.commit(record).await.unwrap();
+    node
+}
+
+async fn note(node: &Arc<Node>, op: &str, body: &str) -> Option<crate::TurnResult> {
+    let authority = node.local_operator_authority().unwrap();
+    let to = ActorRef::parse("notes/n").unwrap();
+    node.send(
+        to,
+        message(op, body, Some("user:2")),
+        audit(),
+        false,
+        authority,
+    )
+    .await
+    .unwrap()
+}
+
+/// The record of a turn of `notes/n` that ran `statements` on the node's own
+/// database, not committed yet.
+fn host_turn(node: &Node, id: &str, migrate: bool, statements: &[&str]) -> Record {
+    let db = node.store().sql.get("notes/n").unwrap();
+    let mut actor = db.lock().unwrap();
+    let opts = kronik_store::sql::TurnOpts {
+        seed: [9; 32],
+        time_ms: 1,
+        default_subject: None,
+        migrate,
+        sql_budget: 50_000_000,
+        max_bytes: 0,
+    };
+    actor.begin_turn(&opts).unwrap();
+    for statement in statements {
+        actor.query(statement, &[]).unwrap();
+    }
+    let turn = actor.end_turn(true).unwrap();
+    let mut record = sql_record(id, turn.ddl, turn.changesets);
+    if let Record::TurnRecord(t) = &mut record {
+        // As the guest's migration left it.
+        t.schema_version = 1;
+    }
+    record
+}
+
+/// Waits until an erasure queues for the fence that the test holds: it has
+/// passed every check it makes without the fence.
+async fn erasure_waits_for_the_fence(node: &Node) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while node.erase_lock.try_read().is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the erasure never reached its fence");
+}
+
+fn erase(
+    node: &Arc<Node>,
+) -> tokio::task::JoinHandle<Result<crate::ErasureDone, kronik_core::error::ApiError>> {
+    let node = node.clone();
+    tokio::spawn(async move {
+        let authority = node.local_operator_authority().unwrap();
+        node.erase_subject("user:1", audit(), false, authority)
+            .await
+    })
+}
+
+fn not_erased(node: &Node) {
+    assert_eq!(node.fatal(), None);
+    assert!(
+        node.sealer().erasures().unwrap().is_empty(),
+        "the keys went before the erasure was refused"
+    );
+    assert!(node.store().db().erasures().unwrap().is_empty());
+    assert_eq!(fk_subjects(node, "account"), ["user:1".to_string()]);
+}
+
+/// Starts the node of `dir` again and checks that it serves.
+fn restarts(dir: &std::path::Path, check: impl FnOnce(&Node)) {
+    fk_runtime().block_on(async {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let node = crate::start_local(env, dir, NodeConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(node.fatal(), None);
+        check(&node);
+    });
+}
+
+const NO_TRIGGER: &str = "CREATE INDEX line_account ON line(account_id)";
+
+/// Issue #1120, the window of ADR 0159: a turn commits a row of user:2 that
+/// references a row of user:1 after the erasure's first check and before its
+/// fence. The check is made again behind the fence, where no record can be
+/// appended: the erasure is refused, with the keys and the rows in place.
+/// Before, the `Erasure` record was appended, its apply failed, and every
+/// start failed on it.
+#[test]
+fn a_reference_committed_after_the_check_blocks_the_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    fk_runtime().block_on(async {
+        let node = line_node(dir.path(), "notes", NO_TRIGGER, false).await;
+        let fence = node.erase_lock.clone().read_owned().await;
+        let erasing = erase(&node);
+        erasure_waits_for_the_fence(&node).await;
+        let line = "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:2')";
+        let record = host_turn(&node, "fk-line", false, &[line]);
+        node.commit(record).await.unwrap();
+        drop(fence);
+        let err = erasing.await.unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErasureBlocked, "{err}");
+        assert!(err.message.contains("line references account"), "{err}");
+        not_erased(&node);
+        // The operator's way out: delete the row, erase again.
+        let record = host_turn(&node, "fk-unline", false, &["DELETE FROM line"]);
+        node.commit(record).await.unwrap();
+        erase(&node).await.unwrap().unwrap();
+        assert!(fk_subjects(&node, "account").is_empty());
+    });
+    restarts(dir.path(), |node| {
+        assert!(fk_subjects(node, "account").is_empty());
+    });
+}
+
+/// Issue #1120: a turn has ended its SQL, with a new row of user:2 that
+/// references one of user:1's, committed or its own, and seals its record
+/// after the erasure. The reference is in no database yet, so the erasure
+/// goes on; the turn cannot commit, and fails with SUBJECT_ERASED. Before,
+/// its record was appended, its apply failed, and every start failed on it.
+#[test]
+fn a_turn_that_references_an_erased_row_fails() {
+    for account in [
+        "",
+        "INSERT INTO account(id, _subject) VALUES (2, 'user:1');",
+    ] {
+        let parent = if account.is_empty() { 1 } else { 2 };
+        let trigger = format!(
+            "CREATE TRIGGER line_of_note AFTER INSERT ON notes BEGIN {account} \
+             INSERT INTO line(id, account_id, _subject) VALUES (NEW.id, {parent}, 'user:2'); END"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fk_runtime().block_on(async {
+            let node = line_node(dir.path(), "notes", &trigger, false).await;
+            let fence = node.erase_lock.clone().read_owned().await;
+            let erasing = erase(&node);
+            erasure_waits_for_the_fence(&node).await;
+            // The turn's record waits behind the erasure for the fence.
+            let before = sql_changes_at_rest(&node).unwrap();
+            let turn = {
+                let node = node.clone();
+                tokio::spawn(async move { note(&node, "add", "second").await })
+            };
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while sql_changes_at_rest(&node).is_none_or(|n| n == before) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the turn never ended its SQL");
+            drop(fence);
+            erasing.await.unwrap().unwrap();
+            let turn = turn.await.unwrap().unwrap();
+            assert_eq!(turn.outcome.error_code, "SUBJECT_ERASED", "{turn:?}");
+            assert_eq!(node.fatal(), None);
+            assert!(fk_subjects(&node, "account").is_empty());
+            assert!(fk_subjects(&node, "line").is_empty());
+            assert_eq!(fk_subjects(&node, "notes"), ["user:2".to_string()]);
+        });
+        restarts(dir.path(), |node| {
+            assert!(fk_subjects(node, "account").is_empty());
+            assert!(fk_subjects(node, "line").is_empty());
+        });
+    }
+}
+
+/// How many rows the connection of `notes/n` has changed; `None` while a
+/// turn has its savepoint open.
+fn sql_changes_at_rest(node: &Node) -> Option<i64> {
+    let db = node.store().sql.get("notes/n").unwrap();
+    let actor = db.lock().unwrap();
+    actor.set_host();
+    let n = actor
+        .conn
+        .query_row("SELECT total_changes()", [], |r| r.get(0))
+        .unwrap();
+    actor.conn.is_autocommit().then_some(n)
+}
+
+/// Issue #1120: a turn that runs has deleted, in its savepoint, the row of
+/// user:2 that references user:1's. Its deletion is not committed, so the
+/// row is still there when the turn's end rolls the savepoint back, and the
+/// erasure's deletes would fail on it. Before, the erasure was recorded, the
+/// rows stayed, and every start failed on the record.
+#[test]
+fn a_reference_an_open_turn_deletes_still_blocks_the_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    let trigger = "CREATE TRIGGER unline AFTER INSERT ON notes BEGIN DELETE FROM line; END";
+    fk_runtime().block_on(async {
+        let node = line_node(dir.path(), "notes-sql-call", trigger, true).await;
+        let line = "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:2')";
+        let record = host_turn(&node, "fk-line", false, &[line]);
+        node.commit(record).await.unwrap();
+        // The turn's savepoint stays open after its call was answered.
+        let before = node.applied_lsn();
+        let parked = {
+            let node = node.clone();
+            tokio::spawn(async move { note(&node, "add-call", "second").await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while node.applied_lsn() <= before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let err = erase(&node).await.unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErasureBlocked, "{err}");
+        not_erased(&node);
+        parked.abort();
+    });
+    restarts(dir.path(), |node| {
+        assert_eq!(fk_subjects(node, "account"), ["user:1".to_string()]);
     });
 }
