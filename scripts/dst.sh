@@ -9,12 +9,12 @@
 #   JOBS    processes, default the number of CPUs
 #   harness options such as `--scenario webhook` or `--twice`; the secret
 #   workloads (M23) are `--scenario allocator` and `--scenario secret-outage`,
-#   the blob workload (M25, M26) `--scenario blobs`, whose mutations
-#   (`--mutation blob-skip-ensure-durable`, `blob-sweep-ignores-leases`,
-#   `blob-sweep-ignores-touches`) must make some seed fail;
+#   the blob workload (M25, M26) `--scenario blobs`;
 #   KRONIK_DST_RELAY=<component> runs the webhook workload with another
-#   relay, as in the harness. For the long run, call the harness directly:
+#   relay, as in the harness. For the long run and for the mutation suite,
+#   call the harness directly:
 #   cargo test --release -p kronik-sim --test dst -- --long 1000000
+#   cargo test --release -p kronik-sim --test dst -- --mutants --seeds 0..100
 #
 # Builds the harness in release first, prints every shard's summary and the
 # total, and exits non-zero if any seed failed; each failure prints the

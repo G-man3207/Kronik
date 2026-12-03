@@ -308,17 +308,12 @@ jobs:
       # full-store windows and targeted crashes.
       - name: DST, blob workload
         run: TMPDIR="$RUNNER_TEMP" scripts/dst.sh 0..10000 "$(nproc)" --scenario blobs --twice
-      # Each deliberate bug in the blob store must make some seed fail: a
-      # mutation the workload no longer catches is a workload that lost its
-      # teeth.
-      - name: DST, blob mutations are caught
-        run: |
-          for mutation in blob-skip-ensure-durable blob-sweep-ignores-leases blob-erasure-keeps-files blob-sweep-ignores-timers blob-sweep-ignores-erasures; do
-            if TMPDIR="$RUNNER_TEMP" scripts/dst.sh 0..1000 "$(nproc)" --scenario blobs --mutation "$mutation"; then
-              echo "::error::no seed failed with the blob mutation $mutation"
-              exit 1
-            fi
-          done
+      # The mutation suite (ADR 0004 §7): each deliberate bug in the log, the
+      # scheduler and the blob store must make the check that is there for it
+      # fail for some seed. A bug that no check catches any more is a workload
+      # that lost its teeth.
+      - name: DST, every deliberate bug is caught
+        run: cargo test --locked --release -p kronik-sim --test dst -- --mutants --seeds 0..1000
       - name: Keep the shards' output
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
