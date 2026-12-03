@@ -1,7 +1,8 @@
 //! M7 acceptance with a real `kronik serve`, real runsc and the
-//! `foreign-echo` image (docs/design/m7-foreign.md §14), and M21's hostile
-//! actor, bounded for CI, with the `foreign-probe` image. Needs root, runsc
-//! and `scripts/build-foreign-examples.sh` (`--only foreign-probe` for the
+//! `foreign-echo` image (docs/design/m7-foreign.md §14), the starts of a
+//! sandbox with a linked secret (ADR 0091, M23), and M21's hostile actor,
+//! bounded for CI, with the `foreign-probe` image. Needs root, runsc and
+//! `scripts/build-foreign-examples.sh` (`--only foreign-probe` for the
 //! probe); without them the tests say why and pass, unless
 //! `KRONIK_FOREIGN_TESTS=require` (`scripts/ci.sh foreign`), which turns that
 //! into a failure. The trusted actor also needs runc at `/usr/bin/runc`;
@@ -10,11 +11,14 @@
 // Test harness code: unwraps, std threads and std time are fine here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
+#[path = "support/bao.rs"]
+mod bao;
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -22,6 +26,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+
+use bao::{BAO_TOKEN, Bao, Mode};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const RUNSC: &str = "/usr/local/bin/runsc";
@@ -79,11 +85,16 @@ impl Daemon {
     }
 
     fn start_with(dir: &Path, extra: &[&str]) -> Daemon {
+        Daemon::start_config(dir, extra, "")
+    }
+
+    /// [`Daemon::start_with`] with `tables` appended to the configuration.
+    fn start_config(dir: &Path, extra: &[&str], tables: &str) -> Daemon {
         let config = dir.join("kronik.toml");
         std::fs::write(
             &config,
             format!(
-                "[server]\ndata_dir = {:?}\n\n[foreign]\nrun_dir = {:?}\n",
+                "[server]\ndata_dir = {:?}\n\n[foreign]\nrun_dir = {:?}\n\n{tables}",
                 dir.join("data"),
                 dir.join("run")
             ),
@@ -202,6 +213,12 @@ impl Daemon {
 
     /// What `/metrics` shows of `kronik_foreign_*`: each series with its value.
     fn foreign_metrics(&self) -> BTreeMap<String, f64> {
+        self.metrics("kronik_foreign_")
+    }
+
+    /// Each series of `/metrics` whose name starts with `prefix`, with its
+    /// value.
+    fn metrics(&self, prefix: &str) -> BTreeMap<String, f64> {
         let mut stream = TcpStream::connect(&self.admin).unwrap();
         stream
             .write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -211,7 +228,7 @@ impl Daemon {
         assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
         answer
             .lines()
-            .filter(|line| line.starts_with("kronik_foreign_"))
+            .filter(|line| line.starts_with(prefix))
             .map(|line| {
                 let (series, value) = line.rsplit_once(' ').unwrap();
                 (series.to_owned(), value.parse().unwrap())
@@ -674,6 +691,308 @@ fn foreign_actors_end_to_end() {
     assert!(leaks.is_empty(), "the secret is in {leaks:?}");
     let serve_log = std::fs::read_to_string(dir.join("serve.log")).unwrap();
     assert!(!serve_log.contains(SECRET));
+}
+
+/// The values behind `secret/payments#stripe`, by KV version.
+const LINKED: [&str; 3] = [
+    "linked-one-5f3a9c21e7b04d68",
+    "linked-two-91d0c4a7236be5f0",
+    "linked-three-2b6e08d94fa17c35",
+];
+/// The value of the same name in the built-in store, which no start may use:
+/// the name is linked.
+const BUILT_IN: &str = "built-in-d18a6f03c29e754b";
+
+const ECHO_RUNNING: &str = "foreign actor running foreign=\"echo\"";
+const ECHO_FAILED: &str = "foreign actor failed to start foreign=\"echo\" error=";
+
+/// A daemon with a fake OpenBao, and the foreign actor `echo` in a sandbox
+/// whose variable `STRIPE` is the linked name `stripe` (ADR 0091).
+///
+/// Its starts are followed in the daemon's log: `GET /v1/foreign` is a read
+/// that scrubs, so it answers 503 while the backend is down.
+struct LinkedEcho {
+    // Dropped in this order: the daemon before its sandboxes and its files.
+    d: Daemon,
+    files: Cleanup,
+    bao: Bao,
+}
+
+impl LinkedEcho {
+    /// `echo` runs with version 1. The daemon's `refresh` is an hour: it uses
+    /// a value that long without a request, so the backend sees only the
+    /// requests that the test causes.
+    fn start() -> LinkedEcho {
+        let files = Cleanup(
+            tempfile::Builder::new()
+                .prefix("kronik-m23-")
+                .tempdir_in("/var/tmp")
+                .unwrap()
+                .keep(),
+        );
+        let bao = Bao::start();
+        assert_eq!(bao.put("payments", "stripe", LINKED[0]), 1);
+        let d = LinkedEcho::daemon(&files.0, &bao, ["1h", "24h", "30s"]);
+        let wasm = base64::engine::general_purpose::STANDARD
+            .encode(std::fs::read(Path::new(ROOT).join("tests/guests/counter.wasm")).unwrap());
+        for (method, path, mut body) in [
+            ("POST", "/v1/deployments", json!({"wasm_base64": wasm})),
+            ("PUT", "/v1/secrets/stripe", json!({"text": BUILT_IN})),
+            (
+                "PUT",
+                "/v1/secrets/stripe/link",
+                json!({"backend": "bao", "ref": "secret/payments#stripe"}),
+            ),
+            (
+                "POST",
+                "/v1/grants",
+                json!({"kind": "counter", "capability": "foreign:echo"}),
+            ),
+        ] {
+            body["reason"] = json!("m23 test");
+            d.ok(method, path, body);
+        }
+        let echo = LinkedEcho { d, files, bao };
+        echo.add();
+        echo.runs_with(1);
+        echo
+    }
+
+    fn daemon(dir: &Path, bao: &Bao, [refresh, max_stale, timeout]: [&str; 3]) -> Daemon {
+        let token = dir.join("bao.token");
+        std::fs::write(&token, BAO_TOKEN).unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tables = format!(
+            "[secrets]\nrefresh = {refresh:?}\nmax_stale = {max_stale:?}\n\
+             fetch_timeout = {timeout:?}\n\n{}",
+            bao.config(&token)
+        );
+        Daemon::start_config(dir, &[], &tables)
+    }
+
+    /// The daemon starts again with nothing cached. From now on it asks for a
+    /// value again after 2 s, and uses one for 15 s of an outage.
+    fn restart_daemon(&mut self) {
+        self.d.term();
+        self.d = LinkedEcho::daemon(&self.files.0, &self.bao, ["2s", "15s", "2s"]);
+    }
+
+    fn add(&self) {
+        let image = format!("oci-layout:{}", layout().canonicalize().unwrap().display());
+        let v = self.d.ok(
+            "POST",
+            "/v1/foreign",
+            json!({"name": "echo", "image": image, "port": 8080, "memory_bytes": 268435456u64,
+                   "secrets": ["STRIPE=stripe"], "reason": "m23 test"}),
+        );
+        assert_eq!(v["foreign"]["status"]["state"], "running", "{v}");
+    }
+
+    /// Writes version `n` to the backend, which serves it from now on.
+    fn rotate(&self, n: usize) {
+        assert_eq!(self.bao.put("payments", "stripe", LINKED[n - 1]), n);
+    }
+
+    /// `kronik secret refresh`: the node observes the backend's current version.
+    fn refresh(&self) {
+        self.d.ok(
+            "POST",
+            "/v1/secrets/stripe/refresh",
+            json!({"reason": "m23 test"}),
+        );
+    }
+
+    /// The program in the sandbox has version `n`.
+    fn runs_with(&self, n: usize) {
+        let r = self.d.fetch("GET foreign://echo/env?name=STRIPE");
+        assert!(r.starts_with("200 "), "{r}: {}", self.d.serve_log());
+        let env: Value = serde_json::from_str(&r[4..]).unwrap();
+        assert_eq!(
+            env["sha256"],
+            sha256_hex(LINKED[n - 1].as_bytes()),
+            "the sandbox does not have version {n}: {r}"
+        );
+    }
+
+    /// The program exits, and the supervisor starts the sandbox again; until
+    /// the log has one more `line` of that start.
+    fn exit_until(&self, line: &str) {
+        let before = self.logged(line);
+        let r = self.d.fetch("POST foreign://echo/exit?code=3");
+        assert!(r.starts_with("200 "), "{r}");
+        self.wait_for(line, before);
+    }
+
+    /// Waits until the log has more than `before` lines with `line`.
+    fn wait_for(&self, line: &str, before: usize) {
+        self.d.wait_until(line, |_| self.logged(line) > before);
+    }
+
+    fn logged(&self, line: &str) -> usize {
+        self.d.serve_log().matches(line).count()
+    }
+
+    fn sandboxes(&self) -> Vec<String> {
+        containers(RUNSC, &self.files.0.join("run/runsc"), "-quiet")
+    }
+
+    /// The value of a `kronik_secret_*` series, 0 without it.
+    fn metric(&self, series: &str) -> f64 {
+        let metrics = self.d.metrics("kronik_secret_");
+        metrics.get(series).copied().unwrap_or_default()
+    }
+
+    /// Stops the daemon: no value is in a file of its data or in its log.
+    fn no_value_left_the_sandbox(mut self) {
+        self.d.term();
+        let log = self.d.serve_log();
+        for value in LINKED.iter().chain([&BUILT_IN]) {
+            let leaks = files_containing(&self.files.0.join("data"), value.as_bytes());
+            assert!(leaks.is_empty(), "{value} is in {leaks:?}");
+            assert!(!log.contains(value), "{value} is in the log");
+        }
+    }
+}
+
+/// ADR 0091: a foreign actor's start gets a linked name from the cache that
+/// effects use. A rotation does not restart the sandbox that runs; its next
+/// start, by the supervisor or by `foreign add`, has the new version.
+#[test]
+fn a_sandbox_starts_with_the_cached_version_of_a_linked_secret() {
+    if !should_run() {
+        return;
+    }
+    let echo = LinkedEcho::start();
+    assert!(echo.metric(r#"kronik_secret_fetch_total{backend="bao",result="ok"}"#) > 0.0);
+
+    // The rebuilds of the inventory that the link and the add started end.
+    let mut seen = 0;
+    while echo.bao.requests() != seen {
+        seen = echo.bao.requests();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // A start within `refresh` asks the backend nothing: it has the cached
+    // version, although the backend already serves another.
+    echo.rotate(2);
+    echo.exit_until(ECHO_RUNNING);
+    echo.runs_with(1);
+    assert_eq!(echo.bao.requests(), seen, "the start asked the backend");
+
+    // The node observes the rotation: the same sandbox runs on.
+    let run = || {
+        let status = echo.d.foreign("echo")["status"].clone();
+        let out = Command::new(RUNSC)
+            .arg("--root")
+            .arg(echo.files.0.join("run/runsc"))
+            .args(["state", &kronik_foreign::container_id("echo")])
+            .output()
+            .unwrap();
+        let state: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (
+            status["starts"].as_u64().unwrap(),
+            status["since_ms"].as_u64().unwrap(),
+            state["pid"].as_u64().unwrap(),
+        )
+    };
+    let before = run();
+    echo.refresh();
+    let versions = echo.d.ok("GET", "/v1/secrets/stripe/history", Value::Null);
+    assert_eq!(
+        versions["versions"].as_array().unwrap().last().unwrap()["source_version"],
+        "2",
+        "{versions}"
+    );
+    // Time for a restart that nothing should cause.
+    std::thread::sleep(Duration::from_secs(2));
+    echo.runs_with(1);
+    assert_eq!(run(), before, "the rotation restarted the sandbox");
+
+    // A supervised start, then an explicit one.
+    echo.exit_until(ECHO_RUNNING);
+    echo.runs_with(2);
+    assert_eq!(run().0, before.0 + 1);
+    echo.rotate(3);
+    echo.refresh();
+    echo.runs_with(2);
+    echo.d
+        .ok("DELETE", "/v1/foreign/echo", json!({"reason": "m23 test"}));
+    echo.add();
+    echo.runs_with(3);
+
+    echo.no_value_left_the_sandbox();
+}
+
+/// ADR 0091: an outage of the backend leaves a start the cached value until
+/// `max_stale`. Without one (older than that, nothing cached yet, or a current
+/// version that the backend no longer has) the start fails, with no sandbox and no
+/// other value, and the supervisor's next start has the then-current version.
+#[test]
+fn a_sandbox_does_not_start_without_an_authorized_value_of_its_linked_secret() {
+    if !should_run() {
+        return;
+    }
+    let unavailable = format!("{ECHO_FAILED}SECRET_UNAVAILABLE: secret stripe: ");
+    let not_found = format!("{ECHO_FAILED}SECRET_NOT_FOUND: stripe");
+    let mut echo = LinkedEcho::start();
+    echo.restart_daemon();
+    echo.runs_with(1);
+
+    // Past `refresh`, before `max_stale`: the outage does not stop a start.
+    echo.bao.set_mode(Mode::Unavailable);
+    let down = Instant::now();
+    std::thread::sleep(Duration::from_secs(3));
+    echo.exit_until(ECHO_RUNNING);
+    echo.runs_with(1);
+    assert_eq!(echo.metric(r#"kronik_secret_stale{name="stripe"}"#), 1.0);
+
+    // Past `max_stale` it does, and who calls the actor is told why.
+    std::thread::sleep(Duration::from_secs(16).saturating_sub(down.elapsed()));
+    echo.exit_until(&unavailable);
+    assert!(echo.sandboxes().is_empty());
+    let r = echo.d.fetch("GET foreign://echo/healthz");
+    assert!(
+        r.contains("FOREIGN_UNAVAILABLE: echo") && r.contains("SECRET_UNAVAILABLE: secret stripe"),
+        "{r}"
+    );
+    let (status, v) = echo.d.api("GET", "/v1/foreign/echo", Value::Null);
+    assert_eq!(
+        (status, v["error"]["code"].as_str()),
+        (503, Some("SECRET_UNAVAILABLE")),
+        "{v}"
+    );
+    let starts = echo.logged(ECHO_RUNNING);
+    echo.rotate(2);
+    echo.bao.set_mode(Mode::Up);
+    echo.wait_for(ECHO_RUNNING, starts);
+    echo.runs_with(2);
+
+    // A daemon that starts during an outage has the copies that it scrubs
+    // with (ADR 0142), and they are no value for a start. The fifth one comes
+    // after 7.5 s, when no failure that was cached at the first answers it.
+    let (starts, failures) = (echo.logged(ECHO_RUNNING), echo.logged(&unavailable));
+    echo.bao.set_mode(Mode::Unavailable);
+    echo.restart_daemon();
+    echo.wait_for(&unavailable, failures + 4);
+    assert!(echo.sandboxes().is_empty());
+    assert_eq!(echo.logged(ECHO_RUNNING), starts);
+    echo.bao.set_mode(Mode::Up);
+    echo.wait_for(ECHO_RUNNING, starts);
+    echo.runs_with(2);
+
+    // The end of a current version in the backend, unlike an outage, ends its
+    // use when the node next asks for it, long before `max_stale`.
+    echo.bao.destroy("payments", 2);
+    let gone = r#"kronik_secret_fetch_total{backend="bao",result="not_found"}"#;
+    echo.d
+        .wait_until("version 2 is gone", |_| echo.metric(gone) > 0.0);
+    echo.exit_until(&not_found);
+    assert!(echo.sandboxes().is_empty());
+    let starts = echo.logged(ECHO_RUNNING);
+    echo.rotate(3);
+    echo.wait_for(ECHO_RUNNING, starts);
+    echo.runs_with(3);
+
+    echo.no_value_left_the_sandbox();
 }
 
 fn tool(name: &str) -> bool {

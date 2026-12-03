@@ -16,15 +16,13 @@
 //!   and leaves no open `TurnBegin` for the next start to run, and a fork
 //!   replays the recorded error without asking the backend.
 //!
-//! The backend is a local HTTP server that speaks the KV v2 shape of the
-//! OpenBao client (`lookup-self`, `data/<path>?version=N`, `metadata/<path>`).
+//! The backend is `support/bao.rs`.
 
 // Test harness code: unwraps, std threads and std time are fine here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,8 +39,11 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::transport::{StreamableHttpClientTransport, UnixSocketHttpClient};
 use serde_json::{Value, json};
 
+#[path = "support/bao.rs"]
+mod bao;
 mod common;
 
+use bao::{BAO_TOKEN, Bao, Mode, Req, Resp, serve};
 use common::{Daemon, Out, log_records};
 
 const KRONIK: &str = env!("CARGO_BIN_EXE_kronik");
@@ -51,280 +52,10 @@ const GUESTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests");
 /// The master key of every node of these tests (64 hex characters): a `file`
 /// node with the same key computes the same version hashes.
 const MASTER_KEY: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
-/// The token the fake backend accepts.
-const BAO_TOKEN: &str = "bao-token-for-the-tests";
 
 /// The values behind `secret/payments#stripe`, by KV version.
 const VALUE_1: &str = "needle-one-5f3a9c21e7b04d68";
 const VALUE_2: &str = "needle-two-91d0c4a7236be5f0";
-
-// ------------------------------------------------------------- small servers
-
-#[derive(Debug, Clone)]
-struct Req {
-    method: String,
-    /// The path and the query.
-    target: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
-}
-
-struct Resp {
-    status: u16,
-    body: Vec<u8>,
-}
-
-impl Resp {
-    fn json(status: u16, body: &Value) -> Resp {
-        Resp {
-            status,
-            body: serde_json::to_vec(body).unwrap(),
-        }
-    }
-}
-
-type Handler = Arc<dyn Fn(&Req) -> Resp + Send + Sync>;
-
-/// Serves `handler` on a free loopback port, one request per connection, on
-/// threads that live until the test process exits. Returns the address.
-fn serve(handler: Handler) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let handler = handler.clone();
-            std::thread::spawn(move || connection(stream, &*handler));
-        }
-    });
-    addr
-}
-
-fn connection(stream: TcpStream, handler: &(dyn Fn(&Req) -> Resp + Send + Sync)) {
-    let mut writer = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-        return;
-    }
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let target = parts.next().unwrap_or("").to_owned();
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header).unwrap_or(0) == 0 {
-            return;
-        }
-        let header = header.trim_end();
-        if header.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = header.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
-        }
-    }
-    let length: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let mut body = vec![0; length];
-    if reader.read_exact(&mut body).is_err() {
-        return;
-    }
-    let response = handler(&Req {
-        method,
-        target,
-        headers,
-        body,
-    });
-    let reason = match response.status {
-        200 => "OK",
-        403 => "Forbidden",
-        404 => "Not Found",
-        _ => "Service Unavailable",
-    };
-    let head = format!(
-        "HTTP/1.1 {} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-        response.status,
-        response.body.len()
-    );
-    let _ = writer.write_all(head.as_bytes());
-    let _ = writer.write_all(&response.body);
-}
-
-// -------------------------------------------------------------- fake OpenBao
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
-    /// Answers.
-    Up,
-    /// Answers 503 to everything.
-    Unavailable,
-    /// Answers 403 to everything, as a backend does for credentials it refuses.
-    Forbidden,
-    /// Holds every request until the mode changes.
-    Hang,
-}
-
-struct Version {
-    fields: BTreeMap<String, String>,
-    destroyed: bool,
-}
-
-struct BaoState {
-    mode: Mode,
-    /// The versions of each path of the `secret` mount, oldest first.
-    kv: BTreeMap<String, Vec<Version>>,
-    /// Every request, as `METHOD target`.
-    seen: Vec<String>,
-}
-
-/// A local server with the wire shape of OpenBao's KV v2 engine at the mount
-/// `secret`, with token authentication.
-struct Bao {
-    addr: String,
-    state: Arc<(Mutex<BaoState>, Condvar)>,
-}
-
-impl Bao {
-    fn start() -> Bao {
-        let state = Arc::new((
-            Mutex::new(BaoState {
-                mode: Mode::Up,
-                kv: BTreeMap::new(),
-                seen: Vec::new(),
-            }),
-            Condvar::new(),
-        ));
-        let shared = state.clone();
-        let addr = serve(Arc::new(move |request: &Req| Bao::answer(&shared, request)));
-        Bao { addr, state }
-    }
-
-    fn answer(state: &(Mutex<BaoState>, Condvar), request: &Req) -> Resp {
-        let (mutex, changed) = state;
-        let mut g = mutex.lock().unwrap();
-        g.seen
-            .push(format!("{} {}", request.method, request.target));
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while g.mode == Mode::Hang {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            g = changed.wait_timeout(g, left).unwrap().0;
-        }
-        if g.mode == Mode::Unavailable {
-            return Resp::json(503, &json!({"errors": ["Vault is sealed"]}));
-        }
-        if g.mode == Mode::Forbidden {
-            return Resp::json(403, &json!({"errors": ["permission denied"]}));
-        }
-        if request.headers.get("x-vault-token").map(String::as_str) != Some(BAO_TOKEN) {
-            return Resp::json(403, &json!({"errors": ["permission denied"]}));
-        }
-        let (path, query) = request
-            .target
-            .split_once('?')
-            .unwrap_or((request.target.as_str(), ""));
-        if path == "/v1/auth/token/lookup-self" {
-            return Resp::json(200, &json!({"data": {"ttl": 0, "renewable": false}}));
-        }
-        if let Some(secret) = path.strip_prefix("/v1/secret/metadata/") {
-            let Some(versions) = g.kv.get(secret) else {
-                return Resp::json(404, &json!({"errors": []}));
-            };
-            let listed: serde_json::Map<String, Value> = versions
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    (
-                        (i + 1).to_string(),
-                        json!({"destroyed": v.destroyed, "deletion_time": ""}),
-                    )
-                })
-                .collect();
-            return Resp::json(
-                200,
-                &json!({"data": {
-                    "current_version": versions.len(),
-                    "oldest_version": 1,
-                    "versions": listed
-                }}),
-            );
-        }
-        if let Some(secret) = path.strip_prefix("/v1/secret/data/") {
-            let Some(versions) = g.kv.get(secret) else {
-                return Resp::json(404, &json!({"errors": []}));
-            };
-            let wanted: usize = query
-                .strip_prefix("version=")
-                .map_or(versions.len(), |v| v.parse().unwrap_or(0));
-            let Some(version) = wanted.checked_sub(1).and_then(|i| versions.get(i)) else {
-                return Resp::json(404, &json!({"errors": []}));
-            };
-            if version.destroyed {
-                return Resp::json(
-                    404,
-                    &json!({"data": {"data": null, "metadata": {
-                        "version": wanted, "destroyed": true, "deletion_time": ""
-                    }}}),
-                );
-            }
-            return Resp::json(
-                200,
-                &json!({"data": {"data": version.fields, "metadata": {
-                    "version": wanted, "destroyed": false, "deletion_time": ""
-                }}}),
-            );
-        }
-        Resp::json(404, &json!({"errors": []}))
-    }
-
-    /// Writes a new KV version of `secret/<path>` holding `field`; returns
-    /// its number.
-    fn put(&self, path: &str, field: &str, value: &str) -> usize {
-        let mut g = self.state.0.lock().unwrap();
-        let versions = g.kv.entry(path.to_owned()).or_default();
-        versions.push(Version {
-            fields: BTreeMap::from([(field.to_owned(), value.to_owned())]),
-            destroyed: false,
-        });
-        versions.len()
-    }
-
-    /// `vault kv destroy -versions=N`: the value is gone for good.
-    fn destroy(&self, path: &str, version: usize) {
-        let mut g = self.state.0.lock().unwrap();
-        let v = &mut g.kv.get_mut(path).unwrap()[version - 1];
-        v.destroyed = true;
-        v.fields.clear();
-    }
-
-    fn set_mode(&self, mode: Mode) {
-        self.state.0.lock().unwrap().mode = mode;
-        self.state.1.notify_all();
-    }
-
-    /// How many requests so far had a target that contains `part`.
-    fn count(&self, part: &str) -> usize {
-        let g = self.state.0.lock().unwrap();
-        g.seen.iter().filter(|s| s.contains(part)).count()
-    }
-
-    fn requests(&self) -> usize {
-        self.state.0.lock().unwrap().seen.len()
-    }
-
-    /// The `[secrets.backends.bao]` table the daemon is given.
-    fn config(&self, token_file: &Path) -> String {
-        format!(
-            "[secrets.backends.bao]\ntype = \"openbao\"\naddress = \"http://{}\"\n\
-             allowed_refs = [\"secret/\"]\nauth = \"token\"\ntoken_file = {:?}\n",
-            self.addr, token_file
-        )
-    }
-}
 
 // ------------------------------------------------------- the target of fetches
 
@@ -2292,8 +2023,7 @@ fn a_fork_computes_a_linked_name_with_the_value_held_for_its_link_and_never_fetc
 /// With the backend down and nothing cached, a linked name cannot be had:
 /// SECRET_UNAVAILABLE, and no value of the built-in store instead. An unlink
 /// makes the name the built-in store's again. (Starting an actor needs a
-/// sandbox; the tests of `kronik-foreign` and of the node's resolver cover the
-/// start, and the foreign tests of this crate need root and runsc.)
+/// sandbox, so root and runsc: the starts are in `tests/foreign.rs`.)
 #[test]
 fn a_foreign_actor_gets_a_linked_name_through_the_resolver() {
     let bao = Bao::start();

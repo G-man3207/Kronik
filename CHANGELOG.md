@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Foreign actors with a linked secret, in a sandbox (#1106, ADR 0091).** The
+  `foreign` step starts a gVisor sandbox whose variable is linked to an
+  external secret and checks what ADR 0091 decides: the start uses the cache, a
+  rotation waits for the next start, and past `max_stale` a start fails. `kronik
+  explain SECRET_UNAVAILABLE` no longer says that `kronik foreign list` shows
+  such a failure during an outage: the daemon's log and the caller's error do.
 - **Metrics of foreign actors (#1116, ADR 0003).** `/metrics` and the OTLP push
   show what each started foreign actor costs: `kronik_foreign_cpu_seconds`,
   `kronik_foreign_memory_bytes` and `kronik_foreign_pids`, by isolation level

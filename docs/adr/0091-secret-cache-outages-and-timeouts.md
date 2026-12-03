@@ -32,7 +32,7 @@ External values are memory-only and zeroizing. The built-in encrypted store rema
 
 Turn-caused cold current/version/list work starts only after durable `TurnBegin`; background warm/management work is separate. A timeout holds only an actor that needs the value. Turns using no linked secret do not wait for cache refresh or provider recovery.
 
-Foreign actors resolve through the same operational cache at start. Rotation does not restart an already-running foreign actor; its next explicit or supervised start uses the then-current authorized version.
+Foreign actors resolve through the same operational cache at start. Rotation does not restart an already-running foreign actor; its next explicit or supervised start uses the then-current authorized version ([what ran](#amendment-2026-12-03-foreign-starts-in-a-sandbox)).
 
 ### Complete inventory for disclosure boundaries
 
@@ -84,3 +84,36 @@ Forks never fetch. Their configuration/link epoch remains the fork point plus ex
 
 This design does not preclaim tests. Exercise cold/warm/stale/deadline boundaries, typed revocation, pagination/truncation and authority attacks, generation races, failed/reserved publication, cross-restart closure from log/state/snapshots, changed environment values, no-network replay, unrelated-actor progress, foreign starts, and no leaked needles from every affected API/export/marker. See [the M23 design](../design/m23-secret-backends.md); observed results are
   tracked on [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status).
+
+## Amendment (2026-12-03): foreign starts in a sandbox
+
+The rule for foreign actors under "Operational cache" had run only in unit
+tests and in dry runs of `foreign add`. Two tests of
+`crates/kronik/tests/foreign.rs`, which the `foreign` step of `scripts/ci.sh`
+runs, start a gVisor sandbox with a linked name, with the real binary, runsc
+and a stand-in for OpenBao's KV v2. The decision is unchanged. They check
+that:
+
+- a start gets the cached version and asks the backend nothing within
+  `refresh`, also when the backend already serves a later one, and never gets
+  the built-in store's value of the same name;
+- a rotation that the node observed leaves the running sandbox as it was, with
+  the version it started with; a supervised start and `foreign add` after
+  `foreign remove` have the new one;
+- with the backend down, a start past `refresh` uses the cached value, marked
+  stale, and one past `max_stale` fails with `SECRET_UNAVAILABLE` and leaves no
+  sandbox; the supervisor's next start after the outage has the version that is
+  then current;
+- a daemon that starts during the outage starts no sandbox from its scrub-only
+  copies (ADR 0142);
+- a current version that the backend destroyed ends with the node's next
+  request, within `max_stale`: the start fails with `SECRET_NOT_FOUND`.
+
+They showed one thing that the documents had wrong. `kronik foreign list` is a
+read that scrubs, so in an outage it answers 503 once the inventory is older
+than `refresh`, with the defaults long before `max_stale`, and does not show the
+failed start. The daemon's log does, and so does the error of a call to the
+actor.
+
+A microVM or trusted actor's start uses the same resolver and was not run with
+a linked name, and neither was a start against a real cloud.
