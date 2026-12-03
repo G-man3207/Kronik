@@ -1148,6 +1148,183 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
     assert!(found.is_empty(), "after the rebuild: {found:#?}");
 }
 
+/// What the API answers for a blob's bytes, past the window in which the
+/// secret coverage is certified anew (503, ADR 0108).
+fn blob_content(d: &Daemon, hash: &str) -> common::Answer {
+    for _ in 0..600 {
+        let mut s = UnixStream::connect(d.socket()).unwrap();
+        write!(
+            s,
+            "GET /v1/blobs/{hash}/content HTTP/1.1\r\nhost: kronik\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let answer = common::read_answer(s);
+        if answer.status != 503 {
+            return answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the API never answered for {hash}: {}", d.log());
+}
+
+/// What a guest that holds blob `hash` gets for its first 16 bytes: the
+/// actor learns the reference as text, as the erasure took the subject's
+/// state that had it.
+fn guest_read(d: &Daemon, actor: &str, hash: &str, size: usize) -> String {
+    d.send(actor, "remember-text", &format!("{hash} {size}"), None);
+    d.send(actor, "forged-get?len=16", "", None)["reply"]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// M26 criterion 12, in both modes: a subject's upload that an actor
+/// retained, a blob a turn `put` and one only its turn's record references.
+/// Erasing the subject deletes their files and the keys of their identities.
+/// A guest then reads `erased` and the API answers `SUBJECT_ERASED`, before
+/// and after a pass of the collector, and the same once `state.db` has been
+/// rebuilt from the log. Another subject's blob reads throughout.
+#[test]
+fn erasing_a_subject_erases_its_blobs() {
+    const MARK1: &str = "SECRETBLOB-u1-zq81";
+    const MARK2: &str = "SECRETBLOB-u2-zq81";
+    // The media guest's pattern, which repeats every 251 bytes.
+    let written: Vec<u8> = (0..5000u64).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    for mode in ["on", "off"] {
+        let tmp = tempfile::Builder::new()
+            .prefix("kronik-m26-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let dir = tmp.path();
+        let data = dir.join("data");
+        let mut d = Daemon::start(dir);
+        deploy(&d, "media.wasm");
+        d.api(
+            "POST",
+            "/v1/privacy/mode",
+            json!({"mode": mode, "reason": "privacy test"}),
+        );
+        // Uploads above the blob threshold (1 MiB).
+        let upload = |mark: &str, n: usize| (0..n).map(|i| format!("{mark}{i:06}")).collect();
+        let (body1, body2): (String, String) = (upload(MARK1, 50_000), upload(MARK2, 50_000));
+        for (actor, user, body) in [("u1", "user:1", &body1), ("u2", "user:2", &body2)] {
+            let (status, _, text) = gateway(
+                &d,
+                "POST",
+                &format!("/media/{actor}/retain"),
+                &[("x-user-id", user)],
+                body,
+            );
+            assert_eq!((status, text.as_str()), (200, "retained"), "{mode}");
+        }
+        let held = |d: &Daemon, actor: &str| {
+            let path = format!("/v1/actors/media/{actor}/blobs");
+            let v = d.api("GET", &path, Value::Null);
+            v["blobs"][0]["hash"].as_str().unwrap().to_owned()
+        };
+        let put = d.send("media/p1", "put?size=5000", "", Some("user:1"));
+        assert!(put["reply"]["text"].is_string(), "{mode}: {put}");
+        let write = d.send("media/w1", "write?size=4000", "", Some("user:1"));
+        let answered = write["reply"]["blob"]["hash"].as_str().unwrap().to_owned();
+        let (uploaded, put) = (held(&d, "u1"), held(&d, "p1"));
+        let theirs = held(&d, "u2");
+
+        // The blobs of user:1: the hash, the actor that holds it (none: only
+        // a record references it) and the content.
+        let blobs: [(&str, Option<&str>, &[u8]); 3] = [
+            (&uploaded, Some("media/u1"), body1.as_bytes()),
+            (&put, Some("media/p1"), &written),
+            (&answered, None, &written[..4000]),
+        ];
+        let file_of = |hash: &str| {
+            let digest = hash.strip_prefix("b3s:").unwrap();
+            data.join(format!("blobs/objects/{}/b3s-{digest}", &digest[..2]))
+        };
+        for (hash, actor, bytes) in blobs {
+            let answer = blob_content(&d, hash);
+            assert_eq!(answer.status, 200, "{mode}: {hash}");
+            assert!(answer.body == bytes, "{mode}: {hash}");
+            if let Some(actor) = actor {
+                assert_eq!(guest_read(&d, actor, hash, bytes.len()), "read 16");
+            }
+            assert!(file_of(hash).exists(), "{mode}: {hash}");
+        }
+        // In mode `off` the files are plain: the scan finds the content.
+        let plain = |data: &Path| {
+            [MARK1.as_bytes(), &written[..64]]
+                .into_iter()
+                .flat_map(|needle| files_containing(data, needle))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plain(&data).is_empty(), mode == "on", "{mode}");
+        let wrapped = wrapped_keys(&data, "user:1");
+        assert!(!wrapped.is_empty(), "{mode}: user:1 has a key");
+
+        let erased = d.api(
+            "POST",
+            "/v1/privacy/erase",
+            json!({"subject": "user:1", "reason": "privacy test"}),
+        );
+        assert_eq!(erased["blobs"], 3, "{mode}: {erased}");
+
+        let check = |d: &Daemon, when: &str| {
+            for (hash, actor, bytes) in blobs {
+                assert!(!file_of(hash).exists(), "{when}: {hash}");
+                let answer = blob_content(d, hash);
+                let error: Value = serde_json::from_slice(&answer.body).unwrap();
+                assert_eq!(
+                    (answer.status, error["error"]["code"].as_str()),
+                    (410, Some("SUBJECT_ERASED")),
+                    "{when}: the API's read of {hash}: {error}"
+                );
+                let row = d.api("GET", &format!("/v1/blobs/{hash}"), Value::Null);
+                assert_eq!(row["state"], "erased", "{when}: {row}");
+                if let Some(actor) = actor {
+                    assert_eq!(
+                        guest_read(d, actor, hash, bytes.len()),
+                        "erased",
+                        "{when}: the guest's read of {hash}"
+                    );
+                }
+            }
+            assert_eq!(plain(&data), Vec::<std::path::PathBuf>::new(), "{when}");
+            for key in &wrapped {
+                assert!(files_containing(&data, key).is_empty(), "{when}");
+            }
+            // user:2's blob reads, for the API and for its guest.
+            let answer = blob_content(d, &theirs);
+            assert_eq!(answer.status, 200, "{when}");
+            assert!(answer.body == body2.as_bytes(), "{when}");
+            assert_eq!(
+                guest_read(d, "media/u2", &theirs, body2.len()),
+                "read 16",
+                "{when}"
+            );
+        };
+        let pass = |d: &Daemon| {
+            d.api(
+                "POST",
+                "/v1/blobs/gc",
+                json!({"reason": "privacy test", "immediate": true}),
+            )
+        };
+        check(&d, &format!("mode {mode}, after the erasure"));
+        pass(&d);
+        check(&d, &format!("mode {mode}, after the collector's pass"));
+
+        d.term();
+        let branch = data.join("branches/main");
+        for f in ["state.db", "state.db-wal", "state.db-shm"] {
+            let _ = std::fs::remove_file(branch.join(f));
+        }
+        let _ = std::fs::remove_dir_all(data.join("snapshots"));
+        d = Daemon::start(dir);
+        check(&d, &format!("mode {mode}, after the rebuild"));
+        pass(&d);
+        check(&d, &format!("mode {mode}, a pass after the rebuild"));
+    }
+}
+
 /// Four requests of user:1 with a secret in the query; returns the LSN
 /// before them (a fork's `at`).
 fn carol_requests(d: &Daemon) -> u64 {

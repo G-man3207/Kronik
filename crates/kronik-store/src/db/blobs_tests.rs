@@ -622,11 +622,12 @@ fn a_rebase_switch_takes_the_shadows_holds_and_pins() {
     assert_eq!(main.blob(&new.hash).unwrap().unwrap().last_ref_lsn, 5);
 }
 
-/// An erased blob's row stays while a pin or a hold names it, so that the
-/// hold still resolves and a read answers `erased` (M26 §9.3); once nothing
-/// keeps it, the collector's forget step deletes it.
+/// An erased blob's row stays while a pin, a hold or a record at or above
+/// the floor names it, so that the hold still resolves and a read answers
+/// `erased` (M26 §9.3); once nothing keeps it, the collector's forget step
+/// deletes it.
 #[test]
-fn an_erased_row_stays_while_a_pin_or_a_hold_keeps_it() {
+fn an_erased_row_stays_while_a_pin_a_hold_or_a_record_keeps_it() {
     use pb::blob_ref_op::Kind;
     let mut db = db();
     let theirs = pb::BlobRef {
@@ -665,17 +666,19 @@ fn an_erased_row_stays_while_a_pin_or_a_hold_keeps_it() {
             [&theirs.hash],
         )
         .unwrap();
-    let forget = |db: &mut StateDb| {
-        db.forget_blobs(std::slice::from_ref(&theirs.hash), 100)
-            .unwrap()
+    let forget_below = |db: &mut StateDb, floor| {
+        let unrooted = db.unrooted_blobs(floor).unwrap();
+        db.forget_blobs(&unrooted, floor).unwrap()
     };
+    let forget = |db: &mut StateDb| forget_below(db, 100);
     assert_eq!(forget(&mut db), 0);
     assert!(db.held("media", "a", &theirs.hash).unwrap().is_some());
     // The open turn ends: the hold still keeps the row.
     db.apply(&[at(4, record("e1", http(Some(&theirs), ""), None))])
         .unwrap();
     assert_eq!(forget(&mut db), 0);
-    // Released: nothing keeps it.
+    // Released: the records that reference it keep it, the last one the
+    // release itself, until they are below the floor.
     db.apply(&[at(
         5,
         turn(
@@ -688,7 +691,9 @@ fn an_erased_row_stays_while_a_pin_or_a_hold_keeps_it() {
         ),
     )])
     .unwrap();
-    assert_eq!(forget(&mut db), 1);
+    assert_eq!(forget_below(&mut db, 5), 0);
+    assert!(db.blob(&theirs.hash).unwrap().unwrap().erased);
+    assert_eq!(forget_below(&mut db, 6), 1);
     assert!(db.blob(&theirs.hash).unwrap().is_none());
 }
 

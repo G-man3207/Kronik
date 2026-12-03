@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Blobs: an erased subject's blob reads as erased for as long as something
+  names it (#1114, ADR 0118).** `GET
+  /v1/blobs/{hash}/content` (`kronik blobs get`) of an erased subject's blob
+  that only records name answers `SUBJECT_ERASED` until those records leave
+  the retention window. Before, the collector's next pass, which every erasure
+  asks for, made the node forget the blob: the answer was `BLOB_NOT_FOUND`.
 - **Blobs: a download holds a lease, and a replay reports a missing blob
   (#1115, ADR 0120).** `GET /v1/blobs/{hash}/content` (`kronik blobs get`)
   holds a lease on the blob until its stream ends, renewed however slow the

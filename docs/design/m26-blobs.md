@@ -543,8 +543,10 @@ the node deletes every file of an erased row, in main's store and in every
 fork space, under each shard's claim lock, and writes nothing else; it does
 so again at every start, for files a stop in between left. The rows stay
 until the collector forgets them, which it does only once the shipper no
-longer holds their objects. The shipper deletes the remote objects in its
-next round (ADR 0122 §3, step 6).
+longer holds their objects and, as for any row, no hold, pin or record at or
+above the floor names the blob: until then a read answers that it is erased.
+The shipper deletes the remote objects in its next round (ADR 0122 §3,
+step 6).
 
 A turn that runs across the erasure (m8-privacy §6.8) neither reads nor
 writes a blob of the subject from then on: `get` and a `wasi:http` body

@@ -792,12 +792,12 @@ impl StateDb {
         Ok(deleted)
     }
 
-    /// The rows that no root of the index keeps: erased, or neither kept by
-    /// the state nor referenced at or above `floor`.
+    /// The rows that no root of the index keeps: neither kept by the state
+    /// nor referenced at or above `floor`. An erased row is no exception: its
+    /// file is gone, but what names it must still read as erased.
     pub fn unrooted_blobs(&self, floor: Lsn) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT hash FROM blobs WHERE erased = 1 OR (last_ref_lsn < ?1 AND NOT {KEPT_BY_STATE}) \
-             ORDER BY hash"
+            "SELECT hash FROM blobs WHERE last_ref_lsn < ?1 AND NOT {KEPT_BY_STATE} ORDER BY hash"
         ))?;
         let rows = statement.query_map([i(floor)], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -805,16 +805,16 @@ impl StateDb {
 
     /// Deletes the rows of `hashes` that are still unrooted at `floor` (a
     /// record applied meanwhile keeps its row). An erased blob's row stays
-    /// while a hold or a pin keeps it: they still name it, and a read of it
-    /// must answer `erased`, not that the actor does not hold it (M26 §9.3).
-    /// Returns how many it deleted.
+    /// while a hold, a pin or a record keeps it: they still name it, and a
+    /// read of it must answer `erased`, not that the actor does not hold it
+    /// or that the node does not know it (M26 §9.3). Returns how many it
+    /// deleted.
     pub fn forget_blobs(&mut self, hashes: &[String], floor: Lsn) -> Result<u64, StoreError> {
         let tx = self.conn.savepoint()?;
         let mut deleted = 0;
         {
             let mut statement = tx.prepare_cached(&format!(
-                "DELETE FROM blobs WHERE hash = ?1 AND NOT {KEPT_BY_STATE} \
-                 AND (erased = 1 OR last_ref_lsn < ?2)"
+                "DELETE FROM blobs WHERE hash = ?1 AND NOT {KEPT_BY_STATE} AND last_ref_lsn < ?2"
             ))?;
             for hash in hashes {
                 deleted += statement.execute(params![hash, i(floor)])? as u64;
