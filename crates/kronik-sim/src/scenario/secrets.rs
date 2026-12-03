@@ -12,11 +12,16 @@
 //!   numbers are dense, every reservation ends active or failed, every
 //!   `source_version` has exactly one active number, and every HMAC a turn
 //!   recorded was made with the value of the version its `SecretRef` names.
+//!   During half of the rotations an operator sets three built-in secrets at
+//!   once, which wait for the scrub inventory to be rebuilt.
 //! - **secret-outage** (I10, section 9, "Outages"): the backend hangs.
 //!   Turns that need no secret commit at their normal rate, turns whose secret
 //!   is cached use it, turns whose secret is not cached fail with, or handle,
 //!   SECRET_UNAVAILABLE within `[secrets] fetch_timeout`, and no TurnBegin is
 //!   left open. Once the backend answers again, the uncached secret works.
+//!   Three built-in secrets set at once wait for a rebuild of the scrub
+//!   inventory, while the backend hangs and afterwards; afterwards all three
+//!   succeed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -37,6 +42,8 @@ use crate::bao::{self, Mode, SimBao};
 /// The token file the daemon's backend reads, on the simulated disk.
 pub(super) const TOKEN_FILE: &str = "/etc/kronik/credentials/bao.token";
 const BACKEND: &str = "bao";
+/// The built-in secrets that [`World::set_at_once`] sets.
+const BUILT_IN: [&str; 3] = ["one", "two", "three"];
 
 /// One of the secret workloads, with its knobs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,6 +138,14 @@ fn mac(key: &str, payload: &str) -> String {
     ))
 }
 
+/// [`SecretState::sets`] for the run's line.
+fn sets_note(sets: &BTreeMap<(Phase, &'static str), u64>) -> String {
+    sets.iter()
+        .map(|((phase, outcome), n)| format!("{phase:?}-{outcome}x{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The phases of the outage workload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(super) enum Phase {
@@ -176,6 +191,8 @@ pub(super) struct SecretState {
     /// uses: the run does not end meanwhile.
     director_busy: bool,
     refreshes: BTreeMap<String, u64>,
+    /// The outcomes of [`World::set_at_once`], by the phase it began in.
+    sets: BTreeMap<(Phase, &'static str), u64>,
 }
 
 impl World {
@@ -464,6 +481,52 @@ impl World {
         }
     }
 
+    /// Sets the built-in secrets at once, each as a task of the node, which a
+    /// crash ends as it ends a request. Every set retires the certificate of
+    /// the scrub inventory and waits until it is rebuilt, so several wait for
+    /// one outcome of the cycle, and the order in which it wakes them is in
+    /// the trace (#1104).
+    async fn set_at_once(self: &Arc<Self>) {
+        let (node, node_id, phase) = {
+            let st = self.st();
+            (st.node.clone(), st.node_id, st.secrets.phase)
+        };
+        let Some(node) = node else {
+            return;
+        };
+        let mut answers = Vec::new();
+        for name in BUILT_IN {
+            let (world, node) = (self.clone(), node.clone());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            answers.push(rx);
+            self.exec.spawn(
+                node_id,
+                "secret-set",
+                Box::pin(async move {
+                    let outcome = match node.local_operator_authority() {
+                        Ok(authority) => {
+                            match node
+                                .secret_set(name, name.into(), &audit(), false, authority)
+                                .await
+                            {
+                                Ok(_) => "ok",
+                                Err(e) => e.code.as_str(),
+                            }
+                        }
+                        Err(e) => e.code.as_str(),
+                    };
+                    world.event(format!("secret set {name} [{phase:?}] -> {outcome}"));
+                    let _ = tx.send(outcome);
+                }),
+            );
+        }
+        drop(node);
+        for answer in answers {
+            let outcome = answer.await.unwrap_or("crashed");
+            *self.st().secrets.sets.entry((phase, outcome)).or_default() += 1;
+        }
+    }
+
     /// Drives the backend: rotations and explicit refreshes (allocator), or
     /// the phases of the outage.
     pub(super) async fn secret_director(self: Arc<Self>) {
@@ -499,7 +562,13 @@ impl World {
                         // it: 100 ms is more than such a fetch takes here.
                         if let Some(SecretWorkload::Allocator { refresh, .. }) = self.workload() {
                             let wait = refresh + Duration::from_millis(100);
-                            self.sleep(wait).await;
+                            // Meanwhile an operator's sets wait for a rebuild
+                            // that observes the new version too.
+                            if self.faults.chance(0.5) {
+                                tokio::join!(self.sleep(wait), self.set_at_once());
+                            } else {
+                                self.sleep(wait).await;
+                            }
                             let n = self.st().secrets.rotations;
                             let (first, second) = (format!("d{n}-a"), format!("d{n}-b"));
                             let (a, b) = tokio::join!(
@@ -583,12 +652,16 @@ impl World {
                 self.sleep(baseline).await;
                 bao.set_mode(Mode::Hang);
                 self.set_secret_phase(Phase::Outage);
-                self.sleep(outage).await;
+                // The certificate from before the outage serves its first
+                // half; the sets retire it for the second.
+                self.sleep(outage / 2).await;
+                tokio::join!(self.sleep(outage / 2), self.set_at_once());
                 bao.set_mode(Mode::Up);
                 bao.hang_after(&path("cold"), u64::MAX);
                 self.set_secret_phase(Phase::Recovered);
                 // The last client request waits 6 s, then is answered.
                 self.sleep(Duration::from_secs(8)).await;
+                self.set_at_once().await;
                 self.set_secret_phase(Phase::Done);
             }
             None => {}
@@ -813,12 +886,13 @@ impl World {
             .map(|(reason, n)| format!("{}:{n}", reason.split_whitespace().next().unwrap_or("?")))
             .collect();
         let notes = format!(
-            " versions={} failed={failures} rotations={} concurrent={} hmacs={used} observed=[{}] refresh=[{}]",
+            " versions={} failed={failures} rotations={} concurrent={} hmacs={used} observed=[{}] refresh=[{}] sets=[{}]",
             numbers.len(),
             st.secrets.rotations,
             st.secrets.concurrent,
             observed.join(","),
-            refreshes.join(",")
+            refreshes.join(","),
+            sets_note(&st.secrets.sets)
         );
         drop(st);
         self.st().notes = notes;
@@ -954,7 +1028,24 @@ impl World {
                 )
             })
             .collect();
-        self.st().notes = format!(" {}", summary.join(" "));
+        // While the backend hangs a rebuild of the inventory needs none of its
+        // answers (the values it retains have scrub-only copies), but the
+        // pass that runs it asks for each name first, so a set's time may be
+        // spent. Once the backend answers, every set is answered in time.
+        let sets = self.st().secrets.sets.clone();
+        for ((phase, outcome), n) in &sets {
+            if *outcome != "ok" && (*phase, *outcome) != (Phase::Outage, "SECRET_UNAVAILABLE") {
+                self.violation(format!(
+                    "{n} sets of a built-in secret [{phase:?}]: {outcome}"
+                ));
+            }
+        }
+        for phase in [Phase::Outage, Phase::Recovered] {
+            if !sets.keys().any(|(at, _)| *at == phase) {
+                self.violation(format!("the workload set no built-in secret [{phase:?}]"));
+            }
+        }
+        self.st().notes = format!(" {} sets=[{}]", summary.join(" "), sets_note(&sets));
     }
 
     /// The turn of a request that met the outage: it recorded
