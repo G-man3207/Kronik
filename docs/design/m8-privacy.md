@@ -141,7 +141,11 @@ erasure would delete, the call fails with `ERASURE_BLOCKED`. Nothing is
 written and the keys stay, so a restart does not replay a record it cannot
 apply. A parent and a child of the same subject are both deleted: foreign
 key checks are deferred until every delete of that subject has run
-([ADR 0159](../adr/0159-erasure-defers-foreign-keys.md)).
+([ADR 0159](../adr/0159-erasure-defers-foreign-keys.md)). The check is made
+again behind the fence of §6.8, over every record in the log, so no turn
+commits such a reference before step 3 is done. A change of a turn whose SQL
+is open blocks as well if it may hide a reference: the deletes run on the rows
+without it.
 
 1. `keystore.erase(subject, wall)` deletes the keys (durable: WAL with
    `synchronous = FULL`) and returns `last_version`. Doing this first means a
@@ -220,6 +224,10 @@ key checks are deferred until every delete of that subject has run
      run inside it, they were rolled back with it (and recorded by its
      session as the turn's own changes). The database's applied LSN stays
      below the erasure's until then, so a stop in between replays it.
+   - A turn that ended its SQL before the erasure and is recorded after it
+     may reference a row that went, or change one. Its record is tried in a
+     savepoint that is rolled back, under the fence, and if it does not apply
+     the turn fails with `SUBJECT_ERASED` and drops what it wrote (ADR 0159).
    - In `state.db` the bodies of pending timers and undelivered messages, and
      the recorded effects of turns still open (`open_effects`, which a re-run
      hands to its guest), become tombstones (step 3); reseal rewrites

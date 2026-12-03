@@ -1670,6 +1670,105 @@ fn an_implicit_parent_key_erases_and_a_cross_subject_child_blocks() {
     }
 }
 
+/// Issue #1120: an erasure's deletes run on the rows without an open turn's
+/// changes, so a change that may hide a reference blocks it while the turn is
+/// open, and one that cannot does not. The check leaves the turn as it is.
+#[test]
+fn an_open_turn_that_may_hide_a_reference_blocks_the_erasure() {
+    let schema = [
+        "CREATE TABLE account (id INTEGER PRIMARY KEY, name TEXT, _subject TEXT)",
+        "CREATE TABLE line (account_id INTEGER REFERENCES account(id) ON DELETE CASCADE, \
+         n INTEGER, _subject TEXT)",
+        "CREATE INDEX line_n ON line(n)",
+        "CREATE TABLE other (id INTEGER PRIMARY KEY, _subject TEXT)",
+    ];
+    let rows = [
+        "INSERT INTO account VALUES (1, 'a', 'user:1'), (2, 'b', 'user:2')",
+        "INSERT INTO line VALUES (2, 1, 'user:2'), (2, 2, 'user:3'), (1, 3, 'user:1')",
+        "INSERT INTO other VALUES (1, 'user:1')",
+    ];
+    // (the open turn's statement, whether user:1's erasure is blocked)
+    let cases = [
+        ("DELETE FROM line WHERE n = 1", true),
+        ("UPDATE line SET account_id = NULL WHERE n = 2", true),
+        ("DELETE FROM account WHERE id = 1", true),
+        ("UPDATE line SET n = 9 WHERE n = 2", false),
+        ("UPDATE account SET name = 'c'", false),
+        ("DELETE FROM line WHERE n = 3", false),
+        ("DELETE FROM other", false),
+        ("INSERT INTO line VALUES (2, 4, 'user:2')", false),
+        ("INSERT INTO line VALUES (1, 4, 'user:2')", true),
+    ];
+    for (statement, blocked) in cases {
+        let run = |check: bool| {
+            let mut a = actor("fk-open-turn");
+            commit_ok(&mut a, &opts(1, 1, true), &schema, 1);
+            commit_ok(&mut a, &opts(2, 2, false), &rows, 2);
+            assert_eq!(a.erasure_blocked_by("user:1").unwrap(), None);
+            a.begin_turn(&opts(3, 3, false)).unwrap();
+            a.execute(statement, &[]).unwrap();
+            if check {
+                let why = a.erasure_blocked_by("user:1").unwrap();
+                assert_eq!(why.is_some(), blocked, "{statement}: {why:?}");
+            }
+            let turn = a.end_turn(true).unwrap();
+            assert_eq!(a.erasure_blocked_by("user:1").unwrap(), None);
+            turn.changesets
+        };
+        assert_eq!(run(true), run(false), "{statement}");
+    }
+    let mut a = actor("fk-open-migration");
+    commit_ok(&mut a, &opts(1, 1, true), &schema, 1);
+    for (statement, blocked) in [
+        ("ALTER TABLE other ADD COLUMN extra TEXT", false),
+        ("ALTER TABLE line RENAME TO lines", true),
+        (
+            "ALTER TABLE line RENAME COLUMN account_id TO other_id",
+            true,
+        ),
+        ("DROP INDEX line_n", true),
+    ] {
+        a.begin_turn(&opts(2, 2, true)).unwrap();
+        a.execute(statement, &[]).unwrap();
+        let why = a.erasure_blocked_by("user:1").unwrap();
+        assert_eq!(why.is_some(), blocked, "{statement}: {why:?}");
+        a.end_turn(false).unwrap();
+    }
+}
+
+/// Issue #1120: trying a turn's SQL says what its apply would, and changes
+/// nothing.
+#[test]
+fn trying_a_turns_sql_changes_nothing() {
+    let schema = [
+        "CREATE TABLE account (id INTEGER PRIMARY KEY, _subject TEXT)",
+        "CREATE TABLE line (id INTEGER PRIMARY KEY, \
+         account_id INTEGER NOT NULL REFERENCES account(id), _subject TEXT)",
+    ];
+    let mut a = actor("fk-try");
+    commit_ok(&mut a, &opts(1, 1, true), &schema, 1);
+    let account = ["INSERT INTO account VALUES (1, 'user:1')"];
+    commit_ok(&mut a, &opts(2, 2, false), &account, 2);
+    a.begin_turn(&opts(3, 3, true)).unwrap();
+    for statement in [
+        "CREATE TABLE late (id INTEGER PRIMARY KEY)",
+        "INSERT INTO line VALUES (1, 1, 'user:2')",
+    ] {
+        a.execute(statement, &[]).unwrap();
+    }
+    let turn = a.end_turn(true).unwrap();
+    let before = a.canonical_hash().unwrap();
+    assert_eq!(a.apply_error(&turn).unwrap(), None);
+    a.erase_subject("user:1", 3).unwrap();
+    let erased = a.canonical_hash().unwrap();
+    assert_ne!(erased, before);
+    let why = a.apply_error(&turn).unwrap().unwrap();
+    assert!(why.contains("FOREIGN_KEY"), "{why}");
+    assert_eq!(a.canonical_hash().unwrap(), erased);
+    assert_eq!(a.applied_lsn().unwrap(), 3);
+    assert!(a.conn.is_autocommit());
+}
+
 #[test]
 fn a_small_pool_still_evicts_when_nothing_asks_it_to_grow() {
     let pool = SqlPool::new(Arc::new(MemOpener), 1);

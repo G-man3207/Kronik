@@ -1287,7 +1287,8 @@ A member that was away when a subject was erased copies the keystore without
 its keys, and deletes the state it had, before it writes the erasure. A
 shard's first value of a subject waits for shard 0's leader, which makes the
 key. A shard's later `ERASURE_BLOCKED` (a row written between the check and
-the erasure) stops new turns until that row goes: look for `a row keeps this
+the erasure, or a turn that runs and changes such rows) stops new turns until
+that row goes or the turn ends: look for `a row keeps this
 shard from copying an erasure` in the log of the shard's leader. Upgrade every
 member before privacy mode is turned on.
 
@@ -3104,6 +3105,7 @@ operator meets:
 | `GATEWAY_TIMEOUT` | A turn took longer than `[gateway] timeout` | The turn still completes; clients that retry with the same `Idempotency-Key` get its response |
 | `PAYLOAD_TOO_LARGE` | A message over the kind's message size (1 MiB by default), or a request body over the limit. A kind whose code imports `kronik:actor/blobs` may accept a body up to its upload size (64 MiB by default); a larger body is this code, at once when `Content-Length` says so | Send less data, or raise the limit with `kronik limits set <kind> --upload-size` or `--message-size` |
 | `TURN_TOO_LARGE` | In `history` or a dead letter: a turn needed more than one log record (128 MiB) for its effects, writes, messages, SQL changes and output, or buffered more host data (guest logs, stdout/stderr, state writes, messages, timers) than the kind's memory limit allows, so it failed instead of committing; an HTTP client got `TURN_FAILED` | Split the work over several turns; see [record size](#record-size). The record limit is fixed, but `kronik limits set <kind> --memory <size>` raises the host-buffer budget (ADR 0149) |
+| `ERASURE_BLOCKED` | `kronik privacy erase` would delete a row that another subject's row references, or a turn that runs changes such rows | Nothing was erased. Remove the reference, or let the turn end, and erase again: see [An erasure that a row blocks](#an-erasure-that-a-row-blocks) |
 | `REASON_REQUIRED` | A change without `--reason` | Every mutation is audited and needs a reason. `restore` and `upgrade check` write no log record, so they take no `--reason` |
 | `ENGINE_UPGRADE_DIVERGED` | `kronik upgrade check` found a behavior change | Keep the current binary. The diff is next to the report in `<data-dir>/upgrade/` |
 | `ENGINE_VERSION_MISMATCH` | A new binary started against data written by another engine, without a passing check | Run `kronik upgrade check --window 6h`, or start the recorded engine version. For data from v0.3.0 or older read [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older) first |
@@ -3196,6 +3198,50 @@ what holds the log:
 
 `kronik history <actor>` shows the turn's begin under its execution id. Do
 not delete segments or edit `state.db` by hand: a start needs the begin.
+
+### An erasure that a row blocks
+
+`kronik privacy erase`, also with `--dry-run`, fails with `ERASURE_BLOCKED`:
+the subject's rows cannot be deleted without deleting, changing or orphaning a
+row that is not theirs ([ADR 0159](../adr/0159-erasure-defers-foreign-keys.md)).
+**Nothing was erased**: the subject's keys and rows are there, no record was
+written, and the node serves as before. The data subject's request is still
+open, so run the erasure again once the cause is gone. The message names the
+actor and the cause:
+
+- **A row of another subject, or of none, references a row of the subject.**
+  Delete that row, or point it at a row that stays, through the application.
+  A turn that is running may have written it: then there is no such row yet.
+  If such rows are normal there, the schema has to change: give the
+  referencing row the same `_subject`, or drop the reference.
+- **`a turn that is running ...`.** A turn of that actor has deleted or
+  changed rows that take part in such a reference, or migrates the schema, and
+  it is not recorded yet. It may still fail, and then those rows are as they
+  were. Wait until it has ended (`kronik history <actor>` then shows it) and
+  erase again. It may be a turn that waits for a slow effect.
+
+The check is made twice: first while turns run, and then again while every
+turn's record is held back, right before the keys are deleted. A dry run makes
+the first one only, so an erasure can fail after its dry run succeeded. There
+is no pending erasure to look after: once the command has answered that the
+subject is erased, its rows are deleted and no turn can bring back a reference
+to them.
+
+A turn that was running when the subject was erased, and whose SQL no longer
+applies without the subject's rows, fails instead of being recorded as
+committed. Its error in `kronik history` is `SUBJECT_ERASED` ("a row the
+turn's SQL depends on belonged to a subject erased while it ran") and the log
+has the warning `the turn's SQL depends on rows of a subject erased while it
+ran: it fails`, with the execution id. What it wrote, sent and scheduled is
+dropped, its effects have happened and are recorded, and its compensations
+run. An HTTP client gets 500 `TURN_FAILED`, and a message or timer becomes a
+dead letter. Look at the effects before you resend it: the rows that it read
+the first time are gone.
+
+v0.6.1 and older did not make the second check. A node that such a race left
+unable to start (`erasure in ... at lsn N: constraint: ...` or `SQL apply of
+... FOREIGN_KEY ...` in the journal, after an erasure) is not repaired by an
+upgrade: keep the data directory and report it.
 
 ### Secrets that an external backend no longer serves
 

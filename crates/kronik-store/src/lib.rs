@@ -683,22 +683,26 @@ impl Store {
     }
 
     fn apply_sql(&self, lsn: Lsn, t: &pb::TurnRecord) -> Result<(), StoreError> {
-        let committed = t
-            .outcome
-            .as_ref()
-            .is_some_and(|o| o.kind == pb::OutcomeKind::Committed as i32);
-        if !committed || (t.sql_changes.is_empty() && t.sql_schema.is_empty()) {
+        let Some(name) = sql_name(t)? else {
             return Ok(());
-        }
-        let Some(actor) = &t.actor else {
-            return Err(StoreError::Corrupt("turn record without actor".into()));
         };
-        let name = format!("{}/{}", actor.kind, actor.key);
         let db = self.sql.get(&name)?;
         let mut db = lock(&db);
         if db.applied_lsn()? >= lsn {
             return Ok(());
         }
+        let turn = self.open_sql(&format!("turn at lsn {lsn}"), t)?;
+        let applied = if let Some(rewrite) = self.sql_rewrite() {
+            db.apply_rewriting(&turn, lsn, &BTreeSet::new(), rewrite.as_ref())
+        } else {
+            db.apply(&turn, lsn, &BTreeSet::new())
+        };
+        applied.map_err(|e| StoreError::Corrupt(format!("SQL apply of {name} at lsn {lsn}: {e}")))
+    }
+
+    /// A turn's SQL as it is applied: without the changesets of erased
+    /// subjects.
+    fn open_sql(&self, what: &str, t: &pb::TurnRecord) -> Result<sql::TurnSql, StoreError> {
         let mut changesets = Vec::with_capacity(t.sql_changes.len());
         let mut sealer = None;
         for c in &t.sql_changes {
@@ -713,7 +717,7 @@ impl Store {
                 Some(s) if s.value.is_some() => s,
                 _ => {
                     return Err(StoreError::Corrupt(format!(
-                        "turn at lsn {lsn} has an empty SQL changeset"
+                        "{what} has an empty SQL changeset"
                     )));
                 }
             };
@@ -724,31 +728,39 @@ impl Store {
                 Opened::Erased { .. } => {}
                 Opened::Unreadable { subject, why } => {
                     return Err(StoreError::Corrupt(format!(
-                        "turn at lsn {lsn}: the SQL changeset of {subject} cannot be unsealed: {why}"
+                        "{what}: the SQL changeset of {subject} cannot be unsealed: {why}"
                     )));
                 }
             }
         }
-        let turn = sql::TurnSql {
+        Ok(sql::TurnSql {
             ddl: t.sql_schema.iter().map(|s| s.statement.clone()).collect(),
             changesets,
             vm_steps: 0,
+        })
+    }
+
+    /// Why the SQL of a turn's record, sealed and not appended yet, cannot
+    /// be applied to its actor's database. The caller holds back every other
+    /// record of the actor, and the turn's savepoint is closed. A turn that
+    /// runs across an erasure (ADR 0159) may reference rows that went, or
+    /// change them.
+    pub fn sql_apply_error(&self, t: &pb::TurnRecord) -> Result<Option<String>, StoreError> {
+        let Some(name) = sql_name(t)? else {
+            return Ok(None);
         };
-        let applied = if let Some(rewrite) = self.sql_rewrite() {
-            db.apply_rewriting(&turn, lsn, &BTreeSet::new(), rewrite.as_ref())
-        } else {
-            db.apply(&turn, lsn, &BTreeSet::new())
-        };
-        applied.map_err(|e| StoreError::Corrupt(format!("SQL apply of {name} at lsn {lsn}: {e}")))
+        let turn = self.open_sql("a turn", t)?;
+        let db = self.sql.get(&name)?;
+        lock(&db)
+            .apply_error(&turn)
+            .map_err(|e| StoreError::Corrupt(format!("trying the SQL of a turn of {name}: {e}")))
     }
 
     /// Why `privacy erase` of `subject` must not append an `Erasure`
     /// record: a row that is not theirs references a row the erasure would
-    /// delete. `Ok(None)` when the deletes can be applied.
-    ///
-    /// shortcut: a turn that commits such a reference after this check and
-    /// before apply can still append a record apply cannot finish. Close
-    /// that by holding SQL writers from the check through apply.
+    /// delete. `Ok(None)` when the deletes can be applied. That holds until
+    /// another record is appended: the caller holds the turns' records back
+    /// from this check until the `Erasure` is applied.
     pub fn erasure_blocked(&self, subject: &str) -> Result<Option<String>, StoreError> {
         for name in self.actors_for_erasure(subject, &[])? {
             let db = self.sql.get(&name)?;
@@ -974,6 +986,17 @@ impl Store {
 
 fn turn_actor(t: &pb::TurnRecord) -> Option<String> {
     t.actor.as_ref().map(|a| format!("{}/{}", a.kind, a.key))
+}
+
+/// The actor whose database a turn's record changes, if it does.
+fn sql_name(t: &pb::TurnRecord) -> Result<Option<String>, StoreError> {
+    if !turn_committed(t) || !turn_has_sql(t) {
+        return Ok(None);
+    }
+    match turn_actor(t) {
+        Some(name) => Ok(Some(name)),
+        None => Err(StoreError::Corrupt("turn record without actor".into())),
+    }
 }
 
 fn turn_has_sql(t: &pb::TurnRecord) -> bool {

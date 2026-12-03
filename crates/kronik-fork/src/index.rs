@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kronik_core::causal;
+use kronik_core::error::ErrorCode;
 use kronik_core::ids::{ActorRef, Lsn};
 use kronik_log::{Committed, LogError, LogReader};
 use kronik_proto::Record;
@@ -327,7 +328,11 @@ impl ProductionIndex {
                     // so the turn is unverifiable (S-16, ADR 0109). Erased
                     // values only among its outputs leave the rest of the
                     // turn comparable (ADR 0109 point 9).
-                    let mut read = false;
+                    let mut read = t.outcome.as_ref().is_some_and(|o| {
+                        // It ran across an erasure, on rows that the replay
+                        // does not have at its place (ADR 0159).
+                        o.error_code == ErrorCode::SubjectErased.as_str()
+                    });
                     kronik_proto::sealables::input_mut(t.input.as_mut(), &mut |s| {
                         read |= privacy.opens_erased(s);
                     });

@@ -505,6 +505,28 @@ mod tests {
         assert!(state.erased() && state.masked());
     }
 
+    /// Issue #1120: a turn that failed because a subject was erased while it
+    /// ran (ADR 0159) is unverifiable though none of its values is erased:
+    /// the replay runs it without the rows its guest read.
+    #[test]
+    fn a_turn_failed_by_an_erasure_is_unverifiable() {
+        let failed = |code: &str| pb::TurnRecord {
+            outcome: Some(pb::Outcome {
+                kind: pb::OutcomeKind::Failed as i32,
+                error_code: code.into(),
+                ..Default::default()
+            }),
+            ..http_turn("notes", "n", code.into())
+        };
+        let records = vec![
+            committed(1, failed("SUBJECT_ERASED")),
+            committed(2, failed("TURN_FAILED")),
+        ];
+        let mut index = crate::index::ProductionIndex::from_records(records, 0, 2);
+        index.reveal(&ForkPrivacy::plain());
+        assert_eq!(index.erased_turns.into_iter().collect::<Vec<_>>(), [1]);
+    }
+
     /// Issue #29: a read of state the taint marks (here `n`, from position
     /// 10 on) marks the turn as one that met erased data, whatever it reads;
     /// a turn before that position is not marked.

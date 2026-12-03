@@ -271,9 +271,22 @@ pub fn invalid(record: &mut pb::TurnRecord, compensations: &[pb::OutboundMessage
     mark_unknown_outcome(record);
 }
 
+/// A turn whose SQL cannot be applied because a subject was erased while it
+/// ran (ADR 0159): it fails, as [`fail`] makes a record too large fail.
+pub fn erased(record: &mut pb::TurnRecord, compensations: &[pb::OutboundMessage]) {
+    drop_output(record, compensations);
+    record.outcome = Some(pb::Outcome {
+        kind: pb::OutcomeKind::Failed as i32,
+        error_code: ErrorCode::SubjectErased.as_str().into(),
+        message: "a row the turn's SQL depends on belonged to a subject erased while it ran".into(),
+        output: None,
+    });
+    mark_unknown_outcome(record);
+}
+
 /// What a failed turn keeps (its input, effects and compensations) and
 /// what it drops (everything it wrote, sent or scheduled), shared by
-/// [`fail`] and [`invalid`].
+/// [`fail`], [`invalid`] and [`erased`].
 fn drop_output(record: &mut pb::TurnRecord, compensations: &[pb::OutboundMessage]) {
     record.writes.clear();
     record.messages.clear();
