@@ -1240,6 +1240,23 @@ cursor, so paging with the returned cursor reads them all, and `kronik
 events tail` follows every shard. A list fails with `NOT_LEADER` while a
 shard it needs has no leader.
 
+A fork and its replay (`kronik propose`, `replay`, `promote`'s catch-up) have
+shard 0's history only, until replays are distributed (M18). `kronik propose`
+and `promote` say so: `Warning: the replay covers only shard 0 of the
+cluster's 256 shards ...` (`warnings` in their JSON, and the diff's
+`base.shards`, with the `count` of shards and those `replayed`). Neither the
+diff nor the policy evaluation covers the actors of the other shards, and the
+unverified inputs that `promote` counts are shard 0's. Where actors of different shards send to
+or call each other, the diff can show differences with the same code. A rule
+can hold every such proposal for an approval:
+
+```toml
+[[rule]]
+name = "whole-cluster"
+when = "has(diff.base.shards)"
+action = "require_approval"
+```
+
 Secrets work on every shard (ADR 0178). `kronik secret set`, `delete`,
 `link` and `unlink` are configuration of the whole cluster, like a grant:
 the command answers once every shard has the change, at most 10 s later

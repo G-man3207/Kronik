@@ -29,7 +29,7 @@ use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::diff::{self, DiffOptions};
+use crate::diff::{self, DiffOptions, ShardCoverage};
 use crate::index::ProductionIndex;
 use crate::replay::{self, Continuous, ForkKind, ReplaySetup, TreeResult};
 use crate::{CodeEntry, fork_kinds, markdown, sample};
@@ -132,6 +132,11 @@ pub struct Proposal {
     /// `base.window_cut`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_cut: Option<diff::WindowCut>,
+    /// The shards its replay covers (a single node's is its only one), so a
+    /// node made into a cluster later does not change what is said of it.
+    /// `None` for a proposal saved before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<ShardCoverage>,
     /// Why a `failed` proposal failed (M10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
@@ -199,8 +204,9 @@ impl Proposal {
         self.decode(&self.unchanged)
     }
 
-    /// What the proposal's reader must know about how it was verified.
-    pub fn warnings(&self) -> Vec<String> {
+    /// What retention kept the replay from covering
+    /// ([`Proposals::warnings`] has every warning).
+    fn warnings(&self) -> Vec<String> {
         self.window_cut
             .iter()
             .map(|c| {
@@ -1017,6 +1023,7 @@ impl Proposals {
         .map_err(internal)?;
         let mut d = d;
         d.base.window_cut = live.window_cut.clone();
+        d.base.shards = ShardCoverage::of(&self.node).partial();
         d.summary.preview_inputs += live.preview_dropped;
         let bytes = d.to_bytes();
         let hash = diff::diff_hash(&bytes);
@@ -1308,6 +1315,7 @@ impl Proposals {
             reason: p.reason.clone(),
             unchanged: p.unchanged.iter().map(encode_kind).collect(),
             window_cut: p.window_cut.clone(),
+            shards: Some(ShardCoverage::of(&self.node)),
             ..Default::default()
         };
         let details: BTreeMap<String, String> = [
@@ -1601,6 +1609,7 @@ impl Proposals {
             reason: p.reason.clone(),
             unchanged: p.unchanged.iter().map(encode_kind).collect(),
             window_cut: p.window_cut.clone(),
+            shards: Some(ShardCoverage::of(&self.node)),
             ..Default::default()
         };
         if dry_run {
@@ -1617,6 +1626,16 @@ impl Proposals {
             },
         );
         Ok(meta)
+    }
+
+    /// What the reader of `p` must know about how it was verified: what its
+    /// replay did not cover.
+    pub fn warnings(&self, p: &Proposal) -> Vec<String> {
+        let mut warnings = p.warnings();
+        let shards = p.shards.clone();
+        let shards = shards.unwrap_or_else(|| ShardCoverage::of(&self.node));
+        warnings.extend(shards.partial().map(|s| s.note()));
+        warnings
     }
 
     pub async fn list(&self) -> Vec<Proposal> {
@@ -1890,6 +1909,7 @@ impl Proposals {
         meta.policy = policy.clone();
         meta.summary = serde_json::to_value(&d.summary).map_err(internal)?;
         meta.sampled = Some(sampled.clone());
+        meta.shards = Some(ShardCoverage::of(&self.node));
         if outcome == "deny" {
             if !dry_run {
                 meta.status = "rejected".into();
@@ -2133,7 +2153,8 @@ impl Proposals {
             self.save_samples(id, live, &d).await?;
             copies::retire(entry.live.take()).await;
         }
-        let warnings = connection_warnings(&self.node, &kinds);
+        let mut warnings = connection_warnings(&self.node, &kinds);
+        warnings.extend(ShardCoverage::of(&self.node).partial().map(|s| s.note()));
         Ok(PromoteResult {
             epoch,
             lsn,
@@ -2863,7 +2884,7 @@ pub struct PromoteResult {
     pub rebase: Option<RebaseDone>,
     /// What the operator should know about the switch: a kind whose new
     /// code does not handle connections while it holds open ones (M24
-    /// §2.6).
+    /// §2.6), and on a cluster of several shards what was not verified.
     pub warnings: Vec<String>,
 }
 

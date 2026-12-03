@@ -359,6 +359,9 @@ fn overview(o: &mut String, d: &Diff, policy: Option<&Value>, title: &str, publi
             c.window_ms, c.kept_from_lsn
         );
     }
+    if let Some(shards) = &d.base.shards {
+        let _ = writeln!(o, "- **Not the whole cluster**: {}", shards.note());
+    }
     for a in &d.code.after {
         let before = d.code.before.iter().find(|b| b.kind == a.kind);
         if before == Some(a) {

@@ -121,7 +121,7 @@ fn proposal_info(p: &Proposal, props: &Proposals) -> ProposalInfo {
         summary: p.summary.clone(),
         kinds: kinds_json(&p.kinds),
         unchanged: kinds_json(&p.unchanged),
-        warnings: p.warnings(),
+        warnings: props.warnings(p),
         progress: props.progress(&p.id).map(|g| ProposalProgress {
             isolated_done: g.isolated_done,
             isolated_total: g.isolated_total,

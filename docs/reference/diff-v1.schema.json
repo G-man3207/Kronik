@@ -242,6 +242,28 @@
               "$ref": "#/$defs/DiffCount"
             }
           }
+        },
+        "shards": {
+          "description": "Present on a cluster of more than one shard: which shards' history was replayed. The diff does not cover the actors of the others, and where actors of different shards send to or call each other, it can show differences the code did not make.",
+          "type": "object",
+          "required": [
+            "count",
+            "replayed"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "description": "The cluster's number of shards.",
+              "$ref": "#/$defs/DiffCount"
+            },
+            "replayed": {
+              "description": "The shards whose history was replayed: shard 0.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DiffCount"
+              }
+            }
+          }
         }
       }
     },

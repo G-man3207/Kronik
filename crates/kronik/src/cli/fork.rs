@@ -637,6 +637,7 @@ pub fn replay(ctx: &Ctx, a: ReplayArgs) -> Result<ExitCode, Error> {
         mode,
         int(&s["verified_through_lsn"])
     );
+    shards_line(&mut out, &diff);
     out.push_str(&diff_block(&diff));
     let name = shell_quote(&r.fork);
     out.push_str(&next(&[
@@ -665,6 +666,7 @@ pub fn diff(ctx: &Ctx, c: DiffCommand) -> Result<ExitCode, Error> {
     }
     ctx.get_show(&format!("{}/diff", fork_path(&name)), |d: Diff| {
         let mut out = diff_header(&d);
+        shards_line(&mut out, &d);
         out.push_str(&diff_block(&d));
         out.push_str(&next(&[format!(
             "kronik diff show {} --md",
@@ -837,6 +839,7 @@ fn running_lines(p: &ProposalInfo) -> String {
     if let Some(line) = progress_line(p) {
         let _ = writeln!(out, "  Progress      {line}");
     }
+    warning_lines(&mut out, &p.warnings);
     out
 }
 
@@ -1155,6 +1158,13 @@ fn by_simulator(m: &BTreeMap<String, u64>) -> String {
     }
     let parts: Vec<String> = m.iter().map(|(k, n)| format!("{k} {n}")).collect();
     format!(" ({})", parts.join(", "))
+}
+
+/// Which shards a diff covers, where no proposal's warnings say it.
+fn shards_line(out: &mut String, d: &Diff) {
+    if let Some(shards) = &d.base.shards {
+        field(out, "Shards", &[shards.short()], "");
+    }
 }
 
 /// The behavior diff in short, like the brief's `kronik propose` sample.
@@ -1543,6 +1553,7 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
                 "Dry run: proposal {} can be promoted at epoch {}; nothing was written",
                 a.proposal, d.epoch
             );
+            warning_lines(&mut out, &r.warnings);
             policy_lines(&mut out, &r.policy);
             out.push_str(&next(&[rerun]));
             return out;
@@ -1639,6 +1650,7 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
             a.epoch, p.fork_lsn
         );
         summary_lines(&mut out, &p.summary);
+        warning_lines(&mut out, &p.warnings);
         let _ = writeln!(
             out,
             "Irreversible  {} external effects of the rolled-back code",
@@ -1654,6 +1666,7 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
         "Rebase proposal {} rolls back epoch {}: replayed main since lsn {} through the old code, verified through lsn {}",
         p.id, a.epoch, p.fork_lsn, p.verified_through_lsn
     );
+    warning_lines(&mut out, &p.warnings);
     out.push('\n');
     out.push_str(&diff_block(&diff));
     let irreversible = diff.irreversible.unwrap_or_default();
@@ -2313,6 +2326,27 @@ mod tests {
             code_changes(&d),
             ["counter   b3:bf34162595e6 -> b3:06d907243ec0"]
         );
+    }
+
+    #[test]
+    fn a_diff_of_a_cluster_of_several_shards_names_the_one_it_covers() {
+        let mut d = fixture("diff-system-caller-alone");
+        d.base.shards = Some(kronik_fork::diff::ShardCoverage {
+            count: 16,
+            replayed: vec![0],
+        });
+        let mut shown = String::new();
+        shards_line(&mut shown, &d);
+        assert_eq!(
+            shown,
+            "  Shards        the replay covers only shard 0 of the cluster's 16 shards\n"
+        );
+        // A proposal's report says it in its warnings.
+        assert!(!diff_block(&d).contains("Shards"), "{}", diff_block(&d));
+        d.base.shards = None;
+        let mut shown = String::new();
+        shards_line(&mut shown, &d);
+        assert_eq!(shown, "");
     }
 
     #[test]

@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): a proposal says that it covered shard 0 only (#1076).** On
+  a cluster of more than one shard, forks replay shard 0's history only.
+  `kronik propose`, `proposals show` and `promote` now warn of it (`warnings`
+  in the JSON, also over MCP and in the admin UI), and so do a diff's JSON
+  (`base.shards`, new in `kronik.diff/v1`), its Markdown and its summary. A
+  policy rule can read it: `has(diff.base.shards)`. Before, such a proposal
+  looked as if it covered the whole cluster.
+  `rollback --by-replay` and the promote of one, refused there (#1071), now
+  fail before the replay, also in a dry run.
 - **Cluster (M16): privacy mode and erasure with more than one shard (#1070,
   ADR 0181).** Actors on every shard keep subjects' values sealed, under keys
   of one keystore, which the leader of shard 0 grants to the other shards

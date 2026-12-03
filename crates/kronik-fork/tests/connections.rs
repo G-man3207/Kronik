@@ -33,7 +33,6 @@ use kronik_fork::ProductionIndex;
 use kronik_fork::diff::{FrameInputs, Mode};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::connections::RecordingTransport;
-use serde_json::Value;
 
 /// The said messages carry this word: a test checks where it may appear.
 const WORD: &str = "quokka";
@@ -248,26 +247,6 @@ fn message_roots(turns: &BTreeMap<Lsn, pb::TurnRecord>) -> BTreeSet<Lsn> {
         }
     }
     sent.iter().filter_map(|r| roots.get(r).copied()).collect()
-}
-
-/// The diff document against `docs/reference/diff-v1.schema.json`.
-fn check_schema(what: &str, v: &Value) {
-    const URL: &str = "file:///kronik/docs/reference/diff-v1.schema.json";
-    let mut compiled = boon::Schemas::new();
-    let mut c = boon::Compiler::new();
-    c.set_default_draft(boon::Draft::V2020_12);
-    c.add_resource(
-        URL,
-        serde_json::from_str(include_str!("../../../docs/reference/diff-v1.schema.json")).unwrap(),
-    )
-    .unwrap();
-    let schema = c.compile(URL, &mut compiled).unwrap();
-    if let Err(e) = compiled.validate(v, schema) {
-        panic!(
-            "{what} does not match the diff schema:\n{e:#}\n{}",
-            serde_json::to_string_pretty(v).unwrap()
-        );
-    }
 }
 
 /// §7.6 and criterion 2: identity replay of the session is empty in every

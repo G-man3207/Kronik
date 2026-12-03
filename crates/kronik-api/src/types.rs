@@ -1212,7 +1212,8 @@ pub struct ProposalInfo {
     #[serde(default)]
     pub approvals: Vec<ReviewedApproval>,
     /// What a reader must know about how the proposal was verified, e.g.
-    /// that retention cut its window short.
+    /// that retention cut its window short, or that only shard 0 of a
+    /// cluster of several shards was replayed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// While `running`: how far the replay has come (M10).
@@ -1344,7 +1345,8 @@ pub struct PromoteResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase: Option<RebaseSwitchInfo>,
     /// What the operator should know about the switch, such as a kind whose
-    /// new code does not handle connections while it holds open ones (M24).
+    /// new code does not handle connections while it holds open ones (M24),
+    /// or the shards of a cluster that were not verified.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

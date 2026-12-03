@@ -104,6 +104,29 @@ pub fn replay_fork(
     p.rt.block_on(props.diff(name, false, false)).unwrap()
 }
 
+/// The diff document against `docs/reference/diff-v1.schema.json`.
+pub fn check_schema(what: &str, v: &Value) {
+    const URL: &str = "file:///kronik/docs/reference/diff-v1.schema.json";
+    let mut compiled = boon::Schemas::new();
+    let mut c = boon::Compiler::new();
+    c.set_default_draft(boon::Draft::V2020_12);
+    c.add_resource(
+        URL,
+        serde_json::from_str(include_str!(
+            "../../../../docs/reference/diff-v1.schema.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let schema = c.compile(URL, &mut compiled).unwrap();
+    if let Err(e) = compiled.validate(v, schema) {
+        panic!(
+            "{what} does not match the diff schema:\n{e:#}\n{}",
+            serde_json::to_string_pretty(v).unwrap()
+        );
+    }
+}
+
 /// Fork or proposal `id`'s diff as JSON.
 pub fn diff_json(p: &Proc, props: &Proposals, id: &str) -> serde_json::Value {
     serde_json::from_slice(&p.rt.block_on(props.diff(id, false, false)).unwrap()).unwrap()

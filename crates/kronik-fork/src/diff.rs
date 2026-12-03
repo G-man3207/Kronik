@@ -128,6 +128,55 @@ pub struct Base {
     /// starts before what the log and snapshots still hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_cut: Option<WindowCut>,
+    /// Set on a cluster of more than one shard: which shards the replay
+    /// covered. A policy rule can read it: `has(diff.base.shards)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<ShardCoverage>,
+}
+
+/// The shards of a cluster that a replay covered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardCoverage {
+    /// The cluster's number of shards.
+    pub count: u32,
+    /// The shards whose history was replayed.
+    pub replayed: Vec<u32>,
+}
+
+impl ShardCoverage {
+    /// What a replay on `node` covers: the history of its own shard, until
+    /// replays are distributed (M18). A single node has that one only.
+    pub fn of(node: &kronik_sched::Node) -> ShardCoverage {
+        ShardCoverage {
+            count: node.cluster_shards().unwrap_or(1),
+            replayed: vec![node.shard()],
+        }
+    }
+
+    /// The coverage when it leaves shards out.
+    pub fn partial(self) -> Option<ShardCoverage> {
+        (self.replayed.len() < self.count as usize).then_some(self)
+    }
+
+    /// What the replay covers, in short.
+    pub fn short(&self) -> String {
+        let replayed: Vec<String> = self.replayed.iter().map(u32::to_string).collect();
+        format!(
+            "the replay covers only shard {} of the cluster's {} shards",
+            replayed.join(", "),
+            self.count
+        )
+    }
+
+    /// What a reader of the diff must know about it.
+    pub fn note(&self) -> String {
+        format!(
+            "{}: the diff, and any policy evaluation of it, leaves out the actors of the other \
+             shards, and where actors of different shards send to or call each other, the \
+             diff can show differences the code did not make",
+            self.short()
+        )
+    }
 }
 
 /// A proposal window cut short by retention.
@@ -3666,6 +3715,7 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
             from_lsn: index.fork_lsn + 1,
             to_lsn: index.to_lsn,
             window_cut: None,
+            shards: None,
         },
         code: Code {
             before: input.before,
