@@ -180,7 +180,12 @@ Release candidates from `scripts/release.sh` are unsigned. The manual exact-tag
 workflow uses `scripts/reproduce-release.py` for two independent compiled builds
 before keyless attestation. No compiled Kronik output is shared; pinned tools
 and source inputs may be. Actual comparison evidence and a real signed
-Kronik run are required before release claims. See
+Kronik run are required before release claims. The workflow then installs what
+it attested: the x86_64 archives in the job that built them, and the aarch64
+one on an arm64 runner (`install-aarch64.yml`: `scripts/e2e-install.sh`, then
+the Action). It makes the draft only after both. The aarch64 install also runs
+by hand on a published release:
+`gh workflow run install-aarch64.yml -f tag=v0.6.1`. See
 [ADR 0100](docs/adr/0100-signed-reproducible-releases.md).
 Set `KRONIK_RELEASE_KEYHELPER=yes` for the separate default-off x86_64 GNU
 PKCS#11 helper. Both real builds must compile and compare it, preserving actual

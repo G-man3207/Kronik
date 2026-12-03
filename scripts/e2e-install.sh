@@ -2,9 +2,10 @@
 # Checks the install.sh of a release (scripts/release.sh) in a clean Ubuntu
 # 24.04 container, the brief's install target:
 #
-#   1. As root, from file://: kronik goes to /usr/local/bin, runsc is skipped
-#      without a terminal, and `kronik --version` runs and `kronik doctor`
-#      passes (warnings are fine; a failed check is not).
+#   1. As root, from file://: kronik goes to /usr/local/bin and is the one in
+#      this architecture's archive, runsc is skipped without a terminal, and
+#      `kronik --version` runs and `kronik doctor` passes (warnings are fine; a
+#      failed check is not).
 #   2. As a user, as the brief says, `curl -fsSL <url>/install.sh | sh` over
 #      HTTP: kronik goes to ~/.local/bin, with notices in kronik-licenses/.
 #   3. Tampered and unsigned archives are refused without replacing a real binary.
@@ -17,15 +18,21 @@
 # Defaults: dist/release and port 47950 for the HTTP server. Needs docker and
 # python3. The container (kronik-e2e-install-<pid>, from Ubuntu 24.04 pinned
 # by digest), the HTTP server and the temporary copy are removed at exit.
-# The Release workflow runs it on the attested archives, after attestation.
+# The Release workflow runs it on the attested archives, after attestation, on
+# an x86_64 and on an arm64 runner (install-aarch64.yml). The container has the
+# host's architecture; on an x86_64 host with qemu's binfmt handlers,
+# DOCKER_DEFAULT_PLATFORM=linux/arm64 checks the aarch64 archive under emulation.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 release="$(cd "${1:-dist/release}" && pwd)"
-test -s "$release/kronik-x86_64-unknown-linux-musl.tar.gz.sigstore.json" || {
-    echo "This drill requires an actually attested release, not unsigned build candidates." >&2
-    exit 1
-}
+archives="kronik-x86_64-unknown-linux-musl.tar.gz kronik-aarch64-unknown-linux-musl.tar.gz"
+for archive in $archives; do
+    test -s "$release/$archive.sigstore.json" || {
+        echo "This drill requires an actually attested release, not unsigned build candidates." >&2
+        exit 1
+    }
+done
 port="${2:-47950}"
 name="kronik-e2e-install-$$"
 work="$(mktemp -d "${TMPDIR:-/var/tmp}/kronik-e2e-install.XXXXXX")"
@@ -41,13 +48,15 @@ trap cleanup EXIT
 mkdir -p "$work/bad" "$work/unsigned"
 cp "$release"/* "$work/bad/"
 cp "$release"/* "$work/unsigned/"
-printf 'x' >>"$work/bad/kronik-x86_64-unknown-linux-musl.tar.gz"
+for archive in $archives; do
+    printf 'x' >>"$work/bad/$archive"
+done
 rm -f "$work/unsigned"/*.sigstore.json
 
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$release" >"$work/http.log" 2>&1 &
 server=$!
 for _ in $(seq 1 50); do
-    curl -sf "http://127.0.0.1:$port/kronik-x86_64-unknown-linux-musl.tar.gz.sha256" >/dev/null && break
+    curl -sf "http://127.0.0.1:$port/install.sh" >/dev/null && break
     sleep 0.1
 done
 
@@ -58,9 +67,10 @@ docker run --rm --name "$name" --network host \
 apt-get update -qq >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bzip2 >/dev/null
 
-echo "== 1. root, from file://"
+echo "== 1. root on $(uname -m), from file://"
 KRONIK_BASE_URL=file:///release sh /release/install.sh </dev/null
 test "$(command -v kronik)" = /usr/local/bin/kronik
+tar -xzOf "/release/kronik-$(uname -m)-unknown-linux-musl.tar.gz" kronik | cmp - /usr/local/bin/kronik
 for file in LICENSE NOTICE THIRD_PARTY_LICENSES.txt; do
     test -s "/usr/local/bin/kronik-licenses/$file"
 done

@@ -68,8 +68,9 @@ runs. Existing destination-private staging and same-filesystem rename remain.
 
 Both Linux architectures bootstrap official **gh 2.103.3** from fixed official
 URLs and SHA-256 values embedded in the trusted source. Actual official amd64 and
-arm64 ELFs are static (no ELF interpreter or dynamic segment); only amd64 has
-been executed by this slice. The upstream MIT `LICENSE` stays beside the private
+arm64 ELFs are static (no ELF interpreter or dynamic segment), and both have been
+executed ([amendment](#amendment-2026-12-03-the-aarch64-installer-runs-1113)).
+The upstream MIT `LICENSE` stays beside the private
 verifier, whose upstream build also embeds dependency notices. The verifier is
 not installed globally or bundled into Kronik. Its private HOME/config/cache and
 empty credential environment prevent reading the operator's GitHub credentials.
@@ -112,3 +113,31 @@ fixture SOURCE constants describe that fact without weakening production tag
 policy or inventing a certificate. Tests distinguish that fixture from a future
 real Kronik release, and distinguish two-build evidence from cross-host/toolchain
 reproducibility, fuzzing, an external audit or a blanket security claim.
+
+## Amendment 2026-12-03: the aarch64 installer runs (#1113)
+
+When this was decided, only the amd64 verifier had been executed. The Release
+workflow now also runs `install-aarch64.yml` on an arm64 runner, on the files it
+attested: `scripts/e2e-install.sh` in a clean Ubuntu 24.04 container, then the
+Action. Each downloads the pinned arm64 `gh`, checks its SHA-256, verifies the
+aarch64 archive's attestation with it and runs the installed `kronik`. The draft
+is made by a job of its own that waits for this one; it is the only job that may
+write to the repository. The files are uploaded as the run's artifact before the
+aarch64 install, because that is how the arm64 runner gets them.
+
+By hand, the same workflow installs a published release:
+`gh workflow run install-aarch64.yml -f tag=v0.6.1`.
+
+What ran on 2026-12-03, on the published v0.6.1 archive, with the workflow's
+job on a GitHub-hosted `ubuntu-24.04-arm` runner
+([run 47217650292](https://github.com/G-man3207/Kronik/actions/runs/47217650292)):
+`install.sh` as root and as a user, the Action, and the refusal of a corrupted
+and of an unsigned archive. Every installed `kronik` was the archive's and
+printed `kronik 0.6.1`, and `kronik doctor` had no failed check. A small
+workflow called the job, in place of the Release workflow, which runs only from
+a release tag: once for a tag and once for the run's own artifact. The drill
+also passed under qemu on an x86_64 host.
+
+Still open: the Release workflow itself has not run with the new jobs, and
+`runsc` on aarch64 is not part of the drill there (as on x86_64, only `RUNSC=1`
+installs it).
