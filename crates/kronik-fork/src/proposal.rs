@@ -361,7 +361,8 @@ pub(crate) fn internal(m: impl std::fmt::Display) -> ApiError {
     ApiError::new(ErrorCode::Internal, m.to_string())
 }
 
-/// A replay's error: a sealed value without its key has its own code.
+/// A replay's error: a sealed value without its key and a blob without its
+/// bytes have their own codes.
 fn replay_error(e: replay::ReplayError) -> ApiError {
     match e {
         replay::ReplayError::Prerequisite(code) => ApiError::new(code,
@@ -373,6 +374,7 @@ fn replay_error(e: replay::ReplayError) -> ApiError {
                  the subjects. Restore it from a keystore backup that holds the key.",
             )
         }
+        replay::ReplayError::BlobMissing(message) => ApiError::new(ErrorCode::BlobMissing, message),
         e @ replay::ReplayError::Erased => ApiError::new(ErrorCode::SubjectErased, e.to_string())
             .with_hint(
                 "The subject was erased with `kronik privacy erase`: its values cannot be read \

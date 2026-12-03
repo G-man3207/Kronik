@@ -457,8 +457,10 @@ the diff next to it
 (`<data-dir>/upgrade/<engine>.diff.json`) and exits 1 with
 `ENGINE_UPGRADE_DIVERGED`. `--dry-run` runs the check and prints the
 result, and writes neither file. A bad window or a data directory with no
-log is `BAD_REQUEST`. `--json` prints the report, and the diff path when
-one was written, even when the command exits 1.
+log is `BAD_REQUEST`. A replayed turn that reads a blob whose file is not in
+the blob store compares nothing: the check writes no report and exits 1 with
+`BLOB_MISSING`, naming the blob. `--json` prints the report, and the diff
+path when one was written, even when the command exits 1.
 
 `--workers` (default: one per CPU, at most 16) replays that many root
 inputs at once. The check's Wasm instance pool has room for 8 instances

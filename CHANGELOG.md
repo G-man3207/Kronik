@@ -6,11 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
-- **Blobs: a download holds a lease (#1115, ADR 0120).**
-  `GET /v1/blobs/{hash}/content` (`kronik blobs get`) holds a lease on the
-  blob until its stream ends, renewed however slow the client: the collector
-  sees it, and `kronik blobs inspect` and `kronik_blob_leases` count it.
-  Before, only the open file kept the bytes.
+- **Blobs: a download holds a lease, and a replay reports a missing blob
+  (#1115, ADR 0120).** `GET /v1/blobs/{hash}/content` (`kronik blobs get`)
+  holds a lease on the blob until its stream ends, renewed however slow the
+  client: the collector sees it, and `kronik blobs inspect` and
+  `kronik_blob_leases` count it. Before, only the open file kept the bytes.
+  `kronik upgrade check`, proposals, replays and previews that need a blob
+  that is not in the store fail with `BLOB_MISSING`. Before, they answered
+  `INTERNAL` with the hint to report a bug.
 - **Cluster (M16): a proposal says that it covered shard 0 only (#1076).** On
   a cluster of more than one shard, forks replay shard 0's history only.
   `kronik propose`, `proposals show` and `promote` now warn of it (`warnings`

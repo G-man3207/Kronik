@@ -952,6 +952,82 @@ fn the_upgrade_check_replays_blob_turns_and_leaves_no_space_behind() {
     assert!(spaces.is_empty(), "the check left {spaces:?}");
 }
 
+/// A node that ran `op` with an upload as its body, and the LSN before that
+/// turn. The upload's file is then deleted from the store.
+fn missing_blob_node(dir: &std::path::Path, op: &str) -> (Proc, u64) {
+    let p = blob_node(dir);
+    media_fuel(&p);
+    let fork_at = p.settle();
+    let upload = upload(&p, dir, &document(200_000));
+    let id = BlobId::parse(&upload.hash).unwrap();
+    let body = pb::body::Value::Blob(upload);
+    let r = ingress(&p, http(op, "op=sum", body));
+    assert!(r.committed(), "{r:?}");
+    p.settle();
+    let store = p.node.blob_store().unwrap();
+    std::fs::remove_file(store.object_path(&Space::Main, &id)).unwrap();
+    (p, fork_at)
+}
+
+/// ADR 0120 §4: `kronik upgrade check` takes no lease, so a blob of its
+/// window that is not in the store fails it as BLOB_MISSING: no verdict,
+/// never a pass and never a difference, whether the root turn reads the blob
+/// or a callee does. It leaves no space behind.
+#[test]
+fn the_upgrade_check_of_a_missing_blob_is_blob_missing() {
+    for op in ["sum", "call"] {
+        let dir = tempdir();
+        drop(missing_blob_node(dir.path(), op));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let error = rt
+            .block_on(async {
+                let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+                kronik_fork::upgrade::check(
+                    &env,
+                    dir.path(),
+                    Duration::from_secs(6 * 3600),
+                    2,
+                    None,
+                )
+                .await
+            })
+            .map(|checked| checked.report)
+            .unwrap_err();
+        assert!(
+            error.starts_with("replay failed: BLOB_MISSING: blob b3:"),
+            "{op}: {error}"
+        );
+        assert_eq!(branch_names(dir.path()), ["main"], "{op}");
+    }
+}
+
+/// The daemon's replays meet the same missing blob: their answer has the
+/// code too, not INTERNAL.
+#[test]
+fn a_proposal_over_a_missing_blob_is_blob_missing() {
+    for op in ["sum", "call"] {
+        let dir = tempdir();
+        let (p, fork_at) = missing_blob_node(dir.path(), op);
+        let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+        let error =
+            p.rt.block_on(props.propose(
+                ProposeRequest {
+                    at: Some(fork_at),
+                    ..propose_request(vec![media_v2()])
+                },
+                p.owner(),
+            ))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            kronik_core::error::ErrorCode::BlobMissing,
+            "{op}: {error:?}"
+        );
+        assert!(error.message.starts_with("blob b3:"), "{op}: {error:?}");
+    }
+}
+
 /// B14's quota across an erasure (ADR 0119 as amended 2026-11-14, second
 /// note): an erased subject's blobs stop counting against their holder from
 /// the holder's next turn after the erasure on. A fork that replays across

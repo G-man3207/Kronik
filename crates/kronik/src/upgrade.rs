@@ -444,6 +444,11 @@ fn check_error(msg: String) -> ApiError {
         ApiError::new(ErrorCode::KeystoreIncomplete, msg[i..].to_owned()).with_hint(
             "The privacy keystore lacks a subject's key; `kronik integrity` lists the subjects.",
         )
+    } else if let Some((_, missing)) = msg.split_once("BLOB_MISSING: ") {
+        ApiError::new(ErrorCode::BlobMissing, missing).with_hint(
+            "Nothing was compared and no report was written. Restore the blob store from the \
+             backup the data directory came from, then run the check again.",
+        )
     } else if msg.to_ascii_lowercase().contains("corrupt") {
         ApiError::new(ErrorCode::StorageCorrupt, msg)
     } else {

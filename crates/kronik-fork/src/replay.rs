@@ -50,6 +50,9 @@ pub enum ReplayError {
     /// keystore lacks.
     #[error("replay failed: {0}")]
     KeyMissing(kronik_runtime::RunError),
+    /// A fork turn read a blob whose bytes are not in the blob store.
+    #[error("replay failed: BLOB_MISSING: {0}")]
+    BlobMissing(String),
     /// A sealed value of a subject this node's keystore erased reached a
     /// fork turn unopened. Not a missing key: the value is gone for good.
     /// The message does not name the subject (as `Unreadable::Erased`).
@@ -1297,15 +1300,17 @@ impl Runner {
         // The engine's instance pool had no room for the turn, or for a
         // callee it called: the turn did not run, so its outcome is not the
         // code's. The replay stops as one that could not run, never with a
-        // difference.
-        let callee = lock(&gate.state).unavailable.take();
-        let unavailable = callee.or_else(|| match &run {
-            Ok(out) if out.pool_exhausted => Some(out.outcome.message.clone()),
+        // difference. So does a callee that read a missing blob.
+        let callee = lock(&gate.state).callee_stopped.take();
+        let stopped = callee.or_else(|| match &run {
+            Ok(out) if out.pool_exhausted => {
+                Some(ReplayError::Unavailable(out.outcome.message.clone()))
+            }
             _ => None,
         });
-        if let Some(message) = unavailable {
+        if let Some(error) = stopped {
             let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
-            return Err(ReplayError::Unavailable(message));
+            return Err(error);
         }
         let mut out = match run {
             Ok(o) => o,
@@ -1689,6 +1694,7 @@ fn run_error(e: kronik_runtime::RunError, sealer: &kronik_privacy::sealer::Seale
             ReplayError::Erased
         }
         e @ kronik_runtime::RunError::KeyMissing(_) => ReplayError::KeyMissing(e),
+        kronik_runtime::RunError::BlobMissing(message) => ReplayError::BlobMissing(message),
         e => ReplayError::Host(e.to_string()),
     }
 }
@@ -1777,9 +1783,10 @@ struct GateState {
     /// A callee the replay could not verify ([`ForkTurn::erased`]): what it
     /// answered need not be what production's answered.
     unverified_callee: bool,
-    /// Why a callee could not run ([`ReplayError::Unavailable`]): the caller
-    /// could not either, and the replay stops with that.
-    unavailable: Option<String>,
+    /// Why a callee could not run ([`ReplayError::Unavailable`],
+    /// [`ReplayError::BlobMissing`]): the caller could not either, and the
+    /// replay stops with that.
+    callee_stopped: Option<ReplayError>,
 }
 
 /// The inline bytes of a fork turn's request body. Blob request bodies
@@ -3489,10 +3496,11 @@ impl ReplayGate {
                 .map_err(|e| {
                     // A callee that could not run: neither can its caller,
                     // whose turn stops here (`Runner::run_turn`).
-                    if let ReplayError::Unavailable(message) = &e {
-                        lock(&self.state).unavailable = Some(message.clone());
+                    let host = GateError::Host(e.to_string());
+                    if matches!(e, ReplayError::Unavailable(_) | ReplayError::BlobMissing(_)) {
+                        lock(&self.state).callee_stopped = Some(e);
                     }
-                    GateError::Host(e.to_string())
+                    host
                 })?;
             let o =
                 turn.record.outcome.take().ok_or_else(|| {
