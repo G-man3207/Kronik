@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Docs: time and fuel inside a turn (#1123, ADRs 0001 and 0002).** `kronik
+  explain FUEL_EXHAUSTED` states what JavaScript costs in fuel, and that a
+  loop which waits for a clock never ends. The actor guide on the wiki says,
+  per language, that a clock does not move during a turn, what a sleep does
+  (in Go, `time.Sleep` fails the turn) and how to wait with a timer. ADR 0002
+  says which fuel figures are current.
 - **Nightly workflow: the key and secret backends of M23 (#1107).** The `kms`
   job runs `scripts/e2e-keys.py` with a static build and the
   `secret-backends` job runs `scripts/e2e-secrets.py`, against OpenBao and the

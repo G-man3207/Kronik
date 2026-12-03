@@ -253,6 +253,24 @@ mod tests {
         }
     }
 
+    /// The cost model that ADR 0002 §7 promises, and that a clock does not
+    /// move during a turn (ADR 0001), with the guide's sections (#1123).
+    #[test]
+    fn fuel_exhausted_states_the_cost_model() {
+        let text = lookup("FUEL_EXHAUSTED").unwrap().text;
+        for says in [
+            "an empty turn costs about 2.3 million fuel",
+            "35 000 to 120 000",
+            "JSON body above about 200 KB",
+            "a clock does not move during a turn",
+            "kronik limits set",
+            "wiki/Writing-actors#fuel-in-javascript",
+            "wiki/Writing-actors#time-inside-a-turn",
+        ] {
+            assert!(text.contains(says), "{says}");
+        }
+    }
+
     /// `See also:` lines and `kronik explain <topic>` commands in the texts
     /// name existing topics.
     #[test]
