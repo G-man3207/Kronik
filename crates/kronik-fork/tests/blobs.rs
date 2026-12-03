@@ -75,7 +75,11 @@ fn ingress(p: &Proc, input: pb::HttpInput) -> TurnResult {
 }
 
 fn answer(r: &TurnResult) -> String {
-    match &r.outcome.output {
+    outcome_text(&r.outcome)
+}
+
+fn outcome_text(outcome: &pb::Outcome) -> String {
+    match &outcome.output {
         Some(pb::outcome::Output::Http(h)) => {
             match h.body.as_ref().and_then(|b| b.value.as_ref()) {
                 Some(pb::body::Value::Inline(s)) => match &s.value {
@@ -85,7 +89,7 @@ fn answer(r: &TurnResult) -> String {
                 other => panic!("not inline: {other:?}"),
             }
         }
-        other => panic!("{other:?}: {r:?}"),
+        other => panic!("{other:?}: {outcome:?}"),
     }
 }
 
@@ -1083,6 +1087,127 @@ fn a_replay_across_an_erasure_decides_the_quota_as_production_did() {
     assert_eq!(diff["summary"]["divergent_turns"], 0, "{diff:#}");
     assert_eq!(diff["responses"]["changed"], 0, "{diff:#}");
     assert_eq!(diff["summary"]["changed"], false, "{diff:#}");
+}
+
+/// The blobs of `subject` in fork `name`'s own space, by their files' headers.
+fn fork_blobs(dir: &std::path::Path, name: &str, subject: &str) -> Vec<BlobId> {
+    use kronik_blob::format::{HEADER_LEN, Header};
+    files(&dir.join("branches").join(name).join("blobs/objects"))
+        .into_iter()
+        .filter(|(_, bytes)| {
+            Header::decode(&bytes[..HEADER_LEN])
+                .unwrap()
+                .subject
+                .as_deref()
+                == Some(subject)
+        })
+        .filter_map(|(path, _)| BlobId::from_file_name(path.file_name()?.to_str()?))
+        .collect()
+}
+
+/// M26 criterion 12, a subject whose blobs only a fork's records reference:
+/// main refused the subject's `put` (the actor's quota), and the fork's code
+/// granted it. Main's index has no row for such a blob, so the erasure finds
+/// its file by its header, in the collector's pass that it asks for. A turn
+/// of the fork that reads it afterwards gets `erased` and is unverifiable. So
+/// is the subject's turn when the fork is replayed again, which stores no
+/// blob of it. Another subject's blob stays.
+#[test]
+fn an_erasure_deletes_the_blobs_that_only_a_forks_records_reference() {
+    let dir = tempdir();
+    let p = blob_node(dir.path());
+    p.rt.block_on(
+        p.node
+            .set_privacy_mode(pb::PrivacyState::On, audit(), false, p.owner()),
+    )
+    .unwrap();
+    p.rt.block_on(p.node.set_limits(
+        pb::Limits {
+            kind: "media".into(),
+            fuel: Some(2_000_000_000),
+            blob_bytes_per_actor: Some(2_200_000),
+            ..Default::default()
+        },
+        audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    let put = |size: u64, subject: &str| {
+        let tagged =
+            pb::body::Value::Inline(pb::Sealable::new_plain(Some(subject.into()), Vec::new()));
+        let r = p.ingress(
+            ActorRef::parse("media/a").unwrap(),
+            http("put", &format!("size={size}"), tagged),
+            Some(subject),
+        );
+        assert!(r.committed(), "{r:?}");
+        answer(&r)
+    };
+    // media/a holds the 1 MB that media-alt's `put` would store.
+    let size = 1_000_000u64;
+    let alt: Vec<u8> = (0..size).map(|i| ((i * 17 + 3) % 241) as u8).collect();
+    let body = pb::body::Value::Blob(upload(&p, dir.path(), &alt));
+    assert_eq!(answer(&ingress(&p, http("retain", "", body))), "retained");
+    let fork_at = p.settle();
+    // Main's `put` stores another 1 MB, media-alt's the one it holds. So
+    // user:1's 1 MB is past the quota in main and within it in the fork.
+    assert!(ok(&p, "put", &format!("size={size}")).starts_with("blob b3:"));
+    assert!(put(1000, "user:2").starts_with("blob b3s:"));
+    assert_eq!(put(size, "user:1"), "quota-exceeded");
+    p.settle();
+
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    new_fork(&p, &props, "own", fork_at, false, Some("media-alt"));
+    let run = || -> serde_json::Value {
+        let options = DiffOptions {
+            mode: Mode::Continuous,
+            ..DiffOptions::default()
+        };
+        serde_json::from_slice(&replay_fork(&p, &props, "own", options, None)).unwrap()
+    };
+    let diff = run();
+    assert_eq!(diff["summary"]["divergent_turns"], 3, "{diff:#}");
+    assert_eq!(diff["summary"]["unverifiable"], 0, "{diff:#}");
+    let blobs = fork_blobs(dir.path(), "own", "user:1");
+    let [blob] = blobs[..] else {
+        panic!("{blobs:?}: {diff:#}");
+    };
+    let row = p.node.store().db().blob(&blob.to_string()).unwrap();
+    assert_eq!(row, None, "no record of main references it");
+    let theirs = fork_blobs(dir.path(), "own", "user:2");
+    assert_eq!(theirs.len(), 1);
+
+    let send = |name: &str, body: &str| {
+        let actor = ActorRef::parse("media/a").unwrap();
+        p.rt.block_on(props.fork_send("own", actor, msg(name, body), p.owner()))
+            .unwrap()
+    };
+    let read = || {
+        send("remember-text", &format!("{blob} {size}"));
+        send("forged-get", "")
+    };
+    let text = |turn: &kronik_fork::ForkTurn| outcome_text(turn.record.outcome.as_ref().unwrap());
+    let before = read();
+    assert_eq!(text(&before), "read 1");
+    assert!(!before.erased, "{before:?}");
+
+    p.rt.block_on(p.node.erase_subject("user:1", audit(), false, p.owner()))
+        .unwrap();
+    wait_until("the erasure is done with user:1's blob", || {
+        p.rt.block_on(p.node.pending_erasures()).unwrap() == 0
+    });
+    assert_eq!(fork_blobs(dir.path(), "own", "user:1"), []);
+    assert_eq!(fork_blobs(dir.path(), "own", "user:2"), theirs);
+    let after = read();
+    assert_eq!(text(&after), "erased");
+    assert!(after.erased, "{after:?}");
+
+    let diff = run();
+    assert_eq!(diff["summary"]["divergent_turns"], 2, "{diff:#}");
+    assert_eq!(diff["summary"]["unverifiable"], 1, "{diff:#}");
+    assert_eq!(fork_blobs(dir.path(), "own", "user:1"), []);
+    assert_eq!(fork_blobs(dir.path(), "own", "user:2"), theirs);
 }
 
 /// The first LSN the main log still holds: its first segment's name.

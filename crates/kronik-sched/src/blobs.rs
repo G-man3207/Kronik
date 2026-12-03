@@ -134,8 +134,9 @@ struct Slot {
     writer: Option<BlobWriter>,
     /// The scrubber, and how many secret values it matches.
     scrub: Option<(StreamScrubber<'static>, usize)>,
-    /// A writer of a subject erased since the turn began: it stores nothing,
-    /// and every write and its finish answer `erased`.
+    /// A writer of a subject erased since the turn began, or in a fork of one
+    /// that has no key since: it stores nothing, and every write and its
+    /// finish answer `erased`.
     refused: bool,
 }
 
@@ -510,6 +511,21 @@ impl Inner {
         }
     }
 
+    /// A writer that stores nothing: its writes and its finish answer
+    /// `erased`.
+    fn refused(&self) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.writers).insert(
+            id,
+            Slot {
+                writer: None,
+                scrub: None,
+                refused: true,
+            },
+        );
+        id
+    }
+
     /// Brings the writer's scrubber up to the turn's secrets: none while
     /// the turn has used no secret, a new matcher when it has more.
     /// Returns bytes the switch emitted.
@@ -625,21 +641,15 @@ impl BlobHost for TurnBlobs {
         Box::pin(async move {
             let keys = loop {
                 if inner.erased_since(subject.as_deref()) {
-                    let id = inner.next.fetch_add(1, Ordering::Relaxed);
-                    lock(&inner.writers).insert(
-                        id,
-                        Slot {
-                            writer: None,
-                            scrub: None,
-                            refused: true,
-                        },
-                    );
-                    return Ok(id);
+                    return Ok(inner.refused());
                 }
                 let Some(subject) = &subject else { break None };
-                match inner.keys(subject)? {
-                    Some(keys) => break Some(keys),
-                    None => inner.granted(subject).await?,
+                match inner.keys(subject) {
+                    Ok(Some(keys)) => break Some(keys),
+                    Ok(None) => inner.granted(subject).await?,
+                    // A fork's writer of an erased subject.
+                    Err(BlobHostError::Erased) => return Ok(inner.refused()),
+                    Err(error) => return Err(error),
                 }
             };
             let writer = inner
