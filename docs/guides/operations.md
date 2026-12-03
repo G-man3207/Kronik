@@ -1264,6 +1264,31 @@ when = "has(diff.base.shards)"
 action = "require_approval"
 ```
 
+A message, a call or a `kronik send` for an actor of another shard goes to
+that shard's leader, which answers once its turn has committed (ADR 0173).
+The wait has no timeout of its own, so a busy shard is waited for as the
+sender's own would be: a call until the caller's `--effect-timeout`, a message
+until its turn has committed, a `kronik send` until its client stops waiting.
+Meanwhile the sender pings the connection every 5 s (HTTP/2). The attempt
+fails when the connection breaks, when a ping has no answer within 5 s, or
+when the sender's member has not heard from the shard's leader for an election
+timeout (about a second) or hears from another one. It is then sent again
+until the shard answers, and the input runs once. So a connection that died
+without a word is given up within 10 s, and an input that waits longer on a
+live one is behind other turns of its shard.
+
+A call that the caller's timeout ends is recorded as a timeout in both cases.
+To tell them apart, look at the shard in `kronik cluster status` on the
+sender's member: the shard is slow while `leader_member_id` names a member,
+and has no leader that this member hears from while it is null.
+
+Resends of dead letters, calls to foreign actors and the shards' parts of
+`kronik privacy erase`, `status` and `reseal` wait with the same pings, but
+are not sent again. The other requests between members keep the cluster port's
+timeout of 10 s (reads of another shard, copies of code, keys and secrets),
+and a gateway request for another shard's actor waits for `[gateway] timeout`
+and 5 s more.
+
 Secrets work on every shard (ADR 0178). `kronik secret set`, `delete`,
 `link` and `unlink` are configuration of the whole cluster, like a grant:
 the command answers once every shard has the change, at most 10 s later
@@ -1273,7 +1298,14 @@ backend it gets from the leader of shard 0, the only member that asks the
 backends, so `[secrets.backends]` and their credentials must be there on
 every member that can lead shard 0. While shard 0 has no leader, such an
 effect waits for `[secrets] fetch_timeout` and then answers
-`SECRET_UNAVAILABLE`. Upgrade every member before the first secret is set.
+`SECRET_UNAVAILABLE`.
+
+Upgrade every member of a cluster of several shards before its first secret
+is set: an older version ignores the epoch in a secret version's record, and
+would not use the version that a turn's configuration names. A cluster that a
+`0.7.0-dev` build from before ADR 0178 (2026-12-02) made from a node with
+linked secrets did not copy their links to the other shards, and an upgrade
+does not copy them either: make such a cluster again.
 
 Privacy mode and erasure work on every shard (ADR 0181). `kronik privacy mode`
 and `privacy erase` are configuration of the whole cluster and answer once
