@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The installed units' hardening (#1103, ADR 0027).** A test per unit that
+  `serve --init` installs fails when it loses `NoNewPrivileges`, gains
+  `RestrictSUIDSGID=`, or gains or loses `User=`; no test read the nonroot
+  service's units before. The new `root` job of the `isolation` workflow runs
+  the foreign suite under the unit of the installed root service, not only
+  outside systemd (`gh workflow run isolation.yml -f proofs=root`).
 - **Where the microVM proofs ran (#1126, ADRs 0064, 0095, 0096 and 0133).**
   The evidence of the `isolation` workflow names the vendor of the runner's
   CPU, and evidence without it fails. ADR 0095 lists the runs of 2026-11-14

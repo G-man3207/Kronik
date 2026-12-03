@@ -5,9 +5,11 @@
   Amended for v0.3: M14's sandbox copies run `runsc restore`, so the unit
   drops it (see "Without `RestrictSUIDSGID` (M14)"). Amended 2026-11-22
   with why the root unit lacks each setting the nonroot unit has (see "The
-  root unit next to the nonroot unit").
-- **Date:** 2026-10-27, amended 2026-10-28 (v0.1 and v0.3) and 2026-11-22;
-  v0.3's evidence under the installed unit 2026-10-29
+  root unit next to the nonroot unit"). Amended 2026-12-03 with the tests of
+  the three installed units and the job that runs the foreign suite under the
+  root unit (see "The foreign suite under the installed root unit").
+- **Date:** 2026-10-27, amended 2026-10-28 (v0.1 and v0.3), 2026-11-22 and
+  2026-12-03; v0.3's evidence under the installed unit 2026-10-29
 
 ## Context
 
@@ -291,6 +293,34 @@ exactly these):
 - With `User=root`, `CapPrm` lacks bit 7 (`CAP_SETUID`) and `run` fails
   with the gofer EPERM.
 
+## The foreign suite under the installed root unit
+
+Amended 2026-12-03 (#1103). The `root` job of the manual `isolation` workflow
+(ADR 0133) installs the root service with the built binary and runs the whole
+of `kronik --test foreign` under its unit: a drop-in puts the suite in the
+daemon's place (`ExecStart=`) and changes nothing of the sandbox, and the
+daemons that the suite starts inherit it. The job keeps the unit, the log and
+the process's capability sets, and fails unless every test ran and passed with
+`NoNewPrivs 1`.
+
+- **Hosted run 47208809247, 2026-12-03** (Ubuntu 24.04.5, Linux 7.0, systemd
+  255, Intel): 11 tests passed, none was skipped. Inside the unit `CapInh 0`,
+  `CapPrm 000001f3fdfeffff`, `NoNewPrivs 1`.
+- **A disposable Debian 13 host, the same day** (Linux 6.12, systemd 257): the
+  same, through the same script. As controls, with one drop-in each:
+  - `RestrictSUIDSGID=yes`: the job fails. `runsc restore` of the Postgres
+    fork's copy exits 128 (root cause 2); the other ten tests pass.
+  - `User=root`: `serve --init` itself refuses the service, because the `caps`
+    check finds no `CAP_SETUID` (root cause 1).
+
+The suite acts as root of the host (it lists sandboxes, network namespaces and
+cgroups, and starts daemons without `--rootless`), so it does not run as the
+nonroot service's user. The evidence for that service is the workflow's `m21`
+job, which starts the hostile actor and the Postgres fork under the installed
+nonroot unit (ADR 0064).
+
+To repeat it: `gh workflow run isolation.yml -f proofs=root`.
+
 ## Alternatives
 
 - **`NoNewPrivileges=no`.** It fixes problem 1, but then any setuid binary
@@ -312,7 +342,9 @@ exactly these):
 - Foreign actors work under the installed unit, which they never did in a
   release.
 - The foreign suites should also run under the installed unit, not only
-  outside systemd. Both problems stayed hidden because no test did.
+  outside systemd. Both problems stayed hidden because no test did. Since
+  2026-12-03 the foreign suite does, under the root unit (see "The foreign
+  suite under the installed root unit").
 - M21 replaces this unit with a non-root one (`User=kronik`, a user
   namespace for the sandboxes). The `User=` trap does not apply there: a
   non-root daemon gets its capabilities inside its own user namespace, not
