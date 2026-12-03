@@ -106,7 +106,9 @@ must hold per shard and across them.
 - The cluster tests in `kronik-sim` run three shards on simulated disks
   with crashes, torn and lost writes, failing fsyncs, lost and duplicated
   calls and ±30 s clock jumps (`tests/shards.rs`), next to the Raft tests
-  (`tests/cluster.rs`).
+  (`tests/cluster.rs`). Their nodes' links do not pace: the limits of point 7
+  have unit tests with a stepped clock (`crates/kronik/src/cluster.rs`,
+  #1109), over all members' sends at once and one limit at a time.
 - A shard's leadership change costs a node start: the replay from its last
   applied LSN.
 - Every member holds every shard's data. Snapshot install and placement on
