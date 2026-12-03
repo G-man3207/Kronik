@@ -794,9 +794,10 @@ impl Node {
     }
 
     /// A reader of `hash`'s bytes for `kronik blobs get`, with its index
-    /// row (its subject decides who may read it). `BLOB_NOT_FOUND` for a
-    /// blob the index does not know (or with blobs off), `SUBJECT_ERASED`,
-    /// `BLOB_MISSING`.
+    /// row (its subject decides who may read it). The reader holds a lease
+    /// on the blob, renewed until it is dropped (ADR 0120 §4).
+    /// `BLOB_NOT_FOUND` for a blob the index does not know (or with blobs
+    /// off), `SUBJECT_ERASED`, `BLOB_MISSING`.
     pub async fn blob_content(
         &self,
         hash: &str,
@@ -825,6 +826,10 @@ impl Node {
             key_version: row.key_version,
         })
         .map_err(blob_error)?;
+        // Before the file is opened: from here on no pass deletes it.
+        let lease = store.leases().take("download");
+        lease.add(id);
+        lease.keep_alive(&self.env);
         let access = self.sealer().blob_key_access();
         let reader = store
             .reader(&Space::Main, &meta, &access)
@@ -846,7 +851,7 @@ impl Node {
                 }
                 other => blob_error(other),
             })?;
-        Ok((row, reader))
+        Ok((row, reader.under(lease)))
     }
 }
 

@@ -323,6 +323,60 @@ fn a_fork_keeps_its_base_and_the_records_after_its_point() {
     assert!(!p.exists(&base) && !p.exists(&after));
 }
 
+/// ADR 0120 §4: an API download holds a lease for as long as its reader
+/// lives, renewed past `[blobs] lease_ttl`. The blob's last record is
+/// compacted away, so only the lease keeps it: immediate passes leave it,
+/// `blobs inspect` names the lease, and the whole blob still reads. Once the
+/// reader is dropped, the next pass deletes it.
+#[test]
+fn a_download_holds_a_lease_while_its_reader_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(dir.path(), Duration::from_secs(1));
+    let blob = p.blob_turn(300_000, "");
+    p.traffic(80);
+    p.compact();
+    let unrooted = dry(&p);
+    assert_eq!(unrooted.len(), 1, "{unrooted:?}");
+    assert_eq!(unrooted[0].reason, UnrootedReason::OutOfRetention);
+
+    let store = p.node.blob_store().unwrap().clone();
+    let id = kronik_blob::BlobId::parse(&blob.hash).unwrap();
+    let (_, reader) = p.rt.block_on(p.node.blob_content(&blob.hash)).unwrap();
+    assert_eq!(store.leases().holders(), ["download"]);
+    assert!(store.leases().is_leased(&id));
+    assert!(dry(&p).is_empty(), "the plan lists a blob being downloaded");
+    std::thread::sleep(Duration::from_millis(1500));
+    for _ in 0..2 {
+        let pass = p.gc(SweepOptions {
+            immediate: true,
+            ..Default::default()
+        });
+        assert_eq!(pass.report.deleted, 0, "{pass:?}");
+    }
+    assert!(p.exists(&blob), "the collector deleted it under a download");
+    let inspect =
+        p.rt.block_on(p.node.blob_inspect(&blob.hash, false))
+            .unwrap();
+    assert!(
+        matches!(inspect.roots[..], [kronik_sched::blob_gc::BlobRoot::Lease]),
+        "{:?}",
+        inspect.roots
+    );
+    let read: usize = (0..reader.frames())
+        .map(|i| p.rt.block_on(reader.frame(i)).unwrap().len())
+        .sum();
+    assert_eq!(read, 300_000);
+
+    drop(reader);
+    assert!(!store.leases().is_leased(&id));
+    let pass = p.gc(SweepOptions {
+        immediate: true,
+        ..Default::default()
+    });
+    assert_eq!(pass.report.deleted, 1, "{pass:?}");
+    assert!(!p.exists(&blob));
+}
+
 /// Review R-2 (erasure), the collector's side: an upload whose turn waits
 /// longer than `[blobs] lease_ttl` for its actor, before any record names
 /// it, is kept only by the upload's lease. The gateway keeps that lease

@@ -352,7 +352,7 @@ impl Drop for Lease { /* removes it */ }
 | --- | --- | --- | --- |
 | a turn (`TurnBlobs`) | a set: `T` and created blobs | every host call and every 30 s while it waits | after its record is applied, or when the attempt is abandoned |
 | an upload | a set: its blob | the spool, and the job while queued | after the root turn's record is applied |
-| a response or API download | a set: its blob | per frame | at the end of the stream |
+| a response or API download | a set: its blob | every quarter of the TTL, at most every 30 s | at the end of the stream |
 | a replay, proposal, catch-up, rebase, preview run | a floor at its fork point, and a set for blobs it reads from fork spaces or (rebase) copies into main's store | per root input | at the end of the run, after the records that reference copied blobs are applied |
 
 `kronik upgrade check` runs in its own process and takes no lease (ADR 0120

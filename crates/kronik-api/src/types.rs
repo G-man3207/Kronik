@@ -1990,7 +1990,7 @@ pub struct BlobsStatusResponse {
     /// Records at or after this LSN keep their blobs (the lowest of the
     /// log's first LSN, each fork's point + 1 and each replay's floor).
     pub floor: Option<u64>,
-    /// Leases held in the daemon's memory: turns, uploads, streams, replays.
+    /// Leases held in the daemon's memory: turns, uploads, streams, downloads, replays.
     pub leases: u64,
     /// Free bytes of the data directory's file system.
     pub free_bytes: Option<u64>,
