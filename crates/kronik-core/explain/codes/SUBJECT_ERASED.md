@@ -2,6 +2,8 @@ The data belongs to a subject that was erased with `kronik privacy erase`. Erasu
 
 A turn fails with this code when its input, or a result it recorded, belongs to an erased subject. So does one that ran while the subject was erased and whose SQL depends on a row that went: what it wrote, sent and scheduled is dropped, and its effects and compensations stay.
 
+In a cluster of several shards (M16), each shard learns of an erasure when it copies its record, so a value may be on its way from a shard that does not know of it yet. What an actor sends to an actor of another shard is stamped with the newest erasure that the sender's shard knew of when it left. A value of a subject that was erased since fails the turn it arrives in with this code, whichever of the two shards copied the erasure first (ADR 0181).
+
 This is permanent by design. Do not retry: the data cannot be recovered, and code that needs it must handle its absence.
 
 See also: `subject`, `sealed-value`, `privacy-mode`.

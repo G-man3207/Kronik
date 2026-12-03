@@ -39,6 +39,13 @@ stand alone for validators: the behavior diff,
 [turn.schema.json](turn.schema.json). Tests validate real diffs and turns
 against both.
 
+In the turn JSON of a connection's close, `input.close.restart_after_lsn` is
+a number only when `cause` is `restart`, and null otherwise. Its connection
+was lost with the process that held it: the daemon restarted or, in a
+cluster, the leader of shard 0 changed. A frame in a record of the actor's
+shard above that LSN was never written to the client; whether one at or
+below it was is unknown, and `frames_written` is null.
+
 | Command | `--json` prints |
 | --- | --- |
 | `kronik serve` | no JSON: the daemon; it refuses --json |

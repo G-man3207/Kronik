@@ -8,6 +8,19 @@ The turn that needed the blob is not recorded; an HTTP client gets `500
 BLOB_MISSING`. Nothing else is affected. Restore the blob store from the
 backup the data directory came from.
 
+In a cluster (M16) each member has its own copy of the blobs of the shards it
+follows, and a follower fetches a blob from the shard's leader before it
+writes a record that refers to it (ADR 0175). A blob that the leader does not
+have either is left out, and the follower logs
+`the leader has no copy of a blob its entries reference`. Once that member
+leads the shard, it reads the blob as the old leader did: with this code, or
+as erased (`SUBJECT_ERASED`) when its subject was. A follower has no backup to
+restore. A member that fetched the blob before the leader lost it may still
+have the file, under `blobs/objects` in its data directory for shard 0 and
+under `shards/<shard>/blobs/objects` for another shard. Copy it to the same
+path on the members that lack it, readable by the daemon's user: the next read
+finds it, without a restart.
+
 From a replay (a proposal, `kronik replay`, a preview) or `kronik upgrade
 check`, it means a replayed turn needed the blob: nothing was compared, and the
 check writes no report. It is not a behavior difference.

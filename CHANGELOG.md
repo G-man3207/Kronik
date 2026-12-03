@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Docs: what the cluster changed (#1124, ADRs 0173 to 0181).** `kronik
+  explain` says what `BLOB_MISSING`, `UNAVAILABLE`, `SUBJECT_ERASED` and
+  `FOREIGN_UNAVAILABLE` mean on a cluster, and how to repair a blob that only
+  some members have. The JSON reference has `restart_after_lsn` of a closed
+  connection, and the CLI reference says when `kronik cluster init` refuses.
+  The operations guide says how an input for another shard waits and fails,
+  and which clusters have to be made again because of their linked secrets.
 - **Cluster (M16): tests of three claims (#1109).** The limits of a grant's
   `--rate` over a cluster (ADR 0171) have unit tests. The Raft simulation's
   planted bugs (ADR 0168) run with the tests, and the ADR gives the seeds that
