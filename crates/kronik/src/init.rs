@@ -1903,6 +1903,57 @@ mod tests {
         assert_eq!(super::ROOT_UNIT.matches("@CONFIG@").count(), 2);
     }
 
+    /// The hardening lines of ADR 0027 in a unit as `serve --init` installs it.
+    /// systemd takes the last assignment of a key, so `values` is all of them:
+    /// a second line that reverts the first one fails too.
+    fn assert_hardening(template: &str, user: &[&str]) {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let installed = unit(
+            template,
+            &host(dir.path(), None),
+            Path::new(DEFAULT_PATH),
+            &Config::default(),
+            257,
+        )
+        .unwrap();
+        let values = |key: &str| -> Vec<&str> {
+            installed
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .filter(|(name, _)| name.trim() == key)
+                .map(|(_, value)| value.trim())
+                .collect()
+        };
+        let no_new_privileges = values("NoNewPrivileges");
+        assert!(
+            matches!(no_new_privileges[..], ["yes" | "true"]),
+            "{no_new_privileges:?}: {installed}"
+        );
+        // Not even `no`: M14's `runsc restore` needs `openat2`.
+        assert!(values("RestrictSUIDSGID").is_empty(), "{installed}");
+        assert_eq!(values("User"), user, "{installed}");
+    }
+
+    #[test]
+    fn the_installed_root_unit_keeps_the_hardening_lines_of_adr_0027() {
+        // With an explicit User=, systemd takes CAP_SETUID from the daemon and
+        // no sandbox starts.
+        assert_hardening(super::ROOT_UNIT, &[]);
+    }
+
+    #[test]
+    fn the_installed_nonroot_unit_keeps_the_hardening_lines_of_adr_0027() {
+        assert_hardening(super::UNIT, &["kronik"]);
+    }
+
+    /// The nonroot service's other unit: a short-lived root setup, which pins
+    /// the daemon's user namespace (ADR 0060).
+    #[test]
+    fn the_installed_namespace_unit_keeps_the_hardening_lines_of_adr_0027() {
+        assert_hardening(super::USERNS_UNIT, &[]);
+    }
+
     /// The configuration is written to the path `--config` names, so the unit
     /// that starts the daemon and cleans up after it must name that path too.
     #[test]

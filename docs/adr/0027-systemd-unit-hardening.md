@@ -104,8 +104,15 @@ filter, so Kronik cannot work around it.
   `CapabilityBoundingSet`. The settings the nonroot unit added later, and
   what was measured about `ProtectKernelTunables`, are in "The root unit
   next to the nonroot unit".
-- A unit test (`init.rs`) fails if the unit gains a `User=` or
-  `RestrictSUIDSGID=` line, or loses `NoNewPrivileges=true`.
+- A test per installed unit (`init.rs`) reads the unit as `serve --init`
+  writes it: the root unit, the nonroot unit and the nonroot service's
+  namespace unit (`kronik-userns.service`). It fails if the unit loses
+  `NoNewPrivileges`, gains a `RestrictSUIDSGID=` line, or gains or loses
+  `User=`: only the nonroot unit has one, `User=kronik` (the namespace unit
+  is a short-lived root setup, ADR 0060). Another test pins the digest of the
+  root unit as it is written by default. (Amended 2026-12-03, #1103. The test
+  this named until then left on 2026-11-07, when `serve --init` began to
+  install two kinds of service.)
 
 ## Without `RestrictSUIDSGID` (M14)
 
