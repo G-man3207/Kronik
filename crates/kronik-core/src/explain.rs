@@ -235,6 +235,24 @@ mod tests {
         );
     }
 
+    /// The codes that mean something more on a cluster (ADRs 0172 to 0181)
+    /// say what (#1124).
+    #[test]
+    fn codes_with_a_case_of_a_cluster_say_so() {
+        for (code, says) in [
+            ("BLOB_MISSING", "A follower has no backup"),
+            ("ERASURE_BLOCKED", "(ADR 0181)"),
+            ("FOREIGN_UNAVAILABLE", "on the member that leads shard 0"),
+            ("NOT_LEADER", "`kronik cluster status`"),
+            ("SECRET_UNAVAILABLE", "(ADR 0178)"),
+            ("SUBJECT_ERASED", "to an actor of another shard"),
+            ("UNAVAILABLE", "could not ask every shard"),
+        ] {
+            let text = lookup(code).unwrap().text;
+            assert!(text.contains("cluster") && text.contains(says), "{code}");
+        }
+    }
+
     /// `See also:` lines and `kronik explain <topic>` commands in the texts
     /// name existing topics.
     #[test]

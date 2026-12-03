@@ -201,6 +201,19 @@ The turn that needed the blob is not recorded; an HTTP client gets `500
 BLOB_MISSING`. Nothing else is affected. Restore the blob store from the
 backup the data directory came from.
 
+In a cluster (M16) each member has its own copy of the blobs of the shards it
+follows, and a follower fetches a blob from the shard's leader before it
+writes a record that refers to it (ADR 0175). A blob that the leader does not
+have either is left out, and the follower logs
+`the leader has no copy of a blob its entries reference`. Once that member
+leads the shard, it reads the blob as the old leader did: with this code, or
+as erased (`SUBJECT_ERASED`) when its subject was. A follower has no backup to
+restore. A member that fetched the blob before the leader lost it may still
+have the file, under `blobs/objects` in its data directory for shard 0 and
+under `shards/<shard>/blobs/objects` for another shard. Copy it to the same
+path on the members that lack it, readable by the daemon's user: the next read
+finds it, without a restart.
+
 From a replay (a proposal, `kronik replay`, a preview) or `kronik upgrade
 check`, it means a replayed turn needed the blob: nothing was compared, and the
 check writes no report. It is not a behavior difference.
@@ -562,6 +575,8 @@ Typical causes:
 - `foreign add`: the registry (or the layout directory) did not answer within `[foreign] pull_timeout`. Check that it is reachable, or raise `pull_timeout`, and add the actor again.
 - Another daemon holds `[foreign] run_dir`, so this one runs no foreign actors.
 - An explicit microVM actor has missing or unverifiable pinned tools, a root image that cannot be formatted, insufficient disk reserve, or an existing data drive that is not a private, fully allocated 1 GiB regular file. Inspect the retained formatter/startup diagnostics; do not truncate or replace existing data to make admission pass.
+
+In a cluster of several shards (M16), every foreign actor's sandbox runs on the member that leads shard 0, and calls from actors of the other shards are sent there (ADR 0180). Such a call gets this code when it did not get there: shard 0 has no leader, or its leader cannot be reached. When another member takes shard 0 over, it starts the sandboxes with the `/data` it has itself, so every member that can lead shard 0 needs `runsc`. A call whose answer was lost after it was sent fails with a network error without this code, as when the sandbox stops answering: it may have been carried out.
 
 To fix it, check the foreign actor's state and its logs:
 
@@ -1303,6 +1318,8 @@ The data belongs to a subject that was erased with `kronik privacy erase`. Erasu
 
 A turn fails with this code when its input, or a result it recorded, belongs to an erased subject. So does one that ran while the subject was erased and whose SQL depends on a row that went: what it wrote, sent and scheduled is dropped, and its effects and compensations stay.
 
+In a cluster of several shards (M16), each shard learns of an erasure when it copies its record, so a value may be on its way from a shard that does not know of it yet. What an actor sends to an actor of another shard is stamped with the newest erasure that the sender's shard knew of when it left. A value of a subject that was erased since fails the turn it arrives in with this code, whichever of the two shards copied the erasure first (ADR 0181).
+
 This is permanent by design. Do not retry: the data cannot be recovered, and code that needs it must handle its absence.
 
 See also: [`subject`](concepts/glossary.md#subject), [`sealed-value`](concepts/glossary.md#sealed-value), [`privacy-mode`](concepts/glossary.md#privacy-mode).
@@ -1403,6 +1420,8 @@ The daemon cannot serve the request right now: it is starting or shutting down, 
 To fix it, retry shortly. If it persists, read the message and the daemon log. Below the reserve, free disk space (old snapshots, foreign actors' data; `kronik foreign remove` and rollback still work) or lower the reserve. After a fatal error, fix the cause, for example a full disk, and restart the daemon.
 
 For `serve`, `restore`, `keys wrap` or first key creation during `serve --init`, this also means another daemon or offline operation owns the data-directory lock. Stop that owning process, or use a different `--data-dir`. A missing or stale API socket is not evidence that the directory is free. Do not remove key files or bypass the ownership check.
+
+In a cluster of several shards (M16), it also means that an operation on the whole cluster could not ask every shard: a shard has no leader, or its leader does not answer, and the message names it (`shard 3: ...`). `kronik privacy erase` checks the erasure on every shard before it erases anything, so with that message no key and no value is gone (ADR 0181). `kronik privacy status` and `reseal` ask every shard too; a reseal that fails this way has resealed the shards it reached. Run the command again once `kronik cluster status` names a leader of every shard, which an election takes a second or two to make. A request for an actor of a shard without a leader answers `NOT_LEADER` instead. From `kronik token create` or `revoke` in a cluster, it means that the leader of shard 0 made the change but a majority did not record it, as when it lost shard 0 meanwhile: `kronik token list` on the new leader shows whether the change is there (ADR 0175).
 
 From a CLI command, it can also mean that the CLI could not reach the daemon: nothing listens on the socket or at the URL, or the socket's permissions keep the user out (run as root or as a member of the socket's group). As root, the CLI also refuses a socket that another user could redirect, so that root's connection and token cannot be sent elsewhere: a directory on the socket's path belongs to another user, or the socket is not one that its directory's owner made and serves. The message says which. Use a socket on a path that only root controls, or run the command as the user that owns the socket's directory.
 

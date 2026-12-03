@@ -2486,6 +2486,8 @@ peak RSS by less than 2 MiB
 - **`BLOB_MISSING`** means a record or the state references a blob whose
   file is gone, which should never happen. Its causes are a file removed
   by hand, a disk that lost it, or a restore with `--allow-missing-blobs`.
+  In a cluster, another member may still have the file
+  (`kronik explain BLOB_MISSING`).
   `kronik_blob_missing_total` counts it, and shipping goes on without it
   (below). `kronik blobs inspect <hash> --verify` checks a file whole.
 
