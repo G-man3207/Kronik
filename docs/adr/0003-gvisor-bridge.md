@@ -31,8 +31,9 @@ https://github.com/G-man3207/Kronik/wiki/Spikes.
 **Test VPS.** Debian 13 (trixie), kernel 6.12.111+deb13-cloud-amd64, 2 vCPU
 Intel Xeon (Skylake) under KVM without nested virtualization (no `vmx` or
 `svm` flag, no `/dev/kvm`), 3.7 GiB RAM, cgroup v2, systemd 257. The brief
-assumes Ubuntu 24.04; nothing here depends on the distribution, but the
-numbers should be rechecked on Ubuntu 24.04 when such a test VPS exists.
+assumes Ubuntu 24.04; nothing here depends on the distribution. The numbers
+are this VPS's and were not measured again on Ubuntu 24.04
+([amendment](#amendment-2026-12-03-sandbox-metrics-and-installation)).
 
 **gVisor packaging.** The pinned release is `release-20261019.0` (OCI spec
 1.2.1). Since 2026-07, gVisor releases are a tarball (`gvisor.tar.zstd` or
@@ -146,9 +147,10 @@ sandbox processes in it, and removes it on `runsc delete`.
 ### 7. Installation
 
 `install.sh` installs a pinned gVisor release tarball into `/usr/local/bin`
-(`runsc` plus `gvisor-bin/`) after checking its SHA-512, or uses gVisor's
-signed apt repository on Debian and Ubuntu. `scripts/install-runsc.sh` does
-the former.
+(`runsc` plus `gvisor-bin/`) after checking its SHA-512, with
+`scripts/install-runsc.sh`. That is the only route; gVisor's signed apt
+repository is not used
+([amendment](#amendment-2026-12-03-sandbox-metrics-and-installation)).
 
 ## Measurements
 
@@ -315,3 +317,11 @@ only runsc's containers.
 - The metrics of the microVM level itself (ADR 0096) are not part of this. A
   microVM actor has the series above, of the cgroup that holds its VMM. The
   foreign suite checks gVisor and trusted actors; no test scrapes a microVM.
+
+**Installation (§7).** The apt route was never built. The tarball with its
+pinned SHA-512 is one route for every distribution, and a check of the exact
+bytes that Kronik is tested with.
+
+**The numbers on Ubuntu 24.04 (Context).** The recheck that the context asked for
+was not made, and the sentence that asked for it is gone: the measurements are a
+record of the spike's VPS.
