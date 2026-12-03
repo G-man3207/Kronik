@@ -70,6 +70,9 @@
 //!   replies the first ready list and both answers
 //! - `wstream`: one request whose body (the spec's body) is written one byte
 //!   at a time through `check-write`, `subscribe` and `poll`
+//! - `wready`: one request; asks whether its response is ready before and
+//!   after it writes the body, and 200 times whether the body takes bytes,
+//!   then waits: replies what `ready` said and the answer
 //! - `wstall`: starts a request, never finishes its body, waits for it
 //! - `wleave`: starts a request, finishes its body and returns without
 //!   waiting (a `fetch` nobody awaits)
@@ -512,7 +515,7 @@ fn run(op: &str, body: &[u8]) -> Result<String, HandlerError> {
             Ok("x".repeat(n))
         }
         #[cfg(feature = "wasi-http")]
-        "wfetch" | "wfetch2" | "wfetch3" | "wleave" | "wstream" | "wstall" | "wdrop" => Ok(wasi_http_ops::run(op, &text)),
+        "wfetch" | "wfetch2" | "wfetch3" | "wleave" | "wstream" | "wready" | "wstall" | "wdrop" => Ok(wasi_http_ops::run(op, &text)),
         #[cfg(feature = "wasi-http-blobs")]
         "wbig" => Ok(wasi_http_ops::big(&text)),
         #[cfg(feature = "wasi-http-blobs")]
@@ -932,6 +935,27 @@ mod wasi_http_ops {
                     }
                     OutgoingBody::finish(s.body, None).map_err(|e| format!("finish: {e:?}"))?;
                     Ok(wait(s.future))
+                }
+                "wready" => {
+                    let s = start(text)?;
+                    let before = s.future.subscribe().ready();
+                    let writable = {
+                        let stream = s.body.write().map_err(|()| "body stream")?;
+                        let p = stream.subscribe();
+                        // More often than tokio's cooperative budget, 128.
+                        let writable = (0..200).filter(|_| p.ready()).count();
+                        drop(p);
+                        for chunk in s.payload.chunks(4096) {
+                            stream.blocking_write_and_flush(chunk).map_err(|e| format!("write: {e:?}"))?;
+                        }
+                        writable
+                    };
+                    OutgoingBody::finish(s.body, None).map_err(|e| format!("finish: {e:?}"))?;
+                    let after = s.future.subscribe().ready();
+                    Ok(format!(
+                        "ready {before} then {after}, writable {writable}: {}",
+                        wait(s.future)
+                    ))
                 }
                 "wstall" => {
                     let s = start(text)?;
