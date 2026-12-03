@@ -933,10 +933,14 @@ acceptance scripts at the end of the list with the commands below. It does not r
   - With `--scenario webhook` and
     `KRONIK_DST_RELAY=examples/dist/webhook-relay-ts.wasm`, the webhook
     workload uses the TypeScript relay.
-  - `--scenario blobs` is the blob workload (M26 §14). Its mutations
-    (`--mutation blob-skip-ensure-durable`, `blob-sweep-ignores-leases`,
-    `blob-sweep-ignores-touches`) must each make some seed fail.
+  - `--scenario blobs` is the blob workload (M26 §14).
   - `KRONIK_DST_TRACE=1` prints every line of a seed's trace as it happens.
+- **DST mutation suite:** the `dst-seeds` job also runs
+  `cargo test --release -p kronik-sim --test dst -- --mutants --seeds 0..1000`
+  ([ADR 0004](adr/0004-deterministic-simulation.md), §7). It plants each
+  deliberate bug in turn and fails when no seed reports the violation that
+  must catch it. `--mutation NAME --expect-violation TEXT` runs one of them;
+  `--mutation` without a name lists them.
 - **DST long run:** the `dst-long` job runs
   `cargo test --release -p kronik-sim --test dst -- --long 1000000 --twice`.
   This runs the counter workload as one run of at least 1 000 000 executor

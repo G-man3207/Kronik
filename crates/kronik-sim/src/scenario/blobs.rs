@@ -81,20 +81,6 @@ pub enum BlobMutation {
     SweepIgnoresErasures,
 }
 
-impl BlobMutation {
-    pub fn parse(name: &str) -> Option<BlobMutation> {
-        match name {
-            "blob-skip-ensure-durable" => Some(BlobMutation::SkipEnsureDurable),
-            "blob-sweep-ignores-leases" => Some(BlobMutation::SweepIgnoresLeases),
-            "blob-sweep-ignores-touches" => Some(BlobMutation::SweepIgnoresTouches),
-            "blob-erasure-keeps-files" => Some(BlobMutation::ErasureKeepsFiles),
-            "blob-sweep-ignores-timers" => Some(BlobMutation::SweepIgnoresTimers),
-            "blob-sweep-ignores-erasures" => Some(BlobMutation::SweepIgnoresErasures),
-            _ => None,
-        }
-    }
-}
-
 /// The blob workload's knobs.
 #[derive(Debug, Clone)]
 pub struct BlobWorkload {

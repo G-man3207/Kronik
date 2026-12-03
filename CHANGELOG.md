@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **DST: the mutation suite (#1102, ADR 0004 §7).** `--mutants` of the
+  simulator's harness plants each of 14 deliberate bugs in the log, the
+  scheduler and the blob store and fails unless the check that is there for it
+  reports it for some seed. `scripts/ci.sh dst` and the nightly workflow run
+  it. Six of the bugs are new in the tree, and `ack-before-fsync` was run by
+  nothing. The effect workloads now also check that a request's charge is sent
+  under one idempotency key: before, a request that ran twice and charged twice
+  went unnoticed.
 - **Docs: what the cluster changed (#1124, ADRs 0173 to 0181).** `kronik
   explain` says what `BLOB_MISSING`, `UNAVAILABLE`, `SUBJECT_ERASED` and
   `FOREIGN_UNAVAILABLE` mean on a cluster, and how to repair a blob that only

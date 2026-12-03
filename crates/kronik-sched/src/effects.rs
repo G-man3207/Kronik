@@ -28,6 +28,7 @@ use kronik_runtime::{
 use prost::Message as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
+use crate::Mutation;
 use crate::node::{Node, OperationOrigin};
 
 fn not_granted(cap: &str) -> String {
@@ -1137,8 +1138,22 @@ impl TurnFx {
             .and_then(|r| r.iter().find(|e| e.ordinal == ordinal))
     }
 
-    /// Appends and fsyncs the `TurnBegin` once (I14).
+    /// Mutation testing of the DST harness only (ADR 0004 §7): the
+    /// `TurnBegin` comes after the effect, with its result.
+    fn begins_late(&self) -> bool {
+        self.node.cfg.mutation == Some(Mutation::EffectBeforeTurnBegin)
+    }
+
+    /// Makes the `TurnBegin` durable before an effect (I14).
     async fn begin(&self) -> Result<(), GateError> {
+        if self.begins_late() {
+            return Ok(());
+        }
+        self.append_begin().await
+    }
+
+    /// Appends and fsyncs the `TurnBegin` once.
+    async fn append_begin(&self) -> Result<(), GateError> {
         if lock(&self.state).begun {
             return Ok(());
         }
@@ -1172,6 +1187,9 @@ impl TurnFx {
     /// Appends and fsyncs the result before the guest sees it, without the
     /// values of the secrets the turn used or revealed so far (I8).
     async fn record(&self, mut rec: pb::EffectRecord) -> Result<(), GateError> {
+        if self.begins_late() {
+            self.append_begin().await?;
+        }
         // From the effect's start (`base`) unless the effect timed itself.
         if rec.duration_us == 0 {
             rec.duration_us = self.since_start().saturating_sub(rec.offset_us);

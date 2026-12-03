@@ -172,13 +172,9 @@ pub struct NodeConfig {
     pub test_rerun_unavailable_attempts: Option<u32>,
     /// `[connections]` (M24): the hub's caps and transport settings.
     pub connections: connections::ConnectionsConfig,
-    /// Deliberate bug, for mutation testing of the DST harness (M24 §14,
-    /// `--mutation deliver-before-fsync`): a turn's buffered connection
-    /// operations go to the hub before its record is appended, so a client
-    /// can get a frame whose record is not durable, or never will be. The
-    /// DST property C3 must catch it.
+    /// Deliberate bug for testing the simulator.
     #[doc(hidden)]
-    pub mutation_deliver_before_fsync: bool,
+    pub mutation: Option<Mutation>,
     /// The cluster's replication of this node's log (M16, ADR 0169): the
     /// writer acknowledges an append once a majority has it.
     pub replication: Option<kronik_log::Replicated>,
@@ -191,6 +187,26 @@ pub struct NodeConfig {
     /// §18.2): components that import `blobs` then get inline bodies, and
     /// the `blobs` functions trap.
     pub blobs: Option<BlobsConfig>,
+}
+
+/// A deliberate bug for mutation testing of the simulator's harness (ADR 0004
+/// §7, `kronik-sim`'s `--mutation`); never set outside it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mutation {
+    /// A turn's `TurnBegin` is appended after its first effect, with the
+    /// effect's result (I14).
+    EffectBeforeTurnBegin,
+    /// Logical time is the wall clock only (I15).
+    WallClockTime,
+    /// A start does not re-run the turns that the last process left open.
+    NoRerun,
+    /// A start re-runs open turns in the order of a `HashMap`.
+    HashMapRerunOrder,
+    /// A turn's buffered connection operations go to the hub before its
+    /// record is appended, so a client can get a frame whose record is not
+    /// durable, or never will be (M24 §14).
+    DeliverBeforeFsync,
 }
 
 /// A crash test's hold (docs/design/m26-blobs.md §17): while the file
@@ -314,7 +330,7 @@ impl Default for NodeConfig {
             test_max_record_bytes: None,
             test_rerun_unavailable_attempts: None,
             connections: connections::ConnectionsConfig::default(),
-            mutation_deliver_before_fsync: false,
+            mutation: None,
             replication: None,
             cluster: None,
             blobs: None,

@@ -720,7 +720,7 @@ blobs`), run by `scripts/dst.sh` with the others (200 seeds per change,
   - B6: at the end, after every hold is released, every timer has fired and
     the virtual clock passes the window, the store has no file without a
     root after two passes.
-- **Mutations** of the harness (as `mutation_ack_before_fsync`): a sweep
+- **Mutations** of the harness (as `ack-before-fsync`): a sweep
   that ignores timers, and a store that skips `ensure_durable`; each must
   make some seed fail.
 
@@ -802,7 +802,8 @@ logical-time checks. The mutations are `blob-skip-ensure-durable`,
 (`kronik_blob::StoreConfig`), and
 `blob-sweep-ignores-timers` (the node's hidden `[blobs]
 mutation_sweep_ignores_timers`: the collector's roots leave out what timers
-keep; the run gets edges and a floor 10 records behind). A run's storage root
+keep; the run gets edges and a floor 10 records behind). The mutation suite
+(`--mutants`, ADR 0004 §7) runs them all. A run's storage root
 (snapshots, among them an erasure's, which go through `std::fs`) is a real
 directory of the run, so the node's periodic snapshots are off, the floor
 moves only by the lag above, and fork spaces, `privacy status`'s count of

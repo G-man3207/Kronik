@@ -398,16 +398,15 @@ step_sdks() {
 # then 200 seeds of the rebuild workload (tiny bulk-replay thresholds; every
 # start's recovered state against a rebuild from the log). The default
 # scenarios include the M24 connections workload (properties C1 to C9,
-# identity replay of every 10th seed); its deliberate bug, frames delivered
-# before their record is durable, must make C3 fail for some seed. Then 200
-# seeds of the blob workload (M25, M26 §14: writers, streamed effects, the
-# collector, full-store windows and targeted crashes).
+# identity replay of every 10th seed). Then 200 seeds of the blob workload
+# (M25, M26 §14: writers, streamed effects, the collector, full-store windows
+# and targeted crashes). Last the mutation suite (ADR 0004 §7): each deliberate
+# bug must make the check that is there for it fail for some seed.
 step_dst() {
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario rebuild --twice
-    cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..20 --scenario connections \
-        --mutation deliver-before-fsync --expect-violation C3
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario blobs --twice
+    cargo test --locked --release -p kronik-sim --test dst -- --mutants --seeds 0..100
 }
 
 step_deny() {
