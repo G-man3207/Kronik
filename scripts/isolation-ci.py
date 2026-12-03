@@ -8,7 +8,7 @@ runner (GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted): run through s
 two variables on. The others run anywhere: `facts` and `ids` only read the host, `build` builds
 in the checkout, `collect` copies evidence into a new directory, and `verify` reads it.
 
-    facts OUT                 record the host (kernel, distribution, systemd, AppArmor, KVM)
+    facts OUT                 record the host (kernel, distribution, systemd, CPU vendor, AppArmor, KVM)
     build OUT [--examples]    build the product, the two drivers and the images (and the demos' examples)
     mark OUT                  as root: declare this runner disposable (/etc/kronik-proof-host)
     userns MODE OUT           as root: Ubuntu's restriction on user namespaces on (restricted) or off (lifted)
@@ -103,9 +103,9 @@ def summary(text):
 
 def facts(out):
     """What this host is, before anything changes it."""
-    cpuinfo = read("/proc/cpuinfo", "")
-    flags = next((line.split(":", 1)[1].split() for line in cpuinfo.splitlines()
-                  if line.startswith("flags")), [])
+    cpuinfo = read("/proc/cpuinfo", "").splitlines()
+    flags = next((line.split(":", 1)[1].split() for line in cpuinfo if line.startswith("flags")), [])
+    vendor = next((line.split(":", 1)[1].strip() for line in cpuinfo if line.startswith("vendor_id")), None)
     record = {
         "uname": list(os.uname()),
         "os_release": read("/etc/os-release"),
@@ -114,6 +114,7 @@ def facts(out):
         "memory": next((line for line in read("/proc/meminfo", "").splitlines()
                         if line.startswith("MemTotal")), None),
         "disk_free_bytes": shutil.disk_usage("/").free,
+        "cpu_vendor": vendor,
         "cpu_virtualization": sorted({"vmx", "svm"} & set(flags)),
         "dev_kvm": Path("/dev/kvm").exists(),
         "apparmor_enabled": read("/sys/module/apparmor/parameters/enabled"),
@@ -124,7 +125,7 @@ def facts(out):
         "image": {key: os.environ.get(key) for key in ["ImageOS", "ImageVersion"]},
     }
     save(out / "host-facts.json", record)
-    summary(f"Host: {record['uname'][2]}, {record['systemd'][:1]}, AppArmor userns restriction "
+    summary(f"Host: {record['uname'][2]}, {record['systemd'][:1]}, CPU {vendor}, AppArmor userns restriction "
             f"{record['apparmor_restrict_unprivileged_userns']!r}, /dev/kvm "
             f"{'present' if record['dev_kvm'] else 'absent'}")
     print(json.dumps(record, indent=2))
@@ -566,6 +567,11 @@ def verdict(job, evidence, mode):
             results = [json.loads(m.read_text()).get("status") for m in matches]
             ok = ok and results and all(r == "PASS" for r in results)
             detail += f" ({', '.join(str(r) for r in results)})"
+        if ok and pattern == "run/host-facts.json":
+            # Which vendor's host a run had is the runner's choice, so a claim about it needs the record.
+            vendor = json.loads(matches[0].read_text()).get("cpu_vendor")
+            ok = bool(vendor)
+            detail += f" (CPU {vendor})"
         if ok and pattern == "run/boundary.json":
             ok = json.loads(matches[0].read_text()).get("passed") is True
         if ok and pattern.endswith("host-listeners.json"):

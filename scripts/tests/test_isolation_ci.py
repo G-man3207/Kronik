@@ -1,4 +1,6 @@
 """The isolation workflow's driver: what it decides, without changing the host."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -33,6 +35,32 @@ class HostChanges(unittest.TestCase):
         for missing in (None, "", "2"):
             with self.assertRaises(Refused):
                 plan(missing, "restricted")
+
+
+class HostFacts(unittest.TestCase):
+    def facts(self, cpuinfo):
+        read = CI["read"]
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(CI["facts"].__globals__,
+                                {"read": lambda path, default=None: cpuinfo if path == "/proc/cpuinfo"
+                                 else read(path, default)}), \
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(Path(directory) / "summary.md")}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            CI["facts"](Path(directory))
+            return (json.loads((Path(directory) / "host-facts.json").read_text()),
+                    (Path(directory) / "summary.md").read_text())
+
+    def test_the_record_and_the_summary_name_the_vendor_of_the_cpu(self):
+        for vendor, flag in (("AuthenticAMD", "svm"), ("GenuineIntel", "vmx")):
+            cpu = f"vendor_id\t: {vendor}\nmodel name\t: a CPU: fast\nflags\t\t: fpu {flag} sse\n\n"
+            record, summary = self.facts("processor\t: 0\n" + cpu + "processor\t: 1\n" + cpu)
+            self.assertEqual(record["cpu_vendor"], vendor)
+            self.assertEqual(record["cpu_virtualization"], [flag])
+            self.assertIn(vendor, summary)
+
+    def test_a_cpuinfo_without_a_vendor_names_none(self):
+        for cpuinfo in ("", "processor\t: 0\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\n"):
+            self.assertIsNone(self.facts(cpuinfo)[0]["cpu_vendor"])
 
 
 class Identities(unittest.TestCase):
@@ -154,7 +182,7 @@ class Evidence(unittest.TestCase):
 def evidence_tree(root, job, userns="restricted", **changes):
     """A collected evidence tree in which every proof of `job` passed, with `changes` applied:
     a relative path mapped to None is removed, to bytes is rewritten."""
-    files = {"run/host-facts.json": "{}",
+    files = {"run/host-facts.json": json.dumps({"cpu_vendor": "GenuineIntel"}),
              "run/userns.json": json.dumps({"mode": userns, "initial": "1", "r1_exercised": userns == "restricted",
                                             "note": "note"})}
     for _, pattern in CI["REQUIRED"][job]:
@@ -204,6 +232,15 @@ class Verdict(unittest.TestCase):
                         {"run/boundary.json": json.dumps({"passed": False})},
                         {"run/userns.json": None}):
             self.assertFalse(self.verdict("m21", **changes)["passed"], changes)
+
+    def test_the_evidence_must_name_the_vendor_of_the_cpu(self):
+        for job in ("m21", "m20"):
+            host = next(row for row in self.verdict(job)["proofs"] if row["proof"] == "host facts")
+            self.assertIn("GenuineIntel", host["evidence"])
+            for facts in ({}, {"cpu_vendor": None}):
+                result = self.verdict(job, **{"run/host-facts.json": json.dumps(facts)})
+                self.assertFalse(result["passed"])
+                self.assertEqual([row["proof"] for row in result["proofs"] if not row["passed"]], ["host facts"])
 
     def test_the_recorded_user_namespace_mode_must_be_the_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
