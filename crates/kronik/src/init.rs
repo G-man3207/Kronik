@@ -1099,12 +1099,39 @@ fn plan(
 /// its own /tmp and /var/tmp.
 const HIDDEN_FROM_THE_UNIT: [&str; 5] = ["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
 
+/// The hidden directory that `path` is in, if any.
+fn hidden_from_the_unit(path: &Path) -> Option<&'static str> {
+    HIDDEN_FROM_THE_UNIT
+        .into_iter()
+        .find(|dir| path.starts_with(dir))
+}
+
+/// The warning about a configuration that the service cannot read, because
+/// its path, or what a link on that path leads to, is in a directory that the
+/// sandbox hides. Not a refusal: `--init` writes the file it was asked to
+/// write (ADR 0150), and a drop-in can make it visible.
+fn hidden_configuration(config: &Path) -> Option<String> {
+    let named = std::path::absolute(config).unwrap_or_else(|_| config.to_owned());
+    let hidden = hidden_from_the_unit(&named).or_else(|| {
+        // The file may not exist yet: its nearest existing directory decides.
+        let real = named
+            .ancestors()
+            .find_map(|path| path.canonicalize().ok())?;
+        hidden_from_the_unit(&real)
+    })?;
+    Some(format!(
+        "kronik.service runs in a sandbox that hides {hidden}, so without a drop-in that changes this, the service cannot read its configuration {}. Use a path outside {}, such as {DEFAULT_PATH}.",
+        config.display(),
+        HIDDEN_FROM_THE_UNIT.join(", ")
+    ))
+}
+
 /// Refuses, before any step, a binary that the service could not start: the
 /// unit's `ExecStart` is the binary that runs `serve --init`, and one in a
 /// directory that the sandbox hides fails with status 203/EXEC (#1044). A dry
 /// run only shows the plan, as for the root requirement (#1049).
 fn reject_hidden_executable(exe: &Path) -> Result<(), ApiError> {
-    let Some(hidden) = HIDDEN_FROM_THE_UNIT.iter().find(|dir| exe.starts_with(dir)) else {
+    let Some(hidden) = hidden_from_the_unit(exe) else {
         return Ok(());
     };
     Err(ApiError::new(
@@ -1127,7 +1154,13 @@ pub fn run(
         if !args.dry_run {
             reject_hidden_executable(&host.exe)?;
         }
-        execute_on(args, config_path.unwrap_or(Path::new(DEFAULT_PATH)), &host)
+        let config_path = config_path.unwrap_or(Path::new(DEFAULT_PATH));
+        // Before the steps: an install that fails because of it prints no
+        // plan. On stderr, so that stdout stays one object with --json.
+        if let Some(warning) = hidden_configuration(config_path) {
+            eprintln!("warning: {warning}");
+        }
+        execute_on(args, config_path, &host)
     }) {
         Ok(out) => crate::project::emit(out, json, |out| {
             if out.dry_run {
@@ -1674,6 +1707,46 @@ mod tests {
             };
             assert!(set("ProtectHome") && set("PrivateTmp"));
         }
+    }
+
+    /// #1125: a configuration that the unit's sandbox hides is named in a
+    /// warning, by its own path or by where a link on that path leads.
+    #[test]
+    fn a_configuration_that_the_unit_hides_is_warned_about() {
+        use super::*;
+        for (config, hidden) in [
+            ("/root/kronik.toml", "/root"),
+            ("/home/ops/kronik/kronik.toml", "/home"),
+            ("/run/user/1000/kronik.toml", "/run/user"),
+            ("/tmp/kronik.toml", "/tmp"),
+            ("/var/tmp/x/kronik.toml", "/var/tmp"),
+        ] {
+            let warning = hidden_configuration(Path::new(config)).unwrap();
+            assert!(warning.contains(config), "{warning}");
+            assert!(warning.contains(&format!("hides {hidden},")), "{warning}");
+        }
+        for config in [
+            DEFAULT_PATH,
+            "/srv/kronik/kronik.toml",
+            "/rootfs/kronik.toml",
+            "/homes/kronik.toml",
+            "/var/tmpfs/kronik.toml",
+        ] {
+            assert_eq!(hidden_configuration(Path::new(config)), None, "{config}");
+        }
+        // A link outside the hidden directories that leads into one, to a
+        // file that --init has yet to write. Neither unit hides /dev/shm.
+        let target = tempfile::tempdir_in("/var/tmp").unwrap();
+        let Ok(outside) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let link = outside.path().join("etc");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+        let config = link.join("kronik.toml");
+        let warning = hidden_configuration(&config).unwrap();
+        assert!(warning.contains(config.to_str().unwrap()), "{warning}");
+        assert!(warning.contains("hides /var/tmp,"), "{warning}");
+        assert_eq!(hidden_configuration(&outside.path().join("k.toml")), None);
     }
 
     #[test]
