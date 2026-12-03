@@ -1117,11 +1117,8 @@ pub struct SecretRuntime {
     copies: Mutex<BTreeSet<(String, u64)>>,
     initialized: AtomicBool,
     background: AtomicBool,
-    // The ADR-0004-compliant replacement ripples through the wait/notify
-    // design of every reader and the background cycle; tracked under the
-    // M23 track with the other secret-catalogue defects.
-    #[allow(clippy::disallowed_types)]
-    certified: tokio::sync::watch::Sender<(u64, bool)>,
+    /// The outcome of the cycle's last pass.
+    certified: PassOutcome,
 }
 /// A rebuild window held open by a test ([`Node::hold_secret_rebuild_window`]).
 #[doc(hidden)]
@@ -1156,6 +1153,36 @@ impl CycleState {
     fn settled(&self) -> bool {
         let word = self.0.load(Ordering::Relaxed);
         word >= Self::ONE_FINISHED && word & (Self::ONE_FINISHED - 1) == 0
+    }
+}
+
+/// The outcome of the cycle's last pass: the revision it ran for and whether
+/// it left a certificate. Both are in one word, the revision above the lowest
+/// bit, so that a load never pairs the revision of one pass with the outcome
+/// of another. Not a `tokio::sync::watch`, whose waiters wake in an order
+/// that differs between two runs of one seed (ADR 0004).
+#[derive(Default)]
+struct PassOutcome {
+    word: std::sync::atomic::AtomicU64,
+    published: tokio::sync::Notify,
+}
+impl PassOutcome {
+    fn get(&self) -> (u64, bool) {
+        let word = self.word.load(Ordering::Acquire);
+        (word >> 1, word & 1 == 1)
+    }
+
+    fn publish(&self, revision: u64, certified: bool) {
+        self.word
+            .store(revision << 1 | u64::from(certified), Ordering::Release);
+        self.published.notify_waiters();
+    }
+
+    /// Resolves at the next [`Self::publish`], also one of the same outcome.
+    /// The caller takes this before it reads the outcome with [`Self::get`]:
+    /// a pass published after the read is then not missed.
+    fn next(&self) -> tokio::sync::futures::Notified<'_> {
+        self.published.notified()
     }
 }
 
@@ -1200,7 +1227,7 @@ impl SecretRuntime {
     /// fails, and a wait would only add its bound to every request.
     fn rebuild_may_certify(&self) -> bool {
         self.background.load(Ordering::Acquire)
-            && (!self.cycle.has_finished() || self.certified.borrow().1)
+            && (!self.cycle.has_finished() || self.certified.get().1)
     }
 
     /// Registers applied secret rows into the certification cache as the
@@ -1268,7 +1295,7 @@ impl SecretRuntime {
             failed_row: Mutex::new(None),
             initialized: AtomicBool::new(false),
             background: AtomicBool::new(false),
-            certified: tokio::sync::watch::channel((0, false)).0,
+            certified: PassOutcome::default(),
         });
         runtime.cache.bind_physical(physical, &runtime)?;
         Ok(runtime)
@@ -4270,7 +4297,6 @@ impl Node {
     /// failed outcome the cycle publishes.
     async fn wait_secret_inventory(&self, original: AuthLease) -> Result<(), ApiError> {
         let runtime = self.runtime()?;
-        let mut completed = runtime.certified.subscribe();
         let wanted = lock(&runtime.cache.state).revision;
         if runtime.cache.complete(self.epoch()) {
             return Ok(());
@@ -4282,11 +4308,12 @@ impl Node {
         self.env
             .timeout(runtime.settings.fetch_timeout, async {
                 loop {
-                    let result = *completed.borrow_and_update();
+                    let next = runtime.certified.next();
+                    let (revision, certified) = runtime.certified.get();
                     if runtime.cache.complete(self.epoch()) {
                         return Ok(());
                     }
-                    if result.0 >= wanted && !result.1 {
+                    if revision >= wanted && !certified {
                         let refreshed = self.refresh_secret_inventory(original.clone()).await;
                         if refreshed.is_ok() && runtime.cache.complete(self.epoch()) {
                             return Ok(());
@@ -4294,7 +4321,7 @@ impl Node {
                     }
                     // One attempt for each outcome the cycle publishes: the
                     // next one comes when the next outcome does.
-                    completed.changed().await.map_err(|_| unavailable())?;
+                    next.await;
                 }
             })
             .await
@@ -4416,9 +4443,7 @@ impl Node {
                     } else {
                         attempt
                     };
-                    runtime
-                        .certified
-                        .send_replace((completed, refreshed.is_ok()));
+                    runtime.certified.publish(completed, refreshed.is_ok());
                     match &refreshed {
                         Ok(()) => {
                             rebuild_failures = 0;
