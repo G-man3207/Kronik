@@ -548,6 +548,18 @@ shards, fixed for the cluster's life: actors are placed by a hash of
 history (ADR 0171). A cluster of more than one shard refuses state rebases
 with `NOT_IMPLEMENTED`; `--shards 1` keeps the whole node on one replicated
 log with them.
+
+With `--shards` above 1, and so by default, the command refuses a node whose
+retention has deleted the start of its log (ADR 0179): the actors that stay on
+shard 0 and the configuration that the other shards copy are read from it. It
+exits 1 with the message below on standard error, which has no error code, and
+changes nothing in the node: it goes on as a single node, or becomes a cluster
+with `--shards 1`.
+
+```text
+error: this node's log starts at lsn 34: retention deleted the records that a cluster of several shards needs of its actors and configuration; use --shards 1
+```
+
 Start the daemon afterwards; it leads shard 0, and the shards spread over
 the members as they join.
 
