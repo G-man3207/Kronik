@@ -579,6 +579,12 @@ pub(crate) fn page() -> String {
          [`Diff`](#diff) below), and the turn JSON of `GET /v1/turns/{id}`,\n\
          [turn.schema.json](turn.schema.json). Tests validate real diffs and turns\n\
          against both.\n\n\
+         In the turn JSON of a connection's close, `input.close.restart_after_lsn` is\n\
+         a number only when `cause` is `restart`, and null otherwise. Its connection\n\
+         was lost with the process that held it: the daemon restarted or, in a\n\
+         cluster, the leader of shard 0 changed. A frame in a record of the actor's\n\
+         shard above that LSN was never written to the client; whether one at or\n\
+         below it was is unknown, and `frames_written` is null.\n\n\
          | Command | `--json` prints |\n| --- | --- |\n",
     );
     for row in rows {
