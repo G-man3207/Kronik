@@ -131,6 +131,54 @@ class ExplicitFixture(unittest.TestCase):
         self.assertEqual([call[1] for call in calls], ["init", "cleanup"])
 
 
+class ForeignSuite(unittest.TestCase):
+    """The foreign suite under the installed root unit (ADR 0027)."""
+
+    INSIDE = "NoNewPrivs:\t1\n"
+    RESULT = "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.20s\n"
+
+    def test_the_suite_takes_the_daemons_place_and_changes_no_other_line(self):
+        dropin = CI["suite_dropin"]("/opt/kronik/target/release/deps/foreign-abc", "/out/foreign-root.log")
+        lines = [line for line in dropin.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(lines[0], "[Service]")
+        settings = [tuple(line.split("=", 1)) for line in lines[1:]]
+        # The empty assignment takes the daemon's command line away, or the unit has two.
+        self.assertEqual([value for key, value in settings if key == "ExecStart"],
+                         ["", "/opt/kronik/target/release/deps/foreign-abc --test-threads=1 --nocapture"])
+        self.assertIn(("Environment", "KRONIK_FOREIGN_TESTS=require"), settings)
+        # How the suite is started and where its output goes; nothing of the unit's sandbox.
+        self.assertEqual({key for key, _ in settings},
+                         {"Type", "Restart", "TimeoutStartSec", "ExecStartPre", "ExecStart", "Environment",
+                          "StandardOutput", "StandardError"})
+
+    def test_a_suite_that_ran_whole_is_a_pass(self):
+        record = CI["suite_result"](self.INSIDE + "test a ... ok\n" + self.RESULT, 0)
+        self.assertEqual((record["passed"], record["tests"], record["skipped"]), (True, 12, []))
+
+    def test_a_failed_filtered_ignored_or_skipped_test_or_no_result_is_not_a_pass(self):
+        result = self.RESULT
+        for text, status in [
+            (self.INSIDE + result, 1),
+            (self.INSIDE, 0),
+            (self.INSIDE + result.replace("12 passed", "0 passed"), 0),
+            (self.INSIDE + result.replace("ok.", "FAILED.").replace("0 failed", "1 failed"), 0),
+            (self.INSIDE + result.replace("0 ignored", "1 ignored"), 0),
+            (self.INSIDE + result.replace("0 filtered", "1 filtered"), 0),
+            (self.INSIDE + "test a ... skipped: the registry test needs docker and skopeo\nok\n" + result, 0),
+            # Without the unit's NoNewPrivileges= the run is not one under the installed unit.
+            (self.INSIDE.replace("1", "0") + result, 0),
+            (result, 0),
+        ]:
+            self.assertFalse(CI["suite_result"](text, status)["passed"], (text, status))
+
+    def test_a_checkout_that_the_unit_hides_is_refused(self):
+        for hidden in ("/home/runner/work/x/target/foreign", "/root/x/foreign", "/tmp/foreign", "/var/tmp/x/foreign"):
+            with self.assertRaises(Refused, msg=hidden):
+                CI["seen_by_the_unit"](Path(hidden))
+        CI["seen_by_the_unit"](Path("/opt/kronik/target/release/deps/foreign-abc"))
+        CI["seen_by_the_unit"](Path("/homes/x/foreign"))
+
+
 class Evidence(unittest.TestCase):
     def test_a_path_an_artifact_refuses_is_renamed_and_others_kept(self):
         self.assertEqual(CI["artifact_path"](Path("logs/library-package-libblkid1:amd64.log")),
@@ -193,7 +241,7 @@ def evidence_tree(root, job, userns="restricted", **changes):
             files[name] = json.dumps({"status": "PASS"})
         if name.endswith("host-listeners.json"):
             files[name] = "[]"
-        if name == "run/boundary.json":
+        if name in ("run/boundary.json", "run/foreign-root.json"):
             files[name] = json.dumps({"passed": True})
     files.update(changes)
     for name, content in files.items():
@@ -241,6 +289,17 @@ class Verdict(unittest.TestCase):
                 result = self.verdict(job, **{"run/host-facts.json": json.dumps(facts)})
                 self.assertFalse(result["passed"])
                 self.assertEqual([row["proof"] for row in result["proofs"] if not row["passed"]], ["host facts"])
+
+    def test_the_root_job_owes_the_foreign_suite_and_no_user_namespace_mode(self):
+        evidence = {"run/userns.json": None}
+        result = self.verdict("root", None, **evidence)
+        self.assertTrue(result["passed"], result)
+        for changes in ({"run/foreign-root.json": json.dumps({"passed": False})},
+                        {"run/foreign-root.json": None}, {"run/foreign-root.unit": None},
+                        {"run/host-facts.json": None}):
+            self.assertFalse(self.verdict("root", None, **{**evidence, **changes})["passed"], changes)
+        # The other jobs still owe theirs.
+        self.assertFalse(self.verdict("m21", None, **{"run/userns.json": json.dumps({"mode": "lifted"})})["passed"])
 
     def test_the_recorded_user_namespace_mode_must_be_the_jobs(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """The steps of the isolation workflow (.github/workflows/isolation.yml), one subcommand each.
 
-The workflow runs the M20 and M21 proofs of ADR 0064 on GitHub-hosted runners, which are
-disposable virtual machines, and keeps their evidence. Every subcommand that changes the host
-(`mark`, `userns`, `kvm`, `boundary`, `fixture`) refuses to run anywhere but a GitHub-hosted
-runner (GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted): run through sudo, pass those
-two variables on. The others run anywhere: `facts` and `ids` only read the host, `build` builds
-in the checkout, `collect` copies evidence into a new directory, and `verify` reads it.
+The workflow runs the M20 and M21 proofs of ADR 0064, and the foreign suite under the root
+service's unit (ADR 0027), on GitHub-hosted runners, which are disposable virtual machines, and
+keeps their evidence. Every subcommand that changes the host (`mark`, `userns`, `kvm`, `boundary`,
+`fixture`, `foreign`) refuses to run anywhere but a GitHub-hosted runner (GITHUB_ACTIONS=true and
+RUNNER_ENVIRONMENT=github-hosted): run through sudo, pass those two variables on. The others run
+anywhere: `facts` and `ids` only read the host, `build` builds in the checkout, `collect` copies
+evidence into a new directory, and `verify` reads it.
 
     facts OUT                 record the host (kernel, distribution, systemd, CPU vendor, AppArmor, KVM)
     build OUT [--examples]    build the product, the two drivers and the images (and the demos' examples)
+    build OUT --foreign       build the product, the foreign suite and its images
     mark OUT                  as root: declare this runner disposable (/etc/kronik-proof-host)
     userns MODE OUT           as root: Ubuntu's restriction on user namespaces on (restricted) or off (lifted)
     kvm OUT                   as root: give /dev/kvm to the kvm group and prove the KVM API
     ids OUT                   choose numeric ids and a subordinate range that nobody uses
     boundary OUT              as root: the rootless_boundary driver (B1)
     fixture OUT ...           as root: the installed fixture with the hostile actor and the proofs (B2, M20)
+    foreign OUT               as root: install the root service and run the foreign suite under its unit
     tool-record BUILD DEST    keep the microVM tool build's manifest, provenance and logs
     collect OUT DEST          as root: copy the evidence (text, no keys, no images) into DEST
     verify JOB DEST           fail unless every proof of JOB ran and passed; write the verdict
@@ -26,6 +29,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -48,6 +52,13 @@ KVM_RULE_TEXT = 'KERNEL=="kvm", GROUP="kvm", MODE="0660", OPTIONS+="static_node=
 KVM_GET_API_VERSION = 0xAE00
 KVM_CREATE_VM = 0xAE01
 BOUNDARY_PASS = "namespace identity, owned unpin, startup caps, true peer UIDs and acceptor death: pass"
+# The root service of `serve --init --root`, and the drop-in that puts the foreign suite in its
+# daemon's place.
+PRODUCT = Path("/usr/local/bin/kronik")
+SERVICE = "kronik.service"
+SUITE_DROPIN = Path(f"/etc/systemd/system/{SERVICE}.d/foreign-suite.conf")
+# What the unit hides from the suite: ProtectHome= and PrivateTmp=.
+HIDDEN_BY_THE_UNIT = ("/home", "/root", "/run/user", "/tmp", "/var/tmp")
 # Evidence is text: logs, JSON records, unit files. Images, disks, memory snapshots, databases,
 # keys and the copied tool bundle stay behind.
 SKIPPED_DIRECTORIES = {"layouts", "rootfs", "blobs", "keys", "bundle", "sources", "microvm",
@@ -324,13 +335,19 @@ def executables_from(messages, names):
     return found
 
 
-def build(out, examples):
+def build(out, examples, foreign_suite):
     out.mkdir(parents=True, exist_ok=True)
     log = out / "build.log"
     run(["cargo", "build", "--release", "--locked", "-p", "kronik"], log=log)
-    drivers = test_executables(["isolation_fixture", "rootless_boundary"], log=log)
+    if foreign_suite:
+        keys = {"foreign": "suite"}
+        images = [("echo", "foreign-echo"), ("pg", "foreign-pg"), ("probe", "foreign-probe")]
+    else:
+        keys = {"isolation_fixture": "helper", "rootless_boundary": "boundary"}
+        images = [("probe", "foreign-probe"), ("pg", "foreign-pg"), ("payments", "fake-payments")]
+    drivers = {keys[name]: path for name, path in test_executables(list(keys), log=log).items()}
     layouts = {}
-    for key, name in [("probe", "foreign-probe"), ("pg", "foreign-pg"), ("payments", "fake-payments")]:
+    for key, name in images:
         run(["scripts/build-foreign-examples.sh", "--only", name], log=log)
         layout = ROOT / "examples/dist" / f"{name}.oci"
         if not (layout / "index.json").is_file():
@@ -340,9 +357,8 @@ def build(out, examples):
         run(["scripts/build-examples.sh"], log=log)
         run(["scripts/build-examples-ts.sh"], log=log,
             env=dict(os.environ, KRONIK_BIN=str(ROOT / "target/release/kronik")))
-    artifacts = {"product": str(ROOT / "target/release/kronik"), "helper": drivers["isolation_fixture"],
-                 "boundary": drivers["rootless_boundary"], **layouts}
-    for key in ["product", "helper", "boundary"]:
+    artifacts = {"product": str(ROOT / "target/release/kronik"), **drivers, **layouts}
+    for key in ["product", *drivers]:
         path = Path(artifacts[key])
         artifacts[key + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         path.chmod(0o755)
@@ -424,6 +440,74 @@ def explicit_fixture(positional, isolation, tools, max_runtime, log):
         cleanup = run([helper, "cleanup", proof], log=Path(proof) / "cleanup.log", check=False)
         if cleanup.returncode != 0:
             print(f"the helper's cleanup failed; see {proof}/cleanup.log", file=sys.stderr)
+
+
+def seen_by_the_unit(path):
+    """Refuses a suite that the root unit could not read: its paths are compiled in, so the checkout
+    it was built in must be where the unit sees it."""
+    for hidden in HIDDEN_BY_THE_UNIT:
+        if path.is_relative_to(hidden):
+            raise Refused(f"the unit hides {hidden}, so it cannot run {path}: build in a checkout outside it "
+                          "(the workflow binds its own to /opt/kronik)")
+
+
+def suite_dropin(suite, log):
+    """The installed unit with the foreign suite in the daemon's place: how it starts and where its
+    output goes, and nothing of the sandbox. The suite starts its own daemons, which inherit it."""
+    return f"""# Written by scripts/isolation-ci.py foreign (ADR 0027); removed when the suite ends.
+[Service]
+Type=oneshot
+Restart=no
+TimeoutStartSec=3600
+# What the daemons of the suite inherit, for the record.
+ExecStartPre=/usr/bin/grep -E ^(Cap|NoNewPrivs|Seccomp) /proc/self/status
+ExecStart=
+ExecStart={suite} --test-threads=1 --nocapture
+Environment=KRONIK_FOREIGN_TESTS=require
+StandardOutput=append:{log}
+StandardError=append:{log}
+"""
+
+
+def suite_result(text, status):
+    """Whether the whole foreign suite ran in the unit and passed: a test that was skipped, ignored
+    or filtered out did not."""
+    result = re.search(r"^test result: ok\. ([1-9]\d*) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+                       text, re.MULTILINE)
+    skipped = re.findall(r"skipped: .*", text)
+    inside = re.findall(r"^(?:Cap\w+|NoNewPrivs|Seccomp):\t\S+$", text, re.MULTILINE)
+    return {"exit": status, "tests": int(result[1]) if result else 0, "skipped": skipped, "inside": inside,
+            "passed": status == 0 and result is not None and not skipped and "NoNewPrivs:\t1" in inside}
+
+
+def foreign(out):
+    """The foreign suite under the unit that `serve --init --root` installs (ADR 0027)."""
+    hosted_only("foreign")
+    artifacts = load(out, "artifacts.json")
+    seen_by_the_unit(Path(artifacts["suite"]))
+    log = (out / "foreign-root.log").resolve()
+    shutil.copyfile(artifacts["product"], PRODUCT)
+    PRODUCT.chmod(0o755)
+    run([PRODUCT, "serve", "--init", "--root"], log=out / "foreign-root-init.log", timeout=300)
+    run(["systemctl", "stop", SERVICE])
+    SUITE_DROPIN.parent.mkdir(exist_ok=True)
+    try:
+        SUITE_DROPIN.write_text(suite_dropin(artifacts["suite"], log))
+        run(["systemctl", "daemon-reload"])
+        (out / "foreign-root.unit").write_text(output(["systemctl", "cat", SERVICE]) + "\n\n" +
+                                               output(["systemctl", "show", SERVICE]) + "\n")
+        status = run(["systemctl", "start", SERVICE], check=False).returncode
+    finally:
+        SUITE_DROPIN.unlink(missing_ok=True)
+        run(["systemctl", "daemon-reload"])
+    text = read(log, "")
+    print(text)
+    record = suite_result(text, status)
+    save(out / "foreign-root.json", record)
+    summary(f"Foreign suite under the installed root unit: {'pass' if record['passed'] else 'FAIL'} "
+            f"({record['tests']} tests, exit {status}).")
+    if not record["passed"]:
+        raise Refused(f"the foreign suite did not pass under the installed root unit; see {log}")
 
 
 def wanted(relative):
@@ -554,6 +638,11 @@ REQUIRED = {
         ("Postgres snapshot fork proof", "proof-*/postgres-replies.json"),
         ("Postgres continuous replay", "proof-*/pg-replay.json"),
     ],
+    "root": [
+        ("host facts", "run/host-facts.json"),
+        ("installed unit and the suite's drop-in", "run/foreign-root.unit"),
+        ("foreign suite under the installed root unit", "run/foreign-root.json"),
+    ],
 }
 
 
@@ -572,7 +661,7 @@ def verdict(job, evidence, mode):
             vendor = json.loads(matches[0].read_text()).get("cpu_vendor")
             ok = bool(vendor)
             detail += f" (CPU {vendor})"
-        if ok and pattern == "run/boundary.json":
+        if ok and pattern in ("run/boundary.json", "run/foreign-root.json"):
             ok = json.loads(matches[0].read_text()).get("passed") is True
         if ok and pattern.endswith("host-listeners.json"):
             ok = all(json.loads(m.read_text()) == [] for m in matches)
@@ -591,10 +680,11 @@ def verdict(job, evidence, mode):
 def verify(job, evidence, mode):
     result = verdict(job, evidence, mode)
     save(evidence / "verdict.json", result)
-    lines = [f"### {job.upper()} isolation proofs: {'PASS' if result['passed'] else 'FAIL'}", "",
-             f"R1 (Ubuntu's AppArmor restriction on unprivileged user namespaces): "
-             f"{'exercised' if result['r1_exercised'] else 'NOT exercised'}. {result['r1_note'] or ''}", "",
-             "| Proof | Result | Evidence |", "|---|---|---|"]
+    lines = [f"### {job.upper()} isolation proofs: {'PASS' if result['passed'] else 'FAIL'}", ""]
+    if mode:
+        lines += [f"R1 (Ubuntu's AppArmor restriction on unprivileged user namespaces): "
+                  f"{'exercised' if result['r1_exercised'] else 'NOT exercised'}. {result['r1_note'] or ''}", ""]
+    lines += ["| Proof | Result | Evidence |", "|---|---|---|"]
     lines += [f"| {row['proof']} | {'pass' if row['passed'] else 'FAIL'} | {row['evidence']} |"
               for row in result["proofs"]]
     text = "\n".join(lines)
@@ -608,11 +698,12 @@ def verify(job, evidence, mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ["facts", "mark", "kvm", "ids", "boundary"]:
+    for name in ["facts", "mark", "kvm", "ids", "boundary", "foreign"]:
         commands.add_parser(name).add_argument("out", type=Path)
     command = commands.add_parser("build")
     command.add_argument("out", type=Path)
     command.add_argument("--examples", action="store_true")
+    command.add_argument("--foreign", action="store_true")
     command = commands.add_parser("userns")
     command.add_argument("mode", choices=["restricted", "lifted"])
     command.add_argument("out", type=Path)
@@ -632,14 +723,14 @@ def main():
     command = commands.add_parser("verify")
     command.add_argument("job", choices=sorted(REQUIRED))
     command.add_argument("evidence", type=Path)
-    command.add_argument("--userns", choices=["restricted", "lifted"], required=True)
+    command.add_argument("--userns", choices=["restricted", "lifted"], help="m20 and m21 only")
     args = parser.parse_args()
     try:
         if args.command == "facts":
             args.out.mkdir(parents=True, exist_ok=True)
             facts(args.out)
         elif args.command == "build":
-            build(args.out, args.examples)
+            build(args.out, args.examples, args.foreign)
         elif args.command == "mark":
             mark(args.out)
         elif args.command == "userns":
@@ -654,6 +745,8 @@ def main():
             if args.isolation == "microvm" and not args.tools:
                 raise Refused("the microVM proof needs --tools, the pinned tool bundle")
             fixture(args.out, args.isolation, args.userns, args.tools, args.max_runtime)
+        elif args.command == "foreign":
+            foreign(args.out)
         elif args.command == "tool-record":
             tool_record(args.build_parent, args.destination)
         elif args.command == "collect":
