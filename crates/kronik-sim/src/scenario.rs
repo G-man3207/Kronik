@@ -1388,10 +1388,16 @@ impl World {
                     n.fatal()
                 )
             });
-            return self.violation(format!(
+            self.violation(format!(
                 "the node never drained its mailbox{}",
                 detail.unwrap_or_default()
             ));
+            // What the service saw says what the open turns did meanwhile.
+            let node = self.st().node.clone();
+            if let Some(node) = node {
+                self.check_effects(&node).await;
+            }
+            return;
         };
         self.check_counters(&node);
         self.check_log(&node).await;
@@ -1546,6 +1552,26 @@ impl World {
             }
             if fx.delivery == Delivery::Unsafe && reqs.len() > 1 {
                 self.violation(format!("unsafe effect {key} was sent {} times", reqs.len()));
+            }
+        }
+        // A request's charge has one key, however often it is sent: a second
+        // execution of the request would charge again under a key of its own,
+        // which neither the service nor the check above would notice. (A
+        // webhook's retries are effects of their own with the same body.)
+        if !fx.webhook {
+            let mut keys_of: BTreeMap<&[u8], std::collections::BTreeSet<&str>> = BTreeMap::new();
+            for r in &received {
+                keys_of.entry(&r.body).or_default().insert(&r.key);
+            }
+            for (body, keys) in keys_of {
+                if keys.len() > 1 {
+                    self.violation(format!(
+                        "{} effect {:?} was sent under {} keys",
+                        fx.delivery.as_str(),
+                        String::from_utf8_lossy(body),
+                        keys.len()
+                    ));
+                }
             }
         }
         for k in &ok_keys {
