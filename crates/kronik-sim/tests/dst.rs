@@ -28,17 +28,17 @@
 //! `KRONIK_DST_RELAY=<component>` runs the webhook workload with another
 //! relay (e.g. webhook-relay-ts) instead of webhook-relay-rs.
 //! `--twice` runs every seed twice and fails if the traces differ
-//! (determinism check). `--mutation ack-before-fsync` seeds a deliberate
-//! log bug, `--mutation deliver-before-fsync` one in the scheduler (a
-//! turn's frames go to the hub before its record is appended); the run is
-//! then expected to report violations for some seeds, and
-//! `--expect-violation C3` makes it pass only when some seed reports a
-//! violation that starts with `C3`. `--identity-replay` replays the log of
-//! every connections run (C8), not only every 10th seed's.
-//! The blob workload's mutations are `blob-skip-ensure-durable`,
-//! `blob-sweep-ignores-leases`, `blob-sweep-ignores-touches`,
-//! `blob-erasure-keeps-files`, `blob-sweep-ignores-timers` and
-//! `blob-sweep-ignores-erasures`.
+//! (determinism check). `--identity-replay` replays the log of every
+//! connections run (C8), not only every 10th seed's.
+//!
+//! `--mutation NAME` plants a deliberate bug ([`MUTANTS`]); the run is then
+//! expected to report violations for some seeds, and `--expect-violation
+//! TEXT` makes it pass only when some seed reports a violation that contains
+//! TEXT, where that seed's run ends. `--mutants` is the mutation suite
+//! (ADR 0004 §7): it runs every deliberate bug over the seeds (default
+//! 0..100), in the workload that meets it, and fails unless the check that is
+//! there for the bug catches it for at least one seed.
+//!
 //! A run line shows `start-failures=N` after its wall time when a node's
 //! start failed on an injected fsync error and the node was restarted; the
 //! lines under it say what failed.
@@ -49,7 +49,189 @@
 
 use std::process::ExitCode;
 
-use kronik_sim::scenario::{BlobMutation, ScenarioConfig, run};
+use kronik_sim::scenario::{BlobMutation, Mutation, Report, ScenarioConfig, run};
+
+/// A deliberate bug that the harness must catch (ADR 0004 §7).
+struct Mutant {
+    name: &'static str,
+    mutation: Mutation,
+    /// The workload that meets the bug.
+    scenario: &'static str,
+    /// Text of the violation that some seed must report.
+    caught_by: &'static str,
+}
+
+/// What a second run of a seed whose trace differs is reported as.
+const NONDETERMINISM: &str = "nondeterminism";
+
+/// Every deliberate bug: what `--mutation` accepts and `--mutants` runs.
+const MUTANTS: &[Mutant] = &[
+    Mutant {
+        name: "effect-before-turn-begin",
+        mutation: Mutation::Node(kronik_sched::Mutation::EffectBeforeTurnBegin),
+        scenario: "effects",
+        caught_by: "without a durable TurnBegin",
+    },
+    Mutant {
+        name: "ack-before-fsync",
+        mutation: Mutation::Log(kronik_log::Mutation::AckBeforeFsync),
+        scenario: "counter",
+        caught_by: "were acknowledged",
+    },
+    Mutant {
+        name: "no-truncate-tail",
+        mutation: Mutation::Log(kronik_log::Mutation::NoTruncateTail),
+        scenario: "counter",
+        caught_by: "!= rebuilt",
+    },
+    Mutant {
+        name: "no-dir-sync",
+        mutation: Mutation::Log(kronik_log::Mutation::NoDirSync),
+        scenario: "effects",
+        caught_by: "without a durable TurnBegin",
+    },
+    Mutant {
+        name: "wall-clock-time",
+        mutation: Mutation::Node(kronik_sched::Mutation::WallClockTime),
+        scenario: "counter",
+        caught_by: ": logical time",
+    },
+    Mutant {
+        name: "no-rerun",
+        mutation: Mutation::Node(kronik_sched::Mutation::NoRerun),
+        scenario: "effects",
+        caught_by: "unsafe effect",
+    },
+    Mutant {
+        name: "hash-map-rerun-order",
+        mutation: Mutation::Node(kronik_sched::Mutation::HashMapRerunOrder),
+        scenario: "effects",
+        caught_by: NONDETERMINISM,
+    },
+    Mutant {
+        name: "deliver-before-fsync",
+        mutation: Mutation::Node(kronik_sched::Mutation::DeliverBeforeFsync),
+        scenario: "connections",
+        caught_by: "C3: ",
+    },
+    Mutant {
+        name: "blob-skip-ensure-durable",
+        mutation: Mutation::Blob(BlobMutation::SkipEnsureDurable),
+        scenario: "blobs",
+        caught_by: "which is not whole",
+    },
+    Mutant {
+        name: "blob-sweep-ignores-leases",
+        mutation: Mutation::Blob(BlobMutation::SweepIgnoresLeases),
+        scenario: "blobs",
+        caught_by: "is not in the blob store",
+    },
+    Mutant {
+        name: "blob-sweep-ignores-touches",
+        mutation: Mutation::Blob(BlobMutation::SweepIgnoresTouches),
+        scenario: "blobs",
+        caught_by: "is not in the blob store",
+    },
+    Mutant {
+        name: "blob-sweep-ignores-timers",
+        mutation: Mutation::Blob(BlobMutation::SweepIgnoresTimers),
+        scenario: "blobs",
+        caught_by: "which is not whole",
+    },
+    Mutant {
+        name: "blob-sweep-ignores-erasures",
+        mutation: Mutation::Blob(BlobMutation::SweepIgnoresErasures),
+        scenario: "blobs",
+        caught_by: "is a file of",
+    },
+    Mutant {
+        name: "blob-erasure-keeps-files",
+        mutation: Mutation::Blob(BlobMutation::ErasureKeepsFiles),
+        scenario: "blobs",
+        caught_by: "still has its file",
+    },
+];
+
+impl Mutant {
+    /// Plants the bug in a run that ends when it is caught.
+    fn plant(&self, cfg: &mut ScenarioConfig, caught_by: Option<&str>) {
+        cfg.mutation = Some(self.mutation);
+        cfg.stop_at = caught_by.map(str::to_owned);
+        if let (Mutation::Blob(mutation), Some(blobs)) = (self.mutation, cfg.blobs.as_mut()) {
+            blobs.set_mutation(Some(mutation));
+        }
+    }
+}
+
+/// The workload `scenario` for `seed`.
+fn config(seed: u64, scenario: &str) -> ScenarioConfig {
+    match scenario {
+        "effects" => ScenarioConfig::effects_for_seed(seed),
+        "wasi-http" => ScenarioConfig::wasi_http_for_seed(seed),
+        "webhook" => ScenarioConfig::webhook_for_seed(seed),
+        "rebuild" => ScenarioConfig::rebuild_for_seed(seed),
+        "allocator" => ScenarioConfig::allocator_for_seed(seed),
+        "secret-outage" => ScenarioConfig::outage_for_seed(seed),
+        "connections" => ScenarioConfig::connections_for_seed(seed),
+        "blobs" => ScenarioConfig::blobs_for_seed(seed),
+        _ => ScenarioConfig::for_seed(seed),
+    }
+}
+
+/// Runs `seed`; with `twice`, a second run whose trace differs is a violation.
+fn run_checked(seed: u64, cfg: ScenarioConfig, twice: bool) -> Report {
+    let again = twice.then(|| cfg.clone());
+    let mut r = run(seed, cfg);
+    if let Some(cfg) = again {
+        let again = run(seed, cfg).trace_hash;
+        if again != r.trace_hash {
+            r.violations.push(format!(
+                "{NONDETERMINISM}: trace {} then {again}",
+                r.trace_hash
+            ));
+        }
+    }
+    r
+}
+
+/// Runs every deliberate bug over `seeds` (`--mutants`): each must be caught
+/// by its check for at least one seed.
+fn mutants(seeds: std::ops::Range<u64>) -> ExitCode {
+    let mut missed = Vec::new();
+    for m in MUTANTS {
+        let mut caught = 0;
+        let mut first = None;
+        for seed in seeds.clone() {
+            let mut cfg = config(seed, m.scenario);
+            m.plant(&mut cfg, Some(m.caught_by));
+            let r = run_checked(seed, cfg, m.caught_by == NONDETERMINISM);
+            if let Some(v) = r.violations.iter().find(|v| v.contains(m.caught_by)) {
+                caught += 1;
+                first.get_or_insert_with(|| format!("seed {seed}: {v}"));
+            }
+        }
+        println!(
+            "{:<28} {:<12} caught by {caught} of {} seeds; {}",
+            m.name,
+            m.scenario,
+            seeds.end - seeds.start,
+            first.as_deref().unwrap_or("NOT CAUGHT")
+        );
+        if caught == 0 {
+            missed.push(m.name);
+        }
+    }
+    println!(
+        "dst: {} mutants, {} not caught {missed:?}",
+        MUTANTS.len(),
+        missed.len()
+    );
+    if missed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
 
 fn parse_range(s: &str) -> Option<std::ops::Range<u64>> {
     let (a, b) = s.split_once("..")?;
@@ -60,11 +242,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut seeds = 0..4u64;
     let mut twice = false;
-    let mut ack_before_fsync = false;
-    let mut deliver_before_fsync = false;
     let mut identity_replay = false;
     let mut expect: Option<String> = None;
-    let mut blob_mutation = None;
+    let mut mutant = None;
+    let mut all_mutants = false;
     let mut scenarios = vec!["counter", "effects", "wasi-http", "webhook", "connections"];
     let mut long = None;
     let mut seeds_given = false;
@@ -122,37 +303,25 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--mutation" => match args.get(i + 1).map(String::as_str) {
-                Some("ack-before-fsync") => {
-                    ack_before_fsync = true;
-                    i += 1;
-                }
-                Some("deliver-before-fsync") => {
-                    deliver_before_fsync = true;
-                    i += 1;
-                }
-                Some(name) if BlobMutation::parse(name).is_some() => {
-                    blob_mutation = BlobMutation::parse(name);
-                    i += 1;
-                }
-                _ => {
-                    eprintln!(
-                        "--mutation needs ack-before-fsync, deliver-before-fsync, \
-                         blob-skip-ensure-durable, blob-sweep-ignores-leases, \
-                         blob-sweep-ignores-touches, blob-erasure-keeps-files, \
-                         blob-sweep-ignores-timers or blob-sweep-ignores-erasures"
-                    );
+            "--mutation" => {
+                let name = args.get(i + 1);
+                mutant = MUTANTS.iter().find(|m| name.is_some_and(|n| n == m.name));
+                if mutant.is_none() {
+                    let names: Vec<&str> = MUTANTS.iter().map(|m| m.name).collect();
+                    eprintln!("--mutation needs one of {}", names.join(", "));
                     return ExitCode::FAILURE;
                 }
-            },
+                i += 1;
+            }
+            "--mutants" => all_mutants = true,
             "--identity-replay" => identity_replay = true,
             "--expect-violation" => match args.get(i + 1) {
-                Some(prefix) => {
-                    expect = Some(prefix.clone());
+                Some(text) => {
+                    expect = Some(text.clone());
                     i += 1;
                 }
                 None => {
-                    eprintln!("--expect-violation needs a prefix, such as C3");
+                    eprintln!("--expect-violation needs a text, such as C3");
                     return ExitCode::FAILURE;
                 }
             },
@@ -164,37 +333,21 @@ fn main() -> ExitCode {
     if long.is_some() && !seeds_given {
         seeds = 0..1;
     }
+    if all_mutants {
+        return mutants(if seeds_given { seeds } else { 0..100 });
+    }
     let mut failed = Vec::new();
     let mut expected_seen = Vec::new();
     let config = |seed, scenario: &str| {
-        let mut cfg = if scenario == "effects" {
-            ScenarioConfig::effects_for_seed(seed)
-        } else if scenario == "wasi-http" {
-            ScenarioConfig::wasi_http_for_seed(seed)
-        } else if scenario == "webhook" {
-            ScenarioConfig::webhook_for_seed(seed)
-        } else if scenario == "rebuild" {
-            ScenarioConfig::rebuild_for_seed(seed)
-        } else if scenario == "allocator" {
-            ScenarioConfig::allocator_for_seed(seed)
-        } else if scenario == "secret-outage" {
-            ScenarioConfig::outage_for_seed(seed)
-        } else if scenario == "connections" {
-            ScenarioConfig::connections_for_seed(seed)
-        } else if scenario == "blobs" {
-            ScenarioConfig::blobs_for_seed(seed)
-        } else if let Some(steps) = long {
-            ScenarioConfig::long(seed, steps)
-        } else {
-            ScenarioConfig::for_seed(seed)
+        let mut cfg = match long {
+            Some(steps) => ScenarioConfig::long(seed, steps),
+            None => config(seed, scenario),
         };
-        cfg.mutation_ack_before_fsync = ack_before_fsync;
-        cfg.mutation_deliver_before_fsync = deliver_before_fsync;
+        if let Some(m) = mutant {
+            m.plant(&mut cfg, expect.as_deref());
+        }
         if let Some(w) = cfg.connections.as_mut() {
             w.identity_replay |= identity_replay;
-        }
-        if let Some(blobs) = cfg.blobs.as_mut() {
-            blobs.set_mutation(blob_mutation);
         }
         cfg
     };
@@ -203,15 +356,12 @@ fn main() -> ExitCode {
         .flat_map(|s| scenarios.iter().map(move |sc| (s, *sc)))
         .collect();
     for (seed, scenario) in runs {
-        let r = run(seed, config(seed, scenario));
+        let r = run_checked(seed, config(seed, scenario), twice);
         println!("{scenario:<8} {}", r.line());
-        if let Some(prefix) = &expect {
+        if let Some(text) = &expect {
             // A mutation run: the seeds that catch it are what it is for.
-            if r.violations.iter().any(|v| v.starts_with(prefix.as_str())) {
-                println!(
-                    "  caught: {}",
-                    r.violations.first().map_or("", String::as_str)
-                );
+            if let Some(v) = r.violations.iter().find(|v| v.contains(text.as_str())) {
+                println!("  caught: {v}");
                 expected_seen.push(seed);
             }
             continue;
@@ -237,16 +387,6 @@ fn main() -> ExitCode {
                 println!("  | {line}");
             }
         }
-        if twice {
-            let again = run(seed, config(seed, scenario));
-            if again.trace_hash != r.trace_hash {
-                println!(
-                    "  nondeterminism: trace {} then {}",
-                    r.trace_hash, again.trace_hash
-                );
-                ok = false;
-            }
-        }
         if !ok {
             let what = match long {
                 Some(steps) => format!("--long {steps}"),
@@ -258,9 +398,9 @@ fn main() -> ExitCode {
             failed.push(seed);
         }
     }
-    if let Some(prefix) = &expect {
+    if let Some(text) = &expect {
         println!(
-            "dst: {} seeds x {:?}, a violation starting with {prefix} in {} {expected_seen:?}",
+            "dst: {} seeds x {:?}, a violation with {text} in {} {expected_seen:?}",
             seeds.end - seeds.start,
             scenarios,
             expected_seen.len()

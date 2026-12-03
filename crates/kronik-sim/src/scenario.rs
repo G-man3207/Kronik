@@ -91,6 +91,15 @@ pub fn webhook_relay() -> Result<&'static [u8], String> {
 /// The signing key the webhook workload stores as `relay-signing-key`.
 const SIGNING_KEY: &[u8] = b"dst-signing-key";
 
+/// A deliberate bug, in the part of the node that has it. The harness
+/// (`tests/dst.rs`) names each and says which violation must catch it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mutation {
+    Log(kronik_log::Mutation),
+    Node(kronik_sched::Mutation),
+    Blob(BlobMutation),
+}
+
 /// One run's knobs, derived from the seed.
 #[derive(Debug, Clone)]
 pub struct ScenarioConfig {
@@ -117,9 +126,11 @@ pub struct ScenarioConfig {
     /// Chance that `state.db` and the actor databases survive a crash.
     pub keep_store_p: f64,
     pub segment_max_bytes: u64,
-    /// Deliberate bug (mutation testing of the harness): the log writer
-    /// acknowledges before fsync.
-    pub mutation_ack_before_fsync: bool,
+    /// The run's deliberate bug (mutation testing of the harness).
+    pub mutation: Option<Mutation>,
+    /// The run ends at the first violation that contains this text: a bug
+    /// was caught, and what the broken node does afterwards says nothing.
+    pub stop_at: Option<String>,
     /// The effects workload instead of the counter workload.
     pub effects: Option<EffectsConfig>,
     /// A long run: the clients keep sending until the executor has taken
@@ -138,9 +149,6 @@ pub struct ScenarioConfig {
     pub secrets: Option<SecretWorkload>,
     /// The M24 connections workload instead of the counter workload.
     pub connections: Option<ConnWorkload>,
-    /// Deliberate bug (mutation testing of the harness, M24 §14): the node
-    /// gives a turn's frames to the hub before its record is appended.
-    pub mutation_deliver_before_fsync: bool,
     /// The blob workload instead of the counter workload.
     pub blobs: Option<BlobWorkload>,
 }
@@ -180,7 +188,8 @@ impl ScenarioConfig {
             clock_step_back: None,
             keep_store_p: [0.0, 0.5, 1.0][r.below(3) as usize],
             segment_max_bytes: [2 << 10, 64 << 10, 64 << 20][r.below(3) as usize],
-            mutation_ack_before_fsync: false,
+            mutation: None,
+            stop_at: None,
             effects: None,
             long: None,
             bulk_replay_min: kronik_sched::NodeConfig::default().bulk_replay_min,
@@ -188,7 +197,6 @@ impl ScenarioConfig {
             check_recovery: false,
             secrets: None,
             connections: None,
-            mutation_deliver_before_fsync: false,
             blobs: None,
         }
     }
@@ -546,7 +554,11 @@ impl World {
     fn violation(&self, v: impl Into<String>) {
         let v = v.into();
         self.event(format!("VIOLATION {v}"));
-        self.st().violations.push(v);
+        let mut st = self.st();
+        if self.cfg.stop_at.as_ref().is_some_and(|t| v.contains(t)) {
+            st.finished = true;
+        }
+        st.violations.push(v);
     }
 
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
@@ -603,7 +615,9 @@ impl World {
     fn log_config(&self) -> LogConfig {
         let mut cfg = LogConfig::new(log_dir(), "main");
         cfg.segment_max_bytes = self.cfg.segment_max_bytes;
-        cfg.mutation_ack_before_fsync = self.cfg.mutation_ack_before_fsync;
+        if let Some(Mutation::Log(m)) = self.cfg.mutation {
+            cfg.mutation = Some(m);
+        }
         cfg
     }
 
@@ -726,7 +740,10 @@ impl World {
                         }
                     })
                     .unwrap_or_default(),
-                mutation_deliver_before_fsync: self.cfg.mutation_deliver_before_fsync,
+                mutation: match self.cfg.mutation {
+                    Some(Mutation::Node(m)) => Some(m),
+                    _ => None,
+                },
                 blobs: self.cfg.blobs.as_ref().map(BlobWorkload::blobs_config),
                 ..NodeConfig::default()
             },
@@ -2142,10 +2159,16 @@ pub fn run(seed: u64, cfg: ScenarioConfig) -> Report {
         );
     }
     let w = world.clone();
+    // A node that a deliberate bug broke for good is not waited for as long:
+    // an ordinary run takes far fewer steps than this.
+    let steps = match world.cfg.mutation {
+        Some(_) => 1_000_000,
+        None => 50_000_000,
+    };
     let budget = world
         .cfg
         .long
-        .map_or(50_000_000, |steps| steps.saturating_mul(2).max(50_000_000));
+        .map_or(steps, |long| long.saturating_mul(2).max(steps));
     let end = exec.run(budget, move || w.st().finished);
     if end != RunEnd::Stopped {
         world.violation(format!("run ended with {end:?} before finishing"));

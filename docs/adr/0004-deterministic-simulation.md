@@ -1,7 +1,7 @@
 # 0004. Deterministic simulation testing on our own executor
 
 - **Status:** Accepted
-- **Date:** 2026-10-25
+- **Date:** 2026-10-25, amended 2026-12-03 (the mutation suite)
 
 ## Current decision
 
@@ -44,8 +44,10 @@
   target in `kronik-sim` parses; and a failure prints the violations, the
   last 64 events and the exact reproduce command (Context; §7).
 - CI runs a slice of seeds twice and requires identical BLAKE3 hashes of the
-  events and their virtual times, and the `mutants` command requires that at
-  least one seed of a seed range catches each deliberate bug (§7).
+  events and their virtual times, and the harness's `--mutants` requires that
+  at least one seed of a seed range catches each deliberate bug, by the check
+  that is there for it (§7;
+  [amendment](#amendment-2026-12-03-the-mutation-suite)).
 
 ## Context
 
@@ -327,7 +329,7 @@ SQLite is not behind `Fs`.
    `env.blocking`.
 4. No iteration over `HashMap`/`HashSet` with `RandomState` where the order
    can leak (scheduling, log order, output). Use `BTreeMap`/`BTreeSet`, or
-   a fixed hasher where iteration never matters. The `HashMapRerunOrder`
+   a fixed hasher where iteration never matters. The `hash-map-rerun-order`
    mutation (below) shows the determinism check catching exactly this.
 5. `select!` only with `biased;`; no `tokio::sync::watch`; no tokio
    primitive that uses its internal RNG.
@@ -359,8 +361,9 @@ SQLite is not behind `Fs`.
   spike's seed 12345 gave hash `0842addb3798aa9d` on both the AMD development
   machine and the Intel VPS.
 - **Mutation tests.** The harness's checks must keep catching seeded bugs.
-  The `mutants` command runs each deliberate bug against a seed range and
-  requires that at least one seed catches it.
+  `--mutants` runs each deliberate bug against a seed range and requires that
+  at least one seed catches it
+  ([amendment](#amendment-2026-12-03-the-mutation-suite)).
 
 ### 8. Findings that shape M1
 
@@ -464,7 +467,9 @@ the full end-of-run checks including identity replay.
 | Real mode (tokio, 4 workers, real files, WAL `state.db`) | 400 turns, 297 turns/s (development machine), 314 turns/s (VPS); recovered state identical; identity replay 0 mismatches |
 | Faults over 200 seeds (development machine) | 1,095 crashes, 51 torn tails, 45 fsync-error restarts, 1,596 recovery re-runs, 577 stale-`state.db` restarts, 453 clock jumps |
 
-Mutation suite: every seeded bug is caught (`mutants 0..100`).
+Mutation suite of the spike: every seeded bug is caught (`mutants 0..100`).
+Today's numbers are in the
+[amendment](#amendment-2026-12-03-the-mutation-suite).
 
 | Mutation | Seeds catching it | Caught by |
 | --- | --- | --- |
@@ -480,3 +485,57 @@ Mutation suite: every seeded bug is caught (`mutants 0..100`).
 
 The M0 spike notes are in the project wiki:
 https://github.com/G-man3207/Kronik/wiki/Spikes.
+
+## Amendment 2026-12-03: the mutation suite
+
+The `mutants` command and five of the spike's seven bugs never left the spike.
+The harness had `ack-before-fsync`, which nothing ran, `deliver-before-fsync`
+(M24) in place of the first bug of the table, and the six of the blob store
+(M26), of which the long workflow ran five and checked only that some violation
+appeared (#1102).
+
+All seven are now planted in the daemon's own code (`kronik_log::Mutation`,
+`kronik_sched::Mutation`), next to the later ones. `MUTANTS` in
+`crates/kronik-sim/tests/dst.rs` names each bug, the workload that meets it and
+the violation that must catch it. `--mutation` accepts what is in that table and
+nothing else, and one command runs all of it:
+
+```sh
+cargo test --locked --release -p kronik-sim --test dst -- --mutants --seeds 0..100
+```
+
+`scripts/ci.sh dst` runs that command and the long workflow runs seeds 0 to 999.
+It fails when no seed reports a bug's violation; another violation does not
+count. A seed's run ends at that violation, or after a million steps: a bug can
+leave a node that never starts again, which the run would otherwise wait for
+over fifty million steps.
+
+| `--mutation` | Workload | Caught by | Seeds of 0..100 |
+| --- | --- | --- | --- |
+| `effect-before-turn-begin` | `effects` | I14: the service saw a key without a durable `TurnBegin` | 64 |
+| `ack-before-fsync` | `counter` | A start that finds `state.db` ahead of the log | 32 |
+| `no-truncate-tail` | `counter` | The live state is not what the log rebuilds | 14 |
+| `no-dir-sync` | `effects` | I14: the service saw a key without a durable `TurnBegin` | 20 |
+| `wall-clock-time` | `counter` | I15: an actor's logical time went back | 65 |
+| `no-rerun` | `effects` | An unsafe effect was sent under two keys | 34 |
+| `hash-map-rerun-order` | `effects` | The trace hash differs for the same seed | about 45 |
+| `deliver-before-fsync` | `connections` | C3 (M24) | 100 |
+| `blob-skip-ensure-durable` | `blobs` | B1: a record's blob is not whole (M26) | 55 |
+| `blob-sweep-ignores-leases` | `blobs` | A blob that a guest wrote is gone | 12 |
+| `blob-sweep-ignores-touches` | `blobs` | A blob that a guest wrote is gone | 4 |
+| `blob-sweep-ignores-timers` | `blobs` | B1: a record's blob is not whole | 52 |
+| `blob-sweep-ignores-erasures` | `blobs` | E1: an erased subject's file is left | 16 |
+| `blob-erasure-keeps-files` | `blobs` | E1: an erased blob still has its file | 43 |
+
+The numbers are lower than the spike's because only the named violation counts,
+and because many seeds have no crash, no unsafe grant or no small segments. They
+are the same in every run, except for `hash-map-rerun-order`, which is random by
+nature.
+
+Porting `no-rerun` showed that the harness could not see an unsafe effect
+delivered twice: the client's retry runs its request again under a new root, so
+the second effect has an idempotency key of its own, and the check grouped what
+the service saw by key. The check now also requires that all that the service
+saw of one request has one key, under either delivery class, and it runs also
+when the drain at the end of a run fails, which is how an open turn that nothing
+runs again shows first.

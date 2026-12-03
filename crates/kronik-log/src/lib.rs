@@ -84,6 +84,19 @@ const FOOTER_VERSION: u32 = 1;
 /// in one segment, ascending.
 pub type FooterIndex = BTreeMap<(String, String), Vec<u64>>;
 
+/// A deliberate bug for mutation testing of the simulator's harness (ADR 0004
+/// §7, `kronik-sim`'s `--mutation`); never set outside it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mutation {
+    /// The writer acknowledges a batch before its fsync.
+    AckBeforeFsync,
+    /// Recovery does not truncate a torn tail and appends after it.
+    NoTruncateTail,
+    /// A new segment's name is not fsynced.
+    NoDirSync,
+}
+
 /// Log settings.
 #[derive(Debug, Clone)]
 pub struct LogConfig {
@@ -96,9 +109,9 @@ pub struct LogConfig {
     /// Appends arriving within this window after the first one share an
     /// fsync (default 2 ms).
     pub group_commit_window: Duration,
-    /// Deliberate bug for testing the simulator: acknowledge before fsync.
+    /// Deliberate bug for testing the simulator.
     #[doc(hidden)]
-    pub mutation_ack_before_fsync: bool,
+    pub mutation: Option<Mutation>,
     /// The LSN of a new log's first record (default 1; a fork's log starts
     /// after its fork point, docs/design/m3-fork.md §2).
     pub first_lsn: Lsn,
@@ -126,7 +139,7 @@ impl LogConfig {
             segment_max_bytes: 64 << 20,
             segment_max_age: Duration::from_secs(60),
             group_commit_window: Duration::from_millis(2),
-            mutation_ack_before_fsync: false,
+            mutation: None,
             first_lsn: 1,
             acknowledged_through: 0,
             max_record_bytes: MAX_RECORD,
@@ -936,7 +949,9 @@ async fn create_segment(env: &Env, cfg: &LogConfig, start_lsn: Lsn) -> Result<Se
     let offset = header.len() as u64;
     file.write_at(0, Bytes::from(header)).await?;
     file.sync_data().await?;
-    env.fs.sync_dir(cfg.dir.clone()).await?;
+    if cfg.mutation != Some(Mutation::NoDirSync) {
+        env.fs.sync_dir(cfg.dir.clone()).await?;
+    }
     Ok(Segment {
         start_lsn,
         file,
@@ -1053,7 +1068,10 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                             )));
                         }
                         let file = env.fs.open(path, OpenMode::ReadWriteCreate).await?;
-                        if scan.has_tail {
+                        let mut offset = scan.valid_end;
+                        if scan.has_tail && cfg.mutation == Some(Mutation::NoTruncateTail) {
+                            offset = image.len() as u64;
+                        } else if scan.has_tail {
                             truncated_bytes = image.len() as u64 - scan.valid_end;
                             file.set_len(scan.valid_end).await?;
                             file.sync_data().await?;
@@ -1068,7 +1086,7 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                             Segment {
                                 start_lsn: start,
                                 file,
-                                offset: scan.valid_end,
+                                offset,
                                 opened_at: env.clock.monotonic(),
                                 index,
                             },
@@ -1541,7 +1559,7 @@ async fn write_batch(
         return Err(message);
     }
     let mut res = seg.file.write_at(seg.offset, buf).await;
-    if cfg.mutation_ack_before_fsync && pending.is_none() && res.is_ok() {
+    if cfg.mutation == Some(Mutation::AckBeforeFsync) && pending.is_none() && res.is_ok() {
         deliver(
             seg.start_lsn,
             first_lsn,

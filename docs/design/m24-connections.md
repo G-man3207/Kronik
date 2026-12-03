@@ -1643,8 +1643,8 @@ part of `--scenario all`:
 **CI.** `scripts/ci.sh dst` runs 200 seeds per scenario as today, now with
 `connections`. Nightly runs 10,000 seeds and the long run with
 `connections` in the mix. A deliberate mutation
-(`--mutation deliver-before-fsync`) must make C3 fail for some seeds, as
-`ack-before-fsync` does for the counter.
+(`--mutation deliver-before-fsync`) must make C3 fail for some seeds, as the
+other mutations of the suite (ADR 0004 §7) do for the other workloads.
 
 **Implementation** (`crates/kronik-sim/src/scenario/connections.rs`). A
 task of the node serves each open with `Gateway::open_connection`; a client
@@ -1665,9 +1665,9 @@ durable buffered record held when it reached the client is resolved at the
 end against the log's `connection.send-now` effects, by its seq or as an
 outcome-unknown send on its connection, and its `TurnBegin` must have been
 durable then (C5). `scripts/ci.sh dst` also
-runs `--seeds 0..20 --scenario connections --mutation deliver-before-fsync
---expect-violation C3`, which passes only when C3 catches the mutation;
-the long run mixes three connection clients with its counter clients.
+runs the mutation suite (`--mutants`), which passes only when C3 catches
+`deliver-before-fsync`; the long run mixes three connection clients with its
+counter clients.
 
 ## 15. SDKs
 

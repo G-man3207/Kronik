@@ -29,7 +29,7 @@ use crate::effects::{Gate, TurnFx, TurnSpec};
 use crate::erasure::Born;
 use crate::host::{KvView, SqlHandle, SqlTurn};
 use crate::timers::Wheel;
-use crate::{NodeConfig, TurnResult};
+use crate::{Mutation, NodeConfig, TurnResult};
 
 mod audit_records;
 pub(crate) mod cluster;
@@ -910,6 +910,18 @@ impl Node {
             };
             let recorded = store.db().open_effects(&t.execution_id)?;
             reruns.push((t.actor, begin, recorded, t.lsn));
+        }
+        // Mutation testing of the DST harness only (ADR 0004 §7).
+        match config.mutation {
+            Some(Mutation::NoRerun) => reruns.clear(),
+            Some(Mutation::HashMapRerunOrder) => {
+                let unordered: HashMap<String, _> = reruns
+                    .into_iter()
+                    .map(|r| (r.1.execution_id.clone(), r))
+                    .collect();
+                reruns = unordered.into_values().collect();
+            }
+            _ => {}
         }
         let mut kinds = BTreeMap::new();
         for row in kind_rows {
@@ -2243,6 +2255,15 @@ impl Node {
         lock(&self.kinds).get(name).cloned()
     }
 
+    /// The logical time of a new turn (I15).
+    fn logical_time(&self, parent_time: u64) -> u64 {
+        // Mutation testing of the DST harness only (ADR 0004 §7).
+        if self.cfg.mutation == Some(Mutation::WallClockTime) {
+            return self.env.clock.wall_ms();
+        }
+        self.clock.next(self.env.clock.as_ref(), parent_time)
+    }
+
     /// Runs an input on its actor: a migrate turn first when the code's
     /// schema version is ahead of the actor's, then the input's own turn.
     /// A re-run repeats its recorded turn exactly.
@@ -2724,7 +2745,7 @@ impl Node {
                 None => (
                     random_id(&self.env),
                     self.env.random_bytes::<32>(),
-                    self.clock.next(self.env.clock.as_ref(), parent_time),
+                    self.logical_time(parent_time),
                     epoch,
                     kind.program.clone(),
                     kind.hash,
@@ -3170,7 +3191,8 @@ impl Node {
         }
         // Mutation testing of the DST harness only (M24 §14): the frames go
         // out before the record is even appended. DST's C3 must catch it.
-        let delivered_early = self.cfg.mutation_deliver_before_fsync && !connection_ops.is_empty();
+        let delivered_early =
+            self.cfg.mutation == Some(Mutation::DeliverBeforeFsync) && !connection_ops.is_empty();
         if delivered_early {
             self.hub.deliver(actor, &connection_ops);
         }
@@ -3690,7 +3712,7 @@ impl Node {
         born: Born,
     ) -> Result<TurnResult, ApiError> {
         origin.check()?;
-        let time = self.clock.next(self.env.clock.as_ref(), parent_time);
+        let time = self.logical_time(parent_time);
         let outcome = pb::Outcome {
             kind: pb::OutcomeKind::Failed as i32,
             error_code: code.as_str().into(),
