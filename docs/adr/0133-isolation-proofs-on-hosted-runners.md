@@ -63,6 +63,12 @@ database) and uploads it, and then fails unless every proof it owes left its
 record with a pass. A missing record is a failure, so a proof that was
 skipped cannot pass.
 
+Which vendor's CPU a hosted runner has is not chosen and changes from job to
+job, so each m20 and m21 job records it (`cpu_vendor` of `host-facts.json`,
+the `vendor_id` of `/proc/cpuinfo`; #1126) and shows it in its verdict;
+evidence that does not name it fails. ADR 0095 lists the hosts of the runs
+before that.
+
 CI's `foreign` step runs a bounded version of the hostile actor on every CI
 run (M21's "the test lives in CI"): under the root daemon, in gVisor, the
 probe tries the host's listeners, files, processes, devices and directories

@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Where the microVM proofs ran (#1126, ADRs 0064, 0095, 0096 and 0133).**
+  The evidence of the `isolation` workflow names the vendor of the runner's
+  CPU, and evidence without it fails. ADR 0095 lists the runs of 2026-11-14
+  and 2026-11-15 with their hosts, AMD and Intel, and the memory that the VMs
+  used; the operations guide says that the sizes were measured on nested KVM,
+  not on bare metal.
 - **Foreign actors with a linked secret, in a sandbox (#1106, ADR 0091).** The
   `foreign` step starts a gVisor sandbox whose variable is linked to an
   external secret and checks what ADR 0091 decides: the start uses the cache, a

@@ -3049,9 +3049,12 @@ works below it. A microVM instead has the fixed 1 GiB drive, whose ext4
 metadata takes some of it; its read-only root has a guest-memory overlay.
 Guest RAM is at least 128Mi and is floored to MiB, the host cgroup adds a
 fixed 128Mi for the VMM, the CPU quota is exact in thousandths of a CPU, and
-the vCPU topology is one or an even number (at most 32). These sizes are
-unmeasured on real KVM; [ADR 0096](../adr/0096-microvm-snapshot-and-vsock-lifecycle.md)
-says what has to be calibrated. In the rootless installation an image whose
+the vCPU topology is one or an even number (at most 32). These sizes were
+measured on the nested KVM of GitHub-hosted runners, with AMD and Intel CPUs,
+and not on bare metal: a 128Mi, a 256Mi and a 512Mi VM had the declared sizes
+and stayed below their limits, but none of them used all of its RAM, so
+whether the 128Mi allowance then suffices is unmeasured
+([ADR 0095](../adr/0095-pinned-firecracker-guest.md) has the figures). In the rootless installation an image whose
 files or user lie outside the namespace's mapped ids (0 to 65535) cannot be
 unpacked: `foreign add` accepts it, and the actor then fails to start with
 "owner U:G is outside the ids this installation maps", which says to rebuild the
