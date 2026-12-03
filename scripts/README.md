@@ -49,7 +49,7 @@ Each installs a pinned version and verifies its checksum.
 | `package-release.py`, `licenses/` | Packages a binary with its license notices |
 | `reproduce-release.py` | Builds one source twice and compares the output |
 | `set-version.py` | Moves every version site to a new version |
-| `e2e-install.sh` | Checks a release's `install.sh` on a clean Ubuntu |
+| `e2e-install.sh` | Checks a release's `install.sh` on a clean Ubuntu, x86_64 or aarch64 |
 | `e2e-release-signatures.py` | Checks release signatures against a real Sigstore fixture |
 
 ## Milestone acceptance
