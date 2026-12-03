@@ -232,7 +232,7 @@ pub(super) async fn start(data: &Path, environment: Env) -> Arc<Node> {
 pub(super) async fn settle(node: &Node) {
     let runtime = node.runtime().unwrap();
     for _ in 0..400 {
-        if runtime.certified.borrow().1 {
+        if runtime.certified.get().1 {
             return;
         }
         node.env.clock.sleep(Duration::from_millis(5)).await;

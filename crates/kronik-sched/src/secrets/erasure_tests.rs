@@ -829,7 +829,7 @@ async fn within<T>(node: &Node, what: &str, fut: impl std::future::Future<Output
 async fn settled(node: &Node) {
     let runtime = node.runtime().unwrap();
     let certified = async {
-        while !runtime.certified.borrow().1 {
+        while !runtime.certified.get().1 {
             node.env
                 .clock
                 .sleep(std::time::Duration::from_millis(5))

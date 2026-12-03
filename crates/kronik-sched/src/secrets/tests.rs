@@ -1133,7 +1133,7 @@ async fn a_failed_inline_refresh_does_not_end_the_wait_for_the_inventory() {
     // fails: it publishes the failed outcome.
     node.env
         .timeout(Duration::from_secs(60), async {
-            while runtime.certified.borrow().1 {
+            while runtime.certified.get().1 {
                 node.env.clock.sleep(Duration::from_millis(1)).await;
             }
         })
@@ -1156,6 +1156,52 @@ async fn a_failed_inline_refresh_does_not_end_the_wait_for_the_inventory() {
         .unwrap()
         .unwrap();
     assert!(runtime.cache.complete(node.epoch()));
+}
+
+/// The waiters for an outcome of the cycle wake in the order in which they
+/// began to wait, and an outcome published before one of them is first polled
+/// is not missed, also one equal to the last (ADR 0004, #1104).
+#[test]
+fn the_waiters_for_a_pass_wake_in_the_order_they_came() {
+    struct Woken(usize, Arc<Mutex<Vec<usize>>>);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            lock(&self.1).push(self.0);
+        }
+    }
+    let outcome = PassOutcome::default();
+    assert_eq!(outcome.get(), (0, false));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let mut waiters: Vec<_> = (0..16)
+        .map(|id| {
+            let waker = std::task::Waker::from(Arc::new(Woken(id, order.clone())));
+            let mut waiter = Box::pin(outcome.next());
+            let polled = waiter
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker));
+            assert!(polled.is_pending());
+            (waiter, waker)
+        })
+        .collect();
+    let mut unpolled = Box::pin(outcome.next());
+    for _ in 0..2 {
+        outcome.publish(7, true);
+        assert_eq!(outcome.get(), (7, true));
+        assert_eq!(*lock(&order), (0..16).collect::<Vec<_>>());
+        for (waiter, waker) in &mut waiters {
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(waiter.as_mut().poll(&mut cx).is_ready());
+            // Waits for the next outcome, in the same order.
+            waiter.set(outcome.next());
+            assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        }
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(unpolled.as_mut().poll(&mut cx).is_ready());
+        unpolled.set(outcome.next());
+        lock(&order).clear();
+    }
+    outcome.publish(8, false);
+    assert_eq!(outcome.get(), (8, false));
 }
 
 #[tokio::test]
@@ -1306,11 +1352,14 @@ async fn a_certificate_displaced_at_the_same_epoch_retires_the_publications_take
     // its outcome; wait for it, so that nothing else moves the certificate
     // under the test.
     let runtime = node.runtime().unwrap();
-    let mut certified = runtime.certified.subscribe();
     node.env
         .timeout(Duration::from_secs(5), async {
-            while !certified.borrow_and_update().1 {
-                certified.changed().await.unwrap();
+            loop {
+                let next = runtime.certified.next();
+                if runtime.certified.get().1 {
+                    break;
+                }
+                next.await;
             }
         })
         .await
@@ -2832,20 +2881,17 @@ impl Net for AwsPages {
 /// its pages in the count (one run in six).
 async fn settle_failing_catalogue_attempt(node: &Arc<Node>) {
     let runtime = node.runtime().unwrap();
-    let mut certified = runtime.certified.subscribe();
     node.env
         .timeout(Duration::from_secs(10), async {
             loop {
-                let (revision, ok) = *certified.borrow_and_update();
+                let next = runtime.certified.next();
+                let (revision, ok) = runtime.certified.get();
                 if !ok && revision == lock(&runtime.cache.state).revision && runtime.cycle.settled()
                 {
                     break;
                 }
                 // A pass publishes before it ends: look again shortly.
-                let _ = node
-                    .env
-                    .timeout(Duration::from_millis(5), certified.changed())
-                    .await;
+                let _ = node.env.timeout(Duration::from_millis(5), next).await;
             }
         })
         .await
@@ -3041,10 +3087,7 @@ async fn set_in_a_held_rebuild_window(failing: bool) -> Duration {
         .unwrap();
     let window = node.hold_secret_rebuild_window().await.unwrap();
     if failing {
-        node.runtime()
-            .unwrap()
-            .certified
-            .send_replace((u64::MAX, false));
+        node.runtime().unwrap().certified.publish(u64::MAX, false);
     }
     let started = node.env.clock.monotonic();
     let outcome = node

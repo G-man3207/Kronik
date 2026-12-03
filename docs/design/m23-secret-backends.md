@@ -1140,7 +1140,9 @@ version number of the name is reserved once and ends active or failed, the
 numbers are dense after the format fence, each `source_version` has exactly
 one active number, each recorded HMAC was made with the value of the version
 its `SecretRef` names, and both first uses after a rotation use the new
-version.
+version. During half of the rotations an operator also sets three built-in
+secrets at once, so several mutations wait for one rebuild of the scrub
+inventory, and `--twice` compares the order in which it wakes them.
 
 **Outages (I10):**
 - DST scenario `secret-outage` (`--scenario secret-outage`): the simulated
@@ -1149,7 +1151,9 @@ version.
   with a cached secret use it. Turns with an uncached secret fail with, or
   handle, `SECRET_UNAVAILABLE` within `fetch_timeout`, the error recorded as
   the effect's result, and leave no open `TurnBegin`. After the outage and
-  the 5 s for which a failure is remembered, the uncached secret works.
+  the 5 s for which a failure is remembered, the uncached secret works. Three
+  built-in secrets set at once wait for the scrub inventory, in the second half
+  of the outage and after it; after it all three succeed.
 - `secret_backends.rs` makes the fake hang and checks the same in a real
   daemon: turns without secrets commit at once, and a turn with an uncached
   secret ends within `fetch_timeout` as a failed turn that names
