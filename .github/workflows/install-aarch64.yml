@@ -1,0 +1,75 @@
+name: install-aarch64
+
+# Installs a signed release on an arm64 runner (ADR 0100): install.sh in a clean
+# container (scripts/e2e-install.sh), then the GitHub Action. Each runs the
+# pinned arm64 gh on the aarch64 archive's attestation, and the kronik that it
+# installs. The log is kept as an artifact.
+#
+# The Release workflow calls it on the archives that the run attested, before
+# the draft. By hand it installs a published release:
+#   gh workflow run install-aarch64.yml -f tag=v0.6.1
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The published signed release to install, such as v0.6.1"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  install:
+    name: install.sh and the Action on aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Called by the Release workflow there is no tag: the files are the run's.
+      - name: Get the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" --dir dist/release
+          else
+            gh run download "$GITHUB_RUN_ID" --name kronik-release --dir dist/release
+          fi
+
+      - name: Check install.sh in a clean container
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/install-aarch64"
+          test "$(uname -m)" = aarch64
+          scripts/e2e-install.sh dist/release 2>&1 | tee "$RUNNER_TEMP/install-aarch64/install.log"
+
+      - name: Install with the Action
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -o pipefail
+          {
+            INPUT_COMMAND=install INPUT_VERSION="${TAG#v}" \
+              INPUT_BASE_URL="file://$PWD/dist/release" \
+              RUNNER_TEMP="$RUNNER_TEMP/kronik-verified-action" \
+              python3 action/kronik_action.py
+            installed="$RUNNER_TEMP/kronik-verified-action/kronik-bin/kronik"
+            tar -xzOf dist/release/kronik-aarch64-unknown-linux-musl.tar.gz kronik | cmp - "$installed"
+            "$installed" --version
+          } 2>&1 | tee "$RUNNER_TEMP/install-aarch64/action.log"
+
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-aarch64
+          path: ${{ runner.temp }}/install-aarch64
+          if-no-files-found: error
+          retention-days: 30

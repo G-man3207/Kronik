@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The aarch64 installer runs (#1113, ADR 0100).** The Release workflow
+  installs the attested aarch64 archive on an arm64 runner, with `install.sh`
+  and with the Action, before it makes the draft. No check had ever executed
+  the arm64 verifier or the aarch64 binary. `gh workflow run
+  install-aarch64.yml -f tag=v0.6.1` runs the same check on a published
+  release. On aarch64 `scripts/e2e-install.sh` failed before: it corrupted only
+  the x86_64 archive, and so installed an intact one.
 - **The installed units' hardening (#1103, ADR 0027).** A test per unit that
   `serve --init` installs fails when it loses `NoNewPrivileges`, gains
   `RestrictSUIDSGID=`, or gains or loses `User=`; no test read the nonroot

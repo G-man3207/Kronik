@@ -35,7 +35,7 @@ class GithubFixtureTest(unittest.TestCase):
         # cannot stand in for its real events, so it still starts only for one
         # manifest path.
         automatic = {"push", "pull_request", "pull_request_target", "schedule", "workflow_run"}
-        for name in ("ci.yml", "nightly.yml", "release.yml", "isolation.yml"):
+        for name in ("ci.yml", "nightly.yml", "release.yml", "install-aarch64.yml", "isolation.yml"):
             workflow = yaml.load((ROOT / ".github/workflows" / name).read_text(), Loader=yaml.BaseLoader)
             self.assertIn("workflow_dispatch", workflow["on"], name)
             self.assertTrue(automatic.isdisjoint(workflow["on"]), name)
@@ -91,6 +91,45 @@ class GithubFixtureTest(unittest.TestCase):
                 action, _, version = reference.partition("@")
                 self.assertRegex(version, r"^[0-9a-f]{40}$", line)
                 self.assertRegex(line, r"# v\d+\.\d+\.\d+$", line)
+
+    def test_a_release_is_drafted_only_after_both_architectures_installed_it(self):
+        # ADR 0100: the job that attests installs its x86_64 archives, the called
+        # workflow the aarch64 one on an arm64 runner. The draft waits for both,
+        # and only its job may write to the repository.
+        def load(name):
+            return yaml.load((ROOT / ".github/workflows" / name).read_text(), Loader=yaml.BaseLoader)
+
+        release = load("release.yml")
+        jobs = release["jobs"]
+        self.assertEqual(set(jobs), {"release", "install-aarch64", "draft"})
+        self.assertEqual(jobs["install-aarch64"]["needs"], "release")
+        self.assertNotIn("if", jobs["install-aarch64"])
+        self.assertEqual(jobs["install-aarch64"]["uses"], "./.github/workflows/install-aarch64.yml")
+        self.assertEqual(set(jobs["draft"]["needs"]), {"release", "install-aarch64"})
+        self.assertEqual(jobs["draft"]["if"], "inputs.draft")
+        writers = [name for name, job in jobs.items() if job["permissions"].get("contents") == "write"]
+        self.assertEqual(writers, ["draft"])
+        self.assertEqual(release["permissions"], {"contents": "read"})
+        drafting = [name for name, job in jobs.items()
+                    if any("gh release create" in step.get("run", "") for step in job.get("steps", []))]
+        self.assertEqual(drafting, ["draft"])
+
+        install = load("install-aarch64.yml")
+        self.assertIn("workflow_call", install["on"])
+        self.assertEqual(install["permissions"], jobs["install-aarch64"]["permissions"])
+        (job,) = install["jobs"].values()
+        self.assertEqual(job["runs-on"], "ubuntu-24.04-arm")
+        for step in job["steps"]:
+            self.assertNotIn("continue-on-error", step)
+        runs = "\n".join(step.get("run", "") for step in job["steps"])
+        for command in ("scripts/e2e-install.sh dist/release", "python3 action/kronik_action.py"):
+            self.assertIn(command, runs)
+        # A step that pipes into tee fails with its command.
+        for step in job["steps"]:
+            if "| tee" in step.get("run", ""):
+                self.assertTrue(step["run"].startswith("set -o pipefail"), step["name"])
+        self.assertEqual(job["steps"][-1]["if"], "always()")
+        self.assertTrue(job["steps"][-1]["uses"].startswith("actions/upload-artifact@"))
 
     def test_manifest_accepts_only_two_real_pinned_components(self):
         with tempfile.TemporaryDirectory() as directory:

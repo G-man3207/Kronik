@@ -2,6 +2,8 @@ name: Release
 
 # Manual exact-tag releases only. Two independent compiled builds must match
 # before GitHub OIDC/Sigstore attests the licensed archives and release metadata.
+# The attested archives are then installed, the x86_64 ones in the job that built
+# them and the aarch64 one on an arm64 runner; the draft is made only after both.
 # Draft publication remains an explicit maintainer decision; no push/tag trigger.
 
 on:
@@ -35,7 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -123,12 +125,31 @@ jobs:
           path: dist/release/
           if-no-files-found: error
 
+  install-aarch64:
+    name: install the aarch64 archive
+    needs: release
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/install-aarch64.yml
+
+  draft:
+    name: draft the release
+    if: inputs.draft
+    needs: [release, install-aarch64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
       - name: Draft release
-        if: inputs.draft
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="$("$RUNNER_TEMP/kronik-release/kronik" --version | head -n 1 | cut -d ' ' -f 2)"
+          gh run download "$GITHUB_RUN_ID" --name kronik-release --dir dist/release
+          version="${GITHUB_REF_NAME#v}"
           gh release create "v$version" --draft --target "$GITHUB_SHA" \
             --title "kronik $version" \
             --notes "Reproduced static musl daemon archives and, when selected, the separate optional x86_64 GNU PKCS#11 helper; GitHub OIDC/Sigstore attestations, original notices, per-artifact CycloneDX SBOMs and actual two-build evidence." \
