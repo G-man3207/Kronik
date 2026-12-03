@@ -12,6 +12,9 @@ until the v1.0 compatibility promise takes effect.
   its steps, also with `--dry-run` and `--json`: the sandbox of either unit
   hides those directories. Before, it installed a service that could not start
   and failed with `ROOTLESS_UNAVAILABLE: reading service PID ...`.
+- **Docs: what a `Skipped` line of `kronik restore` means (#1125, ADR 0146).**
+  The operations guide says that the bucket is incomplete, why not to restore
+  it again, and how to ship to a fresh path instead.
 - **Blobs: an erased subject's blob reads as erased for as long as something
   names it, and forks replay over it (#1114, ADR 0118).** `GET
   /v1/blobs/{hash}/content` (`kronik blobs get`) of an erased subject's blob

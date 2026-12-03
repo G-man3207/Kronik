@@ -341,7 +341,10 @@ snapshot it uploads in that round, and the source can be lost before the
 next round uploads the segments holding them. Restore does not install
 that snapshot; it takes the newest older one the log reaches, lists it
 under `Skipped` (`snapshots_skipped` in the JSON), and reports the log's
-end as `Log last LSN` (`log_last_lsn`). When no snapshot in the bucket is
+end as `Log last LSN` (`log_last_lsn`). A skipped snapshot means that the
+bucket is incomplete; the
+[operations guide](../guides/operations.md#shipping-to-object-storage) says
+what to do. When no snapshot in the bucket is
 reached, restore exits non-zero and writes nothing. The restored
 directory is always one `kronik serve` starts.
 

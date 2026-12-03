@@ -305,7 +305,12 @@ is refused unless `--force`):
 5. Print the snapshot LSN, the first and last LSN in the restored log, the
    skipped snapshots (if any) and the state hash at `L`; `kronik serve`
    then applies the log from `L + 1`. The last LSN and the skipped
-   snapshots are `log_last_lsn` and `snapshots_skipped` in the JSON.
+   snapshots are `log_last_lsn` and `snapshots_skipped` in the JSON. A
+   skipped snapshot is evidence of an incomplete bucket, which may hold less
+   than the source acknowledged: a second restore of the same bucket does
+   not close the gap, a fresh backup path does (the
+   [operations guide](../guides/operations.md#shipping-to-object-storage)
+   has the steps).
 
 Each staged file is fsynced before it is renamed into place, and the
 destination directory is fsynced after. The previous `state.db` is not
