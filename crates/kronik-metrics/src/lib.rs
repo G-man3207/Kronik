@@ -271,6 +271,21 @@ pub const METRICS: &[Def] = &[
         help: "Bytes all outgoing connection queues hold.",
         kind: Type::Gauge,
     },
+    Def {
+        name: "kronik_foreign_cpu_seconds",
+        help: "CPU time a started foreign actor's sandbox has used since it started, by isolation and name.",
+        kind: Type::Gauge,
+    },
+    Def {
+        name: "kronik_foreign_memory_bytes",
+        help: "Memory of a started foreign actor's sandbox, by isolation and name.",
+        kind: Type::Gauge,
+    },
+    Def {
+        name: "kronik_foreign_pids",
+        help: "Processes and threads of a started foreign actor's sandbox, by isolation and name.",
+        kind: Type::Gauge,
+    },
 ];
 
 /// Histogram bucket bounds, in seconds.
@@ -404,6 +419,21 @@ pub fn set(name: &'static str, labels: &[(&'static str, &str)], value: f64) {
         },
         SampleValue::Gauge(0.0),
     );
+}
+
+/// Makes `series` all there is of a gauge: a label set that is not among them
+/// is no longer exported, so what is gone does not stay at its last value.
+pub fn set_all<const N: usize>(name: &'static str, series: &[([(&'static str, &str); N], f64)]) {
+    let Some(metric) = METRICS.iter().position(|d| d.name == name) else {
+        return;
+    };
+    if let Ok(mut all) = REGISTRY[metric].0.lock() {
+        all.clear();
+        for (labels, value) in series {
+            let value = SampleValue::Gauge(*value);
+            record(&mut all, label_set_hash(labels), labels, |_| {}, value);
+        }
+    }
 }
 
 /// Records a duration in a histogram.
@@ -748,6 +778,30 @@ mod tests {
             .collect();
         // In the order they were added: a and c, then b after the run.
         assert_eq!(counts, [("a".into(), 1), ("c".into(), 2), ("b".into(), 1)]);
+    }
+
+    #[test]
+    fn a_gauge_that_is_set_as_a_whole_forgets_the_series_it_no_longer_has() {
+        let series = || -> Vec<(String, f64)> {
+            snapshot()
+                .into_iter()
+                .filter(|s| s.def.name == "kronik_foreign_pids")
+                .map(|s| match s.value {
+                    SampleValue::Gauge(g) => (s.labels[0].1.clone(), g),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        set_all(
+            "kronik_foreign_pids",
+            &[([("name", "b")], 2.0), ([("name", "a")], 1.0)],
+        );
+        assert_eq!(series(), [("a".into(), 1.0), ("b".into(), 2.0)]);
+        set_all("kronik_foreign_pids", &[([("name", "b")], 3.0)]);
+        assert_eq!(series(), [("b".into(), 3.0)]);
+        set_all::<1>("kronik_foreign_pids", &[]);
+        assert_eq!(series(), []);
+        assert!(render().contains("# TYPE kronik_foreign_pids gauge\n"));
     }
 
     #[test]

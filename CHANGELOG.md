@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Metrics of foreign actors (#1116, ADR 0003).** `/metrics` and the OTLP push
+  show what each started foreign actor costs: `kronik_foreign_cpu_seconds`,
+  `kronik_foreign_memory_bytes` and `kronik_foreign_pids`, by isolation level
+  and name, read from the sandbox's cgroup. A stopped actor has no series. ADR
+  0003 also no longer promises an apt route for `runsc` or a recheck of the
+  bridge's numbers on Ubuntu 24.04.
 - **Docs: time and fuel inside a turn (#1123, ADRs 0001 and 0002).** `kronik
   explain FUEL_EXHAUSTED` states what JavaScript costs in fuel, and that a
   loop which waits for a clock never ends. The actor guide on the wiki says,

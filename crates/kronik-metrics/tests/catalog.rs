@@ -5,13 +5,13 @@
 //! `kronik_key_source_up` was dropped on every scrape (issue #38).
 //!
 //! The test reads the sources of the workspace's crates (`crates/*/src`) and
-//! collects the names given to `kronik_metrics::{inc, add, set, observe,
-//! timer}`, as a string literal or as a `const` of the same file.
+//! collects the names given to `kronik_metrics::{inc, add, set, set_all,
+//! observe, timer}`, as a string literal or as a `const` of the same file.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const RECORDERS: [&str; 5] = ["inc", "add", "set", "observe", "timer"];
+const RECORDERS: [&str; 6] = ["inc", "add", "set", "set_all", "observe", "timer"];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

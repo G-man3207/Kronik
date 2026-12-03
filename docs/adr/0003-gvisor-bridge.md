@@ -1,7 +1,7 @@
 # 0003. Foreign actors in gVisor: runsc without KVM, bridged with `runsc port-forward --stream`
 
 - **Status:** Accepted
-- **Date:** 2026-10-25
+- **Date:** 2026-10-25, amended 2026-12-03 (sandbox metrics, installation)
 
 ## Context
 
@@ -31,8 +31,9 @@ https://github.com/G-man3207/Kronik/wiki/Spikes.
 **Test VPS.** Debian 13 (trixie), kernel 6.12.111+deb13-cloud-amd64, 2 vCPU
 Intel Xeon (Skylake) under KVM without nested virtualization (no `vmx` or
 `svm` flag, no `/dev/kvm`), 3.7 GiB RAM, cgroup v2, systemd 257. The brief
-assumes Ubuntu 24.04; nothing here depends on the distribution, but the
-numbers should be rechecked on Ubuntu 24.04 when such a test VPS exists.
+assumes Ubuntu 24.04; nothing here depends on the distribution. The numbers
+are this VPS's and were not measured again on Ubuntu 24.04
+([amendment](#amendment-2026-12-03-sandbox-metrics-and-installation)).
 
 **gVisor packaging.** The pinned release is `release-20261019.0` (OCI spec
 1.2.1). Since 2026-07, gVisor releases are a tarball (`gvisor.tar.zstd` or
@@ -139,14 +140,17 @@ sandbox processes in it, and removes it on `runsc delete`.
 - At daemon start, Kronik deletes every container that `runsc list` shows
   under its root and every leftover network namespace, then starts the
   foreign actors fresh.
-- `runsc events --stats <id>` gives CPU, memory and pids for `/metrics`.
+- `/metrics` shows the CPU, memory and pids of each started sandbox, read from
+  its cgroup and not from `runsc events --stats <id>`
+  ([amendment](#amendment-2026-12-03-sandbox-metrics-and-installation)).
 
 ### 7. Installation
 
 `install.sh` installs a pinned gVisor release tarball into `/usr/local/bin`
-(`runsc` plus `gvisor-bin/`) after checking its SHA-512, or uses gVisor's
-signed apt repository on Debian and Ubuntu. `scripts/install-runsc.sh` does
-the former.
+(`runsc` plus `gvisor-bin/`) after checking its SHA-512, with
+`scripts/install-runsc.sh`. That is the only route; gVisor's signed apt
+repository is not used
+([amendment](#amendment-2026-12-03-sandbox-metrics-and-installation)).
 
 ## Measurements
 
@@ -288,3 +292,36 @@ quota the numbers are similar except for the tails.
   - A smoke test starts a minimal sandbox with the chosen flags, connects
     through `port-forward --stream` and deletes it. It takes about 0.15 s and
     catches seccomp, AppArmor and systrap problems on unusual hosts.
+
+## Amendment (2026-12-03): sandbox metrics and installation
+
+**Sandbox metrics (§6).** The decision named `runsc events --stats <id>` as the
+source of a sandbox's CPU, memory and pids for `/metrics`; nothing did it until
+now. The daemon reads them from the sandbox's cgroup instead: `usage_usec` of
+`cpu.stat`, `memory.current` and `pids.current`. Those are the numbers that the
+limits of §5 act on, they are there for every isolation level, and a scrape
+starts no process, while `runsc events` is a run of runsc per actor and knows
+only runsc's containers.
+
+- The series are `kronik_foreign_cpu_seconds`, `kronik_foreign_memory_bytes` and
+  `kronik_foreign_pids`, with the labels `isolation` (`gvisor`, `trusted` or
+  `microvm`) and `name`. They are read when `/metrics` is answered and before
+  each push over OTLP.
+- They count the processes in the sandbox's cgroup, so not the short-lived
+  `port-forward` helpers of §3, which run in the daemon's. An actor without a
+  cgroup (in backoff, stopped or removed) has no series, and a fork's copy never
+  has one.
+- All three are gauges. The CPU time is that of the sandbox's current run: a
+  restart makes a new cgroup, which starts at zero, so it is not a cumulative
+  sum of the daemon's life, which is what a counter is over OTLP.
+- The metrics of the microVM level itself (ADR 0096) are not part of this. A
+  microVM actor has the series above, of the cgroup that holds its VMM. The
+  foreign suite checks gVisor and trusted actors; no test scrapes a microVM.
+
+**Installation (§7).** The apt route was never built. The tarball with its
+pinned SHA-512 is one route for every distribution, and a check of the exact
+bytes that Kronik is tested with.
+
+**The numbers on Ubuntu 24.04 (Context).** The recheck that the context asked for
+was not made, and the sentence that asked for it is gone: the measurements are a
+record of the spike's VPS.

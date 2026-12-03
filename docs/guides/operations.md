@@ -1496,6 +1496,9 @@ with OIDC, Host must match the configured admin origin:
 | `kronik_connection_frames_dropped_total` | counter | `kind`, `protocol` | Outgoing frames never written (closed or closing connection) |
 | `kronik_connection_send_now_total` | counter | `kind`, `result` | `connection.send-now` effects: `ok`, `closed`, `timeout`, `denied` or `outcome_unknown` |
 | `kronik_connection_queued_bytes` | gauge | | Bytes all outgoing connection queues hold |
+| `kronik_foreign_cpu_seconds` | gauge | `isolation`, `name` | CPU time the foreign actor's sandbox has used since it started. It starts again at 0 with every start, so use `rate()` |
+| `kronik_foreign_memory_bytes` | gauge | `isolation`, `name` | Memory of the foreign actor's sandbox, as its memory limit counts it |
+| `kronik_foreign_pids` | gauge | `isolation`, `name` | Processes and threads of the foreign actor's sandbox on the host |
 
 A Prometheus scrape job:
 
@@ -3024,6 +3027,14 @@ connection through the bridge. After an exit it restarts with a backoff of
 shows as `oom` in `kronik foreign list` and in the daemon log. Sandboxes
 never outlive the daemon: at start, the daemon removes whatever an earlier
 run left behind.
+
+What each started actor costs is in [`/metrics`](#metrics-and-healthz):
+`kronik_foreign_cpu_seconds`, `kronik_foreign_memory_bytes` and
+`kronik_foreign_pids`, by `isolation` and `name`, read from the sandbox's cgroup
+at each scrape. For gVisor that is gVisor's own processes with the program
+inside, for a microVM the VMM with the guest's memory. An actor in backoff, a
+removed one and a fork's copy have no series. In a cluster the member that leads
+shard 0 has them.
 
 Limits to know: no outbound network at all, inbound only through Kronik's
 bridge; some syscalls and `/proc` files are missing in gVisor; file I/O is
