@@ -7,7 +7,9 @@
 //! With `effects` set, the clients ask counters to charge a simulated
 //! external service (`service.rs`) through `http.fetch`, under an
 //! idempotency-keyed or unsafe grant with an optional rate, and the service
-//! fails connections or loses responses.
+//! fails connections or loses responses. With `wasi_http` too, the counter
+//! is its `wasi:http` build and the charges go through
+//! `wasi:http/outgoing-handler` (ADR 0070).
 //!
 //! Invariants: every request commits exactly once under its
 //! `Idempotency-Key` and every retry gets the same response; every message
@@ -47,6 +49,7 @@ use kronik_runtime::{CodeStore, PoolSize, build_engine};
 use kronik_sched::{Node, NodeConfig, NodeParts, StartError};
 use kronik_store::Store;
 use kronik_store::sql::{MemOpener, SqlPool};
+use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::bao::{SimBao, SimNet};
@@ -66,6 +69,9 @@ pub use secrets::SecretWorkload;
 
 /// The counter guest (tests/guests/counter.wasm).
 pub const COUNTER: &[u8] = include_bytes!("../../../tests/guests/counter.wasm");
+/// Its `wasi:http` build (tests/guests/counter-wasi-http.wasm), which uses
+/// `wasi:http` the way StarlingMonkey's `fetch` does (ADR 0070).
+const COUNTER_WASI_HTTP: &[u8] = include_bytes!("../../../tests/guests/counter-wasi-http.wasm");
 /// webhook-relay-rs (examples/webhook-relay-rs, copied from
 /// examples/dist by scripts/build-test-guests.sh).
 const WEBHOOK_RELAY_RS: &[u8] = include_bytes!("../../../tests/guests/webhook-relay.wasm");
@@ -148,6 +154,9 @@ pub struct EffectsConfig {
     /// Clients post webhooks to webhook-relay-rs instead of asking the test
     /// counter to charge.
     pub webhook: bool,
+    /// The counter is its `wasi:http` build, and the clients ask it to
+    /// charge through `wasi:http/outgoing-handler` (ADR 0070).
+    pub wasi_http: bool,
 }
 
 impl ScenarioConfig {
@@ -231,7 +240,19 @@ impl ScenarioConfig {
                 cut_body: 0.0,
             },
             webhook: false,
+            wasi_http: false,
         });
+        cfg
+    }
+
+    /// The `wasi:http` workload for `seed` (`--scenario wasi-http`): the
+    /// effects workload's knobs with the counter's `wasi:http` build, whose
+    /// turns start one or two requests.
+    pub fn wasi_http_for_seed(seed: u64) -> ScenarioConfig {
+        let mut cfg = ScenarioConfig::effects_for_seed(seed);
+        if let Some(fx) = cfg.effects.as_mut() {
+            fx.wasi_http = true;
+        }
         cfg
     }
 
@@ -408,6 +429,7 @@ fn code() -> Result<Arc<CodeStore>, String> {
         let engine = build_engine(PoolSize { concurrency: 16 }).map_err(|e| e.to_string())?;
         let code = CodeStore::new(engine, None).map_err(|e| e.to_string())?;
         code.add(COUNTER).map_err(|e| e.to_string())?;
+        code.add(COUNTER_WASI_HTTP).map_err(|e| e.to_string())?;
         code.add(webhook_relay()?).map_err(|e| e.to_string())?;
         code.add(connections::ROOM).map_err(|e| e.to_string())?;
         code.add(blobs::MEDIA).map_err(|e| e.to_string())?;
@@ -769,8 +791,17 @@ impl World {
         // The counter, unless every client opens connections; the room
         // with the connections workload.
         let counter = self.cfg.connections.is_none_or(|w| w.first_client > 0);
+        let wasi_http = self.cfg.effects.is_some_and(|fx| fx.wasi_http);
         let guests = [
-            ("counter", COUNTER, counter),
+            (
+                "counter",
+                if wasi_http {
+                    COUNTER_WASI_HTTP
+                } else {
+                    COUNTER
+                },
+                counter,
+            ),
             ("room", connections::ROOM, self.cfg.connections.is_some()),
         ];
         for (kind, guest, wanted) in guests {
@@ -1043,6 +1074,21 @@ impl World {
             let webhook = self.cfg.effects.is_some_and(|fx| fx.webhook);
             let (op, body) = if webhook {
                 ("hook", format!("{{\"n\":\"{idem}\"}}").into_bytes())
+            } else if self.cfg.effects.is_some_and(|fx| fx.wasi_http) {
+                let charge = format!("POST http://payments/charge\n\n{idem} amount=10");
+                let two = format!("{charge}\n---\n{charge} more");
+                // As in fetch-ok, the guest answers a failed request, so
+                // every turn commits.
+                let (op, body) = match self.work.below(7) {
+                    0 => ("wfetch", charge),
+                    1 => ("wstream", charge),
+                    2 => ("wready", charge),
+                    3 => ("wfetch2", two),
+                    4 => ("wfetch3", two),
+                    5 => ("wdrop", two),
+                    _ => ("wleave", charge),
+                };
+                (op, body.into_bytes())
             } else if self.cfg.effects.is_some() {
                 // A charge per request; the guest handles fetch errors, so
                 // every turn commits (outcome-unknown included).
@@ -1441,7 +1487,7 @@ impl World {
     }
 
     /// The effect invariants against what the simulated service saw.
-    async fn check_effects(&self, node: &Node) {
+    async fn check_effects(&self, node: &Arc<Node>) {
         let (Some(fx), Some(svc)) = (self.cfg.effects, &self.service) else {
             return;
         };
@@ -1449,7 +1495,7 @@ impl World {
         if let Err(e) = node
             .reader()
             .read(1, node.applied_lsn(), |c| {
-                records.push(c.record);
+                records.push((c.lsn, c.record));
                 Ok(())
             })
             .await
@@ -1462,7 +1508,7 @@ impl World {
         let mut begun = std::collections::BTreeSet::new();
         let mut ok_keys = std::collections::BTreeSet::new();
         let mut unknown = 0;
-        for r in &records {
+        for (_, r) in &records {
             match r {
                 Record::TurnBegin(b) => {
                     if let Some(k) = &b.causal_key {
@@ -1514,6 +1560,19 @@ impl World {
         }
         if fx.webhook {
             self.check_webhooks(node, &received);
+        }
+        if fx.wasi_http {
+            // What `--twice` compares beside the answers: every turn's
+            // record, its fuel included.
+            let mut hash = blake3::Hasher::new();
+            for (_, r) in &records {
+                if let Record::TurnRecord(t) = r {
+                    hash.update(&t.encode_to_vec());
+                }
+            }
+            self.event(format!("turn records {}", hash.finalize().to_hex()));
+            self.check_identity_replay("wasi:http", node, &records)
+                .await;
         }
         if let Some(rate) = fx.rate {
             // The limiter bounds send times, across restarts (windows start

@@ -5,12 +5,13 @@
 //!   cargo test -p kronik-sim --release --test dst -- --seeds 0..200
 //!   cargo test -p kronik-sim --test dst          (default: seeds 0..4)
 //!
-//! `--scenario counter|effects|webhook|connections|all` (default all) picks
-//! the workload: the M1 counter workload, the M2 effects workload against a
-//! simulated external service, webhook-relay-rs against the same service,
-//! the M24 connections workload (WebSocket and SSE clients of the room
-//! guest, properties C1 to C9 of docs/design/m24-connections.md §14), or
-//! all four for every seed. `--scenario rebuild` (not part of `all`)
+//! `--scenario counter|effects|wasi-http|webhook|connections|all` (default
+//! all) picks the workload: the M1 counter workload, the M2 effects workload
+//! against a simulated external service, the same through `wasi:http`
+//! (ADR 0070), webhook-relay-rs against the same service, the M24
+//! connections workload (WebSocket and SSE clients of the room guest,
+//! properties C1 to C9 of docs/design/m24-connections.md §14), or all five
+//! for every seed. `--scenario rebuild` (not part of `all`)
 //! runs the effects workload with tiny startup-replay thresholds and
 //! segments, and checks every start's recovered state against a rebuild
 //! from the log. `--scenario allocator` and `--scenario secret-outage` (not
@@ -64,7 +65,7 @@ fn main() -> ExitCode {
     let mut identity_replay = false;
     let mut expect: Option<String> = None;
     let mut blob_mutation = None;
-    let mut scenarios = vec!["counter", "effects", "webhook", "connections"];
+    let mut scenarios = vec!["counter", "effects", "wasi-http", "webhook", "connections"];
     let mut long = None;
     let mut seeds_given = false;
     let mut i = 1;
@@ -106,8 +107,8 @@ fn main() -> ExitCode {
             },
             "--scenario" => match args.get(i + 1).map(String::as_str) {
                 Some(
-                    name @ ("counter" | "effects" | "webhook" | "rebuild" | "allocator"
-                    | "secret-outage" | "connections" | "blobs"),
+                    name @ ("counter" | "effects" | "wasi-http" | "webhook" | "rebuild"
+                    | "allocator" | "secret-outage" | "connections" | "blobs"),
                 ) => {
                     scenarios = vec![name];
                     i += 1;
@@ -115,8 +116,8 @@ fn main() -> ExitCode {
                 Some("all") => i += 1,
                 _ => {
                     eprintln!(
-                        "--scenario needs counter, effects, webhook, connections, rebuild, \
-                         allocator, secret-outage, blobs or all"
+                        "--scenario needs counter, effects, wasi-http, webhook, connections, \
+                         rebuild, allocator, secret-outage, blobs or all"
                     );
                     return ExitCode::FAILURE;
                 }
@@ -168,6 +169,8 @@ fn main() -> ExitCode {
     let config = |seed, scenario: &str| {
         let mut cfg = if scenario == "effects" {
             ScenarioConfig::effects_for_seed(seed)
+        } else if scenario == "wasi-http" {
+            ScenarioConfig::wasi_http_for_seed(seed)
         } else if scenario == "webhook" {
             ScenarioConfig::webhook_for_seed(seed)
         } else if scenario == "rebuild" {

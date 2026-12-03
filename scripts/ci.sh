@@ -393,15 +393,15 @@ step_sdks() {
 }
 
 # The simulator's acceptance run: 200 seeds of the counter workload (M1) and
-# of the effects workload against a simulated external service (M2), with
-# crashes, each run twice to check determinism; then 200 seeds of the
-# rebuild workload (tiny bulk-replay thresholds; every start's recovered
-# state against a rebuild from the log). The default scenarios include the
-# M24 connections workload (properties C1 to C9, identity replay of every
-# 10th seed); its deliberate bug, frames delivered before their record is
-# durable, must make C3 fail for some seed. Then 200 seeds of the blob
-# workload (M25, M26 §14: writers, streamed effects, the collector,
-# full-store windows and targeted crashes).
+# of the effects workload against a simulated external service (M2), also
+# through wasi:http (M22), with crashes, each run twice to check determinism;
+# then 200 seeds of the rebuild workload (tiny bulk-replay thresholds; every
+# start's recovered state against a rebuild from the log). The default
+# scenarios include the M24 connections workload (properties C1 to C9,
+# identity replay of every 10th seed); its deliberate bug, frames delivered
+# before their record is durable, must make C3 fail for some seed. Then 200
+# seeds of the blob workload (M25, M26 §14: writers, streamed effects, the
+# collector, full-store windows and targeted crashes).
 step_dst() {
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario rebuild --twice
