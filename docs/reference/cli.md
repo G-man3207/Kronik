@@ -232,6 +232,9 @@ $ curl -s http://127.0.0.1:9464/healthz
 | `kronik_export_errors_total` | counter | Failed export attempts (retried), by stream. |
 | `kronik_export_dropped_total` | counter | Records in batches the sink refused for good and the export skipped, by stream. |
 | `kronik_export_gaps_total` | counter | Log ranges retention deleted before an export stream read them, by stream. |
+| `kronik_foreign_cpu_seconds` | gauge | CPU time a started foreign actor's sandbox has used since it started, by isolation and name. |
+| `kronik_foreign_memory_bytes` | gauge | Memory of a started foreign actor's sandbox, by isolation and name. |
+| `kronik_foreign_pids` | gauge | Processes and threads of a started foreign actor's sandbox, by isolation and name. |
 
 `kronik serve --init [--root | --rootless] [--domain <NAME>]... [--acme-email <EMAIL>] [--master-key-file <PATH>] [--dry-run] [--json]`
 sets a host up, as root (M6, M21). By default it installs the root service of

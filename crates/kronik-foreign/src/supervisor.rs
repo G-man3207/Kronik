@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kronik_core::env::{Env, Process};
 use kronik_core::sync::lock;
-use kronik_effects::foreign::{ForeignSecrets, SecretSource};
+use kronik_effects::foreign::{ForeignSecrets, SecretSource, Usage};
 use kronik_proto::log::v1 as pb;
 use tokio::sync::Notify;
 
@@ -17,6 +17,7 @@ use crate::bridge::{self, Dialer, Pool};
 use crate::checkpoint::write_private;
 use crate::fetch::FetchOptions;
 use crate::image::ImageRef;
+use crate::manager::Isolation;
 use crate::oci;
 use crate::runtime::{Runtime, container_id, run_quick};
 
@@ -368,6 +369,21 @@ impl Actor {
         lock(&self.status).clone()
     }
 
+    /// What the sandbox uses now (`None`: it has no cgroup, so it is not
+    /// started).
+    pub fn usage(&self) -> Option<Usage> {
+        let (cpu_usec, memory_bytes, pids) = cgroup_usage(&crate::sys::cgroup_dir(&self.cgroup))?;
+        Some(Usage {
+            name: self.decl.name.clone(),
+            isolation: Isolation::from_pb(self.decl.isolation)
+                .unwrap_or(Isolation::Gvisor)
+                .as_str(),
+            cpu_usec,
+            memory_bytes,
+            pids,
+        })
+    }
+
     fn update(&self, env: &Env, f: impl FnOnce(&mut Status)) {
         {
             let mut s = lock(&self.status);
@@ -439,6 +455,20 @@ impl Actor {
             Err(_) => Err(why(&self.status(), env)),
         }
     }
+}
+
+/// CPU time (in microseconds), memory (in bytes) and pids of the cgroup at `dir`.
+fn cgroup_usage(dir: &Path) -> Option<(u64, u64, u64)> {
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let cpu = read("cpu.stat")?;
+    let cpu = cpu.lines().find_map(|l| l.strip_prefix("usage_usec "))?;
+    let memory = read("memory.current")?;
+    let pids = read("pids.current")?;
+    Some((
+        cpu.trim().parse().ok()?,
+        memory.trim().parse().ok()?,
+        pids.trim().parse().ok()?,
+    ))
 }
 
 /// A sentence on why an actor cannot answer, for `FOREIGN_UNAVAILABLE`.
@@ -1132,6 +1162,33 @@ mod tests {
             (mode(p.actor("pg")), mode(p.data_dir("pg"))),
             (0o700, 0o755)
         );
+    }
+
+    #[test]
+    fn a_cgroups_usage_is_read_whole_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| std::fs::write(tmp.path().join(file), text).unwrap();
+        assert_eq!(cgroup_usage(tmp.path()), None, "an empty directory");
+        assert_eq!(cgroup_usage(&tmp.path().join("gone")), None);
+        write(
+            "cpu.stat",
+            "usage_usec 1234567\nuser_usec 1000000\nsystem_usec 234567\nnr_periods 9\n",
+        );
+        write("memory.current", "52428800\n");
+        assert_eq!(cgroup_usage(tmp.path()), None, "no pids.current");
+        write("pids.current", "12\n");
+        assert_eq!(cgroup_usage(tmp.path()), Some((1_234_567, 52_428_800, 12)));
+        // Not the first line, and no other key that ends the same way.
+        write(
+            "cpu.stat",
+            "core_sched.force_idle_usage_usec 5\nusage_usec 7\n",
+        );
+        assert_eq!(cgroup_usage(tmp.path()), Some((7, 52_428_800, 12)));
+        write("cpu.stat", "user_usec 1\n");
+        assert_eq!(cgroup_usage(tmp.path()), None, "no usage_usec");
+        write("cpu.stat", "usage_usec 7\n");
+        write("pids.current", "max\n");
+        assert_eq!(cgroup_usage(tmp.path()), None, "not a number");
     }
 
     #[test]

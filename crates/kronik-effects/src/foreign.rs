@@ -94,6 +94,11 @@ pub trait ForeignHost: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// What each started actor uses of this machine now, for `/metrics`.
+    fn usage(&self) -> Vec<Usage> {
+        Vec::new()
+    }
+
     /// Starts a fork's copy of an actor from a checkpoint (M14).
     fn start_copy(
         &self,
@@ -112,6 +117,19 @@ pub struct Checkpoint {
     pub dir: PathBuf,
     pub at_ms: u64,
     pub bytes: u64,
+}
+
+/// What a started foreign actor's sandbox uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usage {
+    pub name: String,
+    /// `gvisor`, `trusted` or `microvm`.
+    pub isolation: &'static str,
+    /// CPU time since the sandbox started, in microseconds.
+    pub cpu_usec: u64,
+    pub memory_bytes: u64,
+    /// Processes and threads on this machine.
+    pub pids: u64,
 }
 
 /// A fork's copy to start: the actor, the checkpoint, and the directory the

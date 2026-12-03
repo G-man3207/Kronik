@@ -1284,6 +1284,11 @@ impl ForeignHost for Host {
         self.0.checkpoints(name)
     }
 
+    fn usage(&self) -> Vec<kronik_effects::foreign::Usage> {
+        let actors: Vec<Arc<Actor>> = lock(&self.0.actors).values().cloned().collect();
+        actors.iter().filter_map(|a| a.usage()).collect()
+    }
+
     fn start_copy(
         &self,
         spec: kronik_effects::foreign::CopySpec,

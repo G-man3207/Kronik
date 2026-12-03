@@ -12,7 +12,9 @@
 
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -62,6 +64,8 @@ fn should_run() -> bool {
 struct Daemon {
     dir: PathBuf,
     child: Option<Child>,
+    /// The admin listener, which serves `/metrics`.
+    admin: String,
 }
 
 impl Daemon {
@@ -90,6 +94,7 @@ impl Daemon {
             .append(true)
             .open(dir.join("serve.log"))
             .unwrap();
+        let admin = format!("127.0.0.1:{}", common::free_port());
         let child = Command::new(env!("CARGO_BIN_EXE_kronik"))
             .arg("serve")
             .env("KRONIK_DISK_RESERVE", "0B")
@@ -99,7 +104,7 @@ impl Daemon {
                 "--http-listen",
                 "127.0.0.1:0",
                 "--admin-listen",
-                "127.0.0.1:0",
+                &admin,
                 "--api-socket",
             ])
             .arg(dir.join("api.sock"))
@@ -112,6 +117,7 @@ impl Daemon {
         let d = Daemon {
             dir: dir.to_path_buf(),
             child: Some(child),
+            admin,
         };
         for _ in 0..2400 {
             if d.try_api("GET", "/v1/health", Value::Null)
@@ -192,6 +198,25 @@ impl Daemon {
 
     fn foreign(&self, name: &str) -> Value {
         self.ok("GET", &format!("/v1/foreign/{name}"), Value::Null)["foreign"].clone()
+    }
+
+    /// What `/metrics` shows of `kronik_foreign_*`: each series with its value.
+    fn foreign_metrics(&self) -> BTreeMap<String, f64> {
+        let mut stream = TcpStream::connect(&self.admin).unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        answer
+            .lines()
+            .filter(|line| line.starts_with("kronik_foreign_"))
+            .map(|line| {
+                let (series, value) = line.rsplit_once(' ').unwrap();
+                (series.to_owned(), value.parse().unwrap())
+            })
+            .collect()
     }
 
     fn wait_until(&self, what: &str, f: impl Fn(&Daemon) -> bool) {
@@ -675,6 +700,117 @@ impl Drop for Container {
     fn drop(&mut self) {
         let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
     }
+}
+
+/// ADR 0003 §6: an operator sees what each started foreign actor costs. The
+/// series are the sandbox's cgroup, and they go with the sandbox.
+#[test]
+fn metrics_show_the_cpu_memory_and_pids_of_each_started_sandbox() {
+    if !should_run() {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("kronik-m7-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
+        .keep();
+    let _cleanup = Cleanup(dir.clone());
+    let mut d = Daemon::start(&dir);
+    assert_eq!(d.foreign_metrics(), BTreeMap::new(), "no actor is declared");
+
+    let image = format!("oci-layout:{}", layout().canonicalize().unwrap().display());
+    let mut actors = vec![("echo", "gvisor")];
+    if Path::new("/usr/bin/runc").exists() {
+        actors.push(("echo-t", "trusted"));
+    } else {
+        assert!(
+            std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+            "KRONIK_FOREIGN_TESTS=require, but needs runc at /usr/bin/runc"
+        );
+        eprintln!("skipped: trusted isolation needs runc at /usr/bin/runc");
+    }
+    for (name, isolation) in &actors {
+        let v = d.ok(
+            "POST",
+            "/v1/foreign",
+            json!({"name": name, "image": image, "port": 8080, "memory_bytes": 128 << 20,
+                   "isolation": isolation, "reason": "foreign test"}),
+        );
+        assert_eq!(v["foreign"]["status"]["state"], "running", "{v}");
+    }
+    let series = |metric: &str, (name, isolation): (&str, &str)| {
+        format!("kronik_foreign_{metric}{{isolation=\"{isolation}\",name=\"{name}\"}}")
+    };
+    let started = d.foreign_metrics();
+    let expected: BTreeSet<String> = actors
+        .iter()
+        .flat_map(|actor| ["cpu_seconds", "memory_bytes", "pids"].map(|m| series(m, *actor)))
+        .collect();
+    assert_eq!(started.keys().cloned().collect::<BTreeSet<_>>(), expected);
+    for (name, isolation) in &actors {
+        let value = |metric: &str| started[&series(metric, (*name, *isolation))];
+        // A start takes milliseconds of CPU, within the minute this test runs.
+        let cpu = value("cpu_seconds");
+        assert!(cpu > 0.001 && cpu < 60.0, "{name}: {started:?}");
+        // At least a page, at most the limit (`memory.max`).
+        let memory = value("memory_bytes");
+        assert!(
+            (4096.0..=f64::from(128 << 20)).contains(&memory),
+            "{name}: {started:?}"
+        );
+        // At most `pids.max`.
+        let pids = value("pids");
+        assert!((1.0..=1024.0).contains(&pids), "{name}: {started:?}");
+    }
+    // The numbers are the sandbox's own: those of its cgroup.
+    let cgroup = actor_cgroup(&d, &dir.join("run/runsc"), "echo");
+    let usage = std::fs::read_to_string(cgroup.join("cpu.stat")).unwrap();
+    let usec: f64 = usage
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cpu = series("cpu_seconds", ("echo", "gvisor"));
+    assert!(started[&cpu] <= usec / 1e6, "{started:?} {usage}");
+    d.wait_until("a scrape with the CPU time of that read", |d| {
+        d.foreign_metrics()[&cpu] >= usec / 1e6
+    });
+
+    // A restarted sandbox, in a new cgroup, has its series again.
+    let before = d.foreign("echo")["status"]["starts"].clone();
+    let id = kronik_foreign::container_id("echo");
+    let killed = Command::new(RUNSC)
+        .arg("--root")
+        .arg(dir.join("run/runsc"))
+        .args(["kill", &id, "KILL"])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    d.wait_until("the restart", |d| {
+        let actor = d.foreign("echo");
+        actor["status"]["starts"] != before && actor["status"]["state"] == "running"
+    });
+    assert!(
+        d.foreign_metrics()
+            .keys()
+            .cloned()
+            .eq(expected.iter().cloned())
+    );
+
+    // What is gone is no longer exported, not left at its last value.
+    d.ok(
+        "DELETE",
+        "/v1/foreign/echo",
+        json!({"reason": "foreign test"}),
+    );
+    let left = d.foreign_metrics();
+    assert!(
+        left.keys().all(|s| !s.contains("name=\"echo\"")),
+        "{left:?}"
+    );
+    assert_eq!(left.len(), 3 * (actors.len() - 1), "{left:?}");
+    d.term();
 }
 
 /// `foreign add` from a registry, pinned by digest (the brief's other

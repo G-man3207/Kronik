@@ -289,6 +289,10 @@ With `--overlay2=root:memory` writes outside `/data` live in the sandbox's
 memory and count against `memory.max`; `/data` has no quota of its own
 (§16).
 
+**Metrics.** `cpu.stat`, `memory.current` and `pids.current` of the same cgroup
+are the `kronik_foreign_*` gauges of `/metrics`, by isolation level and name,
+read at each scrape (ADR 0003, amendment of 2026-12-03).
+
 ## 7. The bridge
 
 - **gvisor:** one `runsc port-forward --stream` per connection (ADR 0003

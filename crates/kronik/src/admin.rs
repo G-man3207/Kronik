@@ -17,6 +17,7 @@ use kronik_api::oidc::BrowserAuth;
 use kronik_api::server::response;
 use kronik_api::{Api, ApiRequest};
 use kronik_core::error::{ApiError, ErrorCode};
+use kronik_effects::foreign::Usage;
 use kronik_sched::Node;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -328,6 +329,22 @@ pub fn set_scrape_gauges(node: &Node) {
         &[],
         f64::from(u8::from(blobs_low)),
     );
+    let usage = node.foreign_host().map_or_else(Vec::new, |h| h.usage());
+    let series = |value: fn(&Usage) -> f64| -> Vec<_> {
+        let labels = usage
+            .iter()
+            .map(|u| [("isolation", u.isolation), ("name", &*u.name)]);
+        labels.zip(usage.iter().map(value)).collect()
+    };
+    kronik_metrics::set_all(
+        "kronik_foreign_cpu_seconds",
+        &series(|u| u.cpu_usec as f64 / 1e6),
+    );
+    kronik_metrics::set_all(
+        "kronik_foreign_memory_bytes",
+        &series(|u| u.memory_bytes as f64),
+    );
+    kronik_metrics::set_all("kronik_foreign_pids", &series(|u| u.pids as f64));
 }
 
 fn answer(
