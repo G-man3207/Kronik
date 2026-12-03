@@ -1051,7 +1051,7 @@ against both.
       "description": "The collector's last pass that deleted, since the daemon started."
     },
     "leases": {
-      "description": "Leases held in the daemon's memory: turns, uploads, streams, replays.",
+      "description": "Leases held in the daemon's memory: turns, uploads, streams, downloads, replays.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"

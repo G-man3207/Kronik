@@ -178,7 +178,7 @@ pub const METRICS: &[Def] = &[
     },
     Def {
         name: "kronik_blob_leases",
-        help: "Leases on blobs held in this daemon's memory (turns, uploads, streams, replays), as of the collector's last pass.",
+        help: "Leases on blobs held in this daemon's memory (turns, uploads, streams, downloads, replays), as of the collector's last pass.",
         kind: Type::Gauge,
     },
     Def {

@@ -1023,6 +1023,7 @@ pub struct BlobReader {
     header: Header,
     meta: BlobMeta,
     key: Option<Zeroizing<[u8; 32]>>,
+    _lease: Option<Lease>,
 }
 
 impl BlobReader {
@@ -1089,7 +1090,14 @@ impl BlobReader {
             header,
             meta: meta.clone(),
             key,
+            _lease: None,
         })
+    }
+
+    /// The reader, holding `lease` until it is dropped.
+    pub fn under(mut self, lease: Lease) -> BlobReader {
+        self._lease = Some(lease);
+        self
     }
 
     pub fn meta(&self) -> &BlobMeta {

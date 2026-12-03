@@ -221,7 +221,7 @@ $ curl -s http://127.0.0.1:9464/healthz
 | `kronik_blob_gc_duration_seconds` | histogram | Time a pass of the blob collector took. |
 | `kronik_blob_gc_candidates` | gauge | Blob files without a root that the collector's next pass deletes if they still have none. |
 | `kronik_blob_ship_pending` | gauge | Blobs the index keeps that the shipper has not uploaded, as of its last round. |
-| `kronik_blob_leases` | gauge | Leases on blobs held in this daemon's memory (turns, uploads, streams, replays), as of the collector's last pass. |
+| `kronik_blob_leases` | gauge | Leases on blobs held in this daemon's memory (turns, uploads, streams, downloads, replays), as of the collector's last pass. |
 | `kronik_gateway_requests_total` | counter | HTTP requests answered by the gateway, by status code. |
 | `kronik_gateway_request_duration_seconds` | histogram | Time to answer an HTTP request at the gateway, by status code. |
 | `kronik_replay_runs_total` | counter | Replays run for forks and proposals, by mode. |
@@ -457,8 +457,10 @@ the diff next to it
 (`<data-dir>/upgrade/<engine>.diff.json`) and exits 1 with
 `ENGINE_UPGRADE_DIVERGED`. `--dry-run` runs the check and prints the
 result, and writes neither file. A bad window or a data directory with no
-log is `BAD_REQUEST`. `--json` prints the report, and the diff path when
-one was written, even when the command exits 1.
+log is `BAD_REQUEST`. A replayed turn that reads a blob whose file is not in
+the blob store compares nothing: the check writes no report and exits 1 with
+`BLOB_MISSING`, naming the blob. `--json` prints the report, and the diff
+path when one was written, even when the command exits 1.
 
 `--workers` (default: one per CPU, at most 16) replays that many root
 inputs at once. The check's Wasm instance pool has room for 8 instances
@@ -2802,9 +2804,9 @@ The blob store of M25 (`GET /v1/blobs`, scope `read`): how many blobs its
 index keeps (those a record within retention or the state references) and
 their bytes, the floor (records at or after it keep their blobs: the lowest
 of the log's first LSN, each fork's point + 1 and each replay's floor), the
-leases the daemon holds (turns, uploads, streams, replays), the free disk
-and `[blobs] disk_reserve`, and the collector's last pass since the daemon
-started. A node without a blob store (an embedded test node) says so. The
+leases the daemon holds (turns, uploads, streams, downloads, replays), the
+free disk and `[blobs] disk_reserve`, and the collector's last pass since the
+daemon started. A node without a blob store (an embedded test node) says so. The
 `kronik blobs` commands round the sizes they show to a tenth of a binary
 unit (`30.0 MiB`); `--json` has the exact bytes.
 
