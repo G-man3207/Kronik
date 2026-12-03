@@ -141,7 +141,7 @@ without a file the defaults below apply.
 
 | Option | Key in the file | Default |
 | --- | --- | --- |
-| `--config <PATH>` | | `/etc/kronik/kronik.toml` if it exists; `$KRONIK_CONFIG` |
+| `--config <PATH>` | | `/etc/kronik/kronik.toml` if it exists; `$KRONIK_CONFIG`. With `--init`: not under `/home`, `/root`, `/run/user`, `/tmp` or `/var/tmp`. The unit names the path, and its sandbox (`ProtectHome=true`, `PrivateTmp=true`; the same in the nonroot unit) hides those directories, so the service cannot read the file and does not start; `--init` prints a warning. `/etc/kronik/kronik.toml` is the documented location |
 | `--data-dir <DIR>` | `server.data_dir` | `/var/lib/kronik`; `$KRONIK_DATA_DIR` |
 | `--http-listen <ADDR>` | `server.http_listen` | `127.0.0.1:8080`; `$KRONIK_HTTP_LISTEN` |
 | `--api-socket <PATH>` | `server.api_socket` | `/run/kronik/api.sock`; `$KRONIK_API_SOCKET` |
@@ -264,7 +264,10 @@ flag must name the file the configuration already names (otherwise the key
 step and the daemon would use two different keys, and `--init` refuses it).
 Each step checks the host
 first, so running it again changes nothing, and `--dry-run` prints the plan, as
-`{dry_run, mode, steps}` with `--json`. A run that installs ends by running
+`{dry_run, mode, steps}` with `--json`. A configuration that either unit's
+sandbox hides (the `--config` row above) is written and installed as asked, but
+first a warning on stderr, also with `--dry-run` and `--json`, names it and the
+hidden directory. A run that installs ends by running
 `kronik doctor` against the running service: a failed check fails the install,
 and the warnings it printed are repeated at the end of the output, with their
 hints (`warnings`, a list of `{check, message, hint}`, in the JSON). A warning is
@@ -338,7 +341,10 @@ snapshot it uploads in that round, and the source can be lost before the
 next round uploads the segments holding them. Restore does not install
 that snapshot; it takes the newest older one the log reaches, lists it
 under `Skipped` (`snapshots_skipped` in the JSON), and reports the log's
-end as `Log last LSN` (`log_last_lsn`). When no snapshot in the bucket is
+end as `Log last LSN` (`log_last_lsn`). A skipped snapshot means that the
+bucket is incomplete; the
+[operations guide](../guides/operations.md#shipping-to-object-storage) says
+what to do. When no snapshot in the bucket is
 reached, restore exits non-zero and writes nothing. The restored
 directory is always one `kronik serve` starts.
 

@@ -64,3 +64,16 @@ Changing the configuration path on a rerun updates the unit, as changing the
 binary already did. The sandbox limitation above remains for paths under
 `/tmp`, `/var/tmp`, `/home` and `/root`; none of them is the documented
 location, and `serve --init` still writes the file it was asked to write.
+
+## Amendment (2026-12-03): `--init` warns about a hidden configuration
+
+`serve --init` said nothing of the limitation: the installed service could not
+read its configuration, restarted over and over, and the command failed with
+the PID that was gone. It now prints a warning on stderr before its steps, also
+with `--dry-run` and `--json`, when the configuration's path, or what a link on
+it leads to, is under `/home`, `/root`, `/run/user`, `/tmp` or `/var/tmp`
+(#1125). The nonroot unit hides the same directories, so the warning does not
+depend on the service. It is not a refusal, as the executable's is (#1044): the
+decision that `--init` writes the file it was asked to write stands, and a
+drop-in of the operator's can make the path visible. The `--config` row of the
+CLI reference and the operations guide say the same.

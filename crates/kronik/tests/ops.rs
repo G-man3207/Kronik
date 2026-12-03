@@ -201,6 +201,50 @@ fn init_dry_run_prints_the_plan_and_changes_nothing() {
     );
 }
 
+/// #1125: either service's sandbox hides a configuration under /tmp and its
+/// like, so `--init` says so before its steps, on stderr, also with `--json`.
+#[test]
+fn init_warns_about_a_configuration_that_the_unit_hides() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    for service in ["--root", "--rootless"] {
+        for (config, hidden) in [
+            ("/var/tmp/kronik-no-such-dir/kronik.toml", Some("/var/tmp")),
+            ("/srv/kronik-no-such-dir/kronik.toml", None),
+        ] {
+            let out = kronik(&[
+                "serve",
+                "--init",
+                service,
+                "--dry-run",
+                "--json",
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--config",
+                config,
+            ]);
+            // The plan or, where the host cannot take the service, the
+            // refusal: stdout stays one JSON object.
+            let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            if service == "--root" {
+                assert_eq!(value["mode"], "root", "{value}");
+            }
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            match hidden {
+                Some(hidden) => assert!(
+                    stderr.contains("warning: ")
+                        && stderr.contains(config)
+                        && stderr.contains(&format!("hides {hidden}"))
+                        && stderr.contains("/etc/kronik"),
+                    "{service}: {stderr}"
+                ),
+                None => assert!(!stderr.contains("warning: "), "{service}: {stderr}"),
+            }
+            assert!(!Path::new(config).exists());
+        }
+    }
+}
+
 /// Whether this host can take the nonroot service: the prerequisites that
 /// `serve --init` checks before it plans anything (systemd 255 or newer,
 /// cgroup v2, user namespaces).

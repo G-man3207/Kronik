@@ -56,7 +56,14 @@ sets up a host in six steps:
    `/tmp` and `/var/tmp` (`PrivateTmp=yes`), so the service could not start a
    binary there: `--init`, with `--rootless` too, refuses one before any
    step (`--dry-run` still prints the plan). Run it from the installed
-   binary, such as the install script's `/usr/local/bin/kronik`.
+   binary, such as the install script's `/usr/local/bin/kronik`. Nor could
+   the service read a configuration there, so a `--config` that names one,
+   or a link to one, gets a warning on stderr before the first step, with
+   `--dry-run` and `--rootless` too. `--init` still writes that file and the
+   unit, and then fails, because the service does not start (without a
+   drop-in that makes the directory visible): run it again with a path
+   outside those directories. `/etc/kronik/kronik.toml` is the
+   documented location.
 6. It runs `systemctl daemon-reload` and `systemctl enable --now
    kronik.service`, waits for the service to answer, and runs `kronik doctor`
    against it (see [what the install proves](#what-the-install-proves)).
@@ -2201,6 +2208,28 @@ kronik serve --data-dir /var/lib/kronik
 reports the log's first and last LSN, and names a newer snapshot it skipped
 when the source died before shipping the segments that hold it, rather
 than writing a directory `serve` would refuse.
+
+A `Skipped` line (`snapshots_skipped` in the JSON) means that the bucket is
+incomplete: it may hold less than the source acknowledged, and the restored
+node has nothing after `Log last LSN`. Do not restore the same bucket
+again. Nothing is added to it by restoring it, and a source that goes on
+shipping to it uploads its newer segments but none that the bucket has
+lost: the next restore may then print no `Skipped` line and still lack those
+records. If the gap matters, and the source or its data directory is still
+there, ship to a fresh path and restore from that one:
+
+1. Stop the source's daemon.
+2. Move `ship.json` and every `ship-blobs.db*` out of its data directory.
+   They record what the old path has. With them in place, the daemon does
+   not upload that again, and the fresh path cannot be restored.
+3. Set `[ship] url` to a path that holds nothing, and start the daemon.
+4. Wait until `kronik snapshot list` shows its newest snapshot as shipped,
+   and restore from the new path.
+
+The node then deletes nothing from the old path, neither what retention
+removes nor an erased subject's blobs: delete that path once the new one
+has been restored. If the source is gone, what is not in the bucket is lost,
+unless another copy of it has the missing segments.
 
 `--endpoint` is the same URL as `[ship] endpoint` when the bucket is not
 AWS. An existing `state.db` is refused unless `--force`. Each staged file
