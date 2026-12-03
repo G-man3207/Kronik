@@ -282,12 +282,21 @@ impl Node {
     /// NOT_IMPLEMENTED for what a cluster of more than one shard cannot do
     /// yet: replay is shard 0's (docs/design/m16-cluster.md §9).
     pub(crate) fn sharded_refusal(&self, record: &Record) -> Result<(), ApiError> {
-        if self.sharded().is_none() || !matches!(record, Record::StateRebase(_)) {
+        match record {
+            Record::StateRebase(_) => self.check_rebase_shards(),
+            _ => Ok(()),
+        }
+    }
+
+    /// NOT_IMPLEMENTED for a rollback via replay on a cluster of more than
+    /// one shard (#1071).
+    pub fn check_rebase_shards(&self) -> Result<(), ApiError> {
+        if self.sharded().is_none() {
             return Ok(());
         }
         Err(ApiError::new(
             ErrorCode::NotImplemented,
-            "a promote that rebases state is not available in a cluster of more than one shard \
+            "a rollback via replay is not available in a cluster of more than one shard \
              in this version; a cluster made with `kronik cluster init --shards 1` has it",
         ))
     }

@@ -14,8 +14,10 @@ use std::sync::atomic::Ordering;
 
 use common::*;
 use kronik_core::authority::AuthLease;
+use kronik_core::error::ErrorCode;
 use kronik_core::ids::ActorRef;
-use kronik_fork::proposal::{Proposals, ProposeRequest};
+use kronik_fork::diff::{DiffOptions, Mode};
+use kronik_fork::proposal::{Proposals, ProposeRequest, RebaseRequest};
 use serde_json::{Value, json};
 use shards::Two;
 
@@ -141,4 +143,43 @@ async fn a_cluster_of_one_shard_has_nothing_to_say() {
     assert_eq!(props.warnings(&prop), Vec::<String>::new());
     let base = &diff(&props, &prop.id).await["base"];
     assert!(base.get("shards").is_none(), "{base}");
+}
+
+/// A rollback via replay is refused before it replays, and one made on a
+/// single node before its promote does, also in a dry run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_via_replay_is_refused_up_front() {
+    let dir = tempdir();
+    let two = start(dir.path()).await;
+    let props = open(&two, dir.path());
+    let (prop, _) = props.propose(request(), owner(&two)).await.unwrap();
+    let promoted = props.promote(&prop.id, audit(), false, owner(&two)).await;
+    promoted.unwrap();
+    two.copy().await;
+    let rebase = |dry_run| {
+        let req = RebaseRequest {
+            epoch: two.zero.epoch(),
+            options: DiffOptions {
+                mode: Mode::Continuous,
+                ..DiffOptions::default()
+            },
+            workers: Some(2),
+            audit: audit(),
+            dry_run,
+        };
+        props.rebase(req, owner(&two))
+    };
+    for dry_run in [true, false] {
+        let refused = rebase(dry_run).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotImplemented, "{refused}");
+    }
+
+    two.link.shards.store(1, Ordering::SeqCst);
+    let (made, _) = rebase(false).await.unwrap();
+    two.link.shards.store(2, Ordering::SeqCst);
+    for dry_run in [true, false] {
+        let promoted = props.promote(&made.id, audit(), dry_run, owner(&two)).await;
+        let refused = promoted.err().unwrap();
+        assert_eq!(refused.code, ErrorCode::NotImplemented, "{refused}");
+    }
 }

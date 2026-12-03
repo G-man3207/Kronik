@@ -120,6 +120,7 @@ impl Proposals {
             // New work (a replay of a window, a fork log): refused below
             // `[log] disk_reserve`, like proposals.
             this.node.check_running()?;
+            this.node.check_rebase_shards()?;
             diff::check_options(&req.options).map_err(bad)?;
             if !req.options.mode.continuous() {
                 return Err(bad(
@@ -342,6 +343,8 @@ impl Proposals {
         dry_run: bool,
         authority: AuthLease,
     ) -> Result<PromoteResult, ApiError> {
+        // Before the catch-up and the staging, and in a dry run too.
+        self.node.check_rebase_shards()?;
         let epoch = entry
             .meta
             .rebase
