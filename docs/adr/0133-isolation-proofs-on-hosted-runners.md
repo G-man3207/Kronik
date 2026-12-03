@@ -56,6 +56,15 @@ to run outside a GitHub-hosted runner (`GITHUB_ACTIONS=true`,
   Android emulator's recipe: the nonroot unit opens it through its own grant
   (the `SupplementaryGroups=` that `serve --init` writes), so the proof shows
   that the grant works.
+- **root** (added 2026-12-03, #1103): the root service, which the other jobs do
+  not install. The foreign suite that CI's `foreign` step runs outside systemd
+  runs under the unit that `serve --init --root` writes: a drop-in puts the
+  suite in the daemon's place and changes nothing of the unit's sandbox, and
+  the daemons that the suite starts inherit it (ADR 0027). The unit hides
+  `/home`, and a test binary has the paths of its checkout compiled in, so the
+  job builds in a bind mount of the checkout at `/opt/kronik`. A test that was
+  skipped, ignored or filtered out fails the job. It needs none of the marking
+  and ids below.
 
 Each job marks its runner disposable, picks ids and a subordinate range that
 nobody uses, collects its evidence (text only: no key, image, disk or

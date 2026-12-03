@@ -58,18 +58,21 @@ class GithubFixtureTest(unittest.TestCase):
 
     def test_the_isolation_proofs_keep_their_evidence_and_pin_every_action(self):
         # ADR 0133: the M21 job twice (R1 active and lifted), the microVM tool
-        # bundle, then M20; every job keeps its evidence whatever happened and
-        # fails unless every proof left a pass. Every action is pinned by commit.
+        # bundle, then M20, and the foreign suite under the root service's unit;
+        # every job keeps its evidence whatever happened and fails unless every
+        # proof left a pass. Every action is pinned by commit.
         text = (ROOT / ".github/workflows/isolation.yml").read_text()
         workflow = yaml.load(text, Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["jobs"]), {"m21", "microvm-tools", "m20"})
+        self.assertEqual(set(workflow["jobs"]), {"m21", "microvm-tools", "m20", "root"})
         self.assertEqual(workflow["jobs"]["m21"]["strategy"]["matrix"]["userns"], ["restricted", "lifted"])
         self.assertEqual(workflow["jobs"]["m20"]["needs"], "microvm-tools")
-        # A dispatch may run one milestone's proofs alone; the default runs all.
+        # A dispatch may run one milestone's proofs, or the root service's, alone;
+        # the default runs all.
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]["proofs"]
-        self.assertEqual((inputs["options"], inputs["default"]), (["all", "m21", "m20"], "all"))
-        self.assertEqual(workflow["jobs"]["m21"]["if"], "inputs.proofs != 'm20'")
-        self.assertEqual(workflow["jobs"]["microvm-tools"]["if"], "inputs.proofs != 'm21'")
+        self.assertEqual((inputs["options"], inputs["default"]), (["all", "m21", "m20", "root"], "all"))
+        for name, job in [("m21", "m21"), ("microvm-tools", "m20"), ("root", "root")]:
+            self.assertEqual(workflow["jobs"][name]["if"],
+                             f"inputs.proofs == 'all' || inputs.proofs == '{job}'", name)
         for name, job in workflow["jobs"].items():
             uploads = [step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")]
             self.assertEqual(len(uploads), 1, name)

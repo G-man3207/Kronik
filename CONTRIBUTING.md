@@ -115,7 +115,10 @@ root daemon, the probe tries the host's TCP, UDP, Unix and abstract-socket
 listeners, its files, processes and devices, writes into its directories and a
 neighbouring sandbox, and must fail at all of it while its own controls work
 (about ten seconds). The full proof, under the installed nonroot service with
-SysV, demo and microVM checks, is the manual `isolation` workflow. The
+SysV, demo and microVM checks, is the manual `isolation` workflow. Its `root`
+job runs this same suite under the unit that `serve --init --root` installs
+([ADR 0027](docs/adr/0027-systemd-unit-hardening.md)); this step runs it
+outside systemd. The
 microVM level's refusal without KVM (`KVM_UNAVAILABLE` with the gVisor hint)
 is tested on every host, including CI's runners, which have `/dev/kvm`, by
 `crates/kronik/tests/microvm_admission.rs`: a debug build of the daemon
