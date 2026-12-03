@@ -2,7 +2,8 @@
 
 - **Status:** Accepted (decided under the maintainers' delegation of the
   cluster track, 2026-11-30)
-- **Date:** 2026-11-30
+- **Date:** 2026-11-30, amended 2026-12-03 (the seeds and the planted bugs of
+  the verification)
 
 ## Context
 
@@ -38,9 +39,10 @@ Verification: a seeded simulation of groups of three and five replicas with
 delays, loss, duplication, asymmetric partitions and crashes that lose
 unsynced entries checks election safety, log matching and that a committed
 entry never changes, after every step, and that every replica commits
-everything once the faults stop. It runs about 3,400 seeds in a few
-minutes; planted bugs (Figure 8's commit rule, votes without the up-to-date
-check, a forgotten vote) each fail it.
+everything once the faults stop. The crate's tests run 486 seeds of three
+replicas and 243 of five, in seconds. Planted bugs (Figure 8's commit rule,
+votes without the up-to-date check, a forgotten vote) each fail it, also in
+the tests ([amendment](#amendment-2026-12-03-the-planted-bugs-run-with-the-tests)).
 
 ## Alternatives
 
@@ -63,3 +65,31 @@ simulation and on the protocol being the paper's. The simulation runs in the
 crate's tests; `KRONIK_RAFT_SEED` re-runs one seed. Multi-group batching,
 snapshots and the network are the drivers' concern, not the core's.
 Revisit if a library appears that runs on `Env` and on Kronik's log.
+
+## Amendment 2026-12-03: the planted bugs run with the tests
+
+The verification said that about 3,400 seeds run. The tests run 729, and the
+planted bugs were checked once, by hand, with the first version of the core
+(#1109). They are now behind `cfg(test)` in the core, and
+`the_simulation_catches_planted_bugs` fails unless some seed of three replicas,
+of at most 3,400, breaks the property that each must break:
+
+| Planted bug | Broken property | First seed | Of the first 1,000 |
+| --- | --- | --- | --- |
+| Figure 8's commit rule | a committed entry changes | 454 | 2 |
+| Votes without the up-to-date check | a committed entry changes | 1 | 517 |
+| Votes without the up-to-date check | log matching | 137 | 28 |
+| A forgotten vote (a second vote in a term) | election safety | 3 | 218 |
+
+A run counts for the first property it breaks, so each check of the simulation
+has a bug that only it reports first: without one of them, the test fails.
+
+A vote that only a restart forgets is another bug, and the simulation hardly
+finds it: 3 of 20,000 seeds of three replicas and none of 5,000 of five, since
+the voter has to crash and come back between the votes for two candidates of
+one term. `a_restarted_replica_keeps_its_vote` checks it directly.
+
+A replica that leads without the committed entries that its followers have
+compacted away, which only a planted bug makes, gets into an exchange of
+appends and refusals that no heartbeat paces. The simulation fails at 1,000
+packets in flight instead of running on; correct replicas reach about 300.

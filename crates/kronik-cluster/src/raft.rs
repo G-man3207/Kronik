@@ -276,6 +276,21 @@ pub struct Raft {
     /// The first entry of this leader's term, for the driver to write.
     noop: Option<Index>,
     term_start: Index,
+    #[cfg(test)]
+    planted: Option<Planted>,
+}
+
+/// A deliberate bug, which the simulation must find (ADR 0168).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Planted {
+    /// A leader commits an entry of an earlier term by counting replicas
+    /// (the Raft paper's Figure 8).
+    CommitsEarlierTerms,
+    /// A voter does not ask whether the candidate's log is up to date.
+    VotesForAnyLog,
+    /// A voter does not record its vote: it votes again in the same term.
+    ForgetsItsVote,
 }
 
 impl Raft {
@@ -305,6 +320,8 @@ impl Raft {
             transfer: None,
             noop: None,
             term_start: 0,
+            #[cfg(test)]
+            planted: None,
             cfg,
         };
         raft.reset_timeout();
@@ -747,7 +764,10 @@ impl Raft {
         let Some(&n) = matched.get(voters.len() / 2) else {
             return;
         };
-        if n > self.commit && self.term_at(n) == Some(self.p.term) {
+        let own_term = self.term_at(n) == Some(self.p.term);
+        #[cfg(test)]
+        let own_term = own_term || self.planted == Some(Planted::CommitsEarlierTerms);
+        if n > self.commit && own_term {
             self.commit = n;
             // A leader that a committed configuration removed steps down.
             if !voters.contains(&self.cfg.id)
@@ -911,6 +931,10 @@ impl Raft {
                 let granted = free && self.up_to_date(last_index, last_term);
                 if granted {
                     self.p.vote = Some(from);
+                    #[cfg(test)]
+                    if self.planted == Some(Planted::ForgetsItsVote) {
+                        self.p.vote = None;
+                    }
                     self.dirty = true;
                     self.reset_timeout();
                 }
@@ -984,6 +1008,10 @@ impl Raft {
     }
 
     fn up_to_date(&self, last_index: Index, last_term: Term) -> bool {
+        #[cfg(test)]
+        if self.planted == Some(Planted::VotesForAnyLog) {
+            return true;
+        }
         (last_term, last_index) >= (self.last_term(), self.last)
     }
 
