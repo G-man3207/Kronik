@@ -20,7 +20,8 @@ async function devtoolsPort(profile) {
       const port = Number(fs.readFileSync(file, 'utf8').split('\n')[0]);
       if (port) return port;
     }
-    if (Date.now() - start > 8000) throw new Error('devtools port missing');
+    // A cold Chrome on a hosted runner can take well over 8 s to start.
+    if (Date.now() - start > 30000) throw new Error('devtools port missing');
     await sleep(50);
   }
 }

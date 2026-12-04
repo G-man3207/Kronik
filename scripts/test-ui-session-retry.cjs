@@ -453,7 +453,9 @@ async function runCase(origin, item) {
   let stderr = '';
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   const result = await new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ ok: false, detail: 'chrome timeout', stderr }), 15000);
+    // Only a failure waits this long. The first Chrome of a hosted runner
+    // has taken over 15 s to load the page.
+    const timer = setTimeout(() => resolve({ ok: false, detail: 'chrome timeout', stderr }), 60000);
     function done(value) {
       clearTimeout(timer);
       resolve(value);
