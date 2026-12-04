@@ -45,12 +45,12 @@ impl StorageConfig {
     }
 }
 
-/// The audit export's floor under retention (ADR 0084, review H2). While
-/// set, [`Node::compact`] keeps every segment that holds a record past the
-/// floor, unless free disk is below `release_below` (before the disk
-/// reserve refuses work: the node never waits on a sink) or the floor has
-/// not been refreshed for `max_hold`. Then retention deletes as before, and
-/// the exporter records the gap.
+/// A floor under retention: the audit export's (ADR 0084, review H2) or the
+/// shipper's (#1118). While set, [`Node::compact`] keeps every segment that
+/// holds a record past the floor, unless free disk is below `release_below`
+/// (before the disk reserve refuses work: the node never waits on a sink or
+/// a bucket) or the floor has not been refreshed for `max_hold`. Then
+/// retention deletes as before, and the exporter records the gap.
 #[derive(Debug)]
 pub struct RetentionHold {
     /// Records after this LSN are held; `u64::MAX`: no hold.
@@ -78,7 +78,8 @@ impl Default for RetentionHold {
 }
 
 impl RetentionHold {
-    /// `[audit] hold_release` (free bytes) and `max_hold` (zero: none).
+    /// `hold_release` (free bytes) of `[audit]` or `[ship]`, and `[audit]
+    /// max_hold` (zero: none).
     pub fn configure(&self, release_below: u64, max_hold: Duration) {
         self.release_below.store(release_below, Ordering::Relaxed);
         self.max_hold_ms
@@ -131,6 +132,14 @@ impl RetentionHold {
             Ordering::Relaxed,
         );
         self.set_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// Moves the floor and leaves the hold's age: some of what is held is
+    /// safe now, its holder has not caught up.
+    pub fn advance(&self, floor: Lsn) {
+        let rewind = lock(&self.rewind);
+        let floor = rewind.map_or(floor, |(_, to)| floor.min(to));
+        self.floor.store(floor, Ordering::Relaxed);
     }
 
     /// The floor, when held.
@@ -1187,16 +1196,18 @@ impl Node {
         self.wake_blob_gc();
     }
 
-    /// Retention between snapshot passes while the audit hold has given
-    /// way (perf review R2): a sink down past `history` would otherwise
-    /// keep free disk near `hold_release` until the next pass, and a busy
-    /// node could drop below the disk reserve in between. Returns whether
-    /// it ran. Only segments: the index rows follow when one was deleted.
+    /// Retention between snapshot passes while the audit or the ship hold
+    /// has given way (perf review R2): a sink or a bucket down past `history`
+    /// would otherwise keep free disk near `hold_release` until the next
+    /// pass, and a busy node could drop below the disk reserve in between.
+    /// Returns whether it ran. Only segments: the index rows follow when one
+    /// was deleted.
     #[doc(hidden)]
     pub async fn retain_if_released(&self, free: u64) -> bool {
-        let hold = self.retention_hold();
-        if hold.floor().is_none()
-            || !hold.released(Some(free), self.env.clock.wall_ms())
+        let now = self.env.clock.wall_ms();
+        let released =
+            |hold: &RetentionHold| hold.floor().is_some() && hold.released(Some(free), now);
+        if !(released(self.retention_hold()) || released(self.ship_hold()))
             || self.fatal().is_some()
         {
             return false;
@@ -1808,13 +1819,16 @@ impl Node {
         let rebase_hold = self
             .last_rebase()?
             .is_some_and(|(r, _)| newest_snapshot.is_none_or(|n| n < r));
-        let hold = self.retention_hold();
-        let released = hold.released(self.measured_disk_free(), self.env.clock.wall_ms());
+        let (free, now) = (self.measured_disk_free(), self.env.clock.wall_ms());
+        // The audit export's hold and the shipper's, and whether each has
+        // given way.
+        let holds = [self.retention_hold(), &**self.ship_hold()]
+            .map(|hold| (hold, hold.released(free, now)));
         // Closed segments only: never the newest (active) one, oldest first.
         // First decide which go, then make the databases not need them, then
         // delete (m6-storage §5): a crash anywhere in between leaves the log
         // whole or a prefix shorter, and every database ahead of it.
-        let mut doomed: Vec<(Lsn, Lsn, Option<Lsn>)> = Vec::new();
+        let mut doomed: Vec<(Lsn, Lsn, [Option<Lsn>; 2])> = Vec::new();
         // The segments only the open-turn pin keeps: every other rule would
         // delete them. They are counted, not deleted.
         let mut held: Vec<Lsn> = Vec::new();
@@ -1837,18 +1851,16 @@ impl Node {
             if bound.is_none_or(|b| b >= cutoff) || !covered {
                 break;
             }
-            let mut released_floor = None;
-            if let Some(floor) = hold.floor().filter(|f| last_lsn > *f) {
-                if !released {
-                    break;
-                }
-                released_floor = Some(floor);
+            // Of each hold, the floor this segment is past.
+            let floors = holds.map(|(hold, _)| hold.floor().filter(|f| last_lsn > *f));
+            if std::iter::zip(holds, floors).any(|((_, gave_way), f)| f.is_some() && !gave_way) {
+                break;
             }
             if pinned {
                 held.push(start);
                 continue;
             }
-            doomed.push((start, next, released_floor));
+            doomed.push((start, next, floors));
         }
         self.note_retention_pin(storage, &dir, pin, &held);
         if let Some(&(_, next, _)) = doomed.last() {
@@ -1861,15 +1873,24 @@ impl Node {
                 ));
             }
         }
-        for (start, next, released_floor) in doomed {
+        for (start, next, [audit_floor, ship_floor]) in doomed {
             let last_lsn = next - 1;
-            if let Some(floor) = released_floor {
+            if let Some(floor) = audit_floor {
                 tracing::warn!(
                     floor,
                     start,
                     last_lsn,
                     "retention released the audit hold: free disk is below [audit] hold_release \
                      or the hold is older than max_hold; the export records the gap"
+                );
+            }
+            if let Some(floor) = ship_floor {
+                tracing::warn!(
+                    floor,
+                    start,
+                    last_lsn,
+                    "retention released the ship hold: free disk is below [ship] hold_release; \
+                     the bucket does not have this segment"
                 );
             }
             match kronik_log::delete_segment(&dir, start) {
