@@ -249,11 +249,15 @@ async function main() {
     const sampled = await evaluate(READ_SAMPLES);
     assert.deepEqual(sampled.rows.map(([category, links]) => [category, links]), [['origins', 20], ['consequences', 0], ['responses changed', 20],
       ['effects changed', 0], ['errors introduced', 0], ['synthetic', 0], ['preview', 2]]);
-    for (const [category, , lines] of [sampled.rows[0], sampled.rows[2]]) assert.ok(lines <= 6, `${category}: ${lines} lines`);
+    // At least two turn ids per line: one per line was the fault (#1066).
+    // How many fit depends on the fonts: 20 took 5 lines on a Debian 13
+    // host and 7 on GitHub's Ubuntu 24.04 runner.
+    for (const [category, ids, lines] of [sampled.rows[0], sampled.rows[2]]) assert.ok(lines * 2 <= ids, `${category}: ${lines} lines for ${ids} turn ids`);
     assert.equal(sampled.rows[6][2], 2, 'a preview request per line');
     assert.equal(sampled.preview, 'p-000000000001:r1.0 · POST /orders/{id} · 200 · ok');
-    // 40 turn ids, one per line, were 1,539 px at this width; 524 now.
-    assert.ok(sampled.height < 700, `sample turns section is ${sampled.height} px`);
+    // 40 turn ids, one per line, were 1,539 px at this width; 524 now on a
+    // Debian 13 host, more where the fonts are wider.
+    assert.ok(sampled.height < 1000, `sample turns section is ${sampled.height} px`);
 
     await evaluate(`document.querySelectorAll('.change-group details').forEach((group) => { group.open = true; })`);
     assert.ok(await evaluate(`document.querySelector('#diff-responses article').getBoundingClientRect().height > 0`), 'an opened group shows its cards');
