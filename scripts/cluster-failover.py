@@ -44,9 +44,11 @@ import subprocess
 import sys
 import time
 
+import cluster_member
+
 
 def ssh(host, cmd, check=True):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+    r = subprocess.run(cluster_member.argv(host, cmd),
                        capture_output=True, text=True, timeout=120)
     if check and r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stderr.strip()}")
@@ -104,7 +106,7 @@ def api(host, port, secret):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--hosts", nargs="+", required=True, help="the members' SSH targets")
+    ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--sets", type=int, default=8, help="sets of four actors")
     ap.add_argument("--put", type=int, default=600_000, help="bytes a put blob holds (<= 1 MiB)")
     ap.add_argument("--upload", type=int, default=900_000, help="bytes an upload holds (< 1 MiB)")

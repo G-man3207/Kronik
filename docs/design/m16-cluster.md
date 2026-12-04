@@ -423,3 +423,8 @@ ADR 0171 records the decisions; this is how they run.
   connections of every shard (`tests/shard_connections.rs`) separately; the
   whole member runtime is tested on real machines, and its copy of the secret
   store also by `kronik/tests/cluster_secrets.rs`, with three members on one.
+  The checks of `scripts/cluster-*.py` repeat in the `cluster` job of the
+  `nightly` workflow, each against a cluster of its own of three members in
+  containers on one runner (`scripts/cluster-docker.py`); the run's `cluster`
+  artifact keeps each script's output and every member's journal. On real
+  machines they run by hand.

@@ -40,9 +40,11 @@ import sys
 import threading
 import time
 
+import cluster_member
+
 
 def ssh(host, cmd):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+    r = subprocess.run(cluster_member.argv(host, cmd),
                        capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stderr.strip()}")
@@ -81,7 +83,7 @@ def serve_slowly(host, port, seconds):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--hosts", nargs="+", required=True, help="the members' SSH targets")
+    ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--serve-host", required=True,
                     help="this machine's address as the members reach it")
     ap.add_argument("--turn", type=float, default=6.0, help="one slow turn, s")
@@ -102,7 +104,9 @@ def main():
         r = request(gw, "GET", f"/counter/{key}")
         if r["status"] != 200:
             raise SystemExit(f"counter/{key}: {r}")
-        return int(r["turn"].split(":")[1]), int(r["body"])
+        # main:LSN on shard 0, main:SHARD:LSN on the others.
+        parts = r["turn"].split(":")
+        return int(parts[1]) if len(parts) == 3 else 0, int(r["body"])
 
     b = f"{run}b"
     b_shard, before = shard(b)

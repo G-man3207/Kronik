@@ -1,9 +1,11 @@
-"""Every end-to-end script is run by something that repeats (#921, #1107).
+"""Every end-to-end script is run by something that repeats (#921, #1107,
+#1108).
 
 A script that nothing runs rots without anyone noticing. Each scripts/e2e-*
-is run by a workflow, by a shell script of scripts/ (ci.sh or a wrapper that a
-workflow runs), or it has a row in CONTRIBUTING.md's "Acceptance scripts run
-by hand". A comment that names a script does not run it.
+and scripts/cluster-* is run by a workflow, by a shell script of scripts/
+(ci.sh or a wrapper that a workflow runs) or by scripts/cluster-docker.py, or
+it has a row in CONTRIBUTING.md's "Acceptance scripts run by hand". A comment
+that names a script does not run it.
 """
 from pathlib import Path
 import re
@@ -25,9 +27,11 @@ def unrun(scripts, runners, contributing):
 
 class E2eScriptsRun(unittest.TestCase):
     def test_every_e2e_script_runs_somewhere_that_repeats(self):
-        scripts = sorted(path.name for path in (ROOT / "scripts").glob("e2e-*"))
+        scripts = sorted(path.name for pattern in ("e2e-*", "cluster-*")
+                         for path in (ROOT / "scripts").glob(pattern))
         runners = {path.name: path.read_text() for path in
-                   [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "scripts").glob("*.sh")]}
+                   [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "scripts").glob("*.sh"),
+                    ROOT / "scripts/cluster-docker.py"]}
         self.assertEqual(unrun(scripts, runners, (ROOT / "CONTRIBUTING.md").read_text()), [])
 
     def test_a_comment_another_name_and_the_script_itself_run_nothing(self):

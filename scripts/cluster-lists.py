@@ -35,9 +35,11 @@ import shlex
 import subprocess
 import time
 
+import cluster_member
+
 
 def ssh(host, cmd, check=True, stdin=None, timeout=120):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd], input=stdin,
+    r = subprocess.run(cluster_member.argv(host, cmd), input=stdin,
                        capture_output=True, text=True, timeout=timeout)
     if check and r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
@@ -55,7 +57,7 @@ def shard(turn_id):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--hosts", nargs="+", required=True, help="the members' SSH targets")
+    ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--actors", type=int, default=40, help="counter actors to fail")
     ap.add_argument("--page", type=int, default=7, help="the lists' page size")
     a = ap.parse_args()
@@ -152,8 +154,7 @@ def main():
     # follows every source from where the pages ended.
     t, key = shard(remote[-1])[0], failed[remote[-1]]
     tail = subprocess.Popen(
-        ["ssh", "-o", "BatchMode=yes", host,
-         "timeout -s INT 20 kronik events tail --json --cursor -"],
+        cluster_member.argv(host, "timeout -s INT 20 kronik events tail --json --cursor -"),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     tail.stdin.write(cursor)
     tail.stdin.close()

@@ -37,9 +37,11 @@ import subprocess
 import sys
 import time
 
+import cluster_member
+
 
 def ssh(host, cmd, check=True, stdin=None):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd], input=stdin,
+    r = subprocess.run(cluster_member.argv(host, cmd), input=stdin,
                        capture_output=True, text=True, timeout=180)
     if check and r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
@@ -83,7 +85,7 @@ def post(gateways, n, path, body, wait):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--hosts", nargs="+", required=True, help="the members' SSH targets")
+    ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--actors", type=int, default=48, help="counter actors")
     ap.add_argument("--wait", type=float, default=90.0, help="for a new leader and each answer, s")
     a = ap.parse_args()
