@@ -4,6 +4,8 @@ All notable changes to Kronik are recorded here. The project is pre-alpha; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
+## Unreleased
+
 ## v0.6.5 — 2026-12-04
 
 The cluster (M16 of the build brief), not yet accepted, and the fixes,
