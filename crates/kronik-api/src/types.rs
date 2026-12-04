@@ -479,11 +479,27 @@ pub struct HealthResponse {
     /// would have deleted otherwise. Omitted when no turn kept any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_pin: Option<RetentionPinView>,
+    /// How far the bucket is behind this node. Omitted when the node does not
+    /// ship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship: Option<ShipView>,
     /// The blob store is below `[blobs] disk_reserve` (M25): uploads that
     /// would become blobs are refused, and turns that write blobs wait.
     /// Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blobs_low_disk: bool,
+}
+
+/// How far the bucket of a node that ships is behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ShipView {
+    /// Milliseconds since the start of the last round that left nothing to
+    /// ship: what the node held then is in the bucket. Since the daemon
+    /// started, before the first such round.
+    pub behind_ms: u64,
+    /// The bucket has every closed log segment through this LSN; retention
+    /// keeps the later ones.
+    pub through_lsn: u64,
 }
 
 /// An open turn that keeps log segments from retention: its re-run reads its

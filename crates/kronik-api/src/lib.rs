@@ -1735,6 +1735,16 @@ impl Api {
             http_listen: self.http_listen.clone(),
             disk_free_bytes: self.node.disk_free(),
             low_disk: self.node.disk_below_reserve().is_some(),
+            ship: {
+                let hold = self.node.ship_hold();
+                let behind = hold.age_ms(self.node.env().clock.wall_ms());
+                behind
+                    .zip(hold.floor())
+                    .map(|(behind_ms, through_lsn)| ShipView {
+                        behind_ms,
+                        through_lsn,
+                    })
+            },
             retention_pin: self.node.retention_pin().map(|held| RetentionPinView {
                 source: if held.pin.snapshot.is_some() {
                     "snapshot"

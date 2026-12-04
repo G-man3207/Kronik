@@ -112,10 +112,49 @@ make any skipped source range explicit.
   run plus seven actual binary audit tests, including crash-point restore,
   lost audit-configuration cache and fresh from-now initialization.
 - `kronik-ship` could later use the same hold for unshipped segments. That
-  is out of scope here and listed as a follow-up.
+  is out of scope here and listed as a follow-up. It does since the
+  amendment below.
 - A real local S3 binary run exercises readback, intentional rewind,
   restart and an unsupported conditional-create stall without cursor
   advance. Its new numbered namespace is append-only; no proof assumes
   arbitrary external deletion plus stale-listing safety.
 - Earlier daemon/API/OTLP privacy evidence remains scoped to its observed
   cases; complete retained external/deleted-version coverage is M23 work.
+
+## Amendment 2026-12-04: the shipper holds retention too (#1118)
+
+"Alternatives" rejects "No hold, as `ship` does" for the export. Shipping had
+the same hole: with a bucket out of reach for longer than `[retention] history`
+retention deleted segments that the bucket never got, and a node lost while it
+caught up left a bucket with a gap in its log.
+
+- **A second hold.** `Node::ship_hold` is a `RetentionHold` beside the
+  export's. A pass keeps a segment that either holds, and each gives way on its
+  own.
+- **The floor** is the last LSN before the first closed segment that
+  `ship.json` does not list: what is durable in the bucket, without a hole.
+  `kronik serve` sets it before the first round. A round that fails after some
+  segments still moves it, so a bucket that takes segments and refuses a
+  snapshot does not make the log grow. An unreadable `ship.json` stalls the
+  shipper and holds the whole log.
+- **The age** is the time since the start of the last round that left nothing
+  to ship: what the node held then is in the bucket. It is
+  `kronik_ship_behind_seconds` and `ship.behind_ms` of `/v1/health`, and
+  `kronik doctor`'s `ship_lag` check warns above 10 minutes (60 rounds, so that
+  a large snapshot does not). It starts at 0 with the daemon.
+- **It gives way** below `[ship] hold_release` free disk (default 2 ×
+  `[log] disk_reserve`), with a warning for each segment that the bucket lacks.
+  As for the export it must be above the reserve (I10). A multiple counts the
+  default reserve when the reserve is `"0B"`, where the export refuses the
+  configuration: shipping exists without the key, and a node that ships with
+  `"0B"` must still start.
+- **No `max_hold`.** A bucket that is given up is turned off with
+  `[ship] enabled = false`; a time cap would only bring the hole back.
+- The hold covers the log. Snapshots are pruned as before: the newest ones and
+  the log from the bucket's newest snapshot on are what a restore needs. Blobs
+  that held records reference stay, because the collector's floor is the log's
+  first LSN.
+- **Verified** by `crates/kronik-ship/tests/ship.rs` (a bucket out of reach,
+  then back; a round that fails after its segments; a start before the first
+  round), `crates/kronik-sched/tests/snapshots.rs` (the two holds, disk running
+  low) and `crates/kronik/tests/ops.rs` (the real binary).

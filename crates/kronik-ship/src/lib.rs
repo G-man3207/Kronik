@@ -532,6 +532,19 @@ impl ShipState {
         })
     }
 
+    /// The LSN through which the bucket has the log's closed segments: the
+    /// last one before the first that it lacks. The active segment never
+    /// counts: it can still grow.
+    pub fn through(&self, data: &Path, branch: &str) -> Result<Lsn, ShipError> {
+        let log_dir = data.join("branches").join(branch).join("log");
+        let starts = kronik_log::segment_starts(&log_dir)?;
+        let Some((active, closed)) = starts.split_last() else {
+            return Ok(0);
+        };
+        let missing = closed.iter().find(|s| !self.segments.contains(s));
+        Ok(missing.unwrap_or(active).saturating_sub(1))
+    }
+
     fn save(&self, data: &Path) -> Result<(), ShipError> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -672,7 +685,8 @@ impl BlobRound<'_> {
 /// then the manifest), components; deletes remote segments and snapshots
 /// that retention removed locally, among them the partial upload of an
 /// active segment that retention removed before a round uploaded it as a
-/// closed one, and last the remote blobs gone locally.
+/// closed one (it does so only once the hold of [`ship_loop`] has given way),
+/// and last the remote blobs gone locally.
 pub async fn ship_once(
     remote: &Remote,
     data: &Path,
@@ -988,8 +1002,21 @@ pub async fn ship_keystore(
     Ok(report)
 }
 
+/// Holds retention at what the bucket has, by `<data>/ship.json`, before the
+/// node's first round (ADR 0084): the bucket may be out of reach then. A state
+/// that cannot be read stalls the shipper, so it holds the whole log.
+pub fn hold_log(node: &kronik_sched::Node, data: &Path, branch: &str) {
+    let through = ShipState::load(data)
+        .and_then(|state| state.through(data, branch))
+        .unwrap_or(0);
+    node.ship_hold().set(through, node.env().clock.wall_ms());
+}
+
 /// Ships every `interval` until the node stops (a task of `kronik serve`
-/// when `[ship] enabled`).
+/// when `[ship] enabled`), and moves `hold` (the node's, set by [`hold_log`])
+/// with what the bucket has.
+// The parts of the node it needs, and not the node, so that it can stop.
+#[allow(clippy::too_many_arguments)]
 pub async fn ship_loop(
     env: Env,
     remote: Remote,
@@ -998,6 +1025,7 @@ pub async fn ship_loop(
     interval: Duration,
     source: Arc<KeySource>,
     keystore: Arc<kronik_privacy::keystore::Keystore>,
+    hold: Arc<snapshots::RetentionHold>,
 ) {
     loop {
         let mut state = match ShipState::load(&data) {
@@ -1012,6 +1040,7 @@ pub async fn ship_loop(
             }
         };
         let mut reload = false;
+        let round_ms = env.clock.wall_ms();
         match ship_once(&remote, &data, &branch, &mut state).await {
             Ok(r) if r.objects + r.deleted > 0 => {
                 tracing::info!(
@@ -1046,6 +1075,17 @@ pub async fn ship_loop(
                     continue;
                 }
             };
+        }
+        // What is durable in the bucket may go, also after a round that
+        // stopped midway; only a whole one has caught up, with what the node
+        // had when it started.
+        match state.through(&data, &branch) {
+            Ok(through) if reload => hold.advance(through),
+            Ok(through) => hold.set(through, round_ms),
+            Err(error) => tracing::warn!(
+                code = error.code(),
+                "the log cannot be listed; the ship hold stays where it is"
+            ),
         }
         let mut nonce = [0u8; 24];
         env.entropy.fill(&mut nonce);

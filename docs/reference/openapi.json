@@ -5469,6 +5469,17 @@
             ],
             "description": "A turn that the last retention pass kept log segments for, which it\nwould have deleted otherwise. Omitted when no turn kept any."
           },
+          "ship": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShipView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How far the bucket is behind this node. Omitted when the node does not\nship."
+          },
           "status": {
             "description": "`ok` while the node runs (a stopped node answers an error).",
             "type": "string"
@@ -8429,6 +8440,28 @@
           "authenticated",
           "oidc_enabled",
           "scopes"
+        ],
+        "type": "object"
+      },
+      "ShipView": {
+        "description": "How far the bucket of a node that ships is behind it.",
+        "properties": {
+          "behind_ms": {
+            "description": "Milliseconds since the start of the last round that left nothing to\nship: what the node held then is in the bucket. Since the daemon\nstarted, before the first such round.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "through_lsn": {
+            "description": "The bucket has every closed log segment through this LSN; retention\nkeeps the later ones.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "behind_ms",
+          "through_lsn"
         ],
         "type": "object"
       },

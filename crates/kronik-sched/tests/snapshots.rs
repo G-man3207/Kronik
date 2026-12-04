@@ -689,6 +689,60 @@ fn the_audit_hold_gives_way_without_a_disk_reserve() {
     assert_eq!(p.node.disk_free(), None);
 }
 
+/// The shipper's hold (ADR 0084, amended): retention keeps every segment the
+/// bucket lacks, whatever the audit export has delivered, until free disk is
+/// below `[ship] hold_release`. The two holds give way on their own.
+#[test]
+fn the_ship_hold_keeps_segments_until_disk_runs_low() {
+    let dir = tempdir();
+    let p = held(dir.path(), 1);
+    let storage = p.node.storage_config().unwrap().clone();
+    let now = p.node.env().clock.wall_ms();
+    let ship = p.node.ship_hold();
+    ship.configure(0, Duration::ZERO);
+    ship.set(1, now);
+    // The export has delivered everything, and would give way besides.
+    let audit = p.node.retention_hold();
+    audit.configure(u64::MAX, Duration::ZERO);
+    audit.set(p.node.applied_lsn(), now);
+    assert_eq!(p.node.compact(&storage).unwrap(), 1);
+    // The other way around: the bucket has everything, the export has not.
+    audit.configure(0, Duration::ZERO);
+    audit.set(1, now);
+    ship.configure(u64::MAX, Duration::ZERO);
+    ship.set(p.node.applied_lsn(), now);
+    assert_eq!(p.node.compact(&storage).unwrap(), 1);
+    // Both hold, and only the shipper's gives way.
+    ship.set(1, now);
+    assert_eq!(p.node.compact(&storage).unwrap(), 1);
+    // More than any disk has free: released.
+    audit.set(p.node.applied_lsn(), now);
+    let first = p.node.compact(&storage).unwrap();
+    assert!(first > 2, "{first}");
+    assert_eq!(p.node.disk_below_reserve(), None);
+    p.send("counter/k0", "increment", "");
+}
+
+/// A segment goes as soon as the bucket has it: the floor moves with what is
+/// durable there, also while the shipper is behind, which its age shows.
+#[test]
+fn the_ship_hold_moves_with_the_bucket() {
+    let dir = tempdir();
+    let p = held(dir.path(), 0);
+    let storage = p.node.storage_config().unwrap().clone();
+    let now = p.node.env().clock.wall_ms();
+    let ship = p.node.ship_hold();
+    assert_eq!((ship.floor(), ship.age_ms(now)), (None, None));
+    ship.set(0, now);
+    assert_eq!(p.node.compact(&storage).unwrap(), 1);
+    let starts = kronik_log::segment_starts(&dir.path().join("branches/main/log")).unwrap();
+    ship.advance(starts[2] - 1);
+    assert_eq!(ship.age_ms(now + 5_000), Some(5_000));
+    assert_eq!(p.node.compact(&storage).unwrap(), starts[2]);
+    ship.set(starts[2] - 1, now + 5_000);
+    assert_eq!(ship.age_ms(now + 5_000), Some(0));
+}
+
 /// The real file system, with the free space the test sets.
 struct TestDisk {
     inner: Arc<dyn kronik_core::env::Fs>,
@@ -763,6 +817,36 @@ fn the_audit_hold_gives_way_between_snapshot_passes() {
     }
     let ran = p.node.db_compactions() - before;
     assert!(ran <= 1, "the index rows were compacted {ran} times");
+}
+
+/// The same for the shipper's hold, also when the audit export's holds
+/// nothing: a node whose bucket is out of reach does not reach the disk
+/// reserve before the next snapshot pass.
+#[test]
+fn the_ship_hold_gives_way_between_snapshot_passes() {
+    const RESERVE: u64 = 1 << 20;
+    let dir = tempdir();
+    let free = Arc::new(AtomicU64::new(1 << 40));
+    let p = held_on(dir.path(), RESERVE, Some(free.clone()));
+    let hold = p.node.ship_hold();
+    hold.configure(2 * RESERVE, Duration::ZERO);
+    hold.set(0, p.node.env().clock.wall_ms());
+    p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
+    let storage = p.node.storage_config().unwrap().clone();
+    assert_eq!(p.node.log_first(&storage).unwrap(), 1, "held");
+    assert!(!p.rt.block_on(p.node.retain_if_released(2 * RESERVE)));
+    free.store(RESERVE + RESERVE / 2, Ordering::SeqCst);
+    let mut first = 1;
+    for _ in 0..100 {
+        first = p.node.log_first(&storage).unwrap();
+        if first > 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(first > 2, "the hold never gave way: log_first {first}");
+    assert_eq!(p.node.disk_below_reserve(), None);
+    p.send("counter/k0", "increment", "");
 }
 
 /// Issue #162: the hourly pass (`compact`, which retention calls) does not

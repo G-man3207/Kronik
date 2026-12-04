@@ -177,6 +177,11 @@ pub const METRICS: &[Def] = &[
         kind: Type::Gauge,
     },
     Def {
+        name: "kronik_ship_behind_seconds",
+        help: "Time since the start of the last shipping round that left nothing to ship, or since the daemon started (with [ship] enabled).",
+        kind: Type::Gauge,
+    },
+    Def {
         name: "kronik_blob_leases",
         help: "Leases on blobs held in this daemon's memory (turns, uploads, streams, downloads, replays), as of the collector's last pass.",
         kind: Type::Gauge,

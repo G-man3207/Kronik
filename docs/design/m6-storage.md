@@ -186,6 +186,14 @@ before anything moves into place.
   segments and snapshots are deleted with the local ones by retention
   (§5; a snapshot's manifest goes first, so a half-deleted snapshot is
   never complete).
+- **The hold (ADR 0084, amended 2026-12-04).** Retention keeps a closed
+  segment until the bucket has it: the shipper sets the node's `ship_hold`
+  from `ship.json` before its first round, moves it after every round to what
+  is durable (also when the round failed), and refreshes its age when a round
+  left nothing to ship. It gives way below `[ship] hold_release` free
+  disk (default 2 × `[log] disk_reserve`). The age is
+  `kronik_ship_behind_seconds`, `ship.behind_ms` of `/v1/health` and the
+  `ship_lag` check of `kronik doctor`.
 - The master key is never shipped. `secrets.db` travels inside snapshots,
   encrypted under it, with the scrub-only copies of recorded external
   secret versions (ADR 0142); the operator restores the key from their own

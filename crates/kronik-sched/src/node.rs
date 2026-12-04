@@ -528,6 +528,8 @@ pub struct Node {
     pub probe: Probe,
     /// The audit export's floor under retention (ADR 0084).
     retention_hold: crate::snapshots::RetentionHold,
+    /// The shipper's floor under retention (ADR 0084).
+    ship_hold: Arc<crate::snapshots::RetentionHold>,
     /// What the last retention pass kept for an open turn.
     pub(crate) retention_pin: Mutex<crate::snapshots::PinState>,
     /// The live WebSocket and SSE connections of this node (M24).
@@ -1014,6 +1016,7 @@ impl Node {
             rebase: rebase.clone(),
             probe: Probe::default(),
             retention_hold: Default::default(),
+            ship_hold: Default::default(),
             retention_pin: Default::default(),
             db_compactions: Default::default(),
             hub: crate::connections::Hub::new(env.clone(), config.connections.clone()),
@@ -4256,6 +4259,13 @@ impl Node {
         &self.retention_hold
     }
 
+    /// The shipper's floor under retention (#1118), which its loop sets: the
+    /// bucket has every closed segment through it. Its age is the time since
+    /// the last round that left nothing to ship. Held while the node ships.
+    pub fn ship_hold(&self) -> &Arc<crate::snapshots::RetentionHold> {
+        &self.ship_hold
+    }
+
     /// The free bytes of the log's file system (read every second), when
     /// `[log] disk_reserve` is set and a reading succeeded (`u64::MAX`
     /// stands for no reading yet).
@@ -4264,8 +4274,8 @@ impl Node {
             .filter(|_| self.cfg.disk_reserve > 0)
     }
 
-    /// The last reading of free disk, with or without a reserve: the audit
-    /// hold's `hold_release` needs it either way.
+    /// The last reading of free disk, with or without a reserve: the
+    /// `hold_release` of the audit and the ship hold needs it either way.
     pub(crate) fn measured_disk_free(&self) -> Option<u64> {
         let free = self.disk_free.load(Ordering::Relaxed);
         (free != u64::MAX).then_some(free)
@@ -4699,7 +4709,8 @@ fn turn_limits(l: &KindLimits) -> TurnLimits {
 
 /// Reads the free space of the log's file system every second into
 /// `Node::disk_free`, and says when it crosses `[log] disk_reserve`. While
-/// the audit hold has given way, it runs retention, at most once a minute.
+/// the audit or the ship hold has given way, it runs retention, at most once
+/// a minute.
 async fn disk_space_loop(node: Weak<Node>, dir: std::path::PathBuf) {
     const RETAIN_EVERY: Duration = Duration::from_secs(60);
     let mut low = false;

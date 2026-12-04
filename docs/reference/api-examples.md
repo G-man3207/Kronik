@@ -27,7 +27,9 @@ not proof that a proposed component or a lost cluster member is safe. When the
 last retention pass kept log segments past `[retention] history` for an open
 turn, `retention_pin` names the turn (its execution id, and its actor and the
 LSN of its begin, or the snapshot that holds it open) and the segments and
-bytes kept; `kronik doctor` warns about it in its `retention` check.
+bytes kept; `kronik doctor` warns about it in its `retention` check. On a node
+that ships, `ship` has how long the bucket has been behind and the LSN through
+which it has the closed segments; `kronik doctor` warns in `ship_lag`.
 
 ```http
 GET /v1/health HTTP/1.1
