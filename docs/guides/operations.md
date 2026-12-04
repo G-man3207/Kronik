@@ -593,6 +593,14 @@ limit to the hard one first; the shipped unit sets `LimitNOFILE=65536`. A
 deployment with more SQL actors than the cap holds needs a higher limit, not
 a larger page cache.
 
+On disk, the WAL of an active actor grows to about 4 MiB and keeps that size.
+After each `[retention] snapshot_interval` the daemon moves the WAL of every
+actor that did not change in that interval into the database file and empties
+it, and logs `emptied the WAL of idle actor databases` with their number and
+the bytes. An actor therefore takes the size of its data one to two intervals
+after its last change; a deployment whose actors all stay active needs 4 MiB
+more per actor.
+
 ### [blobs]
 
 The blob store, `<data_dir>/blobs`, is always on; see [blobs](#blobs).

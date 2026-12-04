@@ -55,6 +55,10 @@
   is derived (I4) and must stay consistent, but not durable, after power loss:
   `_kronik_meta.applied_lsn` sits in the same transaction as the changes, and
   recovery re-applies the log from there (§7).
+- Closing a connection does not checkpoint; a database that no record changed
+  for a `[retention] snapshot_interval` is checkpointed with
+  `wal_checkpoint(TRUNCATE)`, outside the apply lock (§7; amendment
+  2026-12-03).
 
 ## Context
 
@@ -561,3 +565,35 @@ sorts first, and the delete fails the other way. The record is already
 durable, so every restart dies on it. Apply now combines those changesets
 and applies that once, on the live path and on a rebuild
 ([ADR 0160](0160-cross-subject-foreign-key-apply.md)). The log is unchanged.
+
+## Amendment (2026-12-03): idle actors give their WAL back
+
+The periodic checkpoint that §7 names did not exist (#1117).
+Only the retention pass emptied a WAL, of the databases that had not changed
+for longer than `history` (7 days;
+[m6-storage](../design/m6-storage.md) §5). Now the snapshot task of a node
+runs `wal_checkpoint(TRUNCATE)` after each `snapshot_interval` (60 minutes) on
+every actor database whose applied LSN is at or below what was applied an
+interval before. So an actor gives its WAL back one to two intervals after its
+last change.
+
+- The pass takes no apply lock and holds one database at a time. A turn of
+  that actor, and the applier if it has a record for it, waits for one
+  checkpoint, as in the retention pass.
+- A database that a turn has open is left for a later pass, and an error is
+  logged and leaves that database as it was: its WAL is part of it.
+- A pass is skipped when nothing was applied since the one before it, so an
+  idle node does not open its databases every interval. An eviction still does
+  not checkpoint (§7).
+- The first turn after the pass begins a new WAL, and SQLite syncs its header:
+  under `synchronous=NORMAL` the applier waits for that once per actor and
+  pass. A burst over 10,000 such actors had 16 to 41 percent fewer turns per
+  second than one over actors that kept their WAL
+  ([docs/perf.md](../perf.md#the-footprint-of-idle-sql-actors)). An actor that
+  has not changed for an interval pays it at most once for that interval.
+
+§7's 68 KiB is an actor of a few small turns. An actor that stays active keeps
+more: its WAL is checkpointed by size, at 1,000 pages, and keeps that size, so
+from a few hundred turns on it is 4 MiB until the actor is idle.
+[docs/perf.md](../perf.md#the-footprint-of-idle-sql-actors) has the figures at
+10,000 actors. The two files per actor stay.

@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Idle SQL actors give their WAL back (#1117, ADR 0005).** After each
+  `[retention] snapshot_interval` the daemon empties the WAL of every actor
+  database that did not change in that interval; it kept up to 4 MiB per actor
+  until retention passed its last change.
 - **The integrity hash is exact beside a checkpoint (#1117, ADR 0153).** `GET
   /v1/integrity` could answer with the hash of an older state when a
   checkpoint fell between its copies of a database and its WAL.

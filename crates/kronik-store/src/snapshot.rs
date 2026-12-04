@@ -345,6 +345,15 @@ impl SqlActor {
             .map_err(sqlite)?;
         Ok(busy == 0)
     }
+
+    /// The size of the database's WAL file; 0 without one (in memory).
+    pub(crate) fn wal_bytes(&self) -> u64 {
+        self.conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::metadata(with_suffix(Path::new(p), "-wal")).ok())
+            .map_or(0, |m| m.len())
+    }
 }
 
 /// Retries when the applied LSN moves between per-database copies.
@@ -1901,6 +1910,68 @@ mod tests {
         let out = store.raise_idle_sql(50, 64).unwrap();
         assert_eq!(out.blocked, ["a/idle"], "{out:?}");
         assert!(!file.exists(), "stamping must not invent an empty database");
+    }
+
+    /// ADR 0005 §7: the WAL of a database that has not changed since `floor`
+    /// goes, into the file; the others keep theirs, and nothing else moves.
+    #[test]
+    fn the_wal_of_an_idle_actor_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for one: the idle actor's connection was closed long ago.
+        let store = crate::file_store(dir.path(), 1);
+        let create = "CREATE TABLE notes (body TEXT)";
+        store.apply(&[crate::sql_turn(1, "idle", create)]).unwrap();
+        store.apply(&[crate::sql_turn(2, "busy", create)]).unwrap();
+        let file = |key: &str| actor_file(&dir.path().join("sql"), &format!("notes/{key}"));
+        let wal = |key: &str| {
+            let wal = with_suffix(&file(key), "-wal");
+            std::fs::metadata(wal).unwrap().len()
+        };
+        let (idle, busy) = (wal("idle"), wal("busy"));
+        assert!(idle > 0 && busy > 0);
+        let hash = store.state_hash().unwrap();
+        let locks = crate::apply_lock_acquires();
+        assert_eq!(store.checkpoint_idle("notes/idle", 1).unwrap(), idle);
+        assert_eq!(store.checkpoint_idle("notes/busy", 1).unwrap(), 0);
+        assert_eq!(crate::apply_lock_acquires(), locks);
+        assert_eq!((wal("idle"), wal("busy")), (0, busy));
+        // What was in the WAL is in the file: a copy of the file alone has it.
+        let copy = dir.path().join("only-the-file.db");
+        std::fs::copy(file("idle"), &copy).unwrap();
+        assert_eq!(marker_of(&copy), 1);
+        assert_eq!(store.state_hash().unwrap(), hash);
+        assert_eq!(store.replay_from().unwrap(), 1);
+        // Nothing to do a second time, and the next change goes on from there.
+        assert_eq!(store.checkpoint_idle("notes/idle", 2).unwrap(), 0);
+        store
+            .apply(&[crate::sql_turn(3, "idle", "CREATE TABLE more (body TEXT)")])
+            .unwrap();
+        assert!(wal("idle") > 0);
+    }
+
+    /// A turn that is open on the database keeps its WAL, and the turn's
+    /// savepoint; a missing database is not created.
+    #[test]
+    fn an_open_turn_keeps_its_wal_and_a_missing_database_stays_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 8);
+        store
+            .apply(&[crate::sql_turn(1, "a", "CREATE TABLE notes (body TEXT)")])
+            .unwrap();
+        {
+            let db = store.sql.get("notes/a").unwrap();
+            db.lock().unwrap().begin_turn(&opts()).unwrap();
+            db.lock()
+                .unwrap()
+                .execute("CREATE TABLE more (body TEXT)", &[])
+                .unwrap();
+            assert_eq!(store.checkpoint_idle("notes/a", 1).unwrap(), 0);
+            let turn = db.lock().unwrap().end_turn(true).unwrap();
+            assert_eq!(turn.ddl, ["CREATE TABLE more (body TEXT)"]);
+        }
+        assert!(store.checkpoint_idle("notes/a", 1).unwrap() > 0);
+        assert_eq!(store.checkpoint_idle("notes/none", 1).unwrap(), 0);
+        assert!(!actor_file(&dir.path().join("sql"), "notes/none").exists());
     }
 
     /// Checkpoints run outside the apply lock, so the apply epoch does not

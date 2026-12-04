@@ -682,6 +682,24 @@ impl Store {
         Ok(out)
     }
 
+    /// Moves the WAL of an actor database that has not changed since `floor`
+    /// into the database file and empties it (ADR 0005 §7). Returns the bytes
+    /// that the WAL had: 0 when there was nothing to do, or a turn is open on
+    /// the database. Takes no apply lock: a checkpoint changes no state, only
+    /// where it is.
+    pub fn checkpoint_idle(&self, name: &str, floor: Lsn) -> Result<u64, StoreError> {
+        if !self.sql.exists(name) {
+            return Ok(0);
+        }
+        let db = self.sql.get(name)?;
+        let db = lock(&db);
+        let bytes = db.wal_bytes();
+        if bytes == 0 || db.applied_lsn()? > floor || !db.checkpoint_durable()? {
+            return Ok(0);
+        }
+        Ok(bytes)
+    }
+
     fn apply_sql(&self, lsn: Lsn, t: &pb::TurnRecord) -> Result<(), StoreError> {
         let Some(name) = sql_name(t)? else {
             return Ok(());

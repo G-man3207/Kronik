@@ -1505,6 +1505,55 @@ rounds, committed turns/s (p50 / p99 in ms), no errors:
   allocator's size classes and are kept for reuse instead of returned, a few
   MiB.
 
+## The footprint of idle SQL actors
+
+[ADR 0005](adr/0005-sql-state.md) §7 keeps one database file and one WAL per
+SQL actor, and closing a connection does not checkpoint. Since #1117 the daemon
+empties the WAL of every actor that did not change in the last
+`[retention] snapshot_interval`.
+
+### Method
+
+The release build (glibc, of `main` at `b51d4a91` with the change) on two
+machines of the gate machine's type, a fresh data directory on their disk, and
+`tests/guests/notes.wasm` deployed. `tools/loadgen` creates notes
+(`--path '/notes/k{key}' --body '{"title":"a","body":"hello"}'`).
+
+- Footprint: `snapshot_interval = "90s"`; notes for 10,000 actors, then for 100
+  others, then nothing until the next pass but one. The sizes are the disk
+  blocks of the files under `branches/main/sql`. The row of one turn per actor
+  is a run of an earlier build of the change that stopped after 5,395 actors.
+- Latency: 200 requests/s (open loop) to 64 other actors in windows of 5 s,
+  while a pass empties the WALs of 10,000 idle ones.
+- First turn after a pass: `snapshot_interval = "100s"`; bursts of 2.5 s of 32
+  connections over 10,000 actors, before a pass and after one that emptied
+  every WAL.
+
+### Results (gate machine type, 4 CPUs, 2026-12-03)
+
+| | database files | WALs | per actor |
+| --- | ---: | ---: | ---: |
+| 5,395 actors, one turn each | 21 MiB | 316 MiB | 64 KiB |
+| 10,000 actors, 4 turns each | 39 MiB | 1,069 MiB | 113 KiB |
+| and 100 actors, 634 turns each | 45 MiB | 1,462 MiB | 153 KiB |
+| the same 10,100 actors, idle, after the pass | 202 MiB | 0 | 21 KiB |
+
+- The 100 busier actors held 3.9 MiB of WAL each: SQLite checkpoints a WAL at
+  1,000 pages and does not shorten it. Before #1117 that stayed until the
+  actor's last change was older than `[retention] history`.
+- The one pass that emptied all 10,100 WALs (1,429 MiB) took 7.3 s, 0.7 ms per
+  database, with integrity requests running beside it.
+- The state hash of `GET /v1/integrity` was the same before, during and after
+  the passes (4 requests), and after a `kill -9` and a start.
+- Latency: a pass over 10,000 databases took 5.7 s. The window wholly inside it
+  had a p99 of 9.7 ms, and the quiet windows 8.7 to 9.7 ms.
+- The first turn of an actor after a pass is dearer: SQLite syncs the header of
+  the WAL it begins, and the applier waits for that. A burst over actors that
+  all kept their WAL reached 3,437 and 3,459 turns/s (p99 18.9 ms), one burst
+  per machine; ten bursts over actors whose WALs were all empty reached 2,040
+  to 2,921 (p99 20.4 to 28.8 ms, and 100.7 ms in one). The turns after the
+  first do not pay it.
+
 ## Allocator and Wasm memory retention (issue #78)
 
 The static musl release build still uses zig's allocator (`SmpAllocator`). A
