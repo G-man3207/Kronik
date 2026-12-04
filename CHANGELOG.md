@@ -4,7 +4,16 @@ All notable changes to Kronik are recorded here. The project is pre-alpha; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
-## Unreleased
+## v0.6.5 — 2026-12-04
+
+The cluster (M16 of the build brief), not yet accepted, and the fixes,
+cleanup and speedups merged since v0.6.1. A release on the v0.6 line: the
+brief tags v0.7.0 when v0.7's milestones, M29 and M30, are closed. The log
+format stays v1, with the cluster's records
+(`proto/kronik/log/v1/cluster.proto`) and `SecretVersion.epoch` added, and
+the actor WIT stays `kronik:actor@0.1.1`. API `/v1` only gains: `POST
+/v1/secrets/{name}/restore`, `ship` in `GET /v1/health`, the error code
+`NOT_LEADER` and `base.shards` in `kronik.diff/v1`.
 
 - **No PKCS#11 helper outlives `kronik` (#1105, ADR 0093).** When `[keys]
   start_timeout` passed while `kronik-keyhelper` had not answered, as with a
@@ -356,8 +365,8 @@ until the v1.0 compatibility promise takes effect.
   leader fails, another member is elected, replays the log and re-runs the
   turns in progress; a leader that loses its leadership restarts as a
   follower (ADR 0169). A single node becomes the first member with its
-  history as it is. New error code `NOT_LEADER` (503). Blobs and snapshot
-  install are not built yet (docs/design/m16-cluster.md §9).
+  history as it is. New error code `NOT_LEADER` (503). Blobs (#1073) and
+  snapshot install (#1072) came later, in the entries above.
 - **Admin UI:** a proposal's diff groups its responses, effects and state
   changes by what changed: one row per group with its count and first
   turns, and each item's full card behind a disclosure. A proposal of the
@@ -376,6 +385,14 @@ until the v1.0 compatibility promise takes effect.
   erasure, not after it. The reads that remove secret values answer 503
   `SECRET_UNAVAILABLE` until then, usually a few milliseconds. Before, that
   could last until the snapshot ended, which grows with the state (#1061).
+
+The engine is now `kronik-0.6.5+wasmtime-50.0.3` (was
+`kronik-0.6.1+wasmtime-50.0.3`). Data written by any earlier release needs a
+passing `kronik upgrade check` with this binary before the first start;
+without one the start stops with `ENGINE_VERSION_MISMATCH`, and a passing
+start appends one `engine.upgrade` record. Going back to v0.6.1 needs
+v0.6.1's own check. A cluster's members cannot go back: v0.6.1 has no
+cluster.
 
 ## v0.6.1 — 2026-11-30
 
