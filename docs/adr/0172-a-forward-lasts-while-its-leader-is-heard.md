@@ -2,7 +2,8 @@
 
 - **Status:** Accepted (decided under the maintainers' delegation of the
   cluster track, 2026-12-01)
-- **Date:** 2026-12-01
+- **Date:** 2026-12-01, amended 2026-12-04 (a follower's fetch runs beside
+  its group)
 
 ## Context
 
@@ -79,4 +80,16 @@ point, and the client's retry with the same key is safe. A leader that is
 heard from but slow is still waited for: its gateway's own timeout bounds
 that. A follower's fetch of a deployment's code, keystore or secrets from
 the leader before it writes an append still uses the transport's timeouts
-and holds its group's driver meanwhile; it is rare and tracked in #1079.
+and holds its group's driver meanwhile; it is rare and tracked in #1079
+(closed by ADR 0174: amendment 2026-12-04).
+
+## Amendment (2026-12-04): a follower's fetch is bounded like a forward
+
+The last sentence of the consequences no longer holds.
+[ADR 0174](0174-a-follower-fetches-beside-its-group.md) closed #1079: a
+follower's fetch of what an append's entries need (ADR 0170, ADR 0175)
+runs on a task of its own, beside its group's driver, which goes on
+ticking and answering heartbeats meanwhile. The fetch lasts while its
+sender is the leader that the replica hears from in the append's term
+(`live_leader`, point 1 of this ADR), as a forward does, and is dropped
+with its append once that leader is no longer heard from.

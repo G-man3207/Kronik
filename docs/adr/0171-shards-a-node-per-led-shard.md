@@ -2,7 +2,8 @@
 
 - **Status:** Accepted (decided under the maintainers' delegation of the
   cluster track, 2026-11-30)
-- **Date:** 2026-11-30
+- **Date:** 2026-11-30, amended 2026-12-04 (what is still refused; snapshot
+  install)
 
 ## Context
 
@@ -83,6 +84,9 @@ must hold per shard and across them.
     [ADR 0180](0180-connections-and-foreign-calls-in-a-cluster.md) (#1075).
     Privacy mode and erasure work since
     [ADR 0181](0181-privacy-mode-and-erasure-in-a-cluster.md) (#1070).
+    Shards above 0 have blob stores since
+    [ADR 0175](0175-blobs-and-tokens-reach-a-majority.md) (#1073). Only the
+    state rebase is still refused (amendment 2026-12-04).
 
 ## Alternatives
 
@@ -112,7 +116,26 @@ must hold per shard and across them.
 - A shard's leadership change costs a node start: the replay from its last
   applied LSN.
 - Every member holds every shard's data. Snapshot install and placement on
-  fewer members come with M18's work on catch-up.
+  fewer members come with M18's work on catch-up (the install exists since
+  ADR 0179; the placement is M17's: amendment 2026-12-04).
 - Lists in the API (actors, dead letters, events) show shard 0's, and
   `kronik propose` replays shard 0's history only. The lists ask every
   shard since ADR 0176 (#1074).
+
+## Amendment (2026-12-04): what a cluster of several shards still refuses
+
+Of what point 10 lists, a cluster of several shards refuses only the state
+rebase: `kronik rollback --by-replay` answers `NOT_IMPLEMENTED`, because
+`Node::sharded_refusal` refuses its `StateRebase` (#1071). The rest works,
+each since the ADR that point 10 names: secrets (ADR 0178), privacy mode
+and erasure (ADR 0181), snapshots and retention on every shard (ADR 0179),
+connections and foreign calls (ADR 0180), and blobs on every shard
+([ADR 0175](0175-blobs-and-tokens-reach-a-majority.md)). Foreign actors
+still run only on the member that leads shard 0, and the other shards'
+actors call them there (ADR 0180).
+
+Snapshot install did not wait for M18: a follower fetches its leader's
+snapshots and installs one when the leader's log starts after what it
+needs ([ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md),
+#1072). Placement on fewer members is M17's (the design's §9); every member
+still holds every shard's data.
