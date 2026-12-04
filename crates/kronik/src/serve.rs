@@ -185,6 +185,7 @@ impl ServeArgs {
         // The overrides are checked as the file's values are.
         config.otel.check().map_err(anyhow::Error::msg)?;
         config.check_audit_hold().map_err(anyhow::Error::msg)?;
+        config.check_ship_hold().map_err(anyhow::Error::msg)?;
         Ok(config)
     }
 }
@@ -685,6 +686,11 @@ fn start_shipping(
             .context("[ship] enabled needs url = \"s3://bucket/prefix\"")?;
         let remote = kronik_ship::Remote::open(url, config.ship.endpoint.as_deref())?;
         tracing::info!(url, "shipping to object storage");
+        node.ship_hold().configure(
+            config.ship.hold_release_bytes(config.log.disk_reserve.0),
+            Duration::ZERO,
+        );
+        kronik_ship::hold_log(node, data_dir, "main");
         drop(
             env.spawn(
                 "ship",
@@ -701,6 +707,7 @@ fn start_shipping(
                         .keystore()
                         .cloned()
                         .context("the node has no keystore")?,
+                    node.ship_hold().clone(),
                 ),
             ),
         );

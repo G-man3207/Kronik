@@ -618,6 +618,7 @@ The blob store, `<data_dir>/blobs`, is always on; see [blobs](#blobs).
 | `enabled` | `false` | Ship the log, snapshots and code to object storage; see [shipping](#shipping-to-object-storage) |
 | `url` | none | `"s3://bucket/prefix"`, or `"file:///dir"` for a directory on this machine (a demo, not a backup); `enabled = true` requires it |
 | `endpoint` | none | An S3-compatible server instead of AWS, such as `"http://127.0.0.1:9000"` for one on this machine |
+| `hold_release` | `"2x"` | Below this much free disk retention deletes segments that the bucket lacks: a multiple of `[log] disk_reserve` (of its default, 512 MiB, when it is `"0B"`), or a size. With `enabled = true` it must be above `disk_reserve`. See [a bucket out of reach](#a-bucket-out-of-reach) |
 
 ### [keys]
 
@@ -2244,6 +2245,21 @@ does.
   [the master key](#the-master-key)). Forks and proposals, with their
   diffs (`<data_dir>/branches/<name>/`), stay in the old data directory.
 - `kronik doctor`'s `ship` check tells whether the endpoint is reachable.
+
+### A bucket out of reach
+
+A round that fails is tried again 10 seconds later, and turns never wait for
+it. Retention keeps a log segment until the bucket has it, also past
+`[retention] history`: when the bucket is back it gets every record, the
+oldest first, and its log has no hole. The blobs that the kept records
+reference stay too. `<data_dir>/ship.json` remembers what the bucket has
+across restarts.
+
+The log grows meanwhile. Below `[ship] hold_release` free disk the hold gives
+way, before `[log] disk_reserve` refuses work: retention deletes as without
+shipping, and the daemon logs `retention released the ship hold` for each
+segment that the bucket does not have. What the node still has is shipped when
+the bucket is back.
 
 Restoring onto a new machine (the daemon must not be running on the
 directory):

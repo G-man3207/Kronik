@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Retention waits for the bucket (#1118, ADR 0084).** With `[ship] enabled`
+  retention keeps a log segment until the bucket has it, also past
+  `[retention] history`: a node whose bucket was out of reach for longer
+  deleted segments that were never shipped. The log grows meanwhile, until
+  free disk falls below the new `[ship] hold_release` (default twice
+  `[log] disk_reserve`); then retention deletes as before and logs each
+  segment that the bucket lacks.
 - **The OTLP export reaches a Collector (#1111, ADR 0081).** The nightly
   workflow sends the traces, the metrics and the audit lines of a real daemon
   to an OpenTelemetry Collector and checks that all arrived and none was

@@ -222,8 +222,8 @@ impl Blobs {
     }
 }
 
-/// `[blobs] disk_reserve` and `[audit] hold_release`: a multiple of
-/// `[log] disk_reserve` (`"2x"`) or a size (`"2GiB"`).
+/// `[blobs] disk_reserve` and the `hold_release` of `[audit]` and `[ship]`: a
+/// multiple of `[log] disk_reserve` (`"2x"`) or a size (`"2GiB"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskThreshold {
     Times(u64),
@@ -450,12 +450,38 @@ impl Default for Sql {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Ship {
     pub enabled: bool,
     pub url: Option<String>,
     pub endpoint: Option<String>,
+    /// Retention ignores the ship hold below this much free disk: `"2x"` (of
+    /// `[log] disk_reserve`) or a size.
+    pub hold_release: DiskThreshold,
+}
+
+impl Default for Ship {
+    fn default() -> Self {
+        Ship {
+            enabled: false,
+            url: None,
+            endpoint: None,
+            hold_release: DiskThreshold::Times(2),
+        }
+    }
+}
+
+impl Ship {
+    /// `hold_release` in bytes. A multiple counts the default reserve when
+    /// the reserve is off ("0B"): the hold must give way there too, and a
+    /// configuration from before the hold must still start.
+    pub fn hold_release_bytes(&self, disk_reserve: u64) -> u64 {
+        self.hold_release.bytes(match disk_reserve {
+            0 => Log::default().disk_reserve.0,
+            set => set,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1282,6 +1308,7 @@ impl Config {
             return Err("[audit] batch_records must be at least 1".into());
         }
         self.check_audit_hold()?;
+        self.check_ship_hold()?;
         self.otel.check()?;
         self.api_listen()?;
         Ok(())
@@ -1300,6 +1327,21 @@ impl Config {
                 "[audit] hold_release ({release} bytes) must be above [log] disk_reserve \
                  ({reserve} bytes), or max_hold set: otherwise a sink that stays down holds \
                  the log until the disk reserve refuses work"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The shipper's hold must be able to give way, as an audit sink's
+    /// ([`Config::check_audit_hold`]).
+    pub fn check_ship_hold(&self) -> Result<(), String> {
+        let reserve = self.log.disk_reserve.0;
+        let release = self.ship.hold_release_bytes(reserve);
+        if self.ship.enabled && release <= reserve {
+            return Err(format!(
+                "[ship] hold_release ({release} bytes) must be above [log] disk_reserve \
+                 ({reserve} bytes): otherwise a bucket that stays out of reach holds the log \
+                 until the disk reserve refuses work"
             ));
         }
         Ok(())
@@ -2028,6 +2070,66 @@ gc_interval = "1h"
             ..Overrides::default()
         });
         assert!(c.check_audit_hold().unwrap_err().contains("hold_release"));
+    }
+
+    /// The shipper's hold on retention must be able to give way whatever the
+    /// reserve is, and a configuration without `hold_release` is never
+    /// refused for it.
+    #[test]
+    fn a_ship_hold_that_can_never_give_way_is_refused() {
+        let ship = "[ship]\nenabled = true\nurl = \"s3://b/kronik\"\n";
+        let release = |text: &str, reserve: u64| {
+            let c = parse(text).unwrap();
+            assert!(c.check_ship_hold().is_ok(), "{text}");
+            c.ship.hold_release_bytes(reserve)
+        };
+        // The default is twice the reserve; with the reserve off, twice the
+        // default reserve.
+        assert_eq!(release(ship, 1 << 30), 2 << 30);
+        assert_eq!(release(ship, 0), 1 << 30);
+        assert_eq!(
+            release(&format!("{ship}hold_release = \"3GiB\"\n"), 0),
+            3 << 30
+        );
+        for (extra, ok) in [
+            ("[log]\ndisk_reserve = \"0B\"\n", true),
+            ("hold_release = \"3x\"\n", true),
+            ("hold_release = \"1GiB\"\n", true),
+            (
+                "hold_release = \"1x\"\n[log]\ndisk_reserve = \"0B\"\n",
+                true,
+            ),
+            ("hold_release = \"1x\"\n", false),
+            ("hold_release = \"0x\"\n", false),
+            ("hold_release = \"512MiB\"\n", false),
+            (
+                "hold_release = \"0B\"\n[log]\ndisk_reserve = \"0B\"\n",
+                false,
+            ),
+        ] {
+            let r = parse(&format!("{ship}{extra}"));
+            match ok {
+                true => assert!(r.is_ok(), "{extra}: {r:?}"),
+                false => {
+                    let e = r.unwrap_err();
+                    assert!(e.message.contains("[ship] hold_release"), "{extra}: {e}");
+                }
+            }
+        }
+        // A node that does not ship holds nothing.
+        parse("[ship]\nhold_release = \"1x\"\n").unwrap();
+        // The flag can raise the reserve above the size.
+        let c = parse(&format!("{ship}hold_release = \"1GiB\"\n"))
+            .unwrap()
+            .with(Overrides {
+                disk_reserve: Some(Size(2 << 30)),
+                ..Overrides::default()
+            });
+        assert!(
+            c.check_ship_hold()
+                .unwrap_err()
+                .contains("[ship] hold_release")
+        );
     }
 
     #[test]

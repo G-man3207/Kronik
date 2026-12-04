@@ -7,7 +7,7 @@
 mod common;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Proc, destination, restore_main, rt, s3_url, start, tempdir};
 use kronik_core::env::Env;
@@ -751,4 +751,165 @@ fn a_round_stopped_after_a_snapshot_manifest_delete_does_not_wedge_the_next() {
     // Nothing is left to do.
     let again = p.ship(&remote, src.path());
     assert_eq!((again.objects, again.deleted), (0, 0), "{again:?}");
+}
+
+// -------------------------------------------------------------------------
+// The retention hold (ADR 0084, amended): retention keeps what the bucket
+// lacks.
+
+/// Starts the shipper as `kronik serve` does, a round every 20 ms.
+fn start_shipper(p: &Proc, remote: &Remote, src: &Path) -> tokio::task::JoinHandle<()> {
+    kronik_ship::hold_log(&p.node, src, "main");
+    p.rt.spawn(kronik_ship::ship_loop(
+        Env::real(p.rt.handle().clone()),
+        remote.clone(),
+        src.to_path_buf(),
+        "main".into(),
+        Duration::from_millis(20),
+        p.node.key_source().unwrap().clone(),
+        p.node.sealer().keystore().unwrap().clone(),
+        p.node.ship_hold().clone(),
+    ))
+}
+
+/// Waits until `done`, for at most 20 s.
+fn wait(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A node with no history window and a log of closed segments that a
+/// snapshot covers, and the first LSNs of its segments.
+fn node_to_ship(src: &Path) -> (Proc, Vec<u64>) {
+    let p = start(src, Some(Duration::ZERO));
+    p.deploy("counter");
+    for i in 0..80 {
+        p.send(&format!("counter/k{}", i % 5), "increment", "");
+    }
+    p.snapshot();
+    let starts = kronik_log::segment_starts(&src.join("branches/main/log")).unwrap();
+    assert!(starts.len() > 4, "{starts:?}");
+    (p, starts)
+}
+
+fn log_first(p: &Proc) -> u64 {
+    p.node
+        .log_first(&p.node.storage_config().unwrap().clone())
+        .unwrap()
+}
+
+fn now_ms(p: &Proc) -> u64 {
+    p.node.env().clock.wall_ms()
+}
+
+/// The issue's case (#1118): a node whose bucket is out of reach for longer
+/// than `[retention] history` keeps its segments until the bucket has them.
+#[test]
+fn retention_keeps_segments_until_the_bucket_has_them() {
+    let src = tempdir("ship-hold-");
+    let bucket = tempdir("ship-hold-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    // Nothing can be written under `main/`.
+    std::fs::write(bucket.path().join("main"), b"").unwrap();
+    let (p, starts) = node_to_ship(src.path());
+    let shipper = start_shipper(&p, &remote, src.path());
+    p.age_and_compact();
+    p.snapshot();
+    p.age_and_compact();
+    assert_eq!(log_first(&p), 1, "retention deleted what the bucket lacks");
+    assert_eq!(p.node.ship_hold().floor(), Some(0));
+    let behind = p.node.ship_hold().age_ms(now_ms(&p)).unwrap();
+    wait("the hold to age", || {
+        p.node.ship_hold().age_ms(now_ms(&p)).unwrap() > behind + 100
+    });
+    let late = p.node.ship_hold().age_ms(now_ms(&p)).unwrap();
+
+    // The bucket is back: it gets every segment, the oldest ones too.
+    std::fs::remove_file(bucket.path().join("main")).unwrap();
+    wait("a complete round", || {
+        p.node.ship_hold().floor() >= starts.last().map(|s| s - 1)
+    });
+    let shipped = bucket_segments(bucket.path());
+    assert!(
+        starts.iter().all(|s| shipped.contains(s)),
+        "{starts:?} {shipped:?}"
+    );
+    // Without a whole round the age only grows.
+    wait("the hold to be refreshed", || {
+        p.node.ship_hold().age_ms(now_ms(&p)).unwrap() < late
+    });
+    // Now they may go.
+    p.age_and_compact();
+    assert!(log_first(&p) > 1);
+    shipper.abort();
+}
+
+/// The hold follows what is durable, not whole rounds: a round that stops
+/// after the segments (at a snapshot the bucket refuses) releases them. Its
+/// age goes on, because the bucket is behind.
+#[test]
+fn a_round_that_fails_after_the_segments_releases_them() {
+    let src = tempdir("ship-hold-part-");
+    let bucket = tempdir("ship-hold-part-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    std::fs::create_dir(bucket.path().join("main")).unwrap();
+    std::fs::write(bucket.path().join("main/snapshots"), b"").unwrap();
+    let (p, starts) = node_to_ship(src.path());
+    let shipper = start_shipper(&p, &remote, src.path());
+    let last = starts.last().map(|s| s - 1);
+    wait("the segments", || p.node.ship_hold().floor() >= last);
+    wait("the hold to age", || {
+        p.node.ship_hold().age_ms(now_ms(&p)).unwrap() > 200
+    });
+    assert!(ShipState::load(src.path()).unwrap().snapshots.is_empty());
+    p.age_and_compact();
+    assert!(log_first(&p) > 1);
+    shipper.abort();
+}
+
+/// The hold is there before the shipper's first round, from `ship.json`: a
+/// node that starts with its bucket out of reach keeps what it had not
+/// shipped, and one whose `ship.json` cannot be read keeps everything.
+#[test]
+fn the_hold_is_restored_from_the_shipping_state() {
+    let src = tempdir("ship-hold-restore-");
+    let bucket = tempdir("ship-hold-restore-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let (p, starts) = node_to_ship(src.path());
+    let hold = p.node.ship_hold();
+    assert_eq!(
+        hold.floor(),
+        None,
+        "a node that does not ship holds nothing"
+    );
+    kronik_ship::hold_log(&p.node, src.path(), "main");
+    assert_eq!(hold.floor(), Some(0));
+
+    p.ship(&remote, src.path());
+    kronik_ship::hold_log(&p.node, src.path(), "main");
+    let active = kronik_log::segment_starts(&src.path().join("branches/main/log"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(active >= *starts.last().unwrap());
+    assert_eq!(hold.floor(), Some(active - 1));
+
+    // A segment the bucket lacks holds itself and every later one.
+    let mut state = ShipState::load(src.path()).unwrap();
+    assert!(state.segments.remove(&starts[2]));
+    std::fs::write(
+        src.path().join("ship.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    kronik_ship::hold_log(&p.node, src.path(), "main");
+    assert_eq!(hold.floor(), Some(starts[2] - 1));
+
+    std::fs::write(src.path().join("ship.json"), b"{").unwrap();
+    kronik_ship::hold_log(&p.node, src.path(), "main");
+    assert_eq!(hold.floor(), Some(0));
+    assert!(hold.age_ms(now_ms(&p)).unwrap() < 10_000);
 }
