@@ -75,6 +75,16 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    let code = run();
+    // A PKCS#11 exchange that a deadline cancelled is still killing and
+    // reaping its helper: exiting first would leave the helper running.
+    if !kronik_core::env::real::settle_exchanges(std::time::Duration::from_secs(5)) {
+        tracing::warn!("a PKCS#11 helper was still being stopped when kronik exited");
+    }
+    code
+}
+
+fn run() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,

@@ -227,6 +227,21 @@ impl File for RealFile {
 
 pub struct RealProcs;
 
+/// Waits up to `limit` until every sensitive exchange's supervisor has
+/// killed and reaped its helper, also one whose caller was cancelled; false
+/// if one has not. Call it before the process exits.
+pub fn settle_exchanges(limit: Duration) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        exchange::settle(limit)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = limit;
+        true
+    }
+}
+
 struct RealProcess {
     id: Option<u32>,
     child: Arc<tokio::sync::Mutex<tokio::process::Child>>,

@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **No PKCS#11 helper outlives `kronik` (#1105, ADR 0093).** When `[keys]
+  start_timeout` passed while `kronik-keyhelper` had not answered, as with a
+  token that hangs, `kronik serve` or an offline command such as `restore`
+  could exit with `KEY_SOURCE_UNAVAILABLE` before the exchange had killed
+  the helper, which then ran on until its own 10 s alarm. `kronik` now
+  waits, for at most 5 s, until every helper it started is killed and
+  reaped before it exits.
 - **The cluster scripts run in the nightly workflow (#1108).** Its new
   `cluster` job runs the checks of the eight `scripts/cluster-*.py` (a
   partition, a slow call, failover, the lists, secrets, connections,

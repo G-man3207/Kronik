@@ -10,7 +10,8 @@ use std::os::fd::{AsRawFd, FromRawFd as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -22,6 +23,40 @@ const POLL_MS: i32 = 5;
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
     io::Error::new(kind, message)
+}
+
+/// Supervisors that still own a helper, also after their caller cancelled.
+static OWNERS: Mutex<usize> = Mutex::new(0);
+static SETTLED: Condvar = Condvar::new();
+
+/// Counts one supervisor from before its thread is spawned until the thread
+/// ends, after its helper is reaped.
+struct Owner;
+
+impl Owner {
+    fn new() -> Self {
+        *OWNERS.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Self
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        *OWNERS.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        SETTLED.notify_all();
+    }
+}
+
+/// Waits up to `limit` until no supervisor owns a helper; false if one still
+/// does. A process that exits sooner ends the supervisor of a cancelled
+/// exchange (a start whose deadline passed) before it has killed and reaped
+/// its helper, and leaves the helper running.
+pub(super) fn settle(limit: Duration) -> bool {
+    let owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_owners, waited) = SETTLED
+        .wait_timeout_while(owners, limit, |owners| *owners > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    !waited.timed_out()
 }
 
 // Never preserve path, executable, stderr or response bytes in an error.
@@ -48,9 +83,12 @@ pub(super) fn exchange(
         let (tx, rx) = oneshot::channel();
         // A dropped receiver is cancellation. This thread owns kill+wait even
         // after tokio has stopped polling tasks; kill_on_drop is not a reaper.
+        // A process about to exit waits for it with `settle`.
+        let counted = Owner::new();
         let owner = std::thread::Builder::new()
             .name("kronik-key-exchange".into())
             .spawn(move || {
+                let _counted = counted;
                 let result = run(request, deadline, &tx).map_err(private_error);
                 let _ = tx.send(result);
             })
@@ -359,7 +397,7 @@ fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{LIMIT, exchange, open_pin, prepare_child};
+    use super::{LIMIT, exchange, open_pin, prepare_child, settle};
     use crate::env::{ProcessRunner as _, ProcessSpec, SensitiveProcessRequest, Stdio as EnvStdio};
     use std::fs::File;
     use std::io;
@@ -528,6 +566,33 @@ mod tests {
         let child = pid(dir.path());
         drop(future);
         assert_reaped(child);
+    }
+
+    // `kronik` exits after a start whose deadline cancelled the exchange; the
+    // helper must be gone by then, not reaped later by whoever inherits it.
+    #[test]
+    fn settle_returns_after_a_cancelled_supervisor_has_reaped_its_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(
+            dir.path(),
+            "printf '%s' \"$$\" > \"$1\"; exec /bin/sleep 30",
+        );
+        let mut future = exchange(req);
+        let waker = Waker::from(Arc::new(WakeThread(std::thread::current())));
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let child = pid(dir.path());
+        drop(future);
+        // Other tests' exchanges may run meanwhile; each ends within seconds.
+        assert!(settle(Duration::from_secs(30)));
+        assert!(
+            !PathBuf::from(format!("/proc/{child}")).exists(),
+            "settle returned before the helper was reaped"
+        );
     }
 
     #[test]
