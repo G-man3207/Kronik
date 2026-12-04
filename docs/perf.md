@@ -1047,7 +1047,11 @@ acceptance scripts at the end of the list with the commands below. It does not r
   `scripts/e2e-pkcs11.py` as root: `keys enroll` refuses an extractable key,
   a start writes only the envelope, a secret survives a restart and a
   `keys rewrap`, the seed is found nowhere on disk or in the output, and a
-  wrong PIN fails the start closed (M23 B6, ADR 0093).
+  wrong PIN fails the start closed. The envelope is shipped and restored, a
+  `file` seed is migrated with `keys wrap`, and a wrong key version, AAD or
+  tag, a replaced module, token or key, a duplicate token or key and a
+  helper that hangs each fail the start closed, with nothing written and no
+  helper left (M23 B6, ADR 0093).
 - **KMS master key:** the `kms` job builds the static musl `kronik` with the
   release's pinned zig and runs `scripts/e2e-keys.py` as root against OpenBao,
   moto and the GCP and Azure emulators, pinned by digest: the master key is
