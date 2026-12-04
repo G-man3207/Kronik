@@ -74,6 +74,7 @@ The acceptance runs that the build brief's milestones name.
 | `e2e-webhook-relay.sh` | The webhook-relay example |
 | `e2e-acme-pebble.sh` | Gateway certificates from an ACME CA (Pebble) |
 | `e2e-keys.py`, `e2e-secrets.py`, `e2e-pkcs11.py` | M23: key and secret backends against emulators and SoftHSM2 |
+| `e2e-otelcol.py` | M28: traces, metrics and the audit export reach an OpenTelemetry Collector |
 | `e2e-events.py`, `events-receiver.py` | M30: operational events |
 | `e2e-fleet.py`, `fleet-controller.py` | M29: fleet enrollment |
 | `e2e-github-flow.py` | The GitHub Action's propose, verify and promote jobs |

@@ -986,6 +986,16 @@ OpenTelemetry-backend":**
 - **In the nightly workflow:** the `otel-jaeger` job runs
   `scripts/s3.sh scripts/jaeger.sh demo/vps-otel.sh` with the release build
   and `KRONIK_TEST_S3=require` on a hosted runner.
+- **In a Collector:** the same job runs `scripts/e2e-otelcol.py` against an
+  OpenTelemetry Collector (`opentelemetry-collector-contrib` 0.166.0, pinned
+  by digest). Traces and metrics go to its `otlp` receiver over HTTP. The audit
+  lines are JSON, not OTLP (ADR 0083), so they go to its `webhook_event`
+  receiver, as the webhook sink. The script reads back what the Collector
+  wrote: two calls through three actors, each one connected trace, and a failed
+  turn; every metric; and the audit lines, which must be those of `kronik audit
+  show` and complete by `kronik audit verify`. The Collector's `debug` exporter
+  and its own counters must show the same items and none refused, and the
+  daemon no failed delivery.
 - **In CI, without docker:** `crates/kronik/tests/otel.rs` starts an
   in-process OTLP receiver (a small hyper server that decodes
   `ExportTraceServiceRequest` with the vendored types). It makes the same
@@ -993,12 +1003,14 @@ OpenTelemetry-backend":**
   with a `traceparent` header keeps one trace and links it, and every
   child lies within its parent. The Jaeger run then
   proves that a real backend accepts and joins the spans.
-- **Independent decode** (the receiver test decodes with our own types): a
-  golden `ExportTraceServiceRequest` produced by a
-  reference implementation (the Collector's `telemetrygen`, captured once on
-  the test VPS) is checked in, and a CI test decodes it with the vendored
-  types. Until it is captured, a hand-encoded request built from the
-  spec's field numbers (not with prost) stands in.
+- **Independent decode** (the receiver test decodes with our own types): an
+  `ExportTraceServiceRequest` as the Collector encodes it is checked in
+  (`crates/kronik-otel/tests/golden/otelcol-traces.binpb`), and a CI test
+  decodes it with the vendored types and finds no field they lack. The
+  Collector was given the request as OTLP/JSON, by field names, and wrote it as
+  protobuf with its `file` exporter (`scripts/e2e-otelcol.py --capture`).
+  The plan was a sample of `telemetrygen`, whose spans are its own; this
+  request has the fields that Kronik sends.
 
 **"Den exporterade audit-loggen är fullständig jämfört med loggens poster,
 och ett test jämför dem":** `crates/kronik/tests/audit.rs` (§4.5), in the
@@ -1077,8 +1089,8 @@ Each runs the gates through the CI harness.
 Before B2, a spike in the CI harness:
 - check that the vendored protos compile with protox 0.10 and prost 0.14;
 - check that a recorded batch is accepted by Jaeger and by the OpenTelemetry
-  Collector `otlphttp` receiver. That needs the docker images, and network
-  once for the image pull.
+  Collector's OTLP/HTTP receiver. That needs the docker images, and network
+  once for the image pull. Both are checked: §8, and ADR 0081's amendment.
 
 ## 12. Open questions
 

@@ -1458,85 +1458,14 @@ fn golden_export_request() {
 
 // ---- the wire format, independently of prost-build ----
 
-fn varint(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn len_field(n: u64, bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    varint(n << 3 | 2, &mut out);
-    varint(bytes.len() as u64, &mut out);
-    out.extend_from_slice(bytes);
-    out
-}
-
-fn varint_field(n: u64, v: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    varint(n << 3, &mut out);
-    varint(v, &mut out);
-    out
-}
-
-fn fixed64_field(n: u64, v: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    varint(n << 3 | 1, &mut out);
-    out.extend_from_slice(&v.to_le_bytes());
-    out
-}
-
-fn string_kv(key: &str, value: &str) -> Vec<u8> {
-    [
-        len_field(1, key.as_bytes()),
-        len_field(2, &len_field(1, value.as_bytes())),
-    ]
-    .concat()
-}
-
-/// An `ExportTraceServiceRequest` encoded by hand from the field numbers
-/// and wire types of the OTLP 1.x spec (no reference sample is in the
-/// offline crate cache, and no Collector runs here). Our generated types
-/// decode it to the expected values and encode it back byte for byte.
+/// An `ExportTraceServiceRequest` as an OpenTelemetry Collector encodes it,
+/// captured by `scripts/e2e-otelcol.py --capture`, which has the request by
+/// field names and checks in the nightly workflow that the sample is still
+/// current. Our generated types decode it to the expected values and know
+/// every field in it.
 #[test]
 fn generated_types_match_the_otlp_wire_format() {
-    let trace = [0x4b; 16];
-    let span_id = [0x01; 8];
-    let parent = [0x02; 8];
-    let link_bytes = [
-        len_field(1, &trace),
-        len_field(2, &[0x03; 8]),
-        len_field(4, &string_kv("kronik.link", "call")),
-    ]
-    .concat();
-    let status_bytes = [len_field(2, b"TURN_FAILED"), varint_field(3, 2)].concat();
-    let int_kv = [
-        len_field(1, b"kronik.fuel_used"),
-        len_field(2, &varint_field(3, 42)),
-    ]
-    .concat();
-    let span = [
-        len_field(1, &trace),
-        len_field(2, &span_id),
-        len_field(4, &parent),
-        len_field(5, b"counter message get"),
-        varint_field(6, 2),
-        fixed64_field(7, 1_761_500_000_123_000_000),
-        fixed64_field(8, 1_761_500_000_124_000_000),
-        len_field(9, &string_kv("kronik.actor.kind", "counter")),
-        len_field(9, &int_kv),
-        len_field(13, &link_bytes),
-        len_field(15, &status_bytes),
-    ]
-    .concat();
-    let scope = [len_field(1, b"kronik"), len_field(2, b"0.1.0-dev")].concat();
-    let scope_spans = [len_field(1, &scope), len_field(2, &span)].concat();
-    let resource = len_field(1, &string_kv("service.name", "kronik"));
-    let resource_spans = [len_field(1, &resource), len_field(2, &scope_spans)].concat();
-    let bytes = len_field(1, &resource_spans);
-
+    let bytes = include_bytes!("golden/otelcol-traces.binpb");
     let req = kronik_otel::otlp::collector::trace::v1::ExportTraceServiceRequest::decode(
         bytes.as_slice(),
     )
@@ -1551,9 +1480,9 @@ fn generated_types_match_the_otlp_wire_format() {
     let s = &ss.spans[0];
     assert_eq!(
         (s.trace_id.as_slice(), s.span_id.as_slice()),
-        (&trace[..], &span_id[..])
+        (&[0x4b; 16][..], &[0x01; 8][..])
     );
-    assert_eq!(s.parent_span_id, parent);
+    assert_eq!(s.parent_span_id, [0x02; 8]);
     assert_eq!(s.name, "counter message get");
     assert_eq!(s.kind, span::SpanKind::Server as i32);
     assert_eq!(s.start_time_unix_nano, 1_761_500_000_123_000_000);
@@ -1561,11 +1490,15 @@ fn generated_types_match_the_otlp_wire_format() {
     assert_eq!(str_attr(s, "kronik.actor.kind"), Some("counter"));
     assert_eq!(attr(s, "kronik.fuel_used"), Some(&Value::IntValue(42)));
     assert_eq!(link(s).unwrap().1, "call");
+    assert_eq!(s.links[0].trace_id, [0x4b; 16]);
     assert_eq!(s.links[0].span_id, [0x03; 8]);
     let st = s.status.as_ref().unwrap();
     assert_eq!(
         (st.code, st.message.as_str()),
         (status::StatusCode::Error as i32, "TURN_FAILED")
     );
-    assert_eq!(req.encode_to_vec(), bytes);
+    // The Collector writes a message's fields last to first, which protobuf
+    // allows: ours are the same fields, in another order. One that the
+    // generated types do not know would be missing.
+    assert_eq!(req.encode_to_vec().len(), bytes.len());
 }

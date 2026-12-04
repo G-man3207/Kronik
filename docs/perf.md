@@ -985,6 +985,13 @@ acceptance scripts at the end of the list with the commands below. It does not r
   caller's W3C `traceparent`, must be one connected trace in Jaeger's query
   API, and `kronik audit verify` must find the audit export to S3 complete
   (M28, [m28-otel.md](design/m28-otel.md) §8).
+- **OTel in a Collector:** the same job then runs `scripts/e2e-otelcol.py`: an
+  OpenTelemetry Collector, pinned by digest, receives the spans and the metrics
+  on its `otlp` receiver and the audit lines on its `webhook_event` receiver.
+  What it wrote must be whole, what it accepted and logged must be the same, it
+  must have refused nothing, and the golden sample of the span tests must still
+  be its encoding
+  ([ADR 0081](adr/0081-otlp-over-http-without-otel-crates.md)).
 - **PKCS#11 master key:** the `pkcs11` job installs Ubuntu's `softhsm2` and
   `opensc`, builds `kronik` and `kronik-keyhelper --features pkcs11`, and runs
   `scripts/e2e-pkcs11.py` as root: `keys enroll` refuses an extractable key,

@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The OTLP export reaches a Collector (#1111, ADR 0081).** The nightly
+  workflow sends the traces, the metrics and the audit lines of a real daemon
+  to an OpenTelemetry Collector and checks that all arrived and none was
+  refused (`scripts/e2e-otelcol.py`). The golden sample of the span tests is
+  the Collector's encoding, no longer ours by hand. The operations guide says
+  how to send the audit lines through a Collector.
 - **The bundled SQLite is pinned (#1117, ADR 0005).** A test fails when the
   linked SQLite is another version, and the determinism checks that a SQLite
   upgrade needs are tests; ADR 0005 says how far the engine version covers

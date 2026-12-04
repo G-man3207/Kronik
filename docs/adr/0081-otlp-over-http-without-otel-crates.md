@@ -87,3 +87,36 @@ releases.
   accept a recorded batch.
 - Revisit if OTLP 2 changes the wire format, or if users need gRPC-only
   endpoints without a Collector in between.
+
+## Amendment 2026-12-04: confirmed with a Collector (#1111)
+
+The spike of "Consequences" is done. Jaeger accepts Kronik's export since #1021;
+until now no OpenTelemetry Collector had received it.
+
+`scripts/e2e-otelcol.py` sends it to `opentelemetry-collector-contrib` 0.166.0,
+pinned by digest, and the `otel-jaeger` job of the nightly workflow runs it.
+The Collector's OTLP/HTTP receiver (it is named `otlp`; `otlphttp` is the
+exporter) takes the traces and the metrics. The audit export is not OTLP: its
+JSON lines (ADR 0083) go to the `webhook_event` receiver. Everything arrived
+whole, and the Collector refused nothing, on 2026-12-04 on a GitHub-hosted
+runner too
+([run 47244068777](https://github.com/G-man3207/Kronik/actions/runs/47244068777);
+a small workflow ran the job alone).
+
+What the Collector does where OTLP leaves room:
+
+- **An empty partial success.** Its 200 carries a `partial_success` without
+  fields. Kronik warns only when the count of rejected items is above 0, so it
+  takes this for a full success, as it is.
+- **Unknown fields.** A field that it does not know is dropped, with a 200 and
+  without a warning. A status code therefore does not show that the vendored
+  protos agree with it: the script compares what it wrote.
+- **A malformed request** is refused with 400, which Kronik drops with a warning
+  and does not retry.
+- **Field order.** It writes the fields of a message last to first.
+
+The golden sample of `crates/kronik-otel/tests/spans.rs` is the Collector's
+encoding of a request that it was given by field names. It replaces the sample
+encoded by hand, and the job fails when the two no longer agree. Two things are
+not covered: the sample has no metrics, and the Collector is reached over plain
+HTTP on loopback, not over https.
