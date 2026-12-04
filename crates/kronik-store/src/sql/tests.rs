@@ -1787,3 +1787,237 @@ fn the_live_pool_can_grow_past_256() {
     assert_eq!(g.capacity, 256);
     assert!(g.retain_max.is_some_and(|n| n >= 256));
 }
+
+// What ADR 0005 §4 and §5 rest on in the pinned SQLite, checked again on
+// every upgrade of it (`kronik_runtime::SQLITE_VERSION`). Each check shows
+// first that plain SQLite still behaves as the ADR says.
+
+const LOCALTIME: &str = "SELECT datetime(0, 'unixepoch', 'localtime') || ' ' || \
+                         datetime('1970-01-01 00:00:00', 'utc')";
+
+#[test]
+#[ignore = "a helper process of the localtime test"]
+fn localtime_probe() {
+    // Before the first actor database: its VFS installs the override for
+    // the whole process.
+    let raw = rusqlite::Connection::open_in_memory().unwrap();
+    let plain: String = raw.query_row(LOCALTIME, [], |r| r.get(0)).unwrap();
+    let mut a = actor("localtime");
+    a.begin_turn(&opts(1, 0, false)).unwrap();
+    let guest = a.query(LOCALTIME, &[]).unwrap();
+    a.end_turn(false).unwrap();
+    // After a newline: with one test thread libtest has begun a line.
+    println!("\nplain {plain}\nguest {:?}", guest.values);
+}
+
+#[test]
+fn localtime_is_utc_in_every_time_zone() {
+    let probe = |tz: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sql::tests::localtime_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let line = |start: &str| {
+            let found = text.lines().find_map(|l| l.strip_prefix(start));
+            found.unwrap_or_else(|| panic!("{tz}: {text}")).to_owned()
+        };
+        (line("plain "), line("guest "))
+    };
+    let utc = "1970-01-01 00:00:00 1970-01-01 00:00:00";
+    // POSIX zones, 14 hours east and 8 west: no time zone database needed.
+    let zones = [
+        ("UTC0", utc),
+        ("EAST-14", "1970-01-01 14:00:00 1969-12-31 10:00:00"),
+        ("WEST8", "1969-12-31 16:00:00 1970-01-01 08:00:00"),
+    ];
+    for (tz, plain) in zones {
+        let guest = format!("[[Text({utc:?})]]");
+        assert_eq!(probe(tz), (plain.to_owned(), guest), "TZ={tz}");
+    }
+}
+
+/// From the sixth column of one name on, SQLite adds a random number to it.
+#[test]
+fn random_column_names_are_denied() {
+    let columns = |n: usize| {
+        let same = vec!["1 AS a"; n].join(", ");
+        format!("SELECT * FROM (SELECT {same})")
+    };
+    let raw = rusqlite::Connection::open_in_memory().unwrap();
+    let names = |sql: &str| -> Vec<String> {
+        let st = raw.prepare(sql).unwrap();
+        st.column_names().map(str::to_owned).collect()
+    };
+    let mut a = actor("columns");
+    a.begin_turn(&opts(1, 1, false)).unwrap();
+    let five = a.query(&columns(5), &[]).unwrap();
+    assert_eq!(five.columns, ["a", "a:1", "a:2", "a:3", "a:4"]);
+    for n in 6..=12 {
+        let sql = columns(n);
+        assert_ne!(names(&sql), names(&sql), "{n} columns");
+        let r = a.query(&sql, &[]);
+        assert!(
+            matches!(&r, Err(SqlError::Denied(m)) if m.contains("duplicate column names")),
+            "{n} columns: {r:?}"
+        );
+    }
+    a.end_turn(false).unwrap();
+}
+
+/// `SQLITE_SESSION_OBJCONFIG_ROWID`: a session without it records nothing of
+/// a table without a primary key, and the turn's writes would be lost.
+#[test]
+fn a_table_without_a_primary_key_rebuilds_exactly() {
+    let turns: [&[&str]; 4] = [
+        &["CREATE TABLE t (x, y)"],
+        &["INSERT INTO t VALUES (1, 'a'), (1, 'a'), (2, NULL), (3, x'00')"],
+        &[
+            "INSERT INTO t SELECT x, y FROM t WHERE x < 3",
+            "UPDATE t SET y = 'b' WHERE rowid = 2",
+            "DELETE FROM t WHERE rowid = 1",
+        ],
+        &["UPDATE t SET x = x + 1"],
+    ];
+    let (mut live, mut rebuilt) = (actor("live"), actor("rebuilt"));
+    for (lsn, stmts) in (1..).zip(turns) {
+        let t = commit_ok(&mut live, &opts(1, 1, lsn == 1), stmts, lsn);
+        assert_eq!(t.changesets.is_empty(), lsn == 1, "turn {lsn}");
+        rebuilt.apply(&t, lsn, &BTreeSet::new()).unwrap();
+    }
+    let rows = |a: &SqlActor| {
+        let mut st = a.conn.prepare("SELECT rowid, x, y FROM t").unwrap();
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+        let rows = st.query_map([], row).unwrap();
+        rows.collect::<rusqlite::Result<Vec<(i64, i64, Value)>>>()
+            .unwrap()
+    };
+    live.set_host();
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(
+        rows(&live),
+        [
+            (2, 2, text("b")),
+            (3, 3, Value::Null),
+            (4, 4, Value::Blob(vec![0])),
+            (5, 2, text("a")),
+            (6, 2, text("a")),
+            (7, 3, Value::Null),
+        ]
+    );
+    rebuilt.set_host();
+    assert_eq!(rows(&rebuilt), rows(&live));
+    assert_eq!(
+        rebuilt.canonical_hash().unwrap(),
+        live.canonical_hash().unwrap()
+    );
+}
+
+/// The actions that SQLite asks the authorizer about, for statements that
+/// raise every one of them. `authorize` decides by these: a statement that an
+/// upgrade gives another action, or a new one, needs its decision reviewed.
+#[test]
+fn statements_raise_the_authorizer_actions_they_did() {
+    let schema = [
+        (
+            "CREATE TABLE t (a PRIMARY KEY, b)",
+            "CreateIndex CreateTable Insert Read Update",
+        ),
+        ("CREATE INDEX i ON t (b)", "CreateIndex Insert Read Reindex"),
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t WHERE a = 0; END",
+            "CreateTrigger Insert",
+        ),
+        (
+            "CREATE VIEW v AS SELECT a FROM t",
+            "CreateView Insert Read Update",
+        ),
+        (
+            "CREATE TEMP TABLE tt (a)",
+            "CreateTempTable Insert Read Update",
+        ),
+        (
+            "CREATE INDEX temp.ti ON tt (a)",
+            "CreateTempIndex Insert Read Reindex",
+        ),
+        (
+            "CREATE TEMP TRIGGER tg AFTER INSERT ON tt BEGIN SELECT 1; END",
+            "CreateTempTrigger Insert",
+        ),
+        (
+            "CREATE TEMP VIEW tv AS SELECT 1",
+            "CreateTempView Insert Read Update",
+        ),
+        (
+            "CREATE VIRTUAL TABLE vt USING fts5(a)",
+            "CreateIndex CreateTable CreateVtable Insert Read Select Update",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN c",
+            "AlterTable Function Read Update",
+        ),
+    ];
+    let statements = [
+        ("INSERT INTO t VALUES (1, 2, 3)", "Delete Insert Read"),
+        ("UPDATE t SET b = 3", "Update"),
+        ("DELETE FROM t", "Delete"),
+        ("SELECT upper(a) FROM t", "Function Read Select"),
+        (
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
+             SELECT n FROM r",
+            "Recursive Select",
+        ),
+        ("PRAGMA user_version", "Pragma"),
+        (
+            "ANALYZE",
+            "Analyze CreateTable Function Insert Read Select Update",
+        ),
+        ("REINDEX i", "Reindex"),
+        ("BEGIN", "Transaction"),
+        ("COMMIT", "Transaction"),
+        ("SAVEPOINT s", "Savepoint"),
+        ("RELEASE s", "Savepoint"),
+        ("ATTACH ':memory:' AS other", "Attach"),
+        ("DETACH other", "Detach"),
+    ];
+    let drops = [
+        ("DROP TRIGGER g", "Delete DropTrigger Read"),
+        ("DROP VIEW v", "Delete DropView Read"),
+        ("DROP INDEX i", "Delete DropIndex Read Update"),
+        (
+            "DROP TABLE vt",
+            "Delete DropTable DropVtable Read Select Update",
+        ),
+        ("DROP TABLE t", "Delete DropTable Read Update"),
+        ("DROP TRIGGER tg", "Delete DropTempTrigger Read"),
+        ("DROP VIEW tv", "Delete DropTempView Read"),
+        ("DROP INDEX temp.ti", "Delete DropTempIndex Read Update"),
+        ("DROP TABLE tt", "Delete DropTempTable Read Update"),
+    ];
+    let raised = Arc::new(Mutex::new(BTreeSet::new()));
+    let sink = raised.clone();
+    let mut raw = rusqlite::Connection::open_in_memory().unwrap();
+    raw.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+        let action = format!("{:?}", ctx.action);
+        let name = action.split(' ').next().unwrap_or_default().to_owned();
+        sink.lock().unwrap().insert(name);
+        rusqlite::hooks::Authorization::Allow
+    }))
+    .unwrap();
+    let mut all = BTreeSet::new();
+    for (sql, expected) in schema.into_iter().chain(statements).chain(drops) {
+        raw.execute_batch(sql).unwrap();
+        let mut actions = std::mem::take(&mut *raised.lock().unwrap());
+        let names: Vec<&str> = actions.iter().map(String::as_str).collect();
+        assert_eq!(names.join(" "), expected, "{sql}");
+        all.append(&mut actions);
+    }
+    // SQLITE_CREATE_INDEX (1) to SQLITE_RECURSIVE (33).
+    assert_eq!(all.len(), 33, "{all:?}");
+}

@@ -2475,6 +2475,27 @@ fn references_other(
 mod tests {
     use super::*;
 
+    /// An action that a newer SQLite asks about, and this code does not know,
+    /// is denied ([`authorize`], ADR 0005 §5).
+    #[test]
+    fn an_unknown_authorizer_action_is_denied() {
+        let a = SqlActor::open(&MemOpener, "unknown").unwrap();
+        let mut shared = lock(&a.shared);
+        shared.host = false;
+        let ctx = AuthContext {
+            action: AuthAction::Unknown {
+                code: 34,
+                arg1: None,
+                arg2: None,
+            },
+            database_name: None,
+            accessor: None,
+        };
+        assert_eq!(authorize(&mut shared, &ctx), Authorization::Deny);
+        let why = shared.stmt.denied.take();
+        assert_eq!(why.as_deref(), Some("unknown authorizer action 34"));
+    }
+
     #[test]
     fn every_valid_key_has_a_file_name_and_short_names_keep_theirs() {
         let root = std::path::Path::new("/data/sql");

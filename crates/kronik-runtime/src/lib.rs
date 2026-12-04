@@ -40,9 +40,16 @@ pub const WASMTIME_VERSION: &str = "50.0.3";
 pub const ENGINE_VERSION: &str =
     concat!("kronik-", env!("CARGO_PKG_VERSION"), "+wasmtime-", "50.0.3",);
 
+/// The version of the SQLite linked into this build. [`ENGINE_VERSION`] does
+/// not name it: a released Kronik version has one lockfile, and so one SQLite.
+///
+/// A test checks it against the linked library, so a SQLite upgrade fails
+/// until the review that ADR 0005 asks for ("SQLite upgrades") is done.
+pub const SQLITE_VERSION: &str = "3.54.0";
+
 #[cfg(test)]
 mod tests {
-    use super::{ENGINE_VERSION, KRONIK_VERSION, WASMTIME_VERSION};
+    use super::{ENGINE_VERSION, KRONIK_VERSION, SQLITE_VERSION, WASMTIME_VERSION};
 
     #[test]
     fn engine_version_names_the_kronik_and_wasmtime_versions() {
@@ -70,6 +77,20 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn sqlite_version_is_the_linked_sqlite_version() {
+        let linked: String = rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            linked, SQLITE_VERSION,
+            "before the constant follows a SQLite upgrade: ADR 0005, \"SQLite upgrades\""
+        );
+        // The one the locked libsqlite3-sys bundles, not the host's library.
+        assert_eq!(rusqlite::ffi::SQLITE_VERSION.to_str(), Ok(SQLITE_VERSION));
     }
 
     /// Returns the versions of every package called `name` in a Cargo.lock.
