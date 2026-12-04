@@ -265,6 +265,7 @@ pub fn run(args: DoctorArgs, json: bool) -> ExitCode {
     checks.push(key_before_drop.unwrap_or_else(|| key_source(&config, KeyCheck::Full)));
     checks.push(secrets(&config));
     checks.push(retention(&config));
+    checks.push(ship_lag(&config));
     let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
     checks.push(connections(
         &config,
@@ -1289,6 +1290,10 @@ fn endpoint_authority(endpoint: &str) -> Option<String> {
     }
 }
 
+/// How long the bucket may be behind before `ship_lag` warns: 60 rounds, so
+/// that a round that uploads a large snapshot does not.
+const SHIP_BEHIND: Duration = Duration::from_secs(600);
+
 fn ship(config: &Config) -> Check {
     if !config.ship.enabled {
         return check("ship", Status::Pass, "shipping is off");
@@ -1674,6 +1679,40 @@ fn secrets(config: &Config) -> Check {
         "secrets",
         "/v1/secrets/backends",
         |s: kronik_api::types::SecretBackendsResponse| secret_backends(&s.backends, now_ms()),
+    )
+}
+
+/// Whether the bucket of a running daemon that ships is behind: its `GET
+/// /v1/health` on the configured API socket.
+fn ship_lag(config: &Config) -> Check {
+    daemon_get(
+        config,
+        "ship_lag",
+        "/v1/health",
+        |h: kronik_api::types::HealthResponse| ship_behind(h.ship.as_ref()),
+    )
+}
+
+/// Warns when no round has left the bucket complete for [`SHIP_BEHIND`].
+fn ship_behind(ship: Option<&kronik_api::types::ShipView>) -> Check {
+    let Some(ship) = ship else {
+        return check("ship_lag", Status::Pass, "the daemon does not ship");
+    };
+    if ship.behind_ms <= SHIP_BEHIND.as_millis() as u64 {
+        return check("ship_lag", Status::Pass, "no shipping round is overdue");
+    }
+    check(
+        "ship_lag",
+        Status::Warn,
+        format!(
+            "no shipping round has completed for {}: the bucket has the closed log segments \
+             through lsn {}, and retention keeps the later ones on this node",
+            crate::cli::units::duration(ship.behind_ms / 1000 * 1000),
+            ship.through_lsn
+        ),
+    )
+    .hint(
+        "the log's `shipping failed` lines say why; a restore now lacks what the bucket lacks, and the hold gives way below [ship] hold_release free disk",
     )
 }
 
@@ -2418,6 +2457,33 @@ mod tests {
             "{}",
             c.message
         );
+    }
+
+    #[test]
+    fn a_bucket_that_is_behind_warns() {
+        use kronik_api::types::ShipView;
+        let c = ship_behind(None);
+        assert_eq!(c.status, Status::Pass, "{}", c.message);
+        let at = |behind_ms: u64| {
+            ship_behind(Some(&ShipView {
+                behind_ms,
+                through_lsn: 1482,
+            }))
+        };
+        for ok in [0, 9_000, 600_000] {
+            let c = at(ok);
+            assert_eq!(c.status, Status::Pass, "{ok}: {}", c.message);
+        }
+        for (behind, shown) in [(600_001, "10m"), (2 * 3_600_000, "2h")] {
+            let c = at(behind);
+            assert_eq!(c.status, Status::Warn, "{behind}: {}", c.message);
+            assert!(
+                c.message.contains(&format!("for {shown}")) && c.message.contains("lsn 1482"),
+                "{}",
+                c.message
+            );
+            assert!(c.hint.is_some());
+        }
     }
 
     #[test]

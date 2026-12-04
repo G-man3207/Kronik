@@ -323,6 +323,9 @@ pub fn set_scrape_gauges(node: &Node) {
         let low = node.disk_below_reserve().is_some();
         kronik_metrics::set("kronik_disk_below_reserve", &[], f64::from(u8::from(low)));
     }
+    if let Some(behind) = node.ship_hold().age_ms(node.env().clock.wall_ms()) {
+        kronik_metrics::set("kronik_ship_behind_seconds", &[], behind as f64 / 1e3);
+    }
     let blobs_low = node.blobs_below_reserve().is_some();
     kronik_metrics::set(
         "kronik_blob_store_below_reserve",

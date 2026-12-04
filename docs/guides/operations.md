@@ -1452,6 +1452,7 @@ rather than fail, unless `kronik.toml` asks for what is missing
 | `key_source` | The configured master-key source cannot load the key (its error code, such as `KEY_SOURCE_UNAVAILABLE` or `KEY_HELPER_FAILED`, failure), or a bootstrap credential lies under the data directory (warning). With a running daemon it asks `GET /v1/keys` instead | Check the provider, the credentials, the key version and the memory-lock limit; see [the master key](#the-master-key) |
 | `secrets` | With the daemon answering on `server.api_socket`: an external secret backend's last request failed after its last answer, or a linked name has no cached value (`SECRET_UNAVAILABLE`, warning); passes without a daemon or without external backends | `kronik secret backends` shows each backend's last answer and error; the log's `secret fetch failed` lines say why. See [a turn whose effect cannot get its secret](#a-turn-whose-effect-cannot-get-its-secret) |
 | `retention` | With the daemon answering on `server.api_socket`: the last retention pass kept log segments past `[retention] history` for an open turn, which it names (warning); passes without a daemon | See [an open turn that keeps the log](#an-open-turn-that-keeps-the-log) |
+| `ship_lag` | With the daemon answering on `server.api_socket`: no shipping round has completed for 10 minutes (warning); passes without a daemon or without shipping | The log's `shipping failed` lines say why; see [a bucket out of reach](#a-bucket-out-of-reach) |
 | `connections` | The hard open-file limit leaves room for fewer WebSocket and SSE connections than `[connections] max_open` (`CONNECTION_LIMIT`, warning) | Raise the daemon's open-file limit (`LimitNOFILE=65536` in the shipped unit), or lower `max_open` |
 
 ## Metrics and logs
@@ -1478,6 +1479,7 @@ with OIDC, Host must match the configured admin origin:
 | `kronik_key_source_up` | gauge | | 1 when the master key was loaded through its source, 0 on a node without a secret store. A KMS or HSM outage stops only a start, and a daemon that did not start exports nothing: alert on the scrape failing (Prometheus `up == 0`); `kronik doctor`'s `key_source` check then names the code |
 | `kronik_secret_recovery_stalled` | gauge | | Re-runs of open turns waiting for a recorded secret value or an unavailable prerequisite |
 | `kronik_retention_open_turn_segments` | gauge | `source` | Closed log segments that the last retention pass kept only for an open turn: `live` (open in the running state) or `snapshot` (held open by a kept snapshot). See [an open turn that keeps the log](#an-open-turn-that-keeps-the-log) |
+| `kronik_ship_behind_seconds` | gauge | | With `[ship] enabled`: the time since the start of the last round that left nothing to ship (since the daemon started, before one). What the node held then is in the bucket |
 | `kronik_secret_fetch_total` | counter | `backend`, `result` | Requests to external secret backends: `ok`, `unavailable`, `denied`, `not_found`, `version_gone`, `invalid` or `cancelled` |
 | `kronik_secret_fetch_seconds` | histogram | `backend` | How long a backend took to answer, or until the request gave up |
 | `kronik_secret_stale` | gauge | `name` | 1 while effects use a secret's cached value past `[secrets] refresh` because its backend does not answer (until `max_stale`) |
@@ -2244,7 +2246,8 @@ does.
   their ciphertext envelope with the encrypted keystore backup (see
   [the master key](#the-master-key)). Forks and proposals, with their
   diffs (`<data_dir>/branches/<name>/`), stay in the old data directory.
-- `kronik doctor`'s `ship` check tells whether the endpoint is reachable.
+- `kronik doctor`'s `ship` check tells whether the endpoint is reachable, and
+  `ship_lag` whether the bucket follows the node.
 
 ### A bucket out of reach
 
@@ -2260,6 +2263,13 @@ way, before `[log] disk_reserve` refuses work: retention deletes as without
 shipping, and the daemon logs `retention released the ship hold` for each
 segment that the bucket does not have. What the node still has is shipped when
 the bucket is back.
+
+How far the bucket is behind shows in `kronik_ship_behind_seconds`, in `ship`
+of `GET /v1/health` (`behind_ms`, and `through_lsn`: the bucket has the closed
+segments through it) and in `kronik doctor`, whose `ship_lag` check warns after
+10 minutes. It is normally below 20 seconds, and more while a round uploads
+large snapshots or blobs; a restart of the daemon starts it at 0. Alert on it:
+what the bucket lacks is lost with the machine.
 
 Restoring onto a new machine (the daemon must not be running on the
 directory):

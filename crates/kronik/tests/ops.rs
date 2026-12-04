@@ -699,6 +699,7 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
         "key_source",
         "secrets",
         "retention",
+        "ship_lag",
         "connections",
     ];
     assert_eq!(names, expected);
@@ -761,7 +762,7 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
     let (report, ok) = doctor(&config);
     assert!(!ok);
     assert_eq!(status(&report, "config")["status"], "fail");
-    assert_eq!(report["checks"].as_array().unwrap().len(), 20);
+    assert_eq!(report["checks"].as_array().unwrap().len(), 21);
 }
 
 #[test]
@@ -1179,6 +1180,91 @@ fn health(socket: &Path) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response
+}
+
+/// A node whose bucket cannot be written (#1118): health and metrics say
+/// how long it has been behind and what the bucket has, until it catches up.
+/// A node that does not ship says nothing.
+#[test]
+fn a_bucket_that_is_out_of_reach_shows_in_health_and_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let admin = format!("127.0.0.1:{}", free_port());
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    // Nothing can be written under `main/`.
+    std::fs::write(bucket.join("main"), b"").unwrap();
+    let config = dir.path().join("kronik.toml");
+    let write = |ship: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\ndata_dir = {:?}\napi_socket = {socket:?}\n\
+                 http_listen = \"127.0.0.1:0\"\nadmin_listen = {admin:?}\n\n\
+                 [foreign]\nrun_dir = {:?}\n{ship}",
+                dir.path().join("data"),
+                dir.path().join("run"),
+            ),
+        )
+        .unwrap();
+    };
+    let ship = || -> Option<serde_json::Value> {
+        let response = health(&socket);
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        body.get("ship").cloned()
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out waiting for {what}");
+    };
+    let up = || socket.exists() && health(&socket).contains("applied_lsn");
+    let behind = || ship().unwrap()["behind_ms"].as_u64().unwrap();
+
+    write(&format!(
+        "[ship]\nenabled = true\nurl = \"file://{}\"\n",
+        bucket.display()
+    ));
+    let serve = Serve::start(&["--config", config.to_str().unwrap()]);
+    wait("the API", &up);
+    let sock = socket.to_str().unwrap();
+    let deployed = kronik(&["--socket", sock, "deploy", COUNTER, "--reason", "test"]);
+    assert!(deployed.status.success(), "{deployed:?}");
+    // More than a round (10 s) with no success.
+    wait("a round to fail", &|| behind() > 12_000);
+    assert_eq!(ship().unwrap()["through_lsn"], 0);
+    let (_, metrics) = http_get(&admin, "/metrics");
+    let shown: f64 = metrics
+        .lines()
+        .find_map(|l| l.strip_prefix("kronik_ship_behind_seconds "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(shown >= 12.0, "{shown}");
+
+    std::fs::remove_file(bucket.join("main")).unwrap();
+    wait("a complete round", &|| behind() < 12_000);
+    assert!(
+        std::fs::read_dir(bucket.join("main/segments"))
+            .unwrap()
+            .count()
+            > 0
+    );
+    drop(serve);
+
+    std::fs::remove_file(&socket).unwrap();
+    write("");
+    let _serve = Serve::start(&["--config", config.to_str().unwrap()]);
+    wait("the API", &up);
+    assert_eq!(ship(), None);
+    let (_, metrics) = http_get(&admin, "/metrics");
+    let series = |l: &str| l.starts_with("kronik_ship_behind_seconds ");
+    assert!(!metrics.lines().any(series), "{metrics}");
 }
 
 /// Below `[log] disk_reserve`: health and metrics say so, and forks,

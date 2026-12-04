@@ -221,6 +221,7 @@ $ curl -s http://127.0.0.1:9464/healthz
 | `kronik_blob_gc_duration_seconds` | histogram | Time a pass of the blob collector took. |
 | `kronik_blob_gc_candidates` | gauge | Blob files without a root that the collector's next pass deletes if they still have none. |
 | `kronik_blob_ship_pending` | gauge | Blobs the index keeps that the shipper has not uploaded, as of its last round. |
+| `kronik_ship_behind_seconds` | gauge | Time since the start of the last shipping round that left nothing to ship, or since the daemon started (with [ship] enabled). |
 | `kronik_blob_leases` | gauge | Leases on blobs held in this daemon's memory (turns, uploads, streams, downloads, replays), as of the collector's last pass. |
 | `kronik_gateway_requests_total` | counter | HTTP requests answered by the gateway, by status code. |
 | `kronik_gateway_request_duration_seconds` | histogram | Time to answer an HTTP request at the gateway, by status code. |
