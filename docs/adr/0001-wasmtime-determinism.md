@@ -4,7 +4,8 @@
 - **Date:** 2026-10-24
 - **Updated:** 2026-10-30 (security patch and upgrade contract), 2026-11-25
   (engine version literal), 2026-11-27 (security patch to 50.0.3), 2026-11-30
-  (the import allowlist since M22 and M24)
+  (the import allowlist since M22 and M24), 2026-12-04 (the upgrade check
+  from 50.0.1 to 50.0.3 on a real binary's data)
 
 ## Current decision
 
@@ -31,7 +32,8 @@
 - Before serving data last written by another engine, even after a patch,
   the new binary must pass `kronik upgrade check` with the same code hashes
   in both replay modes, and startup requires a passing report for the exact
-  old/new pair and records `EngineUpgrade` before serving (§3).
+  old/new pair and records `EngineUpgrade` before serving (§3; amendment
+  2026-12-04).
 - Precompiled artifacts are `code/<blake3-hex>.<engine-version>.cwasm` files
   that must come from Kronik's own data directory, never from user input or
   object storage, and snapshots and shipping never include `.cwasm` files
@@ -445,8 +447,9 @@ families only; `wasmparser` stays at 0.261.0.
 
 The recorded engine identity changes with it, so data written by a 50.0.1
 engine needs a passing `kronik upgrade check` for the exact pair before the
-new daemon serves it. That check against data from a real 50.0.1 binary has
-not been run for this patch yet; it is required before the next release.
+new daemon serves it. That check against data from a real 50.0.1 binary had
+not been run for this patch then; it was required before the next release.
+The amendment of 2026-12-04 records it.
 
 ## Amendment (2026-11-30): the import allowlist since M22 and M24
 
@@ -468,3 +471,70 @@ top-level imports before compilation, and `wasi:filesystem`,
 `wasi:sockets`, `wasi:clocks/timezone`, WASI 0.3, other packages,
 unversioned names and bare function imports are rejected with
 `IMPORT_NOT_ALLOWED`.
+
+## Amendment (2026-12-04): the upgrade check from 50.0.1 to 50.0.3 on a real binary's data
+
+The amendment of 2026-11-27 required `kronik upgrade check` on data that a
+real 50.0.1 binary wrote before the next release. Before v0.6.0, a
+`0.6.0-dev` build passed it on the v0.5.0 case of the compatibility corpus
+and on a test host's root service that the v0.5.0 release binary ran
+([Upgrading from v0.5.0](../guides/operations.md#upgrading-from-v050)), but
+this ADR did not record it, and no published binary had run it.
+
+On 2026-12-04 the published v0.6.1 binary (engine
+`kronik-0.6.1+wasmtime-50.0.3`, SHA-256 `02ef6c5f7f23…`) ran it on data that
+the published v0.5.0 binary (engine `kronik-0.5.0+wasmtime-50.0.1`, SHA-256
+`d8995ed9b721…`) wrote. Both digests are the corpus index's pins, and each
+binary came from its own release's `install.sh`, which verifies the
+attestation. The host was a Debian 13 x86_64 machine with 4 vCPUs.
+
+1. v0.5.0 ran as the root service (`kronik serve --init`), with privacy mode
+   on and `[privacy] subject_from = "header:x-user-id"` from a listed
+   loopback proxy. It recorded operator messages with and without a subject,
+   HTTP requests with a subject and idempotency keys, a key-backed `hmac`
+   effect, a `forward` and a `call`, SQL rows of three subjects, a dead
+   letter, and three timers (one fired, two stayed pending). It also ran the
+   corpus's blob and connection scenarios: an upload, a fetch, a written
+   blob, a hold passed on a message, a blob on a pending timer, a reply
+   blob, two WebSocket members (one with a subject) and an SSE follower. On
+   top of that came a fork with a message and a replay of its own, a
+   proposal of new `counter` code that was promoted (a deployment inside the
+   check's window), a proposal of `notes` code that stayed unpromoted, the
+   erasure of `user:2`, and a snapshot.
+2. With v0.6.1 installed over `/usr/local/bin/kronik` and the old daemon
+   still running, `kronik --json upgrade check --config
+   /etc/kronik/kronik.toml --workers 2 --dry-run` passed and wrote nothing.
+   `systemctl restart kronik` then stopped with `ENGINE_VERSION_MISMATCH`,
+   naming the exact pair, and a WebSocket held open across the restart
+   closed with `1012`.
+3. `kronik upgrade check --config /etc/kronik/kronik.toml --workers 2`
+   passed: `kronik-0.5.0+wasmtime-50.0.1 -> kronik-0.6.1+wasmtime-50.0.3`,
+   window 6h, fork lsn 13 through 96, 50 root inputs and 56 turns. 7 of the
+   turns were unverifiable: those that met `user:2`'s erased data
+   ([ADR 0109](0109-erased-input-is-unverifiable.md)). The check wrote its
+   report.
+4. The start appended one `engine.upgrade` audit line (LSN 97), and a
+   second restart appended none. `kronik integrity --through 95` gave
+   v0.5.0's log hash. The state of every actor read as before, as did the
+   blobs, the dead letters, the pending timers, the deployments, the
+   proposals and the keystore's erased count. The `hmac` effect gave its
+   recorded result, and a retried idempotency key without a subject got its
+   saved response without a turn. The key of `user:2` ran a new turn,
+   because the erasure had removed that subject's saved response. Forks at
+   the promotion's LSN 84 replayed 11 of 11 root inputs with no change in
+   both modes, and a dry-run proposal replayed 55 root inputs that 50.0.1
+   had recorded.
+5. The v0.5.0 case of the corpus also passed `scripts/compatibility-corpus.py
+   verify` with the same binary: 32 root inputs and 35 turns, none of them
+   unverifiable, identity replays without a change in both modes, 6 blobs
+   and 3 connections read back, and the state hash unchanged.
+
+The two timers that v0.5.0 had scheduled 20 minutes ahead fired on v0.6.1:
+the plain one as a committed turn, and the one of `user:2` as a
+`SUBJECT_ERASED` dead letter.
+
+`scripts/ci.sh ts` repeats item 5 for every released corpus case on every
+build, so the 50.0.1 data of v0.4.0, v0.4.1 and v0.5.0 stays checked against
+the current engine. Each release also runs a drill like the one above from
+the previous release's data, and `CONTRIBUTING.md` lists it next to the
+hosted `ci` run.

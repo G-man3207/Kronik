@@ -225,6 +225,15 @@ A pull request's description lists the `scripts/ci.sh` steps that were run
 and their results. Before each release, a maintainer runs `ci.yml` on the
 commit to be tagged, and the wiki's Project status page records the date and
 commit of the last green hosted run (ADR 0110, amendment of 2026-11-29).
+Every release changes the engine id, so the release's issue lists, next to
+that run, an upgrade drill from the previous release. A build of the commit
+to be tagged passes `kronik upgrade check` and starts on data that the
+previous release's binary wrote, with privacy mode on and the shapes the
+check replays: turns of each kind, forks and proposals, SQL actors, blobs
+and connections (the wiki's
+[Upgrade](https://github.com/G-man3207/Kronik/wiki/Upgrade) runbook). When
+the Wasmtime version changes, ADR 0001 records that drill, as its amendment
+of 2026-12-04 does for 50.0.1 to 50.0.3.
 
 CI runs the steps of `scripts/ci.sh` in parallel jobs, each step once: fmt,
 clippy, hygiene, docs, book and deny; test; dst; musl; foreign; s3; examples, ts,
