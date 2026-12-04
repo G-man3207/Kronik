@@ -1,7 +1,10 @@
 # 0094. Secret and key providers without SDKs
 
-- **Status:** Accepted for B1 KMS clients; external secret clients remain planned.
-- **Date:** 2026-10-28, amended 2026-10-30
+- **Status:** Accepted. The B1 KMS clients and the external secret clients
+  are implemented; the secret clients shipped in v0.5.0 (amendment
+  2026-12-04).
+- **Date:** 2026-10-28, amended 2026-10-30 and 2026-12-04 (the external secret
+  clients shipped)
 
 ## Context
 
@@ -25,26 +28,27 @@ their own HTTP stacks, and (AWS) aws-lc-rs by default.
 
 The B1 KMS clients are small REST clients in `kronik-privacy` over
 `Env::net()`, with JSON through `serde_json`. The same provider names for
-external secret retrieval remain B4 work, not implemented by this slice.
+external secret retrieval were left to B4, not implemented by this slice;
+B4 implemented them, and v0.5.0 shipped them (amendment 2026-12-04).
 
 - **OpenBao and Vault:**
   - `X-Vault-Token`, with AppRole and TLS-certificate login;
   - transit `encrypt` and `decrypt`;
-  - external KV v2 reads and token renewal remain B4 work.
+  - external KV v2 reads and token renewal were left to B4.
 - **AWS:** SigV4 over the existing ring implementation, with time from
   `env.clock` and published fixed-path vectors (headers and session tokens).
   Credentials come from `AWS_*` env or IMDSv2. B1 implements KMS `Encrypt`
-  and `Decrypt`; Secrets Manager reads remain B4 work.
+  and `Decrypt`; Secrets Manager reads were left to B4.
 - **GCP:**
   - a service-account JWT signed RS256 through `Env::entropy`, exchanged at
     `oauth2.googleapis.com/token`, or a token from the metadata server;
     ring's internal RSA blinding stays in the production Env, not providers;
-  - Secret Manager reads remain B4 work;
+  - Secret Manager reads were left to B4;
   - KMS `encrypt` and `decrypt`.
 - **Azure:**
   - Entra ID client credentials (form POST), or the IMDS managed-identity
     token;
-  - Key Vault secret reads remain B4 work;
+  - Key Vault secret reads were left to B4;
   - `keys/K/{version}/wrapkey` and `unwrapkey`.
 
 No new third-party dependency enters the graph: B1 reuses locked dependencies.
@@ -103,3 +107,24 @@ remain opt-in maintainer work; emulator evidence does not claim those checks.
   produce a separate provider-scoped client, never the guest effect client.
   Loopback-only authentication overrides support isolated acceptance without
   sending credentials to a configurable remote token service.
+
+## Amendment (2026-12-04): the external secret clients shipped in v0.5.0
+
+"Decision" left the external secret reads to B4, and the status called them
+planned. B4 built them the same way as the KMS clients, as small REST clients
+over `Env::net()` without an SDK, and v0.5.0 shipped them (`CHANGELOG.md`,
+"External secret backends (M23 B2–B6)"). Each implements `SecretBackend`
+beside its provider's KMS client in `crates/kronik-privacy/src/key_source/providers/`:
+
+- OpenBao and Vault: KV v2 reads, with the login's token renewed
+  (`openbao/secrets.rs`, `openbao.rs`);
+- AWS Secrets Manager, signed with the same SigV4 (`aws/secrets.rs`);
+- GCP Secret Manager (`gcp/secrets.rs`);
+- Azure Key Vault secrets (`azure/secrets.rs`).
+
+What they record and how their values are cached are
+[ADR 0090](0090-secret-backends-and-versions-in-the-log.md) and
+[ADR 0091](0091-secret-cache-outages-and-timeouts.md). `scripts/e2e-secrets.py`
+runs them against OpenBao, moto and the GCP and Azure emulators, and since
+2026-12-03 the `secret-backends` job of the `nightly` workflow runs it (#1107).
+Its `--cloud` mode, against the real services, is not run by the project.

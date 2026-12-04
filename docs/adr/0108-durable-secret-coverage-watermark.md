@@ -2,6 +2,8 @@
 
 - **Status:** Accepted (2026-11-13; shipped in v0.4.1)
 - **Date:** 2026-11-02
+- **Updated:** 2026-12-04 (a cluster's follower copies its leader's
+  watermark)
 
 ## Context
 
@@ -45,7 +47,8 @@ artifact may cost re-scan time; it may never cost availability or
 correctness, and it must never block startup. The file is a daemon-local
 cache: it is never shipped, and restore always voids it (a restored store
 carries another generation, and the file itself is not part of any shipped
-or restored set).
+or restored set). A cluster's follower copies its leader's (amendment
+2026-12-04).
 
 The per-read store probe stays: the watermark bounds how much log a restart
 must re-scan; it does not weaken the read path's physical-readability check.
@@ -72,7 +75,8 @@ surface: the manifest must never become authoritative on its own — its
 validation is generation- and branch-pinned, its failure mode is fallback,
 and erasure/reseal semantics must keep re-verified against the delta rule
 (per-record, monotone union) as the suite grows. Revisit if a restore path
-ever ships or preserves the manifest.
+ever ships or preserves the manifest (the cluster's follower does; amendment
+2026-12-04).
 
 ## Amendment (2026-11-07): what a refresh may read and write
 
@@ -288,3 +292,23 @@ records after the watermark.
    its start does not certify, because the catalogues it lists need the
    network. The secret cycle's first pass, right after the start, does, and
    until it ends the reads that scrub answer as in item 18.
+
+## Amendment (2026-12-04): a cluster's follower copies its leader's watermark
+
+"Decision" says that the watermark is never shipped and that restore always
+voids it, and "Consequences" asks for a revisit if a restore path ever ships
+or preserves the manifest. The cluster (M16, not in a release yet) added such
+a path: on shard 0 a follower copies its leader's `secret-coverage.json`
+before it trims its log to the leader's first segment
+([ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md), point 5;
+`crates/kronik/src/cluster/snapshots.rs`, the snapshot listing's `coverage`).
+Without it, a node on a compacted log could not certify its secret inventory
+([ADR 0164](0164-legacy-snapshots-certified-from-the-log.md)).
+
+The revisit keeps the decision. The copy holds for the reasons the leader's
+does: the follower's log holds the same records, and its secret store is a
+copy of the leader's with the same generation. A copied watermark is checked
+at start like any other (same branch, same store generation, an LSN within the
+retained log), and one that fails is discarded and costs a full scan. A bucket
+still gets no watermark, `kronik restore` still voids it, and
+`crates/kronik-sched/src/secrets/coverage.rs` says the same.

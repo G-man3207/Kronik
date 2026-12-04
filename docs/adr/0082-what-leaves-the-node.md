@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-27
+- **Updated:** 2026-12-04 (the retained secret inventory shipped in v0.5.0)
 
 ## Context
 
@@ -71,10 +72,12 @@ not sealable:
 - An unavailable secret inventory fails closed: privacy-sensitive API
   projections return HTTP 503 `SECRET_UNAVAILABLE`; mutating audit text
   is safely withheld; exporter preparation stalls without cursor advance.
-  The current LocalSecretStore inventory does not establish complete
-  retained external/deleted-version coverage across restart; that remains
-  M23 work. Numeric restore/gap positions are validated action-specific
-  `u64` values, not generic exemptions for keys or free text.
+  The LocalSecretStore inventory of this decision did not establish
+  complete retained external/deleted-version coverage across restart; that
+  was left to M23, which shipped it in v0.5.0 (amendment 2026-12-04).
+  Numeric restore/gap
+  positions are validated action-specific `u64` values, not generic
+  exemptions for keys or free text.
 - `kronik export status` (scope `read`) shows a sink's scheme and host only,
   and an error's code, not its text.
 
@@ -109,3 +112,26 @@ credentials.
   - the audit e2e test (m28-otel §4.5), with a secret value, a subject id,
     a message body and a token secret, none of which may appear in any line
     or span.
+
+## Amendment (2026-12-04): the retained secret inventory is complete
+
+"Decision" said that the inventory did not establish complete retained
+external/deleted-version coverage across restart, and that this remained M23
+work. M23 did that work, and v0.5.0 shipped it
+(`crates/kronik-sched/src/secrets/`):
+
+- The node certifies an inventory of every secret version that its retained
+  log, state and snapshots can hold. A deleted built-in version stays in it
+  as a scrub needle.
+- Each version of a secret linked to an external backend that the node
+  records is kept as an encrypted, scrub-only copy in `keys/secrets.db`
+  ([ADR 0142](0142-scrub-only-copies-of-external-secret-versions.md)), so a
+  restart completes the inventory also when the backend no longer serves
+  that version.
+- A restart certifies the inventory from the coverage watermark and reads
+  only the log after it
+  ([ADR 0108](0108-durable-secret-coverage-watermark.md)).
+
+The fail-closed rule is unchanged: while the inventory is not certified, the
+privacy-sensitive projections answer 503 `SECRET_UNAVAILABLE`, mutating audit
+text is withheld, and the exporters stall without moving their cursors.

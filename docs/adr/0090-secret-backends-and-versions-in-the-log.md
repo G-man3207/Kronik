@@ -1,8 +1,8 @@
 # 0090. Secret backends and versions in the log
 
-- **Status:** Accepted design for M23 B2–B5; implementation and exercised
-  evidence are tracked separately on
-  [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status).
+- **Status:** Accepted. Implemented for M23 B2–B5 and shipped in v0.5.0
+  (amendment 2026-12-04).
+- **Updated:** 2026-12-04 (implemented and shipped in v0.5.0)
 - **Supersedes:** the parked proposal's source-version-only identity and independent store `max+1` allocation.
 
 ## Context
@@ -52,5 +52,15 @@ Complete retained-value coverage is a separate requirement in ADR 0091, not sati
 
 ## Acceptance evidence required
 
-No test is preclaimed by this accepted design. Required exercised evidence includes failed/concurrent set reservations, crash publication boundaries, legacy import, same-version IDs across refs/generations, provider binding and pagination attacks, hash equivalence, old-version rotation/history, no-network replay, historical upgrade configuration/code/link semantics and actual supported secret-service lifecycles. See [the M23 design](../design/m23-secret-backends.md); observed results are
+No test is preclaimed by this accepted design (the amendment of 2026-12-04 names the evidence since). Required exercised evidence includes failed/concurrent set reservations, crash publication boundaries, legacy import, same-version IDs across refs/generations, provider binding and pagination attacks, hash equivalence, old-version rotation/history, no-network replay, historical upgrade configuration/code/link semantics and actual supported secret-service lifecycles. See [the M23 design](../design/m23-secret-backends.md); observed results are
   tracked on [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status).
+
+## Amendment (2026-12-04): implemented and shipped in v0.5.0
+
+The status said that the implementation and its exercised evidence were tracked separately. M23 B2–B5 implemented this decision, and v0.5.0 shipped it (`CHANGELOG.md`, "External secret backends (M23 B2–B6)"). The decision is unchanged.
+
+- **Records.** `SecretVersion` (kind 45) and `SecretLink` (kind 46) are in `crates/kronik-proto/src/lib.rs`, with compat fixtures in `crates/kronik-proto/tests/compat.rs`.
+- **Providers.** OpenBao and Vault KV v2, AWS Secrets Manager, GCP Secret Manager and Azure Key Vault each implement `SecretBackend` in `crates/kronik-privacy/src/key_source/providers/` (`openbao/secrets.rs`, `aws/secrets.rs`, `gcp/secrets.rs`, `azure/secrets.rs`), without SDKs ([ADR 0094](0094-secret-providers-without-sdks.md)).
+- **Evidence.** `crates/kronik/tests/secret_backends.rs` runs the real daemon against a stand-in for OpenBao. The DST scenarios `allocator` (one allocator of secret versions under concurrent first uses, refreshes and crashes) and `secret-outage` run in `scripts/dst.sh`. `scripts/e2e-secrets.py` runs criteria 2 and 3 of the M23 design and the outages against OpenBao (token and AppRole), moto's Secrets Manager and the GCP and Azure emulators, pinned by digest; since 2026-12-03 the `secret-backends` job of the `nightly` workflow runs it (#1107). Its `--cloud` mode, against the real clouds, is not run by the project.
+
+The retained-value coverage that "Consequences" leaves to ADR 0091 shipped in v0.5.0 too, with the encrypted scrub-only copies of [ADR 0142](0142-scrub-only-copies-of-external-secret-versions.md).

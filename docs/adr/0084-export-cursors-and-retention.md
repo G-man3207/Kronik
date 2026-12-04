@@ -2,6 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-27
+- **Updated:** 2026-12-04 (the shipper holds retention too; the retained
+  secret inventory shipped in v0.5.0)
 
 ## Context
 
@@ -119,7 +121,9 @@ make any skipped source range explicit.
   advance. Its new numbered namespace is append-only; no proof assumes
   arbitrary external deletion plus stale-listing safety.
 - Earlier daemon/API/OTLP privacy evidence remains scoped to its observed
-  cases; complete retained external/deleted-version coverage is M23 work.
+  cases; complete retained external/deleted-version coverage was left to
+  M23, which shipped it in v0.5.0 (amendment 2026-12-04 on the retained
+  secret inventory).
 
 ## Amendment 2026-12-04: the shipper holds retention too (#1118)
 
@@ -158,3 +162,17 @@ caught up left a bucket with a gap in its log.
   then back; a round that fails after its segments; a start before the first
   round), `crates/kronik-sched/tests/snapshots.rs` (the two holds, disk running
   low) and `crates/kronik/tests/ops.rs` (the real binary).
+
+## Amendment 2026-12-04: the retained secret inventory is complete
+
+"Consequences" said that complete retained external/deleted-version coverage
+was M23 work. v0.5.0 shipped it: the node certifies an inventory of every
+secret version that its retained data can hold, deleted built-in versions and
+the encrypted scrub-only copies of external ones included
+([ADR 0142](0142-scrub-only-copies-of-external-secret-versions.md)), and a
+restart certifies it from the coverage watermark
+([ADR 0108](0108-durable-secret-coverage-watermark.md)); see the amendment of
+2026-12-04 to [ADR 0082](0082-what-leaves-the-node.md). The rule here is
+unchanged: while the inventory is not certified, an exporter stalls without
+moving its cursor, and its hold keeps the log it has not sent until the hold
+gives way.

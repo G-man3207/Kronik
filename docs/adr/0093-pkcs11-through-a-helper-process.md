@@ -1,6 +1,7 @@
 # 0093. PKCS#11 through an optional helper process
 
-- **Status:** Accepted narrow exception for M23 B6; integrated helper/release acceptance is not yet claimed.
+- **Status:** Accepted narrow exception for M23 B6. The signed helper ships in every release since v0.5.0 and its SoftHSM2 proof passes; the drills and failure cases that #1105 lists have not run yet (amendment 2026-12-04).
+- **Updated:** 2026-12-04 (what the integrated proof covers)
 - **Supersedes:** the parked approval gate, label/slot identity assumptions and unpatched cryptoki 0.10 recommendation.
 
 ## Context
@@ -51,7 +52,8 @@ The same exact repository/workflow/tag/issuer/numeric-ID verification applies
 when the standalone installer explicitly selects it with
 `KRONIK_INSTALL_KEYHELPER=yes`; no unsigned helper fallback is permitted.
 GNU ELF metadata and owned SoftHSM tests do not establish a supported glibc
-floor, ARM/Ubuntu execution, a physical HSM or a public signed release.
+floor, ARM/Ubuntu execution, a physical HSM or a public signed release (the
+helper is one since v0.5.0; amendment 2026-12-04).
 
 ## Observed capability evidence, not product acceptance
 
@@ -61,4 +63,14 @@ This proves the exercised software module capability, not an integrated helper, 
 
 ## Acceptance evidence required
 
-Build the unchanged musl daemon and optional glibc helper from the final locked graph. Exercise real helper enrollment/probe, fresh wrap, restart, rewrap, shipping, staged restore and migration against owned SoftHSM fixtures; duplicate/replaced token/key/module and wrong version/AAD/tag must fail closed. Exercise private stdin EOF/fd3, same-fd3, bad exec, timeout/overflow/malformed output/crash/cancellation with kill-and-reap/no orphan, resource bounds and scoped secret/PIN needle checks. Verify the actual release ABI/license bundle and root/helper deny paths. Do not substitute mock echo crypto or a module-only spike for product acceptance.
+Build the unchanged musl daemon and optional glibc helper from the final locked graph. Exercise real helper enrollment/probe, fresh wrap, restart, rewrap, shipping, staged restore and migration against owned SoftHSM fixtures; duplicate/replaced token/key/module and wrong version/AAD/tag must fail closed. Exercise private stdin EOF/fd3, same-fd3, bad exec, timeout/overflow/malformed output/crash/cancellation with kill-and-reap/no orphan, resource bounds and scoped secret/PIN needle checks. Verify the actual release ABI/license bundle and root/helper deny paths. Do not substitute mock echo crypto or a module-only spike for product acceptance. The amendment of 2026-12-04 says which of these have run.
+
+## Amendment (2026-12-04): what the integrated proof covers
+
+The status said that integrated helper and release acceptance was not yet claimed, and "Separate release artifact" that the tests do not establish a public signed release. Part of that has run since; the decision is unchanged.
+
+- **The release asset.** v0.5.0 is the first release that carries the signed `kronik-keyhelper-x86_64-unknown-linux-gnu.tar.gz` with its own SBOM, notices, checksum and Sigstore sidecar, and v0.6.0 and v0.6.1 carry it too. The release workflow builds it when its `keyhelper` input is set (`KRONIK_RELEASE_KEYHELPER=yes`) and installs it through the standalone installer's verification (`KRONIK_INSTALL_KEYHELPER=yes`), comparing the installed helper with the archive's.
+- **The integrated proof.** `scripts/e2e-pkcs11.py` runs the real helper against SoftHSM2: enrollment with its probe, and an extractable key refused; a fresh wrap by `kronik serve` on an empty data directory, a restart that unwraps the seed, and `kronik keys rewrap`; the seed, the PIN and a secret's value searched for in the data and configuration directories, the daemon's output and the token directory; and a wrong PIN that fails the start closed. It passed all 9 checks with the `v0.6.1` release assets (the musl `kronik` and the glibc helper) on a clean Debian 13 host on 2026-11-30 ([the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status)). The `pkcs11` job of the `nightly` workflow runs it with a release build from source.
+- **Unit tests only.** The exchange's fd3 cases, an untrusted PIN file, a bad exec, and an overflow, timeout, crash or cancellation that ends in kill and reap are tested with scripted helpers in `crates/kronik-core/src/env/real/exchange.rs`; the helper's protocol in `crates/kronik-keyhelper` (the `keyhelper` step of `scripts/ci.sh`); the envelope's binding to the enrolled identity in `crates/kronik-privacy/src/key_source/pkcs11/tests.rs`.
+- **Not run yet** with the real helper and SoftHSM2 (#1105): shipping a master key that the helper wrapped and a staged `kronik restore` of it; the migration from a `file` seed (`kronik keys wrap` and `rewrap`); a replaced or duplicate token, key or module and a wrong version, AAD or tag refused on the helper's path; and the release asset's helper killed or timed out by the daemon with no orphan left.
+- **Outside every proof here:** a physical or cloud HSM, a supported glibc floor, other distributions and ARM.
