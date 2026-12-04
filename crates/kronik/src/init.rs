@@ -26,10 +26,12 @@ const ROOT_UNIT: &str = include_str!("../../../deploy/systemd/kronik-root.servic
 
 /// The one place that decides which service `--init` installs when neither
 /// `--root` nor `--rootless` says. It is `Mode::Root`, the service of v0.1 to
-/// v0.4, until the nonroot service has been run on the platforms that matter
-/// (Ubuntu 24.04 with systemd 255). Set it to `Mode::Rootless` to make the
-/// nonroot service the default and the root one the explicit `--root` choice;
-/// nothing else in the code changes (the documentation does).
+/// v0.4, until the maintainers rule on the default (ADR 0062, #1098); the
+/// nonroot service's installed proofs already passed on Ubuntu 24.04 with
+/// systemd 255, the install target (GitHub-hosted runners, 2026-11-14). Set
+/// it to `Mode::Rootless` to make the nonroot service the default and the root
+/// one the explicit `--root` choice; nothing else in the code changes (the
+/// documentation does).
 const DEFAULT_MODE: Mode = Mode::Root;
 
 #[derive(Debug, Clone, Args)]
@@ -2147,11 +2149,11 @@ mod tests {
     }
 
     /// Which service `--init` installs by default is `DEFAULT_MODE` and
-    /// nothing else; the flags override it either way. Until the nonroot
-    /// service has been run on Ubuntu 24.04 the default is the root service
-    /// of v0.4.0: flipping the constant also means editing the sentences that
-    /// name the default (the operations, security, CLI and quickstart guides
-    /// and ADRs 0062 and 0063) and the test of the default plan in ops.rs.
+    /// nothing else; the flags override it either way. Until the maintainers
+    /// rule (ADR 0062, #1098) the default is the root service of v0.4.0:
+    /// flipping the constant also means editing the sentences that name the
+    /// default (the operations, security, CLI and quickstart guides and ADRs
+    /// 0062 and 0063) and the test of the default plan in ops.rs.
     #[test]
     fn the_default_service_is_one_switch_and_the_flags_override_it() {
         use super::*;

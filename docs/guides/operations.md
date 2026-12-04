@@ -2821,8 +2821,11 @@ showed no change, and a key-backed effect gave its recorded result.
   the same; rebuild a component with this release's SDK only to use
   connections ([ADR 0113](../adr/0113-v05-actor-abi.md)).
 - **The service.** The root service stays the default. The nonroot service
-  of `kronik serve --init --rootless` is an opt-in whose installed proofs
-  have not passed; do not convert an existing installation to it.
+  of `kronik serve --init --rootless` is an opt-in. Its installed proofs
+  passed on 2026-11-14, on GitHub-hosted Ubuntu 24.04 runners only, not on
+  another distribution and not on hardware. An existing installation moves
+  to it only through a restore ([Moving between the two
+  installations](#moving-between-the-two-installations)).
 - **`kronik doctor`** gains the checks `secrets`, `retention` and
   `connections` (the open-file limit against `[connections] max_open`), and
   with `--rootless` the checks of the nonroot service.
