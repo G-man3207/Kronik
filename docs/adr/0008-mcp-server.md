@@ -2,6 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25
+- **Updated:** 2026-12-04 (rmcp at 3.10.0; the four deferred tools and the
+  guide resource exist)
 
 ## Context
 
@@ -32,7 +34,8 @@ and `time` features and spawns tasks internally.
 
 ## Decision
 
-- **rmcp, pinned exactly** (`=3.7.0`): following the protocol, its
+- **rmcp, pinned exactly** (`=3.7.0`; `=3.10.0` since 2026-11-13,
+  amendment 2026-12-04): following the protocol, its
   revisions and their fallbacks is the SDK's job. An upgrade is a reviewed
   change that reruns `crates/kronik/tests/mcp.rs`.
 - **One implementation.** `kronik-mcp` implements `rmcp::ServerHandler`
@@ -92,10 +95,30 @@ and `time` features and spawns tasks internally.
   `trace_turn` (no trace endpoint), `send_to_fork` (no endpoint for messages
   into a fork) and `request_approval` (no pending-approval record), and
   there is no `AGENT_GUIDE.md` resource until the guide exists. Each one
-  arrives with its endpoint or document.
+  arrives with its endpoint or document. (All four exist now: amendment
+  2026-12-04.)
 - When TCP with tokens arrives (M5), the rmcp host and origin allowlists
   must be configured for the listener's names; on the Unix socket only
   `localhost` is accepted, which is what the bridge and rmcp's Unix-socket
   client send.
 - rmcp's minor releases have changed its API. Pinning keeps the protocol
   behavior fixed between reviewed upgrades.
+
+## Amendment (2026-12-04): rmcp 3.10.0, and the tools and the guide that arrived
+
+- **The pin.** The workspace pins `rmcp = "=3.10.0"` (`Cargo.toml`), since
+  2026-11-13. Before 3.9.0, rmcp's Streamable HTTP clients, which `kronik
+  mcp` uses on the Unix socket, read a response body into memory without a
+  limit
+  ([RUSTSEC-2026-0462](https://rustsec.org/advisories/RUSTSEC-2026-0462)),
+  so 3.9.0 is the floor. The releases since 3.7.0 needed no change in
+  Kronik. The pin stays exact, and an upgrade is still a reviewed change.
+- **The deferred tools.** `trace_turn`, `send_to_fork` and
+  `request_approval` are listed, each over the endpoint that arrived for it
+  (`crates/kronik-mcp/src/tools.rs`): `GET /v1/turns/{id}/trace`, `POST
+  /v1/forks/{fork}/actors/{kind}/{key}/messages` and `POST
+  /v1/proposals/{id}/request-approval`.
+- **The guide.** `kronik://agent-guide` is a resource
+  (`crates/kronik-mcp/src/resources.rs`): `docs/AGENT_GUIDE.md`, embedded in
+  the binary (`AGENT_GUIDE` in `crates/kronik-core/src/explain.rs`), the
+  same text as `kronik explain agent`.

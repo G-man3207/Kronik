@@ -95,8 +95,8 @@ Wasmtime 50.0.0 (the latest stable release on crates.io on 2026-10-24).
 ### 1. Wasmtime version and features
 
 `wasmtime`, `wasmtime-environ`, `wasmtime-wasi`, `wasmtime-wasi-io` and
-`wasmtime-wasi-http` are all pinned at exactly `=50.0.1`. `wasmtime` uses
-`default-features = false` with
+`wasmtime-wasi-http` are all pinned at exactly `=50.0.1` (`=50.0.3` since
+the amendment of 2026-11-27). `wasmtime` uses `default-features = false` with
 these features: `runtime`, `cranelift`, `component-model`, `async`,
 `pooling-allocator`, `parallel-compilation` and `std` (`addr2line` and
 `demangle` are only for diagnostics). The `threads`, `component-model-async`
@@ -124,7 +124,9 @@ The format is `kronik-<kronik semver>+wasmtime-<wasmtime semver>`, for example
 `kronik-0.1.0-dev+wasmtime-50.0.0`. `crates/kronik-runtime` already defines
 `ENGINE_VERSION` in exactly this format and reads the Wasmtime version from
 `wasmtime_environ::VERSION`. The spike now uses the same source, and the two
-agree. The engine configuration above is code inside the Kronik binary, so any
+agree. (Since the amendment of 2026-11-25 the Wasmtime part is a literal,
+guarded by tests, and no longer read from `wasmtime_environ::VERSION`.)
+The engine configuration above is code inside the Kronik binary, so any
 change to it ships as a new Kronik version and therefore as a new engine
 version.
 

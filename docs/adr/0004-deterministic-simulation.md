@@ -1,7 +1,8 @@
 # 0004. Deterministic simulation testing on our own executor
 
 - **Status:** Accepted
-- **Date:** 2026-10-25, amended 2026-12-03 (the mutation suite)
+- **Date:** 2026-10-25, amended 2026-12-03 (the mutation suite) and
+  2026-12-04 (the trace variable, the tokio check)
 
 ## Current decision
 
@@ -282,7 +283,8 @@ with `biased;`.
     items above and for the hygiene rules in 6.
   - A CI check runs `cargo tree -e features` and rejects tokio's `rt`,
     `time`, `net`, `fs` and `process` in any crate other than `kronik`,
-    `kronik-gateway`, `kronik-api` and `kronik-core` with feature `real`.
+    `kronik-gateway`, `kronik-api` and `kronik-core` with feature `real`
+    (the check as built: amendment 2026-12-04).
 
 ### 4. SQLite (`state.db`, per-actor SQL)
 
@@ -355,7 +357,8 @@ SQLite is not behind `Fs`.
 - **Seed-derived variation.** The fault mix comes from the seed (crash model
   and delivery class alternate), so a seed range covers all models.
 - **Failure output.** A failure prints the violations, the last 64 events
-  and the exact reproduce command. `DST_TRACE=1` streams every event.
+  and the exact reproduce command. `DST_TRACE=1` streams every event (the
+  variable is `KRONIK_DST_TRACE`: amendment 2026-12-04).
 - **Determinism check.** Each event (with its virtual time) is hashed with
   BLAKE3. CI runs a slice of seeds twice and requires identical hashes. The
   spike's seed 12345 gave hash `0842addb3798aa9d` on both the AMD development
@@ -539,3 +542,24 @@ the service saw by key. The check now also requires that all that the service
 saw of one request has one key, under either delivery class, and it runs also
 when the drain at the end of a run fails, which is how an open turn that nothing
 runs again shows first.
+
+## Amendment 2026-12-04: the trace variable and the tokio check
+
+Two statements of the decision describe the spike, and the code has moved on:
+
+- **The trace variable.** §7's `DST_TRACE=1` is `KRONIK_DST_TRACE=1`
+  (`Trace::push` in `crates/kronik-sim/src/lib.rs`): with it, every line of
+  a seed's trace is printed to standard error as it is traced.
+- **The tokio check.** The check of §3 is the first part of the `hygiene`
+  step of `scripts/ci.sh`. It reads `cargo metadata --no-deps`, not `cargo
+  tree -e features`: the tokio features that each workspace crate declares,
+  in its dependency and in its own features. It rejects `rt`,
+  `rt-multi-thread`, `time`, `net`, `fs`, `process`, `signal` and `full`.
+  The crates it allows are `kronik`, `kronik-gateway`, `kronik-api`,
+  `kronik-core` and `kronik-foreign`, the real sandbox boundary that runs
+  outside DST ([the M7 design](../design/m7-foreign.md), §1). It also allows
+  `kronik-cluster`'s opt-in `server` feature, and only that feature's exact
+  list (`crates/kronik-cluster/Cargo.toml`: `tokio/io-util`, `tokio/net`,
+  `tokio/rt`, `tokio/time` and the optional HTTP and TLS crates); the
+  crate's ordinary tokio dependency stays at `sync` and `macros`. The same
+  step rejects a `select!` without `biased;`.
