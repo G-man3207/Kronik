@@ -30,6 +30,9 @@ name: nightly
 # - scripts/e2e-ui-oidc-sandbox.sh (M27: the admin UI in Chrome with the
 #   synthetic OIDC provider, in a transient systemd service, up to the
 #   cluster gate, which needs M16).
+# - scripts/cluster-docker.py (M16: the checks of the eight
+#   scripts/cluster-*.py, each against a cluster of three members in
+#   containers on the runner).
 # Each also runs locally with the same command. Start this workflow by hand;
 # one run starts every job below.
 on:
@@ -374,6 +377,39 @@ jobs:
         run: >-
           sudo KRONIK_M27_SINGLE_NODE=1 NODE="$(command -v node)"
           scripts/e2e-ui-oidc-sandbox.sh target/release/kronik
+
+  cluster:
+    name: Cluster of three members in containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build kronik
+        run: cargo build --locked --release -p kronik
+      # Three Debian 13 containers with systemd, the image's base pinned by
+      # digest in the script, on a bridge network of their own. As root: the
+      # containers are privileged (systemd, iptables), and
+      # cluster-slow-call.py serves on port 80 of the bridge.
+      - name: Partition, slow call, failover, lists, secrets, connections, retention and privacy
+        run: >-
+          sudo python3 scripts/cluster-docker.py
+          --bin target/release/kronik --out "$RUNNER_TEMP/cluster"
+      # Each script's output, the partition's attempts, and every member's
+      # configuration, cluster status and journal (ADR 0133).
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster
+          path: ${{ runner.temp }}/cluster
+          if-no-files-found: error
+          retention-days: 30
 
   dst-seeds:
     name: DST, 10,000 seeds

@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The cluster scripts run in the nightly workflow (#1108).** Its new
+  `cluster` job runs the checks of the eight `scripts/cluster-*.py` (a
+  partition, a slow call, failover, the lists, secrets, connections,
+  retention and privacy), each against a 16-shard cluster of its own, three
+  members in containers on one runner (`scripts/cluster-docker.py`). Each run
+  keeps the scripts' output and every member's journal as its `cluster`
+  artifact. The scripts take a member as an SSH target, as before, or as
+  `docker:CONTAINER`.
 - **A start reads the log once to certify the secret inventory (#1119, ADR
   0108).** A start whose certification was refused after it had read the
   log, as on a node that cannot certify, tried 49 more times, and without a
