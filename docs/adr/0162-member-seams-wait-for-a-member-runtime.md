@@ -1,7 +1,8 @@
 # 0162. Member-only seams wait for a Member runtime
 
 - **Status:** Accepted
-- **Date:** 2026-11-26
+- **Date:** 2026-11-26, amended 2026-12-04 (M16 brought the cluster-status
+  seam back)
 
 ## Context
 
@@ -14,7 +15,8 @@ them:
 
 - `Api::with_cluster_status` (#336), which no caller installs, so
   `Api.cluster_status` is always `None` and `GET /v1/cluster/status` always
-  takes the non-member branch;
+  takes the non-member branch (M16 brought it back as `Api::with_cluster`:
+  amendment 2026-12-04);
 - the metadata-source event pipeline in `kronik-fleet`, `kronik-otel`,
   `kronik-sched` and `kronik-api` (#331), whose only constructors are in tests;
 - `TokenStore::for_member` and the member-only metadata types and methods
@@ -70,7 +72,8 @@ seam from that commit when the cluster track lands.
 `GET /v1/cluster/status` keeps its public contract. The OpenAPI document,
 `docs/reference/cluster-status.schema.json` and the member variant of the
 response are unchanged, so a future Member does not need a client change. Only
-the in-tree injection point goes.
+the in-tree injection point goes (it came back with M16: amendment
+2026-12-04).
 
 The Member sections of the earlier ADRs describe the producer that will be
 restored, not code in this repository. They apply again from the commit that
@@ -124,3 +127,32 @@ or metadata host in this repository. That change restores the seams from
 `936f0ec3`, or from the parent of each later removal, and amends this ADR and
 the schema if the public shape changed in the meantime. It does not grow a
 second Member-only path beside them.
+
+## Amendment (2026-12-04): the cluster-status seam is back
+
+The cluster track's M16 is the producer that the last paragraph waits for,
+for one of the four seams: a member of a cluster reports its own status
+([ADR 0169](0169-a-leader-runs-the-whole-node.md)). The decision stands;
+this is what the restore did.
+
+- The seam came back in a new shape, not from `936f0ec3`. `Api::with_cluster`
+  takes a `ClusterStatus`, a function that makes the member's report
+  (`crates/kronik-api/src/lib.rs`), and `kronik serve` installs it on the
+  member that leads shard 0, whose API is the cluster's
+  (`Cluster::status_fn`, `crates/kronik/src/serve.rs`). Without it,
+  as on a native installation, `GET /v1/cluster/status` still answers
+  `{"member": false}`. `Api::with_cluster_status`, the `Api.cluster_status`
+  field and `ClusterStatusRead` stay deleted.
+- The public shape did not change. `docs/reference/cluster-status.schema.json`
+  and the OpenAPI document are as this ADR left them, and a member answers
+  their member variant, so neither needed the amendment that the last
+  paragraph asks for.
+- The other three seams were not restored: M16 has no producer for them.
+  The cluster's records are entries of shard 0's log (ADR 0169,
+  [ADR 0171](0171-shards-a-node-per-led-shard.md)), a follower copies the
+  leader's token store instead of a member-only one
+  ([ADR 0175](0175-blobs-and-tokens-reach-a-majority.md)), and each shard
+  above 0 is an event source of the native pipeline, `actor-<s>`
+  ([ADR 0176](0176-lists-ask-every-shard.md); `docs/design/m16-cluster.md`
+  §8, item 4). The Member sections of ADRs 0103, 0105, 0106 and 0107 still
+  describe no code in this repository.
