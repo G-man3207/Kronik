@@ -383,6 +383,10 @@ impl Manifest {
 /// [`Node::compact`]: turns wait for a batch, never for a whole pass.
 const IDLE_RAISE_BATCH: usize = 64;
 
+/// Actor databases that one blocking task of [`Node::checkpoint_idle_sql`]
+/// opens and syncs.
+const IDLE_CHECKPOINT_BATCH: usize = 64;
+
 // Test hooks for the order of a compaction pass: the pass ends with an error
 // as a crash would, after the raise before any delete, or after a delete.
 #[cfg(test)]
@@ -1694,6 +1698,60 @@ impl Node {
         Ok(())
     }
 
+    /// Empties the WAL of every actor database that has not changed since
+    /// `floor` (ADR 0005 §7), off the async workers. A database whose
+    /// checkpoint fails stays as it was: the WAL is part of it.
+    async fn checkpoint_idle_sql(&self, floor: Lsn) {
+        let started = self.env.clock.monotonic();
+        let names = match self.store().db().sql_actors() {
+            Ok(names) => names,
+            Err(e) => {
+                tracing::warn!(error = %e, "the WALs of idle actor databases stay");
+                return;
+            }
+        };
+        let (mut databases, mut bytes) = (0u64, 0u64);
+        // In batches: a runtime that stops waits for the one that runs.
+        for batch in names.chunks(IDLE_CHECKPOINT_BATCH) {
+            if self.fatal().is_some() {
+                return;
+            }
+            let (store, batch) = (self.store().clone(), batch.to_vec());
+            let emptied = self.env.blocking("checkpoint-idle-sql", move || {
+                let mut emptied = Vec::new();
+                for name in batch {
+                    match store.checkpoint_idle(&name, floor) {
+                        Ok(0) => {}
+                        Ok(wal) => emptied.push(wal),
+                        Err(e) => tracing::warn!(
+                            actor = name,
+                            error = %e,
+                            "the WAL checkpoint of an idle actor database failed"
+                        ),
+                    }
+                }
+                emptied
+            });
+            let Some(emptied) = emptied.await else { return };
+            databases += emptied.len() as u64;
+            bytes += emptied.iter().sum::<u64>();
+        }
+        if databases > 0 {
+            tracing::info!(
+                floor,
+                databases,
+                bytes,
+                elapsed_ms = self
+                    .env
+                    .clock
+                    .monotonic()
+                    .saturating_sub(started)
+                    .as_millis() as u64,
+                "emptied the WAL of idle actor databases"
+            );
+        }
+    }
+
     /// Retention (m6-storage §5): deletes closed segments older than
     /// `history` whose records the window's base covers (the newest snapshot
     /// no newer than the window's start, [`retention_plan`]), and none from
@@ -1872,8 +1930,15 @@ impl Node {
 }
 
 /// Takes a snapshot every `snapshot_interval` when something was applied
-/// since the last one (its own marker does not count).
+/// since the last one (its own marker does not count), then empties the WAL
+/// of the actor databases that did not change in that interval.
 pub(crate) async fn snapshot_loop(node: std::sync::Weak<Node>, interval: Duration) {
+    // What was applied an interval ago, and the pass that covered it already:
+    // an idle node does not open its databases again.
+    let Some(mut idle_since) = node.upgrade().map(|n| n.store().applied.get()) else {
+        return;
+    };
+    let mut checkpointed = None;
     loop {
         let Some(n) = node.upgrade() else { return };
         let sleep = n.env.clock.sleep(interval);
@@ -1886,6 +1951,11 @@ pub(crate) async fn snapshot_loop(node: std::sync::Weak<Node>, interval: Duratio
         if let Err(e) = n.snapshot_if_changed("interval").await {
             tracing::warn!(error = %e.message, "scheduled snapshot failed");
         }
+        if checkpointed != Some(idle_since) {
+            n.checkpoint_idle_sql(idle_since).await;
+            checkpointed = Some(idle_since);
+        }
+        idle_since = n.store().applied.get();
     }
 }
 

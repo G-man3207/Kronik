@@ -617,6 +617,38 @@ fn held_on(dir: &Path, disk_reserve: u64, free: Option<Arc<AtomicU64>>) -> Proc 
     p
 }
 
+/// ADR 0005 §7: an actor that does not change for a snapshot interval gives
+/// its WAL back, also when it went idle before the node's start and nothing
+/// opened its database since.
+#[test]
+fn the_wal_of_an_idle_actor_is_reclaimed_after_an_interval() {
+    let dir = tempdir();
+    let sql = dir.path().join("branches/main/sql");
+    let wal = |actor: &str| {
+        let mut file = kronik_store::sql::actor_file(&sql, actor).into_os_string();
+        file.push("-wal");
+        std::fs::metadata(file).unwrap().len()
+    };
+    {
+        let p = start(dir.path(), 5);
+        p.deploy("notes");
+        p.send("notes/before", "add", "hello");
+        assert!(wal("notes/before") > 0);
+    }
+    assert!(wal("notes/before") > 0, "a stop does not checkpoint");
+    let p = start_with(dir.path(), 5, None, None, Some(Duration::from_millis(200)));
+    p.send("notes/n", "add", "hello");
+    let hash = p.node.store().state_hash().unwrap();
+    for _ in 0..200 {
+        if wal("notes/before") == 0 && wal("notes/n") == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((wal("notes/before"), wal("notes/n")), (0, 0));
+    assert_eq!(p.node.store().state_hash().unwrap(), hash);
+}
+
 /// The audit hold (ADR 0084): retention keeps every segment past the
 /// export's floor; once free disk is below `[audit] hold_release` it
 /// deletes as before, and root inputs are still admitted (review H2).

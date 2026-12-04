@@ -52,3 +52,16 @@ the hash of the applied state and of the encoded records still in the log.
 - Revisit this if integrity must be cheap on the first request after start,
   or if the in-memory path is served under load: hashing live connections
   can still stall an apply that needs those connections.
+
+## Amendment (2026-12-03): a checkpoint during the copy
+
+A checkpoint takes no apply lock, so the epoch does not show it: the one after
+an erasure, the one of a retention pass, and the one of idle actors
+([ADR 0005](0005-sql-state.md), amendment of the same date). One that emptied
+the WAL between the copy of a database file and the copy of its WAL left its
+pages in neither, and the request answered with the hash of an older state. The
+copy now reads the WAL's header before and after it, and is made again when
+they differ: a WAL that begins again has new salts, and an emptied one has no
+header. The epoch still says that no record was applied meanwhile. The private
+copy that `kronik upgrade check` reads beside a running daemon is made the same
+way.

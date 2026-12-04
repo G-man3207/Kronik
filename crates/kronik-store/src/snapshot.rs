@@ -2,6 +2,7 @@
 //! §8): consistent copies of `state.db` and every actor database at one
 //! LSN, their installation, and the state hash.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -344,16 +345,34 @@ impl SqlActor {
             .map_err(sqlite)?;
         Ok(busy == 0)
     }
+
+    /// The size of the database's WAL file; 0 without one (in memory).
+    pub(crate) fn wal_bytes(&self) -> u64 {
+        self.conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::metadata(with_suffix(Path::new(p), "-wal")).ok())
+            .map_or(0, |m| m.len())
+    }
 }
 
 /// Retries when the applied LSN moves between per-database copies.
 const SNAPSHOT_LSN_RETRIES: usize = 128;
+
+/// Attempts of [`copy_db`] at one database.
+const COPY_RETRIES: usize = 8;
+
+#[cfg(test)]
+type CopyHook = Box<dyn Fn(&Path)>;
 
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_APPLY_LOCK_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs once inside `state_hash`, on the hashing thread, not under the apply lock.
     static STATE_HASH_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    /// Runs inside `copy_db` with the database's path, between its files.
+    static COPY_DB_HOOK: std::cell::RefCell<Option<CopyHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// SQL actors from a `state.db` copy.
@@ -451,18 +470,61 @@ impl Drop for HashStaging {
 
 /// Copies a database and its WAL or journal. Skips `-shm`: SQLite rebuilds it,
 /// and a partial index would hide frames the copy should see.
-fn copy_db(from: &Path, to: &Path) -> Result<(), StoreError> {
+///
+/// A checkpoint needs no apply lock. One that empties the WAL between the two
+/// copies would leave its pages in neither, so the copy is made again when
+/// the WAL was emptied or begun again meanwhile.
+fn copy_db(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).map_err(io)?;
+        std::fs::create_dir_all(parent)?;
     }
-    copy_private(from, to).map_err(io)?;
-    for suffix in ["-wal", "-journal"] {
-        let src = with_suffix(from, suffix);
-        if src.is_file() {
-            copy_private(&src, &with_suffix(to, suffix)).map_err(io)?;
+    let wal = with_suffix(from, "-wal");
+    for _ in 0..COPY_RETRIES {
+        let begun = wal_header(&wal)?;
+        copy_private(from, to)?;
+        #[cfg(test)]
+        COPY_DB_HOOK.with_borrow(|hook| {
+            if let Some(f) = hook {
+                f(from);
+            }
+        });
+        for suffix in ["-wal", "-journal"] {
+            let src = with_suffix(from, suffix);
+            if src.is_file() {
+                copy_private(&src, &with_suffix(to, suffix))?;
+            }
+        }
+        if wal_header(&wal)? == begun {
+            return Ok(());
+        }
+        for suffix in ["", "-wal", "-journal"] {
+            match std::fs::remove_file(with_suffix(to, suffix)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
     }
-    Ok(())
+    Err(std::io::Error::other(
+        "the WAL was checkpointed during every copy",
+    ))
+}
+
+/// The header of a WAL, whose salts change when the WAL begins again; `None`
+/// when the WAL is missing or empty.
+fn wal_header(wal: &Path) -> std::io::Result<Option<[u8; 32]>> {
+    let mut header = [0; 32];
+    match std::fs::File::open(wal).and_then(|mut f| f.read_exact(&mut header)) {
+        Ok(()) => Ok(Some(header)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl Store {
@@ -569,12 +631,12 @@ impl Store {
     fn copy_and_hash(&self, state_path: &Path, epoch: u64) -> Result<Option<String>, StoreError> {
         let staging = HashStaging::create(state_path)?;
         let dest_state = staging.0.join("state.db");
-        copy_db(state_path, &dest_state)?;
+        copy_db(state_path, &dest_state).map_err(io)?;
         let actors = sql_actors_at(&dest_state)?;
         for name in &actors {
             let src = self.actor_db_path(name)?;
             let dest = staging.0.join(actor_file(Path::new("sql"), name));
-            copy_db(&src, &dest)?;
+            copy_db(&src, &dest).map_err(io)?;
         }
         if !epoch_stable(self, epoch) {
             return Ok(None);
@@ -1418,15 +1480,7 @@ fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
 fn applied_lsn_from_private_copy(file: &Path) -> Option<Lsn> {
     let dir = PrivateDir::create()?;
     let dest = dir.0.join("actor.db");
-    copy_private(file, &dest).ok()?;
-    // The journal, if any, must sit beside the copy under SQLite's own name.
-    // Skip `-shm`: a partial index would hide WAL frames the copy should see.
-    for suffix in ["-wal", "-journal"] {
-        let src = with_suffix(file, suffix);
-        if src.is_file() {
-            copy_private(&src, &with_suffix(&dest, suffix)).ok()?;
-        }
-    }
+    copy_db(file, &dest).ok()?;
     // Read-write so SQLite can recover the WAL into the copy only.
     open_applied_lsn(&dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).ok()
 }
@@ -1856,6 +1910,98 @@ mod tests {
         let out = store.raise_idle_sql(50, 64).unwrap();
         assert_eq!(out.blocked, ["a/idle"], "{out:?}");
         assert!(!file.exists(), "stamping must not invent an empty database");
+    }
+
+    /// ADR 0005 §7: the WAL of a database that has not changed since `floor`
+    /// goes, into the file; the others keep theirs, and nothing else moves.
+    #[test]
+    fn the_wal_of_an_idle_actor_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for one: the idle actor's connection was closed long ago.
+        let store = crate::file_store(dir.path(), 1);
+        let create = "CREATE TABLE notes (body TEXT)";
+        store.apply(&[crate::sql_turn(1, "idle", create)]).unwrap();
+        store.apply(&[crate::sql_turn(2, "busy", create)]).unwrap();
+        let file = |key: &str| actor_file(&dir.path().join("sql"), &format!("notes/{key}"));
+        let wal = |key: &str| {
+            let wal = with_suffix(&file(key), "-wal");
+            std::fs::metadata(wal).unwrap().len()
+        };
+        let (idle, busy) = (wal("idle"), wal("busy"));
+        assert!(idle > 0 && busy > 0);
+        let hash = store.state_hash().unwrap();
+        let locks = crate::apply_lock_acquires();
+        assert_eq!(store.checkpoint_idle("notes/idle", 1).unwrap(), idle);
+        assert_eq!(store.checkpoint_idle("notes/busy", 1).unwrap(), 0);
+        assert_eq!(crate::apply_lock_acquires(), locks);
+        assert_eq!((wal("idle"), wal("busy")), (0, busy));
+        // What was in the WAL is in the file: a copy of the file alone has it.
+        let copy = dir.path().join("only-the-file.db");
+        std::fs::copy(file("idle"), &copy).unwrap();
+        assert_eq!(marker_of(&copy), 1);
+        assert_eq!(store.state_hash().unwrap(), hash);
+        assert_eq!(store.replay_from().unwrap(), 1);
+        // Nothing to do a second time, and the next change goes on from there.
+        assert_eq!(store.checkpoint_idle("notes/idle", 2).unwrap(), 0);
+        store
+            .apply(&[crate::sql_turn(3, "idle", "CREATE TABLE more (body TEXT)")])
+            .unwrap();
+        assert!(wal("idle") > 0);
+    }
+
+    /// A turn that is open on the database keeps its WAL, and the turn's
+    /// savepoint; a missing database is not created.
+    #[test]
+    fn an_open_turn_keeps_its_wal_and_a_missing_database_stays_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 8);
+        store
+            .apply(&[crate::sql_turn(1, "a", "CREATE TABLE notes (body TEXT)")])
+            .unwrap();
+        {
+            let db = store.sql.get("notes/a").unwrap();
+            db.lock().unwrap().begin_turn(&opts()).unwrap();
+            db.lock()
+                .unwrap()
+                .execute("CREATE TABLE more (body TEXT)", &[])
+                .unwrap();
+            assert_eq!(store.checkpoint_idle("notes/a", 1).unwrap(), 0);
+            let turn = db.lock().unwrap().end_turn(true).unwrap();
+            assert_eq!(turn.ddl, ["CREATE TABLE more (body TEXT)"]);
+        }
+        assert!(store.checkpoint_idle("notes/a", 1).unwrap() > 0);
+        assert_eq!(store.checkpoint_idle("notes/none", 1).unwrap(), 0);
+        assert!(!actor_file(&dir.path().join("sql"), "notes/none").exists());
+    }
+
+    /// Checkpoints run outside the apply lock, so the apply epoch does not
+    /// move with one: an integrity copy that overlaps it must still hold
+    /// every committed page.
+    #[test]
+    fn a_checkpoint_during_an_integrity_copy_does_not_move_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 8);
+        store
+            .apply(&[crate::sql_turn(1, "a", "CREATE TABLE notes (body TEXT)")])
+            .unwrap();
+        let file = actor_file(&dir.path().join("sql"), "notes/a");
+        let wal_len = |db: &Path| std::fs::metadata(with_suffix(db, "-wal")).unwrap().len();
+        assert!(wal_len(&file) > 0, "the schema is in the WAL");
+        assert!(wal_len(&dir.path().join("state.db")) > 0);
+        let before = store.state_hash().unwrap();
+        let s = store.clone();
+        COPY_DB_HOOK.set(Some(Box::new(move |path| {
+            if path.file_name().is_some_and(|n| n == "state.db") {
+                s.db().checkpoint();
+            } else {
+                let db = s.sql.get("notes/a").unwrap();
+                assert!(db.lock().unwrap().checkpoint_durable().unwrap());
+            }
+            assert_eq!(wal_len(path), 0, "the checkpoint ran");
+        })));
+        let during = store.state_hash();
+        COPY_DB_HOOK.set(None);
+        assert_eq!(during.unwrap(), before);
     }
 
     #[test]

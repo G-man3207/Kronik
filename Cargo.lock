@@ -2325,6 +2325,7 @@ dependencies = [
  "kronik-core",
  "kronik-proto",
  "prost",
+ "rusqlite",
  "tempfile",
  "thiserror",
  "tokio",

@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The bundled SQLite is pinned (#1117, ADR 0005).** A test fails when the
+  linked SQLite is another version, and the determinism checks that a SQLite
+  upgrade needs are tests; ADR 0005 says how far the engine version covers
+  SQLite.
+- **Idle SQL actors give their WAL back (#1117, ADR 0005).** After each
+  `[retention] snapshot_interval` the daemon empties the WAL of every actor
+  database that did not change in that interval; it kept up to 4 MiB per actor
+  until retention passed its last change.
+- **The integrity hash is exact beside a checkpoint (#1117, ADR 0153).** `GET
+  /v1/integrity` could answer with the hash of an older state when a
+  checkpoint fell between its copies of a database and its WAL.
 - **The aarch64 installer runs (#1113, ADR 0100).** The Release workflow
   installs the attested aarch64 archive on an arm64 runner, with `install.sh`
   and with the Action, before it makes the draft. No check had ever executed
