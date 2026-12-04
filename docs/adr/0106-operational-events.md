@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
+- **Updated:** 2026-12-04 (the native proof's runs, and #1004)
 
 ## Context
 
@@ -171,8 +172,9 @@ receiver in a capped Docker `network none` namespace. The native scenario passed
 actual SSE resume, WS, CLI, HMAC negative cases, 503/backoff, lost ACK, durable
 restart, replay, old pending pin and new-key identity continuity. An earlier
 native acknowledgement wait timed out; the instrumented run passed, but its
-cause was not observed and is not claimed fixed. Native proof does not replace
-real member/leader/zero-actor metadata or unified IO producer acceptance.
+cause was not observed and is not claimed fixed (amendment 2026-12-04). Native
+proof does not replace real member/leader/zero-actor metadata or unified IO
+producer acceptance.
 
 The changed receiver also flushes a real successful response's headers while
 withholding its body. The native consumer kept both API and durable cursors,
@@ -185,6 +187,34 @@ adoption fact; it does not attach an unsupported AuditEvent origin field or
 activate an import factory. The canonical imported-origin consumer is preserved
 separately from that exact held Root edge. All other reachable ordinary event,
 secret-sidecar, cursor, HMAC, replay and revocation consumers remain selected.
-This source cohort has not been built or executed; the historical native receipts
-above are not transferred to it, and do not establish genuine Member, registered
-source, zero-actor metadata or the separately held unified IO path.
+This source cohort has not been built or executed (amendment 2026-12-04); the
+historical native receipts above are not transferred to it, and do not establish
+genuine Member, registered source, zero-actor metadata or the separately held
+unified IO path.
+
+## Amendment (2026-12-04): the native proof's runs, and what #1004 explains
+
+- **The proof passed with v0.6.1.** `scripts/e2e-events.py` passed by hand
+  with v0.6.1 on Docker 26.1.5 on 2026-11-30 (#1062; the table "Acceptance
+  scripts run by hand" in `CONTRIBUTING.md`). v0.5.0 and v0.6.0 failed it at
+  the redelivery after the restart with the webhook's key rotated (#1004).
+- **What #1004 was.** A webhook's retry re-prepares its pending batch when
+  the batch's retained secret publication has gone stale, at an inventory
+  rebuild or one `[secrets] refresh` after it was taken. The webhook's rewind
+  dropped the pending batch, so the prepare built a different one and the
+  stream parked on `disclosure_conflict`; the proof's `refresh = "1s"` made
+  that happen in every run. #1055 fixed it: the rewind keeps the pending
+  batch that is next after the cursor in its generation
+  (`crates/kronik-fleet/src/webhook.rs`).
+- **The earlier timeout stays unexplained.** The Consequences' second
+  paragraph records an acknowledgement wait that timed out. #1004's failure
+  is at an earlier wait, for the redelivery's response headers, before any
+  acknowledgement, and nothing recorded ties the two. That run kept no log,
+  so its cause is still not observed, and "not claimed fixed" stands.
+- **The source cohort.** The last paragraph's Root source selection consumed
+  the Mapper's typed adoption fact.
+  [ADR 0162](0162-member-seams-wait-for-a-member-runtime.md) removed that
+  fact with the metadata-source pipeline that only tests constructed (#331),
+  so that cohort is not what ships. The binary's `Events` has the native
+  source only, and that is what the v0.6.1 run exercised. Member, registered
+  source, zero-actor metadata and the unified IO path are still unproven.

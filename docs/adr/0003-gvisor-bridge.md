@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25, amended 2026-12-03 (sandbox metrics, installation)
+  and 2026-12-04 (sandbox id, overlay medium, the doctor's sandbox check)
 
 ## Context
 
@@ -47,7 +48,7 @@ single `runsc` binary is no longer a complete install.
 ### 1. Running a foreign actor
 
 Kronik runs each foreign actor in its own sandbox, as a child process, without
-`--detach`:
+`--detach` (the sandbox id and the overlay flag: amendment 2026-12-04):
 
 ```text
 runsc --root /run/kronik/runsc --platform=systrap --network=sandbox \
@@ -79,7 +80,7 @@ are in the spike notes.
 ### 3. Bridge: one `runsc port-forward --stream` per connection
 
 To open a connection, Kronik listens on a new Unix socket in a directory only
-it can access (mode 0700), runs
+it can access (mode 0700), runs (the sandbox id: amendment 2026-12-04)
 
 ```text
 runsc --root /run/kronik/runsc port-forward --stream <socket> kronik-foreign-<name> <port>
@@ -268,9 +269,10 @@ quota the numbers are similar except for the tails.
   - File I/O goes through the sentry and gofer and is slower than native; the
     brief expects this, and the spike did not measure it. The rootfs is an
     overlay (runsc's default `--overlay2=root:self`, with its filestore in the
-    rootfs directory): writes there never reach the bundle and do not survive
-    the sandbox. Only bind mounts such as `foreign/<name>/data` persist, and
-    they cannot be replayed.
+    rootfs directory; the daemon passes `root:memory`, amendment 2026-12-04):
+    writes there never reach the bundle and do not survive the sandbox.
+    Only bind mounts such as `foreign/<name>/data` persist, and they cannot
+    be replayed.
   - Thread creation and new connections are slow in the sandbox: a new
     connection costs about 7 ms of sandbox CPU on the test VPS, so clients
     should keep connections alive.
@@ -291,7 +293,8 @@ quota the numbers are similar except for the tails.
   - The daemon runs as root (v0.1) and can create network namespaces.
   - A smoke test starts a minimal sandbox with the chosen flags, connects
     through `port-forward --stream` and deletes it. It takes about 0.15 s and
-    catches seccomp, AppArmor and systrap problems on unusual hosts.
+    catches seccomp, AppArmor and systrap problems on unusual hosts. (The
+    check runs `runsc ... do /bin/true` instead: amendment 2026-12-04.)
 
 ## Amendment (2026-12-03): sandbox metrics and installation
 
@@ -325,3 +328,27 @@ bytes that Kronik is tested with.
 **The numbers on Ubuntu 24.04 (Context).** The recheck that the context asked for
 was not made, and the sentence that asked for it is gone: the measurements are a
 record of the spike's VPS.
+
+## Amendment (2026-12-04): the sandbox id, the overlay medium and the doctor's sandbox check
+
+Three statements above describe the spike, and the code has moved on:
+
+- **The sandbox id.** §1 and §3 name the sandbox `kronik-foreign-<name>`. The
+  id is `kronik-foreign-` and 16 hex digits of the BLAKE3 hash of the name
+  (`container_id` in `crates/kronik-foreign/src/runtime.rs`), so that all
+  ids have one length: runsc resolves an id by prefix, and
+  `kronik-foreign-pay` was a prefix of `kronik-foreign-payments`. At start
+  the daemon deletes every leftover `kronik-foreign-*` sandbox, ids named
+  the old way included ([the M7 design](../design/m7-foreign.md), §3).
+- **The overlay medium.** The daemon passes `--overlay2=root:memory` to
+  `run` and `restore` (`sandbox_flags` in the same file), not runsc's
+  default `root:self`. Writes outside the actor's `/data` stay in the
+  sandbox's memory and count against its memory limit instead of filling
+  the host's disk. They still never reach the bundle and do not survive the
+  sandbox.
+- **The doctor's sandbox check.** `kronik doctor`'s `sandbox` check
+  (`crates/kronik/src/doctor.rs`) runs `runsc --platform=<platform>
+  --network=none do /bin/true` under a temporary runsc root, with a timeout
+  of 30 s. It does not connect through `port-forward --stream`. A failure
+  is `FOREIGN_UNAVAILABLE`, and only a warning unless the configuration
+  asks for KVM.

@@ -1,7 +1,8 @@
 # 0092. The master key is a seed wrapped by a KMS or HSM
 
-- **Status:** Accepted for B1 KMS lifecycle and the reviewed optional PKCS#11 helper design in ADR 0093; helper implementation evidence is recorded separately.
-- **Date:** 2026-10-28, amended 2026-10-30
+- **Status:** Accepted for B1 KMS lifecycle and the reviewed optional PKCS#11 helper design in ADR 0093; helper implementation evidence is recorded separately. The `pkcs11` source shipped in v0.5.0 (amendment 2026-12-04).
+- **Date:** 2026-10-28, amended 2026-10-30 and 2026-12-04 (the `pkcs11`
+  source shipped)
 
 ## Context
 
@@ -54,7 +55,7 @@ readers and must use the provider-aware source too.
   | `aws` | KMS Encrypt/Decrypt with an encryption context |
   | `gcp` | Cloud KMS encrypt/decrypt with AAD |
   | `azure` | Key Vault wrapkey/unwrapkey, RSA-OAEP-256 |
-  | `pkcs11` (accepted design; implementation pending) | AES-256-GCM byte encryption/decryption through the optional `kronik-keyhelper`, ADR 0093 |
+  | `pkcs11` (implemented; shipped in v0.5.0, amendment 2026-12-04) | AES-256-GCM byte encryption/decryption through the optional `kronik-keyhelper`, ADR 0093 |
 
 - **The provider is needed at start only.** Start retries for `[keys]
   start_timeout` (default 60 s), then stops with `KEY_SOURCE_UNAVAILABLE`.
@@ -151,3 +152,16 @@ readers and must use the provider-aware source too.
   These are emulator and Linux-host results, not real-cloud IAM, macOS
   runtime, SoftHSM or PKCS#11 verification.
 
+## Amendment (2026-12-04): the `pkcs11` source shipped in v0.5.0
+
+The table in "Decision" marked `pkcs11` as an accepted design whose
+implementation was pending. It is implemented: with `[keys] source = "pkcs11"`
+the seed is wrapped and unwrapped with AES-256-GCM through the separate
+`kronik-keyhelper` process (`crates/kronik-keyhelper`; the daemon's side is
+`crates/kronik-privacy/src/key_source/pkcs11.rs`). v0.5.0 is the first release
+whose notes list it (M23 B6) and that carries the signed helper asset
+`kronik-keyhelper-x86_64-unknown-linux-gnu.tar.gz`; every release since does.
+The amendment of 2026-12-04 to
+[ADR 0093](0093-pkcs11-through-a-helper-process.md) says what its proof
+against SoftHSM2 covers and what is still open (#1105). The B1 evidence above
+is unchanged and still says nothing about PKCS#11.

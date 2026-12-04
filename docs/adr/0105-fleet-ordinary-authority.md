@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
+- **Updated:** 2026-12-04 (the binary uses the fleet path, and its proof ran)
 
 ## Context
 
@@ -105,9 +106,36 @@ before protocol close remains an error. Both boundaries were exercised over
 real mutual TLS. These component receipts do not substitute for the combined
 current fleet/ordinary-authority or real member/leader race proof.
 
-The current Root adoption is source-only. Its buffered enrollment transport,
-retained startup original, ordinary TokenStore producer and actual native API
-and command-line consumers must be adopted together. No historical component
-or native-product receipt establishes that newer source cohort. Concrete Member
-and registered-source factories remain independently required, not substituted
-with a native fallback or an apparently ready empty resource.
+When this was written, the Root adoption was source-only; the binary now
+uses it (amendment 2026-12-04). Its buffered enrollment transport, retained startup original, ordinary TokenStore producer
+and actual native API and command-line consumers must be adopted together. No
+historical component or native-product receipt establishes that newer source
+cohort. Concrete Member and registered-source factories remain independently
+required, not substituted with a native fallback or an apparently ready empty
+resource.
+
+## Amendment (2026-12-04): the binary uses the fleet path, and its proof ran
+
+The last paragraph said that the Root adoption was source-only. The binary
+uses it, and its proof ran:
+
+- `kronik serve` opens the fleet and starts its outbound connection (`open`
+  and `start` in `crates/kronik/src/fleet.rs`) and installs it on the API
+  (`Api::with_fleet`; `crates/kronik-api/src/fleet.rs`, which admits a
+  request through the ordinary `TokenStore` and its `FleetToken`).
+  `kronik fleet enroll`, `status` and `revoke`
+  (`crates/kronik/src/cli/fleet.rs`) call `POST /v1/fleet/enroll`,
+  `GET /v1/fleet` and `POST /v1/fleet/revoke`.
+- `scripts/e2e-fleet.py` passed by hand with v0.6.1 on Docker 26.1.5 on
+  2026-11-30 (#1062; the table "Acceptance scripts run by hand" in
+  `CONTRIBUTING.md`): a real binary enrolls through a real SNAT hop, follows
+  events over SSE and WebSocket, keeps its identity over a restart, is
+  refused with the wrong CA or certificate, and a revocation closes its
+  stream.
+
+That run is the native scenario. The proof of the member/leader
+final-admission path (the Consequences' first paragraph) and the Member and
+registered-source factories are still required before a whole M29
+acceptance claim. [ADR 0162](0162-member-seams-wait-for-a-member-runtime.md)
+removed the Member-only seams, `Host::Registered` among them, until a real
+producer exists.

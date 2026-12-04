@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-30
+- **Updated:** 2026-12-04 (what the cluster-status route answers)
 
 ## Context
 
@@ -28,9 +29,9 @@ causal trace, proposals/diffs, approve/promote, dead letters/resend, deployment
 timeline and cluster status. Server-side policy and PII projection remain the
 same as CLI/MCP. The UI shows responses, effects, state and per-target grounding
 rather than an aggregate confidence alone. Missing cluster integration is an
-actual API error, never a synthetic healthy status. Mutation forms require an
-explicit reason, expose dry-run, and disable unavailable scopes with explanation;
-the server remains the final authority.
+actual API error, never a synthetic healthy status (amendment 2026-12-04).
+Mutation forms require an explicit reason, expose dry-run, and disable
+unavailable scopes with explanation; the server remains the final authority.
 
 Use native landmarks, headings, links, labels, buttons, details and tables.
 Navigation moves focus to the view heading; loading/results/errors are announced.
@@ -103,3 +104,25 @@ Browser and accessibility packages are acceptance-only tools, not product
 runtime dependencies. Human review, public M10 flow and actual integrated
 cluster status must be recorded separately and cannot be fabricated by the
 synthetic fixture or a green unit test.
+
+## Amendment (2026-12-04): what the cluster-status route answers
+
+The Decision says that missing cluster integration is an actual API error.
+`GET /v1/cluster/status` does not answer one: it answers 200 on every node,
+with that node's real observation.
+
+- A node that is not a member of a cluster, as every native installation is,
+  answers `{"member": false}` (the route in `crates/kronik-api/src/lib.rs`).
+  That is not a synthetic healthy status: it claims no member, term or
+  leader. [ADR 0162](0162-member-seams-wait-for-a-member-runtime.md) removed
+  the member seam that nothing installed and kept this answer (#336).
+- Since M16, `Api::with_cluster` takes a `ClusterStatus`, and `kronik serve`
+  installs it on the member that leads shard 0, whose API is the cluster's
+  (`Cluster::status_fn`, `crates/kronik/src/serve.rs`). That member answers
+  its real report in the member shape of
+  `docs/reference/cluster-status.schema.json`
+  ([ADR 0162](0162-member-seams-wait-for-a-member-runtime.md), amendment
+  2026-12-04; [ADR 0169](0169-a-leader-runs-the-whole-node.md)).
+
+The UI's cluster view (`clusterView` in `ui/app.js`) shows what the route
+answers and adds no status of its own, so the rest of the paragraph holds.

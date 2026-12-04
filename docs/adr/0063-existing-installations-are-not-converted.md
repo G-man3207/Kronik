@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (2026-11-13). Implemented as the behavior of `kronik serve --init`. An in-place migration is the alternative; it is kept out of this decision as a separate, optional patch.
 - **Date:** 2026-11-07
+- **Updated:** 2026-12-04 (what has run under systemd)
 
 ## Context
 
@@ -30,5 +31,14 @@ Re-initializing is documented in the operations guide: ship the data (or take a 
 
 - No privileged code walks the data directory; the unsafe-allowlisted surface is smaller by the migration module.
 - Moving an installation takes a restore, and foreign actors' persistent data does not move with it automatically.
-- Nothing here has been run on a host with systemd; the decision logic is a pure function with unit tests.
+- When this was decided, nothing here had been run on a host with systemd; the decision logic is a pure function with unit tests. The nonroot init and the restore have since run under systemd 255 (amendment 2026-12-04).
 - Revisit if operators need to keep foreign actors' data across the change: that is the case for the in-place migration.
+
+## Amendment (2026-12-04): the nonroot init and the restore ran under systemd
+
+The consequence that nothing here had run on a host with systemd described the tree of 2026-11-07. Since then:
+
+- The installed fixture of the manual `isolation` workflow ([ADR 0133](0133-isolation-proofs-on-hosted-runners.md)) runs `kronik serve --init --rootless` on an empty data directory, which the nonroot service adopts and hands over to its user, and later `kronik restore` as root into the nonroot service's directory, after which the proof finds no file of the data directory owned by root. It passed on 2026-11-14 on GitHub-hosted Ubuntu 24.04 runners with systemd 255 (the status line of [ADR 0062](0062-non-root-systemd-units.md); [ADR 0064](0064-foreign-isolation-conformance.md), "Evidence boundary").
+- The `root` job of the same workflow runs `kronik serve --init --root` on a fresh runner; it passed on 2026-12-03 ([ADR 0027](0027-systemd-unit-hardening.md), "The foreign suite under the installed root unit").
+
+No run refuses an installation of the other kind. That refusal and the rerun of the same kind are still checked only by the unit tests of `admit_data_directory` in `crates/kronik/src/init.rs`.

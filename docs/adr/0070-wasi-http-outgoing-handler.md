@@ -1,9 +1,10 @@
 # 0070. Standard `fetch` through `wasi:http/outgoing-handler` as an `http.fetch` effect
 
-- **Status:** Accepted (the M22 spike proved §2 and §3's secret mapping for TypeScript `fetch`; §5 blocked on Wasmtime)
+- **Status:** Accepted. §1 to §4 are implemented and tested since v0.4.0; the
+  gate of §5 has not opened (amendment 2026-12-04)
 - **Date:** 2026-10-27, amended 2026-11-07 (the gate of §5), 2026-11-26
-  (the gate is checked by hand) and 2026-12-03 (a turn under `kronik-sim`,
-  and `pollable.ready`)
+  (the gate is checked by hand), 2026-12-03 (a turn under `kronik-sim`, and
+  `pollable.ready`) and 2026-12-04 (what is implemented)
 
 ## Current decision
 
@@ -592,3 +593,26 @@ request's body is complete (both planted by hand). In `kronik-runtime`,
 `only_the_effect_a_turn_waits_for_can_wake_it` and
 `asking_whether_a_response_is_ready_runs_no_request` pin the two halves of
 `ready`.
+
+## Amendment (2026-12-04): §1 to §4 are implemented
+
+The status line gave the state of the spike of 2026-10-27 (§6): §2 and §3's
+secret mapping proved for TypeScript `fetch`, §5 blocked. §1 to §4 shipped
+in v0.4.0 (`CHANGELOG.md`) as M22's implementation, with what the spike did
+not cover: the real gate's capability check, records and replay, forks and
+simulators, and, since the amendment of 2026-12-03, `kronik-sim`'s executor.
+
+- The interception and the mapping of §2 and §3 are
+  `crates/kronik-runtime/src/host/wasi_http.rs`, the allowlist of §4 is
+  `crates/kronik-runtime/src/allowlist.rs`, and the build of §4 is
+  `crates/kronik/src/project/build.rs`.
+- `crates/kronik-runtime/tests/wasi_http.rs` tests determinism under random
+  latency, `handle` order, secret headers, streamed bodies, waits that can
+  never finish and error codes. The guest `counter-wasi-http` runs in the
+  scheduler's effect tests (`crates/kronik-sched/tests/effects.rs`), in forks
+  with simulators (`crates/kronik-fork/tests/simulators.rs`) and in the
+  `wasi-http` scenario of `kronik-sim`.
+
+What remains is §5. Its gate has not opened, so M22's third criterion stays
+deferred and is checked by hand as the amendments of 2026-11-07 and
+2026-11-26 say.

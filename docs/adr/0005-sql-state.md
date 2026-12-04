@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25
+- **Updated:** 2026-12-04 (a snapshot copies every database at the applied LSN)
 
 ## Current decision
 
@@ -462,7 +463,8 @@ Measured (warm page cache, real disk):
   gave production@150 (`at-lsn/inverted-from-head`), at 76 µs each on the
   development machine. Inversion cannot cross a `migrate` with DDL; such
   ranges use the snapshot path.
-- **(c) Consistent snapshots without pausing the applier.**
+- **(c) Consistent snapshots without pausing the applier** (M6 built exact
+  copies instead: amendment 2026-12-04).
   - Copy `state.db` and every SQL database changed since the previous
     snapshot with the backup API (205 µs for a 104 KiB database in memory).
     Unchanged files are hard-linked from the previous snapshot, since
@@ -538,7 +540,8 @@ from `[env]` in `.cargo/config.toml`, and sessions are called through
     can never fail where the turn passed.
 - **M3:** needs the per-actor changeset index, production cursors and
   overlays as in 8.
-- **M6:** fuzzy snapshots and hard links for unchanged actors, as in 8.
+- **M6:** fuzzy snapshots and hard links for unchanged actors, as in 8
+  (M6 built exact copies instead: amendment 2026-12-04).
 - **M8:** the `_subject` gap is decided (6): option B. A turn with a
   default subject cannot write a table that has no `_subject` column.
 - **SQLite upgrades** go through `kronik upgrade check`, plus re-running the
@@ -626,3 +629,21 @@ tests of `kronik-store` and fail on their own when SQLite changes under them:
 An upgrade changes the constant after these pass and after the reading that no
 test does: the uses of `sqlite3_randomness` (§4), and the functions, pragmas
 and virtual tables that the new version adds (§5).
+
+## Amendment (2026-12-04): a snapshot copies every database at the applied LSN
+
+§8 (c) planned fuzzy snapshots: each copy at its own `applied_lsn` ≤ L,
+rolled forward to L on restore, with the files of unchanged actors
+hard-linked from the previous snapshot. M6 built neither
+([the M6 design](../design/m6-storage.md), §2, "Consistency").
+
+`Store::snapshot_to` (`crates/kronik-store/src/snapshot.rs`) reads the
+applied LSN L under the store's apply lock, then copies `state.db` and every
+actor database with `VACUUM INTO`, each copy under the apply lock and only
+while the applied LSN is still L. When an apply has moved it, the pass
+deletes its copies and starts again, at most 128 times. So every file of a
+snapshot is at exactly L, a restore rolls no copy forward to L, and every
+actor database is copied again, changed or not. `VACUUM INTO` copies live
+rows only, so pages that an erasure freed never reach a snapshot (M8).
+Turns keep running during a snapshot; an apply waits for the copy in
+progress.

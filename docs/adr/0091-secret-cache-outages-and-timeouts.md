@@ -1,8 +1,9 @@
 # 0091. Secret cache, outages and complete retained-value coverage
 
-- **Status:** Accepted design for M23 B2–B5 and the shared M28 confidentiality
-  boundary; implementation and exercised evidence are tracked separately on
-  [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status).
+- **Status:** Accepted for M23 B2–B5 and the shared M28 confidentiality
+  boundary. Implemented and shipped in v0.5.0 (amendment 2026-12-04).
+- **Updated:** 2026-12-03 (foreign starts in a sandbox), 2026-12-04
+  (implemented and shipped in v0.5.0; scrub-only copies at rest)
 - **Supersedes:** the parked two-method backend trait and observed-current-only coverage assumptions.
 
 ## Context
@@ -21,7 +22,7 @@ Every value carries ADR 0090 provenance: trusted backend/public binding, referen
 
 ### Operational cache
 
-External values are memory-only and zeroizing. The built-in encrypted store remains the only built-in write source; external cache values are never mirrored into it. Guest data that can contain a revealed value remains subject to the complete scrub boundary below.
+External values are memory-only and zeroizing (for scrubbing, see the amendment of 2026-12-04). The built-in encrypted store remains the only built-in write source; external cache values are never mirrored into it. Guest data that can contain a revealed value remains subject to the complete scrub boundary below.
 
 - Warm fresh access performs no network request.
 - Cold access is bounded by the configured Env deadline (default two seconds); failure produces the existing recorded effect-error behavior for a new effect.
@@ -82,7 +83,7 @@ Forks never fetch. Their configuration/link epoch remains the fork point plus ex
 
 ## Acceptance evidence required
 
-This design does not preclaim tests. Exercise cold/warm/stale/deadline boundaries, typed revocation, pagination/truncation and authority attacks, generation races, failed/reserved publication, cross-restart closure from log/state/snapshots, changed environment values, no-network replay, unrelated-actor progress, foreign starts, and no leaked needles from every affected API/export/marker. See [the M23 design](../design/m23-secret-backends.md); observed results are
+This design does not preclaim tests (the amendment of 2026-12-04 names the evidence since). Exercise cold/warm/stale/deadline boundaries, typed revocation, pagination/truncation and authority attacks, generation races, failed/reserved publication, cross-restart closure from log/state/snapshots, changed environment values, no-network replay, unrelated-actor progress, foreign starts, and no leaked needles from every affected API/export/marker. See [the M23 design](../design/m23-secret-backends.md); observed results are
   tracked on [the project status page](https://github.com/G-man3207/Kronik/wiki/Project-status).
 
 ## Amendment (2026-12-03): foreign starts in a sandbox
@@ -117,3 +118,10 @@ actor.
 
 A microVM or trusted actor's start uses the same resolver and was not run with
 a linked name, and neither was a start against a real cloud.
+
+## Amendment (2026-12-04): implemented and shipped in v0.5.0
+
+The status said that the implementation and its exercised evidence were tracked separately. M23 B2–B5 implemented this decision, and v0.5.0 shipped it (`CHANGELOG.md`, "External secret backends (M23 B2–B6)"). One later decision changes a rule above; the rest stands.
+
+- **Scrub-only copies at rest.** "Operational cache" keeps external values in memory only. Since [ADR 0142](0142-scrub-only-copies-of-external-secret-versions.md), also in v0.5.0, the node keeps an encrypted, scrub-only copy of each external version it records in `keys/secrets.db` (`crates/kronik-privacy/src/scrub_copies.rs`), so a restart completes the retained-value coverage also when the backend no longer serves a version. A copy is read only into the scrub inventory: it never answers an effect, a fork, a reveal or a foreign actor, and the operational cache, `max_stale` and the rules for forks above are unchanged.
+- **Evidence.** `crates/kronik/tests/secret_backends.rs` runs the real daemon against a stand-in for OpenBao, the DST scenario `secret-outage` (`scripts/dst.sh`) runs turns while a backend hangs, and `scripts/e2e-secrets.py` runs criteria 2 and 3 of the M23 design and the outages against OpenBao, moto and the GCP and Azure emulators; since 2026-12-03 the `secret-backends` job of the `nightly` workflow runs it (#1107). The foreign starts are the amendment of 2026-12-03. Nothing has run against a real cloud.

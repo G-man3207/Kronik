@@ -1,6 +1,7 @@
 # 0120. Collecting blobs: roots, leases and a two-phase sweep
 
-- **Status:** Accepted (2026-11-13), amended 2026-11-18
+- **Status:** Accepted (2026-11-13), amended 2026-11-18 and 2026-12-04 (the
+  dry run's reasons)
 - **Date:** 2026-11-13
 
 ## Context
@@ -133,8 +134,9 @@ this costs one comparison per blob, not a scan of the log.
 without roots, each with why: `loose` (no committed record ever referenced
 it: a crash before commit, a failed turn's creation, a rejected upload),
 `released` (its last holder released it at an LSN), `out-of-retention` (its
-last reference is below the floor) or `fork-deleted`; with its size, its last
-referencing LSN and its subject (shown only with `pii:read`).
+last reference is below the floor) or `fork-deleted` (amendment 2026-12-04);
+with its size, its last referencing LSN and its subject (shown only with
+`pii:read`).
 `kronik blobs inspect <hash>` lists the roots that keep one.
 
 ## Alternatives
@@ -168,3 +170,13 @@ referencing LSN and its subject (shown only with `pii:read`).
 - Revisit for the cluster (M16): an outbox row is a pin, and a blob must be
   on every replica of the shard before the record that references it
   commits.
+
+## Amendment (2026-12-04): the dry run's reasons
+
+Section 6 lists `fork-deleted` among the reasons a dry run gives. It was
+never built. The reasons are `loose`, `released`, `out-of-retention` and
+`erased`, the last for a blob whose subject was erased through its key
+version (`UnrootedReason` in `crates/kronik-sched/src/blob_gc.rs`).
+`fork-deleted` cannot occur in main's store: a fork writes its blobs into
+its own space, which is deleted with it
+([M26 §6.6](../design/m26-blobs.md#66-the-dry-run-and-inspection)).

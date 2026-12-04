@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (2026-11-13)
 - **Date:** 2026-11-13
+- **Updated:** 2026-12-04 (`put`, `retain` and `release` work)
 
 ## Context
 
@@ -74,8 +75,9 @@ interface blobs {
 ```
 
 The world `actor` imports it. It lands whole in M25's first WIT change;
-`put`, `retain` and `release` trap with `NOT_IMPLEMENTED` until M26's slices
-make them work, and no release ships in between.
+`put`, `retain` and `release` trapped with `NOT_IMPLEMENTED` until M26's
+slices made them work, and no release shipped in between (amendment
+2026-12-04).
 
 ### 2. Reads are functions of their arguments
 
@@ -167,3 +169,17 @@ implementation and keep their API.
 - The `wasi:http` 0.2 change is covered by the determinism transcript test of
   ADR 0070 (100 runs with jittered latency) with a body above the threshold.
 - Revisit when the WASI 0.3 gate opens.
+
+## Amendment (2026-12-04): `put`, `retain` and `release` work
+
+Section 1 said that `put`, `retain` and `release` trap with
+`NOT_IMPLEMENTED` until M26's slices make them work. M26 made them work, and
+v0.5.0 shipped M25 and M26 together (`CHANGELOG.md`). They buffer the net
+changes to what the actor holds, which the turn's record carries
+(`TurnRecord.blob_refs`), within `blob_bytes_per_actor`
+(`crates/kronik-runtime/src/host/blobs.rs`).
+
+`NOT_IMPLEMENTED` is left only for a turn without a blob host, on a node
+with blobs off: there every function of the interface traps with it. In
+`describe`, every function of the interface traps because `describe` must
+not use blobs.

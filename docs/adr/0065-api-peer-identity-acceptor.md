@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (2026-11-13). Implemented; the boundary driver passed on 2026-11-14 on GitHub-hosted Ubuntu 24.04 runners (virtual machines on AMD and Intel hosts).
 - **Date:** 2026-11-07
+- **Updated:** 2026-12-04 (the tests' results)
 
 ## Context
 
@@ -21,4 +22,8 @@ Forwarding is bounded to 64 pending connections. Channel EOF/protocol failure st
 
 The acceptor is a small initial-namespace trust boundary, not a second API/authentication stack. Its setup uses syscall-only post-fork code before protected keys exist. The data-directory lock remains in the daemon and unrelated child descriptors are closed.
 
-The standalone boundary regression exchanges real Unix connections from host UID 0, a distinct allocated operator and the service user, checks acceptor host UID/capabilities/namespace from outside, and asserts bounded failure after terminating the owned acceptor. Full integration additionally checks those identities and bearer-token override in durable operations/audit state after daemon restart. No execution result is claimed for these new tests.
+The standalone boundary regression exchanges real Unix connections from host UID 0, a distinct allocated operator and the service user, checks acceptor host UID/capabilities/namespace from outside, and asserts bounded failure after terminating the owned acceptor. Full integration additionally checks those identities and bearer-token override in durable operations/audit state after daemon restart. No execution result was claimed for these tests when they were new; both have since passed (amendment 2026-12-04).
+
+## Amendment (2026-12-04): the regression and the integration passed
+
+The last sentence of "Consequences and proof" was written before any run. Both tests have a result. The standalone boundary regression (`crates/kronik/tests/rootless_boundary.rs`) and the full integration of the installed program proof (`uid_audit` and `acceptor_restart` in `scripts/isolation-conformance.py`: deployments made as host UID 0, as the operator, as the service user and with a bearer token keep those identities in the durable audit after a restart of the daemon, and the acceptor's death fails the daemon, which restarts) passed on 2026-11-14 on GitHub-hosted Ubuntu 24.04 runners, through the manual `isolation` workflow ([ADR 0133](0133-isolation-proofs-on-hosted-runners.md); [ADR 0064](0064-foreign-isolation-conformance.md), "Evidence boundary").

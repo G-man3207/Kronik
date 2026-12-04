@@ -2,6 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-27
+- **Updated:** 2026-12-04 (`kronik history --operations` and the retained
+  secret inventory exist)
 
 ## Context
 
@@ -146,8 +148,8 @@ is a log record.
   fixture (I16). Binaries from before M28 cannot open a log that has one,
   as with any new kind.
 - The log becomes the complete audit trail (I5). `kronik history
-  --operations`, which the build brief promises, can later read the same
-  records.
+  --operations`, which the build brief promises, reads the same records
+  (amendment 2026-12-04).
 - Re-sent batches duplicate lines, so consumers must dedup by (`lsn`,
   `effect`, `record_hash`). This is documented with the sink formats.
 - The file sink truncates its newest file to the last newline at start, so
@@ -168,7 +170,8 @@ is a log record.
   unrelated turn. Two actual OTLP binary tests also passed.
 - These are not physical fsync-repair, cloud IAM or HSM proofs. Historical
   archive misordering is not repaired. Complete retained external/deleted
-  secret inventory across restart remains M23 work.
+  secret inventory across restart was left to M23, which shipped it in
+  v0.5.0 (amendment 2026-12-04).
 
 ## Amendment (2026-11-13): keyed `kronik.audit/v3` lines
 
@@ -186,3 +189,17 @@ public hashes from the source records. The
 sink names keep `v2` (`audit-v2-<sequence:020>.jsonl`, `audit/v2/`): it
 names the numbered-slot scheme, the names are frozen, and v3 lines go into
 them.
+
+## Amendment (2026-12-04): operations history and the secret inventory exist
+
+Two consequences above described later work as not done. Both are done:
+
+- **`kronik history --operations`** exists since v0.4.0. It reads the
+  operator audit through `GET /v1/audit`, the consumer that `kronik audit
+  show` uses, with the same `admin` scope, so it reads the `AuditEvent`
+  records of this decision (`crates/kronik/src/cli/mod.rs`;
+  `docs/reference/cli.md`, "kronik history --operations").
+- **The retained secret inventory** is complete across restart since
+  v0.5.0, external and deleted versions included: see the amendment of
+  2026-12-04 to [ADR 0082](0082-what-leaves-the-node.md). An export still
+  stalls without moving its cursor while the inventory is not certified.
