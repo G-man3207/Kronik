@@ -894,11 +894,25 @@ fn times_come_from_the_record() {
     let r = record("counter/a", root_key(), http("/r", &[]), vec![]);
     let s = turn_span(&r);
     assert_eq!(s.end_time_unix_nano, start + 1_000);
+    // An effect done within its first microsecond lasts 1 µs too: Jaeger
+    // flags a span with no duration.
+    let r = record(
+        "counter/a",
+        root_key(),
+        http("/r", &[]),
+        vec![call_effect(0, "counter/b", 300, 0)],
+    );
+    let all = spans(&turn(&r), &ActorKeys::Omit);
+    assert_eq!(
+        (all[1].start_time_unix_nano, all[1].end_time_unix_nano),
+        (start + 300_000, start + 301_000)
+    );
 }
 
 /// A callee's turn (millisecond logical time, possibly ahead) is clamped
 /// into its caller's call effect when both are in one batch, and its own
-/// effects follow it.
+/// effects follow it. A span wholly after or before its parent keeps 1 µs
+/// at that edge: Jaeger flags a span with no duration.
 #[test]
 fn clamp_puts_children_inside_their_parents() {
     let a = actor("counter/a");
@@ -943,7 +957,54 @@ fn clamp_puts_children_inside_their_parents() {
         }
     }
     let call = by_id(&effect_span_id(&IDS, &root, 0));
-    assert_eq!(all[0].start_time_unix_nano, call.end_time_unix_nano);
+    let t0 = T0 * 1_000_000;
+    assert_eq!(
+        (call.start_time_unix_nano, call.end_time_unix_nano),
+        (t0 + 100_000, t0 + 500_000)
+    );
+    // The callee lies wholly after the call: it and its effect keep the
+    // call's last microsecond.
+    for s in &all[..2] {
+        assert_eq!(
+            (s.start_time_unix_nano, s.end_time_unix_nano),
+            (t0 + 499_000, t0 + 500_000),
+            "{}",
+            s.name
+        );
+    }
+    // A callee in the caller's millisecond that is done before the call
+    // starts keeps the call's first microsecond.
+    let mut early = callee.clone();
+    early.logical_time_ms = T0;
+    early.effects.clear();
+    let mut all = spans(
+        &Turn {
+            open: &caller_open,
+            ..turn(&early)
+        },
+        &ActorKeys::Omit,
+    );
+    all.extend(spans(&turn(&caller), &ActorKeys::Omit));
+    clamp(&mut all);
+    assert_eq!(
+        (all[0].start_time_unix_nano, all[0].end_time_unix_nano),
+        (t0 + 100_000, t0 + 101_000)
+    );
+    // A parent shorter than that still holds its child.
+    let span = |id: u8, parent: &[u8], start: u64, end: u64| Span {
+        trace_id: vec![1; 16],
+        span_id: vec![id; 8],
+        parent_span_id: parent.to_vec(),
+        start_time_unix_nano: start,
+        end_time_unix_nano: end,
+        ..Default::default()
+    };
+    let mut all = [span(1, &[], 10, 10), span(2, &[1; 8], 20, 30)];
+    clamp(&mut all);
+    assert_eq!(
+        (all[1].start_time_unix_nano, all[1].end_time_unix_nano),
+        (10, 10)
+    );
 }
 
 /// An `EffectRecord` written before `offset_us` (field 80) existed: it
@@ -1321,6 +1382,16 @@ fn three_actors(headers: &[(&str, &str)]) {
     );
     assert_eq!(all.len(), 5);
     assert!(all.iter().all(|s| s.trace_id == trace_id(ROOT)));
+    // Clamped into its caller's call, no span lasts less than 1 µs, which
+    // Jaeger would flag (counter/x lies wholly before b's call).
+    for s in &all {
+        assert!(
+            s.end_time_unix_nano >= s.start_time_unix_nano + 1_000,
+            "{} lasts {} ns",
+            s.name,
+            s.end_time_unix_nano.saturating_sub(s.start_time_unix_nano)
+        );
+    }
     let ids: Vec<&[u8]> = all.iter().map(|s| s.span_id.as_slice()).collect();
     let roots: Vec<&Span> = all.iter().filter(|s| s.parent_span_id.is_empty()).collect();
     assert_eq!(roots.len(), 1);

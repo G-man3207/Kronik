@@ -696,7 +696,8 @@ fn effect_span(
         name: e.kind.clone(),
         kind: span::SpanKind::Client as i32,
         start_time_unix_nano: start,
-        end_time_unix_nano: start.saturating_add(e.duration_us.saturating_mul(1_000)),
+        // At least 1 µs, as a turn: Jaeger flags a span with no duration.
+        end_time_unix_nano: start.saturating_add(e.duration_us.max(1).saturating_mul(1_000)),
         attributes: a,
         status: if failed { error(status_label) } else { None },
         ..Default::default()
@@ -860,7 +861,9 @@ pub fn spans(turn: &Turn, keys: &ActorKeys) -> Vec<Span> {
 /// Clamps every span whose parent is in `spans` into the parent's time,
 /// until nothing moves (each pass settles one more level). Turn times have
 /// millisecond resolution and can run ahead of the wall clock, so a callee
-/// may otherwise start outside its caller's call effect.
+/// may otherwise start outside its caller's call effect. A span wholly
+/// after or before its parent keeps 1 µs at that edge, as far as the
+/// parent lasts that long: Jaeger flags a span with no duration.
 ///
 /// shortcut: a callee is clamped only when its caller's span is in the same
 /// batch (callees commit first, so often it is not), so a re-export cut
@@ -891,12 +894,17 @@ pub fn clamp(spans: &mut [Span]) {
             if lo > hi {
                 continue;
             }
-            let clamped = (
+            let (mut start, mut end) = (
                 s.start_time_unix_nano.clamp(lo, hi),
                 s.end_time_unix_nano.clamp(lo, hi),
             );
-            if clamped != (s.start_time_unix_nano, s.end_time_unix_nano) {
-                (s.start_time_unix_nano, s.end_time_unix_nano) = clamped;
+            // Wholly outside, it landed on one edge: 1 µs from there.
+            if end.saturating_sub(start) < 1_000 {
+                end = start.saturating_add(1_000).min(hi);
+                start = end.saturating_sub(1_000).max(lo);
+            }
+            if (start, end) != (s.start_time_unix_nano, s.end_time_unix_nano) {
+                (s.start_time_unix_nano, s.end_time_unix_nano) = (start, end);
                 moved = true;
             }
         }
