@@ -2,7 +2,8 @@
 
 - **Status:** Accepted (decided under the maintainers' delegation of the
   cluster track, 2026-11-30)
-- **Date:** 2026-11-30
+- **Date:** 2026-11-30, amended 2026-12-04 (blobs and API tokens are
+  covered)
 
 ## Context
 
@@ -57,4 +58,24 @@ A follower's append costs a fetch whenever code, keys or secrets change:
 rare compared with turns, and the keystore copy is small. Whole-store copies
 are simple and carry deletions, but grow with the stores; revisit with
 incremental copies if a keystore or secret store reaches megabytes. Blobs
-and API tokens are not covered yet (design doc §9).
+and API tokens are not covered yet (design doc §9; they are since ADR 0175:
+amendment 2026-12-04).
+
+## Amendment (2026-12-04): blobs and API tokens
+
+Blobs and API tokens are covered since
+[ADR 0175](0175-blobs-and-tokens-reach-a-majority.md) (#1073), and the
+design's §9 no longer lists them:
+
+- **Blobs.** Before a follower writes a leader's entries, it also fetches
+  every blob they reference that its copy of the shard's store lacks
+  (`/blob/<name>`), checked as `kronik restore` checks one. Shards above 0
+  have blob stores of their own, fetched the same way.
+- **Tokens.** Before a follower writes a `ClusterMeta` entry of shard 0, it
+  copies the leader's token store (`/tokens`). The leader writes such an
+  entry after each change of the token store and answers the request that
+  made the change once it has committed.
+
+The fetches of this ADR run beside the group's driver and last while their
+leader is heard from, since
+[ADR 0174](0174-a-follower-fetches-beside-its-group.md).

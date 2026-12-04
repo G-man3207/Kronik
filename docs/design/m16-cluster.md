@@ -47,12 +47,17 @@ its leader is the only replica that appends.
   (`<data>/branches/main/log`), so a v0.1 node is shard 0 and its turn ids
   stay valid. Shards above 0 are §8.
 - **The cluster's own records**: the members, their addresses and labels
-  (`ClusterMeta`) and the configurations (`ClusterConfig`). In phase A they
-  are entries of shard 0's log, whose leader is the one member that changes
-  anything (ADR 0169). A metadata group of its own comes with shards above
-  0, when no shard's leader speaks for the whole cluster. A member keeps
-  the members it has read from the log in `<data>/cluster/members`, with
-  the LSN it covers.
+  (`ClusterMeta`) and the configurations (`ClusterConfig`). They are
+  entries of shard 0's log, whose leader is the one member that changes
+  anything (ADR 0169): shard 0's group is the metadata group, with shards
+  above 0 too (§8, item 1). The leader of shard 0 still speaks for the
+  whole cluster with several shards: the shard map, the configuration that
+  the other shards copy, the barriers, the rate limits and the API are its
+  (ADR 0171). A group of its own would add a second election and a second
+  leader for the configuration and the barriers to agree with, without
+  deciding anything that shard 0 does not (ADR 0169's amendment of
+  2026-12-04). A member keeps the members it has read from the log in
+  `<data>/cluster/members`, with the LSN it covers.
 
 Every member is a voter or a learner of every group, so a group has at most
 as many replicas as the cluster has members; three members give the
