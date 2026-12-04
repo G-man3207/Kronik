@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (2026-11-14)
 - **Date:** 2026-11-13
+- **Updated:** 2026-12-04 (the runs)
 - **Relates to:** ADR 0064 (the conformance proof), ADR 0095 and 0096 (the
   microVM level), ADR 0110 (hosted workflows start only by hand)
 
@@ -106,6 +107,21 @@ proof.
   day. A result on a hosted runner says nothing about bare metal or another
   distribution, and a cached tool bundle was built on an earlier image of the
   same runner (its provenance says which).
-- Nothing here has been run yet. The workflow is written against the runner as
-  documented; the first runs are expected to need fixes, and those runs, not
-  this ADR, are the evidence.
+- Nothing here had been run when this was written; the proofs have since
+  passed (amendment 2026-12-04). The workflow is written against the runner
+  as documented; the first runs were expected to need fixes, and those runs,
+  not this ADR, are the evidence.
+
+## Amendment (2026-12-04): the proofs have run
+
+The last consequence was written before the first run. The m21,
+microvm-tools and m20 jobs passed on 2026-11-14: m21 once with Ubuntu's
+restriction active and once with it lifted, and m20 on runners with nested
+KVM on AMD and on Intel hosts ([ADR 0064](0064-foreign-isolation-conformance.md),
+"Evidence boundary"; `CHANGELOG.md`, v0.5.0).
+[ADR 0095](0095-pinned-firecracker-guest.md) lists the M20 runs with their
+hosts, a failed one among them, because the artifacts expire after 30 days.
+The `root` job passed in hosted run 47208809247 on 2026-12-03
+([ADR 0027](0027-systemd-unit-hardening.md), "The foreign suite under the
+installed root unit"). The rest of the consequences holds: a run's
+artifact, not this ADR, is the evidence.
