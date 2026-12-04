@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (2026-11-13)
 - **Date:** 2026-11-13
+- **Updated:** 2026-12-04 (blobs without a keystore, and kind 19)
 
 ## Context
 
@@ -147,7 +148,7 @@ their `BlobRef` is complete like every other changes nothing about them.
   reference anyway; a reference alone would not be enough to find a blob's
   subject, and retention could compact the creating record while references
   remain. Self-describing references have none of these problems. Envelope
-  kind 19 stays reserved in case review prefers it.
+  kind 19 stays reserved in case review prefers it (amendment 2026-12-04).
 
 ## Consequences
 
@@ -160,7 +161,7 @@ their `BlobRef` is complete like every other changes nothing about them.
   version, created when missing) and `Sealer::blob_keys(subject)`, without a
   schema change; keystore backups cover the keys as before. A node without a
   keystore refuses blobs with a subject; tests and the simulator use a fixed
-  test key.
+  test key (amendment 2026-12-04).
 - Log format v1 gains two optional `BlobRef` fields: additive (I16), with a
   compatibility fixture of a `b3s:` reference.
 - How erase, reseal and restore use this is specified in
@@ -168,3 +169,22 @@ their `BlobRef` is complete like every other changes nothing about them.
 - Revisit if subject key rotation is ever exposed for data subjects (blobs
   would keep their identity version and seal with it), or if a production
   pilot shows that cross-subject duplicates cost too much disk.
+
+## Amendment (2026-12-04): blobs without a keystore, and kind 19
+
+- **Without a keystore, a subject's blob is named, not refused.** A sealer
+  without a keystore (`Sealer::plain`, which tests and the simulator use)
+  takes a blob with a subject: `Sealer::blob_keys` names it with the fixed
+  test key of version 1 (`test_subject_key`) and seals nothing. Only a read
+  that needs a sealed blob's key finds none, and it fails with
+  `KEYSTORE_INCOMPLETE` (`blob_key` in `crates/kronik-privacy/src/sealer.rs`;
+  `crates/kronik-blob/src/lib.rs`). The test
+  `without_a_keystore_a_fixed_test_key_names_blobs` pins this.
+- **Kind 19.** Nothing in `crates/kronik-proto` marks the reservation. The
+  `records!` table in `crates/kronik-proto/src/lib.rs` lists the kinds in
+  use; 19 is not among them, so a reader rejects it as an unknown kind
+  (`DecodeError::UnknownKind`), like any kind not listed. The reservation is
+  recorded only in the design notes: the table of changes in
+  [M25 §8.1](../design/m25-streaming-bodies.md#81-changes) and the table of
+  field numbers in
+  [M24 §6.6](../design/m24-connections.md#66-field-numbers-shared-with-m25-and-m26).

@@ -3,7 +3,9 @@
 - **Status:** Accepted (2026-11-13)
 - **Date:** 2026-11-13
 - **Amended:** 2026-11-13: live connections and a retention bound (see
-  [the amendment](#amended-2026-11-13-live-connections-and-a-retention-bound))
+  [the amendment](#amended-2026-11-13-live-connections-and-a-retention-bound));
+  2026-12-04: the tests that verify decision 2 (see
+  [the amendment](#amendment-2026-12-04-the-tests-that-verify-decision-2))
 
 ## Context
 
@@ -99,9 +101,9 @@ What bears on the answer:
   accepted. Replay never touches a live socket (I7).
 - In a cluster, frames for a connection come from one shard leader.
 - Verified by a runtime test (a foreign id traps with
-  `CONNECTION_NOT_HELD`), a deploy-free scheduler test with two actors, and
-  the DST property that a client receives frames only from its connection's
-  owner.
+  `CONNECTION_NOT_HELD`; amendment 2026-12-04), a deploy-free scheduler test
+  with two actors, and the DST property that a client receives frames only
+  from its connection's owner.
 - Revisit if a production app needs cross-actor fan-out that the hop cannot
   carry. Shared edges are the planned extension.
 
@@ -248,3 +250,24 @@ its earlier turns left them, in production and in replay.
   nothing reaches that connection's client), an identity replay of such a
   session with an empty diff, and the deterministic simulation's C8 on the
   seeds that found it.
+
+## Amendment (2026-12-04): the tests that verify decision 2
+
+The first list of Consequences names a runtime test in which a foreign id
+traps with `CONNECTION_NOT_HELD`. The amendment of 2026-11-14 removed that
+trap and the error code, and the test went with them; the 2026-11-13
+amendment's "another actor's live connection traps" is superseded the same
+way. What verifies that only the owner's turns reach a connection now:
+
+- the runtime test `live_connections_are_held_dead_ids_are_dropped`
+  (`crates/kronik-runtime/tests/connections.rs`): a dead id and another
+  actor's live connection are recorded as dropped and the turn commits; a
+  malformed id traps;
+- the scheduler test
+  `another_actors_connection_is_dropped_and_its_client_gets_nothing`
+  (`crates/kronik-sched/tests/connections.rs`) and the replay test
+  `another_rooms_connection_is_dropped_the_same_way_in_replay`
+  (`crates/kronik-fork/tests/connections.rs`);
+- the deterministic simulation's property C6, that a client gets frames
+  only from its connection's owner
+  (`crates/kronik-sim/src/scenario/connections.rs`).

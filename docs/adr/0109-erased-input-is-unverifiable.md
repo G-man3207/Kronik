@@ -2,7 +2,8 @@
 
 - **Status:** Accepted (2026-11-13)
 - **Date:** 2026-11-08, amended 2026-11-13 (points 1, 3, 5, 7 and 8,
-  issues #27-#29 and #49; points 1, 5, 7 and 9, #73)
+  issues #27-#29 and #49; points 1, 5, 7 and 9, #73) and 2026-12-04 (which
+  human output shows a count of 0)
 
 ## Context
 
@@ -201,10 +202,31 @@ workaround.
 
 No format, WIT, engine-id or public-API break: the diff summary and upgrade
 report gain an additive field (`#[serde(default)]`), the CLI's `--json` gains
-the same optional field and its human output a line only when it is non-zero.
+the same optional field and its human output a line only when it is non-zero
+(amendment 2026-12-04).
 ADR 0108's rules 8-11 are unchanged; this decision reads the same erasure
 signal one layer up.
 
 Revisit if per-turn erasure metadata is ever recorded (the index scan could
 then be skipped), or if a real change is ever found hiding inside a turn
 reported unverifiable - the count's usages then grow a per-turn diff.
+
+## Amendment (2026-12-04): which human output shows a count of 0
+
+The Consequences say that the CLI's human output gains a line only when the
+count is non-zero. That sentence is from 2026-11-08. Point 5, as amended
+with the ruling of 2026-11-13 (#73), says that `kronik upgrade check` shows
+the count also when it is 0. Point 5 is the rule for the upgrade check, and
+the code follows it:
+
+- `kronik upgrade check` shows `Unverifiable` right under its verdict, also
+  when the count is 0 (`0 turns (none met erased data)`): `render` and
+  `unverifiable_text` in `crates/kronik/src/upgrade.rs`, pinned by the test
+  `the_unverifiable_count_is_always_shown`. Its `--json` always carries
+  `unverifiable`.
+- The human output of a fork's diff and of a proposal's summary
+  (`pii_masked_field` in `crates/kronik/src/cli/fork.rs`) shows the line only
+  when the count is non-zero. That is the case the sentence still describes.
+  Their `--json` carries `DiffSummary.unverifiable`, which defaults to 0.
+
+The decision and the ruling are unchanged.
