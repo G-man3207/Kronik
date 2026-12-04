@@ -222,8 +222,8 @@ asks for `/snapshots/<s>`, per shard
 - Run as root over the nonroot service's data directory, `init` and `join`
   give up root for its owner before they write in it; `join` writes the
   master key, which is outside it, first.
-- `kronik cluster leave` (not built yet) will hand the member's leadership
-  to another, remove it from the configuration and mark it removed.
+- `kronik cluster leave` marks the member removed, hands over every shard it
+  leads and takes it out of every shard's group (§8, item 13).
 
 ## 7. Transport
 
