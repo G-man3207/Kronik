@@ -116,3 +116,16 @@ and I4). DST requires determinism in everything the scheduler does.
   integration recipe, not additional evidence of a run here.
 - Revisit if a backend needs spans while a turn is still running. That
   would need live spans in addition to these.
+
+## Amendment (2026-12-04): no span shorter than 1 µs
+
+"Times" gives an effect span `EffectRecord.duration_us` and clamps
+children into their parents. Both could export a span with no duration:
+an effect done within the record's first microsecond, and a callee that
+lies wholly after or before its caller's `actor.call` span, which the
+clamp put on that edge. Jaeger 2.22 reports such a span as one of
+negative duration, and `demo/vps-otel.sh` failed on it now and then
+(#1156). An effect span now lasts at least 1 µs, as a turn span did, and
+a clamped span keeps 1 µs at the edge it landed on (all of its parent,
+were that shorter). The times stay functions of the records and the
+batch (m28-otel §3.3).

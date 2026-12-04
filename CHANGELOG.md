@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **No exported span lasts zero time (#1156).** A callee whose turn lay
+  wholly after or before its caller's `actor.call` span was clamped onto
+  that edge with no duration, and an effect done within its first
+  microsecond had none either. Jaeger 2.22 reports such a span as one of
+  negative duration, and `demo/vps-otel.sh` failed on it now and then.
+  Every span now lasts at least 1 µs: a clamped span keeps 1 µs at the
+  edge it landed on, and an effect span is at least 1 µs long, as a turn
+  span already was.
+
 ## v0.6.5 — 2026-12-04
 
 The cluster (M16 of the build brief), not yet accepted, and the fixes,

@@ -274,7 +274,8 @@ that says how it was caused:
 - **Effect span start:** a new `EffectRecord.offset_us` (field 80), the
   effect's start as an offset from the turn's start (the same monotonic
   clock as M11's duration). Records without it start at the turn's start.
-- **Effect span end:** start + `duration_us`.
+- **Effect span end:** start + `duration_us`, at least 1 µs after the
+  start (below).
 - **Phase B work:** set `duration_us` for `actor.call`, crypto and reveal
   effects too; today only fetch sets it.
 - **Children inside parents**: `logical_time_ms` has
@@ -286,6 +287,12 @@ that says how it was caused:
   callee's times depend on where a batch was cut: a re-export cut
   differently can send the same span with other times. A wall-clock start
   in µs in the record would remove this and is a follow-up.
+- **No span shorter than 1 µs:** an effect can take less than the
+  record's microsecond, and a span that lies wholly after or before its
+  parent would land on that edge, both with no duration, which Jaeger
+  2.22 reports as a negative one. A turn or effect span lasts at least
+  1 µs, and a clamped span keeps 1 µs at the edge it landed on (all of
+  its parent, were that shorter).
 - **Clocks:** the times are what the record says. They are never the
   exporter's clock, so a re-export or a late export gives the same span.
 
