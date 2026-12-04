@@ -1962,20 +1962,25 @@ fn derived_state(store: &Store, blob_floor: Lsn) -> Result<String, String> {
         } else {
             cols
         };
+        // The pins of saved call outcomes a retention pass prunes below the
+        // floor (`prune_blob_pins`), which a rebuild keeps: not compared,
+        // and they keep no row of the index either.
+        let pruned = |p: &str| {
+            format!(
+                "{p}.source = {} AND {p}.lsn < {blob_floor} \
+                 AND NOT EXISTS (SELECT 1 FROM open_turns o WHERE o.lsn < {p}.lsn)",
+                kronik_store::db::blob_source::DELIVERY
+            )
+        };
         let only = if table == "blobs" {
             format!(
                 " WHERE erased = 0 AND (last_ref_lsn >= {blob_floor} \
-                 OR EXISTS (SELECT 1 FROM blob_pins p WHERE p.hash = blobs.hash) \
-                 OR EXISTS (SELECT 1 FROM blob_refs h WHERE h.hash = blobs.hash))"
+                 OR EXISTS (SELECT 1 FROM blob_pins p WHERE p.hash = blobs.hash AND NOT ({})) \
+                 OR EXISTS (SELECT 1 FROM blob_refs h WHERE h.hash = blobs.hash))",
+                pruned("p")
             )
         } else if table == "blob_pins" && blob_floor > 1 {
-            // Without the saved call outcomes a retention pass prunes below
-            // the floor (`prune_blob_pins`), which a rebuild keeps.
-            format!(
-                " WHERE NOT (source = {} AND lsn < {blob_floor} \
-                 AND NOT EXISTS (SELECT 1 FROM open_turns o WHERE o.lsn < blob_pins.lsn))",
-                kronik_store::db::blob_source::DELIVERY
-            )
+            format!(" WHERE NOT ({})", pruned("blob_pins"))
         } else {
             String::new()
         };

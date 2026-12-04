@@ -22,7 +22,11 @@ test fails when
 - a WebSocket does not get the answers to its frames (a broadcast, an echo, a
   `send-now`) in order, each once, or its SSE stream the broadcasts;
 - it does not with a member that leads no shard 0 killed (`kill -9`) and kept
-  stopped meanwhile, or one of the connections closes;
+  stopped meanwhile, or one of the connections closes. Of a client of a shard
+  that member led, one `send-now` can have been under way: its result did not
+  reach the log, so the new leader's re-run does not send the frame again and
+  answers `now unknown` (M24 criterion 3, ADR 0180 point 5). The frame went
+  out once or not at all;
 - `kronik connections list` does not show every connection, or an operator's
   close does not reach its client;
 - a connection is still open after `kill -9` of the leader of shard 0, its
@@ -135,6 +139,25 @@ class Client:
         return [said, f"e{n}", f"n{n}", "now ok"], said
 
 
+def parted(got, want):
+    """Where what a client got parts from what it should have: the index and
+    a few items of each from there; None when they are the same."""
+    if got == want:
+        return None
+    i = next((i for i, (g, w) in enumerate(zip(got, want)) if g != w), min(len(got), len(want)))
+    return {"at": i, "want": want[i:i + 4], "got": got[i:i + 4]}
+
+
+def unknown_once(got, want):
+    """Whether a client got what it should have but for one `now unknown`
+    for a `now ok`, with its send-now's frame before it or without."""
+    if "now unknown" not in got:
+        return False
+    i = got.index("now unknown")
+    return want in (got[:i] + ["now ok"] + got[i + 1:],
+                    got[:i] + want[i:i + 1] + ["now ok"] + got[i + 1:])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
@@ -159,8 +182,10 @@ def main():
     def connect(member, names):
         return list(pool.map(lambda r: Client(ms[member]["gateway"], r, a.wait), names))
 
-    def rounds(what, clients, numbers, pause):
-        """Every client chats a round per number; the frames come back."""
+    def rounds(what, clients, numbers, pause, lost=()):
+        """Every client chats a round per number; the frames come back. Of a
+        client of a shard in `lost`, whose leader is killed meanwhile, one
+        `now ok` can be `now unknown`, its frame sent once or not at all."""
         want = {c: ([], []) for c in clients}
         for n in numbers:
             for c in clients:
@@ -173,18 +198,23 @@ def main():
             return len(c.ws_frames) >= len(want[c][0]) and len(c.events) >= len(want[c][1])
         while time.time() < deadline and not all(map(settled, clients)):
             time.sleep(0.1)
-        bad = 0
+        bad = unknown = 0
         for c in clients:
-            if c.closed or (c.ws_frames, c.events) != want[c]:
+            frames = list(c.ws_frames)
+            if c.shard in lost and unknown_once(frames, want[c][0]):
+                frames, unknown = want[c][0], unknown + 1
+            if c.closed or (frames, c.events) != want[c]:
                 bad += 1
                 failures.append({what: c.room, "shard": c.shard, "closed": str(c.closed),
                                  "frames": f"{len(c.ws_frames)} of {len(want[c][0])}",
                                  "events": f"{len(c.events)} of {len(want[c][1])}",
-                                 "last": c.ws_frames[-3:]})
+                                 "frames part": parted(c.ws_frames, want[c][0]),
+                                 "events part": parted(c.events, want[c][1])})
             c.ws_frames.clear()
             c.events.clear()
         print(f"{what}: {len(clients) - bad} of {len(clients)} clients got every frame in order, "
-              f"of {len({c.shard for c in clients})} shards", flush=True)
+              f"of {len({c.shard for c in clients})} shards"
+              + (f", {unknown} with a send-now whose outcome is unknown" if unknown else ""), flush=True)
 
     def foreign(what, member):
         if not a.foreign:
@@ -225,11 +255,13 @@ def main():
     try:
         # A member that leads other shards fails while every client chats.
         victim = max(n for n in ms if n != lead)
+        shards = json.loads(ssh(ms[lead]["host"], "kronik cluster status"))["shards"]
+        lost = {s["shard_id"] for s in shards if s["leader_member_id"] == victim}
         stopped.append(victim)
         kill = threading.Timer(2.0, ssh, (ms[victim]["host"],
                                "systemctl kill -s KILL kronik; systemctl stop kronik", False))
         kill.start()
-        rounds(f"member {victim} failed", clients, range(1, a.rounds + 1), 0.25)
+        rounds(f"member {victim} failed", clients, range(1, a.rounds + 1), 0.25, lost)
         kill.join()
         now = leader(ms[lead]["host"])
         if now != lead:
