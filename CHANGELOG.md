@@ -6,6 +6,9 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The integrity hash is exact beside a checkpoint (#1117, ADR 0153).** `GET
+  /v1/integrity` could answer with the hash of an older state when a
+  checkpoint fell between its copies of a database and its WAL.
 - **The aarch64 installer runs (#1113, ADR 0100).** The Release workflow
   installs the attested aarch64 archive on an arm64 runner, with `install.sh`
   and with the Action, before it makes the draft. No check had ever executed

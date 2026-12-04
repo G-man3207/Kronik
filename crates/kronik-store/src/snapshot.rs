@@ -2,6 +2,7 @@
 //! §8): consistent copies of `state.db` and every actor database at one
 //! LSN, their installation, and the state hash.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -349,11 +350,20 @@ impl SqlActor {
 /// Retries when the applied LSN moves between per-database copies.
 const SNAPSHOT_LSN_RETRIES: usize = 128;
 
+/// Attempts of [`copy_db`] at one database.
+const COPY_RETRIES: usize = 8;
+
+#[cfg(test)]
+type CopyHook = Box<dyn Fn(&Path)>;
+
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_APPLY_LOCK_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs once inside `state_hash`, on the hashing thread, not under the apply lock.
     static STATE_HASH_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    /// Runs inside `copy_db` with the database's path, between its files.
+    static COPY_DB_HOOK: std::cell::RefCell<Option<CopyHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// SQL actors from a `state.db` copy.
@@ -451,18 +461,61 @@ impl Drop for HashStaging {
 
 /// Copies a database and its WAL or journal. Skips `-shm`: SQLite rebuilds it,
 /// and a partial index would hide frames the copy should see.
-fn copy_db(from: &Path, to: &Path) -> Result<(), StoreError> {
+///
+/// A checkpoint needs no apply lock. One that empties the WAL between the two
+/// copies would leave its pages in neither, so the copy is made again when
+/// the WAL was emptied or begun again meanwhile.
+fn copy_db(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).map_err(io)?;
+        std::fs::create_dir_all(parent)?;
     }
-    copy_private(from, to).map_err(io)?;
-    for suffix in ["-wal", "-journal"] {
-        let src = with_suffix(from, suffix);
-        if src.is_file() {
-            copy_private(&src, &with_suffix(to, suffix)).map_err(io)?;
+    let wal = with_suffix(from, "-wal");
+    for _ in 0..COPY_RETRIES {
+        let begun = wal_header(&wal)?;
+        copy_private(from, to)?;
+        #[cfg(test)]
+        COPY_DB_HOOK.with_borrow(|hook| {
+            if let Some(f) = hook {
+                f(from);
+            }
+        });
+        for suffix in ["-wal", "-journal"] {
+            let src = with_suffix(from, suffix);
+            if src.is_file() {
+                copy_private(&src, &with_suffix(to, suffix))?;
+            }
+        }
+        if wal_header(&wal)? == begun {
+            return Ok(());
+        }
+        for suffix in ["", "-wal", "-journal"] {
+            match std::fs::remove_file(with_suffix(to, suffix)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
     }
-    Ok(())
+    Err(std::io::Error::other(
+        "the WAL was checkpointed during every copy",
+    ))
+}
+
+/// The header of a WAL, whose salts change when the WAL begins again; `None`
+/// when the WAL is missing or empty.
+fn wal_header(wal: &Path) -> std::io::Result<Option<[u8; 32]>> {
+    let mut header = [0; 32];
+    match std::fs::File::open(wal).and_then(|mut f| f.read_exact(&mut header)) {
+        Ok(()) => Ok(Some(header)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl Store {
@@ -569,12 +622,12 @@ impl Store {
     fn copy_and_hash(&self, state_path: &Path, epoch: u64) -> Result<Option<String>, StoreError> {
         let staging = HashStaging::create(state_path)?;
         let dest_state = staging.0.join("state.db");
-        copy_db(state_path, &dest_state)?;
+        copy_db(state_path, &dest_state).map_err(io)?;
         let actors = sql_actors_at(&dest_state)?;
         for name in &actors {
             let src = self.actor_db_path(name)?;
             let dest = staging.0.join(actor_file(Path::new("sql"), name));
-            copy_db(&src, &dest)?;
+            copy_db(&src, &dest).map_err(io)?;
         }
         if !epoch_stable(self, epoch) {
             return Ok(None);
@@ -1418,15 +1471,7 @@ fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
 fn applied_lsn_from_private_copy(file: &Path) -> Option<Lsn> {
     let dir = PrivateDir::create()?;
     let dest = dir.0.join("actor.db");
-    copy_private(file, &dest).ok()?;
-    // The journal, if any, must sit beside the copy under SQLite's own name.
-    // Skip `-shm`: a partial index would hide WAL frames the copy should see.
-    for suffix in ["-wal", "-journal"] {
-        let src = with_suffix(file, suffix);
-        if src.is_file() {
-            copy_private(&src, &with_suffix(&dest, suffix)).ok()?;
-        }
-    }
+    copy_db(file, &dest).ok()?;
     // Read-write so SQLite can recover the WAL into the copy only.
     open_applied_lsn(&dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).ok()
 }
@@ -1856,6 +1901,36 @@ mod tests {
         let out = store.raise_idle_sql(50, 64).unwrap();
         assert_eq!(out.blocked, ["a/idle"], "{out:?}");
         assert!(!file.exists(), "stamping must not invent an empty database");
+    }
+
+    /// Checkpoints run outside the apply lock, so the apply epoch does not
+    /// move with one: an integrity copy that overlaps it must still hold
+    /// every committed page.
+    #[test]
+    fn a_checkpoint_during_an_integrity_copy_does_not_move_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 8);
+        store
+            .apply(&[crate::sql_turn(1, "a", "CREATE TABLE notes (body TEXT)")])
+            .unwrap();
+        let file = actor_file(&dir.path().join("sql"), "notes/a");
+        let wal_len = |db: &Path| std::fs::metadata(with_suffix(db, "-wal")).unwrap().len();
+        assert!(wal_len(&file) > 0, "the schema is in the WAL");
+        assert!(wal_len(&dir.path().join("state.db")) > 0);
+        let before = store.state_hash().unwrap();
+        let s = store.clone();
+        COPY_DB_HOOK.set(Some(Box::new(move |path| {
+            if path.file_name().is_some_and(|n| n == "state.db") {
+                s.db().checkpoint();
+            } else {
+                let db = s.sql.get("notes/a").unwrap();
+                assert!(db.lock().unwrap().checkpoint_durable().unwrap());
+            }
+            assert_eq!(wal_len(path), 0, "the checkpoint ran");
+        })));
+        let during = store.state_hash();
+        COPY_DB_HOOK.set(None);
+        assert_eq!(during.unwrap(), before);
     }
 
     #[test]
