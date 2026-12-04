@@ -19,6 +19,8 @@ name: nightly
 # - scripts/s3.sh scripts/jaeger.sh demo/vps-otel.sh (M28: a call through
 #   three actors is one trace in Jaeger, and the audit export to S3 is
 #   complete).
+# - scripts/e2e-otelcol.py (M28: the traces, the metrics and the audit export
+#   reach an OpenTelemetry Collector, which refuses none).
 # - scripts/e2e-pkcs11.py (M23 B6: the PKCS#11 master key against SoftHSM2,
 #   from Ubuntu's packages).
 # - scripts/e2e-keys.py (M23 B1: the master key in a KMS, against OpenBao and
@@ -199,7 +201,7 @@ jobs:
         run: scripts/acceptance-m10-hold.sh
 
   otel-jaeger:
-    name: OTel traces in Jaeger and the audit export to S3
+    name: OTel in Jaeger and a Collector, and the audit export
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -219,6 +221,10 @@ jobs:
         env:
           KRONIK_TEST_S3: require
         run: scripts/s3.sh scripts/jaeger.sh demo/vps-otel.sh
+      # The Collector is pinned by digest in the script and listens on
+      # 127.0.0.1 only.
+      - name: Traces, metrics and the audit export in an OpenTelemetry Collector
+        run: python3 scripts/e2e-otelcol.py
 
   pkcs11:
     name: PKCS#11 master key against SoftHSM2
