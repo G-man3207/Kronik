@@ -1551,7 +1551,12 @@ callee's span in its caller's trace; a callee whose call timed out still
 joins its caller's trace when it runs.
 
 - **A collector:** point `endpoint` at the OpenTelemetry Collector's
-  `otlp` receiver (`http` protocol, port 4318) and forward from there.
+  `otlp` receiver (`http` protocol, port 4318) and forward from there. It
+  receives the spans and the metrics. The [audit lines](#the-audit-log) are
+  JSON, not OTLP: to send them through a Collector too, point `[audit] sink`
+  at its `webhook_event` receiver (in the contrib distribution, with
+  `split_logs_at_newline: true`), which makes one log record per line, and an
+  empty one per delivery.
 - **Jaeger** (v2) takes OTLP/HTTP on 4318 itself:
   `docker run --rm -p 127.0.0.1:4318:4318 -p 127.0.0.1:16686:16686
   jaegertracing/jaeger`, then `endpoint = "http://127.0.0.1:4318"` and the
