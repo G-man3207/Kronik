@@ -104,7 +104,9 @@ def main():
         r = request(gw, "GET", f"/counter/{key}")
         if r["status"] != 200:
             raise SystemExit(f"counter/{key}: {r}")
-        return int(r["turn"].split(":")[1]), int(r["body"])
+        # main:LSN on shard 0, main:SHARD:LSN on the others.
+        parts = r["turn"].split(":")
+        return int(parts[1]) if len(parts) == 3 else 0, int(r["body"])
 
     b = f"{run}b"
     b_shard, before = shard(b)
