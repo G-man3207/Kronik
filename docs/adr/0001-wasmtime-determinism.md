@@ -535,4 +535,6 @@ the plain one as a committed turn, and the one of `user:2` as a
 
 `scripts/ci.sh ts` repeats item 5 for every released corpus case on every
 build, so the 50.0.1 data of v0.4.0, v0.4.1 and v0.5.0 stays checked against
-the current engine.
+the current engine. Each release also runs a drill like the one above from
+the previous release's data, and `CONTRIBUTING.md` lists it next to the
+hosted `ci` run.
