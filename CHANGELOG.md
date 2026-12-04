@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A start reads the log once to certify the secret inventory (#1119, ADR
+  0108).** A start whose certification was refused after it had read the
+  log, as on a node that cannot certify, tried 49 more times, and without a
+  coverage watermark each try read the whole retained log. It now tries
+  again only when a try stopped before the log, and leaves the rest to the
+  secret cycle. The first certification is measured and the start keeps
+  waiting for it: with 1 GiB of log, 1 to 4 s on four vCPUs, about a sixth
+  of the replay (`docs/perf.md`). `startup_speed` sets secret versions
+  (`--secrets`) and times a start with and without the watermark.
 - **Retention waits for the bucket (#1118, ADR 0084).** With `[ship] enabled`
   retention keeps a log segment until the bucket has it, also past
   `[retention] history`: a node whose bucket was out of reach for longer

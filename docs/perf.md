@@ -768,6 +768,11 @@ the node serves, in the order of the runs:
   request. The scan opens every sealed request of an effect that can carry a
   secret (ADR 0108, item 8), so in privacy mode each such request costs an
   unseal more; that was not measured.
+- **A start that cannot certify scanned 50 times.** Before 2026-12-04 a
+  start retried a failed certification up to 49 times, and a certification
+  refused after its scan, as on a node that cannot certify, read the whole
+  retained log each time: by the times above, about 200 s for 1 GiB on the
+  Xeon. Now it reads it once and leaves the retries to the secret cycle.
 
 
 ## Privacy mode overhead (M8)
