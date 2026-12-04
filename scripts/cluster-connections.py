@@ -41,13 +41,15 @@ import subprocess
 import sys
 import threading
 import time
+
+import cluster_member
 from concurrent.futures import ThreadPoolExecutor
 
 from m24_ws import Closed, EventStream, WebSocket
 
 
 def ssh(host, cmd, check=True):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+    r = subprocess.run(cluster_member.argv(host, cmd),
                        capture_output=True, text=True, timeout=180)
     if check and r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
@@ -135,7 +137,7 @@ class Client:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--hosts", nargs="+", required=True, help="the members' SSH targets")
+    ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--rooms", type=int, default=32, help="rooms")
     ap.add_argument("--rounds", type=int, default=40, help="rounds during the first failure")
     ap.add_argument("--foreign", help="foreign://NAME/PATH, answered 200")

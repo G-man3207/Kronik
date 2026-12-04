@@ -39,11 +39,13 @@ import sys
 import threading
 import time
 
+import cluster_member
+
 CHAIN = "KRONIK-PARTITION"
 
 
 def ssh(host, cmd):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+    r = subprocess.run(cluster_member.argv(host, cmd),
                        capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stderr.strip()}")
@@ -87,7 +89,7 @@ def request(gateway, method, path, body=None, key=None, timeout=10.0):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--hosts", nargs="+", required=True, help="the members' SSH targets")
+    ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--count", type=int, default=2000, help="forwards")
     ap.add_argument("--rate", type=float, default=40.0, help="new forwards per second")
     ap.add_argument("--workers", type=int, default=16)

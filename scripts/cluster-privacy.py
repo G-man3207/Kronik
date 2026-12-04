@@ -48,6 +48,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import cluster_member
+
 DATA = "/var/lib/kronik"
 
 # The rows and keys of a subject in a member's databases: its keystore, and
@@ -76,7 +78,7 @@ print(json.dumps(found))
 
 
 def ssh(host, cmd, check=True, stdin=None):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd], input=stdin,
+    r = subprocess.run(cluster_member.argv(host, cmd), input=stdin,
                        capture_output=True, text=True, timeout=180)
     if check and r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
@@ -125,7 +127,7 @@ class Test:
         no leader."""
         deadline = time.time() + self.wait
         while True:
-            r = subprocess.run(["ssh", "-o", "BatchMode=yes", self.ms[self.lead]["host"], cmd],
+            r = subprocess.run(cluster_member.argv(self.ms[self.lead]["host"], cmd),
                                capture_output=True, text=True, timeout=180)
             if r.returncode == 0:
                 return json.loads(r.stdout)
@@ -228,7 +230,7 @@ class Test:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--hosts", nargs="+", required=True, help="the members' SSH targets")
+    ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--actors", type=int, default=48, help="counter actors")
     ap.add_argument("--rounds", type=int, default=2, help="erasures with a member killed")
     ap.add_argument("--wait", type=float, default=120.0, help="for a new leader and each answer, s")
