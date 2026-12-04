@@ -557,25 +557,33 @@ whole start, and a peak resident set of 91 MiB against 26 MiB with a
 watermark, at a load average of 41 to 44. That is about 10 us of CPU per
 record, the decode speed of the results below. It decodes up to 4 segments
 at a time, so its transient memory is at most 4 segments (256 MiB at the
-default 64 MiB). It has not been measured with 1 GiB of log, and
-`startup_speed` does not report it. At 3 million records and the same speed
-it is 24 to 43 s of CPU, or 6 to 11 s on four free cores, to be added to
-the replay times below on a cold start only.
+default 64 MiB). With 1 GiB of log it took 1 to 4 s on four vCPUs, about a
+sixth of the replay of the same log:
+[the first certification](#the-first-certification-vps-2026-12-04) below.
+The estimate that stood here, 24 to 43 s of CPU at 3 million records, took
+the CPU time of whole starts on a loaded machine for the scan's, and was
+far too high.
 
 ### Method
 
 `cargo run --release -p kronik-sched --example startup_speed -- [--gib 1.0]
-[--apply-batch N] [--reuse] [--read-only]`:
+[--secrets 1000] [--apply-batch N] [--reuse] [--read-only]`:
 
-1. It deploys the counter, takes a snapshot, copies `state.db` as it was
-   at the snapshot, then writes counter turns (HTTP root inputs over 4 096
-   actors, 64 concurrent turns) until the log after the snapshot holds 1 GiB,
-   and drops the runtime, as a crash would.
-2. It times `start_local` until it returns, which is after replay, when
-   the node serves. This runs twice: without `state.db` and `sql/` (the
-   start installs the snapshot, then replays everything after it), and with
-   `state.db` as it was at the snapshot (a crash with 1 GiB unapplied).
-3. `--read-only` times reading and decoding the same records without
+1. It deploys the counter, sets `--secrets` secret versions over at most 100
+   names (from 2026-12-04; earlier runs set none), takes a snapshot, copies
+   `state.db` as it was at the snapshot, then writes counter turns (HTTP
+   root inputs over 4 096 actors, 64 concurrent turns) until the log after
+   the snapshot holds 1 GiB, and drops the runtime, as a crash would.
+2. It times `start_local` until it returns, which is after replay and the
+   secret certification, when the node serves. This runs twice: without
+   `state.db` and `sql/` (the start installs the snapshot, then replays
+   everything after it), and with `state.db` as it was at the snapshot (a
+   crash with 1 GiB unapplied).
+3. With the log applied to its end, so that nothing is replayed, it times a
+   start with the secret-coverage watermark and one without it (from
+   2026-12-04). The second certifies the whole retained log before it
+   serves, as after a restore; the difference is the first certification.
+4. `--read-only` times reading and decoding the same records without
    applying them. `--reuse` measures an existing directory again, for
    example with another `--apply-batch`, the size of the batches that
    startup replay applies in one transaction (`NodeConfig.apply_batch`).
@@ -723,6 +731,48 @@ fsynced before journaling goes off and removed after `state.db` is fsynced
 at the end; a start that finds the marker discards `state.db` and rebuilds
 it from the snapshot and the log. The final fsync is part of the times
 above (about 1 s more than with the streamed catch-up alone).
+
+### The first certification (VPS, 2026-12-04)
+
+A start without a valid secret-coverage watermark certifies the whole
+retained log before it serves
+([ADR 0108](adr/0108-durable-secret-coverage-watermark.md), amendment of
+2026-12-04). `startup_speed --gib 1.0 --secrets 1000`, a release build, then
+`--reuse` twice, on two VPSs with four vCPUs and 8 GB each, one with Intel
+Xeon (Skylake) cores and one with AMD EPYC (Genoa) cores, and nothing else
+running (load average 0.5 to 2.1 before a run, the previous run's own work).
+The log: 1,000 secret versions over 100 names, the snapshot, then 1.00 GiB of
+counter turn records, 2,971,603 and 2,975,699 records in all. Seconds until
+the node serves, in the order of the runs:
+
+| Start | Xeon | EPYC |
+| --- | --- | --- |
+| Without `state.db` (the snapshot is installed) | 24.48, 23.28, 23.29 | 8.41, 7.33, 7.80 |
+| `state.db` at the snapshot (a crash) | 21.41, 20.51, 21.07 | 6.23, 6.24, 6.54 |
+| Nothing to replay, with the watermark | 1.13, 1.30, 0.94 | 0.19, 0.19, 0.18 |
+| Nothing to replay, without the watermark | 5.16, 5.21, 4.87 | 1.20, 1.18, 1.15 |
+| **The first certification** (the difference) | **4.03, 3.91, 3.94** | **1.01, 1.00, 0.96** |
+
+- **The node's own log agrees.** In the two `--reuse` runs, with the tool
+  built to print the `secret inventory certified` line, the start without
+  the watermark read `from=1 through=2971603 records=2971603` in 4,115 and
+  3,870 ms on the Xeon, and all 2,975,699 records in 989 and 969 ms on the
+  EPYC. Every start with the watermark read no record (`records=0`), in 30
+  to 42 ms and 7 to 9 ms, the check of the 1,000 values included.
+- **About a sixth of the replay.** The scan decodes up to four segments at
+  once: 1.3 µs a record on the Xeon and 0.33 µs on the EPYC, so about 4 s
+  and 1 s per GiB of retained log, against 21 to 24 s and 6 to 8 s for the
+  replay of the same log. It grows with the whole retained log, not with the
+  log after the snapshot.
+- **What the log lacks.** Counter turns cite no secret and carry no sealed
+  request. The scan opens every sealed request of an effect that can carry a
+  secret (ADR 0108, item 8), so in privacy mode each such request costs an
+  unseal more; that was not measured.
+- **A start that cannot certify scanned 50 times.** Before 2026-12-04 a
+  start retried a failed certification up to 49 times, and a certification
+  refused after its scan, as on a node that cannot certify, read the whole
+  retained log each time: by the times above, about 200 s for 1 GiB on the
+  Xeon. Now it reads it once and leaves the retries to the secret cycle.
 
 
 ## Privacy mode overhead (M8)

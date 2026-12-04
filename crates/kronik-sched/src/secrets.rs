@@ -1187,12 +1187,14 @@ impl PassOutcome {
 }
 
 /// What certifying the inventory has cost since the node started: the
-/// builds it ran, the log records they read and the effect requests of
-/// erased subjects they met. The numbers are in the "secret inventory
-/// certified" log line, and what the tests of the watermark read.
+/// builds it ran, the scans of the log they began, the log records the
+/// builds that finished read and the effect requests of erased subjects they
+/// met. The numbers are in the "secret inventory certified" log line, and
+/// what the tests of the watermark read.
 #[derive(Default)]
 struct CertificationStats {
     builds: std::sync::atomic::AtomicU64,
+    scans: std::sync::atomic::AtomicU64,
     records: std::sync::atomic::AtomicU64,
     erased: std::sync::atomic::AtomicU64,
 }
@@ -2299,8 +2301,13 @@ impl Node {
             // lag at startup must not leave their reasons permanently
             // withheld, so certify before returning: the mode exits fast
             // while the applier is still pending, and a few bounded retries
-            // outlast that window.
+            // outlast that window. Only an attempt that stopped before it
+            // read the log is tried again. What the start wrote is applied
+            // and nothing else writes yet, so a scan that was refused would
+            // be refused again, and without a watermark each scan reads the
+            // whole retained log (#1119). The secret cycle goes on trying.
             for attempt in 0..50 {
+                let scans = runtime.stats.scans.load(Ordering::Relaxed);
                 match self.refresh_secret_inventory(original.clone()).await {
                     Ok(()) => break,
                     Err(error) => {
@@ -2310,6 +2317,9 @@ impl Node {
                             message = %error.message,
                             "startup secret inventory certification retry"
                         );
+                        if runtime.stats.scans.load(Ordering::Relaxed) != scans {
+                            break;
+                        }
                         self.env.clock.sleep(Duration::from_millis(10)).await;
                     }
                 }
@@ -3876,6 +3886,10 @@ impl Node {
         let mut records_read = 0;
         let mut erased_requests = 0;
         if let Some(scan_from) = scan_from {
+            runtime
+                .stats
+                .scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let scan = self.scan_secret_use(scan_from, scanned).await?;
             references = scan.references;
             touched_names = scan.touched;

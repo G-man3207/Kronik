@@ -132,7 +132,9 @@ answers 503 after a restart (`scripts/chaos.py`).
 Not changed, and still open: a rebuild clears the certificate when it
 starts, so a forced or periodic rebuild is a window of 503 for reads
 that scrub their output, as long as the rebuild; and a start waits for
-its first certification however long that takes.
+its first certification however long that takes. (Both are settled: the
+rebuild by the amendment of 2026-11-30, the start's wait by that of
+2026-12-04, which keeps it and states its bound.)
 
 ## Amendment (2026-11-07): sealed requests of erased subjects
 
@@ -240,3 +242,49 @@ of the inventory (#1061).
    stay among the certificate's values until the next rebuild, as they were
    before the erasure. The snapshot is still taken when the recertification
    fails.
+
+## Amendment (2026-12-04): the start's wait is kept and bounded
+
+The last item this ADR left open (#1119). A start without a valid
+watermark certifies the whole retained log before it serves: after a
+restore (the file is not shipped), when the secret store was replaced,
+when `secret-coverage.json` is missing or cannot be read, at the first
+start after an upgrade from v0.4.0 (item 7), and when retention removed
+records after the watermark.
+
+17. **Measured.** `startup_speed` times it (`docs/perf.md`, "The first
+   certification"). With 1,000 secret versions and 1 GiB of counter turn
+   records, 2.97 million records in all, the scan took 3.9 to 4.0 s on a
+   VPS with four Xeon (Skylake) vCPUs and 1.0 s on one with four EPYC
+   (Genoa) vCPUs: about a sixth of the replay of the same log on each (21
+   to 24 s and 6 to 8 s). It is linear in the retained log, about 4 s and
+   1 s per GiB there. The measured log has no sealed request of an effect
+   that can carry a secret; in privacy mode each one costs an unseal more
+   (item 8).
+18. **The start keeps waiting.** Serving before the first certificate would
+   serve only the reads that do not scrub. Every read that scrubs would
+   wait `fetch_timeout` and answer 503 `SECRET_UNAVAILABLE`, and operator
+   mutations, like the records written right after the start (the
+   installation identity, the audit configuration, early grants), would
+   have their reasons withheld once their wait ran out, for as long as the
+   scan ran: the window this ADR was written to end. For a wait of about a
+   sixth of the replay that a start after a restore makes anyway, a second
+   way to start is not worth it. Revisit if a measured first certification
+   comes near the replay's time, as a log of many sealed requests might
+   make it.
+19. **A start scans once.** A start whose certification failed tried it
+   up to 49 times more, 10 ms apart, for the applier lag that stops a
+   build before it reads the log. A build that read the log and was then
+   refused (a legacy store whose compacted log no watermark covers, ADR
+   0164; a reference the ledger does not know; a value that is gone) was
+   refused again each time, and without a watermark each try read the whole
+   retained log: 50 scans, by item 17 about 200 s for 1 GiB on the Xeon VPS,
+   before a node that cannot certify served. Now only a build that stopped
+   before its scan is tried again. After a refused scan the start goes on
+   without a certificate and the secret cycle tries again, as it did after
+   the 50th try. A test counts the scans of such a start
+   (`a_legacy_store_with_a_reveal_grant_certifies_a_compacted_log_its_watermark_covers`).
+20. **A node with an external secret backend** did not wait and does not:
+   its start does not certify, because the catalogues it lists need the
+   network. The secret cycle's first pass, right after the start, does, and
+   until it ends the reads that scrub answer as in item 18.
