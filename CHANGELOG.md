@@ -13,6 +13,15 @@ until the v1.0 compatibility promise takes effect.
   the helper, which then ran on until its own 10 s alarm. `kronik` now
   waits, for at most 5 s, until every helper it started is killed and
   reaped before it exits.
+- **The PKCS#11 proof runs ADR 0093's drills (#1105).**
+  `scripts/e2e-pkcs11.py`, which the nightly workflow's `pkcs11` job runs
+  against SoftHSM2, now also ships the helper-wrapped master key and
+  restores it, migrates a `file` seed with `kronik keys wrap` and `rewrap`,
+  and checks that a wrong key version, AAD or tag, a replaced module, token
+  or key, a duplicate token or key and a helper that hangs each fail the
+  start closed, with nothing written and no helper left. It prints the
+  checks it passed. ADR 0093 says which items of its acceptance list have
+  run and which have not.
 - **The cluster scripts run in the nightly workflow (#1108).** Its new
   `cluster` job runs the checks of the eight `scripts/cluster-*.py` (a
   partition, a slow call, failover, the lists, secrets, connections,
