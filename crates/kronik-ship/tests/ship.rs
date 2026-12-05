@@ -6,11 +6,14 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Proc, destination, restore_main, rt, s3_url, start, tempdir};
-use kronik_core::env::Env;
+use kronik_core::env::{BoxFuture, Env, Spawner};
 use kronik_ship::{KeystoreMode, RESTORE_MARKER, Remote, ShipState};
 use tokio::runtime::Runtime;
 
@@ -721,6 +724,7 @@ fn a_round_stopped_after_a_snapshot_manifest_delete_does_not_wedge_the_next() {
     }
     let mut st = ShipState::load(src.path()).unwrap();
     let faulted = p.rt.block_on(kronik_ship::ship_once_with_fault(
+        &Env::real(p.rt.handle().clone()),
         &remote,
         src.path(),
         "main",
@@ -803,6 +807,206 @@ fn log_first(p: &Proc) -> u64 {
 
 fn now_ms(p: &Proc) -> u64 {
     p.node.env().clock.wall_ms()
+}
+
+/// Records the thread of each `ship-segment` and `ship-compress` job. Those
+/// are the jobs that read a segment, decode it and compress what a round
+/// uploads (#1188).
+struct RecordingSpawner {
+    inner: Arc<dyn Spawner>,
+    jobs: Arc<Mutex<Vec<(&'static str, std::thread::ThreadId)>>>,
+}
+
+impl Spawner for RecordingSpawner {
+    fn spawn(&self, name: &'static str, fut: BoxFuture<'static, ()>) {
+        self.inner.spawn(name, fut);
+    }
+
+    fn spawn_blocking(&self, name: &'static str, f: Box<dyn FnOnce() + Send + 'static>) {
+        let jobs = self.jobs.clone();
+        let watch = name == "ship-segment" || name == "ship-compress";
+        self.inner.spawn_blocking(
+            name,
+            Box::new(move || {
+                if watch {
+                    jobs.lock()
+                        .unwrap()
+                        .push((name, std::thread::current().id()));
+                }
+                f();
+            }),
+        );
+    }
+}
+
+fn recording_env(
+    rt: &Runtime,
+    jobs: Arc<Mutex<Vec<(&'static str, std::thread::ThreadId)>>>,
+) -> Env {
+    let real = Env::real(rt.handle().clone());
+    Env {
+        clock: real.clock.clone(),
+        spawner: Arc::new(RecordingSpawner {
+            inner: real.spawner.clone(),
+            jobs,
+        }),
+        entropy: real.entropy.clone(),
+        fs: real.fs.clone(),
+        net: real.net.clone(),
+        procs: real.procs.clone(),
+    }
+}
+
+/// Opens of segment files in one round: the `segment-read` step fires on
+/// the thread polling the round, immediately before the read.
+fn segments_opened(
+    rt: &Runtime,
+    env: &Env,
+    remote: &Remote,
+    data: &Path,
+    on_read: &(dyn Fn() + Sync),
+) -> (kronik_ship::ShipReport, usize) {
+    let opened = AtomicUsize::new(0);
+    let mut state = ShipState::load(data).unwrap();
+    let report = rt
+        .block_on(kronik_ship::ship_once_with_fault(
+            env,
+            remote,
+            data,
+            "main",
+            &mut state,
+            &|step| {
+                if step == "segment-read" {
+                    opened.fetch_add(1, Ordering::SeqCst);
+                    on_read();
+                }
+                Ok(())
+            },
+        ))
+        .unwrap();
+    (report, opened.load(Ordering::SeqCst))
+}
+
+/// An idle round opens no closed segment `ship.json` lists and no active
+/// segment whose length is unchanged. The read, the record scan and zstd
+/// run on the blocking pool, not on the thread polling the round. A reseal
+/// mark makes that one segment be read again (#1188).
+#[test]
+fn an_idle_round_does_not_read_a_shipped_segment() {
+    let src = tempdir("ship-idle-");
+    let bucket = tempdir("ship-idle-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let (p, starts) = node_to_ship(src.path());
+    assert!(starts.len() > 4, "{starts:?}");
+
+    let jobs = Arc::new(Mutex::new(Vec::new()));
+    let env = recording_env(&p.rt, jobs.clone());
+    let poller = Arc::new(Mutex::new(Vec::new()));
+    let seen = poller.clone();
+    let (first, opened) = segments_opened(&p.rt, &env, &remote, src.path(), &move || {
+        seen.lock().unwrap().push(std::thread::current().id());
+    });
+    assert!(first.objects > 0, "{first:?}");
+    assert_eq!(
+        opened,
+        starts.len(),
+        "every segment of a first round is read"
+    );
+    let jobs = jobs.lock().unwrap();
+    let pollers: HashSet<_> = poller.lock().unwrap().iter().copied().collect();
+    assert!(!pollers.is_empty());
+    let segment_jobs = jobs
+        .iter()
+        .filter(|(name, _)| *name == "ship-segment")
+        .count();
+    let compress_jobs = jobs
+        .iter()
+        .filter(|(name, _)| *name == "ship-compress")
+        .count();
+    assert_eq!(
+        segment_jobs, opened,
+        "each opened segment is read off the poller"
+    );
+    assert!(compress_jobs > 0, "snapshot and code compression ran");
+    for (name, thread) in jobs.iter() {
+        assert!(
+            !pollers.contains(thread),
+            "{name} ran on the thread polling the round"
+        );
+    }
+    drop(jobs);
+
+    let env = Env::real(p.rt.handle().clone());
+    let (idle, opened) = segments_opened(&p.rt, &env, &remote, src.path(), &|| {});
+    assert_eq!(opened, 0, "a shipped log is not opened again");
+    assert_eq!((idle.objects, idle.deleted), (0, 0), "{idle:?}");
+
+    let closed = starts[0];
+    let segment = src
+        .path()
+        .join("branches/main/log")
+        .join(kronik_log::segment_name(closed));
+    let bytes = std::fs::read(&segment).unwrap();
+    kronik_sched::mark_reupload(src.path(), closed, &bytes).unwrap();
+    let (marked, opened) = segments_opened(&p.rt, &env, &remote, src.path(), &|| {});
+    assert_eq!(opened, 1, "only the marked segment is opened");
+    assert!(marked.objects >= 1, "{marked:?}");
+    assert!(
+        !kronik_sched::reupload_ready(src.path(), closed, &bytes),
+        "the mark is cleared after the upload"
+    );
+
+    p.send("counter/k0", "increment", "");
+    let (grown, opened) = segments_opened(&p.rt, &env, &remote, src.path(), &|| {});
+    assert!(opened >= 1, "a segment that grew is read");
+    assert!(grown.objects >= 1, "{grown:?}");
+}
+
+/// Retention can delete a segment after the round has listed it and before
+/// the read. The round skips that file and still uploads the others (#1188).
+#[test]
+fn a_segment_deleted_during_a_round_does_not_fail_it() {
+    let src = tempdir("ship-gone-seg-");
+    let bucket = tempdir("ship-gone-seg-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let (p, starts) = node_to_ship(src.path());
+    let victim = starts[0];
+    let path = src
+        .path()
+        .join("branches/main/log")
+        .join(kronik_log::segment_name(victim));
+    let deleted = AtomicBool::new(false);
+    let env = Env::real(p.rt.handle().clone());
+    let (report, opened) = segments_opened(&p.rt, &env, &remote, src.path(), &|| {
+        if !deleted.swap(true, Ordering::SeqCst) {
+            std::fs::remove_file(&path).unwrap();
+        }
+    });
+    assert!(report.objects > 0, "{report:?}");
+    assert_eq!(opened, starts.len(), "{opened} of {}", starts.len());
+    let state = ShipState::load(src.path()).unwrap();
+    assert!(!state.segments.contains(&victim), "{state:?}");
+    for start in &starts[1..starts.len() - 1] {
+        assert!(
+            state.segments.contains(start),
+            "{start} missing from {state:?}"
+        );
+    }
+    assert!(
+        state
+            .active
+            .is_some_and(|(start, _)| start == *starts.last().unwrap())
+    );
+    let object = bucket.path().join(format!(
+        "main/segments/{}.zst",
+        kronik_log::segment_name(victim)
+    ));
+    assert!(!object.exists(), "the deleted segment was uploaded");
+    let kept = bucket.path().join(format!(
+        "main/segments/{}.zst",
+        kronik_log::segment_name(starts[1])
+    ));
+    assert!(kept.exists(), "a segment that stayed on disk was uploaded");
 }
 
 /// The issue's case (#1118): a node whose bucket is out of reach for longer

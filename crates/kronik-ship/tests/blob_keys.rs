@@ -104,8 +104,14 @@ fn a_restored_blob_reference_needs_its_subjects_key() {
     rt.block_on(node.snapshot("manual", node.local_operator_authority().unwrap()))
         .unwrap();
     let mut state = ShipState::load(src.path()).unwrap();
-    rt.block_on(ship_once(&remote, src.path(), "main", &mut state))
-        .unwrap();
+    rt.block_on(ship_once(
+        &Env::real(rt.handle().clone()),
+        &remote,
+        src.path(),
+        "main",
+        &mut state,
+    ))
+    .unwrap();
     // The keystore backup, with the subject's key the blob was keyed with.
     rt.block_on(ship_keystore(
         &Env::real(rt.handle().clone()),

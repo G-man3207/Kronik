@@ -186,6 +186,13 @@ pub fn reupload_ready(data: &Path, start: Lsn, bytes: &[u8]) -> bool {
     blake3::hash(bytes).to_hex().to_string() == want.trim()
 }
 
+/// Whether a reseal mark exists for `start`. The shipper uses this to decide
+/// whether it has to open the segment: [`reupload_ready`] compares the mark
+/// with the bytes, so a missing mark means the segment is not waiting.
+pub fn reupload_marked(data: &Path, start: Lsn) -> bool {
+    reupload_path(data, start).is_file()
+}
+
 /// Drops the mark after a successful re-upload.
 pub fn clear_reupload(data: &Path, start: Lsn) -> std::io::Result<()> {
     match std::fs::remove_file(reupload_path(data, start)) {

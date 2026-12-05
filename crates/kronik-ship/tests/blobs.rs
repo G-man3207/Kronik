@@ -176,7 +176,9 @@ impl Proc {
 
     fn ship(&self, remote: &Remote, dir: &Path) -> Result<kronik_ship::ShipReport, ShipError> {
         let mut st = ShipState::load(dir).unwrap();
-        self.rt.block_on(ship_once(remote, dir, "main", &mut st))
+        let env = Env::real(self.rt.handle().clone());
+        self.rt
+            .block_on(ship_once(&env, remote, dir, "main", &mut st))
     }
 }
 
@@ -263,7 +265,9 @@ fn ship_and_restore_blobs(remote: &Remote) {
             }
         };
         let mut st = ShipState::load(src.path()).unwrap();
+        let env = Env::real(p.rt.handle().clone());
         let _ = p.rt.block_on(ship_once_with_fault(
+            &env,
             remote,
             src.path(),
             "main",
@@ -611,7 +615,9 @@ fn a_deletion_cut_short_never_skips_an_upload() {
         }
     };
     let mut st = ShipState::load(src.path()).unwrap();
+    let env = Env::real(p.rt.handle().clone());
     let _ = p.rt.block_on(ship_once_with_fault(
+        &env,
         &remote,
         src.path(),
         "main",

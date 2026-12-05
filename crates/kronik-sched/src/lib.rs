@@ -67,7 +67,8 @@ pub use node::{
 pub use privacy::shard::{PrivacyAnswer, PrivacyQuery};
 pub use privacy::{ErasureDone, PrivacyModeChange};
 pub use reseal::{
-    ResealDone, ResealProgress, clear_reupload, keystore_retention_ms, reupload_ready,
+    ResealDone, ResealProgress, clear_reupload, keystore_retention_ms, mark_reupload,
+    reupload_marked, reupload_ready,
 };
 pub use subject_keys::SubjectKeyPlan;
 

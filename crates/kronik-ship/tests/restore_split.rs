@@ -80,7 +80,7 @@ fn shipped_with(keystore_backup: bool, late_subject: bool) -> Shipped {
     rt.block_on(node.snapshot("manual", node.local_operator_authority().unwrap()))
         .unwrap();
     let mut state = ShipState::load(src.path()).unwrap();
-    rt.block_on(ship_once(&remote, src.path(), "main", &mut state))
+    rt.block_on(ship_once(&env, &remote, src.path(), "main", &mut state))
         .unwrap();
     if keystore_backup {
         node.sealer()
@@ -122,7 +122,7 @@ fn shipped_with(keystore_backup: bool, late_subject: bool) -> Shipped {
         assert!(reply.committed(), "{reply:?}");
         rt.block_on(node.snapshot("manual", node.local_operator_authority().unwrap()))
             .unwrap();
-        rt.block_on(ship_once(&remote, src.path(), "main", &mut state))
+        rt.block_on(ship_once(&env, &remote, src.path(), "main", &mut state))
             .unwrap();
     }
     let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
