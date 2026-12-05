@@ -297,12 +297,17 @@ impl Raft {
     /// A replica whose log holds entries through `last`, of which at least
     /// `committed` are known to be committed (an applied index).
     pub fn new(cfg: Config, mut p: Persistent, last: Index, committed: Index) -> Raft {
-        // Persisted ahead of entries that a crash then lost.
+        // Persisted ahead of entries that a crash then lost, or not saved
+        // again after entries were cut. The state is saved again without
+        // them before anything is written there: entries that start no run
+        // and carry no configuration ask for no save, and a start after them
+        // would take what is dropped here for theirs.
+        let named = p.runs.len() + p.configs.len();
         p.runs.retain(|(i, _)| *i <= last);
         p.configs.retain(|(i, _)| *i <= last);
         let rng = cfg.seed ^ 0x9e37_79b9_7f4a_7c15 ^ cfg.id.wrapping_mul(0x2545_f491_4f6c_dd1d);
         let mut raft = Raft {
-            dirty: false,
+            dirty: p.runs.len() + p.configs.len() != named,
             last,
             persisted: last,
             // Only committed entries are compacted.
@@ -432,7 +437,8 @@ impl Raft {
             .collect()
     }
 
-    /// The persistent state, once after each change.
+    /// The persistent state, once after each change: also after a start on
+    /// a state that named entries the log lacks ([`Raft::new`]).
     pub fn take_persistent(&mut self) -> Option<Persistent> {
         if !self.dirty {
             return None;
@@ -1087,6 +1093,8 @@ impl Raft {
         }
         let mut truncate = None;
         let mut entries = None;
+        // The state is saved before the entries only when they change it: the
+        // entries of a run it names cost their own fsync and no other.
         if let Some(from_i) = write_from {
             if from_i <= self.last {
                 if from_i <= self.commit {
@@ -1097,6 +1105,7 @@ impl Raft {
                 self.p.configs.retain(|(i, _)| *i < from_i);
                 self.last = from_i - 1;
                 self.persisted = self.persisted.min(self.last);
+                self.dirty = true;
             }
             for (k, t) in terms.iter().enumerate() {
                 let i = prev_index + 1 + k as u64;
@@ -1105,15 +1114,16 @@ impl Raft {
                 }
                 if self.p.runs.last().map(|(_, rt)| *rt) != Some(*t) && self.run_term(i) != *t {
                     self.p.runs.push((i, *t));
+                    self.dirty = true;
                 }
             }
             for (i, v) in configs {
                 if i >= from_i {
                     self.p.configs.push((i, v));
+                    self.dirty = true;
                 }
             }
             self.last = end;
-            self.dirty = true;
             entries = Some((from_i, end));
         }
         let to = commit.min(end);

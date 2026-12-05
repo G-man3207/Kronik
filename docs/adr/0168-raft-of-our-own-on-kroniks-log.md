@@ -4,7 +4,7 @@
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-11-30)
 - **Date:** 2026-11-30, amended 2026-12-03 (the seeds and the planted bugs of
-  the verification)
+  the verification) and 2026-12-05 (when a follower saves its state)
 
 ## Context
 
@@ -94,3 +94,43 @@ A replica that leads without the committed entries that its followers have
 compacted away, which only a planted bug makes, gets into an exchange of
 appends and refusals that no heartbeat paces. The simulation fails at 1,000
 packets in flight instead of running on; correct replicas reach about 300.
+
+## Amendment 2026-12-05: a follower saves its state when an append changes it
+
+The context asks that a commit "cost one fsync per replica, not two". A
+follower did not meet it (#1189): the core marked its state changed for every
+append with entries, so the driver rewrote `raft.state` (a temporary file, its
+fsync, a rename and the directory's fsync) before it wrote and fsynced the
+entries. An append changes the state only when it replaces a suffix, starts a
+run or carries a configuration. The core now asks for a save in those cases
+only, as a leader's reservation already did, and the entries of a run that the
+state names cost a follower their own fsync and no other.
+
+Measured on a cluster of one shard and three members (KVM guests with four
+vCPUs, about 1 ms apart): for 500 turns sent one after another, a follower made
+1,010 `fdatasync`, 508 `fsync` and 507 `rename` calls before the change, and
+506, 5 and 4 after it. Traced by name over 500 more turns, the renames were 501
+of `shard-0.state` and 5 of `members` before, and 4 of `members` after (the
+book of #1175). A turn's median through the leader's gateway went from 5.7 to
+6.1 ms down to 4.6 to 5.3 ms, in five runs that alternated the two builds on
+the same cluster.
+
+The mark on every append also did something that the code did not say. A crash
+between the save of a state and the write of the entries it describes, or
+between a truncation and the save of the state without the cut entries, leaves
+a state that names runs and configurations past the end of its log. A start
+dropped them from memory only: the file kept them until the next save, which a
+follower's first append brought. Without that save, entries of an earlier term
+that are written there start no run, and the start after them reads them under
+the run that was lost. `Raft::new` now counts what it drops as a change, so the
+driver saves the state again before it writes anything.
+
+The simulation hardly finds a start that keeps such a state: its followers
+cut, save and write in one step, so only a leader that lost what it had not
+fsynced starts on one. With the mark where an append changes the state and none
+at the start, 1 of 20,000 seeds of three replicas (3822; the tests run 486) and
+none of 6,000 of five fails, on an append that names an entry with another
+term. `a_state_saved_ahead_of_its_log_is_saved_again_before_entries_follow`
+checks it directly, from a cut that was not followed by its save, and
+`a_follower_persists_its_state_only_when_an_append_changes_it` checks which
+appends save the state.
