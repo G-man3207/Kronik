@@ -56,12 +56,15 @@ const COMMANDS: &[(&str, Output)] = &[
     ),
     (
         "cluster init",
-        Output::None("it prints the new cluster's id"),
+        Output::None("it prints the new cluster's id and refuses --json"),
     ),
-    ("cluster token", Output::None("it prints the token")),
+    (
+        "cluster token",
+        Output::None("it prints the token and refuses --json"),
+    ),
     (
         "cluster join",
-        Output::None("it prints the member id it joined as"),
+        Output::None("it prints the member id it joined as and refuses --json"),
     ),
     (
         "cluster status",
@@ -69,7 +72,7 @@ const COMMANDS: &[(&str, Output)] = &[
     ),
     (
         "cluster leave",
-        Output::None("it prints the member that left"),
+        Output::None("it prints the member that left and refuses --json"),
     ),
     ("init", Output::Local(of::<crate::project::init::Created>)),
     (

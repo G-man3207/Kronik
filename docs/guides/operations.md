@@ -1258,7 +1258,10 @@ safe to retry with the same `Idempotency-Key`.
 
 To take a member out, run `kronik cluster leave` on it while its daemon
 runs; it returns once every shard has removed the member, and then you stop
-the daemon. API tokens made or revoked through the leader of shard 0, and
+the daemon. If that daemon has not answered once, the command fails within
+a few seconds with `UNAVAILABLE` and names the address, instead of waiting
+the three minutes. After a first answer it waits through the restart that
+handing over shard 0 causes, and prints what it is waiting for. API tokens made or revoked through the leader of shard 0, and
 the blobs the log refers to, are on a majority of members before the request
 that made them is answered, so they outlast a failover: a token keeps
 working, and a revoked token stays refused, through any member that becomes

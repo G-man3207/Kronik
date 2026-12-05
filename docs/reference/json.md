@@ -56,11 +56,11 @@ below it was is unknown, and `frames_written` is null.
 | `kronik userns status` | [`UsernsReport`](#usernsreport), from the CLI itself |
 | `kronik restore` | [`RestoreOutput`](#restoreoutput), from the CLI itself |
 | `kronik upgrade check` | [`UpgradeCheckOutput`](#upgradecheckoutput), from the CLI itself |
-| `kronik cluster init` | no JSON: it prints the new cluster's id |
-| `kronik cluster token` | no JSON: it prints the token |
-| `kronik cluster join` | no JSON: it prints the member id it joined as |
+| `kronik cluster init` | no JSON: it prints the new cluster's id and refuses --json |
+| `kronik cluster token` | no JSON: it prints the token and refuses --json |
+| `kronik cluster join` | no JSON: it prints the member id it joined as and refuses --json |
 | `kronik cluster status` | [`ClusterStatusResponse`](#clusterstatusresponse) (`GET /v1/cluster/status`) |
-| `kronik cluster leave` | no JSON: it prints the member that left |
+| `kronik cluster leave` | no JSON: it prints the member that left and refuses --json |
 | `kronik init` | [`Created`](#created), from the CLI itself |
 | `kronik build` | [`BuildOutput`](#buildoutput), from the CLI itself |
 | `kronik deploy` | [`DeployResponse`](#deployresponse) (`POST /v1/deployments`) |

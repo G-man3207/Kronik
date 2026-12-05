@@ -27,6 +27,7 @@ use kronik_cluster::raft::{NodeId, Role};
 use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT};
 use kronik_cluster::wire::WireMessage;
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
+use kronik_core::error::{ApiError, ErrorCode};
 use kronik_effects::foreign::{ForeignHost, ForeignSlot};
 use kronik_gateway::Gateway;
 use kronik_privacy::keystore::Keystore;
@@ -48,6 +49,9 @@ const MAX_FORWARD_BYTES: usize = 64 << 20;
 /// What a request forwarded to another shard's gateway may take beyond that
 /// gateway's timeout: the trip and the answer's way back.
 const FORWARD_SLACK: Duration = Duration::from_secs(5);
+/// How many times `leave` asks the member's daemon, one second apart: three
+/// minutes. A daemon that has not answered once fails on the first attempt.
+const LEAVE_ATTEMPTS: u32 = 180;
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
@@ -63,7 +67,8 @@ pub enum ClusterCommand {
     Status(ConfigArg),
     /// Takes this member out of the cluster: it hands its leaderships to
     /// other members, which remove it from every shard. Its daemon must
-    /// run; stop it afterwards.
+    /// run; stop it afterwards. If the daemon has not answered once, the
+    /// command fails at once and names the address.
     Leave(ConfigArg),
 }
 
@@ -135,22 +140,41 @@ fn one() -> u32 {
     1
 }
 
-pub fn run(cmd: ClusterCommand) -> std::process::ExitCode {
+pub fn run(cmd: ClusterCommand, json: bool) -> std::process::ExitCode {
+    // These four print a line of text. `--json` is refused, not ignored
+    // (#1183); `status` prints the status object, and its failure is the
+    // error JSON.
+    if json && let Some(name) = json_refused(&cmd) {
+        eprintln!(
+            "error: kronik cluster {name} takes no --json; it prints a line of text, and a failure \
+             is the error text on standard error (see docs/reference/json.md)"
+        );
+        return std::process::ExitCode::from(2);
+    }
     // `init` and `join` make their own runtimes, on either side of giving up
     // root (M21).
     let result = match cmd {
         ClusterCommand::Init(a) => init(a),
         ClusterCommand::Token(a) => token(a),
         ClusterCommand::Join(a) => join(a),
-        ClusterCommand::Status(a) => runtime().and_then(|rt| rt.block_on(status(a))),
+        ClusterCommand::Status(a) => runtime().and_then(|rt| rt.block_on(status(a, json))),
         ClusterCommand::Leave(a) => runtime().and_then(|rt| rt.block_on(leave(a))),
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            std::process::ExitCode::FAILURE
-        }
+        Err(e) => crate::cli::report_error(json, &cluster_error(e)),
+    }
+}
+
+/// `init`, `token`, `join` and `leave` have no JSON result. `None` for
+/// `status`, which prints the status object.
+fn json_refused(cmd: &ClusterCommand) -> Option<&'static str> {
+    match cmd {
+        ClusterCommand::Init(_) => Some("init"),
+        ClusterCommand::Token(_) => Some("token"),
+        ClusterCommand::Join(_) => Some("join"),
+        ClusterCommand::Leave(_) => Some("leave"),
+        ClusterCommand::Status(_) => None,
     }
 }
 
@@ -164,30 +188,124 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 fn load_config(path: &Path) -> anyhow::Result<Config> {
-    Config::load(path).map_err(|e| anyhow!("{e}"))
+    Config::load(path).map_err(|e| {
+        coded(
+            ApiError::new(ErrorCode::BadRequest, e.to_string())
+                .with_hint(format!("Fix {} and run the command again.", path.display())),
+        )
+    })
 }
 
 /// The owner of a data directory that the nonroot service owns, when this
 /// runs as root: `init` and `join` write in it as that owner, so that they
 /// leave nothing of root's there (M21, as `restore` does).
 fn data_owner(config: &Config) -> anyhow::Result<Option<(u32, u32)>> {
-    crate::cli::userns::data_dir_owner(&config.server.data_dir).map_err(with_hint)
+    crate::cli::userns::data_dir_owner(&config.server.data_dir).map_err(anyhow::Error::from)
 }
 
 /// Gives up root for good, for the data directory's owner. The process must
 /// have one thread: no runtime may be running.
 fn become_owner(owner: Option<(u32, u32)>) -> anyhow::Result<()> {
     match owner {
-        Some((uid, gid)) => crate::cli::userns::become_owner(uid, gid).map_err(with_hint),
+        Some((uid, gid)) => crate::cli::userns::become_owner(uid, gid).map_err(anyhow::Error::from),
         None => Ok(()),
     }
 }
 
-fn with_hint(e: kronik_core::error::ApiError) -> anyhow::Error {
-    match &e.hint {
-        Some(hint) => anyhow!("{e}\nhint: {hint}"),
-        None => anyhow!("{e}"),
+/// An [`ApiError`] carried through `anyhow`, so [`cluster_error`] can report
+/// it with its code and hint. Its display is the message alone: the
+/// renderer adds the code.
+#[derive(Debug)]
+struct Coded(ApiError);
+
+impl std::fmt::Display for Coded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message)
     }
+}
+
+impl std::error::Error for Coded {}
+
+fn coded(error: ApiError) -> anyhow::Error {
+    anyhow::Error::from(Coded(error))
+}
+
+/// One line, causes included, for an error the renderer prints on one line.
+fn chain_line(err: &anyhow::Error) -> String {
+    err.chain()
+        .map(|cause| cause.to_string())
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+/// Every failure of a cluster command, as the CLI's error: a stable code
+/// and a hint. A [`Coded`] or an [`ApiError`] already in the chain is kept.
+fn cluster_error(err: anyhow::Error) -> ApiError {
+    for cause in err.chain() {
+        if let Some(Coded(api)) = cause.downcast_ref::<Coded>() {
+            return api.clone();
+        }
+        if let Some(api) = cause.downcast_ref::<ApiError>() {
+            return api.clone();
+        }
+    }
+    ApiError::new(ErrorCode::BadRequest, chain_line(&err))
+        .with_hint("Fix what the message names and run the command again.")
+}
+
+/// The daemon at `addr` never accepted the request.
+fn daemon_unreachable(addr: &str, err: &impl std::fmt::Display) -> ApiError {
+    ApiError::new(
+        ErrorCode::Unavailable,
+        format!("could not reach the member's daemon at {addr}: {err}"),
+    )
+    .with_hint(format!(
+        "Start the daemon that listens at {addr}, or pass the --config of the member that should \
+         answer, and run the command again."
+    ))
+}
+
+fn already_member(data: &Path) -> anyhow::Error {
+    coded(
+        ApiError::new(
+            ErrorCode::BadRequest,
+            format!("{} is already a cluster member", data.display()),
+        )
+        .with_hint(
+            "`kronik cluster status` with this --config shows the member. Another cluster needs \
+             another data directory.",
+        ),
+    )
+}
+
+/// `member.json`, or a `BAD_REQUEST` that says this directory is not a member.
+fn require_member(dir: &Path) -> anyhow::Result<MemberFile> {
+    load_member(dir).map_err(|e| {
+        coded(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!("this node is not a cluster member: {}", chain_line(&e)),
+            )
+            .with_hint(
+                "Run `kronik cluster init` or `kronik cluster join` against this --config. \
+                 Nothing was changed.",
+            ),
+        )
+    })
+}
+
+/// `--shards` above 1 on a log whose first records are gone (ADR 0179).
+fn compacted_log(first: u64) -> ApiError {
+    ApiError::new(
+        ErrorCode::BadRequest,
+        format!(
+            "this node's log starts at lsn {first}: retention deleted the records that a cluster \
+             of several shards needs of its actors and configuration; use --shards 1"
+        ),
+    )
+    .with_hint(
+        "Use `--shards 1`, or restore a log that still starts at lsn 1. Nothing was written.",
+    )
 }
 
 fn cluster_dir(config: &Config) -> PathBuf {
@@ -223,10 +341,12 @@ fn gateway_of(config: &Config, advertise: &str, gateway: Option<String>) -> anyh
     if let Some(g) = gateway {
         return Ok(g);
     }
-    let host = advertise
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .ok_or_else(|| anyhow!("--advertise must be host:port"))?;
+    let host = advertise.rsplit_once(':').map(|(h, _)| h).ok_or_else(|| {
+        coded(
+            ApiError::new(ErrorCode::BadRequest, "--advertise must be host:port")
+                .with_hint("Pass `--advertise` as host:port, for example 192.0.2.1:7480."),
+        )
+    })?;
     Ok(format!("{host}:{}", config.http_listen().port()))
 }
 
@@ -378,8 +498,17 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn lock(config: &Config) -> anyhow::Result<kronik_privacy::key_source::DataOwnership> {
     std::fs::create_dir_all(&config.server.data_dir)?;
-    kronik_privacy::key_source::lock_data(&config.server.data_dir)
-        .map_err(|e| anyhow!("{e} (stop the daemon first)"))
+    kronik_privacy::key_source::lock_data(&config.server.data_dir).map_err(|e| {
+        coded(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!("{e} (stop the daemon first)"),
+            )
+            .with_hint(
+                "Stop the daemon that has this data directory open, then run the command again.",
+            ),
+        )
+    })
 }
 
 fn init(args: InitArgs) -> anyhow::Result<()> {
@@ -390,10 +519,7 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
     let _lock = lock(&config)?;
     let dir = cluster_dir(&config);
     if dir.join("member.json").exists() {
-        bail!(
-            "{} is already a cluster member",
-            config.server.data_dir.display()
-        );
+        return Err(already_member(&config.server.data_dir));
     }
     std::fs::create_dir_all(&dir)?;
     let cluster_id = hex(&random32()?[..8]);
@@ -462,9 +588,7 @@ async fn mark_shards(config: &Config, shards: u32) -> anyhow::Result<usize> {
         // The other shards copy the node's configuration from its log, too.
         let first = kronik_log::segment_starts(&dir)?.first().copied();
         if let Some(first) = first.filter(|first| *first > 1) {
-            bail!(
-                "this node's log starts at lsn {first}: retention deleted the records that a cluster of several shards needs of its actors and configuration; use --shards 1"
-            );
+            return Err(coded(compacted_log(first)));
         }
         let mut add = |a: Option<&pb::ActorRef>| {
             if let Some(a) = a {
@@ -545,7 +669,7 @@ fn load_member(dir: &Path) -> anyhow::Result<MemberFile> {
 fn token(args: TokenArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config.config)?;
     let dir = cluster_dir(&config);
-    let member = load_member(&dir).context("this node is not a cluster member")?;
+    let member = require_member(&dir)?;
     println!(
         "{}",
         make_token(&dir, &member, Duration::from_secs(args.ttl_minutes * 60))?
@@ -593,19 +717,30 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
     let _lock = lock(&config)?;
     let dir = cluster_dir(&config);
     if dir.join("member.json").exists() {
-        bail!(
-            "{} is already a cluster member",
-            config.server.data_dir.display()
-        );
+        return Err(already_member(&config.server.data_dir));
     }
     let log = config.server.data_dir.join("branches/main/log");
     if std::fs::read_dir(&log).is_ok_and(|mut d| d.next().is_some()) {
-        bail!(
-            "{} holds a log: a joining node starts empty",
-            config.server.data_dir.display()
-        );
+        return Err(coded(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "{} holds a log: a joining node starts empty",
+                    config.server.data_dir.display()
+                ),
+            )
+            .with_hint(
+                "Join from an empty data directory. Stop its daemon and remove the log first.",
+            ),
+        ));
     }
-    let t = read_token(&args.join_token, None)?;
+    let t = read_token(&args.join_token, None).map_err(|e| {
+        coded(
+            ApiError::new(ErrorCode::BadRequest, chain_line(&e)).with_hint(
+                "Pass a token printed by `kronik cluster token` on a member, before it expires.",
+            ),
+        )
+    })?;
     let pin: [u8; 32] = unhex(&t.ca_sha256)?
         .try_into()
         .map_err(|_| anyhow!("a malformed join token"))?;
@@ -620,11 +755,32 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
     let res = runtime()?.block_on(ask_to_join(t.address.clone(), tls, body))?;
     if let Some(material) = &res.master_key {
         let path = config.keys.master_key_file.clone().ok_or_else(|| {
-            anyhow!("the cluster uses a master key file: set [keys] master_key_file")
+            coded(
+                ApiError::new(
+                    ErrorCode::BadRequest,
+                    "the cluster uses a master key file: set [keys] master_key_file",
+                )
+                .with_hint(
+                    "Set [keys] master_key_file to a path that does not exist yet and run \
+                     `kronik cluster join` again. The member was added.",
+                ),
+            )
         })?;
         match std::fs::read_to_string(&path) {
             Ok(existing) if existing.trim() == material.trim() => {}
-            Ok(_) => bail!("{} holds another master key", path.display()),
+            Ok(_) => {
+                return Err(coded(
+                    ApiError::new(
+                        ErrorCode::BadRequest,
+                        format!("{} holds another master key", path.display()),
+                    )
+                    .with_hint(
+                        "Point [keys] master_key_file at this cluster's key, or at a path that \
+                         does not exist yet. The member was added; running join again asks for \
+                         the same id.",
+                    ),
+                ));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 write_private(&path, material.as_bytes())?;
             }
@@ -678,7 +834,9 @@ async fn ask_to_join(
     body: Bytes,
 ) -> anyhow::Result<JoinResponse> {
     loop {
-        let (status, reply) = transport::call(&addr, tls.clone(), "/join", body.clone()).await?;
+        let (status, reply) = transport::call(&addr, tls.clone(), "/join", body.clone())
+            .await
+            .map_err(|e| coded(daemon_unreachable(&addr, &e)))?;
         match status {
             200 => return serde_json::from_slice(&reply).context("join reply"),
             409 => {
@@ -690,46 +848,170 @@ async fn ask_to_join(
                     }
                 }
             }
-            _ => bail!(
-                "joining refused ({status}): {}",
-                String::from_utf8_lossy(&reply)
-            ),
+            _ => {
+                return Err(coded(
+                    ApiError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "joining {addr} was refused ({status}): {}",
+                            String::from_utf8_lossy(&reply).trim()
+                        ),
+                    )
+                    .with_hint(
+                        "Read the refusal. A token from `kronik cluster token` joins one new node.",
+                    ),
+                ));
+            }
         }
     }
 }
 
-async fn status(args: ConfigArg) -> anyhow::Result<()> {
+/// `0.0.0.0` and `[::]` are how a member listens on every interface. The
+/// commands on this machine dial the loopback address of that port.
+fn loopback(listen: &str) -> String {
+    listen
+        .replace("0.0.0.0", "127.0.0.1")
+        .replace("[::]", "[::1]")
+}
+
+async fn status(args: ConfigArg, json: bool) -> anyhow::Result<()> {
     let config = load_config(&args.config)?;
     let dir = cluster_dir(&config);
-    let member = load_member(&dir).context("this node is not a cluster member")?;
+    let member = require_member(&dir)?;
     let tls = transport::client_config(&identity(&dir)?)?;
-    let local = member
-        .listen
-        .replace("0.0.0.0", "127.0.0.1")
-        .replace("[::]", "[::1]");
-    let (code, body) = transport::call(&local, tls, "/status", Bytes::new()).await?;
+    let local = loopback(&member.listen);
+    let (code, body) = transport::call(&local, tls, "/status", Bytes::new())
+        .await
+        .map_err(|e| coded(daemon_unreachable(&local, &e)))?;
     if code != 200 {
-        bail!("status ({code}): {}", String::from_utf8_lossy(&body));
+        return Err(coded(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "the member's daemon at {local} refused status ({code}): {}",
+                    String::from_utf8_lossy(&body).trim()
+                ),
+            )
+            .with_hint(
+                "Run the command again once this member's daemon is serving the cluster port.",
+            ),
+        ));
     }
     let v: serde_json::Value = serde_json::from_slice(&body)?;
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    let text = if json {
+        serde_json::to_string(&v)?
+    } else {
+        serde_json::to_string_pretty(&v)?
+    };
+    println!("{text}");
     Ok(())
+}
+
+/// What one answer of `/leave` means for the command.
+#[derive(Debug)]
+enum LeaveTurn {
+    /// The member is out of every shard.
+    Left,
+    /// Ask again. `say` is a new line about what the wait is for.
+    Again { say: Option<String> },
+    /// Stop. The error is a [`Coded`] failure.
+    Stop(anyhow::Error),
+}
+
+/// Whether `/leave` has been answered, and the last line printed about the wait.
+#[derive(Default)]
+struct LeaveWait {
+    /// A 200 or 202 has been seen. A later transport error is the daemon
+    /// restarting as it hands over shard 0, not a daemon that was never there.
+    answered: bool,
+    said: String,
+}
+
+fn say(wait: &mut LeaveWait, line: &str) -> Option<String> {
+    if line == wait.said {
+        None
+    } else {
+        wait.said = line.to_owned();
+        Some(wait.said.clone())
+    }
+}
+
+fn leave_gave_up(node: NodeId) -> ApiError {
+    ApiError::new(
+        ErrorCode::Unavailable,
+        format!("member {node} is still in some shard after 3 minutes"),
+    )
+    .with_hint(
+        "Run `kronik cluster leave` again. `kronik cluster status` names the shards that still \
+         have this member.",
+    )
+}
+
+/// One answer from the member's daemon. A transport error fails the command
+/// until the daemon has answered once (#1183): it restarts when it hands
+/// over shard 0, and only that restart is waited out.
+fn leave_turn(
+    wait: &mut LeaveWait,
+    addr: &str,
+    answer: Result<(u16, Bytes), transport::TransportError>,
+) -> LeaveTurn {
+    match answer {
+        Ok((200, _)) => {
+            wait.answered = true;
+            LeaveTurn::Left
+        }
+        Ok((202, body)) => {
+            wait.answered = true;
+            let text = String::from_utf8_lossy(&body);
+            let text = text.trim();
+            let text = if text.is_empty() {
+                "waiting for this member to leave the cluster"
+            } else {
+                text
+            };
+            LeaveTurn::Again {
+                say: say(wait, text),
+            }
+        }
+        Ok((code, body)) => LeaveTurn::Stop(coded(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "the member's daemon at {addr} refused to leave ({code}): {}",
+                    String::from_utf8_lossy(&body).trim()
+                ),
+            )
+            .with_hint("Read the refusal. `kronik cluster status` asks this member the same way."),
+        )),
+        Err(e) if wait.answered => {
+            let line = format!(
+                "the member's daemon at {addr} stopped answering ({e}); waiting for it to come \
+                 back after it hands over shard 0"
+            );
+            LeaveTurn::Again {
+                say: say(wait, &line),
+            }
+        }
+        Err(e) => LeaveTurn::Stop(coded(daemon_unreachable(addr, &e))),
+    }
 }
 
 /// Asks this member's daemon to leave until every shard has taken it out.
 async fn leave(args: ConfigArg) -> anyhow::Result<()> {
     let config = load_config(&args.config)?;
     let dir = cluster_dir(&config);
-    let member = load_member(&dir).context("this node is not a cluster member")?;
+    let member = require_member(&dir)?;
     let tls = transport::client_config(&identity(&dir)?)?;
-    let local = member
-        .listen
-        .replace("0.0.0.0", "127.0.0.1")
-        .replace("[::]", "[::1]");
-    let mut said = String::new();
-    for _ in 0..180 {
-        match transport::call(&local, tls.clone(), "/leave", Bytes::new()).await {
-            Ok((200, _)) => {
+    let local = loopback(&member.listen);
+    let mut wait = LeaveWait::default();
+    for _ in 0..LEAVE_ATTEMPTS {
+        let turn = leave_turn(
+            &mut wait,
+            &local,
+            transport::call(&local, tls.clone(), "/leave", Bytes::new()).await,
+        );
+        match turn {
+            LeaveTurn::Left => {
                 println!(
                     "member {} left cluster {}; stop its daemon. Its data directory keeps the \
                      cluster's data up to now and does not run as a node of its own.",
@@ -737,23 +1019,16 @@ async fn leave(args: ConfigArg) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            Ok((202, why)) => {
-                let why = String::from_utf8_lossy(&why).into_owned();
-                if why != said {
-                    println!("{why}");
-                    said = why;
+            LeaveTurn::Again { say } => {
+                if let Some(line) = say {
+                    println!("{line}");
                 }
             }
-            Ok((code, why)) => bail!("leave ({code}): {}", String::from_utf8_lossy(&why)),
-            // The daemon restarts when it hands over shard 0.
-            Err(_) => {}
+            LeaveTurn::Stop(err) => return Err(err),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    bail!(
-        "member {} is still in some shard after 3 minutes; run `kronik cluster leave` again",
-        member.node
-    )
+    Err(coded(leave_gave_up(member.node)))
 }
 
 fn identity(dir: &Path) -> anyhow::Result<Identity> {
@@ -4410,8 +4685,257 @@ mod tests {
         let dir = data.path().join("branches/main/log");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(kronik_log::segment_name(41)), b"").unwrap();
-        let e = mark_shards(&config, 4).await.unwrap_err().to_string();
-        assert!(e.contains("starts at lsn 41"), "{e}");
+        let err = mark_shards(&config, 4).await.unwrap_err();
+        assert!(err.to_string().contains("starts at lsn 41"), "{err}");
+        assert_eq!(cluster_error(err).code, ErrorCode::BadRequest);
+    }
+
+    /// #1183: the reference shows the coded form of that refusal.
+    #[test]
+    fn a_compacted_log_is_a_coded_error_and_the_reference_shows_it() {
+        let rendered = crate::cli::render_error(&compacted_log(34));
+        let reference = include_str!("../../../docs/reference/cli.md");
+        assert!(
+            reference.contains(rendered.trim_end()),
+            "not in cli.md:\n{rendered}"
+        );
+        assert!(
+            !reference.contains("which has no error code"),
+            "cli.md still says the cluster init error has no code"
+        );
+    }
+
+    /// #1183: an error of a cluster command has a stable code and a hint,
+    /// including one that no call site classified, and an `ApiError` already
+    /// in the chain keeps its code.
+    #[test]
+    fn every_cluster_command_error_has_a_code_and_a_hint() {
+        let plain = cluster_error(anyhow!("reading ca.pem: not found"));
+        assert_eq!(plain.code, ErrorCode::BadRequest);
+        let text = crate::cli::render_error(&plain);
+        assert!(
+            text.starts_with("error: BAD_REQUEST: reading ca.pem: not found\n"),
+            "{text}"
+        );
+        assert!(text.contains("\nhint:  "), "{text}");
+        assert!(
+            text.ends_with("docs:  kronik explain BAD_REQUEST\n"),
+            "{text}"
+        );
+        let kept = cluster_error(anyhow::Error::from(
+            ApiError::new(ErrorCode::Unavailable, "down").with_hint("start it"),
+        ));
+        assert_eq!(kept.code, ErrorCode::Unavailable);
+        assert_eq!(kept.hint.as_deref(), Some("start it"));
+        let missing = load_config(Path::new("/no/such/kronik.toml")).unwrap_err();
+        let api = cluster_error(missing);
+        assert_eq!(api.code, ErrorCode::BadRequest);
+        assert!(
+            api.message.contains("cannot read the configuration"),
+            "{api:?}"
+        );
+        assert!(api.hint.unwrap().contains("/no/such/kronik.toml"));
+    }
+
+    /// #1183: `init`, `token`, `join` and `leave` refuse `--json`; `status`
+    /// accepts it.
+    #[test]
+    fn cluster_line_commands_refuse_json_and_status_accepts_it() {
+        let config = || ConfigArg {
+            config: PathBuf::from("unused.toml"),
+        };
+        assert_eq!(
+            json_refused(&ClusterCommand::Leave(config())),
+            Some("leave")
+        );
+        assert_eq!(
+            json_refused(&ClusterCommand::Init(InitArgs {
+                config: config(),
+                advertise: "127.0.0.1:1".into(),
+                listen: "127.0.0.1:1".into(),
+                gateway: None,
+                shards: 1,
+            })),
+            Some("init")
+        );
+        assert_eq!(
+            json_refused(&ClusterCommand::Token(TokenArgs {
+                config: config(),
+                ttl_minutes: 60,
+            })),
+            Some("token")
+        );
+        assert_eq!(
+            json_refused(&ClusterCommand::Join(JoinArgs {
+                config: config(),
+                advertise: "127.0.0.1:1".into(),
+                listen: "127.0.0.1:1".into(),
+                gateway: None,
+                join_token: "token".into(),
+            })),
+            Some("join")
+        );
+        assert_eq!(json_refused(&ClusterCommand::Status(config())), None);
+        // Refused before any file is read, with the usage exit code.
+        let code = run(ClusterCommand::Leave(config()), true);
+        assert_eq!(code, std::process::ExitCode::from(2));
+    }
+
+    /// #1183: until the daemon has answered, a transport error fails the
+    /// leave and names the address. After a 202, the same error is the
+    /// restart while shard 0 is handed over, and the command says so and
+    /// keeps waiting. A refusal is still a failure. An empty 202 is not silence.
+    #[test]
+    fn a_restart_after_the_first_answer_keeps_leave_waiting() {
+        let addr = "127.0.0.1:7480";
+        let refused = || {
+            Err(transport::TransportError::Connect(
+                "connection refused".into(),
+            ))
+        };
+        let mut wait = LeaveWait::default();
+        match leave_turn(&mut wait, addr, refused()) {
+            LeaveTurn::Stop(err) => {
+                let api = cluster_error(err);
+                assert_eq!(api.code, ErrorCode::Unavailable);
+                assert!(api.message.contains(addr), "{}", api.message);
+                assert!(
+                    api.message.contains("connection refused"),
+                    "{}",
+                    api.message
+                );
+                let hint = api.hint.as_deref().unwrap();
+                assert!(hint.contains(addr), "{hint}");
+                let text = crate::cli::render_error(&api);
+                assert!(
+                    text.contains("docs:  kronik explain UNAVAILABLE\n"),
+                    "{text}"
+                );
+            }
+            other => panic!("a daemon that never answered must fail, got {other:?}"),
+        }
+
+        let mut wait = LeaveWait::default();
+        match leave_turn(
+            &mut wait,
+            addr,
+            Ok((202, Bytes::from_static(b"still in 2 shard(s)"))),
+        ) {
+            LeaveTurn::Again { say: Some(line) } => assert_eq!(line, "still in 2 shard(s)"),
+            other => panic!("{other:?}"),
+        }
+        match leave_turn(
+            &mut wait,
+            addr,
+            Ok((202, Bytes::from_static(b"still in 2 shard(s)"))),
+        ) {
+            LeaveTurn::Again { say: None } => {}
+            other => panic!("the same reason is not repeated, got {other:?}"),
+        }
+        match leave_turn(&mut wait, addr, refused()) {
+            LeaveTurn::Again { say: Some(line) } => {
+                assert!(line.contains(addr), "{line}");
+                assert!(line.contains("waiting for it to come back"), "{line}");
+                assert!(line.contains("connection refused"), "{line}");
+            }
+            other => panic!("a restart must not fail the leave, got {other:?}"),
+        }
+        match leave_turn(&mut wait, addr, refused()) {
+            LeaveTurn::Again { say: None } => {}
+            other => panic!("{other:?}"),
+        }
+        match leave_turn(&mut wait, addr, Ok((409, Bytes::from_static(b"no")))) {
+            LeaveTurn::Stop(err) => {
+                let api = cluster_error(err);
+                assert_eq!(api.code, ErrorCode::BadRequest);
+                assert!(api.message.contains("409"), "{}", api.message);
+                assert!(api.message.contains(addr), "{}", api.message);
+            }
+            other => panic!("a refusal still fails, got {other:?}"),
+        }
+
+        let mut wait = LeaveWait::default();
+        match leave_turn(&mut wait, addr, Ok((202, Bytes::new()))) {
+            LeaveTurn::Again { say: Some(line) } => {
+                assert!(line.contains("waiting"), "{line}");
+            }
+            other => panic!("an empty progress line must say what the wait is for, got {other:?}"),
+        }
+        match leave_turn(&mut wait, addr, Ok((200, Bytes::new()))) {
+            LeaveTurn::Left => assert!(wait.answered),
+            other => panic!("{other:?}"),
+        }
+        let gave_up = leave_gave_up(7);
+        assert_eq!(gave_up.code, ErrorCode::Unavailable);
+        assert!(gave_up.message.contains("member 7"), "{}", gave_up.message);
+        assert!(
+            gave_up.hint.unwrap().contains("kronik cluster leave"),
+            "the hint names the next command"
+        );
+    }
+
+    /// #1183: with the member's daemon stopped, `leave` fails in seconds and
+    /// names the address it could not reach.
+    #[tokio::test]
+    async fn leave_fails_within_seconds_when_the_daemon_is_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let cluster = data.join(DIR);
+        std::fs::create_dir_all(&cluster).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let addr = format!("127.0.0.1:{port}");
+        let file = MemberFile {
+            cluster_id: "c1a57e25".to_owned(),
+            node: 4,
+            listen: addr.clone(),
+            advertise: addr.clone(),
+            gateway: "127.0.0.1:80".to_owned(),
+            shards: 1,
+        };
+        let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
+        let (cert, key) = issue(&file.cluster_id, &ca_key, file.node).unwrap();
+        write_private(&cluster.join("ca.pem"), ca.as_bytes()).unwrap();
+        write_private(&cluster.join("node.pem"), cert.as_bytes()).unwrap();
+        write_private(&cluster.join("node.key"), key.as_bytes()).unwrap();
+        write_private(
+            &cluster.join("member.json"),
+            &serde_json::to_vec_pretty(&file).unwrap(),
+        )
+        .unwrap();
+        let config_path = root.path().join("kronik.toml");
+        std::fs::write(
+            &config_path,
+            format!("[server]\ndata_dir = \"{}\"\n", data.display()),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let err = leave(ConfigArg {
+            config: config_path,
+        })
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "leave waited {elapsed:?}; a stopped daemon must fail within seconds"
+        );
+        let api = cluster_error(err);
+        assert_eq!(api.code, ErrorCode::Unavailable);
+        assert!(api.message.contains(&addr), "{}", api.message);
+        let text = crate::cli::render_error(&api);
+        assert!(text.starts_with("error: UNAVAILABLE: "), "{text}");
+        assert!(text.contains("\nhint:  "), "{text}");
+        assert!(
+            text.ends_with("docs:  kronik explain UNAVAILABLE\n"),
+            "{text}"
+        );
+        assert!(
+            !api.message.contains("still in some shard"),
+            "a daemon that never answered is not still in a shard: {}",
+            api.message
+        );
     }
 
     /// A network that reaches nobody: the member under test is alone.
