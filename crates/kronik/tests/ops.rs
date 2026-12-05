@@ -144,6 +144,7 @@ fn a_bad_configuration_stops_serve_with_the_file_and_line() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("none.toml"));
 }
 
+/// With `--root`, whose plan needs nothing of the host.
 #[test]
 fn init_dry_run_prints_the_plan_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -151,6 +152,7 @@ fn init_dry_run_prints_the_plan_and_changes_nothing() {
     let out = kronik(&[
         "serve",
         "--init",
+        "--root",
         "--domain",
         "app.example.com",
         "--acme-email",
@@ -173,6 +175,7 @@ fn init_dry_run_prints_the_plan_and_changes_nothing() {
     let out = kronik(&[
         "serve",
         "--init",
+        "--root",
         "--dry-run",
         "--config",
         config.to_str().unwrap(),
