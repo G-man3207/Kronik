@@ -20,24 +20,69 @@ use crate::{
     turn_index_from_image, write_footer,
 };
 
+/// Why a log writer, or the cluster group (M16) that feeds a leader's
+/// writer, stopped. It is chosen where the stop happens and passed on as it
+/// is, so that whoever learns of it decides from the variant and never from
+/// the words (#1179).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Stop {
+    /// The leadership a cluster leader's writer appended under went, or its
+    /// group was told to stop. What the writer holds is in doubt, as after a
+    /// failed fsync, but no storage failed: the member opens the log again
+    /// as a follower, and a client sends what it waits for again to the
+    /// new leader (`NOT_LEADER`).
+    #[error("{0}")]
+    LostLeadership(String),
+    /// Anything else: the daemon must restart and recover.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl Stop {
+    pub fn is_lost_leadership(&self) -> bool {
+        matches!(self, Stop::LostLeadership(_))
+    }
+
+    /// The same stop with its text changed by `f`.
+    pub fn map(self, f: impl FnOnce(String) -> String) -> Stop {
+        match self {
+            Stop::LostLeadership(m) => Stop::LostLeadership(f(m)),
+            Stop::Failed(m) => Stop::Failed(f(m)),
+        }
+    }
+}
+
+/// A message is a failure unless its maker says otherwise.
+impl From<String> for Stop {
+    fn from(message: String) -> Stop {
+        Stop::Failed(message)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(message: &str) -> Stop {
+        Stop::Failed(message.to_owned())
+    }
+}
+
 /// A cluster leader's side of its log writer.
 pub trait Replication: Send + Sync + 'static {
     /// Called before a batch is written: `count` entries from `first`,
     /// encoded in `entries`. An error means this replica may not append any
     /// more (it is no longer the leader): nothing is written and the writer
-    /// stops.
+    /// stops with it.
     fn reserve(
         &self,
         first: Lsn,
         count: u64,
         entries: Bytes,
-    ) -> BoxFuture<'static, Result<(), String>>;
+    ) -> BoxFuture<'static, Result<(), Stop>>;
     /// Entries through `last` are durable here.
     fn persisted(&self, last: Lsn);
 }
 
 /// Commit index updates for a leader's writer; an `Err` ends the leadership.
-pub type Commits = mpsc::UnboundedReceiver<Result<Lsn, String>>;
+pub type Commits = mpsc::UnboundedReceiver<Result<Lsn, Stop>>;
 
 /// Makes a [`crate::Log`] a cluster leader's log: its appends resolve, and
 /// reach the applier, at the commit index that arrives on `commits`, not at

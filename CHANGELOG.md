@@ -6,6 +6,24 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cluster member decides from the stop's class, not its words, whether
+  a shard's group lost its leadership (#1179).** Two string tests decided
+  it: the group reopened a shard as a follower when its stop began
+  "leadership lost", and the node answered `NOT_LEADER` and logged no
+  storage failure when the text held "leadership". They disagreed. A leader
+  that began a new term while its node's writer owned the log ("leadership
+  changed while a node's writer owns the log") was not restartable, so on a
+  shard above 0 it ended the member's process, yet its node answered
+  `NOT_LEADER`. A node append that the shard refused because its leadership
+  was going ("not the leader") had the opposite problem: the shard reopened
+  as a follower, but the node logged a fatal storage failure and answered
+  `UNAVAILABLE`, so clients did not send again to the new leader. The stop
+  is now a typed value (`kronik_log::Stop`), either a lost leadership or a
+  failure. It is set where the stop happens and passed through the log
+  writer to the node. The group's restart, the node's log line and the code
+  a held request gets all read it. Both stops above are lost leaderships:
+  the shard reopens as a follower (losing shard 0 still restarts the
+  member, ADR 0169), and held requests answer `NOT_LEADER`.
 - **`kronik restore` and `kronik upgrade check` choose their error code from
   the error, not from words in its message (#1178).** Both searched the
   message of a library error for words such as "does not match" or

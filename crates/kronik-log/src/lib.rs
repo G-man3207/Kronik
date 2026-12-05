@@ -56,7 +56,8 @@ pub use readset::CapturedLogReadset;
 
 mod replica;
 pub use replica::{
-    Commits, EnvelopeReader, Replica, Replicated, Replication, envelopes_valid, split_envelopes,
+    Commits, EnvelopeReader, Replica, Replicated, Replication, Stop, envelopes_valid,
+    split_envelopes,
 };
 
 mod metadata_audit;
@@ -161,7 +162,7 @@ pub enum LogError {
     #[error("log I/O failed: {0}")]
     Io(#[from] io::Error),
     #[error("log writer stopped: {0}")]
-    Stopped(String),
+    Stopped(Stop),
     /// A rewritten segment was renamed into place, but the fsync of its
     /// directory failed: whether the old image or the new one survives a
     /// power loss is unknown. The caller must stop, as after a failed log
@@ -184,6 +185,15 @@ impl LogError {
     /// ([`LogError::TooLarge`]), so the writer is still healthy.
     pub fn is_refusal(&self) -> bool {
         matches!(self, LogError::TooLarge { .. })
+    }
+
+    /// What this error stops, with its text: a writer stopped by a lost
+    /// leadership keeps that class, anything else is a failure.
+    pub fn stop(&self) -> Stop {
+        match self {
+            LogError::Stopped(Stop::LostLeadership(_)) => Stop::LostLeadership(self.to_string()),
+            _ => Stop::Failed(self.to_string()),
+        }
     }
 }
 
@@ -901,7 +911,7 @@ struct Append {
     /// None: a barrier, which is answered with the log's head but written
     /// nowhere.
     record: Option<Record>,
-    done: oneshot::Sender<Result<Lsn, String>>,
+    done: oneshot::Sender<Result<Lsn, Stop>>,
     _admission: AppendAdmission,
 }
 
@@ -1142,12 +1152,13 @@ impl Log {
     /// Opens the log, truncates a torn tail durably and starts the writer.
     /// Every durable record is sent to `committed` in LSN order after its
     /// fsync; `fatal` fires if the writer stops on an I/O error (the daemon
-    /// must then exit and recover on restart, never retry an fsync).
+    /// must then exit and recover on restart, never retry an fsync), or a
+    /// cluster leader's on the end of its leadership.
     pub async fn open(
         env: &Env,
         cfg: LogConfig,
         committed: mpsc::UnboundedSender<Committed>,
-        fatal: oneshot::Sender<String>,
+        fatal: oneshot::Sender<Stop>,
     ) -> Result<(Log, Opened), LogError> {
         let (segment, opened) = recover(env, &cfg).await?;
         let next_lsn = opened.next_lsn;
@@ -1320,7 +1331,7 @@ async fn writer(
     mut next_lsn: Lsn,
     committed_head: Arc<AtomicU64>,
     committed: mpsc::UnboundedSender<Committed>,
-    fatal: oneshot::Sender<String>,
+    fatal: oneshot::Sender<Stop>,
 ) {
     // One batch for every group commit, emptied by each: a fresh one grew
     // by doubling every time, and above 32 KiB the release build's allocator
@@ -1409,7 +1420,7 @@ async fn writer(
     }
 }
 
-async fn recv_commit(commits: &mut Option<replica::Commits>) -> Result<Lsn, String> {
+async fn recv_commit(commits: &mut Option<replica::Commits>) -> Result<Lsn, Stop> {
     match commits {
         Some(rx) => rx
             .recv()
@@ -1458,9 +1469,9 @@ impl Pending {
         }
     }
 
-    fn fail(&mut self, msg: &str) {
+    fn fail(&mut self, msg: &Stop) {
         for (_, _, append) in self.queue.drain(..) {
-            let _ = append.done.send(Err(msg.to_owned()));
+            let _ = append.done.send(Err(msg.clone()));
         }
     }
 }
@@ -1487,7 +1498,7 @@ async fn write_batch(
     batch: &mut Vec<Append>,
     committed: &mpsc::UnboundedSender<Committed>,
     mut pending: Option<&mut Pending>,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     if !batch.iter().any(|a| a.record.is_some()) {
         let head = next_lsn.saturating_sub(1);
         for a in batch.drain(..) {
@@ -1507,11 +1518,11 @@ async fn write_batch(
     let age = env.clock.monotonic().saturating_sub(seg.opened_at);
     if has_entries && (seg.offset >= cfg.segment_max_bytes || age >= cfg.segment_max_age) {
         if let Err(e) = write_footer(seg).await {
-            return Err(format!("segment footer failed: {e}"));
+            return Err(format!("segment footer failed: {e}").into());
         }
         match create_segment(env, cfg, *next_lsn).await {
             Ok(new) => *seg = new,
-            Err(e) => return Err(format!("segment roll failed: {e}")),
+            Err(e) => return Err(format!("segment roll failed: {e}").into()),
         }
     }
     let first_lsn = *next_lsn;
@@ -1549,7 +1560,7 @@ async fn write_batch(
         && let Err(e) = r.hook.reserve(first_lsn, written, buf.clone()).await
     {
         // Not the leader any more: nothing was written and no LSN used.
-        let message = format!("the log may not append: {e}");
+        let message = e.map(|e| format!("the log may not append: {e}"));
         for a in records.drain(..) {
             let _ = a.done.send(Err(message.clone()));
         }
@@ -1578,7 +1589,7 @@ async fn write_batch(
         );
     }
     if let Err(e) = res {
-        let message = format!("log write/fsync failed: {e}");
+        let message = Stop::Failed(format!("log write/fsync failed: {e}"));
         for a in records.drain(..) {
             let _ = a.done.send(Err(message.clone()));
         }

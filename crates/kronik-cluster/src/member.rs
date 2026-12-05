@@ -364,8 +364,8 @@ impl Member {
     pub fn fatal(&self) -> Option<String> {
         self.groups.iter().enumerate().find_map(|(s, g)| {
             let status = lock(g).status();
-            let why = status.fatal?;
-            (s == 0 || !status.restartable).then(|| format!("shard {s}: {why}"))
+            let why = status.fatal.as_ref()?;
+            (s == 0 || !status.restartable()).then(|| format!("shard {s}: {why}"))
         })
     }
 
