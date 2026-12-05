@@ -23,7 +23,11 @@ until the v1.0 compatibility promise takes effect.
   shard grew by 6 MiB or more, stayed at entry 66 of 114 of that shard for
   as long as it was watched, and a write to the shard was answered 504 once
   the other follower stopped; with this change the member held every entry
-  3 s after its start, and the write was answered.
+  3 s after its start, and the write was answered. A leader that drops an
+  append because entries it holds durably are neither in its memory nor in
+  its log's files now says so: `dropped an append: its entries are not in
+  the log`, with the shard (`group`), the follower (`to`) and the first
+  entry (`first`), once for each entry that a follower waits at.
 - **Nodes that join a cluster at the same time get a member id each
   (#1172).** The leader of shard 0 chose a joining node's id before it had
   recorded anything, and outside the lock that orders shard 0's membership

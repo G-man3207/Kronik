@@ -234,6 +234,7 @@ impl Group {
             inputs: tx.downgrade(),
             pending: Vec::new(),
             was_leader: false,
+            dropped: BTreeMap::new(),
         };
         env.spawn("raft-group", Box::pin(driver.run(rx)));
         Ok(Group {
@@ -460,6 +461,9 @@ struct Driver {
     /// Proposals waiting for their commit.
     pending: Vec<(Lsn, oneshot::Sender<Result<Lsn, String>>)>,
     was_leader: bool,
+    /// The first entry of the append last reported as dropped, by follower:
+    /// a follower that waits at one entry is reported once.
+    dropped: BTreeMap<NodeId, Lsn>,
 }
 
 impl Driver {
@@ -1100,6 +1104,19 @@ impl Driver {
                 }
             };
             if parts.is_empty() {
+                // Neither in memory nor in the log's files: the follower's
+                // answer to the next heartbeat asks again. What a node's
+                // writer has reserved and not yet written is on its way
+                // there; an entry that is durable here should be in a file.
+                if from <= self.raft.persisted() && self.dropped.insert(env.to, from) != Some(from)
+                {
+                    tracing::warn!(
+                        group = self.id,
+                        to = env.to,
+                        first = from,
+                        "dropped an append: its entries are not in the log"
+                    );
+                }
                 return;
             }
             // Fewer than the core named: the follower's answer corrects it.
