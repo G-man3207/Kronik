@@ -823,8 +823,13 @@ async fn open_group(
 
 /// A membership change, confirmed once it has committed.
 async fn change(group: &Group, next: Membership) -> Result<(), String> {
-    group.change_membership(next.clone()).await?;
-    if group.status().membership != next {
+    let lsn = group.change_membership(next.clone()).await?;
+    // The status that follows the commit: a group of one voter commits the
+    // change in the step that appends it, and answers before it shows it.
+    let status = group
+        .wait_for(|s| s.commit >= lsn || s.fatal.is_some())
+        .await;
+    if status.membership != next {
         return Err("another membership change came first".into());
     }
     Ok(())
@@ -1057,6 +1062,20 @@ mod tests {
         ));
         assert!(!joiner.install(0, base, Some(&book)).await.unwrap());
         assert_eq!(joiner.trim(0, 10_000).await.unwrap().index, lsn);
+    }
+
+    /// A group of one voter commits a change in the step that appends it,
+    /// before its status shows the change: it is confirmed all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_one_voter_is_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader = alone(dir.path(), &[1]).await;
+        let mut next = leader.meta().wait_for(|s| s.ready).await.membership;
+        for learner in 2..40 {
+            next.learners.insert(learner);
+            change(&leader.meta(), next.clone()).await.unwrap();
+        }
+        assert_eq!(leader.status().membership, next);
     }
 
     #[test]

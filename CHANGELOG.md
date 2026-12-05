@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cluster's group of one voter confirms a membership change (#1172).**
+  A leader compared a membership change with its group's status as soon as
+  the change had committed. A group of one voter, while its leader's node
+  has not yet taken over its log, commits a change in the step that appends
+  it and before its status shows it, so the leader could report "another
+  membership change came first" for a change that had taken effect: to a
+  join made in that moment, which failed, or in the log of the shard's own
+  upkeep. The leader now compares with the status that follows the change's
+  commit.
 - **A cluster's follower fsyncs an append once, not three times (#1189,
   ADR 0168).** A follower rewrote its Raft state file before every append
   that carried entries: a temporary file and its fsync, a rename and the
