@@ -6,6 +6,24 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cluster's member that falls behind catches up across a segment roll
+  (#1171).** A shard's leader keeps the shard's newest entries in memory
+  (64 MiB for shard 0; for another shard 64 MiB divided by the number of
+  shards, at least 1 MiB) and reads older ones for a follower from the log's
+  files. The reader kept the image of the segment it had read last, also
+  when that was the active segment, and used the image again once the
+  segment had closed, without the entries the segment had gained in between.
+  A follower that needed one of those was sent nothing, at every heartbeat,
+  and stayed behind on that shard until the shard's leader restarted or
+  changed, with no line in any log; only `under_replicated` in `kronik
+  cluster status` showed it, and the shard stopped committing when its other
+  follower failed. The reader now keeps the image of a closed segment only.
+  On three machines with 16 shards and the default segments of 60 s, a
+  member that was stopped twice around a segment's roll, each time while one
+  shard grew by 6 MiB or more, stayed at entry 66 of 114 of that shard for
+  as long as it was watched, and a write to the shard was answered 504 once
+  the other follower stopped; with this change the member held every entry
+  3 s after its start, and the write was answered.
 - **Nodes that join a cluster at the same time get a member id each
   (#1172).** The leader of shard 0 chose a joining node's id before it had
   recorded anything, and outside the lock that orders shard 0's membership

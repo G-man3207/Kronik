@@ -62,6 +62,19 @@ async fn open(
     deliver_from: Lsn,
     before_write: Option<BeforeWrite>,
 ) -> Group {
+    open_cached(env, net, dir, id, deliver_from, before_write, CACHE_BYTES).await
+}
+
+/// [`open`], keeping `cache_bytes` of recent entries in memory.
+async fn open_cached(
+    env: &Env,
+    net: &Arc<Net>,
+    dir: &std::path::Path,
+    id: NodeId,
+    deliver_from: Lsn,
+    before_write: Option<BeforeWrite>,
+    cache_bytes: usize,
+) -> Group {
     let mut raft = raft::Config::new(id, 42);
     raft.election_ticks = 10;
     Group::open(
@@ -74,7 +87,7 @@ async fn open(
             committed: 0,
             deliver_from: Some(deliver_from),
             before_write,
-            cache_bytes: CACHE_BYTES,
+            cache_bytes,
         },
         Arc::new(Port {
             net: net.clone(),
@@ -92,6 +105,16 @@ impl Cluster {
 
     /// Replica `id` runs `before_write(id)` before it writes an append.
     async fn start_with(n: u64, before_write: impl Fn(NodeId) -> Option<BeforeWrite>) -> Cluster {
+        Cluster::start_cached(n, CACHE_BYTES, before_write).await
+    }
+
+    /// [`Cluster::start_with`], each replica keeping `cache_bytes` of recent
+    /// entries in memory.
+    async fn start_cached(
+        n: u64,
+        cache_bytes: usize,
+        before_write: impl Fn(NodeId) -> Option<BeforeWrite>,
+    ) -> Cluster {
         let env = Env::real(tokio::runtime::Handle::current());
         let net = Arc::new(Net::default());
         let mut dirs = Vec::new();
@@ -104,7 +127,8 @@ impl Cluster {
             wire::save_state(&env, &dir.path().join("raft.state"), &p)
                 .await
                 .unwrap();
-            let g = open(&env, &net, dir.path(), id, 0, before_write(id)).await;
+            let hook = before_write(id);
+            let g = open_cached(&env, &net, dir.path(), id, 0, hook, cache_bytes).await;
             net.groups.lock().unwrap().insert(id, g);
             dirs.push(dir);
         }
@@ -477,6 +501,62 @@ async fn past_retention() {
     c.net.cut.lock().unwrap().insert(near);
     let lsn = g.propose(policy(1000)).await.unwrap();
     committed_until(&c.group(away), lsn).await;
+}
+
+/// A cache for the two newest of these tests' entries: a replica reads what
+/// is older from its log's files.
+const SMALL_CACHE: usize = 64;
+
+/// A follower that is behind what its leader keeps in memory is served from
+/// the leader's disk, also once the segment it was first served from, then
+/// the active one, has gained entries and closed (#1171).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_behind_the_cache_catches_up_across_a_segment_roll() {
+    within(behind_the_cache()).await.expect("in time");
+}
+
+async fn behind_the_cache() {
+    let c = Cluster::start_cached(3, SMALL_CACHE, |_| None).await;
+    let leader = c.leader().await;
+    let behind = (1..=3).find(|id| *id != leader).unwrap();
+    let g = c.group(leader);
+    let log = c.dirs[(leader - 1) as usize].path().join("log");
+    let cut = |on: bool| {
+        let mut cut = c.net.cut.lock().unwrap();
+        if on {
+            cut.insert(behind);
+        } else {
+            cut.remove(&behind);
+        }
+    };
+    committed_until(&c.group(behind), 1).await;
+
+    // It misses more than the cache holds, and gets it from the leader's
+    // disk: from the active segment.
+    cut(true);
+    let mut last = 0;
+    for n in 1..=5 {
+        last = g.propose(policy(n)).await.unwrap();
+    }
+    assert_eq!(kronik_log::segment_starts(&log).unwrap(), [1]);
+    cut(false);
+    committed_until(&c.group(behind), last).await;
+
+    // Away again, while that segment gains entries and closes.
+    cut(true);
+    let had = last;
+    let mut more = 3;
+    while more > 0 {
+        last = g.propose(policy(last as u32)).await.unwrap();
+        if kronik_log::segment_starts(&log).unwrap().len() > 1 {
+            more -= 1;
+        }
+    }
+    let starts = kronik_log::segment_starts(&log).unwrap();
+    assert!(starts.len() == 2 && starts[1] > had + 3, "{starts:?}");
+    cut(false);
+    committed_until(&c.group(behind), last).await;
+    assert_eq!(c.records(behind).await, c.records(leader).await);
 }
 
 /// A crash while a snapshot is installed leaves the state with the base and

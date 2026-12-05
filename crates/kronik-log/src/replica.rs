@@ -311,7 +311,7 @@ impl Replica {
 pub struct EnvelopeReader {
     env: Env,
     dir: PathBuf,
-    /// The last segment read and its image.
+    /// The segment read last and its image, if it was a closed one.
     cached: Option<(Lsn, Arc<Vec<u8>>)>,
 }
 
@@ -353,7 +353,9 @@ impl EnvelopeReader {
             _ => {
                 let image =
                     Arc::new(read_file(&self.env, self.dir.join(segment_name(start))).await?);
-                self.cached = Some((start, image.clone()));
+                // Only a closed segment's image is whole: one of the active
+                // segment lacks what the segment gains before it closes.
+                self.cached = (!last_segment).then(|| (start, image.clone()));
                 image
             }
         };
