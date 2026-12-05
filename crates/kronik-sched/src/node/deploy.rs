@@ -352,7 +352,7 @@ impl Node {
     /// caller serializes the appends it wants behind it.
     pub(super) async fn log_barrier(&self) -> Result<Lsn, ApiError> {
         self.log.barrier().await.map_err(|e| {
-            self.fatal.set(e.to_string());
+            self.fatal.set(e.stop());
             ApiError::new(ErrorCode::Unavailable, e.to_string())
         })
     }

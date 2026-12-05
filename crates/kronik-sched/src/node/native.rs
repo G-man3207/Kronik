@@ -460,8 +460,7 @@ mod tests {
             .unwrap();
         let recovery = node.native_recovery_authority().unwrap();
         let original = node.local_operator_authority().unwrap();
-        node.fatal
-            .set("exercise actual native fatal publisher".into());
+        node.fatal.set("exercise actual native fatal publisher");
         assert!(recovery.check().is_err());
         tokio::time::timeout(Duration::from_secs(2), recovery.cancelled())
             .await

@@ -21,7 +21,7 @@ async fn open(
 ) -> (
     Log,
     mpsc::UnboundedReceiver<Committed>,
-    oneshot::Receiver<String>,
+    oneshot::Receiver<crate::Stop>,
 ) {
     let (committed, received) = mpsc::unbounded_channel();
     let (fatal, failed) = oneshot::channel();

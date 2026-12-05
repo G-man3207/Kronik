@@ -3458,7 +3458,7 @@ impl Ctx {
                 })
                 .await;
             if status.fatal.is_some() {
-                if !status.restartable {
+                if !status.restartable() {
                     // Member::fatal ends the process.
                     return;
                 }

@@ -38,14 +38,14 @@ impl Replication for Hook {
         first: Lsn,
         count: u64,
         entries: Bytes,
-    ) -> BoxFuture<'static, Result<(), String>> {
+    ) -> BoxFuture<'static, Result<(), Stop>> {
         let refuse = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
         if !refuse {
             self.reserved.lock().unwrap().push((first, count, entries));
         }
         Box::pin(async move {
             if refuse {
-                Err("not the leader".into())
+                Err(Stop::LostLeadership("not the leader".into()))
             } else {
                 Ok(())
             }
@@ -101,15 +101,18 @@ async fn a_leader_acknowledges_and_applies_only_what_committed() {
     assert_eq!(applied.recv().await.unwrap().lsn, 2);
     assert_eq!(log.committed_head(), 2);
 
-    // Leadership ends: what is held fails, and the writer stops fatally.
+    // Leadership ends: what is held fails, and the writer stops fatally,
+    // both with the class of the stop (#1179).
     let held = tokio::spawn({
         let log = log.clone();
         async move { log.append(policy(3)).await }
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    commit_tx.send(Err("lost leadership".into())).unwrap();
-    assert!(held.await.unwrap().is_err());
-    assert_eq!(frx.await.unwrap(), "lost leadership");
+    let lost = Stop::LostLeadership("lost leadership".into());
+    commit_tx.send(Err(lost.clone())).unwrap();
+    let held = held.await.unwrap().unwrap_err();
+    assert!(held.stop().is_lost_leadership(), "{held}");
+    assert_eq!(frx.await.unwrap(), lost);
 }
 
 #[tokio::test]
@@ -124,8 +127,14 @@ async fn a_writer_that_may_not_reserve_writes_nothing() {
     let (tx, _applied) = mpsc::unbounded_channel::<Committed>();
     let (ftx, frx) = oneshot::channel();
     let (log, _) = Log::open(&env, c.clone(), tx, ftx).await.unwrap();
-    assert!(log.append(policy(1)).await.is_err());
-    assert!(frx.await.unwrap().contains("not the leader"));
+    // Refused because the leadership went: the append and the writer stop
+    // as the refusal says.
+    let refused = log.append(policy(1)).await.unwrap_err();
+    assert!(refused.stop().is_lost_leadership(), "{refused}");
+    assert_eq!(
+        frx.await.unwrap(),
+        Stop::LostLeadership("the log may not append: not the leader".into())
+    );
     let (replica, opened) = Replica::open(&env, c).await.unwrap();
     assert_eq!((replica.next_lsn(), opened.next_lsn), (1, 1));
 }

@@ -601,3 +601,105 @@ fn an_invalid_secrets_setting_names_a_catalog_code() {
     );
     assert!(message.contains("refresh"), "{shown}");
 }
+
+/// A cluster leader's side of a node's log (M16) that the test drives: it
+/// commits what the writer fsynced until `hold` is set, and refuses every
+/// reserve with `refuse` once that is set.
+struct Leader {
+    commits: tokio::sync::mpsc::UnboundedSender<Result<u64, kronik_log::Stop>>,
+    hold: std::sync::atomic::AtomicBool,
+    refuse: std::sync::Mutex<Option<kronik_log::Stop>>,
+}
+
+impl kronik_log::Replication for Leader {
+    fn reserve(
+        &self,
+        _first: u64,
+        _count: u64,
+        _entries: bytes::Bytes,
+    ) -> kronik_core::env::BoxFuture<'static, Result<(), kronik_log::Stop>> {
+        let refused = self.refuse.lock().unwrap().clone();
+        Box::pin(async move { refused.map_or(Ok(()), Err) })
+    }
+
+    fn persisted(&self, last: u64) {
+        if !self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.commits.send(Ok(last));
+        }
+    }
+}
+
+/// #1179: a node whose replicated log stops answers what it holds by the
+/// class of the stop, whatever its words: `NOT_LEADER` for a lost
+/// leadership, whether the commits end or a reserve is refused, so that the
+/// client sends it again to the new leader; `UNAVAILABLE` for a failure.
+#[test]
+fn a_held_request_answers_by_the_class_of_the_logs_stop() {
+    use kronik_log::Stop;
+    let lost = |m: &str| Stop::LostLeadership(m.into());
+    for (refused, stop, want) in [
+        // The stop of group.rs whose words do not start "leadership lost".
+        (
+            false,
+            lost("leadership changed while a node's writer owns the log"),
+            ErrorCode::NotLeader,
+        ),
+        (
+            false,
+            lost("leadership lost in term 3: this member restarts as a follower"),
+            ErrorCode::NotLeader,
+        ),
+        // A raft refusal's words name no leadership.
+        (
+            true,
+            lost("not the leader; the leader is Some(2)"),
+            ErrorCode::NotLeader,
+        ),
+        (
+            false,
+            Stop::Failed("the leadership in these words is no class".into()),
+            ErrorCode::Unavailable,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (commits, rx) = tokio::sync::mpsc::unbounded_channel();
+        let leader = Arc::new(Leader {
+            commits,
+            hold: false.into(),
+            refuse: Default::default(),
+        });
+        let config = NodeConfig {
+            replication: Some(kronik_log::Replicated::new(leader.clone(), rx)),
+            ..NodeConfig::default()
+        };
+        let p = start_proc(dir.path(), config);
+        let term = || {
+            Record::ClusterTerm(pb::ClusterTerm {
+                term: 1,
+                leader: 1,
+                wall_time_ms: 0,
+            })
+        };
+        p.rt.block_on(p.node.append_cluster_record(term()))
+            .expect("commits while it leads");
+        leader.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        if refused {
+            *leader.refuse.lock().unwrap() = Some(stop.clone());
+        }
+        let held = p.rt.spawn({
+            let node = p.node.clone();
+            async move { node.append_cluster_record(term()).await }
+        });
+        if !refused {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!held.is_finished(), "{stop}: held until it commits");
+            leader.commits.send(Err(stop.clone())).unwrap();
+        }
+        let e = p.rt.block_on(held).unwrap().unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unavailable, "{stop}: {e:?}");
+        assert_eq!(p.node.held_error(e).code, want, "{stop}");
+        // A request after the stop answers the same.
+        let after = kronik_core::error::ApiError::new(ErrorCode::Unavailable, "the node stopped");
+        assert_eq!(p.node.held_error(after).code, want, "{stop}");
+    }
+}

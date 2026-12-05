@@ -14,7 +14,7 @@ use kronik_core::time::LogicalClock;
 use kronik_effects::http::FingerprintRules;
 use kronik_effects::rate::RateLimiter;
 use kronik_effects::{Capability, Config, ConfigHistory, Delivery, KindLimits, Rate};
-use kronik_log::{Committed, Log, LogConfig, LogError, LogReader};
+use kronik_log::{Committed, Log, LogConfig, LogError, LogReader, Stop};
 use kronik_privacy::SecretStore;
 use kronik_privacy::sealer::{Opened, Sealer};
 use kronik_proto::Record;
@@ -371,17 +371,11 @@ struct Inflight {
 /// ([`Node::finish_reseal_fixes`]) before it goes on without.
 const RESEAL_FIX_AT_START: Duration = Duration::from_secs(60);
 
-/// Whether a node stopped, or an append failed, because the node's
-/// replicated log lost its leadership (M16): the group's and the member's
-/// messages for it all name the leadership.
-fn lost_leadership(message: &str) -> bool {
-    message.contains("leadership")
-}
-
 /// Set once when the log writer or the applier fails; the daemon must exit
-/// and recover on restart.
+/// and recover on restart. A [`Stop::LostLeadership`] is the end of the
+/// leadership of the node's replicated log (M16), not a storage failure.
 struct Fatal {
-    msg: Mutex<Option<String>>,
+    msg: Mutex<Option<Stop>>,
     notify: Notify,
     publication: Arc<Mutex<()>>,
     lifecycle: Arc<crate::native_execution::Lifecycle>,
@@ -400,12 +394,13 @@ impl Fatal {
         }
     }
 
-    fn set(&self, msg: String) {
+    fn set(&self, msg: impl Into<Stop>) {
+        let msg = msg.into();
         {
             let _publication = lock(&self.publication);
             self.lifecycle.stop_under_publication();
         }
-        if lost_leadership(&msg) {
+        if msg.is_lost_leadership() {
             // A replicated log's leadership went (M16): the member stops
             // this node and follows; not a storage failure.
             tracing::info!(reason = %msg, "the node stops: its log's leadership went");
@@ -417,7 +412,14 @@ impl Fatal {
     }
 
     fn get(&self) -> Option<String> {
-        lock(&self.msg).clone()
+        lock(&self.msg).as_ref().map(Stop::to_string)
+    }
+
+    /// The node stopped because its log's leadership went.
+    fn lost_leadership(&self) -> bool {
+        lock(&self.msg)
+            .as_ref()
+            .is_some_and(Stop::is_lost_leadership)
     }
 
     async fn wait(&self) -> String {
@@ -1476,7 +1478,7 @@ impl Node {
     /// the log or in its sender's outbox, and the shard's next leader runs
     /// it.
     pub fn halt(&self, message: String) {
-        self.fatal.set(message);
+        self.fatal.set(Stop::LostLeadership(message));
         for slot in lock(&self.actors).values_mut() {
             slot.queue.clear();
         }
@@ -1491,8 +1493,9 @@ impl Node {
     /// stopped because its log's leadership went (M16), an `UNAVAILABLE` is
     /// `NOT_LEADER`, so the client sends it again to the new leader.
     pub fn held_error(&self, e: ApiError) -> ApiError {
-        let lost = lost_leadership(&e.message) || self.fatal().is_some_and(|m| lost_leadership(&m));
-        if e.code == ErrorCode::Unavailable && lost {
+        // An append that the lost leadership failed stopped the node with
+        // it before it answered.
+        if e.code == ErrorCode::Unavailable && self.fatal.lost_leadership() {
             ApiError::new(
                 ErrorCode::NotLeader,
                 "this member stopped leading the actor's shard while it held the request, \
@@ -3803,7 +3806,7 @@ impl Node {
             Ok(lsn) => lsn,
             Err(e) if e.is_refusal() => return Err(refused(&e)),
             Err(e) => {
-                self.fatal.set(e.to_string());
+                self.fatal.set(e.stop());
                 return Err(ApiError::new(ErrorCode::Unavailable, e.to_string()));
             }
         };
@@ -3874,7 +3877,7 @@ impl Node {
                 return Err(refused(&error));
             }
             Err(kronik_log::AuthorizedAppendError::Storage(error)) => {
-                self.fatal.set(error.to_string());
+                self.fatal.set(error.stop());
                 return Err(ApiError::new(ErrorCode::Unavailable, error.to_string()));
             }
         };
@@ -3949,7 +3952,7 @@ impl Node {
                         Err(refused(&error))
                     }
                     Err(kronik_log::AuthorizedAppendError::Storage(error)) => {
-                        self.fatal.set(error.to_string());
+                        self.fatal.set(error.stop());
                         Err(ApiError::new(ErrorCode::Unavailable, error.to_string()))
                     }
                 }
@@ -4148,7 +4151,7 @@ impl Node {
             if e.is_refusal() {
                 return refused(&e);
             }
-            self.fatal.set(e.to_string());
+            self.fatal.set(e.stop());
             ApiError::new(ErrorCode::Unavailable, e.to_string())
         })
     }

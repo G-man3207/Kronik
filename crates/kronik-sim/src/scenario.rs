@@ -2210,7 +2210,7 @@ mod tests {
         let writer = format!("log write/fsync failed: {INJECTED_FSYNC_EIO}");
         for error in [
             StartError::Log(LogError::Io(std::io::Error::other(INJECTED_FSYNC_EIO))),
-            StartError::Log(LogError::Stopped(writer.clone())),
+            StartError::Log(LogError::Stopped(writer.clone().into())),
             StartError::Secret(ApiError::new(
                 ErrorCode::Unavailable,
                 format!("log writer stopped: {writer}"),

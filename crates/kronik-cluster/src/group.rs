@@ -19,7 +19,7 @@ use std::task::Poll;
 use bytes::{Bytes, BytesMut};
 use kronik_core::env::{BoxFuture, Env};
 use kronik_core::ids::Lsn;
-use kronik_log::{EnvelopeReader, LogConfig, Replica, split_envelopes};
+use kronik_log::{EnvelopeReader, LogConfig, Replica, Stop, split_envelopes};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -61,15 +61,28 @@ pub struct GroupStatus {
     /// A node's writer owns the log.
     pub writer: bool,
     /// Why the group stopped, if it did.
-    pub fatal: Option<String>,
-    /// It stopped because it lost a leadership while a node's writer owned
-    /// its log, or was told to stop: opening it again from disk is the
-    /// restart of a follower.
-    pub restartable: bool,
+    pub fatal: Option<Stop>,
 }
 
-/// The error of a group that lost the leadership a node's writer used.
+impl GroupStatus {
+    /// It stopped because it lost a leadership while a node's writer owned
+    /// its log, or was told to stop ([`Stop::LostLeadership`]): opening it
+    /// again from disk is the restart of a follower.
+    pub fn restartable(&self) -> bool {
+        self.fatal.as_ref().is_some_and(Stop::is_lost_leadership)
+    }
+}
+
+/// The text a group's stop by a lost leadership starts with.
 const LOST: &str = "leadership lost";
+
+/// The stop of a leader that starts a new term while a node's writer owns
+/// the log: the leadership the writer appends under went, and came back in
+/// a term the writer knows nothing of. As for any other lost leadership, the
+/// writer's appends are in doubt and the member follows on (#1179).
+fn new_term_under_a_writer() -> Stop {
+    Stop::LostLeadership("leadership changed while a node's writer owns the log".into())
+}
 
 pub struct GroupConfig {
     pub id: GroupId,
@@ -114,7 +127,7 @@ enum Input {
         first: Lsn,
         count: u64,
         entries: Bytes,
-        done: oneshot::Sender<Result<(), String>>,
+        done: oneshot::Sender<Result<(), Stop>>,
     },
     Persisted(Lsn),
     Propose {
@@ -135,7 +148,7 @@ enum Input {
         done: oneshot::Sender<Result<bool, String>>,
     },
     AttachWriter {
-        commits: mpsc::UnboundedSender<Result<Lsn, String>>,
+        commits: mpsc::UnboundedSender<Result<Lsn, Stop>>,
         append: AppendFn,
         done: oneshot::Sender<Result<(), String>>,
     },
@@ -389,7 +402,7 @@ impl kronik_log::Replication for Hook {
         first: Lsn,
         count: u64,
         entries: Bytes,
-    ) -> BoxFuture<'static, Result<(), String>> {
+    ) -> BoxFuture<'static, Result<(), Stop>> {
         let (done, rx) = oneshot::channel();
         self.group.send(Input::Reserve {
             first,
@@ -397,7 +410,17 @@ impl kronik_log::Replication for Hook {
             entries,
             done,
         });
-        Box::pin(async move { rx.await.map_err(|_| "the group stopped".to_owned())? })
+        let group = self.group.clone();
+        Box::pin(async move {
+            // Unanswered: the group stopped before it read the reserve, and
+            // its status says why.
+            rx.await.map_err(|_| {
+                group
+                    .status()
+                    .fatal
+                    .unwrap_or_else(|| "the group stopped".into())
+            })?
+        })
     }
 
     fn persisted(&self, last: Lsn) {
@@ -441,7 +464,7 @@ struct Driver {
     reader: EnvelopeReader,
     raft: Raft,
     replica: Option<Replica>,
-    writer: Option<(mpsc::UnboundedSender<Result<Lsn, String>>, AppendFn)>,
+    writer: Option<(mpsc::UnboundedSender<Result<Lsn, Stop>>, AppendFn)>,
     outbox: Arc<dyn Outbox>,
     cache: Cache,
     shared: Arc<Shared>,
@@ -479,10 +502,9 @@ impl Driver {
                     let _ = commits.send(Err(e.clone()));
                 }
                 for (_, done) in self.pending.drain(..) {
-                    let _ = done.send(Err(e.clone()));
+                    let _ = done.send(Err(e.to_string()));
                 }
                 let mut status = self.status();
-                status.restartable = e.starts_with(LOST);
                 status.fatal = Some(e);
                 *lock(&self.shared.status) = status;
                 self.shared.changed.notify_waiters();
@@ -491,10 +513,14 @@ impl Driver {
         }
     }
 
-    async fn handle(&mut self, input: Input) -> Result<(), String> {
+    async fn handle(&mut self, input: Input) -> Result<(), Stop> {
         match input {
             Input::Tick => self.raft.tick(),
-            Input::Stop => return Err(format!("{LOST}: the group was stopped")),
+            Input::Stop => {
+                return Err(Stop::LostLeadership(format!(
+                    "{LOST}: the group was stopped"
+                )));
+            }
             Input::Message(env, entries) => {
                 let env = *env;
                 let first = match &env.msg {
@@ -563,19 +589,28 @@ impl Driver {
                 entries,
                 done,
             } => {
-                let result = self.reserve(first, count, entries).await;
-                let failed = result.as_ref().err().cloned();
-                let _ = done.send(result);
-                if let Some(e) = failed {
+                if let Err(e) = self.reserve(first, count, entries).await {
                     // The writer stops; this log's writer is gone. Refused
-                    // because the leadership goes, the member follows on.
+                    // because the leadership goes, the member follows on,
+                    // and the writer stops with the same class.
                     let going = self.raft.role() != Role::Leader || self.raft.transferring();
-                    return Err(if going {
-                        format!("{LOST}: a node's append was refused: {e}")
+                    let (writer, group) = if going {
+                        (
+                            Stop::LostLeadership(e.clone()),
+                            Stop::LostLeadership(format!(
+                                "{LOST}: a node's append was refused: {e}"
+                            )),
+                        )
                     } else {
-                        format!("a node's append was refused: {e}")
-                    });
+                        (
+                            Stop::Failed(e.clone()),
+                            Stop::Failed(format!("a node's append was refused: {e}")),
+                        )
+                    };
+                    let _ = done.send(Err(writer));
+                    return Err(group);
                 }
+                let _ = done.send(Ok(()));
             }
             Input::Persisted(lsn) => self.raft.local_persisted(lsn),
             Input::Propose { record, done } => self.propose(*record, done).await?,
@@ -621,7 +656,7 @@ impl Driver {
                 let failed = result.as_ref().err().cloned();
                 let _ = done.send(result);
                 if let Some(e) = failed {
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
             Input::AttachWriter {
@@ -653,7 +688,7 @@ impl Driver {
         env: Envelope,
         first: Lsn,
         entries: Bytes,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stop> {
         let step = self.raft.step(env).map_err(|e| e.to_string())?;
         if let Step::Write {
             truncate,
@@ -855,13 +890,13 @@ impl Driver {
         range: Option<(Index, Index)>,
         first: Lsn,
         entries: Bytes,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stop> {
         let Some(replica) = self.replica.as_mut() else {
-            return Err(format!(
-                "leadership lost to member {} in term {}: this member restarts as a follower",
+            return Err(Stop::LostLeadership(format!(
+                "{LOST} to member {} in term {}: this member restarts as a follower",
                 self.raft.leader().unwrap_or(0),
                 self.raft.term()
-            ));
+            )));
         };
         if let Some(t) = truncate {
             replica.truncate(t).await.map_err(|e| e.to_string())?;
@@ -885,9 +920,9 @@ impl Driver {
                 .await
                 .map_err(|e| e.to_string())?;
             if last != hi {
-                return Err(format!(
+                return Err(Stop::Failed(format!(
                     "STORAGE_CORRUPT: wrote through {last}, expected {hi}"
-                ));
+                )));
             }
             for (lsn, b) in parts.into_iter().skip(skip) {
                 self.cache.insert(lsn, b);
@@ -935,7 +970,7 @@ impl Driver {
         Ok(())
     }
 
-    async fn flush(&mut self) -> Result<(), String> {
+    async fn flush(&mut self) -> Result<(), Stop> {
         // A fetch lasts while its sender leads this replica's term and is
         // heard from: a leader that is cut off or gone answers nothing.
         if let Some(h) = &self.held
@@ -956,16 +991,16 @@ impl Driver {
                 wall_time_ms: self.env.clock.wall_ms(),
             });
             let Some(replica) = self.replica.as_mut() else {
-                return Err("leadership changed while a node's writer owns the log".into());
+                return Err(new_term_under_a_writer());
             };
             let (lsn, bytes) = replica
                 .append_record(&record)
                 .await
                 .map_err(|e| e.to_string())?;
             if lsn != at {
-                return Err(format!(
+                return Err(Stop::Failed(format!(
                     "STORAGE_CORRUPT: term entry at {lsn}, reserved {at}"
-                ));
+                )));
             }
             self.cache.insert(lsn, bytes);
             self.raft.local_persisted(lsn);
@@ -997,10 +1032,10 @@ impl Driver {
                 let _ = done.send(Err("leadership lost".into()));
             }
             if self.writer.is_some() {
-                return Err(format!(
+                return Err(Stop::LostLeadership(format!(
                     "{LOST} in term {}: this member restarts as a follower",
                     self.raft.term()
-                ));
+                )));
             }
         }
         self.was_leader = leader;
@@ -1146,7 +1181,6 @@ impl Driver {
             ready: self.raft.leader_ready(),
             writer: self.writer.is_some(),
             fatal: None,
-            restartable: false,
         }
     }
 }

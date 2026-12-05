@@ -105,7 +105,7 @@ async fn native_log() -> (
     tempfile::TempDir,
     kronik_log::Log,
     tokio::sync::mpsc::UnboundedReceiver<kronik_log::Committed>,
-    tokio::sync::oneshot::Receiver<String>,
+    tokio::sync::oneshot::Receiver<kronik_log::Stop>,
 ) {
     let directory = tempfile::tempdir().unwrap();
     let env = Env::real(tokio::runtime::Handle::current());

@@ -283,8 +283,14 @@ async fn writer_commits_and_stops() {
         .await
         .expect("the writer stops")
         .unwrap();
-    assert!(msg.contains("leadership"), "{msg}");
-    assert!(held.await.unwrap().is_err());
+    // By the class the group chose, not by its words (#1179): the member
+    // reopens the group as a follower, and the node answers NOT_LEADER.
+    assert!(msg.is_lost_leadership(), "{msg}");
+    let status = g.wait_for(|s| s.fatal.is_some()).await;
+    assert_eq!(status.fatal.as_ref(), Some(&msg));
+    assert!(status.restartable());
+    let held = held.await.unwrap().unwrap_err();
+    assert!(held.stop().is_lost_leadership(), "{held}");
     // The others elect a new leader that keeps everything committed.
     let new = c.leader().await;
     assert_ne!(new, leader);
@@ -292,6 +298,26 @@ async fn writer_commits_and_stops() {
     assert!(lsn >= 25);
     let after = c.records(new).await;
     assert_eq!(after[..23], want[..]);
+}
+
+#[test]
+fn a_new_term_under_a_nodes_writer_is_a_lost_leadership() {
+    // #1179: the stop of a leader whose node's writer owns the log when it
+    // starts a new term is a lost leadership on purpose. The member reopens
+    // the group as a follower, and the node, whose writer stops with this
+    // class (`kronik_log::Stop`), answers what it holds NOT_LEADER.
+    let stop = new_term_under_a_writer();
+    assert!(stop.is_lost_leadership(), "{stop}");
+    let status = GroupStatus {
+        fatal: Some(stop),
+        ..GroupStatus::default()
+    };
+    assert!(status.restartable());
+    let failed = GroupStatus {
+        fatal: Some(Stop::Failed("leadership in the words".into())),
+        ..GroupStatus::default()
+    };
+    assert!(!failed.restartable());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
