@@ -461,7 +461,9 @@ Logout also clears the session. No credential is stored in localStorage,
 sessionStorage or offline caches.
 Mutations retain reason/dry-run, proposal hashes, catch-up and required approvals.
 A mutation form starts as a dry run. Enter in the reason field does not
-submit it; it moves focus to the button, and the button submits. A real
+submit it; it moves focus to the button, and the button submits. When the
+result is shown, focus is back on the button, so the next Enter acts on the
+form, or on the result's heading once the form is done, as after a resend. A real
 promotion's button names the proposal and says production will change, and
 that warning is part of the button's description. Promote is not offered while the proposal is running or has
 failed. A dry-run promote that policy denies still returns `POLICY_DENIED`
