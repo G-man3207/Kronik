@@ -729,7 +729,7 @@ impl Proposals {
     ) -> Result<ProductionIndex, ApiError> {
         let rebase = self.node.last_rebase()?;
         let base = crate::pick_base(&self.data, self.node.branch(), fork_lsn, false, rebase)
-            .map_err(|m| ApiError::new(ErrorCode::BadRequest, m))?;
+            .map_err(|m| ApiError::new(ErrorCode::BadRequest, m.to_string()))?;
         let mut index = ProductionIndex::load_from(self.node.reader(), base, fork_lsn, to)
             .await
             .map_err(internal)?;
@@ -756,7 +756,7 @@ impl Proposals {
     ) -> Result<(Lsn, Option<diff::WindowCut>), ApiError> {
         let rebase = self.node.last_rebase()?;
         let base = crate::pick_base(&self.data, self.node.branch(), head, true, rebase)
-            .map_err(|m| ApiError::new(ErrorCode::BadRequest, m))?;
+            .map_err(|m| ApiError::new(ErrorCode::BadRequest, m.to_string()))?;
         let from = base.as_ref().map_or(0, |b| b.lsn);
         // The logical time of the base: its snapshot's turn-time mark.
         let base_time = base.as_ref().and_then(|b| {

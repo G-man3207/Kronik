@@ -11,6 +11,8 @@ use std::time::Duration;
 use clap::Args;
 use kronik_core::env::Env;
 use kronik_core::error::{ApiError, ErrorCode};
+use kronik_fork::ReplayError;
+use kronik_fork::upgrade::CheckError;
 use kronik_sched::upgrade::UpgradeReport;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -423,36 +425,43 @@ fn default_workers() -> usize {
     kronik_sched::pool::replay_workers_for(kronik_sched::pool::available_cpus())
 }
 
-fn check_error(msg: String) -> ApiError {
-    if msg.contains("holds no log") {
-        ApiError::new(ErrorCode::BadRequest, msg).with_hint(
+fn check_error(e: CheckError) -> ApiError {
+    match e {
+        e @ CheckError::NoLog(_) => ApiError::new(ErrorCode::BadRequest, e.to_string()).with_hint(
             "Point --data-dir at a data directory that has served, or start one with `kronik serve --data-dir <dir>`.",
-        )
-    } else if msg.contains("replay could not run: ") {
+        ),
         // Not a verdict on the upgrade: the report is not written.
-        ApiError::new(ErrorCode::Unavailable, msg).with_hint(
-            "The check's Wasm instance pool had no room for a replayed turn (8 instances per \
-             worker, for the turn and the callees of its calls). Nothing was compared and no \
-             report was written. Run the check again, with fewer --workers if it persists.",
+        CheckError::Replay(e @ ReplayError::Unavailable(_)) => {
+            ApiError::new(ErrorCode::Unavailable, e.to_string()).with_hint(
+                "The check's Wasm instance pool had no room for a replayed turn (8 instances per \
+                 worker, for the turn and the callees of its calls). Nothing was compared and no \
+                 report was written. Run the check again, with fewer --workers if it persists.",
+            )
+        }
+        CheckError::Replay(ReplayError::Erased) => ApiError::new(
+            ErrorCode::SubjectErased,
+            "SUBJECT_ERASED: a sealed value of an erased subject reached a fork turn",
         )
-    } else if let Some(i) = msg.find("SUBJECT_ERASED: ") {
-        ApiError::new(ErrorCode::SubjectErased, msg[i..].to_owned()).with_hint(
+        .with_hint(
             "A sealed value of an erased subject reached a replayed turn; erased values cannot \
              be read again.",
-        )
-    } else if let Some(i) = msg.find("KEYSTORE_INCOMPLETE: ") {
-        ApiError::new(ErrorCode::KeystoreIncomplete, msg[i..].to_owned()).with_hint(
-            "The privacy keystore lacks a subject's key; `kronik integrity` lists the subjects.",
-        )
-    } else if let Some((_, missing)) = msg.split_once("BLOB_MISSING: ") {
-        ApiError::new(ErrorCode::BlobMissing, missing).with_hint(
-            "Nothing was compared and no report was written. Restore the blob store from the \
-             backup the data directory came from, then run the check again.",
-        )
-    } else if msg.to_ascii_lowercase().contains("corrupt") {
-        ApiError::new(ErrorCode::StorageCorrupt, msg)
-    } else {
-        ApiError::new(ErrorCode::Internal, msg)
+        ),
+        CheckError::Replay(ReplayError::KeyMissing(run)) => {
+            ApiError::new(ErrorCode::KeystoreIncomplete, run.to_string()).with_hint(
+                "The privacy keystore lacks a subject's key; `kronik integrity` lists the subjects.",
+            )
+        }
+        CheckError::Replay(ReplayError::BlobMissing(missing)) => {
+            ApiError::new(ErrorCode::BlobMissing, missing).with_hint(
+                "Nothing was compared and no report was written. Restore the blob store from the \
+                 backup the data directory came from, then run the check again.",
+            )
+        }
+        CheckError::Replay(e @ ReplayError::Prerequisite(code)) => {
+            ApiError::new(code, e.to_string())
+        }
+        e if e.is_corrupt() => ApiError::new(ErrorCode::StorageCorrupt, e.to_string()),
+        e => ApiError::new(ErrorCode::Internal, e.to_string()),
     }
 }
 
@@ -492,26 +501,60 @@ mod order_tests {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{check_error, unverifiable_text};
+    use super::{CheckError, ReplayError, check_error, unverifiable_text};
     use kronik_core::error::ErrorCode;
+    use kronik_log::LogError;
 
     /// A replay that meets a sealed value of an erased subject says so: the
     /// key is not missing from the keystore, the subject was erased.
     #[test]
     fn a_replays_erased_value_is_subject_erased_not_a_missing_key() {
-        let erased = check_error(
-            "replay failed: SUBJECT_ERASED: a sealed value of an erased subject reached a fork \
-             turn"
-                .into(),
-        );
+        let erased = check_error(CheckError::Replay(ReplayError::Erased));
         assert_eq!(erased.code, ErrorCode::SubjectErased);
         assert!(!erased.message.contains("keystore"), "{}", erased.message);
-        let missing = check_error(
-            "replay failed: KEYSTORE_INCOMPLETE: a sealed value of subject user:1 cannot be \
-             opened: its key is not in this node's privacy keystore"
-                .into(),
-        );
+        let missing = check_error(CheckError::Replay(ReplayError::KeyMissing(
+            kronik_runtime::RunError::KeyMissing("user:1".into()),
+        )));
         assert_eq!(missing.code, ErrorCode::KeystoreIncomplete);
+        assert!(
+            missing.message.starts_with("KEYSTORE_INCOMPLETE: "),
+            "{}",
+            missing.message
+        );
+    }
+
+    /// The code comes from the error's variant, never from its text (#1178).
+    #[test]
+    fn the_code_is_the_variants_not_the_texts() {
+        let code = |e| check_error(e).code;
+        // A prerequisite the replay lacks keeps its own code.
+        assert_eq!(
+            code(CheckError::Replay(ReplayError::Prerequisite(
+                ErrorCode::BlobMissing
+            ))),
+            ErrorCode::BlobMissing
+        );
+        assert_eq!(
+            code(CheckError::Log(LogError::Corrupt("segment 1".into()))),
+            ErrorCode::StorageCorrupt
+        );
+        assert_eq!(
+            code(CheckError::NoLog("/srv/kronik".into())),
+            ErrorCode::BadRequest
+        );
+        // Words in a message choose nothing.
+        for text in [
+            "a corrupt engine",
+            "/srv/kronik holds no log",
+            "replay could not run: ",
+            "SUBJECT_ERASED: KEYSTORE_INCOMPLETE: BLOB_MISSING: ",
+        ] {
+            assert_eq!(code(CheckError::Other(text.into())), ErrorCode::Internal);
+            assert_eq!(
+                code(CheckError::Replay(ReplayError::Host(text.into()))),
+                ErrorCode::Internal
+            );
+        }
     }
 
     /// A check that found its instance pool full could not run: no verdict
@@ -519,11 +562,9 @@ mod tests {
     /// `ENGINE_UPGRADE_DIVERGED`.
     #[test]
     fn a_check_without_room_in_its_pool_is_unavailable() {
-        let e = check_error(
-            "replay could not run: maximum concurrent limit of 16 for component instances \
-             reached"
-                .into(),
-        );
+        let e = check_error(CheckError::Replay(ReplayError::Unavailable(
+            "maximum concurrent limit of 16 for component instances reached".into(),
+        )));
         assert_eq!(e.code, ErrorCode::Unavailable);
         assert!(e.hint.is_some_and(|h| h.contains("--workers")));
     }
