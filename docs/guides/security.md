@@ -381,6 +381,18 @@ fork's actors read each value tagged with a subject as a pseudonym (see
 [forks without personal data](https://github.com/G-man3207/Kronik/wiki/Privacy#forks-without-personal-data)).
 Policy and approvals for proposals exist since M3.
 
+On the socket, `/mcp` accepts only loopback `Host` names, which is what
+`kronik mcp` sends. Over TCP it accepts any `Host`, and it refuses with 403
+every request that carries an `Origin` header, whatever its value
+([ADR 0008](../adr/0008-mcp-server.md), amendment 2026-12-05). A `Host`
+check guards against DNS rebinding, where a browser lends a page its
+ambient credentials, and the TCP listener has none to lend: every request
+needs a bearer token, the listener reads no cookie and the API sends no
+CORS headers. The admin listener, which has the OIDC session cookie, does
+not serve `/mcp`. Only a browser sends `Origin`, and MCP clients outside a
+browser send none, so refusing it keeps browsers out should the listener
+ever gain ambient credentials.
+
 **Previews (M11)** run unapproved proposal code for anyone who reaches the
 gateway, with only the `fork` scope behind them. With `[gateway]
 preview_domain` they answer only at `<id>.<preview_domain>`; the domain

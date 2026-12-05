@@ -3,7 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-10-25
 - **Updated:** 2026-12-04 (rmcp at 3.10.0; the four deferred tools and the
-  guide resource exist)
+  guide resource exist), 2026-12-05 (what `/mcp` checks of `Host` and
+  `Origin` over TCP)
 
 ## Context
 
@@ -100,7 +101,8 @@ and `time` features and spawns tasks internally.
 - When TCP with tokens arrives (M5), the rmcp host and origin allowlists
   must be configured for the listener's names; on the Unix socket only
   `localhost` is accepted, which is what the bridge and rmcp's Unix-socket
-  client send.
+  client send. (Replaced for TCP by the amendment of 2026-12-05: no `Host`
+  allowlist, and a request that carries `Origin` is refused.)
 - rmcp's minor releases have changed its API. Pinning keeps the protocol
   behavior fixed between reviewed upgrades.
 
@@ -122,3 +124,38 @@ and `time` features and spawns tasks internally.
   (`crates/kronik-mcp/src/resources.rs`): `docs/AGENT_GUIDE.md`, embedded in
   the binary (`AGENT_GUIDE` in `crates/kronik-core/src/explain.rs`), the
   same text as `kronik explain agent`.
+
+## Amendment (2026-12-05): what `/mcp` checks of `Host` and `Origin` over TCP
+
+The Consequences said that once TCP arrived, the rmcp host and origin
+allowlists must be configured for the listener's names. TCP arrived with
+M5 (`server.api_listen`), and `mount_for_tcp`
+(`crates/kronik-mcp/src/lib.rs`) disabled the `Host` allowlist instead and
+set no origin allowlist, with no decision recorded. The maintainers ruled
+on 2026-12-05 (#1100), and this replaces that sentence for TCP:
+
+- **`Host` is not checked over TCP.** `mount_for_tcp` keeps
+  `disable_allowed_hosts()`. rmcp's `Host` check guards against DNS
+  rebinding, where a browser lends a page its ambient credentials. The
+  API's TCP listener has none to lend: `serve_connection` refuses a request
+  without `Authorization: Bearer` before it reaches the mount, the listener
+  reads no cookie, and the API sends no CORS headers. The admin listener,
+  which has the OIDC session cookie, does not mount `/mcp`. The names the
+  API is reached by are the operator's, so an allowlist would be
+  configuration with nothing to protect.
+- **A request that carries `Origin` is refused over TCP.** `mount_for_tcp`
+  also calls `enforce_origin_validation()` with an empty list, so a request
+  with an `Origin` header, whatever its value, gets 403 from rmcp, and one
+  without it passes. MCP's Streamable HTTP transport asks servers to
+  validate `Origin`. No MCP client outside a browser sends one, and without
+  CORS no browser client could use the endpoint anyway. The check keeps
+  browsers out if the listener ever gains ambient credentials.
+- **The Unix socket is unchanged**: loopback `Host` names only.
+- The fleet control connection (ADR 0105), which the node opens to its
+  controller, serves the same mount as TCP, so the same checks hold there.
+
+`the_endpoint_checks_origin_over_tcp_and_host_on_the_socket`
+(`crates/kronik/tests/mcp.rs`) fails if `/mcp` over TCP checks `Host` or
+serves a request that carries `Origin`, or if the socket serves a `Host`
+that is not loopback. The security guide's API access section says what the
+TCP listener checks, and why.
