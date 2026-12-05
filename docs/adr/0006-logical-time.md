@@ -1,7 +1,7 @@
 # 0006. Logical time: +1 ms only across restarts
 
-- **Status:** Accepted (deviates from the brief's formula; the maintainers
-  may overrule)
+- **Status:** Accepted (2026-12-05). A deviation from the brief's formula
+  that the maintainers ratified (#1097); the brief is the owner's to amend.
 - **Date:** 2026-10-25
 
 ## Context
@@ -163,5 +163,5 @@ turn runs at or after its due time.
   back does not delay it (see Timers above).
 - Equal `now-ms` values in different turns are normal; guests must not use
   `now-ms` as a unique key (docs for the SDK should say so).
-- Revisit if the maintainers prefer the literal formula, or if a cluster design
-  (v0.4) needs strictly increasing time per shard.
+- Revisit if a cluster design (v0.4) needs strictly increasing time per
+  shard.
