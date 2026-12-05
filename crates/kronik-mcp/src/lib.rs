@@ -165,13 +165,19 @@ pub fn mount(api: Arc<Api>) -> (&'static str, Mount) {
     serve(api, config())
 }
 
-/// [`mount`] for [`kronik_api::server::serve_tcp`]: any `Host` is accepted.
-/// rmcp checks `Host` against DNS rebinding, where a browser lends a page
-/// its ambient credentials; on TCP every request needs a bearer token,
-/// which a browser never attaches by itself, and the names the API is
-/// reached by (a TLS domain, an address) are the operator's.
+/// [`mount`] for [`kronik_api::server::serve_tcp`]: any `Host` is accepted,
+/// and a request that carries an `Origin` is refused with 403 (ADR 0008,
+/// amendment 2026-12-05). rmcp checks `Host` against DNS rebinding, where a
+/// browser lends a page its ambient credentials; on TCP every request needs
+/// a bearer token, which a browser never attaches by itself, and the names
+/// the API is reached by (a TLS domain, an address) are the operator's.
+/// Only a browser sends `Origin`; refusing it keeps browsers out should the
+/// listener ever gain ambient credentials.
 pub fn mount_for_tcp(api: Arc<Api>) -> (&'static str, Mount) {
-    serve(api, config().disable_allowed_hosts())
+    serve(
+        api,
+        config().disable_allowed_hosts().enforce_origin_validation(),
+    )
 }
 
 fn config() -> StreamableHttpServerConfig {

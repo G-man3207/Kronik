@@ -1,6 +1,7 @@
 //! MCP against a real `kronik serve`: a client over Streamable HTTP at
 //! `/mcp` on the API socket, and `kronik mcp`, the stdio bridge, driven with
-//! raw JSON-RPC as an agent's host would.
+//! raw JSON-RPC as an agent's host would; and what `/mcp` checks of `Host`
+//! and `Origin` on the socket and over TCP.
 
 // Test helpers outside #[test] functions may unwrap too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1019,4 +1020,60 @@ fn the_stdio_bridge_takes_the_token_flag_and_refuses_a_url() {
             );
         }
     }
+}
+
+/// ADR 0008, amendment 2026-12-05: over TCP, `/mcp` serves any `Host`,
+/// because every request there needs a bearer token, and refuses every
+/// request that carries an `Origin`, even the listener's own, because only
+/// a browser sends one. On the socket it serves loopback `Host` names only.
+#[test]
+fn the_endpoint_checks_origin_over_tcp_and_host_on_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = format!("127.0.0.1:{}", common::free_port());
+    let mut serve = Daemon::command(KRONIK, dir.path(), None);
+    serve.args(["--api-listen", &api]);
+    let daemon = Daemon::spawn(dir.path(), serve);
+    let bearer = format!(
+        "Authorization: Bearer {}\r\n",
+        token(&daemon, "agent", "read")
+    );
+    let tcp = || std::net::TcpStream::connect(&api).unwrap();
+    let socket = || std::os::unix::net::UnixStream::connect(daemon.socket()).unwrap();
+
+    let served = initialize(tcp(), &format!("Host: kronik.example:7443\r\n{bearer}"));
+    let body = String::from_utf8_lossy(&served.body);
+    assert_eq!(served.status, 200, "{body}");
+    let served: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(served["result"]["serverInfo"]["name"], "kronik", "{served}");
+    let own = format!("http://{api}");
+    for origin in [own.as_str(), "https://kronik.example", "null"] {
+        let refused = initialize(
+            tcp(),
+            &format!("Host: {api}\r\nOrigin: {origin}\r\n{bearer}"),
+        );
+        assert_eq!(refused.status, 403, "{origin}");
+    }
+
+    assert_eq!(initialize(socket(), "Host: localhost\r\n").status, 200);
+    assert_eq!(initialize(socket(), "Host: kronik.example\r\n").status, 403);
+}
+
+/// `initialize` as `POST /mcp` over `stream`, after the header lines
+/// `headers`: the answer.
+fn initialize(mut stream: impl std::io::Read + std::io::Write, headers: &str) -> common::Answer {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "kronik-test", "version": "0"}}
+    })
+    .to_string();
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\n{headers}Content-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    common::read_answer(stream)
 }

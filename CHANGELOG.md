@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`/mcp` over TCP refuses a request that carries `Origin` (#1100, ADR
+  0008).** With `--api-listen`, a request to `/mcp` with an `Origin` header
+  is answered 403, whatever its value; one without it is served as before.
+  Only a browser sends `Origin`, and no MCP client outside one does. Over
+  TCP `/mcp` still accepts any `Host`, and on the Unix socket only loopback
+  `Host` names. ADR 0008's amendment and the security guide say what the
+  TCP listener checks, and why.
 - **No exported span lasts zero time (#1156).** A callee whose turn lay
   wholly after or before its caller's `actor.call` span was clamped onto
   that edge with no duration, and an effect done within its first
