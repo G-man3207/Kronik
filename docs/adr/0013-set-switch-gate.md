@@ -1,6 +1,8 @@
 # 0013. One switch for a set of kinds: the turn-start gate
 
-- **Status:** Accepted
+- **Status:** Accepted. Amended on 2026-12-05 with the maintainers' ruling
+  that `effective_lsn = 0`, the record's own LSN, is the decision (#1101; see
+  the amendment).
 - **Date:** 2026-10-26
 
 ## Context
@@ -89,3 +91,38 @@ stays.
   node, so that milestone has to keep the same rule per shard.
 - M13's rebase switch goes through the same gate and install path; the
   pause it needs is the gate's drain (ADR 0018).
+
+## Amendment (2026-12-05): `effective_lsn` 0 is the record's own LSN
+
+The Context says that `effective_lsn = 0` means the record's own LSN, and
+every writer stores 0: deploy, promote and rollback
+(`crates/kronik-sched/src/node/deploy.rs`) and the switch of `rollback
+--by-replay` (`crates/kronik-sched/src/rebase.rs`). Nothing recorded whether
+that was the decision or a field that is never filled, so the compliance
+audit counted M9's third criterion as partial. The maintainers ruled on
+2026-12-05 (#1101) that it is the decision.
+
+- **What the field holds.** 0, which means the LSN of the `Deployment`
+  itself: a switch takes effect at its record's position in the log. A
+  deploy cannot know its LSN before it is appended
+  ([m1-core §7](../design/m1-core.md#7-implementation-decisions-recorded-in-m1)).
+- **Why the field exists.** The brief's `Deployment` has it, and the record
+  keeps the brief's fields 1–5 (`proto/kronik/log/v1/config.proto`). A value
+  above 0 would name a later LSN, a switch in the future, which Alternatives
+  rejects and no writer makes.
+- **Where the LSN is read.** The promote and rollback answers carry it as
+  `deployment.lsn`, next to `effective_lsn`, and `kronik deployments list`
+  shows it in its LSN column. In the log and in the audit export it is the
+  record's own position. The field's one reader, the rebase of `rollback
+  --by-replay`, resolves 0 to it and forks at the record's LSN minus one
+  (`crates/kronik-fork/src/proposal/rebase.rs`). `kronik watch`, which the
+  brief also times from `effective_lsn`, splits its windows at the record's
+  LSN (ADR 0024).
+- **Why not write the real LSN from now on.** Every record written so far
+  says 0, so every reader would have to handle both readings for good.
+- **What enforces the criterion.** The switch gate of the Decision, which
+  this amendment does not change.
+  `no_turn_starts_with_old_code_after_a_set_switch` checks that no turn
+  after the rollback's own LSN starts with the code it replaced, and also
+  that every `Deployment` holds 0 and that promote and rollback answer with
+  their record's LSN.
