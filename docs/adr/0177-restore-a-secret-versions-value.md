@@ -105,7 +105,8 @@ not a substitute, so a repair keeps the rule behind `SECRET_VERSION_GONE`.
   `failed_version` name the next one.
 - An admin token can test candidates against a version the node lacks, each
   test leaving a `secret.restore.failed` event. Revisit with a limit if that
-  proves too weak.
+  proves too weak; until then a limit is not wanted (2026-12-05, #1096), for
+  the reasons of point 3.
 - Verified by the unit test of `kronik-privacy`
   (`a_restore_fills_only_a_missing_row_and_keeps_deletions`), the scheduler
   tests `a_restore_puts_back_a_lost_version_and_the_inventory_completes` and
