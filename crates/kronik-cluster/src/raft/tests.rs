@@ -591,6 +591,179 @@ fn a_restarted_replica_keeps_its_vote() {
     assert!(answer(&mut raft, 2), "the same vote again");
 }
 
+/// An append of `terms` after `prev`, from the leader of `term`.
+fn append(
+    from: NodeId,
+    term: Term,
+    prev: (Index, Term),
+    terms: &[Term],
+    configs: Vec<(Index, Membership)>,
+) -> Envelope {
+    Envelope {
+        from,
+        to: 2,
+        term,
+        msg: Msg::Append {
+            prev_index: prev.0,
+            prev_term: prev.1,
+            terms: terms.to_vec(),
+            configs,
+            commit: 0,
+        },
+    }
+}
+
+/// A heartbeat from the leader of `term`.
+fn heartbeat(from: NodeId, term: Term) -> Envelope {
+    Envelope {
+        from,
+        to: 2,
+        term,
+        msg: Msg::Heartbeat { commit: 0 },
+    }
+}
+
+/// What a follower's driver is asked to write for an append.
+fn write(truncate: Option<Index>, entries: (Index, Index)) -> Result<Step, RaftError> {
+    Ok(Step::Write {
+        truncate,
+        entries: Some(entries),
+    })
+}
+
+/// The driver's save, before it writes: the state the core asks to have
+/// saved replaces `saved`. Whether it asked.
+fn save(raft: &mut Raft, saved: &mut Persistent) -> bool {
+    raft.take_persistent().map(|p| *saved = p).is_some()
+}
+
+/// A follower's state is saved before the entries it describes, and only
+/// when an append changed it: the entries of a run that the state names
+/// already cost their own fsync and no other (#1189).
+#[test]
+fn a_follower_persists_its_state_only_when_an_append_changes_it() {
+    let voters = Membership::voters([1, 2, 3]);
+    let saved = Persistent {
+        configs: vec![(0, voters.clone())],
+        ..Persistent::default()
+    };
+    let mut raft = Raft::new(cfg(2, 31), saved, 0, 0);
+    // A new leader's heartbeat: the term is saved with it, so what the
+    // appends after it ask for is their own.
+    let hears = |raft: &mut Raft, from, term| {
+        raft.step(heartbeat(from, term)).expect("a heartbeat");
+        let saved = raft.take_persistent().expect("a new term is persisted");
+        assert_eq!(saved.term, term);
+    };
+
+    // The first entries of a term start a run.
+    hears(&mut raft, 1, 1);
+    let step = raft.step(append(1, 1, (0, 0), &[1, 1], Vec::new()));
+    assert_eq!(step, write(None, (1, 2)));
+    let saved = raft.take_persistent().expect("a term's first entries");
+    assert_eq!(saved.runs, [(1, 1)]);
+
+    // More of the same term change nothing that is saved.
+    let step = raft.step(append(1, 1, (2, 1), &[1, 1], Vec::new()));
+    assert_eq!(step, write(None, (3, 4)));
+    assert_eq!(raft.take_persistent(), None, "entries of a run it holds");
+
+    // Member 3 leads term 2, and its first entry starts the next run. Only
+    // this member gets it: member 3 loses it with what it had not fsynced.
+    hears(&mut raft, 3, 2);
+    let step = raft.step(append(3, 2, (4, 1), &[2], Vec::new()));
+    assert_eq!(step, write(None, (5, 5)));
+    let saved = raft.take_persistent().expect("a new term's first entry");
+    assert_eq!(saved.runs, [(1, 1), (5, 2)]);
+
+    // Member 1 leads term 3 with an entry 5 that it wrote as term 1's leader:
+    // this member's entry 5 goes with its run, and no run starts.
+    hears(&mut raft, 1, 3);
+    let step = raft.step(append(1, 3, (4, 1), &[1], Vec::new()));
+    assert_eq!(step, write(Some(5), (5, 5)));
+    let saved = raft.take_persistent().expect("a truncation");
+    assert_eq!(saved.runs, [(1, 1)]);
+
+    // Term 3's first entry, then a configuration in the run it started.
+    let step = raft.step(append(1, 3, (5, 1), &[3], Vec::new()));
+    assert_eq!(step, write(None, (6, 6)));
+    let saved = raft.take_persistent().expect("a new term's first entry");
+    assert_eq!(saved.runs, [(1, 1), (6, 3)]);
+    let learner = Membership {
+        voters: [1, 2, 3].into(),
+        learners: [4].into(),
+    };
+    let step = raft.step(append(1, 3, (6, 3), &[3], vec![(7, learner.clone())]));
+    assert_eq!(step, write(None, (7, 7)));
+    let saved = raft.take_persistent().expect("a configuration");
+    assert_eq!(saved.configs, [(0, voters), (7, learner)]);
+    assert_eq!(saved.runs, [(1, 1), (6, 3)]);
+    assert_eq!(raft.take_persistent(), None, "once after each change");
+}
+
+/// A member that stops after it cut a suffix of its log, and before it saved
+/// the state without it, starts on a state that names a run past the end of
+/// its log. It saves the state again before it writes: the entries that
+/// follow can be of an earlier term and start no run, and the start after
+/// them must not read them under the run that was cut (#1189).
+#[test]
+fn a_state_saved_ahead_of_its_log_is_saved_again_before_entries_follow() {
+    let voters = Membership::voters([1, 2, 3]);
+    let mut saved = Persistent {
+        configs: vec![(0, voters.clone())],
+        ..Persistent::default()
+    };
+    let mut raft = Raft::new(cfg(2, 37), saved.clone(), 0, 0);
+    // Entries 1 to 5 of term 1. Then 6 and 7 of term 2, which only this
+    // member keeps: member 3 led it and lost what it had not fsynced.
+    let step = raft.step(append(1, 1, (0, 0), &[1; 5], Vec::new()));
+    assert_eq!(step, write(None, (1, 5)));
+    save(&mut raft, &mut saved);
+    let step = raft.step(append(3, 2, (5, 1), &[2, 2], Vec::new()));
+    assert_eq!(step, write(None, (6, 7)));
+    save(&mut raft, &mut saved);
+    // Member 1 leads term 3 with entries 6 and 7 that it wrote as term 1's
+    // leader. This member hears of the term, cuts its log for them, and
+    // stops before it saves the state without the cut entries.
+    raft.step(heartbeat(1, 3)).expect("a heartbeat");
+    save(&mut raft, &mut saved);
+    let step = raft.step(append(1, 3, (5, 1), &[1, 1], Vec::new()));
+    assert_eq!(step, write(Some(6), (6, 7)));
+    assert_eq!((saved.term, &saved.runs[..]), (3, &[(1, 1), (6, 2)][..]));
+
+    // It starts on a log that ends at 5, and saves the state without the run.
+    let mut raft = Raft::new(cfg(2, 38), saved.clone(), 5, 0);
+    assert!(save(&mut raft, &mut saved), "a start that dropped a run");
+    assert_eq!(saved.runs, [(1, 1)]);
+    // The leader sends its entries again: they start no run, and nothing is
+    // saved for them.
+    let step = raft.step(append(1, 3, (5, 1), &[1, 1], Vec::new()));
+    assert_eq!(step, write(None, (6, 7)));
+    assert!(!save(&mut raft, &mut saved), "entries of a run it holds");
+    // The start after them reads them as what they are.
+    let raft = Raft::new(cfg(2, 39), saved.clone(), 7, 0);
+    assert_eq!((raft.term_at(6), raft.term_at(7)), (Some(1), Some(1)));
+
+    // A configuration that was saved for an entry that was not written goes
+    // the same way,
+    saved.configs.push((8, Membership::voters([1, 2, 3, 4])));
+    let mut raft = Raft::new(cfg(2, 40), saved.clone(), 7, 0);
+    assert!(
+        save(&mut raft, &mut saved),
+        "a start that dropped a configuration"
+    );
+    assert_eq!(
+        (raft.membership(), &saved.configs[..]),
+        (voters.clone(), &[(0, voters)][..])
+    );
+    // and a state that names nothing past its log asks for no save.
+    let mut raft = Raft::new(cfg(2, 41), saved.clone(), 7, 0);
+    assert!(
+        !save(&mut raft, &mut saved),
+        "a state that its log bears out"
+    );
+}
+
 #[test]
 fn a_single_voter_leads_and_commits_alone() {
     let mut sim = Sim::new(7, &[1]);

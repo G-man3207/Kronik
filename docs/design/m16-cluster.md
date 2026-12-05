@@ -75,8 +75,15 @@ base; checksummed), written to a temporary file, fsynced and renamed.
 Entries are Kronik records. Their terms are not in the envelope: a leader's
 first entry of its term is a `ClusterTerm` record, the core keeps the runs
 of equal terms, and `raft.state` persists them before the entries they
-describe, and a replica rebuilds them from the log when the file is
-older. Entries a node wrote before it became a cluster have term 0.
+describe. An append asks for a save only when it changes what the file
+holds: one that starts no run, carries no configuration and replaces nothing
+costs a follower the fsync of its entries and no other (#1189). A replica
+that stops between the save and the write, or after it cut a suffix and
+before it saved the state without it, leaves a file that names runs and
+configurations past the end of its log. When it starts it drops them, and
+saves the file again before it writes there, so that entries of an earlier
+term are never read under a run that was cut. Entries a node wrote before
+it became a cluster have term 0.
 
 A replica's log starts after its compaction base: an entry it has committed
 and, with everything before it, deleted (§5). A leader whose base is at or

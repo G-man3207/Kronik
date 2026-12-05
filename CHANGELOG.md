@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cluster's follower fsyncs an append once, not three times (#1189,
+  ADR 0168).** A follower rewrote its Raft state file before every append
+  that carried entries: a temporary file and its fsync, a rename and the
+  directory's fsync, and only then the entries and their fsync. An append
+  changes the state only when it starts a term's run, carries a
+  configuration or replaces a suffix, and a follower now saves the state
+  for those appends only. Every commit in a cluster waits for a follower's
+  answer, so every turn carried the two extra syncs: on a cluster of three
+  KVM guests, a turn's median went from about 6 ms to about 5 ms. A member
+  that starts on a state file ahead of its log (it stopped between the
+  save and the write, or after it cut a suffix and before it saved the
+  state without it) saves the file again, without what the log lacks,
+  before it writes anything; until now its first append did that as a side
+  effect.
 - **`kronik serve --init` installs the nonroot service by default (#1098,
   ADR 0062).** The maintainers ruled on 2026-12-05 that the nonroot service
   of M21, until now the opt-in `--init --rootless`, is the default from
