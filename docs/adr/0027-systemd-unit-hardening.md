@@ -8,8 +8,12 @@
   root unit next to the nonroot unit"). Amended 2026-12-03 with the tests of
   the three installed units and the job that runs the foreign suite under the
   root unit (see "The foreign suite under the installed root unit").
-- **Date:** 2026-10-27, amended 2026-10-28 (v0.1 and v0.3), 2026-11-22 and
-  2026-12-03; v0.3's evidence under the installed unit 2026-10-29
+  Amended 2026-12-05 with the maintainers' ruling that the root unit stays
+  the unit of v0.4.1, byte for byte (#1099; see "The root unit stays the
+  unit of v0.4.1").
+- **Date:** 2026-10-27, amended 2026-10-28 (v0.1 and v0.3), 2026-11-22,
+  2026-12-03 and 2026-12-05; v0.3's evidence under the installed unit
+  2026-10-29
 
 ## Context
 
@@ -189,6 +193,40 @@ under Evidence with runsc as host root first. A foreign actor with a sandbox
 copy (`--fork-mode sandbox`) also has to run under the installed unit, as
 v0.3's evidence did. `PrivateDevices=` also needs the `/dev/kvm` drop-in for
 root installations.
+
+## The root unit stays the unit of v0.4.1
+
+Amended 2026-12-05 (#1099). The amendment of 2026-11-22 above left the
+promise to the maintainers: "That is a maintainers' decision, and this
+amendment does not make it." They ruled on 2026-12-05 to keep it: the root
+unit stays the unit of v0.4.1, byte for byte, and the test that pins its
+digest (see the Decision) holds it there.
+
+- **Why.** From 0.7.0 `serve --init` installs the nonroot service by default
+  (#1098, ADR 0062's amendment of 2026-12-05), so the root unit becomes the
+  explicit `--init --root` choice, mostly for installations that already run
+  it. The hardening is in the nonroot unit: `systemd-analyze security` rates
+  it 3.2 OK, against 7.4 MEDIUM for the root unit (measured above). Giving up
+  the promise would change the unit of every existing root installation, and
+  each setting would first have to pass the toggle test with runsc as host
+  root, for a unit that new installations get only when they ask for it.
+- **The gap stays.** Root installations accept that the root unit lacks the
+  settings of the table until the next generation of the unit, or until they
+  move to the nonroot service by re-initializing and restoring (ADR 0063).
+- **Not wanted.** The settings of the table's last three rows are not
+  wanted for the root unit: `PrivateDevices`, `ProtectHostname`,
+  `ProtectKernelTunables`, `PrivateIPC`, `RemoveIPC`,
+  `RestrictAddressFamilies`, `SystemCallErrorNumber` and `SystemCallFilter`.
+  So "To revisit" above does not apply: none of them needs the toggle test
+  with runsc as host root, and no issue is opened for one.
+- **`openat2`.** The `openat2` fallback that Alternatives calls worth
+  reporting upstream (a restore that falls back to `openat` when `openat2`
+  fails with ENOSYS) has not been reported to gVisor, and that is not
+  pursued now. The trigger under Consequences stays: a runsc whose restore
+  falls back from `openat2` would let the nonroot unit take
+  `RestrictSUIDSGID` back after the toggle test. The toggle test starts no
+  microVM, and the daemon opens a microVM's sockets with `openat2` itself
+  (ADR 0095): under `RestrictSUIDSGID` a microVM refuses to start.
 
 ## Evidence
 
