@@ -355,7 +355,7 @@
             return;
           }
           result.replaceChildren();
-          result.append(element("h3", body.dry_run ? "Dry run result — nothing changed" : `${label} result`));
+          result.append(element("h3", body.dry_run ? "Dry run result — nothing changed" : `${label} result`, { tabindex: "-1" }));
           result.append(fields(data || {}));
           if (data?.turn_id) result.append(turnLink(data.turn_id));
           $("status").textContent = body.dry_run ? `${label} dry run completed. Nothing changed.` : `${label} completed.`;
@@ -371,6 +371,9 @@
           }
           throw error;
         } finally { submit.disabled = completed || !has(scope); }
+        // Disabling the button dropped its focus to the document (#1182). Give it back,
+        // or to the result when the form is done. Focus the user moved meanwhile stays.
+        if (document.activeElement === document.body) (submit.disabled ? result.firstChild : submit).focus();
       });
     });
   }

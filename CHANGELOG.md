@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An admin UI approve, promote or resend submitted from the keyboard no
+  longer drops focus to the document (#1182).** The button is disabled
+  while its request runs, and a disabled button loses focus; nothing gave it
+  back, so after every dry run a keyboard user had to find the form again
+  from the top of the page. When the result is shown, focus returns to the
+  button, so a second Enter acts on the form, or, when the form is done, as
+  after a resend, to the result's heading. Focus moved elsewhere during the
+  request stays there, and a failure still moves focus to the error.
 - **A cluster member decides from the stop's class, not its words, whether
   a shard's group lost its leadership (#1179).** Two string tests decided
   it: the group reopened a shard as a follower when its stop began
