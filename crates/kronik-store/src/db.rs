@@ -3593,6 +3593,21 @@ mod tests {
         t
     }
 
+    /// Issue #1176: a kind has history from its first applied turn on, and
+    /// only that kind. A direct deploy over it answers `VERIFY_REQUIRED`.
+    #[test]
+    fn a_kind_has_history_from_its_first_turn() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        assert!(!db.kind_has_history("counter").unwrap());
+        db.apply(&[
+            committed(1, begin("e1", "r1", message_input())),
+            committed(2, turn("e1", "r1", message_input())),
+        ])
+        .unwrap();
+        assert!(db.kind_has_history("counter").unwrap());
+        assert!(!db.kind_has_history("notes").unwrap());
+    }
+
     /// Review H1/H2 (v0.1): a failed turn whose successful call has a
     /// sealed request (privacy mode) or bytes that no longer decode (the old
     /// byte-level scrub) is applied: the orphan comes from the plain target
