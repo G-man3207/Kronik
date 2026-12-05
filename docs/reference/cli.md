@@ -373,7 +373,11 @@ that fails leaves the directory as it was:
   installed keystore): `BLOB_MISSING`, naming it. `--allow-missing-blobs`
   installs anyway and lists them (`blobs.missing` in the JSON); the node
   then reads them as `BLOB_MISSING`. A blob of an erased subject is not
-  downloaded.
+  downloaded;
+- a damaged bucket copy: a snapshot file that does not match the manifest,
+  a manifest that names a path that is not a plain relative path below the
+  snapshot, a component whose content does not match its name, or a segment
+  that does not decode: `STORAGE_CORRUPT`.
 
 Run as root against a nonroot installation (a data directory owned by the
 `kronik` user, M21), restore first does what only root can do, since only
@@ -470,7 +474,9 @@ the diff next to it
 result, and writes neither file. A bad window or a data directory with no
 log is `BAD_REQUEST`. A replayed turn that reads a blob whose file is not in
 the blob store compares nothing: the check writes no report and exits 1 with
-`BLOB_MISSING`, naming the blob. `--json` prints the report, and the diff
+`BLOB_MISSING`, naming the blob. A damaged log or state is
+`STORAGE_CORRUPT`, and a replay that lacks a recorded prerequisite answers
+with that prerequisite's code. `--json` prints the report, and the diff
 path when one was written, even when the command exits 1.
 
 `--workers` (default: one per CPU, at most 16) replays that many root

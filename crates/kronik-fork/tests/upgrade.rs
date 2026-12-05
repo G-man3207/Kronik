@@ -182,7 +182,13 @@ fn the_check_opens_sealed_values_with_the_directorys_keystore() {
         })
     };
     let err = check(None).err().unwrap();
-    assert!(err.contains("KEYSTORE_INCOMPLETE"), "{err}");
+    assert!(
+        matches!(
+            err,
+            kronik_fork::upgrade::CheckError::Replay(kronik_fork::ReplayError::KeyMissing(_))
+        ),
+        "{err}"
+    );
     let sealer = rt
         .block_on(offline_sealer(Env::real(rt.handle().clone()), dir.path()))
         .unwrap();
@@ -1342,7 +1348,16 @@ fn a_check_without_room_for_its_calls_could_not_run() {
         .err()
         .expect("the check could not run");
     assert!(
-        error.starts_with("replay could not run: maximum concurrent limit of 2 for"),
+        matches!(
+            error,
+            kronik_fork::upgrade::CheckError::Replay(kronik_fork::ReplayError::Unavailable(_))
+        ),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .starts_with("replay could not run: maximum concurrent limit of 2 for"),
         "{error}"
     );
 }

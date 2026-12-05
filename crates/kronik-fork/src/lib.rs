@@ -35,6 +35,22 @@ pub use replay::{
     Continuous, ForkKind, ForkTurn, LiveAccess, ReplayError, ReplaySetup, TreeResult,
 };
 
+/// Why [`pick_base`] has no snapshot to give.
+#[derive(Debug, thiserror::Error)]
+pub enum BaseError {
+    /// The branch's log directory could not be listed.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// The chosen snapshot's `state.db` could not be read.
+    #[error("{0}")]
+    Store(#[from] kronik_store::StoreError),
+    #[error(
+        "outside retention: the log starts at lsn {log_first} and no snapshot at or before lsn \
+         {at_most} continues it"
+    )]
+    OutsideRetention { log_first: Lsn, at_most: Lsn },
+}
+
 /// The snapshot a replay of a branch reads from (m6-storage §3): the
 /// newest (or, with `oldest`, the oldest) snapshot at or below `at_most`
 /// that the log continues. `None` when the log still starts at LSN 1 and
@@ -49,10 +65,9 @@ pub fn pick_base(
     at_most: Lsn,
     oldest: bool,
     rebase: Option<(Lsn, Lsn)>,
-) -> Result<Option<index::Base>, String> {
+) -> Result<Option<index::Base>, BaseError> {
     let log_dir = data.join("branches").join(branch).join("log");
-    let log_first = kronik_log::segment_starts(&log_dir)
-        .map_err(|e| e.to_string())?
+    let log_first = kronik_log::segment_starts(&log_dir)?
         .first()
         .copied()
         .unwrap_or(1);
@@ -85,12 +100,9 @@ pub fn pick_base(
         usable.next_back()
     };
     match pick {
-        Some((dir, m)) => index::Base::open(m.lsn, dir.clone()).map(Some),
+        Some((dir, m)) => Ok(Some(index::Base::open(m.lsn, dir.clone())?)),
         None if log_first <= 1 => Ok(None),
-        None => Err(format!(
-            "outside retention: the log starts at lsn {log_first} and no snapshot at or \
-             before lsn {at_most} continues it"
-        )),
+        None => Err(BaseError::OutsideRetention { log_first, at_most }),
     }
 }
 

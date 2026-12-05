@@ -998,7 +998,11 @@ fn the_upgrade_check_of_a_missing_blob_is_blob_missing() {
             .map(|checked| checked.report)
             .unwrap_err();
         assert!(
-            error.starts_with("replay failed: BLOB_MISSING: blob b3:"),
+            matches!(
+                &error,
+                kronik_fork::upgrade::CheckError::Replay(kronik_fork::ReplayError::BlobMissing(m))
+                    if m.starts_with("blob b3:")
+            ),
             "{op}: {error}"
         );
         assert_eq!(branch_names(dir.path()), ["main"], "{op}");

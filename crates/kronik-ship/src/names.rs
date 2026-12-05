@@ -83,27 +83,27 @@ pub fn snapshot_destinations(
         let path = file.path.as_str();
         let fault = path_fault(path).or((path == "manifest.json").then_some("reserved"));
         if let Some(fault) = fault {
-            return Err(ShipError::Restore(format!(
+            return Err(ShipError::Damaged(format!(
                 "the snapshot manifest names a file {} that is not a plain relative path ({fault})",
                 shown(path)
             )));
         }
         if is_sqlite_sidecar(path) {
-            return Err(ShipError::Restore(format!(
+            return Err(ShipError::Damaged(format!(
                 "the snapshot manifest names {}, which ends like an SQLite sidecar file; a \
                  snapshot lists database files only",
                 shown(path)
             )));
         }
         if !seen.insert(path) {
-            return Err(ShipError::Restore(format!(
+            return Err(ShipError::Damaged(format!(
                 "the snapshot manifest names the file {} more than once",
                 shown(path)
             )));
         }
         let destination = dir.join(path);
         if !destination.starts_with(dir) {
-            return Err(ShipError::Restore(format!(
+            return Err(ShipError::Damaged(format!(
                 "the snapshot manifest names a file {} outside the snapshot directory",
                 shown(path)
             )));
@@ -115,7 +115,7 @@ pub fn snapshot_destinations(
             if let Some(parent) = file.path.get(..slash)
                 && seen.contains(parent)
             {
-                return Err(ShipError::Restore(format!(
+                return Err(ShipError::Damaged(format!(
                     "the snapshot manifest names {} both as a file and as a directory",
                     shown(parent)
                 )));
@@ -147,7 +147,7 @@ pub(crate) fn component_content(hash: &str, bytes: &[u8]) -> Result<(), ShipErro
     if CodeHash::of(bytes).hex() == hash {
         Ok(())
     } else {
-        Err(ShipError::Restore(format!(
+        Err(ShipError::Damaged(format!(
             "component {hash} does not match its name"
         )))
     }
@@ -171,7 +171,7 @@ mod tests {
 
     fn refused(paths: &[&str]) -> String {
         match snapshot_destinations(Path::new("/stage/snapshot"), &files(paths)) {
-            Err(ShipError::Restore(message)) => message,
+            Err(ShipError::Damaged(message)) => message,
             other => panic!("{paths:?} was not refused: {other:?}"),
         }
     }
@@ -321,7 +321,7 @@ mod tests {
         // Another content under the name.
         let other = CodeHash::of(b"other").hex();
         assert!(
-            matches!(component_content(&other, bytes), Err(ShipError::Restore(m)) if m.contains("does not match"))
+            matches!(component_content(&other, bytes), Err(ShipError::Damaged(m)) if m.contains("does not match"))
         );
         let bad: Vec<String> = vec![
             String::new(),

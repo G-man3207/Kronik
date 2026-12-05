@@ -243,8 +243,17 @@ fn restore_in(
 
 fn refusal(result: Result<RestoreReport, ShipError>, what: &str) -> String {
     match result {
-        Err(ShipError::Restore(message)) => message,
+        Err(ShipError::Restore(message) | ShipError::Damaged(message)) => message,
         other => panic!("{what}: expected a refusal, got {other:?}"),
+    }
+}
+
+/// A refusal of a damaged bucket copy, which `kronik restore` answers with
+/// `STORAGE_CORRUPT` (#1178).
+fn damaged(result: Result<RestoreReport, ShipError>, what: &str) -> String {
+    match result {
+        Err(ShipError::Damaged(message)) => message,
+        other => panic!("{what}: expected a damaged bucket, got {other:?}"),
     }
 }
 
@@ -311,7 +320,7 @@ fn a_manifest_with_unsound_paths_is_refused_and_nothing_is_written(flow: Flow) {
         });
 
         let before = tree(area.path());
-        let error = refusal(shipped.restore(&bucket, &data, false), what);
+        let error = damaged(shipped.restore(&bucket, &data, false), what);
         assert!(error.contains("snapshot manifest"), "{what}: {error}");
         assert_eq!(tree(area.path()), before, "{what}: the area changed");
     }
@@ -338,7 +347,7 @@ fn a_refused_restore_leaves_existing_state_as_it_was(flow: Flow) {
         let entry = shipped.entry(&bucket, &outside, b"extra file");
         files.push(entry);
     });
-    let error = refusal(shipped.restore(&bucket, &data, true), "forced restore");
+    let error = damaged(shipped.restore(&bucket, &data, true), "forced restore");
     assert!(error.contains("snapshot manifest"), "{error}");
     assert_eq!(tree(area.path()), before);
 }
@@ -367,7 +376,7 @@ fn a_snapshot_file_that_does_not_match_the_manifest_is_refused(flow: Flow) {
             .block_on(bucket.remote.put(&object, packed))
             .unwrap();
 
-        let error = refusal(shipped.restore(&bucket, &data, true), &file.path);
+        let error = damaged(shipped.restore(&bucket, &data, true), &file.path);
         assert!(
             error.contains(&format!("{} does not match the manifest", file.path)),
             "{}: {error}",
@@ -375,6 +384,30 @@ fn a_snapshot_file_that_does_not_match_the_manifest_is_refused(flow: Flow) {
         );
         assert_eq!(tree(area.path()), before, "{}: the area changed", file.path);
     }
+}
+
+/// A segment in the bucket that does not decode is a damaged copy, as a
+/// snapshot file that does not match the manifest is: refused, and nothing
+/// is written.
+fn a_segment_that_does_not_decode_is_refused_as_damaged(flow: Flow) {
+    let shipped = shipped(flow);
+    let bucket = shipped.copy();
+    let (segments, _) = shipped
+        .rt
+        .block_on(bucket.remote.list("main/segments"))
+        .unwrap();
+    let first = segments.first().expect("a shipped segment");
+    let packed = zstd::stream::encode_all(b"not a segment".as_slice(), 3).unwrap();
+    shipped
+        .rt
+        .block_on(bucket.remote.put(&format!("main/segments/{first}"), packed))
+        .unwrap();
+    let (area, data) = shipped.destination();
+    let before = tree(area.path());
+
+    let error = damaged(shipped.restore(&bucket, &data, false), first);
+    assert!(error.contains("STORAGE_CORRUPT"), "{error}");
+    assert_eq!(tree(area.path()), before, "the area changed");
 }
 
 fn the_files_a_node_writes_are_restored(flow: Flow) {
@@ -746,6 +779,7 @@ in_both_flows!(
     a_manifest_with_unsound_paths_is_refused_and_nothing_is_written,
     a_refused_restore_leaves_existing_state_as_it_was,
     a_snapshot_file_that_does_not_match_the_manifest_is_refused,
+    a_segment_that_does_not_decode_is_refused_as_damaged,
     the_files_a_node_writes_are_restored,
     a_code_object_that_is_not_a_component_named_by_its_hash_is_refused,
     a_restore_installs_the_components_and_no_precompiled_artifact,

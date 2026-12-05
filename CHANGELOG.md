@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik restore` and `kronik upgrade check` choose their error code from
+  the error, not from words in its message (#1178).** Both searched the
+  message of a library error for words such as "does not match" or
+  "corrupt". A segment in the bucket that does not decode was answered
+  `BAD_REQUEST`, with a message that said `STORAGE_CORRUPT`; a replay that
+  lacked a recorded prerequisite was `INTERNAL`; and any message of `upgrade
+  check` with "corrupt" in it, a path for one, was `STORAGE_CORRUPT`. A
+  restore now refuses a damaged bucket copy with an error of its own: a
+  snapshot file that does not match the manifest, a manifest path that is not
+  a plain relative path, a component whose content does not match its name,
+  or a segment that does not decode is `STORAGE_CORRUPT`, with a hint that
+  says the copy is damaged; a destination that already holds state and a
+  bucket with no snapshot its log reaches keep `BAD_REQUEST` and their hints.
+  `upgrade check` returns a typed error that keeps the log's, the store's and
+  the replay's: a damaged log or state is `STORAGE_CORRUPT`, a missing
+  prerequisite has its own code, and anything else that is not a known class
+  is `INTERNAL`, whatever its words.
 - **A cluster's member that falls behind catches up across a segment roll
   (#1171).** A shard's leader keeps the shard's newest entries in memory
   (64 MiB for shard 0; for another shard 64 MiB divided by the number of

@@ -48,6 +48,20 @@ pub enum ShipError {
     Io(#[from] std::io::Error),
     #[error("restore: {0}")]
     Restore(String),
+    /// The destination already holds state and the restore was not forced.
+    #[error(
+        "restore: {} already holds state; restore into an empty data directory or pass --force",
+        .0.display()
+    )]
+    NotEmpty(PathBuf),
+    /// The bucket's copy is damaged: an object is not what its manifest or
+    /// its name says, a manifest names an unsound path, or a segment does
+    /// not decode.
+    #[error("restore: {0}")]
+    Damaged(String),
+    /// The bucket holds no snapshot that its log covers.
+    #[error("restore: {0}")]
+    NoSnapshot(String),
     /// The master key is missing or another key than the keystore
     /// backup's.
     #[error(transparent)]
@@ -90,7 +104,10 @@ impl ShipError {
         match self {
             ShipError::Config(_) => "s3_config",
             ShipError::Io(_) => "io",
-            ShipError::Restore(_) => "restore",
+            ShipError::Restore(_)
+            | ShipError::NotEmpty(_)
+            | ShipError::Damaged(_)
+            | ShipError::NoSnapshot(_) => "restore",
             ShipError::Key(_) => "master_key",
             ShipError::Keystore(_) => "keystore",
             ShipError::KeySource(_) => "key_source",
@@ -1268,10 +1285,7 @@ async fn restore_inner(
 }
 
 fn already_holds_state(data: &Path) -> ShipError {
-    ShipError::Restore(format!(
-        "{} already holds state; restore into an empty data directory or pass --force",
-        data.display()
-    ))
+    ShipError::NotEmpty(data.to_path_buf())
 }
 
 /// What a restore does with the authority of its caller, which on a nonroot
@@ -1709,7 +1723,7 @@ async fn stage_after_keys(
         }
         all.push(m);
     }
-    let newest = newest.ok_or_else(|| ShipError::Restore("no snapshot in the bucket".into()))?;
+    let newest = newest.ok_or_else(|| ShipError::NoSnapshot("no snapshot in the bucket".into()))?;
     let wrapped_path = if let Some((path, bytes)) = wrapped {
         kronik_privacy::key_source::write_envelope(
             env,
@@ -1770,7 +1784,7 @@ async fn stage_after_keys(
             );
             Ok::<_, kronik_log::LogError>(())
         })
-        .map_err(|e| ShipError::Restore(format!("segment {seg}: {e}")))?;
+        .map_err(|e| ShipError::Damaged(format!("segment {seg}: {e}")))?;
         std::fs::write(log.join(seg), bytes)?;
         segments.push(seg.to_owned());
     }
@@ -1786,7 +1800,7 @@ async fn stage_after_keys(
         .max_by_key(|m| m.lsn)
         .cloned()
     else {
-        return Err(ShipError::Restore(format!(
+        return Err(ShipError::NoSnapshot(format!(
             "the bucket's log ends at lsn {through_lsn}, before its oldest snapshot at \
              {oldest}: no snapshot in the bucket is covered by its log"
         )));
@@ -2390,7 +2404,7 @@ async fn download_snapshot(
         let bytes = decompress(&remote.get(&format!("{base}/{}.zst", f.path)).await?)?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         if bytes.len() as u64 != f.size || hash != f.blake3 {
-            return Err(ShipError::Restore(format!(
+            return Err(ShipError::Damaged(format!(
                 "{} does not match the manifest",
                 f.path
             )));

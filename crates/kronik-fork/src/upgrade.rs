@@ -4,18 +4,20 @@
 //! through what is on disk, snapshots, components).
 
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use kronik_core::env::Env;
 use kronik_core::ids::{CodeHash, Lsn};
-use kronik_log::LogReader;
+use kronik_log::{LogError, LogReader};
 use kronik_runtime::{CodeStore, ENGINE_VERSION, PoolSize, build_engine};
 use kronik_sched::upgrade::{REPORT_SCHEMA, UpgradeReport};
 
 use crate::diff::{Diff, DiffOptions, Mode};
-use crate::{ProductionIndex, ReplaySetup, config_at, fork_kinds, pick_base};
+use crate::{
+    BaseError, ProductionIndex, ReplayError, ReplaySetup, config_at, fork_kinds, pick_base,
+};
 
 /// Fuel is not compared across engines (a new Wasmtime may count
 /// differently); a finite stand-in for "no threshold" keeps the diff's JSON
@@ -29,9 +31,41 @@ pub struct Checked {
     pub diff_bytes: Vec<u8>,
 }
 
+/// Why a check has no verdict. The CLI chooses the error code from the
+/// variant, never from the text.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    /// The data directory's main has no log to replay.
+    #[error("{} holds no log", .0.display())]
+    NoLog(PathBuf),
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error(transparent)]
+    Base(#[from] BaseError),
+    #[error(transparent)]
+    Replay(#[from] ReplayError),
+    /// The engine, the code store or the blob store failed.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl CheckError {
+    /// Whether the data directory's log or state is damaged
+    /// (`STORAGE_CORRUPT`).
+    pub fn is_corrupt(&self) -> bool {
+        use kronik_store::StoreError;
+        matches!(
+            self,
+            CheckError::Log(LogError::Corrupt(_))
+                | CheckError::Base(BaseError::Store(StoreError::Corrupt(_)))
+                | CheckError::Replay(ReplayError::Store(StoreError::Corrupt(_)))
+        )
+    }
+}
+
 /// The newest LSN on disk: the records of the last segment.
-async fn head(reader: &LogReader, log_dir: &Path) -> Result<Lsn, String> {
-    let starts = kronik_log::segment_starts(log_dir).map_err(|e| e.to_string())?;
+async fn head(reader: &LogReader, log_dir: &Path) -> Result<Lsn, LogError> {
+    let starts = kronik_log::segment_starts(log_dir)?;
     let Some(&last) = starts.last() else {
         return Ok(0);
     };
@@ -41,8 +75,7 @@ async fn head(reader: &LogReader, log_dir: &Path) -> Result<Lsn, String> {
             head = c.lsn;
             Ok(())
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     Ok(head)
 }
 
@@ -56,7 +89,7 @@ pub async fn check(
     window: Duration,
     workers: usize,
     sealer: Option<Arc<kronik_privacy::sealer::Sealer>>,
-) -> Result<Checked, String> {
+) -> Result<Checked, CheckError> {
     // Room for each worker's turn and the callees of its calls, which a
     // replay runs inside the worker. A pool of one instance per worker
     // failed the first replayed call, as a divergence.
@@ -74,8 +107,8 @@ pub async fn check(
 
 /// [`check`] on an instance pool of `pool`. A turn that finds the pool full
 /// stops the check as one that could not run, with
-/// [`ReplayError::Unavailable`](crate::ReplayError::Unavailable)'s message,
-/// never as a divergence. Tests use it to make the pool too small.
+/// [`ReplayError::Unavailable`], never as a divergence. Tests use it to make
+/// the pool too small.
 #[doc(hidden)]
 pub async fn check_with_pool(
     env: &Env,
@@ -84,13 +117,13 @@ pub async fn check_with_pool(
     workers: usize,
     sealer: Option<Arc<kronik_privacy::sealer::Sealer>>,
     pool: PoolSize,
-) -> Result<Checked, String> {
+) -> Result<Checked, CheckError> {
     let branch = "main";
     let log_dir = data.join("branches").join(branch).join("log");
     let reader = LogReader::new(env.clone(), log_dir.clone(), branch);
     let head = head(&reader, &log_dir).await?;
     if head == 0 {
-        return Err(format!("{} holds no log", data.display()));
+        return Err(CheckError::NoLog(data.to_path_buf()));
     }
     // The fork point from segment marks and a short tail read. Offline: the
     // daemon may still be writing, so the segments table can lag the log
@@ -101,9 +134,7 @@ pub async fn check_with_pool(
     let state_db = data.join("branches").join(branch).join("state.db");
     let segments = crate::window::read_segments(&state_db).unwrap_or_default();
     let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
-    let found = crate::window::discover_window(&reader, &segments, head, window_ms, floor)
-        .await
-        .map_err(|e| e.to_string())?;
+    let found = crate::window::discover_window(&reader, &segments, head, window_ms, floor).await?;
     let fork_lsn = match found.roots.last() {
         Some(newest) => {
             let since = newest.logical_time_ms.saturating_sub(window_ms);
@@ -117,9 +148,7 @@ pub async fn check_with_pool(
     };
     let from_engine = found.engine.unwrap_or_else(|| ENGINE_VERSION.to_owned());
     let base = pick_base(data, branch, fork_lsn, false, rebase)?;
-    let mut index = ProductionIndex::load_from(&reader, base, fork_lsn, head)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut index = ProductionIndex::load_from(&reader, base, fork_lsn, head).await?;
     // Sealed values in the window open as they do for the daemon's forks.
     let privacy = sealer.map(|sealer| crate::privacy::ForkPrivacy {
         sealer,
@@ -129,15 +158,15 @@ pub async fn check_with_pool(
         index.reveal(p);
     }
     let index = Arc::new(index);
-    let engine = build_engine(pool).map_err(|e| e.to_string())?;
-    let code = CodeStore::new(engine, Some(data.join("code"))).map_err(|e| e.to_string())?;
+    let other = |e: kronik_runtime::CodeError| CheckError::Other(e.to_string());
+    let engine = build_engine(pool).map_err(other)?;
+    let code = CodeStore::new(engine, Some(data.join("code"))).map_err(other)?;
     let fc = fork_kinds(
         &index,
         fork_lsn,
         |h| code.get(h).map_err(|e| e.to_string()),
         &[],
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     let config = config_at(&index, fork_lsn);
     let mut setup = ReplaySetup::recorded(
         format!("upgrade-{ENGINE_VERSION}"),
@@ -151,8 +180,8 @@ pub async fn check_with_pool(
     for (_, record) in index.config_records(head) {
         if let kronik_proto::Record::Deployment(deployment) = &record {
             for kind in &deployment.kinds {
-                let hash =
-                    CodeHash::from_slice(&kind.code_hash).ok_or("corrupt deployment code hash")?;
+                let hash = CodeHash::from_slice(&kind.code_hash)
+                    .ok_or_else(|| LogError::Corrupt("corrupt deployment code hash".into()))?;
                 versions.insert(hash, kind.schema_version);
             }
         }
@@ -160,15 +189,15 @@ pub async fn check_with_pool(
     }
     for committed in index.records.iter().filter(|c| c.lsn > fork_lsn) {
         if let kronik_proto::Record::TurnRecord(turn) = &committed.record {
-            let hash =
-                CodeHash::from_slice(&turn.code_hash).ok_or("corrupt recorded turn code hash")?;
+            let hash = CodeHash::from_slice(&turn.code_hash)
+                .ok_or_else(|| LogError::Corrupt("corrupt recorded turn code hash".into()))?;
             if let Entry::Vacant(entry) = setup.upgrade_code.entry(hash) {
-                let schema_version = *versions
-                    .get(&hash)
-                    .ok_or("recorded code has no deployment metadata")?;
+                let schema_version = *versions.get(&hash).ok_or_else(|| {
+                    CheckError::Other("recorded code has no deployment metadata".into())
+                })?;
                 entry.insert(crate::ForkKind {
                     hash,
-                    program: code.get(&hash).map_err(|e| e.to_string())?,
+                    program: code.get(&hash).map_err(other)?,
                     schema_version,
                 });
             }
@@ -208,14 +237,14 @@ pub async fn check_with_pool(
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(format!(
+                return Err(CheckError::Other(format!(
                     "removing the upgrade check's blobs {}: {e}",
                     blob_space.display()
-                ));
+                )));
             }
         }
     }
-    let out = out.map_err(|e| e.to_string())?;
+    let out = out?;
     let report = UpgradeReport {
         schema: REPORT_SCHEMA.into(),
         from_engine,
@@ -239,12 +268,46 @@ pub async fn check_with_pool(
 
 /// The data directory's blob store, when it has one (M25 on): read-mostly,
 /// as a fork uses main's.
-async fn open_blobs(env: &Env, data: &Path) -> Result<Option<Arc<kronik_blob::BlobStore>>, String> {
+async fn open_blobs(
+    env: &Env,
+    data: &Path,
+) -> Result<Option<Arc<kronik_blob::BlobStore>>, CheckError> {
     if !data.join("blobs").is_dir() {
         return Ok(None);
     }
     kronik_blob::BlobStore::open(env.clone(), data, kronik_blob::StoreConfig::default())
         .await
         .map(Some)
-        .map_err(|e| format!("opening the blob store: {e}"))
+        .map_err(|e| CheckError::Other(format!("opening the blob store: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BaseError, CheckError, LogError, ReplayError};
+    use kronik_store::StoreError;
+
+    /// Damage is told by the variant, wherever the replay met it; a word in a
+    /// message is not damage (#1178).
+    #[test]
+    fn damage_is_the_variants_not_the_texts() {
+        let corrupt = || StoreError::Corrupt("x".into());
+        for damaged in [
+            CheckError::Log(LogError::Corrupt("x".into())),
+            CheckError::Base(BaseError::Store(corrupt())),
+            CheckError::Replay(ReplayError::Store(corrupt())),
+        ] {
+            assert!(damaged.is_corrupt(), "{damaged:?}");
+        }
+        for sound in [
+            CheckError::Other("STORAGE_CORRUPT: corrupt".into()),
+            CheckError::Replay(ReplayError::Host("STORAGE_CORRUPT: corrupt".into())),
+            CheckError::Base(BaseError::Store(StoreError::Constraint("corrupt".into()))),
+            CheckError::Base(BaseError::OutsideRetention {
+                log_first: 9,
+                at_most: 3,
+            }),
+        ] {
+            assert!(!sound.is_corrupt(), "{sound:?}");
+        }
+    }
 }

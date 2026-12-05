@@ -84,20 +84,18 @@ pub struct Base {
 
 impl Base {
     /// Reads the configuration a snapshot's `state.db` holds.
-    pub fn open(lsn: Lsn, dir: std::path::PathBuf) -> Result<Base, String> {
+    pub fn open(lsn: Lsn, dir: std::path::PathBuf) -> Result<Base, kronik_store::StoreError> {
         let conn = rusqlite::Connection::open_with_flags(
             dir.join("state.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| e.to_string())?;
-        let db = StateDb::read_only(conn).map_err(|e| e.to_string())?;
+        )?;
+        let db = StateDb::read_only(conn)?;
         let mut config: Vec<(Lsn, Record)> = db
-            .deployments()
-            .map_err(|e| e.to_string())?
+            .deployments()?
             .into_iter()
             .map(|(lsn, deployment)| (lsn, Record::Deployment(deployment)))
             .collect();
-        config.extend(db.config_records().map_err(|e| e.to_string())?);
+        config.extend(db.config_records()?);
         config.sort_by_key(|(lsn, _)| *lsn);
         Ok(Base { lsn, dir, config })
     }
