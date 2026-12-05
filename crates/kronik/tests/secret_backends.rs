@@ -1197,6 +1197,172 @@ fn a_destroyed_version_is_scrubbed_from_its_copy_after_a_restart() {
     bao.set_mode(Mode::Up);
 }
 
+/// #1161: a node restored from a bucket whose newest snapshot predates an
+/// external version has no scrub-only copy of it (ADR 0142, point 6). Once
+/// the backend has destroyed the version, every read that scrubs answers 503
+/// `SECRET_UNAVAILABLE`. `kronik secret restore` refuses a wrong value and
+/// writes the right one as the version's copy, and the reads answer again
+/// without a restart. It records no version, the copy is ciphertext, and no
+/// answer holds the value.
+#[test]
+fn a_restored_node_lacking_an_external_version_is_repaired_with_its_value() {
+    let bao = Bao::start();
+    assert_eq!(bao.put("payments", "stripe", VALUE_1), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, bucket) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("bucket"),
+    );
+    for path in [&a, &b] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let ship = format!(
+        "\n[ship]\nenabled = true\nurl = \"file://{}\"\n",
+        bucket.display()
+    );
+    let mut d = Daemon::start_with(&a, Some(&bao), "2s", &ship);
+    d.deploy("counter.wasm");
+    d.grant("counter", "secret:stripe", None);
+    // A snapshot, once `ship.json` says that the bucket has it.
+    let snapshot = |d: &Daemon| {
+        let taken = d.mutate(
+            "POST",
+            "/v1/snapshots",
+            json!({"reason": "secret backends"}),
+        );
+        let lsn = taken["snapshot"]["lsn"].as_u64().unwrap();
+        d.wait_until("the snapshot in the bucket", |d| {
+            std::fs::read_to_string(d.data().join("ship.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|ship| {
+                    ship["snapshots"]
+                        .as_array()
+                        .is_some_and(|lsns| lsns.iter().any(|n| n.as_u64() == Some(lsn)))
+                })
+        });
+        lsn
+    };
+    let before = snapshot(&d);
+
+    // Version 1 is recorded after that snapshot, and an actor keeps its
+    // value in its state, where only the views' scrubbing hides it.
+    d.link("stripe", "secret/payments#stripe");
+    let used = d.send("counter/a", "hmac", "stripe\npayload");
+    assert_eq!(
+        used["reply"]["text"],
+        hmac_hex(VALUE_1.as_bytes(), b"payload"),
+        "{used}"
+    );
+    let stored = d.send("counter/s", "store", VALUE_1);
+    assert_eq!(stored["outcome"]["kind"], "committed", "{stored}");
+    assert_eq!(bao.put("payments", "stripe", VALUE_2), 2);
+    assert_eq!(d.refresh("stripe"), 2);
+    // A later snapshot ships the log before it; the machine is then lost,
+    // and that snapshot with it, as before the next snapshot reaches the
+    // bucket.
+    snapshot(&d);
+    d.kill9();
+    let snapshots = bucket.join("main/snapshots");
+    for entry in std::fs::read_dir(&snapshots).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().parse::<u64>().unwrap() > before {
+            std::fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+    bao.destroy("payments", 1);
+
+    let restored = common::Out::from(
+        common::command()
+            .args(["--json", "restore", "--from"])
+            .arg(format!("file://{}", bucket.display()))
+            .arg("--data-dir")
+            .arg(b.join("data"))
+            .env("KRONIK_MASTER_KEY", MASTER_KEY)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(restored.code, 0, "{restored:?}");
+    assert_eq!(
+        restored.json()["snapshot_lsn"].as_u64(),
+        Some(before),
+        "{restored:?}"
+    );
+    d = Daemon::start(&b, Some(&bao), "2s");
+    d.wait_until("a rebuild that names the lost version", |d| {
+        d.log().contains("stripe@v1 on bao")
+    });
+    let (status, v) = d.call("GET", "/v1/actors/counter/s", Value::Null);
+    assert_eq!(status, 503, "{v}");
+    assert_eq!(v["error"]["code"], "SECRET_UNAVAILABLE", "{v}");
+
+    let secret_restore = |value: &str| {
+        let mut child = common::command()
+            .args(["--json", "secret", "restore", "stripe", "--version", "1"])
+            .args(["--reason", "lost with the source machine", "--socket"])
+            .arg(d.socket())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(value.as_bytes())
+            .unwrap();
+        common::Out::from(child.wait_with_output().unwrap())
+    };
+    let refused = secret_restore("not-the-value");
+    assert_ne!(refused.code, 0, "{refused:?}");
+    assert_eq!(
+        refused.json()["error"]["code"],
+        "BAD_REQUEST",
+        "{refused:?}"
+    );
+    let repaired = secret_restore(VALUE_1);
+    assert_eq!(repaired.code, 0, "{repaired:?}");
+    assert_eq!(repaired.json()["secret"]["version"], 1, "{repaired:?}");
+    assert_eq!(repaired.json()["inventory_complete"], true, "{repaired:?}");
+
+    // The same daemon answers the reads that scrub, with the placeholder.
+    let inspected = d.get("/v1/actors/counter/s");
+    let shown = inspected["state"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "stored")
+        .unwrap_or_else(|| panic!("no state `stored`: {inspected}"));
+    assert_eq!(shown["text"], "[secret:stripe]", "{inspected}");
+    assert_eq!(d.versions("stripe").len(), 2);
+    let audit = d.get("/v1/audit?limit=1000");
+    let actions: Vec<&str> = audit["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line["action"].as_str())
+        .filter(|action| action.starts_with("secret.restore"))
+        .collect();
+    assert_eq!(
+        actions,
+        ["secret.restore.failed", "secret.restore"],
+        "{audit}"
+    );
+    let mut answers = d.answers(&["counter/s"], &[]);
+    answers.extend([repaired.stdout, repaired.stderr]);
+    for answer in &answers {
+        for value in [VALUE_1, VALUE_2] {
+            assert!(!answer.contains(value), "{value} in {answer}");
+        }
+    }
+    assert_eq!(
+        files_with(&d.data().join("keys"), VALUE_1),
+        Vec::<PathBuf>::new()
+    );
+}
+
 /// Criterion 3, step 7: the scrubbing of a revealed value survives a restart.
 /// A guest reveals version 1 and moves it into its state, a log event, a
 /// message and its reply; the secret rotates; the daemon restarts with the

@@ -766,7 +766,9 @@ pub struct SecretLinkRequest {
 }
 
 /// `POST /v1/secrets/{name}/restore` (ADR 0177): the exact value of a
-/// recorded built-in version that this node lacks.
+/// recorded version that this node lacks. A linked secret's version comes
+/// back as its scrub-only copy (ADR 0142), which no turn, read or answer
+/// uses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretRestoreRequest {
     /// Kronik's version number, as `secret history` and the daemon's log

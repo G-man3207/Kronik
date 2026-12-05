@@ -1589,6 +1589,136 @@ async fn a_certification_takes_a_lost_version_from_its_copy_and_never_uses_it() 
     assert!(!matches!(resolved, Ok(Some(_))), "{resolved:?}");
 }
 
+/// #1161, ADR 0177: a recorded external version that the provider no longer
+/// serves and that has no scrub-only copy, as on a node restored from a
+/// snapshot older than the version, leaves the inventory uncertified.
+/// `secret restore` with the exact value writes the version's copy, and the
+/// inventory certifies without the provider. As for a built-in version, a
+/// value is checked only for a version the node lacks, and each value it
+/// checks leaves an audit event. The copy is for scrubbing only: no read of
+/// the name and no effect gets it.
+#[tokio::test]
+async fn a_restore_puts_back_the_scrub_only_copy_of_a_lost_external_version() {
+    let _serial = TESTS.lock().await;
+    let (_data, node, _bao, _metadata) = provider(404).await;
+    let runtime = node.runtime().unwrap();
+    let original = node.local_operator_authority().unwrap();
+    let restore = async |value: &str, dry_run: bool| {
+        node.secret_restore(
+            "token",
+            1,
+            value.as_bytes().to_vec(),
+            &audit(),
+            dry_run,
+            original.clone(),
+        )
+        .await
+    };
+    // The node holds the version's copy, so no value is checked against it.
+    let held = restore("not-the-value", false).await.unwrap_err();
+    assert_eq!(held.code, ErrorCode::BadRequest);
+    assert!(held.message.contains("holds"), "{}", held.message);
+
+    // The copy is lost, and the provider no longer serves the version.
+    assert!(runtime.file.delete_scrub_copy("token", 1).unwrap());
+    runtime.copies.lock().unwrap().clear();
+    assert!(
+        node.refresh_secret_inventory(original.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        node.secret_values().unwrap_err().code,
+        ErrorCode::SecretUnavailable
+    );
+    // A dry run checks that the version qualifies, not the value.
+    let (planned, complete) = restore("not-the-value", true).await.unwrap();
+    assert_eq!((planned.version, complete), (1, false));
+    let wrong = restore("not-the-value", false).await.unwrap_err();
+    assert_eq!(wrong.code, ErrorCode::BadRequest);
+    assert!(
+        wrong.message.contains("does not match"),
+        "{}",
+        wrong.message
+    );
+    assert!(runtime.file.scrub_copy_identities().unwrap().is_empty());
+
+    let (restored, complete) = restore("immutable-provider-value", false).await.unwrap();
+    assert_eq!((restored.version, complete), (1, true));
+    let copies = runtime.file.scrub_copy_identities().unwrap();
+    assert_eq!(
+        copies
+            .iter()
+            .map(|copy| (copy.name.as_str(), copy.version, copy.backend.as_str()))
+            .collect::<Vec<_>>(),
+        [("token", 1, "bao")]
+    );
+    // Read as readers do, once the inventory is certified: the node's own
+    // cycle retires it whenever the provider's 404 meets the current value.
+    let values = node
+        .env
+        .timeout(Duration::from_secs(60), async {
+            loop {
+                if let Ok(values) = node.secret_values() {
+                    return values;
+                }
+                node.env.clock.sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    assert!(
+        values
+            .iter()
+            .any(|(name, value)| name == "token" && value.as_slice() == b"immutable-provider-value")
+    );
+    // Scrub-only: neither a read of the name nor an effect gets the copy, by
+    // the current version or by the restored one.
+    let config = node.config_now();
+    assert!(matches!(
+        runtime.cache.cached("token", None, &config),
+        Ok(None) | Err(_)
+    ));
+    for version in [None, Some(1)] {
+        let resolved = node
+            .resolve_secret("token", version, &config, original.clone())
+            .await;
+        assert!(
+            !matches!(resolved, Ok(Some(_))),
+            "{version:?}: {resolved:?}"
+        );
+    }
+    // Now the node holds it.
+    let again = restore("immutable-provider-value", false)
+        .await
+        .unwrap_err();
+    assert!(again.message.contains("holds"), "{}", again.message);
+
+    // An event for each value checked, none for a refusal before the check.
+    let reader = node.capture_system_export_reader().await.unwrap();
+    let page = reader.page(0, 1024, 1024 * 1024).await.unwrap();
+    let events = page
+        .records
+        .iter()
+        .filter_map(|(_, committed)| match &committed.record {
+            Record::AuditEvent(event) if event.action.starts_with("secret.restore") => Some(event),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.action.as_str())
+            .collect::<Vec<_>>(),
+        ["secret.restore.failed", "secret.restore"]
+    );
+    for event in &events {
+        assert_eq!(event.target, "token");
+        assert_eq!(event.details["version"], "1");
+    }
+    assert_eq!(events[0].details["code"], "BAD_REQUEST");
+}
+
 // ------------------------------------- the resolver a foreign host is given
 
 /// A foreign host that keeps the resolver the node gives it.

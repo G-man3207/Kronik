@@ -1027,7 +1027,7 @@ Kronik](../guides/operations.md#secrets)).
 | `kronik secret link <name> --backend ID --ref REF` | PUT `/v1/secrets/{name}/link` | admin | reason, dry run; `allowed_refs`; `SecretLink` |
 | `kronik secret unlink <name>` | DELETE `/v1/secrets/{name}/link` | admin | reason, dry run |
 | `kronik secret refresh <name>` | POST `/v1/secrets/{name}/refresh` | operate | reason, dry run; records a new version if there is one |
-| `kronik secret restore <name> --version N` | POST `/v1/secrets/{name}/restore` | admin | reason, dry run (checks no value); built-in versions only; the value on stdin must match the recorded hash (ADR 0177) |
+| `kronik secret restore <name> --version N` | POST `/v1/secrets/{name}/restore` | admin | reason, dry run (checks no value); the value on stdin must match the recorded hash; an external version's value becomes its scrub-only copy (ADR 0177) |
 | `kronik secret history <name>` | GET `/v1/secrets/{name}/history` | read | the `SecretVersion`s |
 | `kronik secret backends` | GET `/v1/secrets/backends` | read | id, kind, binding, configured, inventory complete; contacts no provider |
 | `kronik keys status` | GET `/v1/keys` | read | source, key ref and version, check ok; never key bytes |

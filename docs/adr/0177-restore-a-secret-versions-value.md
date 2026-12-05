@@ -3,7 +3,8 @@
 - **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling on
   its answers to the questions of #980, chiefly that attempts are recorded
   but neither counted nor throttled (point 3).
-- **Date:** 2026-12-02, amended 2026-12-03 (the test on a cluster)
+- **Date:** 2026-12-02, amended 2026-12-03 (the test on a cluster) and
+  2026-12-05 (external versions, #1161)
 
 ## Context
 
@@ -76,7 +77,8 @@ not a substitute, so a repair keeps the rule behind `SECRET_VERSION_GONE`.
 7. **External versions.** Not covered. A linked secret's version that its
    provider no longer serves and of which the node has no scrub-only copy
    (ADR 0142) stays as before; the same check could write such a copy, in a
-   later decision.
+   later decision. (Amended 2026-12-05, #1161: it does, see the amendment
+   below.)
 
 ## Alternatives
 
@@ -121,3 +123,72 @@ not a substitute, so a repair keeps the rule behind `SECRET_VERSION_GONE`.
   members of the real binary on one machine,
   `a_restored_secret_version_reaches_every_member`
   (`crates/kronik/tests/cluster_secrets.rs`, #1109).
+
+## Amendment (2026-12-05): external versions (#1161)
+
+Point 7 left out the versions of a linked secret. A node restored from a
+bucket whose newest snapshot predates an external version has no scrub-only
+copy of it (ADR 0142, point 6), and the window is wider than for a built-in
+version: recording an external version takes no snapshot, so its copy
+reaches the bucket only with the next one, up to `snapshot_interval` later.
+When the backend no longer serves the version either, the node cannot
+certify its inventory, and every read that scrubs answers 503
+`SECRET_UNAVAILABLE` for good, the state that points 1 to 6 repair for a
+built-in version. The log records the external version's hash as it records
+a built-in one's, so a supplied value is checked as exactly.
+
+Decision: `secret restore` takes an external version too, as points 1 to 6
+take a built-in one, except:
+
+- **What qualifies.** A version of a backend other than `file` qualifies
+  when the node has no scrub-only copy of exactly that version: its name,
+  number, backend, canonical reference, version id and hash. Otherwise the
+  answer is `BAD_REQUEST`, before the value is looked at. A copy that is
+  there but does not open is not replaced, as a row that does not decrypt is
+  not (point 2). A copy of the same name and number with another identity is
+  no copy of the version: a start's sweep deletes it, and the write replaces
+  it.
+- **The write.** The value, checked against the recorded hash as in point 3,
+  becomes the version's scrub-only copy (ADR 0142, sealed under the copies'
+  key and bound to the version's whole identity), never a value that a turn,
+  a read or an answer can use (ADR 0142, point 4). The node does not ask the
+  backend, and keeps what it remembers of the backend's failures: an effect
+  that needs the version still fails as the backend answers, with
+  `SECRET_VERSION_GONE` for a destroyed one. The inventory is then rebuilt
+  as in point 4 and takes the version's value from the copy.
+- **Unchanged.** The admin scope, the reason and the dry run (point 1); a
+  `secret.restore.failed` event for a value that does not match and a
+  `secret.restore` event for one that does, with the reason withheld or kept
+  as in point 5; no `SecretVersion` (point 5); and in a cluster, the
+  followers copy the leader's store, its copies included, when they write
+  the `secret.restore` event (point 6).
+
+Alternatives: a snapshot each time the node records an external version,
+which narrows the window and does not close it; and asking the backend for
+the version again, which the node already does at each rebuild.
+
+Consequences:
+
+- An operator who still has the value of a lost external version repairs the
+  node without a restart, as for a built-in one. Without the value nothing
+  repairs it, unless the backend serves the version again.
+- The oracle of point 3 exists for an external version too, while the node
+  lacks its copy.
+- Verified by the scheduler test
+  `a_restore_puts_back_the_scrub_only_copy_of_a_lost_external_version`
+  (`crates/kronik-sched/src/secrets/recovery/tests.rs`): a value is checked
+  only while the copy is missing, the right one certifies the inventory
+  while the backend answers 404, and neither a read of the name nor an effect
+  gets the copy. And by the daemon test
+  `a_restored_node_lacking_an_external_version_is_repaired_with_its_value`
+  (`crates/kronik/tests/secret_backends.rs`): a node restored from a bucket
+  whose snapshot predates the version, which the backend then destroyed,
+  answers 503, refuses a wrong value, and after the right one answers the
+  reads that scrub with the placeholder; no version is recorded, the copy is
+  ciphertext, and no answer of the API, the CLI or MCP holds the value. By
+  hand on three members with one shard, one per machine, with an `env`
+  backend whose value changed and every member's copy deleted: the leader
+  answered `SECRET_UNAVAILABLE` and refused a wrong value, the right one made
+  both followers copy its store with the copy at the `secret.restore` event,
+  and after the leader stopped, the new leader answered the reads that scrub
+  while its effects used the backend's current version.

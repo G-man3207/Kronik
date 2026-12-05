@@ -8121,7 +8121,7 @@
         "type": "object"
       },
       "SecretRestoreRequest": {
-        "description": "`POST /v1/secrets/{name}/restore` (ADR 0177): the exact value of a\nrecorded built-in version that this node lacks.",
+        "description": "`POST /v1/secrets/{name}/restore` (ADR 0177): the exact value of a\nrecorded version that this node lacks. A linked secret's version comes\nback as its scrub-only copy (ADR 0142), which no turn, read or answer\nuses.",
         "properties": {
           "base64": {
             "type": [
@@ -16818,7 +16818,7 @@
             "browserSession": []
           }
         ],
-        "summary": "Put back the exact value of a recorded built-in version this node lacks (admin)",
+        "summary": "Put back the exact value of a recorded version this node lacks (admin)",
         "x-kronik-scope": "admin"
       }
     },

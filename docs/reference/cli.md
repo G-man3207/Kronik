@@ -1381,14 +1381,17 @@ Next     kronik secret list
 
 `kronik secret restore <NAME> --version <N> --reason <REASON> [--dry-run]`
 
-Puts back the value of a recorded built-in version that this node lacks,
-read from stdin as for `secret set`; it needs the admin scope. A node
-restored from a snapshot older than the version, or whose `keys/secrets.db`
-lost the version's row, answers every read that scrubs with
-`SECRET_UNAVAILABLE`, and its log names the version (`failed_version`). The
-value must match the version's keyed hash in the log, so only the exact
-value is accepted (`BAD_REQUEST` otherwise), and only for a version whose
-value the node lacks (`BAD_REQUEST` for one it holds, whatever the value).
+Puts back the value of a recorded version that this node lacks, read from
+stdin as for `secret set`; it needs the admin scope. A node restored from a
+snapshot older than the version, or whose `keys/secrets.db` lost the
+version's row, answers every read that scrubs with `SECRET_UNAVAILABLE`, and
+its log names the version (`failed_version`). So does a node that lacks the
+scrub-only copy of a linked secret's version that its backend no longer
+serves; such a value is written as the version's copy, which only scrubs: no
+turn, read or answer uses it. The value must match the version's keyed hash
+in the log, so only the exact value is accepted (`BAD_REQUEST` otherwise),
+and only for a version whose value the node lacks (`BAD_REQUEST` for one
+whose row or copy it holds, whatever the value).
 `--dry-run` checks that the version qualifies, not the value. Each attempt
 is an audit event, `secret.restore` or `secret.restore.failed`; as for
 `secret set`, its reason is withheld while the inventory cannot be
