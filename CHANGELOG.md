@@ -6,6 +6,30 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Nodes that join a cluster at the same time get a member id each
+  (#1172).** The leader of shard 0 chose a joining node's id before it had
+  recorded anything, and outside the lock that orders shard 0's membership
+  changes. Two `kronik cluster join` requests that overlapped, from two
+  addresses, got the same id and a certificate for it: both reported
+  success, the members' book kept only the second address, and the node
+  recorded first started and never heard a leader. On three machines, 28
+  of 34 pairs of joins started within 10 ms of each other got one id. The
+  leader now chooses the id and writes its record under that lock, one join
+  at a time, and each address gets an id of its own. It chooses once its
+  members' book has read every record that has committed: the book is
+  filled after the commit, by a task of its own, so a node that joined
+  again right after its first join could be given a second id for its
+  address. A join that waited for the book while shard 0 changed its leader
+  is refused ("shard 0's leadership changed"), and the node joins again.
+- **A cluster's group of one voter confirms a membership change (#1172).**
+  A leader compared a membership change with its group's status as soon as
+  the change had committed. A group of one voter, while its leader's node
+  has not yet taken over its log, commits a change in the step that appends
+  it and before its status shows it, so the leader could report "another
+  membership change came first" for a change that had taken effect: to a
+  join made in that moment, which failed, or in the log of the shard's own
+  upkeep. The leader now compares with the status that follows the change's
+  commit.
 - **A cluster's follower fsyncs an append once, not three times (#1189,
   ADR 0168).** A follower rewrote its Raft state file before every append
   that carried entries: a temporary file and its fsync, a rename and the

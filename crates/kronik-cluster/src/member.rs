@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -191,12 +192,18 @@ pub struct Member {
     dir: PathBuf,
     net: Arc<dyn Network>,
     book: Mutex<Book>,
+    /// The LSN through which the book has read shard 0's log: its task reads
+    /// the records after they have committed.
+    read: AtomicU64,
     /// The LSN through which the saved book covers shard 0's log; held
     /// while the file is replaced.
     saved: tokio::sync::Mutex<Lsn>,
     changes: tokio::sync::Mutex<()>,
-    /// Signalled when the book changes.
+    /// Signalled when the book changes, and each time its task has read the
+    /// log, further or not.
     pub changed: tokio::sync::Notify,
+    /// Signalled by a join that waits for the book to read further.
+    asked: tokio::sync::Notify,
 }
 
 struct NetOutbox(Arc<dyn Network>);
@@ -263,9 +270,11 @@ impl Member {
             dir: cfg.dir,
             net,
             book: Mutex::new(book),
+            read: AtomicU64::new(saved),
             saved: tokio::sync::Mutex::new(saved),
             changes: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
+            asked: tokio::sync::Notify::new(),
         });
         let ticking = Arc::downgrade(&member);
         let clock = env.clock.clone();
@@ -440,37 +449,82 @@ impl Member {
         self.meta().wait_for(|s| s.commit >= lsn).await;
     }
 
-    /// The id a new member gets.
-    pub fn next_id(&self) -> NodeId {
-        let status = self.status();
-        let book = lock(&self.book);
-        book.members
-            .keys()
-            .chain(status.membership.members().iter())
-            .chain(std::iter::once(&self.id))
-            .copied()
-            .max()
-            .unwrap_or(0)
-            + 1
+    /// Records a member that listens at `address` and adds it to shard 0 as
+    /// a learner; the leaders of the shards add it to theirs and promote it
+    /// once it has caught up. Returns the member's id: the one the book has
+    /// for a member at `address` that has not left, so that a node that joins
+    /// again gets its id back, else the next one. Only on the leader of
+    /// shard 0.
+    pub async fn add(&self, address: String, gateway: String) -> Result<NodeId, String> {
+        // One at a time, from the choice of the id to its record and the
+        // learner: joins that overlap do not choose the same id (#1172).
+        let _one = self.changes.lock().await;
+        let term = self.leading()?.term;
+        // The members recorded so far have all committed: those of earlier
+        // terms because this leader is ready, those of its own because each
+        // was awaited under this lock. The book reads them afterwards.
+        self.read_through(self.meta().commit()).await;
+        // That was said of one term: a leader between would have recorded
+        // members of its own.
+        let status = self.leading()?;
+        if status.term != term {
+            return Err("shard 0's leadership changed".into());
+        }
+        let members = status.membership.members();
+        let node = {
+            let book = lock(&self.book);
+            let known = (book.members.values()).find(|m| m.address == address && !m.removed);
+            match known {
+                Some(m) => m.node,
+                // An id is never used again.
+                None => {
+                    let ids = book.members.keys().chain(&members).chain([&self.id]);
+                    ids.copied().max().unwrap_or(0) + 1
+                }
+            }
+        };
+        self.record(pb::cluster_meta::Change::Member(pb::ClusterMember {
+            node,
+            address,
+            gateway,
+            ..Default::default()
+        }))
+        .await?;
+        if !members.contains(&node) {
+            let mut next = status.membership;
+            next.learners.insert(node);
+            change(&self.meta(), next).await?;
+        }
+        Ok(node)
     }
 
-    /// Records `member` and adds it to shard 0 as a learner; the leaders of
-    /// the shards add it to theirs and promote it once it has caught up.
-    /// Only on the leader of shard 0.
-    pub async fn add(&self, member: pb::ClusterMember) -> Result<(), String> {
-        let _one = self.changes.lock().await;
-        let node = member.node;
-        self.meta()
-            .propose(Record::ClusterMeta(pb::ClusterMeta {
-                change: Some(pb::cluster_meta::Change::Member(member)),
-            }))
-            .await?;
-        let mut next = self.status().membership;
-        if next.members().contains(&node) {
-            return Ok(());
+    /// Shard 0's status, on its leader once it is ready.
+    fn leading(&self) -> Result<GroupStatus, String> {
+        let status = self.status();
+        if status.role != Some(Role::Leader) || !status.ready {
+            return Err("this member does not lead shard 0".into());
         }
-        next.learners.insert(node);
-        change(&self.meta(), next).await
+        Ok(status)
+    }
+
+    /// Waits until the book has read shard 0's log through `lsn`, which has
+    /// committed.
+    async fn read_through(&self, lsn: Lsn) {
+        // The group hands the committed records over, and the book's task
+        // reads them at its next look. It looks when it is asked: a turn's
+        // record wakes it no sooner than its next second.
+        let meta = self.meta();
+        meta.wait_for(|_| meta.delivered() >= lsn).await;
+        loop {
+            let read = self.changed.notified();
+            tokio::pin!(read);
+            read.as_mut().enable();
+            if self.read.load(Ordering::Acquire) >= lsn {
+                return;
+            }
+            self.asked.notify_one();
+            read.await;
+        }
     }
 
     /// Marks `node` removed; the leaders take it out of their shards.
@@ -537,6 +591,7 @@ impl Member {
             let record = tokio::select! {
                 biased;
                 r = next => Some(r),
+                () = self.asked.notified() => None,
                 () = sleep => None,
             };
             let mut changed = false;
@@ -548,9 +603,9 @@ impl Member {
             while let Some((lsn, r)) = meta.try_committed() {
                 changed |= self.apply(lsn, r);
             }
-            if changed {
-                self.changed.notify_waiters();
-            }
+            // Before the save: a join waits for the book, not for its file.
+            self.read.fetch_max(delivered, Ordering::AcqRel);
+            self.changed.notify_waiters();
             let mut saved = self.saved.lock().await;
             if changed || delivered > *saved {
                 let file = lock(&self.book).to_file(delivered);
@@ -823,8 +878,13 @@ async fn open_group(
 
 /// A membership change, confirmed once it has committed.
 async fn change(group: &Group, next: Membership) -> Result<(), String> {
-    group.change_membership(next.clone()).await?;
-    if group.status().membership != next {
+    let lsn = group.change_membership(next.clone()).await?;
+    // The status that follows the commit: a group of one voter commits the
+    // change in the step that appends it, and answers before it shows it.
+    let status = group
+        .wait_for(|s| s.commit >= lsn || s.fatal.is_some())
+        .await;
+    if status.membership != next {
         return Err("another membership change came first".into());
     }
     Ok(())
@@ -974,7 +1034,10 @@ mod tests {
     }
 
     async fn alone(dir: &std::path::Path, voters: &[NodeId]) -> Arc<Member> {
-        let env = Env::real(tokio::runtime::Handle::current());
+        alone_on(Env::real(tokio::runtime::Handle::current()), dir, voters).await
+    }
+
+    async fn alone_on(env: Env, dir: &std::path::Path, voters: &[NodeId]) -> Arc<Member> {
         std::fs::create_dir_all(dir).unwrap();
         let state = state_file(dir, 0);
         if !state.exists() {
@@ -1057,6 +1120,165 @@ mod tests {
         ));
         assert!(!joiner.install(0, base, Some(&book)).await.unwrap());
         assert_eq!(joiner.trim(0, 10_000).await.unwrap().index, lsn);
+    }
+
+    /// A group of one voter commits a change in the step that appends it,
+    /// before its status shows the change: it is confirmed all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_one_voter_is_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader = alone(dir.path(), &[1]).await;
+        let mut next = leader.meta().wait_for(|s| s.ready).await.membership;
+        for learner in 2..40 {
+            next.learners.insert(learner);
+            change(&leader.meta(), next.clone()).await.unwrap();
+        }
+        assert_eq!(leader.status().membership, next);
+    }
+
+    /// #1172: members that join at once get an id each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn members_that_join_at_once_get_an_id_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader = alone(dir.path(), &[1]).await;
+        leader.meta().wait_for(|s| s.ready).await;
+        let join = |address: &str| leader.add(address.to_owned(), String::new());
+        let ids = tokio::join!(join("two:7480"), join("three:7480"), join("four:7480"));
+        assert_eq!(ids, (Ok(2), Ok(3), Ok(4)));
+        assert_eq!(leader.status().membership.learners, [2, 3, 4].into());
+    }
+
+    /// Only the leader of shard 0 gives out a member's id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_that_does_not_lead_shard_0_adds_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let follower = alone(dir.path(), &[2, 3]).await;
+        let refused = follower.add("two:7480".to_owned(), String::new()).await;
+        assert_eq!(refused.unwrap_err(), "this member does not lead shard 0");
+        assert_eq!(follower.status().last, 0);
+    }
+
+    /// A leader of shard 0 alone whose book's task has stopped, until the
+    /// guard is dropped: the book reads nothing that commits meanwhile.
+    async fn with_its_book_behind(
+        dir: &std::path::Path,
+    ) -> (Arc<Member>, tokio::sync::OwnedMutexGuard<()>) {
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+        // While `gate` is held, the book's task stops where it replaces the
+        // book's file, and says that it has.
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let stopped = Arc::new(tokio::sync::Notify::new());
+        let mut env = Env::real(tokio::runtime::Handle::current());
+        let (held, at) = (gate.clone(), stopped.clone());
+        env.fs = hooked(env.fs.clone(), move |call| match call {
+            FsCall::Rename { to, .. } if to.ends_with("members") => {
+                if held.try_lock().is_err() {
+                    at.notify_one();
+                }
+                let held = held.clone();
+                Then::Wait(Box::pin(async move {
+                    drop(held.lock().await);
+                    Ok(())
+                }))
+            }
+            _ => Then::Forward,
+        });
+        let leader = alone_on(env, dir, &[1]).await;
+        let ready = leader.meta().wait_for(|s| s.ready).await;
+        saved_through(dir, ready.commit).await;
+        // The task reads this record and stops before it has saved the book.
+        let closed = gate.lock_owned().await;
+        let shards = pb::cluster_meta::Change::Shards(pb::ClusterShards { count: 1 });
+        leader.record(shards).await.unwrap();
+        stopped.notified().await;
+        (leader, closed)
+    }
+
+    /// #1172: a join chooses its id from a book that has read every member
+    /// recorded before it, however far the book's task is behind: a node that
+    /// joins again from its address gets its id back, not a second one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_waits_for_the_book_to_read_the_joins_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (leader, behind) = with_its_book_behind(dir.path()).await;
+        // A join commits, and the book has not read it.
+        let join = || leader.add("two:7480".to_owned(), String::new());
+        assert_eq!(join().await, Ok(2));
+        assert_eq!(leader.members().len(), 0);
+        let (again, ()) = tokio::join!(join(), async { drop(behind) });
+        assert_eq!(again, Ok(2), "the book names the member at this address");
+        assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
+    }
+
+    /// #1172: a join that waits for the book into another term of shard 0
+    /// chooses no id there: a leader between may have recorded members that
+    /// this one has not committed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_that_waits_into_another_term_adds_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (leader, behind) = with_its_book_behind(dir.path()).await;
+        // A join commits, so the next one waits for the book.
+        let join = |address: &str| leader.add(address.to_owned(), String::new());
+        assert_eq!(join("two:7480").await, Ok(2));
+        let term = leader.status().term;
+        let (late, ()) = tokio::join!(join("three:7480"), async {
+            // A later term's message, and this voter leads the one after.
+            let later = Envelope {
+                from: 2,
+                to: 1,
+                term: term + 1,
+                msg: raft::Msg::HeartbeatReply,
+            };
+            leader.meta().deliver(later, Bytes::new());
+            let led = |s: &GroupStatus| s.term > term && s.role == Some(Role::Leader);
+            leader.meta().wait_for(|s| led(s) && s.ready).await;
+            drop(behind);
+        });
+        assert_eq!(late.unwrap_err(), "shard 0's leadership changed");
+        assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
+    }
+
+    /// The real clock, but for sleeps of a second or more, which never end:
+    /// the book's task looks only for a record or when it is asked.
+    struct NoSeconds(Arc<dyn kronik_core::env::Clock>);
+
+    impl kronik_core::env::Clock for NoSeconds {
+        fn wall_ms(&self) -> u64 {
+            self.0.wall_ms()
+        }
+        fn monotonic(&self) -> Duration {
+            self.0.monotonic()
+        }
+        fn sleep(&self, d: Duration) -> kronik_core::env::BoxFuture<'static, ()> {
+            if d >= Duration::from_secs(1) {
+                return Box::pin(std::future::pending());
+            }
+            self.0.sleep(d)
+        }
+    }
+
+    /// #1172: a join that finds the book behind shard 0's commit, by records
+    /// that are not the cluster's, asks the book's task to look: it does not
+    /// wait for the task's next second.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_asks_the_books_task_to_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = Env::real(tokio::runtime::Handle::current());
+        let mut env = real.clone();
+        env.clock = Arc::new(NoSeconds(real.clock.clone()));
+        let leader = alone_on(env, dir.path(), &[1]).await;
+        let ready = leader.meta().wait_for(|s| s.ready).await;
+        saved_through(dir.path(), ready.commit).await;
+        // A node's record commits: no record of the cluster's wakes the task.
+        let marker = Record::SnapshotMarker(pb::SnapshotMarker::default());
+        leader.meta().propose(marker).await.unwrap();
+        let join = leader.add("two:7480".to_owned(), String::new());
+        let joined = real.timeout(Duration::from_secs(5), join).await;
+        assert_eq!(
+            joined.ok(),
+            Some(Ok(2)),
+            "the join waits for a second that does not come"
+        );
     }
 
     #[test]

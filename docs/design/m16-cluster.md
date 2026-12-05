@@ -221,10 +221,19 @@ asks for `/snapshots/<s>`, per shard
 - `kronik cluster join <token>` dials the address in the token, checks the
   member's certificate against the token's CA hash, and presents the token.
   A follower answers with the leader's address. The leader gives the joiner
-  the next member id, signs its certificate, records it (`ClusterMeta`),
-  adds it as a learner and sends it the CA, the token key and the master
+  the next member id, records it (`ClusterMeta`), adds it as a learner,
+  signs its certificate and sends it the CA, the token key and the master
   key (only a `[keys] source = "file"` master key can be sent). When a
   learner has caught up, the leader promotes it to voter, one at a time.
+  The leader takes one join at a time, from the choice of the id to its
+  record, under the lock that orders shard 0's membership changes, and it
+  chooses once its members' book has read every record that has committed
+  (the book is filled by a task of its own, after the commit). A join that
+  waited there into another term of shard 0 is refused, because a leader
+  between may have recorded members that this one has not committed; the
+  node joins again. So joins that overlap get an id each, and a node that
+  joins again from its address gets its id back for as long as that member
+  has not left (#1172).
 - `kronik cluster status` prints what `GET /v1/cluster/status` answers.
 - Run as root over the nonroot service's data directory, `init` and `join`
   give up root for its owner before they write in it; `join` writes the

@@ -595,7 +595,9 @@ token, asks the leader for a member id and a certificate, and writes
 `<data>/cluster/`, and the cluster's master key to `[keys] master_key_file`
 when that file does not exist yet (a different key there is refused). Start
 the daemon afterwards: the member catches up as a learner and becomes a
-voter once it has.
+voter once it has. Nodes can join at the same time, with one token or with
+several: the leader takes one join at a time, and each address gets a member
+id of its own.
 
 ```sh
 kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 "$TOKEN"

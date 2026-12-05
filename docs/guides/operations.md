@@ -1238,7 +1238,9 @@ kronik cluster status --config /etc/kronik/kronik.toml
 has added the member (running `join` again gets the same member id back). A
 member that `serve --init` set up has a key of its own, and a data
 directory with a log: stop its daemon, empty the data directory and remove
-the key before `join`.
+the key before `join`. Members can join at the same time, with one token:
+the leader of shard 0 takes one join at a time and gives each address a
+member id of its own.
 
 Send gateway traffic to any member: a follower of shard 0 forwards it to
 that shard's leader, which hands each request to the member that leads its
