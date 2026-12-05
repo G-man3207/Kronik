@@ -1073,6 +1073,15 @@ mod tests {
         }
     }
 
+    /// Waits until the book's task has saved what has committed. A test that
+    /// ends while the task saves leaves its directory behind: the save puts
+    /// a file there while the directory is removed.
+    async fn settled(member: &Member, dir: &std::path::Path) {
+        let commit = member.meta().commit();
+        member.read_through(commit).await;
+        saved_through(dir, commit).await;
+    }
+
     /// A member that installs a snapshot of shard 0 takes the leader's book
     /// with it, keeps it over a restart, and applies only what comes after.
     #[tokio::test(flavor = "multi_thread")]
@@ -1134,6 +1143,7 @@ mod tests {
             change(&leader.meta(), next.clone()).await.unwrap();
         }
         assert_eq!(leader.status().membership, next);
+        settled(&leader, dir.path()).await;
     }
 
     /// #1172: members that join at once get an id each.
@@ -1146,6 +1156,7 @@ mod tests {
         let ids = tokio::join!(join("two:7480"), join("three:7480"), join("four:7480"));
         assert_eq!(ids, (Ok(2), Ok(3), Ok(4)));
         assert_eq!(leader.status().membership.learners, [2, 3, 4].into());
+        settled(&leader, dir.path()).await;
     }
 
     /// Only the leader of shard 0 gives out a member's id.
@@ -1208,6 +1219,7 @@ mod tests {
         let (again, ()) = tokio::join!(join(), async { drop(behind) });
         assert_eq!(again, Ok(2), "the book names the member at this address");
         assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
+        settled(&leader, dir.path()).await;
     }
 
     /// #1172: a join that waits for the book into another term of shard 0
@@ -1236,6 +1248,7 @@ mod tests {
         });
         assert_eq!(late.unwrap_err(), "shard 0's leadership changed");
         assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
+        settled(&leader, dir.path()).await;
     }
 
     /// The real clock, but for sleeps of a second or more, which never end:
@@ -1279,6 +1292,7 @@ mod tests {
             Some(Ok(2)),
             "the join waits for a second that does not come"
         );
+        settled(&leader, dir.path()).await;
     }
 
     #[test]
