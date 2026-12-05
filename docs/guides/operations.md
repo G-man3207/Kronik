@@ -1376,6 +1376,19 @@ With `--shards` above 1, `kronik cluster init` refuses a node whose retention
 has already deleted the start of its log. Upgrade every member: followers of
 an older leader keep their whole log.
 
+A member that was stopped for less than `history` gets the entries it lacks
+from each shard's leader: from the leader's memory, which holds the shard's
+newest 64 MiB (shard 0) or 64 MiB divided by the number of shards and at
+least 1 MiB (the others), and before those from its log files. While a voter
+of a shard lacks a committed entry or is not heard from, `under_replicated`
+is true for the shard in `kronik cluster status` on its leader. If it stays
+true while every member runs, look in the log of the shard's leader. `dropped
+an append: its entries are not in the log` says that it found the entries it
+has to send neither in memory nor in its log files; the line names the shard
+(`group`), the member (`to`) and the first of them (`first`), and is logged
+once for each entry that a member waits at. `reading entries for a follower`
+says that reading them failed, with the error.
+
 What a cluster does not do yet (the features refused above) is listed in the
 design's §9.
 

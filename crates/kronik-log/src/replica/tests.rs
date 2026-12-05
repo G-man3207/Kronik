@@ -210,6 +210,38 @@ async fn a_follower_holds_the_leaders_entries_byte_for_byte() {
     assert_eq!(replica.next_lsn(), 1);
 }
 
+/// A reader that read a segment while it was the active one serves what the
+/// segment gained before it closed (#1171): the image of that read lacks it.
+#[tokio::test]
+async fn a_reader_serves_what_a_segment_gained_after_it_read_it_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 300);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
+    for n in 1..=3 {
+        replica.append_record(&policy(n)).await.unwrap();
+    }
+    // The active segment, read while it holds three entries.
+    let (_, read) = reader.read(1, 3, usize::MAX).await.unwrap().unwrap();
+    assert_eq!(read, 3);
+    // It gains entries, then closes: the next segment starts.
+    let mut n = 3;
+    while crate::segment_starts(&c.dir).unwrap().len() < 2 {
+        n += 1;
+        replica.append_record(&policy(n)).await.unwrap();
+    }
+    let end = crate::segment_starts(&c.dir).unwrap()[1] - 1;
+    assert!(end > 3, "the first segment ends at {end}");
+    // What it gained is in the log, as a reader that never read it finds.
+    let got = reader.read(4, end, usize::MAX).await.unwrap();
+    let (bytes, count) = got.expect("entries 4 on are in the log");
+    assert_eq!(count, end - 3);
+    let mut fresh = EnvelopeReader::new(env.clone(), c.dir.clone());
+    let want = fresh.read(4, end, usize::MAX).await.unwrap().unwrap();
+    assert_eq!((bytes, count), want);
+}
+
 #[tokio::test]
 async fn a_followers_log_is_trimmed_by_whole_segments_and_reset_behind_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();

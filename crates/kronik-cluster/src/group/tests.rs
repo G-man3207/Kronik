@@ -62,6 +62,19 @@ async fn open(
     deliver_from: Lsn,
     before_write: Option<BeforeWrite>,
 ) -> Group {
+    open_cached(env, net, dir, id, deliver_from, before_write, CACHE_BYTES).await
+}
+
+/// [`open`], keeping `cache_bytes` of recent entries in memory.
+async fn open_cached(
+    env: &Env,
+    net: &Arc<Net>,
+    dir: &std::path::Path,
+    id: NodeId,
+    deliver_from: Lsn,
+    before_write: Option<BeforeWrite>,
+    cache_bytes: usize,
+) -> Group {
     let mut raft = raft::Config::new(id, 42);
     raft.election_ticks = 10;
     Group::open(
@@ -74,7 +87,7 @@ async fn open(
             committed: 0,
             deliver_from: Some(deliver_from),
             before_write,
-            cache_bytes: CACHE_BYTES,
+            cache_bytes,
         },
         Arc::new(Port {
             net: net.clone(),
@@ -92,6 +105,16 @@ impl Cluster {
 
     /// Replica `id` runs `before_write(id)` before it writes an append.
     async fn start_with(n: u64, before_write: impl Fn(NodeId) -> Option<BeforeWrite>) -> Cluster {
+        Cluster::start_cached(n, CACHE_BYTES, before_write).await
+    }
+
+    /// [`Cluster::start_with`], each replica keeping `cache_bytes` of recent
+    /// entries in memory.
+    async fn start_cached(
+        n: u64,
+        cache_bytes: usize,
+        before_write: impl Fn(NodeId) -> Option<BeforeWrite>,
+    ) -> Cluster {
         let env = Env::real(tokio::runtime::Handle::current());
         let net = Arc::new(Net::default());
         let mut dirs = Vec::new();
@@ -104,7 +127,8 @@ impl Cluster {
             wire::save_state(&env, &dir.path().join("raft.state"), &p)
                 .await
                 .unwrap();
-            let g = open(&env, &net, dir.path(), id, 0, before_write(id)).await;
+            let hook = before_write(id);
+            let g = open_cached(&env, &net, dir.path(), id, 0, hook, cache_bytes).await;
             net.groups.lock().unwrap().insert(id, g);
             dirs.push(dir);
         }
@@ -477,6 +501,188 @@ async fn past_retention() {
     c.net.cut.lock().unwrap().insert(near);
     let lsn = g.propose(policy(1000)).await.unwrap();
     committed_until(&c.group(away), lsn).await;
+}
+
+/// A cache for the two newest of these tests' entries: a replica reads what
+/// is older from its log's files.
+const SMALL_CACHE: usize = 64;
+
+/// A follower that is behind what its leader keeps in memory is served from
+/// the leader's disk, also once the segment it was first served from, then
+/// the active one, has gained entries and closed (#1171).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_behind_the_cache_catches_up_across_a_segment_roll() {
+    within(behind_the_cache()).await.expect("in time");
+}
+
+async fn behind_the_cache() {
+    let c = Cluster::start_cached(3, SMALL_CACHE, |_| None).await;
+    let leader = c.leader().await;
+    let behind = (1..=3).find(|id| *id != leader).unwrap();
+    let g = c.group(leader);
+    let log = c.dirs[(leader - 1) as usize].path().join("log");
+    let cut = |on: bool| {
+        let mut cut = c.net.cut.lock().unwrap();
+        if on {
+            cut.insert(behind);
+        } else {
+            cut.remove(&behind);
+        }
+    };
+    committed_until(&c.group(behind), 1).await;
+
+    // It misses more than the cache holds, and gets it from the leader's
+    // disk: from the active segment.
+    cut(true);
+    let mut last = 0;
+    for n in 1..=5 {
+        last = g.propose(policy(n)).await.unwrap();
+    }
+    assert_eq!(kronik_log::segment_starts(&log).unwrap(), [1]);
+    cut(false);
+    committed_until(&c.group(behind), last).await;
+
+    // Away again, while that segment gains entries and closes.
+    cut(true);
+    let had = last;
+    let mut more = 3;
+    while more > 0 {
+        last = g.propose(policy(last as u32)).await.unwrap();
+        if kronik_log::segment_starts(&log).unwrap().len() > 1 {
+            more -= 1;
+        }
+    }
+    let starts = kronik_log::segment_starts(&log).unwrap();
+    assert!(starts.len() == 2 && starts[1] > had + 3, "{starts:?}");
+    cut(false);
+    committed_until(&c.group(behind), last).await;
+    assert_eq!(c.records(behind).await, c.records(leader).await);
+}
+
+/// The events logged on the thread that holds its guard, one line each.
+#[derive(Clone, Default)]
+struct Lines(Arc<StdMutex<Vec<String>>>);
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{}={value:?} ", field.name());
+            }
+        }
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        self.0.lock().unwrap().push(line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// An append whose entries are neither in memory nor in the log is dropped,
+/// and the leader says for which follower and from which entry (#1171): once,
+/// though the follower's answer to every heartbeat ends the same way. One
+/// thread runs the replicas, so that its subscriber sees what they log.
+#[tokio::test]
+async fn an_append_without_its_entries_leaves_a_log_line() {
+    let lines = Lines::default();
+    let _guard = tracing::subscriber::set_default(lines.clone());
+    within(without_entries(lines)).await.expect("in time");
+}
+
+async fn without_entries(lines: Lines) {
+    let c = Cluster::start_cached(3, SMALL_CACHE, |_| None).await;
+    let leader = c.leader().await;
+    let behind = (1..=3).find(|id| *id != leader).unwrap();
+    let g = c.group(leader);
+    let log = c.dirs[(leader - 1) as usize].path().join("log");
+    let had = g.status().last;
+    committed_until(&c.group(behind), had).await;
+    c.net.cut.lock().unwrap().insert(behind);
+    // The leader's first segment closes and goes behind the group's back, as
+    // when a node's retention deletes it before the group has heard.
+    let mut more = 3;
+    while more > 0 {
+        g.propose(policy(more)).await.unwrap();
+        if kronik_log::segment_starts(&log).unwrap().len() > 1 {
+            more -= 1;
+        }
+    }
+    std::fs::remove_file(log.join(kronik_log::segment_name(1))).unwrap();
+    c.net.cut.lock().unwrap().remove(&behind);
+    let want = [
+        "dropped an append".to_owned(),
+        format!("to={behind} "),
+        format!("first={} ", had + 1),
+    ];
+    let said = |line: &&String| want.iter().all(|w| line.contains(w));
+    let count = || lines.0.lock().unwrap().iter().filter(said).count();
+    for _ in 0..500 {
+        if count() > 0 {
+            // Ten more heartbeats, each with the follower's answer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(c.group(behind).status().last, had, "it was sent nothing");
+            assert_eq!(count(), 1, "{:#?}", lines.0.lock().unwrap());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no line says so: {:#?}", lines.0.lock().unwrap());
+}
+
+/// A node's writer reserves a batch before it writes it. A batch that the
+/// cache cannot hold is in no file yet when its append is due: that append is
+/// dropped too, but nothing is wrong, no line says that the log lacks
+/// entries, and the batch goes once it is written.
+#[tokio::test]
+async fn an_append_of_entries_not_yet_written_waits_without_a_log_line() {
+    let lines = Lines::default();
+    let _guard = tracing::subscriber::set_default(lines.clone());
+    within(reserved_not_written(lines)).await.expect("in time");
+}
+
+async fn reserved_not_written(lines: Lines) {
+    let c = Cluster::start_cached(3, SMALL_CACHE, |_| None).await;
+    let leader = c.leader().await;
+    let g = c.group(leader);
+    let append: AppendFn = Arc::new(|_| Box::pin(async { Err("unused".to_owned()) }));
+    let writer = g.attach_writer(append).await.unwrap();
+    let had = g.status().last;
+    for id in 1..=3 {
+        committed_until(&c.group(id), had).await;
+    }
+    // Four entries, reserved as a node's writer does before it writes them.
+    let mut batch = Vec::new();
+    for n in 1..=4 {
+        kronik_log::encode_entry(had + n, &policy(n as u32), &mut batch);
+    }
+    let batch = Bytes::from(batch);
+    let reserved = writer.hook.reserve(had + 1, 4, batch.clone());
+    reserved.await.unwrap();
+    // Ten heartbeats: the followers are sent nothing, and no line blames
+    // the log.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for id in (1..=3).filter(|id| *id != leader) {
+        assert_eq!(c.group(id).status().last, had, "replica {id}");
+    }
+    let said = lines.0.lock().unwrap().clone();
+    assert!(!said.iter().any(|l| l.contains("dropped")), "{said:#?}");
+    // Written and fsynced, the batch goes and commits.
+    let dir = c.dirs[(leader - 1) as usize].path();
+    let (mut log, _) = Replica::open(&c.env, log_cfg(dir)).await.unwrap();
+    assert_eq!(log.append(had + 1, batch).await.unwrap(), had + 4);
+    writer.hook.persisted(had + 4);
+    for id in 1..=3 {
+        committed_until(&c.group(id), had + 4).await;
+    }
 }
 
 /// A crash while a snapshot is installed leaves the state with the base and
