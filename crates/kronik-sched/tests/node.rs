@@ -22,6 +22,10 @@ const COUNTER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/guests/counter.wasm"
 );
+const COUNTER_STEP2: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/guests/counter-step2.wasm"
+);
 const NOTES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/notes.wasm");
 const FS_PROBE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -390,6 +394,37 @@ fn deploy_checks() {
         ))
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ActorNotFound);
+}
+
+/// Issue #1176: new code over a kind with history goes through propose and
+/// promote. A direct deploy, dry run or real, is refused with
+/// `VERIFY_REQUIRED` and leaves the deployments, the epoch and the code as
+/// they were.
+#[test]
+fn a_deploy_over_a_kind_with_history_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path());
+    let first = p.deploy_file(COUNTER);
+    assert_eq!(p.inc("a"), "1");
+    let deployments = p.node.store().db().deployments().unwrap();
+    let epoch = p.node.epoch();
+    let step2 = std::fs::read(COUNTER_STEP2).unwrap();
+    for dry_run in [true, false] {
+        let err =
+            p.rt.block_on(p.node.deploy(&step2, audit(), dry_run, p.owner()))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::VerifyRequired, "dry run {dry_run}");
+        assert!(err.message.contains("kronik propose"), "{err}");
+        assert!(err.hint.as_deref().unwrap().contains("kronik propose"));
+        assert_eq!(p.node.store().db().deployments().unwrap(), deployments);
+        assert_eq!(p.node.epoch(), epoch);
+        assert_eq!(
+            p.node.deployed("counter").unwrap().code_hash,
+            first.code_hash.0
+        );
+    }
+    // The code it already runs is still an unchanged deploy.
+    assert!(p.deploy_file(COUNTER).unchanged);
 }
 
 /// A grant writes its in-forks mode to the log as `compute` or `recorded`.
