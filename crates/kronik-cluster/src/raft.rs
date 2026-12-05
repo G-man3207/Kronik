@@ -140,7 +140,9 @@ pub enum Msg {
         granted: bool,
     },
     /// Entries `prev_index + 1 ..= prev_index + terms.len()`; the driver
-    /// attaches their bytes.
+    /// attaches their bytes. `probe` is echoed in the reply: a leader that
+    /// has reset a follower's progress ignores an older one. `matched` is
+    /// this follower's match point when the append was sent, also echoed.
     Append {
         prev_index: Index,
         prev_term: Term,
@@ -148,14 +150,18 @@ pub enum Msg {
         /// The configurations among those entries.
         configs: Vec<(Index, Membership)>,
         commit: Index,
+        probe: u64,
+        matched: Index,
     },
     /// `ok`: the follower's log matches through `index`. Otherwise the
     /// append after `index` was refused and `hint` is the next index the
-    /// leader should try.
+    /// leader should try. `probe` and `matched` are the append's, echoed.
     AppendReply {
         ok: bool,
         index: Index,
         hint: Index,
+        probe: u64,
+        matched: Index,
     },
     Heartbeat {
         commit: Index,
@@ -230,6 +236,10 @@ struct Progress {
     /// the log's base with each heartbeat, until it has installed a snapshot
     /// that reaches it.
     needs_snapshot: bool,
+    /// Replies are believed only when they carry this, once it is non-zero.
+    /// It becomes non-zero when the match point is reset: a reply from
+    /// before that still names the old log.
+    probe: u64,
 }
 
 impl Progress {
@@ -242,6 +252,7 @@ impl Progress {
             inflight: VecDeque::new(),
             active: false,
             needs_snapshot: false,
+            probe: 0,
         }
     }
 }
@@ -850,6 +861,10 @@ impl Raft {
             .map(|i| self.run_term(i))
             .collect();
         let configs = self.configs_in(prev_index + 1, prev_index + n);
+        let (probe, matched) = self
+            .progress
+            .get(&to)
+            .map_or((0, 0), |pr| (pr.probe, pr.matched));
         if let Some(pr) = self.progress.get_mut(&to) {
             if pr.probing {
                 pr.paused = true;
@@ -867,6 +882,8 @@ impl Raft {
                 terms,
                 configs,
                 commit,
+                probe,
+                matched,
             },
         );
     }
@@ -902,13 +919,26 @@ impl Raft {
             let mine = self.p.term;
             match msg {
                 // A stale leader learns the term and steps down.
-                Msg::Append { .. } | Msg::Heartbeat { .. } => self.send(
+                Msg::Append { probe, matched, .. } => self.send(
                     from,
                     mine,
                     Msg::AppendReply {
                         ok: false,
                         index: 0,
                         hint: 0,
+                        probe,
+                        matched,
+                    },
+                ),
+                Msg::Heartbeat { .. } => self.send(
+                    from,
+                    mine,
+                    Msg::AppendReply {
+                        ok: false,
+                        index: 0,
+                        hint: 0,
+                        probe: 0,
+                        matched: 0,
                     },
                 ),
                 Msg::PreVote { .. } => {
@@ -963,12 +993,16 @@ impl Raft {
                 terms,
                 configs,
                 commit,
+                probe,
+                matched,
             } => {
                 if self.role != Role::Follower || self.leader != Some(from) {
                     self.become_follower(term, Some(from));
                 }
                 self.elapsed = 0;
-                return self.handle_append(from, prev_index, prev_term, &terms, configs, commit);
+                return self.handle_append(
+                    from, prev_index, prev_term, &terms, configs, commit, probe, matched,
+                );
             }
             Msg::Heartbeat { commit } => {
                 if self.role != Role::Follower || self.leader != Some(from) {
@@ -983,15 +1017,26 @@ impl Raft {
                 let t = self.p.term;
                 self.send(from, t, Msg::HeartbeatReply);
             }
-            Msg::AppendReply { ok, index, hint } => {
+            Msg::AppendReply {
+                ok,
+                index,
+                hint,
+                probe,
+                matched,
+            } => {
                 if self.role == Role::Leader {
-                    self.handle_append_reply(from, ok, index, hint);
+                    self.handle_append_reply(from, ok, index, hint, probe, matched);
                 }
             }
             Msg::HeartbeatReply => {
                 if self.role == Role::Leader {
                     let last = self.last;
                     if let Some(pr) = self.progress.get_mut(&from) {
+                        // Quiet for an election timeout: it may have come
+                        // back with a shorter log than the one matched.
+                        // One append checks; a refusal below the match
+                        // point resets it.
+                        let quiet = !pr.active;
                         pr.active = true;
                         pr.paused = false;
                         if pr.matched < last {
@@ -999,6 +1044,8 @@ impl Raft {
                             // slot, so the next one goes out and a gap is
                             // refused and probed.
                             pr.inflight.pop_front();
+                            self.send_append(from);
+                        } else if quiet {
                             self.send_append(from);
                         }
                     }
@@ -1031,6 +1078,7 @@ impl Raft {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_append(
         &mut self,
         from: NodeId,
@@ -1039,6 +1087,8 @@ impl Raft {
         terms: &[Term],
         configs: Vec<(Index, Membership)>,
         commit: Index,
+        probe: u64,
+        matched: Index,
     ) -> Result<Step, RaftError> {
         let term = self.p.term;
         let end = prev_index + terms.len() as u64;
@@ -1050,6 +1100,8 @@ impl Raft {
                     ok: false,
                     index: prev_index,
                     hint: self.last + 1,
+                    probe,
+                    matched,
                 },
             );
             return Ok(Step::None);
@@ -1074,6 +1126,8 @@ impl Raft {
                         ok: false,
                         index: prev_index,
                         hint,
+                        probe,
+                        matched,
                     },
                 );
                 return Ok(Step::None);
@@ -1137,6 +1191,8 @@ impl Raft {
                 ok: true,
                 index: end,
                 hint: 0,
+                probe,
+                matched,
             },
         );
         if truncate.is_none() && entries.is_none() {
@@ -1145,12 +1201,25 @@ impl Raft {
         Ok(Step::Write { truncate, entries })
     }
 
-    fn handle_append_reply(&mut self, from: NodeId, ok: bool, index: Index, hint: Index) {
+    fn handle_append_reply(
+        &mut self,
+        from: NodeId,
+        ok: bool,
+        index: Index,
+        hint: Index,
+        probe: u64,
+        sent: Index,
+    ) {
         let (last, base) = (self.last, self.p.base.0);
         let Some(pr) = self.progress.get_mut(&from) else {
             return;
         };
         pr.active = true;
+        // A reply from before a reset still describes the log the follower
+        // no longer has. Believing it would put the match point back.
+        if pr.probe != 0 && probe != pr.probe {
+            return;
+        }
         if ok {
             if index > pr.matched {
                 pr.matched = index;
@@ -1182,10 +1251,22 @@ impl Raft {
             }
         } else {
             // A refusal below the match point, or of an earlier probe, is
-            // stale. Otherwise probe again from the follower's hint, which
-            // is at most the refused index: each refusal moves back.
+            // stale. A refusal of an append sent at or below the match
+            // point means the follower does not have that prefix: its disk
+            // was replaced, or it came back from an older copy. A refusal
+            // of a later append is a follower that has not caught up yet,
+            // which probing back already handles; dropping the match point
+            // there would discard a prefix the follower has. Keeping the
+            // old match point probes that same index forever, so it is
+            // dropped and the next probe starts at the follower's hint.
+            // Replies from before the drop carry the old probe and are
+            // ignored above.
             if index < pr.matched || (pr.probing && index + 1 != pr.next) {
                 return;
+            }
+            if hint > 0 && hint <= pr.matched && sent > 0 && index <= sent {
+                pr.matched = 0;
+                pr.probe = pr.probe.saturating_add(1).max(1);
             }
             pr.probing = true;
             pr.paused = false;

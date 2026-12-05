@@ -62,6 +62,19 @@ pub struct WireMessage {
     /// opened: the revisions of two are not comparable.
     #[prost(uint64, tag = "13")]
     pub keystore: u64,
+    /// An append's probe, echoed in the reply. Zero is every reply: a leader
+    /// sets it when it drops a follower's match point, and then ignores a
+    /// reply that carries an older one. Absent on a message from an older
+    /// member, which is the same as zero.
+    #[prost(uint64, tag = "14")]
+    pub probe: u64,
+    /// The leader's match point for this follower when it sent the append,
+    /// echoed in the reply. A refusal of a later index is a follower that
+    /// has not caught up; a refusal at or below this point is a follower
+    /// that does not have the prefix. Zero is no match point, which is also
+    /// an older member that does not set it.
+    #[prost(uint64, tag = "15")]
+    pub matched: u64,
 }
 
 /// Messages from one member to another. The receiver takes the sender from
@@ -120,6 +133,8 @@ pub fn encode(group: GroupId, env: &Envelope, entries: Bytes) -> WireMessage {
             terms,
             configs,
             commit,
+            probe,
+            matched,
         } => {
             (w.kind, w.index, w.term2, w.commit) = (5, *prev_index, *prev_term, *commit);
             w.terms = terms.clone();
@@ -127,9 +142,17 @@ pub fn encode(group: GroupId, env: &Envelope, entries: Bytes) -> WireMessage {
                 .iter()
                 .map(|(i, m)| wire_membership(*i, m))
                 .collect();
+            (w.probe, w.matched) = (*probe, *matched);
         }
-        Msg::AppendReply { ok, index, hint } => {
-            (w.kind, w.flag, w.index, w.term2) = (6, *ok, *index, *hint);
+        Msg::AppendReply {
+            ok,
+            index,
+            hint,
+            probe,
+            matched,
+        } => {
+            (w.kind, w.flag, w.index, w.term2, w.probe, w.matched) =
+                (6, *ok, *index, *hint, *probe, *matched);
         }
         Msg::Heartbeat { commit } => (w.kind, w.commit) = (7, *commit),
         Msg::HeartbeatReply => w.kind = 8,
@@ -158,11 +181,15 @@ pub fn decode(from: NodeId, w: WireMessage) -> Option<(GroupId, Envelope, Bytes)
             terms: w.terms,
             configs: w.configs.iter().map(membership).collect(),
             commit: w.commit,
+            probe: w.probe,
+            matched: w.matched,
         },
         6 => Msg::AppendReply {
             ok: w.flag,
             index: w.index,
             hint: w.term2,
+            probe: w.probe,
+            matched: w.matched,
         },
         7 => Msg::Heartbeat { commit: w.commit },
         8 => Msg::HeartbeatReply,
@@ -344,11 +371,15 @@ mod tests {
                 terms: vec![3, 4],
                 configs: vec![(11, m.clone())],
                 commit: 8,
+                probe: 7,
+                matched: 6,
             },
             Msg::AppendReply {
                 ok: false,
                 index: 9,
                 hint: 5,
+                probe: 7,
+                matched: 6,
             },
             Msg::Heartbeat { commit: 7 },
             Msg::HeartbeatReply,

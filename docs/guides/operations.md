@@ -1400,6 +1400,23 @@ has to send neither in memory nor in its log files; the line names the shard
 once for each entry that a member waits at. `reading entries for a follower`
 says that reading them failed, with the error.
 
+A member whose data directory was lost joins again from the same address:
+an empty data directory, a current token, and the same `--advertise` and
+`--listen` (`kronik cluster join`). It gets its member id back. Start the
+daemon. The join writes a record, so each shard's leader sends an append;
+the member's refusal of the old match point drops it, and the leader sends
+the log again from the member's hint, without a change of leader. A member
+restored from an older copy of its disk is not joined again: stop it, put
+the copy back, and start it. The leader checks a member that has been quiet
+for an election timeout (about a second) and, if the copy is missing
+entries the leader had matched, sends the log the same way. Until the
+member has acknowledged the leader's commit, `metadata_lag` in `kronik
+cluster status` on the leader is those committed entries, and
+`under_replicated` is true. A member that is gone for good cannot be taken
+out yet: `kronik cluster leave` has to be asked of that member's own
+running daemon, and the cluster port's removal removes the caller, so
+nothing removes another member. It stays a voter of every shard.
+
 What a cluster does not do yet (the features refused above) is listed in the
 design's §9.
 

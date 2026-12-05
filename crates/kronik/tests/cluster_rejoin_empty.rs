@@ -1,0 +1,259 @@
+//! A member whose data directory was emptied joins again from the same
+//! address, gets its member id back, and receives the log from the leader
+//! that had matched the old one (#1184). Three members of the real binary
+//! on this machine.
+
+// Test harness code: unwraps, std threads and std time are fine here.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const KEY_HEX: &str = "c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25";
+
+struct Member {
+    dir: PathBuf,
+    address: String,
+    daemon: Option<Child>,
+}
+
+impl Member {
+    fn new(root: &Path, name: &str) -> Member {
+        let dir = root.join(name);
+        for sub in ["data", "keys"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(
+            dir.join("kronik.toml"),
+            format!(
+                "[server]\ndata_dir = {:?}\napi_socket = {:?}\nhttp_listen = \"127.0.0.1:{}\"\n\
+                 admin_listen = \"127.0.0.1:0\"\n\n[keys]\nmaster_key_file = {:?}\n",
+                dir.join("data"),
+                dir.join("api.sock"),
+                common::free_port(),
+                dir.join("keys/master.key"),
+            ),
+        )
+        .unwrap();
+        Member {
+            dir,
+            address: format!("127.0.0.1:{}", common::free_port()),
+            daemon: None,
+        }
+    }
+
+    fn cluster(&self, args: &[&str]) -> Command {
+        let mut command = common::command();
+        command.arg("cluster").arg(args[0]).arg("--config");
+        command.arg(self.dir.join("kronik.toml")).args(&args[1..]);
+        command
+    }
+
+    fn enter(&self, command: &str, arguments: &[&str]) -> common::Out {
+        let mut args = vec![command, "--advertise", &self.address];
+        args.extend(["--listen", &self.address]);
+        args.extend(arguments);
+        let out = common::Out::from(self.cluster(&args).output().unwrap());
+        assert_eq!(out.code, 0, "cluster {command}: {out:?}");
+        out
+    }
+
+    fn run(&mut self) {
+        if let Some(child) = &mut self.daemon
+            && child.try_wait().unwrap().is_none()
+        {
+            return;
+        }
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("serve.log"))
+            .unwrap();
+        let child = common::command()
+            .args(["serve", "--config"])
+            .arg(self.dir.join("kronik.toml"))
+            .env("KRONIK_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.daemon = Some(child);
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut child) = self.daemon.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn status(&self) -> Result<Value, String> {
+        let out = common::Out::from(self.cluster(&["status"]).output().unwrap());
+        if out.code != 0 {
+            return Err(format!("{out:?}"));
+        }
+        serde_json::from_str(&out.stdout).map_err(|_| format!("{out:?}"))
+    }
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn until<T>(
+    members: &mut [Member],
+    what: &str,
+    mut check: impl FnMut(&[Member]) -> Result<T, String>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        for member in members.iter_mut() {
+            if member.daemon.is_some() {
+                member.run();
+            }
+        }
+        match check(members) {
+            Ok(value) => return value,
+            Err(last) if Instant::now() > deadline => {
+                for member in members.iter() {
+                    let log = std::fs::read_to_string(member.dir.join("serve.log"));
+                    eprintln!("{}:\n{}", member.dir.display(), log.unwrap_or_default());
+                }
+                panic!("{what}: not within 120 s: {last}");
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+fn held(status: &Value) -> Result<u64, String> {
+    status["metadata_durable_index"]
+        .as_u64()
+        .ok_or_else(|| status.to_string())
+}
+
+/// How far member 3 is behind shard 0's commit, as the leader reports it.
+fn lag_of(status: &Value, id: u64) -> Result<u64, String> {
+    status["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["member_id"] == id)
+        .and_then(|m| m["metadata_lag"].as_u64())
+        .ok_or_else(|| status.to_string())
+}
+
+#[test]
+fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-cluster-rejoin-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let mut members = ["one", "two", "three"].map(|name| Member::new(root.path(), name));
+    std::fs::write(
+        members[0].dir.join("keys/master.key"),
+        format!("{KEY_HEX}\n"),
+    )
+    .unwrap();
+    members[0].enter("init", &["--shards", "1"]);
+    members[0].run();
+    let socket = members[0].dir.join("api.sock");
+    until(&mut members, "member 1 serves", |_| {
+        common::try_api(&socket, "GET", "/v1/health", &Value::Null, None)
+            .filter(|a| a.0 == 200)
+            .map(|_| ())
+            .ok_or_else(|| "no answer".to_owned())
+    });
+    for joiner in 1..3 {
+        let token = members[0].cluster(&["token"]).output().unwrap();
+        let token = common::Out::from(token);
+        assert_eq!(token.code, 0, "cluster token: {token:?}");
+        members[joiner].enter("join", &[token.stdout.trim()]);
+        members[joiner].run();
+        until(&mut members, "the joiner votes", |members| {
+            let status = members[0].status()?;
+            let voters = status["members"].as_array().into_iter().flatten();
+            let active = voters.filter(|m| m["persisted_phase"] == "ACTIVE").count();
+            (active == joiner + 1)
+                .then_some(())
+                .ok_or_else(|| status.to_string())
+        });
+    }
+    let (before, term) = until(&mut members, "member 3 has the log", |members| {
+        let (leader, third) = (members[0].status()?, members[2].status()?);
+        let (held_l, held_3) = (held(&leader)?, held(&third)?);
+        let term = leader["metadata"]["local"]["term"].as_u64().unwrap_or(0);
+        let who = leader["metadata"]["leader_member_id"].as_u64();
+        (held_l > 0 && held_l == held_3 && who == Some(1))
+            .then_some((held_l, term))
+            .ok_or_else(|| format!("leader {held_l} member {who:?}, member 3 {held_3}"))
+    });
+
+    members[2].kill();
+    let data = members[2].dir.join("data");
+    std::fs::remove_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let token = common::Out::from(members[0].cluster(&["token"]).output().unwrap());
+    assert_eq!(token.code, 0, "cluster token: {token:?}");
+    let joined = members[2].enter("join", &[token.stdout.trim()]);
+    assert!(
+        joined.stdout.contains("as member 3"),
+        "rejoin did not keep the id: {joined:?}"
+    );
+    members[2].run();
+
+    let mut low_lag = 0u32;
+    let mut heard = false;
+    until(&mut members, "member 3 has the log again", |members| {
+        let leader = members[0].status()?;
+        let third = members[2].status()?;
+        let (held_l, held_3) = (held(&leader)?, held(&third)?);
+        let commit = leader["metadata"]["local"]["commit_index"]
+            .as_u64()
+            .ok_or_else(|| leader.to_string())?;
+        let lag = lag_of(&leader, 3)?;
+        let who = leader["metadata"]["leader_member_id"].as_u64();
+        let term_now = leader["metadata"]["local"]["term"].as_u64();
+        if who != Some(1) || term_now != Some(term) {
+            panic!("leader changed: member {who:?} term {term_now:?}, was member 1 term {term}");
+        }
+        let live = leader["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["member_id"] == 3)
+            .and_then(|m| m["live"].as_bool())
+            .unwrap_or(false);
+        heard |= live;
+        // `metadata_lag` is the commit minus the matched index. A match
+        // point left over from the old disk makes this smaller than the
+        // entries the member lacks. Count only after the leader has heard
+        // from the new process: before that the old match point is all it
+        // has.
+        if heard && held_3.saturating_add(lag).saturating_add(1) < commit {
+            low_lag += 1;
+            if low_lag > 30 {
+                panic!(
+                    "lag {lag} is smaller than the entries member 3 lacks \
+                     (commit {commit}, holds {held_3}, leader holds {held_l})"
+                );
+            }
+        } else {
+            low_lag = 0;
+        }
+        (held_l >= before && held_3 == held_l && lag == 0)
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "leader {held_l} (was {before}), member 3 {held_3}, lag {lag}, commit {commit}"
+                )
+            })
+    });
+}

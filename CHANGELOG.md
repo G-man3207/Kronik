@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A member that joins again with an empty log catches up from the same
+  leader (#1184).** The leader kept the match point from the member's old
+  disk, so every refusal of that index was probed again there: the member
+  stayed empty, `metadata_lag` stayed small, and the exchange grew without
+  a bound. A refusal at or below the match point now drops that follower's
+  progress and probes from its hint, and a reply from before the drop is
+  ignored. A member restored from an older copy is checked the same way,
+  from the next heartbeat after it has been quiet. `metadata_lag` is then
+  the committed entries the member has not acknowledged. A member that is
+  gone for good still cannot be removed except by its own `kronik cluster
+  leave`.
 - **A shipping round no longer reads the retained log when nothing new is
   waiting (#1188).** Every round read every segment into memory before it
   consulted `ship.json`, so the cost of an idle round was the whole
