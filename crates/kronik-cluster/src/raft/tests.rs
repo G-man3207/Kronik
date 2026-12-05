@@ -609,6 +609,8 @@ fn append(
             terms: terms.to_vec(),
             configs,
             commit: 0,
+            probe: 0,
+            matched: 0,
         },
     }
 }
@@ -1173,4 +1175,182 @@ fn a_follower_past_compaction_catches_up_from_a_snapshot() {
     assert_eq!(state(&sim, away), (last, last, term));
     let peers = sim.nodes[&l].raft.as_ref().unwrap().peers();
     assert!(peers.iter().all(|p| !p.needs_snapshot));
+}
+
+fn matched(sim: &Sim, leader: NodeId, id: NodeId) -> Index {
+    sim.nodes[&leader]
+        .raft
+        .as_ref()
+        .expect("leader up")
+        .peers()
+        .into_iter()
+        .find(|p| p.id == id)
+        .expect("peer")
+        .matched
+}
+
+fn last_of(sim: &Sim, id: NodeId) -> Index {
+    sim.nodes[&id].raft.as_ref().expect("up").last_index()
+}
+
+fn drop_links(sim: &mut Sim, id: NodeId) {
+    sim.net.retain(|p| p.env.from != id && p.env.to != id);
+}
+
+/// Settle a leader and give one other member a full copy of its log.
+fn caught_up_member(seed: u64) -> (Sim, NodeId, NodeId) {
+    let mut sim = Sim::new(seed, &[1, 2, 3]);
+    sim.drop_per_mille = 0;
+    sim.max_delay = 1;
+    sim.proposing = false;
+    while sim.leader().is_none() {
+        sim.step();
+    }
+    let leader = sim.leader().unwrap();
+    let other = (1..=3).find(|id| *id != leader).unwrap();
+    sim.proposing = true;
+    for _ in 0..100 {
+        sim.step();
+    }
+    sim.proposing = false;
+    for _ in 0..50 {
+        sim.step();
+    }
+    assert_eq!(sim.leader(), Some(leader));
+    assert!(last_of(&sim, leader) > 10);
+    assert_eq!(last_of(&sim, other), last_of(&sim, leader));
+    assert_eq!(matched(&sim, leader, other), last_of(&sim, leader));
+    (sim, leader, other)
+}
+
+/// Appends addressed to `id` sitting in the network.
+fn appends_to(sim: &Sim, id: NodeId) -> usize {
+    sim.net
+        .iter()
+        .filter(|p| p.env.to == id && matches!(p.env.msg, Msg::Append { .. }))
+        .count()
+}
+
+/// A member whose disk was emptied is the same id, with nothing in its log.
+/// The leader that had matched the old log sends it again, without an
+/// election. A reply from before that reset must not restore the match
+/// point, and the probes in flight stay bounded (#1184).
+#[test]
+fn a_member_that_rejoins_with_an_empty_log_catches_up() {
+    let (mut sim, leader, lost) = caught_up_member(5);
+    let term = sim.nodes[&leader].raft.as_ref().unwrap().term();
+    let old = last_of(&sim, leader);
+    sim.crash(lost);
+    {
+        let rep = sim.nodes.get_mut(&lost).unwrap();
+        rep.log.clear();
+        rep.durable = 0;
+        rep.saved = Persistent::default();
+        rep.commit_seen = 0;
+    }
+    drop_links(&mut sim, lost);
+    sim.restart(lost);
+    // The first 30 steps stand in for the entry a join records, which is
+    // what makes the leader send. The match point is 0 only until the new
+    // log is acked.
+    let mut saw_reset = false;
+    let mut max_appends = 0;
+    let mut armed = false;
+    for step in 0..500 {
+        sim.proposing = step < 30;
+        sim.step();
+        max_appends = max_appends.max(appends_to(&sim, lost));
+        let has = last_of(&sim, lost);
+        let saw = matched(&sim, leader, lost);
+        let same = sim.leader() == Some(leader)
+            && sim.nodes[&leader].raft.as_ref().unwrap().term() == term;
+        if saw == 0 && !saw_reset && same {
+            saw_reset = true;
+            // A success from the old log, still in flight or replayed.
+            let stale = {
+                let raft = sim.nodes.get_mut(&leader).unwrap().raft.as_mut().unwrap();
+                raft.step(Envelope {
+                    from: lost,
+                    to: leader,
+                    term,
+                    msg: Msg::AppendReply {
+                        ok: true,
+                        index: old,
+                        hint: 0,
+                        probe: 0,
+                        matched: 0,
+                    },
+                })
+                .expect("stale reply")
+            };
+            sim.drive(leader, stale, &[], 0);
+            assert_eq!(
+                matched(&sim, leader, lost),
+                0,
+                "a reply from before the reset restored the match point"
+            );
+        }
+        let saw = matched(&sim, leader, lost);
+        if saw <= has {
+            armed = true;
+        }
+        if armed {
+            assert!(
+                saw <= has,
+                "leader matched {saw} but the member holds {has}"
+            );
+        }
+        if has == last_of(&sim, leader) && saw == has && sim.leader() == Some(leader) {
+            break;
+        }
+    }
+    assert!(last_of(&sim, leader) > old, "the leader wrote nothing new");
+    assert!(saw_reset, "the match point was never dropped");
+    assert!(
+        max_appends <= 32,
+        "{max_appends} appends in flight to the rejoined member"
+    );
+    assert_eq!(sim.leader(), Some(leader), "the leader changed");
+    assert_eq!(sim.nodes[&leader].raft.as_ref().unwrap().term(), term);
+    assert_eq!(last_of(&sim, lost), last_of(&sim, leader));
+    assert_eq!(matched(&sim, leader, lost), last_of(&sim, leader));
+}
+
+/// A member restored from an older copy of its disk, with no new entry on
+/// the leader, is probed from the next heartbeat it answers and catches up
+/// from the same leader (#1184).
+#[test]
+fn a_member_restored_from_a_shorter_log_catches_up() {
+    let (mut sim, leader, lost) = caught_up_member(9);
+    let term = sim.nodes[&leader].raft.as_ref().unwrap().term();
+    let full = last_of(&sim, leader);
+    sim.crash(lost);
+    {
+        let rep = sim.nodes.get_mut(&lost).unwrap();
+        let keep = (rep.log.len() / 2).max(1);
+        rep.log.truncate(keep);
+        rep.durable = keep as u64;
+        rep.commit_seen = rep.commit_seen.min(keep as u64);
+    }
+    drop_links(&mut sim, lost);
+    sim.restart(lost);
+    assert!(last_of(&sim, lost) < full);
+    sim.proposing = false;
+    let mut max_appends = 0;
+    for _ in 0..400 {
+        sim.step();
+        max_appends = max_appends.max(appends_to(&sim, lost));
+        if last_of(&sim, lost) == full && matched(&sim, leader, lost) == full {
+            break;
+        }
+    }
+    assert_eq!(last_of(&sim, leader), full, "the leader wrote a new entry");
+    assert_eq!(sim.leader(), Some(leader));
+    assert_eq!(sim.nodes[&leader].raft.as_ref().unwrap().term(), term);
+    assert_eq!(last_of(&sim, lost), full);
+    assert_eq!(matched(&sim, leader, lost), full);
+    assert!(
+        max_appends <= 32,
+        "{max_appends} appends in flight to the restored member"
+    );
 }
