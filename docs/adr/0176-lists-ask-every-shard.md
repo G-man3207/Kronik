@@ -1,7 +1,8 @@
 # 0176. The API's lists ask every shard
 
-- **Status:** Accepted (decided under the maintainers' delegation of the
-  cluster track, 2026-12-02)
+- **Status:** Accepted (decided under the [maintainers' delegation of the
+  cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
+  2026-12-02)
 - **Date:** 2026-12-02
 
 ## Context

@@ -1,8 +1,7 @@
 # 0178. Secrets in a cluster of several shards
 
-- **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling,
-  chiefly on the new field of `SecretVersion` (point 1) and on values asked
-  of shard 0's leader over the cluster port (point 4).
+- **Status:** Accepted (2026-12-05). The maintainers accepted every numbered
+  point as shipped (#1096).
 - **Date:** 2026-12-02
 
 ## Context

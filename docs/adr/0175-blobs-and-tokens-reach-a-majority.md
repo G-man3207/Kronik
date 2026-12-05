@@ -1,7 +1,8 @@
 # 0175. Blobs and API tokens reach a majority before their entries commit
 
-- **Status:** Accepted (decided under the maintainers' delegation of the
-  cluster track, 2026-12-02)
+- **Status:** Accepted (decided under the [maintainers' delegation of the
+  cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
+  2026-12-02)
 - **Date:** 2026-12-02
 
 ## Context
@@ -78,9 +79,9 @@ that record would always copy it without the change.
 - **Fetch blobs after a failover, on demand.** The old leader may be the
   member that failed (ADR 0170).
 - **Token changes as log records.** The log would carry the tokens'
-  verifiers, and it is shipped to buckets and exported to audit sinks: a
-  change of what the log may hold, for a maintainer to decide. The fetch
-  keeps the store where it is.
+  verifiers, and it is shipped to buckets and exported to audit sinks. That
+  changes what the log may hold, which this ADR left to a maintainer: not
+  wanted (2026-12-05, #1096). The fetch keeps the store where it is.
 - **Copy the token store when its audit record is written.** The change
   follows the record, so the copy would lack it.
 - **Stamp the store's revision on heartbeats and sync in the background.**

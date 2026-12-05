@@ -1,8 +1,7 @@
 # 0180. Connections and foreign calls in a cluster of several shards
 
-- **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling,
-  chiefly on the cause `restart` for a lost gateway (point 6) and on foreign
-  actors that stay on shard 0's member (point 8).
+- **Status:** Accepted (2026-12-05). The maintainers accepted every numbered
+  point as shipped (#1096).
 - **Date:** 2026-12-02
 
 ## Context

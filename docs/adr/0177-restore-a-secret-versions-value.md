@@ -1,8 +1,7 @@
 # 0177. Restoring the value of a recorded built-in secret version
 
-- **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling on
-  its answers to the questions of #980, chiefly that attempts are recorded
-  but neither counted nor throttled (point 3).
+- **Status:** Accepted (2026-12-05). The maintainers accepted every numbered
+  point as shipped (#1096) and asked for the amendment of point 7 (#1161).
 - **Date:** 2026-12-02, amended 2026-12-03 (the test on a cluster) and
   2026-12-05 (external versions, #1161)
 
@@ -106,7 +105,8 @@ not a substitute, so a repair keeps the rule behind `SECRET_VERSION_GONE`.
   `failed_version` name the next one.
 - An admin token can test candidates against a version the node lacks, each
   test leaving a `secret.restore.failed` event. Revisit with a limit if that
-  proves too weak.
+  proves too weak; until then a limit is not wanted (2026-12-05, #1096), for
+  the reasons of point 3.
 - Verified by the unit test of `kronik-privacy`
   (`a_restore_fills_only_a_missing_row_and_keeps_deletions`), the scheduler
   tests `a_restore_puts_back_a_lost_version_and_the_inventory_completes` and

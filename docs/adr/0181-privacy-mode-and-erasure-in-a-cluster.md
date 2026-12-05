@@ -1,8 +1,7 @@
 # 0181. Privacy mode and erasure in a cluster of several shards
 
-- **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling,
-  chiefly on keys being granted by shard 0's leader (point 2) and on a member
-  deleting its own state before it writes an erasure (point 6).
+- **Status:** Accepted (2026-12-05). The maintainers accepted every numbered
+  point as shipped (#1096).
 - **Date:** 2026-12-02
 
 ## Context
