@@ -1,7 +1,8 @@
 # 0171. Shards: a node per led shard, outboxes and an epoch barrier
 
-- **Status:** Accepted (decided under the maintainers' delegation of the
-  cluster track, 2026-11-30)
+- **Status:** Accepted (decided under the [maintainers' delegation of the
+  cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
+  2026-11-30)
 - **Date:** 2026-11-30, amended 2026-12-04 (what is still refused; snapshot
   install)
 

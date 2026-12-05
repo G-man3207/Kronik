@@ -1,7 +1,8 @@
 # 0169. A leader runs the whole node; a lost leadership is a restart
 
-- **Status:** Accepted (decided under the maintainers' delegation of the
-  cluster track, 2026-11-30)
+- **Status:** Accepted (decided under the [maintainers' delegation of the
+  cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
+  2026-11-30)
 - **Date:** 2026-11-30, amended 2026-12-04 (shard 0's group is the metadata
   group; shards above 0 exist)
 

@@ -1,7 +1,8 @@
 # 0175. Blobs and API tokens reach a majority before their entries commit
 
-- **Status:** Accepted (decided under the maintainers' delegation of the
-  cluster track, 2026-12-02)
+- **Status:** Accepted (decided under the [maintainers' delegation of the
+  cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
+  2026-12-02)
 - **Date:** 2026-12-02
 
 ## Context

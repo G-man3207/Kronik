@@ -1,7 +1,8 @@
 # 0174. A follower fetches beside its group, while its leader is heard from
 
-- **Status:** Accepted (decided under the maintainers' delegation of the
-  cluster track, 2026-12-01)
+- **Status:** Accepted (decided under the [maintainers' delegation of the
+  cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
+  2026-12-01)
 - **Date:** 2026-12-01
 
 ## Context
