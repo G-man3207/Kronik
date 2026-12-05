@@ -122,6 +122,30 @@ fn serve_takes_its_settings_from_the_file_and_flags_override_them() {
     assert!(TcpStream::connect(format!("127.0.0.1:{file_port}")).is_err());
 }
 
+/// `0.0.0.0` serves IPv4 only; `[::]` serves both families, which is what
+/// the operations guide tells a host with an `AAAA` record to listen on
+/// (#1193).
+#[test]
+fn a_gateway_on_the_ipv6_wildcard_answers_ipv4_and_ipv6_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let port = free_port();
+    let _serve = Serve::start(&[
+        "--data-dir",
+        dir.path().join("data").to_str().unwrap(),
+        "--api-socket",
+        socket.to_str().unwrap(),
+        "--http-listen",
+        &format!("[::]:{port}"),
+        "--admin-listen",
+        "127.0.0.1:0",
+    ]);
+    for http in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+        let answer = gateway_answer(&socket, &http);
+        assert!(answer.contains("ROUTE_NOT_FOUND"), "{http}: {answer}");
+    }
+}
+
 #[test]
 fn a_bad_configuration_stops_serve_with_the_file_and_line() {
     let dir = tempfile::tempdir().unwrap();

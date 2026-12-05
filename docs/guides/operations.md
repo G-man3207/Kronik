@@ -331,7 +331,7 @@ release still parses; unknown keys are errors.
 |---|---|---|---|
 | `data_dir` | `"/var/lib/kronik"` | The data directory: the log, the materialized state, actor databases, code, keys and the ACME cache | `--data-dir`, `KRONIK_DATA_DIR` |
 | `api_socket` | `"/run/kronik/api.sock"` | The Unix socket of the JSON API, for the CLI and `kronik mcp` | `--api-socket`, `KRONIK_API_SOCKET` |
-| `http_listen` | `"0.0.0.0:443"` with TLS, `"127.0.0.1:8080"` without | The gateway's address | `--http-listen`, `KRONIK_HTTP_LISTEN` |
+| `http_listen` | `"0.0.0.0:443"` with TLS, `"127.0.0.1:8080"` without | The gateway's address. Both defaults accept IPv4 only; `"[::]:443"` accepts IPv6 and IPv4 (see [TLS](#tls)) | `--http-listen`, `KRONIK_HTTP_LISTEN` |
 | `admin_listen` | `"127.0.0.1:9464"` | With TLS: embedded `/ui/`, same-origin public `/v1`, `/metrics` and `/healthz`, using the gateway certificate. Plain loopback HTTP serves only metrics/health. A bind failure is fatal when OIDC is configured; otherwise the daemon warns and runs without this listener | `--admin-listen`, `KRONIK_ADMIN_LISTEN` |
 | `api_listen` | none (off) | The JSON API and MCP over TCP, where every request needs a bearer token (`kronik token`). Without TLS only a loopback address is accepted, so tokens never cross a network in the clear; with TLS the API uses the gateway's certificate. A remote CLI (CI, the [GitHub Action](https://github.com/G-man3207/Kronik/wiki/GitHub-Action)) reaches it with `--url https://<name>:<port>` or `KRONIK_URL`, and `KRONIK_TOKEN` | `--api-listen`, `KRONIK_API_LISTEN` |
 
@@ -1081,11 +1081,17 @@ another tool (certbot, say) is picked up without a restart.
 TLS-ALPN-01 challenge on the gateway's own port (no port 80 needed; see
 [ADR 0009](../adr/0009-acme-instant-acme.md)). A real domain needs:
 
-- a DNS `A` (and `AAAA`, if the host has IPv6) record for every name in
-  `domains`, pointing at this host;
-- the gateway listening on port 443 (`http_listen = "0.0.0.0:443"`) and
-  reachable from the internet: open the firewall and the provider's
-  security group;
+- a DNS `A` record for every name in `domains`, pointing at this host, and
+  an `AAAA` record only if the gateway listens on IPv6 (next item);
+- the gateway listening on port 443 and reachable from the internet: open
+  the firewall and the provider's security group. The default,
+  `http_listen = "0.0.0.0:443"`, which `serve --init --domain` also writes,
+  accepts IPv4 only: a connection to the `AAAA` address is refused, and
+  clients try that address first. On a host with IPv6, listen on
+  `"[::]:443"` (`serve --init --http-listen '[::]:443'` writes it). On Linux
+  that one socket accepts IPv6 and IPv4, unless `net.ipv6.bindv6only` is 1;
+  IPv4 clients then arrive IPv4-mapped (`::ffff:192.0.2.7`), and
+  `trusted_proxies` and `max_per_client` treat them as their IPv4 address;
 - `acme_email`, and a correct clock (`kronik doctor` checks NTP).
 
 Try it first against Let's Encrypt's staging directory, whose rate limits
@@ -1126,8 +1132,8 @@ path prefix `/__preview/<id>` on the main name.
 The operator provides:
 
 - a DNS zone they can write to through an API, with a wildcard record
-  `*.preview.example.com` (`A`, and `AAAA` with IPv6) pointing at this
-  host;
+  `*.preview.example.com` (`A`, and `AAAA` when the gateway listens on
+  `[::]`, as in [TLS](#tls)) pointing at this host;
 - the hook, executable by the daemon's user, with its API credentials
   wherever it reads them (not in `kronik.toml`);
 - `[tls] mode = "acme"` with the main certificate's `domains` as above.

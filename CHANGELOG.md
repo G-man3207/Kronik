@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The operations guide no longer tells a host to publish an `AAAA` record
+  for a gateway that only listens on IPv4 (#1193).** The default
+  `http_listen`, `0.0.0.0:443` with TLS, and what `serve --init` writes
+  accept IPv4 only, so every connection to the `AAAA` address was refused.
+  The TLS section and the `[server]` table now say so, and that
+  `http_listen = "[::]:443"` serves IPv6 and IPv4 on one socket; the
+  preview section's wildcard `AAAA` advice points there. A test starts a
+  daemon on `[::]` and gets an answer on `127.0.0.1` and on `::1`. The
+  defaults are unchanged.
 - **An admin UI approve, promote or resend submitted from the keyboard no
   longer drops focus to the document (#1182).** The button is disabled
   while its request runs, and a disabled button loses focus; nothing gave it
