@@ -153,7 +153,13 @@ fn a_keystore_change_is_shipped_pruned_and_restored() {
     assert!(snap.created_wall_ms >= wall);
     let mut ship = ShipState::load(src.path()).unwrap();
     runtime
-        .block_on(ship_once(&remote, src.path(), "main", &mut ship))
+        .block_on(ship_once(
+            &environment,
+            &remote,
+            src.path(),
+            "main",
+            &mut ship,
+        ))
         .unwrap();
     drop(node);
     drop(runtime);
@@ -442,7 +448,7 @@ fn a_restore_in_two_phases_never_reloads_the_source_and_keeps_the_directory_lock
         .unwrap();
     let mut ship = ShipState::load(src.path()).unwrap();
     runtime
-        .block_on(ship_once(&remote, src.path(), "main", &mut ship))
+        .block_on(ship_once(&env, &remote, src.path(), "main", &mut ship))
         .unwrap();
     runtime
         .block_on(ship_keystore(

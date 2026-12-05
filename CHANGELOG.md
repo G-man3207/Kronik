@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A shipping round no longer reads the retained log when nothing new is
+  waiting (#1188).** Every round read every segment into memory before it
+  consulted `ship.json`, so the cost of an idle round was the whole
+  history, on a runtime worker, and a segment retention deleted between
+  the listing and that read failed the round. A round now reads a closed
+  segment only when `ship.json` does not list it or a reseal mark names
+  it, and the active segment only when its length has changed. The read,
+  the record scan and compression run on the blocking pool. A segment that
+  is gone by the time it would be read is skipped, and the round continues.
 - **`kronik cluster leave` fails at once when the member's daemon has not
   answered (#1183).** The command retried every transport error for three
   minutes in silence, including a daemon that was never there, and then

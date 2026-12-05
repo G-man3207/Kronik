@@ -345,7 +345,8 @@ pub fn ship_now(data: &Path, url: &str) {
     rt.block_on(async {
         let remote = kronik_ship::Remote::open(url, None).unwrap();
         let mut state = kronik_ship::ShipState::load(data).unwrap();
-        kronik_ship::ship_once(&remote, data, "main", &mut state)
+        let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        kronik_ship::ship_once(&env, &remote, data, "main", &mut state)
             .await
             .unwrap();
     });

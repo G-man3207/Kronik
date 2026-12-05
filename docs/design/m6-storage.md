@@ -177,7 +177,14 @@ before anything moves into place.
 - **The shipper** (a task of `kronik serve`, real environment only): every
   10 s it uploads closed segments, snapshots (files first, manifest last)
   and components not uploaded yet, and records what is uploaded in
-  `ship.json` next to the data. The active segment is uploaded again
+  `ship.json` next to the data. It reads a closed segment only when
+  `ship.json` does not list it, or a reseal mark names it, and the active
+  segment only when its length differs from the size last uploaded
+  ([ADR 0122](../adr/0122-shipping-and-restoring-blobs.md) §3). The read,
+  the record scan and the zstd compression run on the blocking pool, so a
+  round does not hold a runtime worker across the retained log. A segment
+  that retention deletes after the listing does not fail the round. The active
+  segment is uploaded again
   whenever it grew since the last round (the object is replaced; a torn
   tail at its end is cut off on open like a local one), so an idle node's
   last records leave within one round without rolling the log: data loss

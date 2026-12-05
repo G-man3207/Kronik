@@ -101,7 +101,7 @@ pub fn ship_into(bucket: &Path) -> Vec<u8> {
     let remote = Remote::open(&format!("file://{}", bucket.display()), None).unwrap();
     let mut state = ShipState::load(source.path()).unwrap();
     runtime
-        .block_on(ship_once(&remote, source.path(), "main", &mut state))
+        .block_on(ship_once(&env, &remote, source.path(), "main", &mut state))
         .unwrap();
     runtime
         .block_on(ship_keystore(

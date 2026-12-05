@@ -696,6 +696,82 @@ impl BlobRound<'_> {
     }
 }
 
+/// A segment the round will upload: its length, whether a reseal mark named
+/// these bytes, the blob ids its records reference, and the zstd image.
+struct PreparedSegment {
+    size: u64,
+    dirty: bool,
+    ids: Vec<kronik_blob::BlobId>,
+    compressed: Vec<u8>,
+}
+
+/// What reading one listed segment found.
+enum SegmentToUpload {
+    /// The file was removed after the round listed the directory.
+    Missing,
+    /// Already shipped, or the active segment has not grown.
+    Current,
+    Upload(PreparedSegment),
+}
+
+/// Reads `path` off a runtime worker. A missing file is
+/// [`SegmentToUpload::Missing`]: retention can delete a listed segment
+/// before this read, and that does not fail the round (#1188). Decoding
+/// and compression happen here, only for a segment the round will upload.
+fn read_segment_for_upload(
+    path: &Path,
+    data: &Path,
+    branch: &str,
+    start: Lsn,
+    closed: bool,
+    already: bool,
+    active: Option<(Lsn, u64)>,
+) -> Result<SegmentToUpload, ShipError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SegmentToUpload::Missing);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let size = bytes.len() as u64;
+    if !closed && active == Some((start, size)) {
+        return Ok(SegmentToUpload::Current);
+    }
+    let dirty = closed && kronik_sched::reupload_ready(data, start, &bytes);
+    if closed && already && !dirty {
+        return Ok(SegmentToUpload::Current);
+    }
+    let mut refs = BTreeMap::new();
+    blobs::segment_refs(&bytes, branch, start, &mut refs)?;
+    let ids = refs
+        .keys()
+        .filter_map(|hash| kronik_blob::BlobId::parse(hash).ok())
+        .collect();
+    Ok(SegmentToUpload::Upload(PreparedSegment {
+        size,
+        dirty,
+        ids,
+        compressed: compress(&bytes)?,
+    }))
+}
+
+/// Runs `work` on `env`'s blocking pool. The shipper's segment reads, record
+/// scans and zstd compression go through here, so none of them occupies a
+/// runtime worker (#1188).
+async fn blocking_ship<T: Send + 'static>(
+    env: &Env,
+    name: &'static str,
+    work: impl FnOnce() -> Result<T, ShipError> + Send + 'static,
+) -> Result<T, ShipError> {
+    match env.blocking(name, work).await {
+        Some(result) => result,
+        None => Err(ShipError::Io(std::io::Error::other(
+            "shipping work was dropped",
+        ))),
+    }
+}
+
 /// Uploads what is missing remotely: the blobs that what follows references
 /// (ADR 0122), closed segments (once), the active segment when it grew (so
 /// an idle node's last records leave within one round), snapshots (files,
@@ -704,25 +780,32 @@ impl BlobRound<'_> {
 /// active segment that retention removed before a round uploaded it as a
 /// closed one (it does so only once the hold of [`ship_loop`] has given way),
 /// and last the remote blobs gone locally.
+///
+/// A closed segment `state` already lists is not opened unless a reseal mark
+/// names it, and the active segment is not opened when its length is the one
+/// `state` recorded. The reads, the record scan and compression run on
+/// `env`'s blocking pool (ADR 0122 §3).
 pub async fn ship_once(
+    env: &Env,
     remote: &Remote,
     data: &Path,
     branch: &str,
     state: &mut ShipState,
 ) -> Result<ShipReport, ShipError> {
-    ship_once_with_fault(remote, data, branch, state, &|_| Ok(())).await
+    ship_once_with_fault(env, remote, data, branch, state, &|_| Ok(())).await
 }
 
 /// [`ship_once`], stopping with `fault`'s error where it names a step:
 /// `reupload` after each resealed blob's upload, `blob` after each blob
 /// upload, `blob-deleted` after a blob's object is deleted and before its
-/// record goes, `segment` after each segment upload,
-/// `snapshot` after each snapshot upload, `snapshot-manifest-delete`
-/// after a pruned snapshot's manifest delete, `snapshot-delete` and
-/// `segment-delete` after each remote deletion, `blob-delete` before the
-/// remote blobs gone locally are deleted. Tests stop a round anywhere with
-/// it (M26 §8).
+/// record goes, `segment-read` before a segment file is read, `segment`
+/// after each segment upload, `snapshot` after each snapshot upload,
+/// `snapshot-manifest-delete` after a pruned snapshot's manifest delete,
+/// `snapshot-delete` and `segment-delete` after each remote deletion,
+/// `blob-delete` before the remote blobs gone locally are deleted. Tests
+/// stop a round anywhere with it (M26 §8).
 pub async fn ship_once_with_fault(
+    env: &Env,
     remote: &Remote,
     data: &Path,
     branch: &str,
@@ -767,33 +850,55 @@ pub async fn ship_once_with_fault(
     for (i, &start) in starts.iter().enumerate() {
         let closed = i + 1 < starts.len();
         let path = log_dir.join(kronik_log::segment_name(start));
-        let bytes = std::fs::read(&path)?;
-        let dirty = closed && kronik_sched::reupload_ready(data, start, &bytes);
-        if closed {
-            if state.segments.contains(&start) && !dirty {
-                continue;
-            }
-        } else {
-            let size = bytes.len() as u64;
-            if state.active == Some((start, size)) {
-                continue;
+        // ADR 0122 §3: decide from ship.json and the reseal mark before
+        // opening a segment. A closed segment already uploaded, with no
+        // mark, is not read. The active one is read only when its length
+        // changed. One stat of the active file is enough to know that.
+        let already = state.segments.contains(&start);
+        if closed && already && !kronik_sched::reupload_marked(data, start) {
+            continue;
+        }
+        if !closed {
+            match std::fs::metadata(&path) {
+                Ok(meta) if state.active == Some((start, meta.len())) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::warn!(
+                        start,
+                        "a segment listed for this round is gone before it was read; the round continues"
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
             }
         }
-        let size = bytes.len() as u64;
+        fault("segment-read")?;
+        let active = state.active;
+        let read = blocking_ship(env, "ship-segment", {
+            let path = path.clone();
+            let data = data.to_path_buf();
+            let branch = branch.to_owned();
+            move || read_segment_for_upload(&path, &data, &branch, start, closed, already, active)
+        })
+        .await?;
+        let prepared = match read {
+            SegmentToUpload::Missing => {
+                tracing::warn!(
+                    start,
+                    "a segment listed for this round is gone before it was read; the round continues"
+                );
+                continue;
+            }
+            SegmentToUpload::Current => continue,
+            SegmentToUpload::Upload(prepared) => prepared,
+        };
         // The blobs its records reference go first (ADR 0122 §3, step 1).
-        let mut refs = BTreeMap::new();
-        blobs::segment_refs(&bytes, branch, start, &mut refs)?;
-        let ids: Vec<kronik_blob::BlobId> = refs
-            .keys()
-            .filter_map(|h| kronik_blob::BlobId::parse(h).ok())
-            .collect();
-        round.ship(remote, ids, &mut report, fault).await?;
-        let z = compress(&bytes)?;
-        report.bytes += z.len() as u64;
+        round.ship(remote, prepared.ids, &mut report, fault).await?;
+        report.bytes += prepared.compressed.len() as u64;
         report.objects += 1;
-        remote.put(&seg_rel(start), z).await?;
+        remote.put(&seg_rel(start), prepared.compressed).await?;
         fault("segment")?;
-        if dirty {
+        if prepared.dirty {
             kronik_sched::clear_reupload(data, start)?;
         }
         if closed {
@@ -802,7 +907,7 @@ pub async fn ship_once_with_fault(
                 state.active = None;
             }
         } else {
-            state.active = Some((start, size));
+            state.active = Some((start, prepared.size));
         }
         state.save(data)?;
     }
@@ -844,8 +949,14 @@ pub async fn ship_once_with_fault(
             .await?;
         let base = format!("{branch}/snapshots/{:020}", m.lsn);
         for (f, path) in m.files.iter().zip(&paths) {
-            let bytes = std::fs::read(path)?;
-            let z = compress(&bytes)?;
+            let z = blocking_ship(env, "ship-compress", {
+                let path = path.clone();
+                move || {
+                    let bytes = std::fs::read(&path)?;
+                    compress(&bytes)
+                }
+            })
+            .await?;
             report.bytes += z.len() as u64;
             report.objects += 1;
             remote.put(&format!("{base}/{}.zst", f.path), z).await?;
@@ -887,7 +998,12 @@ pub async fn ship_once_with_fault(
             if !name.ends_with(".wasm") || state.code.contains(&name) {
                 continue;
             }
-            let z = compress(&std::fs::read(e.path())?)?;
+            let path = e.path();
+            let z = blocking_ship(env, "ship-compress", move || {
+                let bytes = std::fs::read(&path)?;
+                compress(&bytes)
+            })
+            .await?;
             report.bytes += z.len() as u64;
             report.objects += 1;
             remote.put(&format!("code/{name}.zst"), z).await?;
@@ -1058,7 +1174,7 @@ pub async fn ship_loop(
         };
         let mut reload = false;
         let round_ms = env.clock.wall_ms();
-        match ship_once(&remote, &data, &branch, &mut state).await {
+        match ship_once(&env, &remote, &data, &branch, &mut state).await {
             Ok(r) if r.objects + r.deleted > 0 => {
                 tracing::info!(
                     objects = r.objects,

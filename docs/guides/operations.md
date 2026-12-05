@@ -2289,7 +2289,12 @@ does.
   within one round), each snapshot (its files, then its manifest), and the
   code. Everything but manifests is compressed with zstd. Segments and
   snapshots that retention deletes locally are deleted from the bucket
-  too. `<data_dir>/ship.json` records what is already up.
+  too. `<data_dir>/ship.json` records what is already up. A round does not
+  open a closed segment that file already lists, unless a privacy reseal
+  marked the segment to be uploaded again, and it opens the active segment
+  only when the file has grown. A segment that is gone by the time the
+  round reads it (retention removed it after the listing) is skipped; the
+  round still uploads the rest.
 - **What is never uploaded:** the plaintext master key or its bootstrap
   credentials. File/env keys need a separate backup; KMS sources ship
   their ciphertext envelope with the encrypted keystore backup (see

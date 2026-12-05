@@ -112,8 +112,9 @@ impl Proc {
 
     pub fn ship(&self, remote: &Remote, dir: &Path) -> kronik_ship::ShipReport {
         let mut st = ShipState::load(dir).unwrap();
+        let env = Env::real(self.rt.handle().clone());
         self.rt
-            .block_on(ship_once(remote, dir, "main", &mut st))
+            .block_on(ship_once(&env, remote, dir, "main", &mut st))
             .unwrap()
     }
 
