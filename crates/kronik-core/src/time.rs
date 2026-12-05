@@ -95,6 +95,27 @@ mod tests {
         assert_eq!(lc.next(&c, 0), 2_001);
     }
 
+    /// ADR 0006's formula, which the maintainers ratified on 2026-12-05 in
+    /// place of the brief's (#1097): the high-water mark gains 1 ms only when
+    /// a process starts or becomes a shard's leader, not on every turn. Turns
+    /// may share a millisecond, so `now-ms` does not run ahead of the wall
+    /// clock under load. Under the brief's formula the last of these 1 000
+    /// turns would run 999 ms ahead of it.
+    #[test]
+    fn only_a_restart_adds_a_millisecond() {
+        let c = Fixed(AtomicU64::new(1_000));
+        let lc = LogicalClock::new(0);
+        for turn in 0..1_000 {
+            assert_eq!(
+                lc.next(&c, 0),
+                1_000,
+                "turn {turn} ran ahead of the wall clock"
+            );
+        }
+        // A process that starts on a log whose largest time is 1 000.
+        assert_eq!(LogicalClock::new(1_000).next(&c, 0), 1_001);
+    }
+
     /// Overlapping assignments must observe one maximum. `fetch_max` returns
     /// the previous mark, so each caller still receives max(wall, mark, parent)
     /// and a later read never sits below a time already handed out.
