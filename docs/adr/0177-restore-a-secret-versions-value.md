@@ -1,8 +1,7 @@
 # 0177. Restoring the value of a recorded built-in secret version
 
-- **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling on
-  its answers to the questions of #980, chiefly that attempts are recorded
-  but neither counted nor throttled (point 3).
+- **Status:** Accepted (2026-12-05). The maintainers accepted every numbered
+  point as shipped (#1096) and asked for the amendment of point 7 (#1161).
 - **Date:** 2026-12-02, amended 2026-12-03 (the test on a cluster) and
   2026-12-05 (external versions, #1161)
 

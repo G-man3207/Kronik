@@ -1,8 +1,7 @@
 # 0179. A follower copies its leader's snapshots
 
-- **Status:** Proposed. It ships on `main` and awaits a maintainer's ruling,
-  chiefly on snapshots that followers fetch (point 2) and on `cluster init`
-  refusing several shards on a compacted log (point 8).
+- **Status:** Accepted (2026-12-05). The maintainers accepted every numbered
+  point as shipped (#1096).
 - **Date:** 2026-12-02
 
 ## Context
