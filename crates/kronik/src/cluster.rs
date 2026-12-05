@@ -2189,23 +2189,12 @@ async fn handle_join(
             Bytes::from_static(b"a cluster needs [keys] source = \"file\" in this version"),
         ));
     }
-    let members = member.members();
-    // A rejoin with the same address gets its id back.
-    let node = members
-        .values()
-        .find(|m| m.address == req.advertise && !m.removed)
-        .map(|m| m.node)
-        .unwrap_or_else(|| member.next_id());
-    let (cert, key) = issue(cluster_id, &read(dir, "ca.key")?, node)?;
-    member
-        .add(pb::ClusterMember {
-            node,
-            address: req.advertise.clone(),
-            gateway: req.gateway.clone(),
-            ..Default::default()
-        })
+    // The id is chosen where it is recorded, one join at a time (#1172).
+    let node = member
+        .add(req.advertise.clone(), req.gateway.clone())
         .await
-        .map_err(|e| anyhow!("adding member {node}: {e}"))?;
+        .map_err(|e| anyhow!("adding the member at {}: {e}", req.advertise))?;
+    let (cert, key) = issue(cluster_id, &read(dir, "ca.key")?, node)?;
     let master_key = match master {
         Some(path) => Some(
             std::fs::read_to_string(&path)
@@ -4423,5 +4412,103 @@ mod tests {
         std::fs::write(dir.join(kronik_log::segment_name(41)), b"").unwrap();
         let e = mark_shards(&config, 4).await.unwrap_err().to_string();
         assert!(e.contains("starts at lsn 41"), "{e}");
+    }
+
+    /// A network that reaches nobody: the member under test is alone.
+    struct Deaf;
+    impl Network for Deaf {
+        fn send(&self, _to: NodeId, _msg: WireMessage) {}
+        fn set_address(&self, _id: NodeId, _addr: String) {}
+    }
+
+    /// The first member of a new cluster of one shard, as `cluster init`
+    /// leaves `dir`, running alone: it leads shard 0.
+    async fn first_member(dir: &Path) -> (Arc<Member>, MemberFile) {
+        let file = MemberFile {
+            cluster_id: "c1a57e25".to_owned(),
+            node: 1,
+            listen: "127.0.0.1:7480".to_owned(),
+            advertise: "one.test:7480".to_owned(),
+            gateway: "one.test:80".to_owned(),
+            shards: 1,
+        };
+        let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
+        write_private(&dir.join("ca.pem"), ca.as_bytes()).unwrap();
+        write_private(&dir.join("ca.key"), ca_key.as_bytes()).unwrap();
+        write_private(&dir.join("cluster.key"), hex(&[7; 32]).as_bytes()).unwrap();
+        let state = kronik_cluster::raft::Persistent {
+            configs: vec![(0, kronik_cluster::raft::Membership::voters([1]))],
+            ..Default::default()
+        };
+        write_private(
+            &kronik_cluster::member::state_file(dir, 0),
+            &kronik_cluster::wire::encode_state(&state),
+        )
+        .unwrap();
+        write_book(dir, &[record_of(&file)], 1).unwrap();
+        let log = dir.join("log");
+        let config = MemberConfig {
+            id: 1,
+            dir: dir.to_owned(),
+            shards: 1,
+            tick: Duration::from_millis(10),
+            shard: Arc::new(move |_| kronik_cluster::member::ShardSetup {
+                log: kronik_log::LogConfig::new(log.clone(), "main".to_owned()),
+                committed: 0,
+                before_write: None,
+            }),
+        };
+        let env = Env::real(tokio::runtime::Handle::current());
+        let member = Member::start(&env, config, Arc::new(Deaf)).await.unwrap();
+        member.meta().wait_for(|s| s.ready).await;
+        (member, file)
+    }
+
+    /// `/join` from a node that advertises `advertise`: the leader's answer.
+    async fn ask(member: &Member, dir: &Path, file: &MemberFile, advertise: &str) -> JoinResponse {
+        let body = serde_json::to_vec(&JoinRequest {
+            token: make_token(dir, file, Duration::from_secs(60)).unwrap(),
+            advertise: advertise.to_owned(),
+            gateway: advertise.replace(":7480", ":80"),
+        })
+        .unwrap();
+        let (status, answer) =
+            handle_join(member, dir, &file.cluster_id, None, true, Bytes::from(body))
+                .await
+                .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
+        serde_json::from_slice(&answer).unwrap()
+    }
+
+    /// The member a joiner's certificate names.
+    fn named(answer: &JoinResponse) -> Option<NodeId> {
+        use rustls::pki_types::pem::PemObject as _;
+        let der = rustls::pki_types::CertificateDer::from_pem_slice(answer.cert.as_bytes());
+        transport::node_of(&der.unwrap())
+    }
+
+    /// #1172: two `/join` requests that overlap, from two addresses, get an
+    /// id each, and a certificate for it; the book gives each id to its
+    /// address, and a node that joins again from its address gets its id
+    /// back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn joins_that_overlap_get_an_id_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(dir.path()).await;
+        let join = |advertise| ask(&member, dir.path(), &file, advertise);
+        let (two, three) = tokio::join!(join("two.test:7480"), join("three.test:7480"));
+        assert_ne!(two.node, three.node, "two addresses joined as one member");
+        assert_eq!((two.node, three.node), (2, 3));
+        assert_eq!((named(&two), named(&three)), (Some(2), Some(3)));
+
+        let again = join("two.test:7480").await;
+        assert_eq!(again.node, 2, "a rejoin from the same address");
+        // The last join chose from a book that had read those before it.
+        let book = member.members();
+        let addresses: Vec<&str> = book.values().map(|m| m.address.as_str()).collect();
+        assert_eq!(
+            addresses,
+            ["one.test:7480", "two.test:7480", "three.test:7480"]
+        );
     }
 }
