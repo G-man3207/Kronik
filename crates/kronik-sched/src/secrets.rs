@@ -2813,12 +2813,14 @@ impl Node {
     }
 
     /// `secret restore` (ADR 0177): puts back the value of a recorded
-    /// built-in version that `keys/secrets.db` has no row for, as on a node
-    /// restored from a snapshot older than the version (#980). The value
-    /// must match the version hash the log records, so it is the value the
-    /// version had, never a substitute. Only a version without a row is
-    /// checked: a candidate cannot be tested against a value the node holds.
-    /// A dry run checks that the version qualifies, not the value.
+    /// version that `keys/secrets.db` lacks, as on a node restored from a
+    /// snapshot older than the version (#980, #1161): a built-in version's
+    /// row, or an external version's scrub-only copy (ADR 0142), which no
+    /// turn, read or answer uses. The value must match the version hash the
+    /// log records, so it is the value the version had, never a substitute.
+    /// Only a version without a row or a copy is checked: a candidate cannot
+    /// be tested against a value the node holds. A dry run checks that the
+    /// version qualifies, not the value.
     ///
     /// It writes no `SecretVersion`. It records the attempt as an audit event
     /// with the caller's token and reason: `secret.restore` once the value is
@@ -2867,32 +2869,39 @@ impl Node {
                         format!("The log records no version {version} of secret {name}"),
                     )
                 })?;
-            if row.backend != "file" {
-                return Err(ApiError::new(
-                    ErrorCode::SecretExternal,
-                    format!(
-                        "Version {version} of secret {name} came from the {} backend; \
-                         only a built-in version can be restored",
-                        row.backend
-                    ),
-                ));
-            }
-            let physical = row
-                .source_version
-                .parse::<u64>()
-                .ok()
-                .filter(|physical| physical.to_string() == row.source_version)
-                .ok_or_else(unavailable)?;
+            // An external version's value goes back as its scrub-only copy
+            // (`Some`), a built-in one's as its row at its source version.
+            let copy = scrub_copy_identity(&row);
+            let physical = || {
+                row.source_version
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|physical| physical.to_string() == row.source_version)
+                    .ok_or_else(unavailable)
+            };
+            // A row or a copy of the version that is there is not replaced,
+            // whether or not it opens.
             let file = runtime.file.clone();
-            let held_name = name.clone();
-            let held = node
-                .env
-                .blocking("secret-restore-held", move || {
-                    file.has_version(&held_name, physical)
-                })
-                .await
-                .ok_or_else(unavailable)?
-                .map_err(|_| unavailable())?;
+            let held = match copy.clone() {
+                Some(copy) => {
+                    node.env
+                        .blocking("secret-restore-held", move || {
+                            file.scrub_copy_identities()
+                                .map(|copies| copies.contains(&copy))
+                        })
+                        .await
+                }
+                None => {
+                    let (held_name, physical) = (name.clone(), physical()?);
+                    node.env
+                        .blocking("secret-restore-held", move || {
+                            file.has_version(&held_name, physical)
+                        })
+                        .await
+                }
+            }
+            .ok_or_else(unavailable)?
+            .map_err(|_| unavailable())?;
             if held {
                 return Err(ApiError::new(
                     ErrorCode::BadRequest,
@@ -2930,64 +2939,84 @@ impl Node {
                     ),
                 ));
             }
-            // A recorded deletion that covers the version: the value comes
-            // back deleted, a scrub needle, as the source store held it.
-            let through = rows
-                .iter()
-                .filter(|row| active(row) && row.deleted && row.backend == "file")
-                .filter_map(|row| row.source_version.parse::<u64>().ok())
-                .filter(|through| *through >= physical)
-                .max();
-            let file = runtime.file.clone();
-            let write_name = name.clone();
-            let written = value.clone();
-            let nonce = node.env.random_bytes::<24>();
-            let worker_env = node.env.clone();
-            let (token, wall) = (audit.token_id.clone(), audit.wall_time_ms);
-            node.env
-                .blocking("secret-file-restore", move || {
-                    let deletion = match through {
-                        Some(through) => Some(
-                            file.stored_deletion_floor(&write_name)?
-                                .filter(|floor| floor.through_version >= through)
-                                .unwrap_or(kronik_privacy::SecretDeletionFloor {
-                                    through_version: through,
-                                    applied_wall_ms: worker_env.clock.wall_ms(),
-                                }),
-                        ),
-                        None => None,
-                    };
-                    file.restore_at(
-                        &write_name,
-                        physical,
-                        &written,
-                        nonce,
-                        wall,
-                        &token,
-                        "kronik secret restore",
-                        deletion,
-                    )?;
-                    file.sync_parent_directory()
-                })
-                .await
-                .ok_or_else(unavailable)?
-                .map_err(|_| unavailable())?;
-            // A fetch that met the missing row left a negative entry; the
-            // row is back, as after `secret set`.
-            for scope in [Scope::row(&row), Scope::config(&name, &node.config_now())] {
-                if scope.backend == "file" {
-                    runtime.cache.clear_negative(&scope);
-                    runtime
-                        .cache
-                        .clear_negative_version(&scope, Some(&row.source_version));
+            if let Some(copy) = copy {
+                // The rebuild reads the copy before it would ask the backend,
+                // whose failures stay remembered: the backend still does not
+                // serve the version to an effect.
+                let file = runtime.file.clone();
+                let written = value.clone();
+                let nonce = node.env.random_bytes::<24>();
+                let wall = node.env.clock.wall_ms();
+                node.env
+                    .blocking("secret-scrub-copy-restore", move || {
+                        file.put_scrub_copy(&copy, &written, nonce, wall)?;
+                        file.sync_parent_directory()
+                    })
+                    .await
+                    .ok_or_else(unavailable)?
+                    .map_err(|_| unavailable())?;
+                lock(&runtime.copies).insert((name.clone(), version));
+            } else {
+                let physical = physical()?;
+                // A recorded deletion that covers the version: the value comes
+                // back deleted, a scrub needle, as the source store held it.
+                let through = rows
+                    .iter()
+                    .filter(|row| active(row) && row.deleted && row.backend == "file")
+                    .filter_map(|row| row.source_version.parse::<u64>().ok())
+                    .filter(|through| *through >= physical)
+                    .max();
+                let file = runtime.file.clone();
+                let write_name = name.clone();
+                let written = value.clone();
+                let nonce = node.env.random_bytes::<24>();
+                let worker_env = node.env.clone();
+                let (token, wall) = (audit.token_id.clone(), audit.wall_time_ms);
+                node.env
+                    .blocking("secret-file-restore", move || {
+                        let deletion = match through {
+                            Some(through) => Some(
+                                file.stored_deletion_floor(&write_name)?
+                                    .filter(|floor| floor.through_version >= through)
+                                    .unwrap_or(kronik_privacy::SecretDeletionFloor {
+                                        through_version: through,
+                                        applied_wall_ms: worker_env.clock.wall_ms(),
+                                    }),
+                            ),
+                            None => None,
+                        };
+                        file.restore_at(
+                            &write_name,
+                            physical,
+                            &written,
+                            nonce,
+                            wall,
+                            &token,
+                            "kronik secret restore",
+                            deletion,
+                        )?;
+                        file.sync_parent_directory()
+                    })
+                    .await
+                    .ok_or_else(unavailable)?
+                    .map_err(|_| unavailable())?;
+                // A fetch that met the missing row left a negative entry; the
+                // row is back, as after `secret set`.
+                for scope in [Scope::row(&row), Scope::config(&name, &node.config_now())] {
+                    if scope.backend == "file" {
+                        runtime.cache.clear_negative(&scope);
+                        runtime
+                            .cache
+                            .clear_negative_version(&scope, Some(&row.source_version));
+                    }
                 }
-            }
-            if let Some(newest) = rows
-                .iter()
-                .rev()
-                .find(|row| active(row) && row.backend == "file")
-            {
-                let _ = runtime.finish_restored_file_change(newest).await;
+                if let Some(newest) = rows
+                    .iter()
+                    .rev()
+                    .find(|row| active(row) && row.backend == "file")
+                {
+                    let _ = runtime.finish_restored_file_change(newest).await;
+                }
             }
             drop(guard);
             // The record follows the rebuild, so that its reason is kept

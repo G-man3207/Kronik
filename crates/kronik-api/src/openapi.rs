@@ -719,7 +719,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         method: "POST",
         path: "/v1/secrets/{name}/restore",
-        summary: "Put back the exact value of a recorded built-in version this node lacks (admin)",
+        summary: "Put back the exact value of a recorded version this node lacks (admin)",
         query: &[],
         request: Some(schema::<SecretRestoreRequest>),
         answer: Answer::Json(schema::<SecretRestoreResponse>),

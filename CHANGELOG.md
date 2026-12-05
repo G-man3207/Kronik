@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik secret restore` repairs a lost version of a linked secret too
+  (#1161, ADR 0177).** A node restored from a bucket whose newest snapshot
+  predates a version of a linked secret has no scrub-only copy of it (ADR
+  0142). When the backend no longer serves that version either, every read
+  that scrubs answered 503 `SECRET_UNAVAILABLE` for good, and `secret
+  restore` answered `SECRET_EXTERNAL`. It now takes such a version, as it
+  takes a built-in one: the value must match the version's keyed hash in
+  the log, the node must have no copy of the version, and the value is
+  written as the version's scrub-only copy, never as a value that a turn, a
+  read or an answer can use. The reads come back without a restart; each
+  attempt is an audit event, and a cluster's followers copy the store at the
+  `secret.restore` event, as for a built-in version.
 - **`/mcp` over TCP refuses a request that carries `Origin` (#1100, ADR
   0008).** With `--api-listen`, a request to `/mcp` with an `Origin` header
   is answered 403, whatever its value; one without it is served as before.

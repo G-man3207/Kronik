@@ -609,10 +609,11 @@ pub enum SecretCommand {
         #[command(flatten)]
         mutation: Mutation,
     },
-    /// Put back the exact value of a recorded built-in version that this
-    /// node lacks, from stdin as for `set` (admin). The value must match the
-    /// version hash in the log; a node restored from a snapshot older than
-    /// the version needs it. A dry run does not check the value.
+    /// Put back the exact value of a recorded version that this node lacks,
+    /// from stdin as for `set` (admin); a linked secret's version comes back
+    /// as its scrub-only copy. The value must match the version hash in the
+    /// log; a node restored from a snapshot older than the version needs it.
+    /// A dry run does not check the value.
     Restore {
         /// The secret's name.
         name: String,

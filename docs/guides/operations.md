@@ -2361,7 +2361,13 @@ checks the version, not the value
 ([ADR 0177](../adr/0177-restore-a-secret-versions-value.md)).
 Without the value nothing repairs the node, so after changing a secret on a
 node you may have to restore, check that `ship.json` lists a snapshot taken
-after the change. In a checkout,
+after the change. A version of a linked secret recorded after the newest
+shipped snapshot has no scrub-only copy on the restored node: the node
+fetches it from its backend, and `kronik secret restore` repairs it the same
+way when the backend no longer serves it (see [Secrets that an external
+backend no longer serves](#secrets-that-an-external-backend-no-longer-serves)).
+Recording such a version takes no snapshot, so its copy reaches the bucket
+with the next one. In a checkout,
 `demo/vps-restore.sh` does this with two data directories and one bucket
 (`scripts/s3.sh demo/vps-restore.sh` uses a local S3 server, moto's, in
 Docker).
@@ -3380,7 +3386,22 @@ secret refresh` and `kronik secret unlink` commit and then answer 503
 failed code=SECRET_UNAVAILABLE` with `failed_version` naming the first such
 version, as `NAME@vN on BACKEND: reason`. If the provider serves the version
 again, the reads come back without a restart, and the node keeps its copy
-then. No other repair is known.
+then. If you still have the version's value, give it back to the node, with
+an admin token, as for a built-in version:
+
+```sh
+printf %s "$VALUE" | kronik secret restore stripe-key --version 4 \
+  --reason "destroyed in the provider after the last snapshot"
+```
+
+The node checks the value against the version's keyed hash in the log and
+writes it as the version's scrub-only copy, so only the exact value is
+accepted, and only while the node has no copy of the version: a copy that is
+there but does not open is not replaced. The copy scrubs and does nothing
+else: an effect that needs the version still fails as the provider answers.
+The inventory is rebuilt, and the reads come back without a restart
+([ADR 0177](../adr/0177-restore-a-secret-versions-value.md), amendment of
+2026-12-05). Without the value, no other repair is known.
 
 A name with a `secret-reveal` grant needs its provider at a restart in any
 case: the inventory also lists the versions the provider holds for it, so its

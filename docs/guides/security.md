@@ -122,10 +122,11 @@ Secrets arrive with M2.
   `kronik secret list` shows names, versions and version hashes but never
   values; `kronik secret delete` marks every version deleted;
   `kronik secret restore` (admin) gives a node back the value of a recorded
-  version it lacks, read from stdin as well. It accepts only a value that
-  matches the version's keyed hash in the log, checks no value for a
-  version the node holds nor in a dry run, and records each attempt
-  (ADR 0177). Every operation needs a reason.
+  version it lacks, read from stdin as well; a linked secret's version
+  comes back as its scrub-only copy, never as a value for an effect. It
+  accepts only a value that matches the version's keyed hash in the log,
+  checks no value for a version the node holds nor in a dry run, and
+  records each attempt (ADR 0177). Every operation needs a reason.
 - **A secret that cannot be fetched.** A secret from an external backend
   that is not cached and cannot be fetched within `[secrets] fetch_timeout`,
   or that the backend refuses, fails the effect that asked for it with
@@ -194,8 +195,9 @@ recorded version without a copy (one an earlier release recorded, or one
 recorded after the newest snapshot of a restored node) that the provider no
 longer serves makes the views answer 503 `SECRET_UNAVAILABLE` instead of
 showing data they cannot scrub; the log and the state are intact and turns
-keep running. See [Secrets that an external backend no longer
-serves](operations.md#secrets-that-an-external-backend-no-longer-serves).
+keep running. `kronik secret restore` with the version's exact value writes
+its copy and repairs that (ADR 0177). See [Secrets that an external backend
+no longer serves](operations.md#secrets-that-an-external-backend-no-longer-serves).
 
 ### Master-key custody
 

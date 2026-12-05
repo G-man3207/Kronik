@@ -1207,6 +1207,8 @@ Change or rotate the value using the backend's own authorized tools, then run `k
 
 A foreign actor gets a linked name through the node's secret cache, and a fork uses the value the node holds for the fork point's link; neither answers with this code. Releases before 0.5.0 refused a linked name there with it.
 
+`kronik secret restore` puts back a lost version of a linked secret as its scrub-only copy and does not answer this code; in 0.6.5 it answered it for every version of a linked secret.
+
 ## SECRET_NOT_FOUND
 
 HTTP status 404, milestone M2. No such secret.
@@ -1254,7 +1256,7 @@ Check `kronik doctor`, the configured backend and access to the required retaine
 
 This is not `KEY_SOURCE_UNAVAILABLE`: that code concerns loading the master seed. Do not switch master-key sources or create a fallback key to work around missing secret coverage.
 
-After a restart, the node scrubs with the encrypted scrub-only copy it keeps of each version of a linked secret it recorded (ADR 0142), so a version that its provider no longer serves does not stop the reads. A recorded version without a copy (recorded by an earlier release, or after the newest snapshot of a restored node) that the provider no longer serves keeps every read that needs scrubbing at this code, until the provider serves the version again; reads then succeed without a restart. A name with a `secret-reveal` grant also needs its provider to list its versions after a restart. See Troubleshooting in the operations guide.
+After a restart, the node scrubs with the encrypted scrub-only copy it keeps of each version of a linked secret it recorded (ADR 0142), so a version that its provider no longer serves does not stop the reads. A recorded version without a copy (recorded by an earlier release, or after the newest snapshot of a restored node) that the provider no longer serves keeps every read that needs scrubbing at this code, until the provider serves the version again or the operator puts back its exact value as the copy: `printf %s "$VALUE" | kronik secret restore <name> --version <N> --reason '...'` (admin, ADR 0177), with the version that `failed_version` names. The copy only scrubs; an effect that needs the version still fails. Reads then succeed without a restart. A name with a `secret-reveal` grant also needs its provider to list its versions after a restart. See Troubleshooting in the operations guide.
 
 On a node restored from a bucket, a built-in secret version that was set after the newest shipped snapshot has no value there (the log says `on file: the retained file value cannot be read`): a built-in value reaches the bucket only inside a snapshot. A node that ships takes one after each `kronik secret set`, so only a loss of the source within about a shipping round of the change leads here. The same happens when `keys/secrets.db` lost a version's row. Repair it with the value: `printf %s "$VALUE" | kronik secret restore <name> --version <N> --reason '...'` (admin), with the version that `failed_version` names; the value must match the version's hash in the log (ADR 0177). The reads come back without a restart once no other version is missing.
 
