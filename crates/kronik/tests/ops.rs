@@ -266,13 +266,13 @@ fn nonroot_host() -> bool {
             .is_some_and(|max| max != 0)
 }
 
-/// A plain `serve --init` plans the root service of v0.4.0 on any host, and
-/// the nonroot service is opt-in with `--rootless`: it is planned where the
-/// host can run it, and otherwise the command stops with an error that names
-/// the root service. Missing prerequisites never install the root service by
-/// themselves.
+/// A plain `serve --init` plans the nonroot service, the default since 0.7.0
+/// (ADR 0062), as `--rootless` does: it is planned where the host can run it,
+/// and otherwise the command stops with an error that names the root service.
+/// Missing prerequisites never install the root service by themselves. The
+/// root service of v0.4.0 is `--root`, planned on any host.
 #[test]
-fn the_default_init_plans_the_root_service_and_rootless_is_opt_in() {
+fn the_default_init_plans_the_nonroot_service_and_root_is_explicit() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let config = dir.path().join("kronik.toml");
@@ -286,10 +286,11 @@ fn the_default_init_plans_the_root_service_and_rootless_is_opt_in() {
         ),
     )
     .unwrap();
-    // The default: the root service, no user, pin or subordinate range.
+    // `--root`: the root service, no user, pin or subordinate range.
     let out = kronik(&[
         "serve",
         "--init",
+        "--root",
         "--dry-run",
         "--json",
         "--config",
@@ -303,44 +304,44 @@ fn the_default_init_plans_the_root_service_and_rootless_is_opt_in() {
     assert!(!steps.contains("kronik-userns.service"), "{steps}");
     assert!(!steps.contains("system user kronik"), "{steps}");
     assert!(!data.exists());
-    // `--rootless` on a host without systemd on its path: the error names the
-    // root service, whatever this machine is.
+    // The default and `--rootless` on a host without systemd on its path: the
+    // error names the root service, whatever this machine is.
     let empty = dir.path().join("empty-path");
     std::fs::create_dir(&empty).unwrap();
-    let out = command()
-        .args([
-            "serve",
-            "--init",
-            "--rootless",
-            "--dry-run",
-            "--json",
-            "--config",
-        ])
-        .arg(&config)
-        .env("PATH", &empty)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("ROOTLESS_UNAVAILABLE"), "{text}");
-    assert!(text.contains("kronik serve --init --root"), "{text}");
-    assert!(!data.exists());
-    if nonroot_host() {
-        let out = kronik(&[
-            "serve",
-            "--init",
-            "--rootless",
-            "--dry-run",
-            "--json",
-            "--config",
-            config.to_str().unwrap(),
-        ]);
-        assert!(out.status.success(), "{out:?}");
-        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(plan["mode"], "rootless");
-        let steps = plan["steps"].to_string();
-        assert!(steps.contains("kronik-userns.service"), "{steps}");
+    for service in [None, Some("--rootless")] {
+        let out = command()
+            .args(["serve", "--init"])
+            .args(service)
+            .args(["--dry-run", "--json", "--config"])
+            .arg(&config)
+            .env("PATH", &empty)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{service:?}: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("ROOTLESS_UNAVAILABLE"), "{service:?}: {text}");
+        assert!(
+            text.contains("kronik serve --init --root"),
+            "{service:?}: {text}"
+        );
         assert!(!data.exists());
+    }
+    if nonroot_host() {
+        for service in [None, Some("--rootless")] {
+            let out = command()
+                .args(["serve", "--init"])
+                .args(service)
+                .args(["--dry-run", "--json", "--config"])
+                .arg(&config)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{service:?}: {out:?}");
+            let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(plan["mode"], "rootless", "{service:?}");
+            let steps = plan["steps"].to_string();
+            assert!(steps.contains("kronik-userns.service"), "{steps}");
+            assert!(!data.exists());
+        }
     }
 }
 

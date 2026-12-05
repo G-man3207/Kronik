@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (2026-11-13). Implemented as the behavior of `kronik serve --init`. An in-place migration is the alternative; it is kept out of this decision as a separate, optional patch.
 - **Date:** 2026-11-07
-- **Updated:** 2026-12-04 (what has run under systemd)
+- **Updated:** 2026-12-04 (what has run under systemd), 2026-12-05 (which kind a plain `serve --init` asks for)
 
 ## Context
 
@@ -15,7 +15,7 @@ A conversion in place needs a journal that survives a crash and a restart fence 
 `kronik serve --init` looks at the owner of the data directory before it changes anything, in `--dry-run` as well:
 
 - A missing directory is not an installation, and neither is a root-owned one that is empty or holds only `keys` (a first run of `--rootless` that stopped early): the nonroot service adopts it, installs what it needs while the directory is still root's and private, and hands it over to the service user.
-- The same kind as the requested one (root-owned with `--root` or by default, service-owned with `--rootless`) is rerun as before; every step checks first and changes nothing that is already right.
+- The same kind as the requested one (root-owned with `--root`, service-owned with `--rootless` or without a flag, which asked for the root service until 0.7.0: ADR 0062's amendment of 2026-12-05) is rerun as before; every step checks first and changes nothing that is already right.
 - The other kind is refused with `ROOTLESS_UNAVAILABLE` (503) before anything is written or stopped. The message names the kind that was found, and the hint names both ways forward: keep the installation by running `kronik serve --init` with `--root` (for a root one) or `--rootless` (for a nonroot one), or re-initialize it. A directory that belongs to the nonroot service's user is its installation even when it is empty: the root service would write into it as root, by path, in a tree that user controls.
 - Beyond that the root service behaves as v0.4.0 did, so that no existing installation becomes impossible to repair: it follows a symbolic link to the data directory (a mounted volume) and asks nothing about the owner of a directory that is not the service user's. The nonroot service accepts only a directory that root owns or the service user owns, reached without a symbolic link in its path (root changes the owner of what is below it; use a bind mount), and refuses any other owner.
 

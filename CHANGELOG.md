@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik serve --init` installs the nonroot service by default (#1098,
+  ADR 0062).** The maintainers ruled on 2026-12-05 that the nonroot service
+  of M21, until now the opt-in `--init --rootless`, is the default from
+  0.7.0: its installed proofs passed on Ubuntu 24.04, the install target, on
+  2026-11-14 and again on the `v0.6.5` release commit, on GitHub-hosted
+  virtual machines only (no other distribution, no hardware). **A root
+  installation reruns `serve --init` with `--root`.** Without a flag,
+  `serve --init` refuses an existing root installation with
+  `ROOTLESS_UNAVAILABLE` before anything is written, and the hint names
+  `--init --root`; it never converts one (ADR 0063). A host whose systemd
+  is older than 255, or that lacks cgroup v2 or user namespaces, stops and
+  names `--init --root` too; it never gets the root service by itself.
+  `--init --root` installs the root service as before, the unit of v0.4.1
+  byte for byte, and an upgrade does not run `serve --init`, so an installed
+  service keeps running as it is.
 - **`kronik secret restore` repairs a lost version of a linked secret too
   (#1161, ADR 0177).** A node restored from a bucket whose newest snapshot
   predates a version of a linked secret has no scrub-only copy of it (ADR

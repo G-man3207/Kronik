@@ -20,11 +20,15 @@ As root, on a host with systemd:
 ```sh
 kronik serve --init --dry-run                                  # print the plan, change nothing
 kronik serve --init --domain api.example.com --acme-email ops@example.com
-kronik doctor
+kronik doctor --rootless
 ```
 
-`kronik serve --init` installs the root service, the one of v0.1 to v0.4, and
-sets up a host in six steps:
+`kronik serve --init` installs the [nonroot service](#the-nonroot-service),
+the default from 0.7.0: the daemon runs as the `kronik` user. It needs
+systemd 255 or newer, cgroup v2 and user namespaces, and on a host without
+them it stops and names `--init --root`. `kronik serve --init --root`
+installs the root service, the one of v0.1 to v0.4 and the default before
+0.7.0, and sets up a host in six steps:
 
 1. It writes `/etc/kronik/kronik.toml` (mode 0644, in `/etc/kronik` mode
    0755, under any umask), or the file `--config` names. With `--domain`
@@ -43,14 +47,14 @@ sets up a host in six steps:
    `--master-key-file <file> would not reach the root service: its unit starts
    the daemon with the configuration alone, and the configuration names
    <configured file>`. Set `[keys] master_key_file` in `/etc/kronik/kronik.toml`
-   and run `--init` again, or use `--rootless`, whose unit hands the file to
-   the daemon as a credential.
+   and run `--init --root` again, or use `--rootless`, whose unit hands the
+   file to the daemon as a credential.
 4. It creates the system group `kronik`.
 5. It installs `/etc/systemd/system/kronik.service`, whose `ExecStart` and
    `ExecStopPost` point at the binary you ran and the configuration file,
    and which is otherwise the unit of v0.4.1, byte for byte: running
-   `--init` again on a host that v0.4.1 set up changes nothing (v0.4.0's
-   unit differs in one comment line, which it rewrites). With the default
+   `--init --root` again on a host that v0.4.1 set up changes nothing
+   (v0.4.0's unit differs in one comment line, which it rewrites). With the default
    configuration path, the installed unit is v0.4.1's exactly. The unit's
    sandbox hides `/home`, `/root` and `/run/user` (`ProtectHome=yes`) and
    `/tmp` and `/var/tmp` (`PrivateTmp=yes`), so the service could not start a
@@ -68,11 +72,16 @@ sets up a host in six steps:
    kronik.service`, waits for the service to answer, and runs `kronik doctor`
    against it (see [what the install proves](#what-the-install-proves)).
 
-Every step checks before it acts, so running `--init` again changes nothing
-that is already in place, and it never overwrites an existing config file
-or key. Edit the configuration file afterwards and run `systemctl restart
-kronik`. `--root` names this service explicitly. `--dry-run` shows the plan,
-as text or with `--json` (`{dry_run, mode, steps}`), and changes nothing.
+Every step checks before it acts, so running `--init --root` again changes
+nothing that is already in place, and it never overwrites an existing config
+file or key. Edit the configuration file afterwards and run `systemctl
+restart kronik`. Rerun a root installation with `--root`, also one that a
+plain `--init` set up before 0.7.0: without the flag, `--init` asks for the
+nonroot service and refuses the root installation it finds before it changes
+anything ([Moving between the two
+installations](#moving-between-the-two-installations)). `--dry-run` shows the
+plan, as text or with `--json` (`{dry_run, mode, steps}`), and changes
+nothing.
 
 The configuration's directory is created with mode 0755 explicitly, whatever
 the caller's umask is, and an older one is brought to 0755: the nonroot
@@ -91,8 +100,9 @@ contradicts it stops with the file's value rather than being silently lost.
 
 ### The nonroot service
 
-`kronik serve --init --rootless` uses root for the setup and installs the
-nonroot service instead (M21, opt-in; see
+`kronik serve --init`, or `--init --rootless`, uses root for the setup and
+installs the nonroot service (M21, the default from 0.7.0 and an opt-in
+before; see
 [ADR 0060](../adr/0060-non-root-daemon-user-namespace.md) and
 [ADR 0062](../adr/0062-non-root-systemd-units.md)). It needs systemd 255 or
 newer, cgroup v2 and user namespaces. Its installed proofs passed on Ubuntu
@@ -181,11 +191,12 @@ read `kronik foreign list` and its logs.
 changes anything, in `--dry-run` as well (ADR 0063). A data directory that does
 not exist, or that is root's and empty or holds only `keys` (a first run of
 `--rootless` that stopped early), is adopted by the nonroot service. One owned
-by root is a root installation: `--init` (or `--init --root`) reruns it, and
-`--init --rootless` is refused with `ROOTLESS_UNAVAILABLE`. One owned by the
-`kronik` user is a nonroot installation, even when it is empty, with the same
-rule the other way round: `--init --rootless` reruns it, and a plain `--init`
-or `--init --root` is refused. Beyond that the root service asks nothing, as in
+by root is a root installation: `--init --root` reruns it, and a plain
+`--init` or `--init --rootless` is refused with `ROOTLESS_UNAVAILABLE`, whose
+hint names `--init --root`. One owned by the `kronik` user is a nonroot
+installation, even when it is empty, with the same rule the other way round:
+a plain `--init` or `--init --rootless` reruns it, and `--init --root` is
+refused. Beyond that the root service asks nothing, as in
 v0.4.0: a directory behind a symbolic link (a mounted volume) is followed, and
 a directory that another user owns is rerun, so that an installation can always
 be repaired. The nonroot service accepts only a directory that root owns (a
@@ -200,9 +211,9 @@ To move an installation:
    a restore into a nonroot installation the `kronik` user must be able to
    read a `file://` target, see step 4).
 2. Stop and disable the old unit and keep the old data directory aside.
-3. Run `kronik serve --init` (or `--init --rootless` for the nonroot
-   service) against an empty data directory. For a nonroot installation that
-   creates it owned by `kronik`.
+3. Run `kronik serve --init` for the nonroot service (or `--init --root` for
+   the root service) against an empty data directory. For a nonroot
+   installation that creates it owned by `kronik`.
 4. Run `kronik restore --from <URL>` into it. Run as root against a nonroot
    data directory it first does what needs root: it reads the master key (a
    root-only file, or a KMS provider's) and the credentials of an `s3://`
@@ -272,8 +283,9 @@ their own fixture instead, so these steps themselves have not been run):
 
 ### Undoing a root installation on a throwaway machine
 
-The root installation, from `install.sh` and `serve --init`, is undone by hand
-as well; `kronik serve --init --dry-run` shows the paths it used. Undo it in
+The root installation, from `install.sh` and `serve --init --root` (a plain
+`serve --init` before 0.7.0), is undone by hand as well; `kronik serve --init
+--root --dry-run` shows the paths it used. Undo it in
 this order (these steps have been run on a v0.6.0 installation without the key
 helper):
 
@@ -961,19 +973,19 @@ input).
 
 ## systemd
 
-`kronik serve --init` installs `deploy/systemd/kronik-root.service` in the
-source as `kronik.service`: the unit of v0.1 to v0.4, unchanged, with no
+`kronik serve --init` (or `--init --rootless`) installs the nonroot unit
+(`deploy/systemd/kronik.service` in the source) as `kronik.service`, with
+`kronik-userns.service` before it: the default from 0.7.0. `kronik serve
+--init --root` installs `deploy/systemd/kronik-root.service` in the source as
+`kronik.service` instead: the unit of v0.1 to v0.4, unchanged, with no
 delegated cgroup and no key credential, and `--config` naming the
 configuration this installation writes (`/etc/kronik/kronik.toml` by
 default, as in v0.4.0). A custom `--config` reaches `ExecStart` and
 `ExecStopPost`, so the service reads the file the installer wrote; with the
 default path the unit is v0.4.1's byte for byte. A microVM needs a delegated
 cgroup, which a drop-in adds (see [MicroVM actors on the root
-service](#microvm-actors-on-the-root-service)). `kronik serve --init
---rootless` installs the nonroot
-unit (`deploy/systemd/kronik.service` in the source) instead, with
-`kronik-userns.service` before it. The list below describes the nonroot unit
-and says where the root unit differs:
+service](#microvm-actors-on-the-root-service)). The list below describes the
+nonroot unit and says where the root unit differs:
 
 - `ExecStart=<binary> serve --rootless --config /etc/kronik/kronik.toml` (and,
   for a file key, `--master-key-file` pointing at the unit's credential; the
@@ -997,7 +1009,7 @@ and says where the root unit differs:
   a cgroup subtree for the sandboxes, and `ProtectControlGroups=private`
   (systemd 257 or newer) a private view of it. Repair the namespace or the
   delegation rather than adding host capabilities or removing `User=` (ADR
-  0060 and 0061). The root installation (`serve --init`, or `--init --root`)
+  0060 and 0061). The root installation (`serve --init --root`)
   keeps the unit of v0.1, with no `User=`, for the reason in
   [ADR 0027](../adr/0027-systemd-unit-hardening.md). The nonroot daemon
   refuses to start, with `ROOTLESS_UNAVAILABLE`, where it cannot report its
@@ -2826,8 +2838,10 @@ showed no change, and a key-backed effect gave its recorded result.
   interfaces, so components built against `0.1.0` run unchanged and replay
   the same; rebuild a component with this release's SDK only to use
   connections ([ADR 0113](../adr/0113-v05-actor-abi.md)).
-- **The service.** The root service stays the default. The nonroot service
-  of `kronik serve --init --rootless` is an opt-in. Its installed proofs
+- **The service.** The root service stays the default before 0.7.0, and the
+  nonroot service of `kronik serve --init --rootless` is an opt-in there;
+  from 0.7.0 the nonroot service is the default ([The first
+  start](#the-first-start)). Its installed proofs
   passed on 2026-11-14, on GitHub-hosted Ubuntu 24.04 runners only, not on
   another distribution and not on hardware. An existing installation moves
   to it only through a restore ([Moving between the two
@@ -2991,7 +3005,7 @@ microVM), and they record their calls like other effects
 - in the nonroot installation (M21, `serve --init --rootless`), the `kronik`
   service identity, the pinned user namespace and a delegated cgroup, so that
   sandboxes run as root inside the namespace and not on the host (systemd 255
-  or newer); in the root installation, which is the default, root. When the
+  or newer); in the root installation (`serve --init --root`), root. When the
   namespace or the delegation is missing the daemon still serves Wasm actors
   and foreign actors report `FOREIGN_UNAVAILABLE` with the reason;
 - `runsc` at `[foreign] runsc_path`, from `install.sh` or gVisor's
