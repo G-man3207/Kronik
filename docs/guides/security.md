@@ -459,9 +459,11 @@ Long-lived connections ([Connections](https://github.com/G-man3207/Kronik/wiki/C
 
 ## Root
 
-`kronik serve --init` installs the root service of v0.1 to v0.4. Its opt-in
-alternative, `kronik serve --init --rootless` (M21), uses root only for setup
-and installs the nonroot `kronik` service. Its design is accepted
+`kronik serve --init` uses root only for setup and installs the nonroot
+`kronik` service (M21), the default from 0.7.0. Before 0.7.0 it installed the
+root service of v0.1 to v0.4, which `kronik serve --init --root` still does,
+and the nonroot service was the opt-in `--init --rootless`. Its design is
+accepted
 ([ADR 0060](../adr/0060-non-root-daemon-user-namespace.md),
 [ADR 0061](../adr/0061-runsc-in-the-kronik-user-namespace.md),
 [ADR 0062](../adr/0062-non-root-systemd-units.md) and
@@ -499,7 +501,7 @@ supplementary groups the unit runs with (`kvm`, the service user's groups) and
 so reach a file whose mode denies one of those groups, such as `0604
 root:kvm`. Every namespace made inside it inherits the denial.
 
-`serve --init` (or `serve --init --root`) installs the separate root service,
+`serve --init --root` installs the separate root service,
 which keeps the hardening decisions of
 [ADR 0027](../adr/0027-systemd-unit-hardening.md). Both
 modes keep strict host file system protection, no-new-privileges and private

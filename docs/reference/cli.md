@@ -152,7 +152,7 @@ without a file the defaults below apply.
 | `--disk-reserve <SIZE>` | `log.disk_reserve` | `512MiB`; `$KRONIK_DISK_RESERVE`. Below this much free space new inputs and changes are refused; `0B` turns it off |
 | `--otel-endpoint <URL>` | `otel.endpoint` | off; `$KRONIK_OTEL_ENDPOINT` (an OTLP/HTTP collector for spans and metrics, M28) |
 | `--concurrency <N>` | | 8 per CPU the daemon may use, at least 8 and at most 64 ([ADR 0140](../adr/0140-default-concurrency-follows-the-cpus.md)): 16 on 2 CPUs, 64 from 8. The `kronik is serving` log line shows it |
-| `--rootless` | | off. Run as the nonroot service (M21, [ADR 0060](../adr/0060-non-root-daemon-user-namespace.md)): bind the listeners and take the data directory's lock, empty every capability set, serve the API through a capability-free acceptor that reads the callers' true uids, and enter the pinned Kronik user namespace. The unit that `serve --init --rootless` writes passes it. It stops with `ROOTLESS_UNAVAILABLE` as root, with differing real, effective and saved user ids, and in a user namespace whose uid map is not the host's (a rootless container, a nested user namespace). Without it, `serve` starts as before M21, as root or as an ordinary user. With `--init`: install the nonroot service instead of the default root one |
+| `--rootless` | | off. Run as the nonroot service (M21, [ADR 0060](../adr/0060-non-root-daemon-user-namespace.md)): bind the listeners and take the data directory's lock, empty every capability set, serve the API through a capability-free acceptor that reads the callers' true uids, and enter the pinned Kronik user namespace. The unit that `serve --init --rootless` writes passes it. It stops with `ROOTLESS_UNAVAILABLE` as root, with differing real, effective and saved user ids, and in a user namespace whose uid map is not the host's (a rootless container, a nested user namespace). Without it, `serve` starts as before M21, as root or as an ordinary user. With `--init`: install the nonroot service, which is the default since 0.7.0; the flag names it explicitly |
 | `--log-format text\|json` | | `text`; `$KRONIK_LOG_FORMAT` (`json`: one JSON object per line) |
 
 `kronik serve --help` lists every option.
@@ -238,15 +238,8 @@ $ curl -s http://127.0.0.1:9464/healthz
 | `kronik_foreign_pids` | gauge | Processes and threads of a started foreign actor's sandbox, by isolation and name. |
 
 `kronik serve --init [--root | --rootless] [--domain <NAME>]... [--acme-email <EMAIL>] [--master-key-file <PATH>] [--dry-run] [--json]`
-sets a host up, as root (M6, M21). By default it installs the root service of
-v0.1 to v0.4: it writes the configuration file, creates the `kronik` group, the
-data directory (mode 0700) and the master key (mode 0600), and installs and
-starts `kronik.service`, the unit of v0.4.1 with the file `--config` names in
-its `ExecStart` and `ExecStopPost` (the default `/etc/kronik/kronik.toml`
-renders the unit unchanged; a host that v0.4.1 set up is left as it is;
-v0.4.0's unit differs in one comment line, which a rerun rewrites). `--root`
-names this service explicitly. `--rootless` installs the
-nonroot service instead (M21, [ADR 0062](../adr/0062-non-root-systemd-units.md)):
+sets a host up, as root (M6, M21). By default, since 0.7.0, it installs the
+nonroot service (M21, [ADR 0062](../adr/0062-non-root-systemd-units.md)):
 it writes the configuration file, creates the `kronik` group and user with their
 subordinate id ranges, the data directory (mode 0700, owned by `kronik`) and the
 master key (mode 0600, root-only; the unit passes it to the daemon as a systemd
@@ -254,12 +247,20 @@ credential), installs and starts `kronik.service` and the one-shot
 `kronik-userns.service` that pins the daemon's user namespace, and then checks
 the running service's identity, capabilities and namespace. The unit starts the
 daemon as `kronik serve --rootless`. The API socket is open to the group
-`kronik`, and the audit trail records true host caller uids. A host that lacks
-what the nonroot service needs (systemd 255 or newer, cgroup v2, user
-namespaces) stops `--rootless` with an error that names `--root`; it never gets
-the root service by itself. An existing installation of the other kind is
-refused with `ROOTLESS_UNAVAILABLE`, before anything changes, and the operations
-guide says how to move one. With `--domain` the file asks for a TLS certificate
+`kronik`, and the audit trail records true host caller uids. `--rootless` names
+this service explicitly. A host that lacks what the nonroot service needs
+(systemd 255 or newer, cgroup v2, user namespaces) stops with an error that
+names `--root`; it never gets the root service by itself. `--root` installs the
+root service of v0.1 to v0.4 instead, the default before 0.7.0: it writes the
+configuration file, creates the `kronik` group, the data directory (mode 0700)
+and the master key (mode 0600), and installs and starts `kronik.service`, the
+unit of v0.4.1 with the file `--config` names in its `ExecStart` and
+`ExecStopPost` (the default `/etc/kronik/kronik.toml` renders the unit
+unchanged; a host that v0.4.1 set up is left as it is; v0.4.0's unit differs in
+one comment line, which a rerun rewrites). An existing installation of the other
+kind is refused with `ROOTLESS_UNAVAILABLE`, before anything changes, so a root
+installation is rerun with `--root`; the operations guide says how to move
+one. With `--domain` the file asks for a TLS certificate
 by ACME for those names (`--acme-email` receives the CA's notices); without it
 the gateway serves plain HTTP on port 80. `--master-key-file` selects the key
 file for both the key step and the nonroot unit's credential; the root service

@@ -5,7 +5,7 @@ the eight cluster scripts against them (#1108).
 Usage: sudo python3 scripts/cluster-docker.py --bin KRONIK --out DIR [--only NAME...]
 
 Each member is a Debian 13 container with systemd as its first process, the
-root service that `kronik serve --init` installs, and an address of its own on
+root service that `kronik serve --init --root` installs, and an address of its own on
 a bridge network: as on a VM, a script kills its service with systemctl, cuts
 it off with iptables and reads its journal. The scripts reach the members with
 `docker exec` (`--hosts docker:CONTAINER`, scripts/cluster_member.py), and
@@ -165,7 +165,7 @@ def form(binary, proxy):
         run(["docker", "cp", binary, f"{m}:/usr/local/bin/kronik"])
         boot(m)
         on(m, f"mkdir -p /etc/kronik && cat > {CONFIG}", stdin=config(proxy))
-        on(m, "kronik serve --init")
+        on(m, "kronik serve --init --root")
         address[m] = run(["docker", "inspect", "-f",
                           f'{{{{(index .NetworkSettings.Networks "{NETWORK}").IPAddress}}}}', m]).strip()
     first, *others = MEMBERS

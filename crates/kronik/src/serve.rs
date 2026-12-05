@@ -71,7 +71,7 @@ pub struct ServeArgs {
     /// start where it cannot keep its promises (as root, or in a rootless
     /// container or a nested user namespace). Without it `serve` starts as it
     /// did before M21, as root or as an ordinary user. With `--init`: install
-    /// the nonroot service rather than the root one (the default).
+    /// the nonroot service, the default from 0.7.0; the flag names it.
     #[arg(long)]
     rootless: bool,
     /// Below this much free space on the log's file system, new inputs and

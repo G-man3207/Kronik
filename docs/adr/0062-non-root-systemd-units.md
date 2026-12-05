@@ -1,6 +1,6 @@
 # 0062. Stable-user systemd units and source-aware credentials
 
-- **Status:** Accepted (2026-11-13). Implemented; the installed fixture passed on 2026-11-14 (see Doctor and proof). Amended by ADR 0150 for the root template's configuration placeholder.
+- **Status:** Accepted (2026-11-13). Implemented; the installed fixture passed on 2026-11-14 (see Doctor and proof). Amended by ADR 0150 for the root template's configuration placeholder. Amended on 2026-12-05 with the maintainers' ruling that the nonroot service is the default of `kronik serve --init` from 0.7.0 (see the amendment).
 - **Date:** 2026-11-07
 - **Amends:** ADR 0027 for the stable-user installation; the root service keeps its separate template, which is the unit of v0.4.1 byte for byte (a test pins its digest; v0.4.0's differs in one comment line), and ADR 0027's constraints.
 
@@ -38,3 +38,18 @@ Doctor runs the nonroot checks (`userns`, `uid_view`, `subid`, `pin`, `delegate`
 Tests assert the check sets with and without `--rootless`, what the CAP_SETUID check examines, and explicit rootless identity behavior. The installed fixture is designed to check the service identity and capabilities, the selected `LoadCredential` bytes and argument, read-only controls, usable delegated controllers, real writes and malicious-actor boundaries, and loaded-key shipping with the original source unavailable followed by an authenticated destination-owned restore. The installed fixture passed on 2026-11-14 on GitHub-hosted Ubuntu 24.04 runners (virtual machines on AMD and Intel hosts; Linux 7.0, systemd 255), through the manual `isolation` workflow, once with Ubuntu's AppArmor restriction on unprivileged user namespaces active (the image's default) and once with it lifted. It has not run on other distributions.
 
 An existing installation of the other kind is not converted in place (ADR 0063): `kronik serve --init` refuses it and names the two ways forward, keeping it with `--init --root` or `--init --rootless`, or re-initializing and restoring the data with `kronik restore`.
+
+## Amendment (2026-12-05): the nonroot service is the default from 0.7.0
+
+The Decision kept the root service the default of `kronik serve --init` "until the nonroot one has been run on Ubuntu 24.04, the install target, and the maintainers have ruled". The first condition was met on 2026-11-14 (see Doctor and proof), and the installed proofs passed again on the `v0.6.5` release commit on 2026-12-04 (`isolation` run 47406530688): both M21 jobs, with Ubuntu's restriction on unprivileged user namespaces active and lifted, and the M20 microVM fixture. The maintainers ruled on 2026-12-05 (#1098): from 0.7.0, `kronik serve --init` without a flag installs the nonroot service. This replaces that sentence of the Decision.
+
+- The brief's M21 says that the daemon does not need root and runs as its own user, and ADR 0027 already expects M21 to replace the root unit. The 0.7.0 line has just begun, and the compatibility promise does not apply before v0.9.
+- `DEFAULT_MODE` in `crates/kronik/src/init.rs` is `Mode::Rootless`. `--root` installs the root service, whose unit stays the one of v0.4.1 byte for byte (ADR 0027), and `--rootless` names the nonroot service explicitly. That unit's first comment line still says that `kronik serve --init` installs it: changing it would give up the promise.
+- Nothing changes silently:
+  - `--init --root` still installs the root service.
+  - An existing root installation is not converted (ADR 0063). Without a flag, `serve --init` refuses it with `ROOTLESS_UNAVAILABLE` before anything is written, and the hint names `--init --root`.
+  - A host whose systemd is older than 255, or that lacks cgroup v2 or user namespaces, stops and names `--init --root`; it never gets the root service by itself.
+  - An upgrade does not run `serve --init`, so an installed service keeps running as it is.
+- The evidence is still from GitHub-hosted Ubuntu 24.04 virtual machines only: no other distribution and no hardware. The guides keep saying so.
+
+`the_default_service_is_one_switch_and_the_flags_override_it` (`crates/kronik/src/init.rs`) pins the constant, and `the_default_init_plans_the_nonroot_service_and_root_is_explicit` (`crates/kronik/tests/ops.rs`) checks the plans: without a flag, `serve --init` plans the nonroot service where the host can run it and otherwise stops with an error that names `--init --root`; `--root` plans the root service on any host. The CLI reference, the operations and security guides, `SECURITY.md`, the wiki's Quickstart and Introduction (which describe `main` as well as the latest release) and the CHANGELOG name the new default, and the CHANGELOG's entry tells root installations to rerun `serve --init` with `--root`. The wiki's Installing page names no default. The rows of the Project status and the compliance audit that say that the root service stays the default change with the release that ships this.

@@ -48,7 +48,9 @@ remaining WASI 0.3 work (M22), the fleet and hardening tracks (M29–M34),
 fuzzing and an independent external security review. The admin web interface
 (M27) is in the releases since `v0.6.0`, for a single node. Isolation is
 not on that list: since v0.5.0 the nonroot service (M21) and the microVM level
-(M20) are shipped, opt-in levels, and the root service remains the default.
+(M20) are shipped, opt-in levels, and the root service remains the default of
+the releases. From 0.7.0, already on `main`, the nonroot service is the default
+of `kronik serve --init`.
 The [security guide](docs/guides/security.md) covers each protection and its
 known gaps.
 
@@ -74,12 +76,13 @@ known gaps.
   it.
 - **The API** listens on a Unix socket protected by file permissions; TCP
   access requires a token, and external traffic uses TLS.
-- **Root and isolation.** By default the daemon and `runsc` run as root under
-  systemd, with the hardening that systemd allows
-  ([ADR 0027](docs/adr/0027-systemd-unit-hardening.md)). The root service
-  remains the default.
-  `kronik serve --init --rootless` installs the opt-in nonroot service
-  instead (M21; [ADR 0060](docs/adr/0060-non-root-daemon-user-namespace.md),
+- **Root and isolation.** In the releases, by default the daemon and `runsc`
+  run as root under systemd, with the hardening that systemd allows
+  ([ADR 0027](docs/adr/0027-systemd-unit-hardening.md)); from 0.7.0, already
+  on `main`, that root service is `kronik serve --init --root`.
+  `kronik serve --init --rootless` installs the nonroot service instead, an
+  opt-in in the releases and the default from 0.7.0
+  (M21; [ADR 0060](docs/adr/0060-non-root-daemon-user-namespace.md),
   [ADR 0062](docs/adr/0062-non-root-systemd-units.md)): the daemon runs as
   the `kronik` user, and `runsc`/`runc` run as namespace root inside a user
   namespace that user owns, not as host root

@@ -1,5 +1,5 @@
-//! Idempotent systemd setup. The root service of v0.1 to v0.4 is the default
-//! (`DEFAULT_MODE`) and `--rootless` selects the stable nonroot service. Both
+//! Idempotent systemd setup. The stable nonroot service is the default
+//! (`DEFAULT_MODE`) and `--root` selects the root service of v0.1 to v0.4. Both
 //! support a read-only dry-run plan and JSON output. An installation of the
 //! other kind is refused, never converted in place: the numeric owner of the
 //! data decides (ADR 0063).
@@ -25,19 +25,20 @@ const USERNS_UNIT: &str = include_str!("../../../deploy/systemd/kronik-userns.se
 const ROOT_UNIT: &str = include_str!("../../../deploy/systemd/kronik-root.service");
 
 /// The one place that decides which service `--init` installs when neither
-/// `--root` nor `--rootless` says. It is `Mode::Root`, the service of v0.1 to
-/// v0.4, until the maintainers rule on the default (ADR 0062, #1098); the
-/// nonroot service's installed proofs already passed on Ubuntu 24.04 with
-/// systemd 255, the install target (GitHub-hosted runners, 2026-11-14). Set
-/// it to `Mode::Rootless` to make the nonroot service the default and the root
-/// one the explicit `--root` choice; nothing else in the code changes (the
-/// documentation does).
-const DEFAULT_MODE: Mode = Mode::Root;
+/// `--root` nor `--rootless` says. It is `Mode::Rootless` from 0.7.0, as the
+/// maintainers ruled on 2026-12-05 (ADR 0062's amendment, #1098): the nonroot
+/// service's installed proofs passed on Ubuntu 24.04 with systemd 255, the
+/// install target (GitHub-hosted runners, 2026-11-14, and again on the
+/// v0.6.5 release commit). The root service of v0.1 to v0.4 is the explicit
+/// `--root` choice. An existing root installation is refused, never converted
+/// (ADR 0063), and a host that lacks what the nonroot service needs stops;
+/// both errors name `--init --root`.
+const DEFAULT_MODE: Mode = Mode::Rootless;
 
 #[derive(Debug, Clone, Args)]
 pub struct InitArgs {
-    /// Install and start the systemd service: the root service by default,
-    /// the stable nonroot one with `--rootless`. Run as root; safe to run
+    /// Install and start the systemd service: the stable nonroot one by
+    /// default, the root service with `--root`. Run as root; safe to run
     /// again.
     #[arg(long)]
     pub init: bool,
@@ -48,8 +49,8 @@ pub struct InitArgs {
     /// With --init and --domain: where the CA sends expiry notices.
     #[arg(long, requires = "domain", value_name = "EMAIL")]
     pub acme_email: Option<String>,
-    /// With --init: install the root service (the v0.1 unit). This is the
-    /// default; the flag names it explicitly. Also how an existing root
+    /// With --init: install the root service (the v0.1 unit) instead of the
+    /// nonroot one, the default from 0.7.0. Also how an existing root
     /// installation is rerun.
     #[arg(long, requires = "init", conflicts_with = "rootless")]
     pub root: bool,
@@ -2149,11 +2150,12 @@ mod tests {
     }
 
     /// Which service `--init` installs by default is `DEFAULT_MODE` and
-    /// nothing else; the flags override it either way. Until the maintainers
-    /// rule (ADR 0062, #1098) the default is the root service of v0.4.0:
-    /// flipping the constant also means editing the sentences that name the
-    /// default (the operations, security, CLI and quickstart guides and ADRs
-    /// 0062 and 0063) and the test of the default plan in ops.rs.
+    /// nothing else; the flags override it either way. Since 0.7.0 the
+    /// default is the nonroot service, as the maintainers ruled on 2026-12-05
+    /// (ADR 0062's amendment, #1098): changing the constant again also means
+    /// editing the sentences that name the default (the operations, security,
+    /// CLI and quickstart guides and ADRs 0062 and 0063) and the test of the
+    /// default plan in ops.rs.
     #[test]
     fn the_default_service_is_one_switch_and_the_flags_override_it() {
         use super::*;
@@ -2167,7 +2169,7 @@ mod tests {
             overrides: Default::default(),
         };
         assert_eq!(args(false, false).mode(), DEFAULT_MODE);
-        assert_eq!(DEFAULT_MODE, Mode::Root, "see the comment above");
+        assert_eq!(DEFAULT_MODE, Mode::Rootless, "see the comment above");
         assert_eq!(args(true, false).mode(), Mode::Root);
         assert_eq!(args(false, true).mode(), Mode::Rootless);
     }
