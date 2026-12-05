@@ -422,7 +422,20 @@ fn no_turn_starts_with_old_code_after_a_set_switch() {
     wait_until("the rollback parks", || {
         hold.parked.load(Ordering::SeqCst) == 2
     });
-    let (lsn, d) = p.node.store().db().deployments().unwrap().pop().unwrap();
+    let mut deployments = p.node.store().db().deployments().unwrap();
+    // A switch takes effect at its record's own LSN, which promote and
+    // rollback answer with: `effective_lsn` is 0 (ADR 0013's amendment).
+    assert!(
+        deployments.iter().all(|(_, d)| d.effective_lsn == 0),
+        "{deployments:?}"
+    );
+    assert!(
+        deployments
+            .iter()
+            .any(|(at, d)| (*at, d.epoch) == (promoted.lsn, promoted.epoch)),
+        "the promote answers with its record's LSN"
+    );
+    let (lsn, d) = deployments.pop().unwrap();
     assert_eq!(
         d.rollback_of_epoch, promoted.epoch,
         "the rollback is in the log"
