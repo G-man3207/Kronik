@@ -790,6 +790,45 @@ async fn a_dry_run_deploy_writes_nothing_and_the_real_one_still_does() {
     );
 }
 
+/// Issue #1176: once a kind has run a turn, `POST /v1/deployments` of new
+/// code for it is refused with 409 `VERIFY_REQUIRED` and a hint that names
+/// `kronik propose`, as a dry run and for real, and the deployments stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_over_a_kind_with_history_answers_verify_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::new(start_node(dir.path()).await);
+    for (path, body) in [
+        ("/v1/deployments", json!({"wasm_base64": wasm("counter")})),
+        (
+            "/v1/actors/counter/a/messages",
+            json!({"name": "increment"}),
+        ),
+    ] {
+        let (s, v) = call(&api, "POST", path, with_reason(&body, "r", false)).await;
+        assert_eq!(s, 200, "{path}: {v}");
+    }
+    let (s, before) = call(&api, "GET", "/v1/deployments", Value::Null).await;
+    assert_eq!(s, 200, "{before}");
+    for dry_run in [true, false] {
+        let body = with_reason(&json!({"wasm_base64": wasm("counter-step2")}), "r", dry_run);
+        let (s, v) = call(&api, "POST", "/v1/deployments", body).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (409, Some("VERIFY_REQUIRED")),
+            "dry run {dry_run}: {v}"
+        );
+        assert!(
+            v["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("kronik propose"),
+            "{v}"
+        );
+        let (s, after) = call(&api, "GET", "/v1/deployments", Value::Null).await;
+        assert_eq!((s, &after), (200, &before));
+    }
+}
+
 /// The relative paths and bytes under `dir`, recursively, so a rejected or
 /// dry-run call can be proven to have written nothing.
 fn tree_snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
