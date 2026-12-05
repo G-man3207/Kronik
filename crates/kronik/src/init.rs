@@ -2051,7 +2051,9 @@ mod tests {
 
     /// The root unit's bytes are v0.4.1's, so it cannot gain a comment for a
     /// setting the nonroot unit has and it lacks: ADR 0027 names each one
-    /// and says why (#277).
+    /// and says why (#277). The maintainers kept those bytes (#1099), and
+    /// the ADR's record of that ruling names each setting of the table's
+    /// last three rows, the ones its "To revisit" names.
     #[test]
     fn adr_0027_says_why_the_root_unit_lacks_each_nonroot_setting() {
         let adr = include_str!("../../../docs/adr/0027-systemd-unit-hardening.md");
@@ -2072,6 +2074,26 @@ mod tests {
             .filter(|key| !section.contains(&format!("`{key}=")))
             .collect();
         assert!(unnamed.is_empty(), "{unnamed:?}");
+        let ruling = adr
+            .split_once("\n## The root unit stays the unit of v0.4.1\n")
+            .and_then(|(_, rest)| rest.split("\n## ").next())
+            .expect("ADR 0027 records the ruling");
+        // The settings in the first column of the table's last three rows.
+        let settings: Vec<_> = section
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .rev()
+            .take(3)
+            .filter_map(|row| row.split('|').nth(1))
+            .flat_map(|cell| cell.split('`').skip(1).step_by(2))
+            .filter_map(|setting| setting.split_once('=').map(|(key, _)| key))
+            .collect();
+        assert!(!settings.is_empty(), "the table's rows name settings");
+        let unruled: Vec<_> = settings
+            .into_iter()
+            .filter(|key| !ruling.contains(&format!("`{key}`")))
+            .collect();
+        assert!(unruled.is_empty(), "the ruling does not name {unruled:?}");
     }
 
     #[test]
