@@ -30,7 +30,10 @@ them and refuses them; it has `--api-socket`. `init`, `build`, `doctor`,
 `keys wrap`, `restore` and `upgrade` do not talk to the API: they refuse
 `--url` and `--token` (exit 2) rather than ignore them. `kronik mcp` takes `--socket`
 and `--token` and refuses `--url`, and `$KRONIK_URL` without `--socket`
-(see [kronik mcp](#kronik-mcp)).
+(see [kronik mcp](#kronik-mcp)). `cluster init`, `cluster token`,
+`cluster join` and `cluster leave` refuse `--json` (exit 2): their result
+is a line of text, and a failure is the error text. `cluster status` takes
+`--json`.
 
 The CLI talks to `--url`, else `--socket`, else `$KRONIK_URL`, else the
 socket. Over TLS it trusts the system's root certificates; for a private
@@ -563,12 +566,13 @@ log with them.
 With `--shards` above 1, and so by default, the command refuses a node whose
 retention has deleted the start of its log (ADR 0179): the actors that stay on
 shard 0 and the configuration that the other shards copy are read from it. It
-exits 1 with the message below on standard error, which has no error code, and
-changes nothing in the node: it goes on as a single node, or becomes a cluster
-with `--shards 1`.
+exits 1 with `BAD_REQUEST`, and changes nothing in the node: it goes on as a
+single node, or becomes a cluster with `--shards 1`.
 
 ```text
-error: this node's log starts at lsn 34: retention deleted the records that a cluster of several shards needs of its actors and configuration; use --shards 1
+error: BAD_REQUEST: this node's log starts at lsn 34: retention deleted the records that a cluster of several shards needs of its actors and configuration; use --shards 1
+hint:  Use `--shards 1`, or restore a log that still starts at lsn 1. Nothing was written.
+docs:  kronik explain BAD_REQUEST
 ```
 
 Start the daemon afterwards; it leads shard 0, and the shards spread over
@@ -619,7 +623,10 @@ each shard's term, leader, commit and persisted indexes, voters and
 learners, the configuration epoch every shard has (`configuration_epoch`)
 and one being copied (`active_barrier`), and the members with their
 addresses. It asks the local member over the cluster port with the member's
-certificate, so it works on followers too.
+certificate, so it works on followers too. With `--json` the same object is
+one line, and a failure is the error JSON on stdout. Without `--json`, a
+failure is the error text on standard error, with a code and a hint. If the
+daemon is not reachable, that error is `UNAVAILABLE` and names the address.
 
 ```sh
 kronik cluster status --config /etc/kronik/kronik.toml
@@ -632,9 +639,16 @@ kronik cluster status --config /etc/kronik/kronik.toml
 Takes this member out of the cluster. Its daemon must run: the command asks
 it to have the leader of shard 0 mark it removed, then it hands over every
 shard it leads, and each shard's leader takes it out of the group. The
-command waits until no shard has the member (at most three minutes), then
-tells you to stop the daemon. The data directory keeps the cluster's data up
-to then; it does not run as a node of its own.
+command waits until no shard has the member (at most three minutes), printing
+what it is waiting for, then tells you to stop the daemon. After the daemon
+has answered once, a restart while it hands over shard 0 does not fail the
+command: it keeps asking and says that it is waiting for the daemon to come
+back. If the daemon has not answered once, the command fails within a few
+seconds with `UNAVAILABLE` and names the address it could not reach, instead
+of waiting out the three minutes. The data directory keeps the cluster's data
+up to then; it does not run as a node of its own. The command takes no
+`--json` (exit 2). A failure is the error text: a code, the message and a
+hint.
 
 ```sh
 kronik cluster leave --config /etc/kronik/kronik.toml

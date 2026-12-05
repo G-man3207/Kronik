@@ -114,7 +114,7 @@ fn run() -> ExitCode {
         Command::Upgrade(upgrade::UpgradeCommand::Check(args)) => {
             return upgrade::check(args, cli.client.json);
         }
-        Command::Cluster(command) => return cluster::run(command),
+        Command::Cluster(command) => return cluster::run(command, cli.client.json),
         Command::Client(command) => return cli::run(command, &cli.client),
     };
     if let Some((init, config, master_key_file)) = matches

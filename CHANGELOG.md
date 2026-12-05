@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik cluster leave` fails at once when the member's daemon has not
+  answered (#1183).** The command retried every transport error for three
+  minutes in silence, including a daemon that was never there, and then
+  said the member was still in some shard. A transport error before the
+  first answer now fails within seconds with `UNAVAILABLE` and names the
+  address. After a first answer it still waits through the restart that
+  handing over shard 0 causes, and prints what it is waiting for. Every
+  cluster command reports a failure through the CLI's renderer, with a
+  code and a hint. `cluster init`, `token`, `join` and `leave` refuse
+  `--json` (exit 2); `cluster status --json` prints the status on one
+  line, and a failure as the error JSON.
 - **The operations guide no longer tells a host to publish an `AAAA` record
   for a gateway that only listens on IPv4 (#1193).** The default
   `http_listen`, `0.0.0.0:443` with TLS, and what `serve --init` writes
