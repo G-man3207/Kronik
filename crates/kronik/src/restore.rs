@@ -747,16 +747,13 @@ fn ship_error(e: ShipError) -> ApiError {
                  or run again with --allow-missing-blobs: the node then reads them as BLOB_MISSING.",
             ),
         ShipError::Config(m) => ApiError::new(ErrorCode::BadRequest, format!("ship: {m}")),
-        ShipError::Restore(m) if m.contains("already holds state") => {
-            ApiError::new(ErrorCode::BadRequest, format!("restore: {m}"))
-                .with_hint("Restore into an empty data directory, or pass --force.")
+        e @ ShipError::NotEmpty(_) => ApiError::new(ErrorCode::BadRequest, e.to_string())
+            .with_hint("Restore into an empty data directory, or pass --force."),
+        ShipError::Damaged(m) => {
+            ApiError::new(ErrorCode::StorageCorrupt, format!("restore: {m}"))
+                .with_hint("The bucket copy is damaged. Do not serve this data directory.")
         }
-        ShipError::Restore(m) if m.contains("does not match") => {
-            ApiError::new(ErrorCode::StorageCorrupt, format!("restore: {m}")).with_hint(
-                "The bucket copy does not match its manifest. Do not serve this data directory.",
-            )
-        }
-        ShipError::Restore(m) if m.contains("no snapshot") => {
+        ShipError::NoSnapshot(m) => {
             ApiError::new(ErrorCode::BadRequest, format!("restore: {m}"))
                 .with_hint("Take a snapshot and wait for it to ship, then restore again.")
         }

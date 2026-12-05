@@ -373,7 +373,11 @@ that fails leaves the directory as it was:
   installed keystore): `BLOB_MISSING`, naming it. `--allow-missing-blobs`
   installs anyway and lists them (`blobs.missing` in the JSON); the node
   then reads them as `BLOB_MISSING`. A blob of an erased subject is not
-  downloaded.
+  downloaded;
+- a damaged bucket copy: a snapshot file that does not match the manifest,
+  a manifest that names a path that is not a plain relative path below the
+  snapshot, a component whose content does not match its name, or a segment
+  that does not decode: `STORAGE_CORRUPT`.
 
 Run as root against a nonroot installation (a data directory owned by the
 `kronik` user, M21), restore first does what only root can do, since only

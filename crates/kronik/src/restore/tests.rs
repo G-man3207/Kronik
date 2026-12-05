@@ -345,6 +345,40 @@ fn a_bucket_directory_the_owner_cannot_read_is_named_with_the_way_out() {
     assert!(hint.contains("s3://"), "{hint}");
 }
 
+/// The code of a refused restore comes from the error's variant, never from
+/// words in its message (#1178).
+#[test]
+fn a_refused_restore_has_the_code_of_its_variant() {
+    let damaged = ship_error(ShipError::Damaged(
+        "segment 00000000000000000001: STORAGE_CORRUPT: segment 1 has no valid header".into(),
+    ));
+    assert_eq!(damaged.code, ErrorCode::StorageCorrupt, "{damaged:?}");
+    assert!(damaged.hint.is_some_and(|h| h.contains("damaged")));
+    let held = ship_error(ShipError::NotEmpty("/srv/kronik".into()));
+    assert_eq!(held.code, ErrorCode::BadRequest);
+    assert_eq!(
+        held.message,
+        "restore: /srv/kronik already holds state; restore into an empty data directory or \
+         pass --force"
+    );
+    assert!(held.hint.is_some_and(|h| h.contains("--force")));
+    let none = ship_error(ShipError::NoSnapshot("no snapshot in the bucket".into()));
+    assert_eq!(none.code, ErrorCode::BadRequest);
+    assert!(none.hint.is_some_and(|h| h.contains("snapshot")));
+    // Words in the message choose neither the code nor a hint: the code's
+    // default hint only.
+    let default = ApiError::new(ErrorCode::BadRequest, "").hint;
+    for text in [
+        "component b3 does not match its name",
+        "/srv/kronik already holds state",
+        "no snapshot",
+    ] {
+        let plain = ship_error(ShipError::Restore(text.into()));
+        assert_eq!(plain.code, ErrorCode::BadRequest, "{text}");
+        assert_eq!(plain.hint, default, "{text}: {plain:?}");
+    }
+}
+
 /// Gives a directory to another user, which only root can do; elsewhere the
 /// test says so and ends, or fails under `KRONIK_FOREIGN_TESTS=require`.
 fn root_only() -> bool {
