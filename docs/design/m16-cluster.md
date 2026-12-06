@@ -254,15 +254,16 @@ asks for `/snapshots/<s>`, per shard
 
 ## 7. Transport
 
-HTTP/2 over TLS 1.3 with mutual authentication, on `[cluster] listen`
-(default `0.0.0.0:7480`). Each member's certificate is signed by the
-cluster CA and carries its member id as the serial number; a peer is the
-member its certificate names, whatever its messages say. Only `POST /join`
-is served without a client certificate, and it needs a valid token. Raft
-messages travel in batches (`POST /raft`), one connection per pair of
-members. The other member paths are `/status`, `/code/<hash>`, `/keystore`,
-`/secrets`, `/tokens`, `/blob/<name>`, `/snapshots/<s>` and `/snapshot`
-(§5), and those of the shards (§8).
+HTTP/2 over TLS 1.3 with mutual authentication, on the `--listen` address
+of `kronik cluster init` or `kronik cluster join` (default `0.0.0.0:7480`).
+Each member's certificate is signed by the cluster CA and carries its
+member id as the serial number; a peer is the member its certificate names,
+whatever its messages say. Only `/join` is served without a client
+certificate, and it needs a valid token. Raft messages travel in batches
+(`POST /raft`), one connection per pair of members. The other member paths
+are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,
+`/blob/<name>`, `/snapshots/<s>` and `/snapshot` (§5), and those of the
+shards (§8).
 
 ## 8. Shards
 

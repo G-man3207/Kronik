@@ -1,8 +1,9 @@
 """Parser boundary tests; actual CLI/API/WIT inventories use the built binary."""
 import json
-from pathlib import Path
+import re
 import runpy
 import unittest
+from pathlib import Path
 
 SURFACE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "check-doc-surface.py"))
 
@@ -87,6 +88,17 @@ class DocumentationSurfaceTest(unittest.TestCase):
             (root / "crates/kronik/src/config.rs").read_text(),
             (root / "docs/guides/operations.md").read_text(),
         ))
+
+    def test_cluster_security_guide_identifies_credentials_written_at_join(self):
+        root = Path(__file__).resolve().parents[2]
+        guide = SURFACE["sections"]((root / "docs/guides/security.md").read_text())
+        source = (root / "crates/kronik/src/cluster.rs").read_text()
+        join = source.split("\nfn join(", 1)[1].split("\n}", 1)[0]
+        files = re.findall(r'dir\.join\("([\w.-]+\.(?:pem|key))"\)', join)
+        self.assertTrue(files, "no cluster credential files found in join")
+        for name in files:
+            with self.subTest(name=name):
+                self.assertIn(f"`{name}`", guide["Cluster members"])
 
     def test_markdown_output_heading_inside_example_does_not_cut_real_section(self):
         text = "## kronik diff show\n```text\n$ kronik diff show sample\n## Responses\nchanged\n```\n## next\n"
