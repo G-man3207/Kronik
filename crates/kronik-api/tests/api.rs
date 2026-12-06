@@ -683,15 +683,40 @@ async fn m3_endpoints() {
         (403, Some("APPROVAL_REQUIRED")),
         "{v}"
     );
+    // An approval names the diff its caller read (#1187): the hash of
+    // another diff is refused, with the stable shape, and nothing is
+    // recorded; the proposal's own `diff_hash` is approved.
+    let (_, shown) = call(&api, "GET", &format!("/v1/proposals/{id}"), Value::Null).await;
+    let hash = shown["diff_hash"].as_str().unwrap();
+    assert!(hash.starts_with("b3:"), "{shown}");
     let (s, v) = call(
         &api,
         "POST",
         &format!("/v1/proposals/{id}/approve"),
-        json!({"reason": "r"}),
+        json!({"reason": "r", "diff_hash": "b3:0000"}),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (409, Some("APPROVAL_DIFF_MISMATCH")),
+        "{v}"
+    );
+    assert_eq!(
+        v["error"]["docs"], "kronik explain APPROVAL_DIFF_MISMATCH",
+        "{v}"
+    );
+    let (_, after) = call(&api, "GET", &format!("/v1/proposals/{id}"), Value::Null).await;
+    assert_eq!(after["status"], "evaluated", "{after}");
+    let (s, v) = call(
+        &api,
+        "POST",
+        &format!("/v1/proposals/{id}/approve"),
+        json!({"reason": "r", "diff_hash": hash}),
     )
     .await;
     assert_eq!(s, 200, "{v}");
     assert!(v["approval"]["lsn"].as_u64().unwrap() > 0);
+    assert_eq!(v["approval"]["diff_hash"], hash, "{v}");
     let (s, v) = call(
         &api,
         "POST",

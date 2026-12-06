@@ -425,7 +425,7 @@ fn approximate_effects_need_an_approval_for_promote() {
             .unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalRequired, "{}", err.message);
     let (approved, _) =
-        p.rt.block_on(props.approve(&prop.id, audit(), false, None, p.owner()))
+        p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
             .unwrap();
     assert!(approved.lsn > 0);
     let approvals = p.node.store().db().approvals(&prop.id).unwrap();
@@ -514,7 +514,7 @@ fn a_promote_after_a_restart_replays_the_same_sample() {
     // The approval remembers the roots its diff replayed, so a later diff
     // can only use it if it covers them too.
     let (approved, _) =
-        p.rt.block_on(props.approve(&prop.id, audit(), false, None, p.owner()))
+        p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
             .unwrap();
     assert_eq!(approved.sampled, after.sampled);
 }
@@ -883,7 +883,7 @@ fn a_running_proposal_refuses_send_approve_request_approval_and_diff() {
         p.rt.block_on(props.fork_send(&id, actor(), increment(), p.owner()));
     assert_eq!(r.unwrap_err().code, running);
     let r =
-        p.rt.block_on(props.approve(&id, audit(), false, None, p.owner()));
+        p.rt.block_on(props.approve(&id, audit(), false, None, None, p.owner()));
     assert_eq!(r.unwrap_err().code, running);
     let r =
         p.rt.block_on(props.request_approval(&id, audit(), false, p.owner()));
@@ -916,7 +916,7 @@ fn a_proposal_running_at_a_restart_is_failed_and_refused() {
     assert_eq!(e.code, ErrorCode::Unavailable);
     assert!(e.message.contains("the daemon restarted"), "{e}");
     for err in [
-        p.rt.block_on(again.approve(&id, audit(), false, None, p.owner()))
+        p.rt.block_on(again.approve(&id, audit(), false, None, None, p.owner()))
             .unwrap_err(),
         p.rt.block_on(again.promote(&id, audit(), false, p.owner()))
             .unwrap_err(),
@@ -1121,7 +1121,7 @@ fn an_approval_answers_the_policy_in_force_when_it_was_given() {
             .unwrap();
         };
         let approve = || {
-            p.rt.block_on(props.approve(&prop.id, audit(), false, None, p.owner()))
+            p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
                 .unwrap()
                 .0
         };
@@ -1146,4 +1146,117 @@ fn an_approval_answers_the_policy_in_force_when_it_was_given() {
             assert!(r.epoch > 0);
         }
     }
+}
+
+/// Issue #1187: an approval is for the diff the reviewer read. A real
+/// promote that catch-up refuses replaces the diff before it answers
+/// `APPROVAL_REQUIRED`; an approve that then names the diff read before is
+/// refused with nothing recorded, as a dry run is. The diff it names is the
+/// hash of what `diff` serves, which is what a page or a client shows.
+#[test]
+fn an_approve_that_names_a_diff_the_proposal_no_longer_holds_is_refused() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    p.rt.block_on(
+        p.node
+            .set_policy(REVIEW_EVERY_CHANGE, audit(), false, p.owner()),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        p.http("a", "increment", "");
+    }
+    p.settle();
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let prop = propose(&p, &props, "counter-step2", DiffOptions::default());
+    // The reviewer reads the diff.
+    let read = props_get(&p, &props, &prop.id).diff_hash;
+    assert_eq!(read, prop.diff_hash);
+    let shown = p.rt.block_on(props.diff(&prop.id, false, false)).unwrap();
+    assert_eq!(kronik_fork::diff::diff_hash(&shown), read);
+
+    // Traffic arrives, and a real promote catches up and is refused: the
+    // diff it built is now the proposal's.
+    p.http("a", "increment", "");
+    p.settle();
+    let err =
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ApprovalRequired, "{}", err.message);
+    let current = props_get(&p, &props, &prop.id).diff_hash;
+    assert_ne!(current, read, "catch-up did not change the diff");
+
+    let approve = |dry_run: bool, diff_hash: Option<&str>| {
+        p.rt.block_on(props.approve(&prop.id, audit(), dry_run, diff_hash, None, p.owner()))
+    };
+    // From the stale read, real and dry run alike: refused, and it says
+    // the diff changed and which one it now is.
+    for dry_run in [false, true] {
+        let err = approve(dry_run, Some(read.as_str())).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ApprovalDiffMismatch, "{}", err.message);
+        assert!(err.message.contains("changed"), "{}", err.message);
+        for hash in [&read, &current] {
+            assert!(err.message.contains(hash.as_str()), "{}", err.message);
+        }
+    }
+    // A hash that is no diff at all is refused the same way.
+    assert_eq!(
+        approve(false, Some("b3:0000")).unwrap_err().code,
+        ErrorCode::ApprovalDiffMismatch
+    );
+    assert!(
+        p.node.store().db().approvals(&prop.id).unwrap().is_empty(),
+        "a refused approve recorded an approval"
+    );
+    let after = props_get(&p, &props, &prop.id);
+    assert_eq!(
+        (after.status.as_str(), after.approved.as_ref()),
+        ("evaluated", None)
+    );
+
+    // The current diff: a dry run validates and records nothing, and the
+    // real one is recorded for it.
+    let (approved, _) = approve(true, Some(current.as_str())).unwrap();
+    assert_eq!(approved.diff_hash, current);
+    assert!(
+        p.node.store().db().approvals(&prop.id).unwrap().is_empty(),
+        "a dry run recorded an approval"
+    );
+    let (approved, lsn) = approve(false, Some(current.as_str())).unwrap();
+    assert_eq!(
+        (approved.diff_hash.as_str(), lsn > 0),
+        (current.as_str(), true)
+    );
+    let approvals = p.node.store().db().approvals(&prop.id).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(
+        format!("b3:{}", kronik_core::ids::hex(&approvals[0].1.diff_hash)),
+        current
+    );
+    assert_eq!(
+        props_get(&p, &props, &prop.id).status,
+        "approved",
+        "the approval is for the current diff, so it holds"
+    );
+    let r =
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+            .unwrap();
+    assert!(r.epoch > 0);
+}
+
+/// A request that names no diff, as a released client sends, approves the
+/// proposal's current diff.
+#[test]
+fn an_approve_that_names_no_diff_approves_the_current_one() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    for _ in 0..3 {
+        p.http("a", "increment", "");
+    }
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let prop = propose(&p, &props, "counter-body-v2", DiffOptions::default());
+    let (approved, _) =
+        p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
+            .unwrap();
+    assert_eq!(approved.diff_hash, prop.diff_hash);
+    assert_eq!(p.node.store().db().approvals(&prop.id).unwrap().len(), 1);
 }

@@ -250,7 +250,10 @@
       const lines = [failure?.code || `HTTP ${response.status}`, failure?.message || "The API rejected the request.", failure?.hint];
       if (failure?.docs) lines.push(`docs: ${failure.docs}`);
       if (sessionFailure(response.status, failure?.code)) clearAuth();
-      throw new Error(lines.filter(Boolean).join("\n"));
+      // The stable code too, for a view that acts on one answer (#1187).
+      const error = new Error(lines.filter(Boolean).join("\n"));
+      error.code = failure?.code;
+      throw error;
     }
     return data;
   }
@@ -307,7 +310,10 @@
     return { status: `${status} See the error above.`, error: unsent ? new Error(`${status} ${error.message}`) : error };
   }
 
-  function mutation(parent, name, label, scope, path, description, onSuccess, realLabel) {
+  // `options.fields` joins the request body. `options.onError(error)` sees
+  // the refusal of a real request while its form is still on the page, before
+  // the error is shown.
+  function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options = {}) {
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
     const warning = element("p", description, { id: `${name}-effect` });
@@ -343,7 +349,7 @@
       event.preventDefault();
       perform(async () => {
         if (!has(scope)) throw new Error(`Missing ${scope} scope.`);
-        const body = { reason: reasonValue(reason), dry_run: dry.checked };
+        const body = { reason: reasonValue(reason), dry_run: dry.checked, ...options.fields };
         submit.disabled = true;
         $("error").hidden = true;
         if (!body.dry_run) $("status").textContent = "Working…";
@@ -369,6 +375,7 @@
             keepMutation(mutationAway(label, error));
             return;
           }
+          if (!body.dry_run && options.onError) await options.onError(error);
           throw error;
         } finally { submit.disabled = completed || !has(scope); }
         // Disabling the button dropped its focus to the document (#1182). Give it back,
@@ -662,11 +669,37 @@
       const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal });
       renderDiff(content, diff);
     } else notice(content, proposal.status === "running" ? "Replay is running. Refresh to read progress and the completed diff. Promotion is not available until replay finishes." : "Replay failed. Read the recorded error; no completed diff is available. Promotion is not available.");
-    mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the current diff hash and verified-through LSN to your authenticated principal. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.");
+    // An approval is for the diff this page rendered (#1187). The proposal
+    // that names it is read before the diff, so the name cannot belong to a
+    // later diff: refused then, and the page reloads to the current one.
+    mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, undefined, {
+      fields: { diff_hash: proposal.diff_hash },
+      onError: (error) => { if (error.code === "APPROVAL_DIFF_MISMATCH") return reloadProposal(); },
+    });
     if (proposal.status !== "running" && proposal.status !== "failed") {
-      mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`);
+      mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
+        // Catch-up saves the diff it built before either refusal, so the
+        // diff on screen is no longer the proposal's: show the one it holds.
+        onError: (error) => { if (error.code === "APPROVAL_REQUIRED" || error.code === "POLICY_DENIED") return reloadProposal(); },
+      });
     }
     notice(content, "Refresh this proposal after a real mutation to read its current status and any catch-up diff changes.");
+  }
+
+  // Reloads the proposal on screen after a real answer replaced its diff
+  // (#1187), so the page shows the diff the daemon holds and the approve
+  // form names that one. The refusal is shown after it, on the reloaded page.
+  // What was typed in the reason fields stays. A reload that fails says so:
+  // nothing of the proposal is on screen then, so nothing stale can be
+  // approved from it.
+  async function reloadProposal() {
+    const typed = ["approve", "promote"].map((name) => [`${name}-reason`, $(`${name}-reason`)?.value ?? ""]);
+    try {
+      await navigate();
+    } catch {
+      notice(content, "This proposal could not be reloaded after the answer that changed its diff. Refresh this view before you approve it.");
+    }
+    for (const [field, value] of typed) if (value && $(field)) $(field).value = value;
   }
 
   async function deadlettersView(id, signal) {

@@ -555,7 +555,11 @@ This section is the contract for `kronik-policy`.
   fork directories at startup.
 - **`approve`** writes `Approval {proposal_id, diff_hash,
   verified_through_lsn, audit}` in main's log. An approval holds for the
-  diff (hash) it was given for.
+  diff (hash) it was given for. The request names that diff with
+  `diff_hash`: another hash than the proposal's current diff's is refused
+  with `APPROVAL_DIFF_MISMATCH` and records nothing, a dry run too (#1187).
+  A request without it, as a released client sends, approves the current
+  diff.
 - **`promote`**:
   1. Catch-up: continuous replay continues from `verified_through_lsn` to
      HEAD in rounds until the gap is at most `promote.max_gap` (2 s of
@@ -615,7 +619,7 @@ This section is the contract for `kronik-policy`.
 | `GET /v1/proposals` | | `{"proposals": [{"id", "fork", "status", "verified_through_lsn", "policy": {"outcome"}}]}` |
 | `GET /v1/proposals/{id}` | | the proposal object |
 | `GET /v1/proposals/{id}/diff?format=json\|md` | | the diff or Markdown |
-| `POST /v1/proposals/{id}/approve` | `{"reason", "dry_run"}` | `{"dry_run", "approval": {"proposal_id", "diff_hash", "verified_through_lsn", "lsn"}}` |
+| `POST /v1/proposals/{id}/approve` | `{"reason", "dry_run", "diff_hash"}` (`diff_hash` optional: the diff read) | `{"dry_run", "approval": {"proposal_id", "diff_hash", "verified_through_lsn", "lsn"}}` |
 | `POST /v1/proposals/{id}/promote` | `{"reason", "dry_run"}` | `{"dry_run", "deployment": {"epoch", "lsn", "effective_lsn", "verified_through_lsn", "unverified_inputs", "kinds": [...]}, "policy": {§7}}` |
 | `POST /v1/deployments/{epoch}/rollback` | `{"reason", "dry_run"}` | `{"dry_run", "deployment": {...}}` |
 | `GET /v1/policy` | | `{"rules_toml", "epoch", "default": bool}` |

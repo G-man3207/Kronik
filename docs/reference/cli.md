@@ -1824,6 +1824,11 @@ interpolated name is inline code ([ADR 0023](../adr/0023-diff-summary.md)).
   lower the confidence. Read it with **Effects**, which pairs by ordinal and
   also shows removals; `effects.items` is capped at 200, the counts are not.
 
+A proposal's diff names itself: **Diff hash** is the proposal's `diff_hash`,
+in full, which `kronik approve --diff-hash` approves
+([kronik approve](#kronik-approve)). A fork that is no proposal has no such
+line. The hash is the proposal's own, not one of the text printed.
+
 A policy gates a payment call the fork makes through its approximate or
 synthetic grounding row (`payments-must-be-exact` does). A payment call the
 fork no longer makes has no such row of its own; if the ordinal now carries
@@ -2086,24 +2091,54 @@ Proposal p-3c1f0e8a9b27   counter   b3:d440473283f4 -> b3:9ae922b13c24   (evalua
 
 ## kronik approve
 
-`kronik approve <PROPOSAL> --reason <REASON> [--dry-run]`
+`kronik approve <PROPOSAL> --reason <REASON> [--diff-hash <HASH>] [--dry-run]`
 
 Approves a proposal's diff when the policy requires an approval. The
 approval holds for that diff: if catch-up at promote changes the diff to a
 stricter outcome, to new changed targets, or no longer replays every root
 input the approved diff sampled, promote asks for a new one.
 
+The approval is for the proposal's current diff, and the command prints that
+diff's hash in full, in a dry run too. To approve the diff you read rather
+than whichever one is current by then, pass its hash with `--diff-hash`:
+`kronik diff show` prints it as **Diff hash**. When the proposal's diff is
+another one by then, as after a real promote caught it up and was refused,
+the approval is refused with `APPROVAL_DIFF_MISMATCH` and nothing is
+recorded, a dry run alike.
+
 ```text
-$ kronik promote p-d8e829aa6c7a --reason "ship it"
-error: APPROVAL_REQUIRED: proposal p-d8e829aa6c7a needs an approval for this diff (fired: any-change); run: kronik approve p-d8e829aa6c7a --reason '...'
+$ kronik promote p-246d24b5ec78 --reason "ship it"
+error: APPROVAL_REQUIRED: proposal p-246d24b5ec78 needs an approval for this diff (fired: any-change); run: kronik approve p-246d24b5ec78 --reason '...'
 hint:  Read the diff, then run `kronik approve <proposal> --reason '...'`.
 docs:  kronik explain APPROVAL_REQUIRED
 
-$ kronik approve p-d8e829aa6c7a --reason "reviewed the diff"
-Approved proposal p-d8e829aa6c7a at lsn 6, for its diff b3:a1930a6fc…
-  Verified      through lsn 5
-Next     kronik promote p-d8e829aa6c7a --reason "..."   (catches up to HEAD first)
+$ kronik diff show p-246d24b5ec78
+Diff of fork p-246d24b5ec78: main lsn 4 to 7
+  counter   b3:b310bc634637 -> b3:66fee2b792c8
+  Diff hash     b3:a6f0d829bc1d548e8ba7bd9a815be5d5cfe2411d4357820e00da80e3acd3e9d5   (kronik approve --diff-hash <hash>)
+  Kinds         counter (changed code): 3 divergent turns, 0 errors introduced
+  ...
+Next     kronik diff show p-246d24b5ec78 --md
+         kronik approve p-246d24b5ec78 --diff-hash b3:a6f0d829bc1d548e8ba7bd9a815be5d5cfe2411d4357820e00da80e3acd3e9d5 --reason "..."
+
+$ kronik approve p-246d24b5ec78 --reason "reviewed the diff" --diff-hash b3:a6f0d829bc1d548e8ba7bd9a815be5d5cfe2411d4357820e00da80e3acd3e9d5
+error: APPROVAL_DIFF_MISMATCH: the diff of proposal p-246d24b5ec78 changed: the request names b3:a6f0d829bc1d548e8ba7bd9a815be5d5cfe2411d4357820e00da80e3acd3e9d5, but the proposal's current diff is b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210
+hint:  Read the diff again with `kronik diff show <proposal>`, then `kronik approve <proposal> --diff-hash <hash> --reason '...'`.
+docs:  kronik explain APPROVAL_DIFF_MISMATCH
+
+$ kronik approve p-246d24b5ec78 --reason "reviewed the diff" --dry-run
+Dry run: proposal p-246d24b5ec78 can be approved, for its diff b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210; nothing was written
+Next     kronik approve p-246d24b5ec78 --diff-hash b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210 --reason 'reviewed the diff'
+
+$ kronik approve p-246d24b5ec78 --reason "reviewed the diff" --diff-hash b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210
+Approved proposal p-246d24b5ec78 at lsn 10, for its diff b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210
+  Verified      through lsn 9
+Next     kronik promote p-246d24b5ec78 --reason "..."   (catches up to HEAD first)
 ```
+
+Between the `diff show` and the first `approve` above, traffic reached main
+and a real promote caught the proposal up: the hash read first was no longer
+the proposal's, so the approval was refused.
 
 ## kronik promote
 

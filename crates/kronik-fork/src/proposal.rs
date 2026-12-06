@@ -1813,12 +1813,16 @@ impl Proposals {
         Ok((meta, bytes))
     }
 
-    /// `kronik approve`: an `Approval` for the current diff.
+    /// `kronik approve`: an `Approval` for the current diff. With
+    /// `diff_hash`, the diff the caller read: it is the current diff's or
+    /// nothing is recorded (`APPROVAL_DIFF_MISMATCH`, a dry run too), so an
+    /// approval cannot land on a diff nobody saw.
     pub async fn approve(
         &self,
         id: &str,
         audit: pb::Audit,
         dry_run: bool,
+        diff_hash: Option<&str>,
         verified_identity: Option<pb::Sealable>,
         authority: AuthLease,
     ) -> Result<(Approved, Lsn), ApiError> {
@@ -1845,6 +1849,18 @@ impl Proposals {
             ));
         }
         let bytes = std::fs::read(self.dir(id).join("diff.json")).map_err(internal)?;
+        let current = diff::diff_hash(&bytes);
+        if let Some(given) = diff_hash
+            && given != current
+        {
+            return Err(ApiError::new(
+                ErrorCode::ApprovalDiffMismatch,
+                format!(
+                    "the diff of proposal {id} changed: the request names {given}, \
+                     but the proposal's current diff is {current}"
+                ),
+            ));
+        }
         let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
         let targets = changed_targets(&d).into_iter().collect();
         let hash_bytes = blake3::hash(&bytes).as_bytes().to_vec();
