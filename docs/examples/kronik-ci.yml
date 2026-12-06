@@ -2,8 +2,9 @@
 # (docs/guides/github-action.md). Copy it to .github/workflows/kronik.yml in
 # the repository of your actors, then set:
 #
-# - the repository variable KRONIK_BASE_URL: where the files of one kronik
-#   release are (pinned to that release, not a "latest" URL);
+# - the repository variable KRONIK_BASE_URL: the download directory for v0.6.5
+#   containing kronik-x86_64-unknown-linux-musl.tar.gz and its .tar.gz.sigstore.json
+#   bundle (not a "latest" URL);
 # - the repository secrets KRONIK_URL and KRONIK_TOKEN, a token with the
 #   scopes read and propose only;
 # - an environment named kronik-production, with required reviewers,
@@ -11,8 +12,8 @@
 #   main as its only deployment branch, and environment secrets KRONIK_URL
 #   and KRONIK_TOKEN, a token with the scopes read, approve and promote.
 #
-# Every action is pinned to a full commit SHA. For the Kronik action, use the
-# commit of the release whose files KRONIK_BASE_URL points to.
+# To change releases, update KRONIK_BASE_URL, KRONIK_VERSION below and every
+# Kronik action pin together. Use the full commit SHA of the signed release tag.
 name: Kronik
 
 on:
@@ -24,6 +25,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  KRONIK_VERSION: '0.6.5'
 
 jobs:
   propose:
@@ -44,15 +48,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Install kronik
-        uses: G-man3207/Kronik/action@d74d41bb95bfa97838b40aeac7f65a581be7e64e # the commit of your kronik release
+        uses: G-man3207/Kronik/action@be52b753bd0513382caf82957401db5a2795eb6c # v0.6.5
         with:
           command: install
           base-url: ${{ vars.KRONIK_BASE_URL }}
+          version: ${{ env.KRONIK_VERSION }}
       - name: Build
         # Placeholder: build your actors into dist/.
         run: kronik build
       - name: Propose
-        uses: G-man3207/Kronik/action@d74d41bb95bfa97838b40aeac7f65a581be7e64e # the commit of your kronik release
+        uses: G-man3207/Kronik/action@be52b753bd0513382caf82957401db5a2795eb6c # v0.6.5
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}
@@ -77,16 +82,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Install kronik
-        uses: G-man3207/Kronik/action@d74d41bb95bfa97838b40aeac7f65a581be7e64e # the commit of your kronik release
+        uses: G-man3207/Kronik/action@be52b753bd0513382caf82957401db5a2795eb6c # v0.6.5
         with:
           command: install
           base-url: ${{ vars.KRONIK_BASE_URL }}
+          version: ${{ env.KRONIK_VERSION }}
       - name: Build
         # Placeholder: the same build as in propose.
         run: kronik build
       - name: Propose
         id: propose
-        uses: G-man3207/Kronik/action@d74d41bb95bfa97838b40aeac7f65a581be7e64e # the commit of your kronik release
+        uses: G-man3207/Kronik/action@be52b753bd0513382caf82957401db5a2795eb6c # v0.6.5
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}
@@ -112,12 +118,13 @@ jobs:
       contents: read  # the branch's head: an older commit is not promoted
     steps:
       - name: Install kronik
-        uses: G-man3207/Kronik/action@d74d41bb95bfa97838b40aeac7f65a581be7e64e # the commit of your kronik release
+        uses: G-man3207/Kronik/action@be52b753bd0513382caf82957401db5a2795eb6c # v0.6.5
         with:
           command: install
           base-url: ${{ vars.KRONIK_BASE_URL }}
+          version: ${{ env.KRONIK_VERSION }}
       - name: Promote
-        uses: G-man3207/Kronik/action@d74d41bb95bfa97838b40aeac7f65a581be7e64e # the commit of your kronik release
+        uses: G-man3207/Kronik/action@be52b753bd0513382caf82957401db5a2795eb6c # v0.6.5
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}

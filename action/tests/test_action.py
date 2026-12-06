@@ -779,7 +779,8 @@ class LintTest(unittest.TestCase):
         settings = re.findall(r"uses: actions/checkout@\S+[^\n]*\n\s+with:\n\s+persist-credentials: false\n", text)
         self.assertEqual(len(settings), len(checkouts), "every checkout sets persist-credentials: false")
 
-    def test_workflow_pins_an_ancestor(self):
+    @unittest.skipIf(yaml is None, "PyYAML is not installed; skipping the YAML structure checks")
+    def test_workflow_pins_the_release_commit(self):
         # A4: the pinned action commit must be in this branch's history (a
         # rebase drops the old commit). Needs a full Git checkout.
         def git(*args):
@@ -791,8 +792,12 @@ class LintTest(unittest.TestCase):
             self.skipTest("a shallow clone lacks the history")
         pins = set(re.findall(r"G-man3207/Kronik/action@([0-9a-f]{40})", WORKFLOW.read_text()))
         self.assertEqual(len(pins), 1, pins)
-        for sha in pins:
-            self.assertEqual(git("merge-base", "--is-ancestor", sha, "HEAD").returncode, 0, f"{sha} is not an ancestor of HEAD")
+        (sha,) = pins
+        version = load(WORKFLOW)["env"]["KRONIK_VERSION"]
+        tag = git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}")
+        self.assertEqual(tag.returncode, 0, tag.stderr)
+        self.assertEqual(sha, tag.stdout.strip())
+        self.assertEqual(git("merge-base", "--is-ancestor", sha, "HEAD").returncode, 0, f"{sha} is not an ancestor of HEAD")
 
     @unittest.skipIf(yaml is None, "PyYAML is not installed; skipping the YAML structure checks")
     def test_action_yml(self):
@@ -837,6 +842,9 @@ class LintTest(unittest.TestCase):
         self.assertEqual(promote["permissions"], {"actions": "read", "contents": "read"})
         for job in (propose, verify, promote):
             self.assertIn("timeout-minutes", job)
+            (install,) = [s for s in job["steps"] if s.get("with", {}).get("command") == "install"]
+            self.assertEqual(install["with"]["base-url"], "${{ vars.KRONIK_BASE_URL }}")
+            self.assertEqual(install["with"].get("version"), "${{ env.KRONIK_VERSION }}")
         for job, command in ((propose, "propose"), (verify, "propose"), (promote, "promote")):
             steps = [s for s in job["steps"] if s.get("with", {}).get("command") == command]
             self.assertEqual(len(steps), 1, command)

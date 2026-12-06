@@ -127,9 +127,8 @@ cargo test                         # the actor in a test host (kronik on PATH)
 git add . && git commit -m 'counter' && git push -u origin main
 ```
 
-In `kronik.yml`, replace the commit after every `G-man3207/Kronik/action@`
-with the commit of the Kronik release whose files `KRONIK_BASE_URL` points
-to. The `Build` steps run `kronik build`. On GitHub's Ubuntu runners rustup
+The copied workflow pins the Kronik action to the commit tagged `v0.6.5`.
+The `Build` steps run `kronik build`. On GitHub's Ubuntu runners rustup
 installs the toolchain and the `wasm32-wasip2` target that
 `rust-toolchain.toml` pins, on first use.
 
@@ -139,7 +138,7 @@ In the repository's settings:
 
 | Where | Name | Value |
 | --- | --- | --- |
-| Variables → Actions | `KRONIK_BASE_URL` | Where one release's files are: `kronik-x86_64-unknown-linux-musl` and `SHA256SUMS` (a versioned URL, not a "latest" one) |
+| Variables → Actions | `KRONIK_BASE_URL` | `https://github.com/G-man3207/Kronik/releases/download/v0.6.5` or a mirror containing `kronik-x86_64-unknown-linux-musl.tar.gz` and `kronik-x86_64-unknown-linux-musl.tar.gz.sigstore.json` |
 | Secrets → Actions | `KRONIK_URL` | `https://kronik.example.com:7443` |
 | Secrets → Actions | `KRONIK_TOKEN` | The `ci-propose` token (`read`, `propose`) |
 | Environments | `kronik-production` | Required reviewers, "Prevent self-review" on, administrators may not bypass, deployment branches: `main` only |
@@ -149,11 +148,11 @@ In the repository's settings:
 The promote token lives only in the environment. So a job reaches it only
 after a reviewer approves, and only on main.
 
-The workflow installs the signed `v0.6.0` release with the action: it
-verifies the archive's attestation before it installs. The release URL and
-version (`KRONIK_BUNDLE`, `KRONIK_VERSION`), the action commit and
-`BINARY_SHA256` in `scripts/e2e-github-flow.py` move together. See the
-[installation guide](https://github.com/G-man3207/Kronik/wiki/Installing) before changing them.
+Each install step passes the workflow's `env.KRONIK_VERSION` (`0.6.5`) as
+`version`. The action verifies the archive's attestation against that exact
+tag before installing it. To use another [signed release](https://github.com/G-man3207/Kronik/wiki/Installing),
+update `KRONIK_BASE_URL`, `env.KRONIK_VERSION` and every
+`G-man3207/Kronik/action@` pin to match; use the tag's full commit SHA.
 
 ## 4. A change, end to end
 
