@@ -41,6 +41,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -68,7 +70,7 @@ use kronik_sim::bao::{self, SimBao, SimNet};
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
 use kronik_sim::scenario::COUNTER;
-use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
+use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, Trace};
 use kronik_store::Store;
 use kronik_store::sql::{MemOpener, SqlPool};
 use prost::Message as _;
@@ -196,7 +198,7 @@ struct World {
     /// The subjects' values that were written and answered.
     noted: AtomicU64,
     breaches: Mutex<Vec<String>>,
-    events: Mutex<Vec<String>>,
+    events: Mutex<Trace>,
     quiet: AtomicBool,
     clients_done: AtomicU64,
     done: AtomicBool,
@@ -336,8 +338,7 @@ impl World {
     }
 
     fn event(&self, msg: String) {
-        let now = self.handle.now().as_millis();
-        self.events.lock().unwrap().push(format!("{now} ms: {msg}"));
+        self.events.lock().unwrap().push(self.handle.now(), msg);
     }
 
     fn master() -> MasterKey {
@@ -1454,7 +1455,7 @@ fn check_privacy(
     (erasures.count(), sealed)
 }
 
-fn run_seed(seed: u64) {
+fn run_seed(seed: u64) -> ([bool; 4], String) {
     let exec = Executor::new(seed);
     let handle = exec.handle();
     let clock = Arc::new(SimClock {
@@ -1497,7 +1498,7 @@ fn run_seed(seed: u64) {
         macs: Mutex::new(Vec::new()),
         noted: AtomicU64::new(0),
         breaches: Mutex::new(Vec::new()),
-        events: Mutex::new(Vec::new()),
+        events: Mutex::new(Trace::default()),
         quiet: AtomicBool::new(false),
         clients_done: AtomicU64::new(0),
         done: AtomicBool::new(false),
@@ -1521,10 +1522,7 @@ fn run_seed(seed: u64) {
     handle.spawn(OUTSIDE, "chaos", Box::pin(chaos(w.clone())));
     let done = w.clone();
     let end = exec.run(2_000_000_000, move || done.done.load(Ordering::Relaxed));
-    let story = || {
-        let e = w.events.lock().unwrap();
-        e[e.len().saturating_sub(200)..].join("\n")
-    };
+    let story = || w.events.lock().unwrap().recent().join("\n");
     assert_eq!(
         end,
         RunEnd::Stopped,
@@ -1550,6 +1548,7 @@ fn run_seed(seed: u64) {
         exec.run(50_000_000, move || o.lock().unwrap().is_some());
         logs.insert(s, out.lock().unwrap().take().unwrap());
     }
+    handle.kill_node(OUTSIDE);
     let mut breaches = w.breaches.lock().unwrap().clone();
     // A turn's epoch is one its shard's log holds; an actor's logical time
     // never goes back; a message's receiver runs no earlier than its sender.
@@ -1598,14 +1597,9 @@ fn run_seed(seed: u64) {
         "seed {seed}: {breaches:#?}\n{}",
         story()
     );
-    assert!(
-        used > 0 && linked > 0 && scrubbed > 0,
-        "seed {seed}: {used} and {linked} HMACs above shard 0, {scrubbed} scrubbed messages\n{}",
-        story()
-    );
     let noted = w.noted.load(Ordering::Relaxed);
     assert!(
-        erasures > 0 && sealed > 20 && noted > 20,
+        sealed > 20 && noted > 20,
         "seed {seed}: {erasures} erasures, {sealed} sealed values above shard 0, {noted} notes\n{}",
         story()
     );
@@ -1622,15 +1616,22 @@ fn run_seed(seed: u64) {
          {erasures} erasures, {sealed} sealed values above shard 0 of {noted} notes, barrier at epoch {barrier}, log entries {:?}, {deaths} deaths in the last events",
         logs.values().map(Vec::len).collect::<Vec<_>>()
     );
+    (
+        [used > 0, linked > 0, scrubbed > 0, erasures > 0],
+        w.events.lock().unwrap().hash(),
+    )
 }
 
 #[test]
 fn messages_between_shards_arrive_once_and_epochs_switch_together() {
-    let seeds: Vec<u64> = match std::env::var("KRONIK_SIM_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..SEEDS).collect(),
-    };
-    for seed in seeds {
-        run_seed(seed);
-    }
+    support::run(
+        SEEDS,
+        [
+            "a stored-secret HMAC above shard 0",
+            "a linked-secret HMAC above shard 0",
+            "a scrubbed message",
+            "an erasure",
+        ],
+        run_seed,
+    );
 }

@@ -22,6 +22,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -46,7 +48,7 @@ use kronik_sim::bao::SimNet;
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
 use kronik_sim::scenario::ROOM;
-use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
+use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, Trace};
 use kronik_store::Store;
 use kronik_store::sql::{MemOpener, SqlPool};
 use prost::Message as _;
@@ -138,7 +140,7 @@ struct World {
     /// When the processes died.
     died: Mutex<BTreeMap<Pid, Duration>>,
     breaches: Mutex<Vec<String>>,
-    events: Mutex<Vec<String>>,
+    events: Mutex<Trace>,
     quiet: AtomicBool,
     clients_done: AtomicU64,
     done: AtomicBool,
@@ -220,8 +222,7 @@ impl World {
     }
 
     fn event(&self, msg: String) {
-        let now = self.handle.now().as_millis();
-        self.events.lock().unwrap().push(format!("{now} ms: {msg}"));
+        self.events.lock().unwrap().push(self.handle.now(), msg);
     }
 
     fn node(&self, s: u32) -> Option<(Pid, Arc<Node>)> {
@@ -820,8 +821,7 @@ fn logged(logs: &BTreeMap<u32, Vec<(Lsn, Record)>>) -> BTreeMap<String, Logged> 
     out
 }
 
-/// Returns how many connections survived a change of their shard's leader.
-fn run_seed(seed: u64) -> usize {
+fn run_seed(seed: u64) -> ([bool; 1], String) {
     let exec = Executor::new(seed);
     let handle = exec.handle();
     let seat = || Seat {
@@ -841,7 +841,7 @@ fn run_seed(seed: u64) -> usize {
         sessions: Mutex::new(Vec::new()),
         died: Mutex::new(BTreeMap::new()),
         breaches: Mutex::new(Vec::new()),
-        events: Mutex::new(Vec::new()),
+        events: Mutex::new(Trace::default()),
         quiet: AtomicBool::new(false),
         clients_done: AtomicU64::new(0),
         done: AtomicBool::new(false),
@@ -855,10 +855,7 @@ fn run_seed(seed: u64) -> usize {
     handle.spawn(OUTSIDE, "chaos", Box::pin(chaos(w.clone())));
     let done = w.clone();
     let end = exec.run(2_000_000_000, move || done.done.load(Ordering::Relaxed));
-    let story = || {
-        let e = w.events.lock().unwrap();
-        e[e.len().saturating_sub(200)..].join("\n")
-    };
+    let story = || w.events.lock().unwrap().recent().join("\n");
     assert_eq!(
         end,
         RunEnd::Stopped,
@@ -882,6 +879,7 @@ fn run_seed(seed: u64) -> usize {
         exec.run(50_000_000, move || o.lock().unwrap().is_some());
         logs.insert(s, out.lock().unwrap().take().unwrap());
     }
+    handle.kill_node(OUTSIDE);
     let mut breaches = w.breaches.lock().unwrap().clone();
     let facts = logged(&logs);
     let mut accepted = [0usize; SHARDS as usize];
@@ -994,18 +992,14 @@ fn run_seed(seed: u64) -> usize {
         "seed {seed}: connections {accepted:?} by shard, {survived} survived a change of their \
          shard's leader, {restarted} ended with their gateway, {frames} frames to clients"
     );
-    survived
+    ([survived > 0], w.events.lock().unwrap().hash())
 }
 
 #[test]
 fn connections_to_every_shard_keep_their_order_across_leader_changes() {
-    let seeds: Vec<u64> = match std::env::var("KRONIK_SIM_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..SEEDS).collect(),
-    };
-    let survived: usize = seeds.iter().map(|seed| run_seed(*seed)).sum();
-    assert!(
-        survived > 0 || seeds.len() == 1,
-        "no connection survived a change of its shard's leader"
+    support::run(
+        SEEDS,
+        ["a connection surviving a shard leader change"],
+        run_seed,
     );
 }
