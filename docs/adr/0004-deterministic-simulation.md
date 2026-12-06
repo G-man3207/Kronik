@@ -523,6 +523,8 @@ over fifty million steps.
 | `no-rerun` | `effects` | An unsafe effect was sent under two keys | 34 |
 | `hash-map-rerun-order` | `effects` | The trace hash differs for the same seed | about 45 |
 | `deliver-before-fsync` | `connections` | C3 (M24) | 100 |
+| `skip-secret-version` | `allocator` | Version numbers are not dense after the fence (M23) | 100 |
+| `no-secret-timeout-fallback` | `secret-outage` | A turn cannot use its cached secret during an outage (M23) | 25 |
 | `blob-skip-ensure-durable` | `blobs` | B1: a record's blob is not whole (M26) | 55 |
 | `blob-sweep-ignores-leases` | `blobs` | A blob that a guest wrote is gone | 12 |
 | `blob-sweep-ignores-touches` | `blobs` | A blob that a guest wrote is gone | 4 |

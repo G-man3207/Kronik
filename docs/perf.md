@@ -983,6 +983,9 @@ acceptance scripts at the end of the list with the commands below. It does not r
   - With `--scenario webhook` and
     `KRONIK_DST_RELAY=examples/dist/webhook-relay-ts.wasm`, the webhook
     workload uses the TypeScript relay.
+  - `dst-seeds` explicitly runs `--scenario allocator` (secret version
+    allocation under crashes) and `--scenario secret-outage` (turns while a
+    backend hangs), each with `--twice` over 10,000 seeds.
   - `--scenario blobs` is the blob workload (M26 §14).
   - `KRONIK_DST_TRACE=1` prints every line of a seed's trace as it happens.
 - **DST mutation suite:** the `dst-seeds` job also runs

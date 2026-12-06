@@ -18,6 +18,10 @@ the code; a plan is not a pass.
 | B5 proof and docs | `secret_backends.rs`; `scripts/e2e-secrets.py`; `scripts/e2e-secrets.py --cloud`; the `[secrets]` table and the troubleshooting sections of the operations guide; the CLI, JSON, OpenAPI and error references | `scripts/e2e-secrets.py`, see below; the `nightly` workflow's `secret-backends` job runs it | `scripts/e2e-secrets.py --cloud` has **not been run**: the project has no AWS, GCP or Azure account for it |
 | B6 PKCS#11 | the `kronik-keyhelper` crate and its default-off release asset (ADR 0093); `[keys] source = "pkcs11"`; `keys enroll` | `scripts/e2e-pkcs11.py` against SoftHSM2 2.6.1 with a **development build** of `kronik` and `kronik-keyhelper --features pkcs11`, and with the **v0.6.0 release artifacts** (musl daemon, glibc helper asset); the `nightly` workflow's `pkcs11` job builds and runs both; since #1105 also shipping and a staged restore, the migration with `keys wrap`, a wrong version, AAD or tag, a replaced or duplicate module, token or key, and a helper that hangs; see below | a physical HSM; the rest of ADR 0093's acceptance list (its amendment of 2026-12-04 says which) |
 
+`scripts/ci.sh dst` runs the B2 `allocator` and B3 `secret-outage` scenarios
+with 200 seeds each. The `nightly` workflow's `dst-seeds` job runs them with
+10,000 each. Both compare traces from two runs of each seed.
+
 **`scripts/e2e-secrets.py`, 2026-11-13** (a development build of `kronik`,
 0.5.0-dev, SHA-256 `55fe5dd7…cb38514`; images by digest, ports on loopback):
 

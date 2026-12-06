@@ -115,6 +115,18 @@ const MUTANTS: &[Mutant] = &[
         caught_by: "C3: ",
     },
     Mutant {
+        name: "skip-secret-version",
+        mutation: Mutation::Node(kronik_sched::Mutation::SkipSecretVersion),
+        scenario: "allocator",
+        caught_by: "versions are not dense after the fence",
+    },
+    Mutant {
+        name: "no-secret-timeout-fallback",
+        mutation: Mutation::Node(kronik_sched::Mutation::NoSecretTimeoutFallback),
+        scenario: "secret-outage",
+        caught_by: "a cached secret was not used",
+    },
+    Mutant {
         name: "blob-skip-ensure-durable",
         mutation: Mutation::Blob(BlobMutation::SkipEnsureDurable),
         scenario: "blobs",

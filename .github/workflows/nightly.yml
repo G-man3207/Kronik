@@ -5,8 +5,8 @@ name: nightly
 # (a manual CI run uses DST with 200 seeds): the crash test for 1,000 cycles
 # (scripts/chaos.py), the crash test under retention
 # (scripts/chaos-retention.py), the runbook drills
-# (scripts/runbook-drills.py), DST with 10,000 seeds over every scenario, over
-# the rebuild workload and over the webhook workload with webhook-relay-ts
+# (scripts/runbook-drills.py), DST with 10,000 seeds over every scenario and
+# a second webhook run with webhook-relay-ts
 # (scripts/dst.sh), and a DST run of 1,000,000 steps. Also the release
 # build (scripts/release.sh, static musl binaries for x86_64 and aarch64),
 # which no ordinary CI job compiles. And acceptance scripts that need no
@@ -422,7 +422,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Every scenario (counter, effects, wasi-http, webhook with
+      # The default scenarios (counter, effects, wasi-http, webhook with
       # webhook-relay-rs, connections), each seed twice to check determinism,
       # and identity replay of every connections run (M24 C8). dst.sh keeps
       # the shards' output in $TMPDIR.
@@ -436,10 +436,12 @@ jobs:
       # full-store windows and targeted crashes.
       - name: DST, blob workload
         run: TMPDIR="$RUNNER_TEMP" scripts/dst.sh 0..10000 "$(nproc)" --scenario blobs --twice
-      # The mutation suite (ADR 0004 §7): each deliberate bug in the log, the
-      # scheduler and the blob store must make the check that is there for it
-      # fail for some seed. A bug that no check catches any more is a workload
-      # that lost its teeth.
+      - name: DST, secret version allocator
+        run: TMPDIR="$RUNNER_TEMP" scripts/dst.sh 0..10000 "$(nproc)" --scenario allocator --twice
+      - name: DST, secret backend outage
+        run: TMPDIR="$RUNNER_TEMP" scripts/dst.sh 0..10000 "$(nproc)" --scenario secret-outage --twice
+      # The mutation suite (ADR 0004 §7): each deliberate bug must make the
+      # check that is there for it fail for some seed.
       - name: DST, every deliberate bug is caught
         run: cargo test --locked --release -p kronik-sim --test dst -- --mutants --seeds 0..1000
       - name: Keep the shards' output
