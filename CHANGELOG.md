@@ -6,8 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
-- **Security: Wasmtime 50.0.4 (#1169).** Existing data needs a passing
-  `kronik upgrade check` with the new binary before startup. The patch
+- **Cluster upgrade checks cover only shard 0 (#1186).** `kronik upgrade
+  check` warns when run on a multi-shard member. Other shards do not check
+  the report at start; there is no supported engine change for such a cluster.
+- **Security: Wasmtime 50.0.4 (#1169).** On a single node, existing data
+  needs a passing `kronik upgrade check` with the new binary before startup. The patch
   fixes 18 advisories without changing the engine settings or ignoring any
   advisory. Their reach in the v0.6.5 daemon, by RUSTSEC-2026 identifier:
   - **0634, 0637, 0638, 0646:** Kronik compiles untrusted components with

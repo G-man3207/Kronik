@@ -181,3 +181,4 @@
 - [ADR 0179: A follower copies its leader's snapshots](adr/0179-a-follower-copies-its-leaders-snapshots.md)
 - [ADR 0180: Connections and foreign calls in a cluster of several shards](adr/0180-connections-and-foreign-calls-in-a-cluster.md)
 - [ADR 0181: Privacy mode and erasure in a cluster of several shards](adr/0181-privacy-mode-and-erasure-in-a-cluster.md)
+- [ADR 0182: Scope of a cluster member's engine check](adr/0182-cluster-upgrade-check-scope.md)
