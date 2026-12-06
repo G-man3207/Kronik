@@ -1263,6 +1263,12 @@ actor's shard. The API socket and `admin_listen` answer only on the leader
 of shard 0. A request that fails with `NOT_LEADER` during an election is
 safe to retry with the same `Idempotency-Key`.
 
+`kronik send` to an actor of another shard waits through an election as
+well. If it fails and says the message may have run, that shard's leader
+may have committed the turn although its answer was lost: run
+`kronik history <KIND/KEY>` before sending again, since a new `send` is a
+new message, not a retry of the first.
+
 To take a member out, run `kronik cluster leave` on it while its daemon
 runs; it returns once every shard has removed the member, and then you stop
 the daemon. If that daemon has not answered once, the command fails within

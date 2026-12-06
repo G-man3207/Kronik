@@ -41,7 +41,8 @@ pub trait ClusterLink: Send + Sync + 'static {
     /// more than one shard, a node starts a turn only under this epoch.
     fn barrier_epoch(&self) -> u64;
     /// Runs `jobs` on the node that leads `shard`, in order; resolves with
-    /// their results once each one's turn has committed.
+    /// one result per input. A link-level `NotLeader` means no job was
+    /// dispatched; a lost answer after dispatch is `Unavailable` instead.
     fn run(
         &self,
         shard: u32,
@@ -496,6 +497,10 @@ impl Node {
         let mut job = job;
         let erasures = self.leaves_shard(&mut job.input, job.born);
         let message = mailbox_message(&job.input);
+        let operator = matches!(
+            &job.input.kind,
+            Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Operator as i32
+        );
         let connection = connection_event(Some(&job.input));
         let gateway = match connection {
             Some((_, ConnectionEvent::Open)) => self.hub.session().to_owned(),
@@ -546,14 +551,31 @@ impl Node {
                     () = reply.closed() => return,
                     done = link.run(shard, vec![remote.clone()]) => done,
                 };
-                let done = done
-                    .and_then(|mut d| {
-                        d.pop().ok_or_else(|| {
-                            ApiError::new(ErrorCode::Internal, "a shard answered nothing")
-                        })
-                    })
-                    .and_then(RemoteDone::result);
+                let not_dispatched = matches!(&done, Err(e) if e.code == ErrorCode::NotLeader);
+                let done = done.and_then(|results| {
+                    let [result] = <[_; 1]>::try_from(results)
+                        .map_err(|_| internal("expected one result from the shard"))?;
+                    result.result()
+                });
                 match done {
+                    Err(e) if operator && !not_dispatched && transient(&e) => {
+                        tracing::warn!(
+                            shard,
+                            actor = %to,
+                            error = %e.message,
+                            "an operator's message may have run on another shard: it is not sent again"
+                        );
+                        let error = ApiError::new(
+                            e.code,
+                            format!(
+                                "the message to {to} may have run on shard {shard}: {}",
+                                e.message
+                            ),
+                        )
+                        .with_hint(format!("Check `kronik history {to}` before sending again."));
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
                     Err(e) if transient(&e) => {
                         env.clock.sleep(wait).await;
                         wait = (wait * 2).min(Duration::from_secs(2));

@@ -756,7 +756,7 @@ Default hint: This is a bug in Kronik; please report it with the daemon log.
 
 Something failed inside Kronik that should not fail: this is a bug. Kronik uses this code instead of guessing a more specific one, so that clients do not act on a wrong diagnosis.
 
-To fix it, report the bug with the message, the request and the daemon log. Retrying may or may not help.
+To fix it, report the bug with the message, the request and the daemon log. Retrying may or may not help. If a cross-shard `kronik send` says its message may have run, check `kronik history <KIND/KEY>` before sending again; the turn may already have performed effects.
 
 ## KEYSTORE_INCOMPLETE
 
@@ -1446,6 +1446,8 @@ Default hint: Retry shortly; if it persists, check the daemon log.
 The daemon cannot serve the request right now: it is starting or shutting down, it stopped accepting turns after a fatal error such as a failed log write, or the data directory's file system is below `[log] disk_reserve`, where new inputs and changes are refused until there is room. This code exists so that clients can tell a temporary state of the daemon from an error in their request.
 
 To fix it, retry shortly. If it persists, read the message and the daemon log. Below the reserve, free disk space (old snapshots, foreign actors' data; `kronik foreign remove` and rollback still work) or lower the reserve. After a fatal error, fix the cause, for example a full disk, and restart the daemon.
+
+For a cross-shard `kronik send`, if the message says it may have run, **do not retry blindly**. The leader may have committed the turn even though its answer was lost. Check `kronik history <KIND/KEY>`; a new send can repeat the change.
 
 For `serve`, `restore`, `keys wrap` or first key creation during `serve --init`, this also means another daemon or offline operation owns the data-directory lock. Stop that owning process, or use a different `--data-dir`. A missing or stale API socket is not evidence that the directory is free. Do not remove key files or bypass the ownership check.
 

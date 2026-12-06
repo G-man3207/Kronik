@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A lost answer no longer repeats a cross-shard `kronik send` (#1170).**
+  If the message may have run, the command reports that uncertainty and
+  points to the actor's history instead of sending it a second time.
+
 - **Security: Wasmtime 50.0.4 (#1169).** Existing data needs a passing
   `kronik upgrade check` with the new binary before startup. The patch
   fixes 18 advisories without changing the engine settings or ignoring any
