@@ -1394,6 +1394,16 @@ With `--shards` above 1, `kronik cluster init` refuses a node whose retention
 has already deleted the start of its log. Upgrade every member: followers of
 an older leader keep their whole log.
 
+Those per-shard snapshots are copies on the members' disks, not a backup in
+object storage. `[ship]` uploads shard 0's log and snapshots only. With several
+shards, `kronik restore` brings back shard 0's actors and none of the others:
+if all members are lost, the bucket cannot recover those other actors.
+`ship` in `GET /v1/health` and `kronik_ship_behind_seconds` report on shard 0
+only, even when they show no lag. If the bucket must cover the whole cluster's
+retained history, choose `--shards 1` at `kronik cluster init`. On `main`, a
+member warns at startup when `[ship] enabled = true` and the cluster has more
+than one shard. Release `v0.6.5` ships shard 0 only without that warning.
+
 A member that was stopped for less than `history` gets the entries it lacks
 from each shard's leader: from the leader's memory, which holds the shard's
 newest 64 MiB (shard 0) or 64 MiB divided by the number of shards and at
@@ -2264,7 +2274,8 @@ lists subjects whose sealed values have no key, and exits 1.
 ## Shipping to object storage
 
 With shipping on, the daemon copies the log, its snapshots and the deployed
-code to an S3 bucket every 10 seconds:
+code to an S3 bucket every 10 seconds. On a [cluster](#a-cluster), only
+shard 0's log and snapshots reach the bucket.
 
 ```toml
 [ship]
