@@ -45,20 +45,21 @@ lease does not see that, because Raft travels on connections of its own.
    keystore and secrets, and Raft's frames. On a slow link, a ping's answer
    can queue behind megabytes of their data.
 
-A call or outbox message can be retried after a lost `/run/<s>` answer:
-the leader deduplicates it. An operator's root input (`kronik send`) has
-no recorded outcome indexed by message id. Retry it only if the link
-refused the batch before dispatch (`NOT_LEADER`: no leader was known, or
-the endpoint did not run that shard). A lost or malformed reply, or the
-turn's own `INTERNAL`, does not establish that the turn did not run. In
-that case return the error, say that the message may have run, and point
-the operator to the actor's history. A new `send` is a new root, not a
-retry of the old one (amended 2026-12-06, #1170).
+A call or outbox message can be retried after a lost `/run/<s>` answer
+or the leader's own `INTERNAL`: the leader deduplicates it, and answers a
+resend from the call's saved outcome or the message's delivery. An
+operator's root input (`kronik send`) has no recorded outcome indexed by
+message id. Retry it only if the link refused the batch before dispatch
+(`NOT_LEADER`: no leader was known, the endpoint did not run that shard,
+or no connection to the leader could be made). A lost or malformed reply,
+or the turn's own `INTERNAL`, does not establish that the turn did not
+run. In that case return the error, say that the message may have run, and
+point the operator to the actor's history. A new `send` is a new root, not
+a retry of the old one (amended 2026-12-06, #1170).
 
-A ping can wait behind a large batch that
-is still uploading, but only behind what the kernel's send buffer holds.
-The old 10 s bound covered the whole upload, so it was the stricter of the
-two.
+A ping can wait behind a large batch that is still uploading, but only
+behind what the kernel's send buffer holds. The old 10 s bound covered the
+whole upload, so it was the stricter of the two.
 
 ## Alternatives
 
