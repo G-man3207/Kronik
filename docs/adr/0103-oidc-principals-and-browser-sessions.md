@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-30
+- **Updated:** 2026-12-06 (a refused login or callback returns the browser to the UI)
 
 ## Context
 
@@ -183,7 +184,10 @@ live publication and actual cluster evidence remain required for acceptance.
 
 Startup reads, but never auto-admits or replaces, durable configuration.
 An unreachable provider, exclusive-CA failure or valid startup-profile mismatch
-leaves OIDC inactive with a sanitized 503/status reason; ordinary bearer and
+leaves OIDC inactive with a sanitized status reason on the session endpoint.
+A browser login or callback that cannot complete redirects to
+`/ui/?sign_in=refused` instead of an error document. The daemon logs the
+cause class and not the code, state, cookie or subject. Ordinary bearer and
 verified Unix administration remain available. The existing reason/dry-run
 admin configuration endpoint admits a corrected profile or explicitly
 reinitializes an unchanged one. Provider I/O is outside the publication fence;

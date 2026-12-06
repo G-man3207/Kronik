@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A refused OIDC sign-in returns the reviewer to the admin UI (#1191).**
+  Login and the callback answered every refusal with the same
+  `UNAUTHENTICATED` JSON document, so the browser stayed on the callback
+  URL with the authorization code and state in the address bar, and the
+  daemon logged nothing an operator could use. A refusal is now a redirect
+  to `/ui/?sign_in=refused`. The page says sign-in failed, links to sign-in
+  again, and moves focus to that error. The daemon logs the cause class
+  (`no_binding`, `expired_or_reused`, `provider_error` or `unavailable`)
+  and not the code, state, cookie or subject.
 - **A member that joins again with an empty log catches up from the same
   leader (#1184).** The leader kept the match point from the member's old
   disk, so every refusal of that index was probed again there: the member

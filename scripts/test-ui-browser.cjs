@@ -308,8 +308,8 @@ async function main() {
     const current = await session();
     check(current.authenticated === false && current.oidc_enabled === false && current.oidc_reason === reason, 'inactive-session-' + label);
     const denied = await context.request.get(origin + '/v1/auth/login', {maxRedirects: 0});
-    check(denied.status() === 503 &&
-      !(denied.headers()['set-cookie'] || '').includes('__Host-kronik-session='), 'inactive-login-503-' + label);
+    check(denied.status() === 303 && denied.headers()['location'] === '/ui/?sign_in=refused' &&
+      !(denied.headers()['set-cookie'] || '').includes('__Host-kronik-session='), 'inactive-login-redirects-' + label);
     const local = await localControl('GET');
     const remote = await adminControl('GET');
     check(!local.active && local.oidc_reason === reason && sameReceipt(local, remote), 'ordinary-Unix-and-M5-Admin-survive-' + label);
@@ -332,7 +332,7 @@ async function main() {
       'real-old-epoch-code-state-nonce-PKCE-issued-' + label);
     await transition();
     const denied = await transport(authorization.headers.location, {ca, headers: {Cookie: binding.split(';')[0]}});
-    check([401, 503].includes(denied.status) &&
+    check(denied.status === 303 && denied.headers.location === '/ui/?sign_in=refused' &&
       !(denied.headers['set-cookie'] || []).some(value => /^__Host-kronik-session=([^;]+)/.test(value)),
       'old-pending-callback-cannot-mint-session-after-' + label);
     check((await context.cookies(origin)).every(cookie => cookie.name !== '__Host-kronik-session') &&
@@ -362,9 +362,22 @@ async function main() {
     // Redirected callback evidence comes from the real response, not interception.
     const callbackHeaders = await callbackResponse.request().allHeaders();
     callbackReplay = {url: callbackResponse.url(), cookie: callbackHeaders.cookie || ''};
-    check(success ? [302, 303].includes(callbackResponse.status()) : callbackResponse.status() === 401, 'OIDC-callback-validation-' + selected);
-    await page.waitForURL(url => url.origin === origin && !url.pathname.endsWith('/v1/auth/login'), {timeout: 15000});
-    if (sessionReady) await (await sessionReady).finished();
+    if (success) {
+      check([302, 303].includes(callbackResponse.status()), 'OIDC-callback-validation-' + selected);
+      await page.waitForURL(url => url.origin === origin && !url.pathname.endsWith('/v1/auth/login'), {timeout: 15000});
+      if (sessionReady) await (await sessionReady).finished();
+    } else {
+      check(callbackResponse.status() === 303, 'OIDC-callback-validation-' + selected);
+      check((callbackResponse.headers()['location'] || '') === '/ui/?sign_in=refused', 'OIDC-callback-redirect-' + selected);
+      await page.waitForURL(url => url.origin === origin && (url.pathname === '/ui' || url.pathname === '/ui/'), {timeout: 15000});
+      await page.locator('#error').waitFor({state: 'visible'});
+      const landed = new URL(page.url());
+      check(!landed.searchParams.has('code') && !landed.searchParams.has('state'), 'refused-callback-left-code-and-state-' + selected);
+      const text = await page.locator('#error').innerText();
+      check(text.includes('Sign-in failed') && text.includes('Sign in again'), 'refused-callback-says-what-to-do-' + selected);
+      check(await page.locator('#error a[href="/v1/auth/login"]').count() === 1, 'refused-callback-sign-in-link-' + selected);
+      await page.waitForFunction(() => document.activeElement && document.activeElement.id === 'error');
+    }
     const current = await session();
     check(current.authenticated === success, 'OIDC-session-' + selected);
     const after = (await mode(selected)).stats;
@@ -797,14 +810,14 @@ async function main() {
   const unboundAuthorization = await transport(unboundLogin.headers.location, {ca});
   check(unboundAuthorization.status === 302, 'unbound-flow-gets-real-code');
   const unboundCallback = await transport(unboundAuthorization.headers.location, {ca});
-  check(unboundCallback.status === 401 && !(unboundCallback.headers['set-cookie'] || []).some(value => value.startsWith('__Host-kronik-session=') && !value.startsWith('__Host-kronik-session=;')), 'callback-requires-browser-binding');
+  check(unboundCallback.status === 303 && unboundCallback.headers.location === '/ui/?sign_in=refused' && !(unboundCallback.headers['set-cookie'] || []).some(value => value.startsWith('__Host-kronik-session=') && !value.startsWith('__Host-kronik-session=;')), 'callback-requires-browser-binding');
 
   const reviewer = await login();
   check(reviewer.scopes.includes('pii:read'), 'positive-control-reviewer-has-pii-read');
   const approvalIdentity = reviewer.principal;
   check(callbackReplay !== null && callbackReplay.cookie.includes('__Host-kronik-login='), 'successful-bound-callback-observed');
   const replayedCallback = await transport(callbackReplay.url, {ca, headers: {Cookie: callbackReplay.cookie}});
-  check(replayedCallback.status === 401, 'successful-bound-callback-cannot-be-replayed');
+  check(replayedCallback.status === 303 && replayedCallback.headers.location === '/ui/?sign_in=refused' && !(replayedCallback.headers['set-cookie'] || []).some(value => value.startsWith('__Host-kronik-session=') && !value.startsWith('__Host-kronik-session=;')), 'successful-bound-callback-cannot-be-replayed');
   const wasm = filename => fs.readFileSync(filename).toString('base64');
   await api('POST', '/v1/deployments', {wasm_base64: wasm(config.counter), reason: 'Synthetic M27 counter deployment', dry_run: false});
   // Fork replay fixes capability policy at its base, before the recorded traffic.

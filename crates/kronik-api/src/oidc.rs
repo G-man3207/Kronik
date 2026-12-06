@@ -29,6 +29,8 @@ use crate::{ApiRequest, Query, bad, reason};
 const LOGIN_COOKIE: &str = "__Host-kronik-login";
 const SESSION_COOKIE: &str = "__Host-kronik-session";
 const SESSION_PREFIX: &str = "kronik_ui_";
+/// A refused browser sign-in. One fixed address: no code, state, cookie or subject.
+const REFUSED_SIGN_IN: &str = "/ui/?sign_in=refused";
 const LOGIN_MS: u64 = 5 * 60 * 1000;
 const SESSION_MS: u64 = 60 * 60 * 1000;
 const MAX_PENDING: usize = 256;
@@ -56,6 +58,58 @@ pub struct Binding {
 fn denied() -> ApiError {
     ApiError::new(ErrorCode::Unauthenticated, "OIDC login or browser session is invalid, expired, revoked, or not authorized")
         .with_hint("Sign in again; an operator must explicitly map the verified issuer and subject to a live scoped token.")
+}
+
+/// Why a browser sign-in was refused. The log carries this class and nothing
+/// from the request: not the code, the state, a cookie or the subject. The
+/// browser is sent to [`REFUSED_SIGN_IN`] and shown one fixed message.
+#[derive(Clone, Copy)]
+enum SignInClass {
+    /// No binding maps the subject, or the bound token is missing or revoked.
+    NoBinding,
+    /// The login expired, was already used, or does not match this browser.
+    ExpiredOrReused,
+    /// The provider denied the login, or its token could not be verified.
+    Provider,
+    /// OIDC is inactive, or sign-in could not be started.
+    Unavailable,
+}
+
+impl SignInClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoBinding => "no_binding",
+            Self::ExpiredOrReused => "expired_or_reused",
+            Self::Provider => "provider_error",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+fn noted(class: SignInClass, error: ApiError) -> ApiError {
+    // The daemon logs through tracing. Library tests build this crate without
+    // the server feature, and they still exercise the refusal itself.
+    let class = class.as_str();
+    #[cfg(feature = "server")]
+    tracing::warn!(class, "OIDC sign-in refused");
+    #[cfg(not(feature = "server"))]
+    let _ = class;
+    error
+}
+
+fn refusal(class: SignInClass) -> ApiError {
+    noted(class, denied())
+}
+
+/// A denial while the session is being recorded is the login no longer being
+/// valid. A storage failure stays an error, so it is not presented as a
+/// completed refusal.
+fn completion_refusal(error: ApiError) -> ApiError {
+    if error.code == ErrorCode::Unauthenticated {
+        noted(SignInClass::ExpiredOrReused, error)
+    } else {
+        error
+    }
 }
 
 fn https(value: &str) -> Result<Url, ApiError> {
@@ -480,6 +534,27 @@ fn redirect(location: String, cookie: String) -> Response {
         content_type: "text/plain; charset=utf-8",
         body: Bytes::new(),
         headers: Arc::new(vec![("location", location), ("set-cookie", cookie)]),
+    }
+}
+
+/// A refused login or callback returns the browser to the UI. The vague
+/// [`denied`] JSON stays available to every other caller; this path is only
+/// the human sign-in, and a JSON document there has no way back.
+fn browser_sign_in(result: Result<Response, ApiError>) -> Result<Response, ApiError> {
+    match result {
+        Ok(response) => Ok(response),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::Unauthenticated | ErrorCode::Unavailable | ErrorCode::BadRequest
+            ) =>
+        {
+            Ok(redirect(
+                REFUSED_SIGN_IN.into(),
+                cookie(LOGIN_COOKIE, "", 0),
+            ))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1191,8 +1266,10 @@ impl BrowserAuth {
                 },
                 Err(error) => Err(error),
             },
-            ("GET", ["v1", "auth", "login"]) => self.login(),
-            ("GET", ["v1", "auth", "callback"]) => self.callback(req, cookies, api).await,
+            ("GET", ["v1", "auth", "login"]) => browser_sign_in(self.login()),
+            ("GET", ["v1", "auth", "callback"]) => {
+                browser_sign_in(self.callback(req, cookies, api).await)
+            }
             ("POST", ["v1", "auth", "logout"]) => match original {
                 Some(original) => self.logout(req, api, original).await,
                 None => Err(denied()),
@@ -1257,9 +1334,12 @@ impl BrowserAuth {
     fn login(&self) -> Result<Response, ApiError> {
         let mut inner = self.state();
         if !inner.admitted {
-            return Err(inactive());
+            return Err(noted(SignInClass::Unavailable, inactive()));
         }
-        let provider = inner.provider.clone().ok_or_else(inactive)?;
+        let provider = inner
+            .provider
+            .clone()
+            .ok_or_else(|| noted(SignInClass::Unavailable, inactive()))?;
         let now = self.env.clock.wall_ms();
         let state = random(&self.env);
         let browser = random(&self.env);
@@ -1269,7 +1349,8 @@ impl BrowserAuth {
             &ring::digest::SHA256,
             verifier.as_bytes(),
         ));
-        let mut url = https(&provider.discovery.authorization_endpoint)?;
+        let mut url = https(&provider.discovery.authorization_endpoint)
+            .map_err(|error| noted(SignInClass::Unavailable, error))?;
         url.query_pairs_mut().extend_pairs([
             ("response_type", "code"),
             ("client_id", provider.profile.client_id.as_str()),
@@ -1282,12 +1363,14 @@ impl BrowserAuth {
         ]);
         inner.pending.retain(|_, pending| pending.expires > now);
         if inner.pending.len() >= MAX_PENDING {
-            return Err(ApiError::new(
-                ErrorCode::Unavailable,
-                "too many pending OIDC logins",
+            return Err(noted(
+                SignInClass::Unavailable,
+                ApiError::new(ErrorCode::Unavailable, "too many pending OIDC logins"),
             ));
         }
-        let revision = inner.revision.ok_or_else(denied)?;
+        let revision = inner
+            .revision
+            .ok_or_else(|| noted(SignInClass::Unavailable, denied()))?;
         let generation = inner.runtime_generation;
         inner.pending.insert(
             digest(&state),
@@ -1386,58 +1469,76 @@ impl BrowserAuth {
         cookies: Option<&str>,
         api: &crate::Api,
     ) -> Result<Response, ApiError> {
-        let physical = self.tokens.execution()?.clone();
-        let query = Query::parse(&req.query)?;
+        let physical = self
+            .tokens
+            .execution()
+            .map_err(|error| noted(SignInClass::Unavailable, error))?
+            .clone();
+        let query =
+            Query::parse(&req.query).map_err(|error| noted(SignInClass::ExpiredOrReused, error))?;
         if query.0.len() > 4
             || query
                 .0
                 .iter()
                 .any(|(key, _)| query.0.iter().filter(|(other, _)| other == key).count() != 1)
         {
-            return Err(denied());
+            return Err(refusal(SignInClass::ExpiredOrReused));
         }
         let state = query
             .get("state")
             .filter(|value| value.len() == 43)
-            .ok_or_else(denied)?;
-        let browser = cookie_value(cookies, LOGIN_COOKIE)?
+            .ok_or_else(|| refusal(SignInClass::ExpiredOrReused))?;
+        let browser = cookie_value(cookies, LOGIN_COOKIE)
+            .map_err(|error| noted(SignInClass::ExpiredOrReused, error))?
             .filter(|value| value.len() == 43)
-            .ok_or_else(denied)?;
+            .ok_or_else(|| refusal(SignInClass::ExpiredOrReused))?;
         // Removing before any provider I/O makes even a failed exchange single use.
         let (pending, provider, profile, authority) =
             {
                 let mut inner = self.state();
-                let pending = inner.pending.remove(&digest(state)).ok_or_else(denied)?;
+                let pending = inner
+                    .pending
+                    .remove(&digest(state))
+                    .ok_or_else(|| refusal(SignInClass::ExpiredOrReused))?;
                 if !inner.admitted
                     || inner.revision != Some(pending.revision)
                     || inner.runtime_generation != pending.generation
                 {
-                    return Err(denied());
+                    return Err(refusal(SignInClass::ExpiredOrReused));
                 }
                 let authority: kronik_core::authority::AuthLease = Arc::new(
                     ProviderAuthority::new(self, &inner, physical, pending.expires),
                 );
                 (
                     pending,
-                    inner.provider.clone().ok_or_else(denied)?,
-                    inner.profile.clone().ok_or_else(denied)?,
+                    inner
+                        .provider
+                        .clone()
+                        .ok_or_else(|| refusal(SignInClass::Provider))?,
+                    inner
+                        .profile
+                        .clone()
+                        .ok_or_else(|| refusal(SignInClass::ExpiredOrReused))?,
                     authority,
                 )
             };
-        if pending.browser != digest(browser)
-            || pending.expires <= self.env.clock.wall_ms()
-            || query.get("error").is_some()
+        if pending.browser != digest(browser) || pending.expires <= self.env.clock.wall_ms() {
+            return Err(refusal(SignInClass::ExpiredOrReused));
+        }
+        if query.get("error").is_some()
             || query
                 .get("iss")
                 .is_some_and(|issuer| issuer != profile.issuer)
         {
-            return Err(denied());
+            return Err(refusal(SignInClass::Provider));
         }
-        authority.check()?;
+        authority
+            .check()
+            .map_err(|error| noted(SignInClass::ExpiredOrReused, error))?;
         let code = query
             .get("code")
             .filter(|value| !value.is_empty() && value.len() <= 4096)
-            .ok_or_else(denied)?;
+            .ok_or_else(|| refusal(SignInClass::Provider))?;
         let form = Zeroizing::new(
             url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs([
@@ -1479,22 +1580,51 @@ impl BrowserAuth {
         };
         let claims = tokio::select! {
             biased;
-            () = self.flow_cancelled(pending.revision, pending.generation, pending.expires) => return Err(denied()),
-            claims = exchange => claims?,
+            () = self.flow_cancelled(pending.revision, pending.generation, pending.expires) => {
+                return Err(refusal(SignInClass::ExpiredOrReused));
+            }
+            claims = exchange => claims.map_err(|error| noted(SignInClass::Provider, error))?,
         };
-        authority.check()?;
-        let principal_hash = binding_hash(&self.sealer, &claims.iss, &claims.sub)?;
-        let token_name = Self::binding(&profile, &principal_hash)?;
-        let caller = self.tokens.caller_for_name(token_name).ok_or_else(denied)?;
-        let required = caller.scopes.iter().next().copied().ok_or_else(denied)?;
-        let binding = api.capture_context(self.tokens.capture_name(token_name, required)?, None)?;
+        authority
+            .check()
+            .map_err(|error| noted(SignInClass::ExpiredOrReused, error))?;
+        let principal_hash =
+            binding_hash(&self.sealer, &claims.iss, &claims.sub).map_err(|error| {
+                noted(
+                    if error.code == ErrorCode::Unavailable {
+                        SignInClass::Unavailable
+                    } else {
+                        SignInClass::Provider
+                    },
+                    error,
+                )
+            })?;
+        let token_name = Self::binding(&profile, &principal_hash)
+            .map_err(|error| noted(SignInClass::NoBinding, error))?;
+        let caller = self
+            .tokens
+            .caller_for_name(token_name)
+            .ok_or_else(|| refusal(SignInClass::NoBinding))?;
+        let required = caller
+            .scopes
+            .iter()
+            .next()
+            .copied()
+            .ok_or_else(|| refusal(SignInClass::NoBinding))?;
+        let prepared = self
+            .tokens
+            .capture_name(token_name, required)
+            .map_err(completion_refusal)?;
+        let binding = api
+            .capture_context(prepared, None)
+            .map_err(completion_refusal)?;
         let token_authority = binding.authority;
         let credential = Zeroizing::new(format!("{SESSION_PREFIX}{}", random(&self.env)));
         let now = self.env.clock.wall_ms();
         let expires = claims
             .exp
             .checked_mul(1000)
-            .ok_or_else(denied)?
+            .ok_or_else(|| refusal(SignInClass::Provider))?
             .min(now.saturating_add(SESSION_MS));
         let session = Session {
             principal_hash,
@@ -1515,7 +1645,8 @@ impl BrowserAuth {
                 &claims.sub,
                 required,
             )
-            .await?;
+            .await
+            .map_err(completion_refusal)?;
         let mut response = redirect(
             "/ui/".into(),
             cookie(
@@ -2468,7 +2599,7 @@ mod tests {
 
     #[tokio::test]
     async fn inactive_oidc_preserves_ordinary_bearer_and_unix_authority() {
-        let (configured, credential, bearer, _fixture) = fixture().await;
+        let (configured, credential, bearer, (_dir, node)) = fixture().await;
         let auth = BrowserAuth::open(
             configured.env.clone(),
             configured.tokens.clone(),
@@ -2484,6 +2615,33 @@ mod tests {
             (false, Some(OidcReason::NotConfigured))
         );
         assert_eq!(auth.login().err().unwrap().code, ErrorCode::Unavailable);
+        let api = browser_api(&node, &auth);
+        let mut login = request(String::new());
+        login.bearer = None;
+        login.path = "/v1/auth/login".into();
+        let refused = auth.route(&login, None, &api, None).await.unwrap().unwrap();
+        assert_eq!(refused.status, 303);
+        assert!(
+            refused
+                .headers
+                .iter()
+                .any(|(name, value)| *name == "location" && value == REFUSED_SIGN_IN)
+        );
+        let mut callback = login.clone();
+        callback.path = "/v1/auth/callback".into();
+        callback.query = "code=not-a-code&state=not-a-state".into();
+        let refused = auth
+            .route(&callback, None, &api, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refused.status, 303);
+        assert!(
+            refused
+                .headers
+                .iter()
+                .any(|(name, value)| *name == "location" && value == REFUSED_SIGN_IN)
+        );
         assert!(auth.caller(&request(credential)).is_err());
         let ordinary = request(bearer);
         assert!(auth.caller(&ordinary).unwrap().has(Scope::Read));

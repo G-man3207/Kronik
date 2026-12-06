@@ -78,6 +78,29 @@ fn json_body(response: &Value) -> Value {
         .unwrap_or_else(|error| panic!("{error}: {response}"))
 }
 
+/// A refused sign-in is a redirect to the UI, with neither the authorization
+/// code nor the state, and with no session cookie.
+fn assert_refused(response: &Value) {
+    assert_eq!(response["status"], 303, "{response}");
+    let location = oidc_provider::header(response, "location");
+    assert_eq!(location, "/ui/?sign_in=refused", "{response}");
+    assert!(
+        !location.contains("code=") && !location.contains("state="),
+        "{location}"
+    );
+    assert!(!minted_session(response), "minted a session: {response}");
+    assert!(
+        !response["body"].as_str().unwrap_or("").contains('{'),
+        "refusal returned an error document: {response}"
+    );
+}
+
+fn sign_in_class(daemon: &Daemon, class: &str) -> bool {
+    let log = daemon.log();
+    log.lines()
+        .any(|line| line.contains("OIDC sign-in refused") && line.contains(class))
+}
+
 fn minted_session(response: &Value) -> bool {
     response["headers"].as_array().unwrap().iter().any(|row| {
         row[0].as_str().unwrap().eq_ignore_ascii_case("set-cookie")
@@ -127,18 +150,45 @@ fn admitted() -> (oidc_provider::OwnedOidc, tempfile::TempDir, Daemon) {
 
 #[test]
 fn rejected_id_tokens_complete_the_exchange_and_mint_no_session() {
-    let (mut provider, _dir, _daemon) = admitted();
+    let (mut provider, _dir, daemon) = admitted();
     let origin = provider.origin.clone();
+
+    // No login cookie and no pending state: the callback is not a live login.
+    let bare = provider.request(
+        "GET",
+        &format!("{origin}/v1/auth/callback?code=secret-code&state=secret-state"),
+        json!({}),
+        None,
+    );
+    assert_refused(&bare);
+    assert!(
+        sign_in_class(&daemon, "expired_or_reused"),
+        "{}",
+        daemon.log()
+    );
+    let page = provider.request(
+        "GET",
+        &format!("{origin}{}", oidc_provider::header(&bare, "location")),
+        json!({}),
+        None,
+    );
+    assert_eq!(page["status"], 200, "{page}");
+    let html = page["body"].as_str().unwrap_or("");
+    assert!(
+        html.contains("id=\"error\"") && html.contains("Sign in with OIDC"),
+        "the refusal did not land on the admin UI: {html}"
+    );
+    assert!(!html.contains("secret-code") && !html.contains("secret-state"));
 
     for mode in REJECTED {
         let before = provider.set_mode(mode);
         let callback = provider.exchange();
-        assert_eq!(callback["status"], 401, "{mode}: {callback}");
+        assert_refused(&callback);
         assert!(
-            !minted_session(&callback),
-            "{mode} set a session cookie: {callback}"
+            sign_in_class(&daemon, "provider_error"),
+            "{mode}: {}",
+            daemon.log()
         );
-        assert_eq!(json_body(&callback)["error"]["code"], "UNAUTHENTICATED");
         let after = provider.set_mode(mode);
         assert_eq!(
             count(&after, "authorizations"),
@@ -160,6 +210,26 @@ fn rejected_id_tokens_complete_the_exchange_and_mint_no_session() {
         assert_eq!(json_body(&actors)["error"]["code"], "UNAUTHENTICATED");
     }
 
+    assert_eq!(
+        daemon
+            .log()
+            .lines()
+            .filter(|line| line.contains("OIDC sign-in refused") && line.contains("provider_error"))
+            .count(),
+        REJECTED.len(),
+        "{}",
+        daemon.log()
+    );
+
+    provider.set_mode("unmapped");
+    let unmapped = provider.exchange();
+    assert_refused(&unmapped);
+    assert!(
+        sign_in_class(&daemon, "no_binding"),
+        "a subject with no binding was not distinguished: {}",
+        daemon.log()
+    );
+
     provider.set_mode("valid");
     let login = provider.login();
     assert!(login.principal.starts_with("oidc:"), "{}", login.principal);
@@ -171,6 +241,18 @@ fn rejected_id_tokens_complete_the_exchange_and_mint_no_session() {
     );
     assert_eq!(actors["status"], 200, "{actors}");
     assert!(json_body(&actors)["actors"].is_array());
+}
+
+#[test]
+fn inactive_login_returns_the_reviewer_to_the_ui() {
+    let port = common::free_port();
+    let mut provider = oidc_provider::OwnedOidc::start(format!("https://localhost:{port}"));
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path(), &provider, &format!("127.0.0.1:{port}"));
+    let origin = provider.origin.clone();
+    let login = provider.request("GET", &format!("{origin}/v1/auth/login"), json!({}), None);
+    assert_refused(&login);
+    assert!(sign_in_class(&daemon, "unavailable"), "{}", daemon.log());
 }
 
 #[test]

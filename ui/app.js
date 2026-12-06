@@ -826,11 +826,30 @@
     $("main").focus();
   });
   window.addEventListener("hashchange", () => perform(() => navigate()));
+  // A refused login or callback lands here. The query is fixed and carries
+  // no code, state or subject; it is removed so the address bar stays on /ui/.
+  function announceSignInRefusal() {
+    const params = new URLSearchParams(location.search);
+    if (params.get("sign_in") !== "refused") return;
+    params.delete("sign_in");
+    const query = params.toString();
+    history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+    const box = $("error");
+    const link = element("a", "Sign in with OIDC", { href: "/v1/auth/login" });
+    box.replaceChildren(
+      document.createTextNode("Sign-in failed. Sign in again. If this account should have access, an operator must map it to a live token. "),
+      link
+    );
+    box.hidden = false;
+    box.focus();
+  }
+
   async function boot() {
     authCleared = false;
     try {
       await checkSession();
       await navigate(false);
+      announceSignInRefusal();
     } catch (error) {
       if (!authCleared && !$("refresh-button")) {
         content.setAttribute("aria-busy", "false");

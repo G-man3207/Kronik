@@ -485,7 +485,9 @@ Host: kronik
 Begin the browser's OIDC authorization-code flow with PKCE, state and nonce.
 The answer is a `303` redirect to the configured issuer's authorization
 endpoint; the browser transaction is bound server-side. This requires an
-admitted authentication profile on the admin listener.
+admitted authentication profile on the admin listener. When sign-in cannot
+start, the answer is still `303`, to `/ui/?sign_in=refused`, and the daemon
+logs the class `unavailable`. The body is not the error JSON.
 
 ```http
 GET /v1/auth/login HTTP/1.1
@@ -497,8 +499,14 @@ Host: kronik
 The address the configured issuer redirects the browser back to. The daemon
 consumes the provider's single-use code together with the browser-bound state,
 and on success installs the opaque session cookie with the `303` answer. A
-caller that has not been redirected by the actual provider has no code or
-state a callback would accept.
+refusal is the same status, with `Location: /ui/?sign_in=refused` and no
+session cookie. That location does not contain the authorization code or the
+state. The daemon logs one class and nothing from the request:
+`no_binding` (no mapping, or the mapped token is missing or revoked),
+`expired_or_reused` (the login expired, was already used, or does not match
+this browser), or `provider_error` (the provider denied the login, or its
+token could not be verified). A caller that has not been redirected by the
+actual provider has no code or state a callback would accept.
 
 ```http
 GET /v1/auth/callback HTTP/1.1
