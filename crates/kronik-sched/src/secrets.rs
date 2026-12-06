@@ -3701,7 +3701,7 @@ impl Node {
     }
 
     /// The fetch budget for transient secret-coverage windows.
-    pub(crate) fn fetch_timeout_for_coverage(&self) -> Duration {
+    pub fn fetch_timeout_for_coverage(&self) -> Duration {
         self.secret_runtime
             .as_ref()
             .map_or(Duration::from_secs(2), |runtime| {

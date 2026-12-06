@@ -412,7 +412,80 @@ async fn send(
         .is_ok()
 }
 
+// A refresh refuses a page's publication at once. A reserve that takes this
+// long is a stuck consumer, and the stream ends as it did before a refresh
+// was retried.
+const STALE_ADMIT: Duration = Duration::from_secs(1);
+
+enum AfterSend {
+    Queued,
+    Retry,
+    Stop,
+}
+
+/// Sleeps while a refresh replaces the inventory. False when the body closed,
+/// the caller was revoked, or the wait a mutation gets has run out.
+async fn pause_for_coverage(
+    env: &Env,
+    authority: &AuthLease,
+    output: &tokio::sync::mpsc::Sender<QueuedFrame>,
+    deadline: &mut Option<Duration>,
+    wait: Duration,
+) -> bool {
+    if output.is_closed() || authority.check().is_err() {
+        return false;
+    }
+    let deadline = *deadline.get_or_insert_with(|| env.clock.monotonic().saturating_add(wait));
+    if env.clock.monotonic() >= deadline {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = authority.cancelled() => false,
+        () = output.closed() => false,
+        () = env.clock.sleep(Duration::from_millis(10)) => env.clock.monotonic() < deadline,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_frame(
+    env: &Env,
+    authority: &AuthLease,
+    disclosure: &AuthLease,
+    output: &tokio::sync::mpsc::Sender<QueuedFrame>,
+    frame: Vec<u8>,
+    sse: bool,
+    deadline: &mut Option<Duration>,
+    wait: Duration,
+) -> AfterSend {
+    let started = env.clock.monotonic();
+    if send(env, disclosure, output, frame).await {
+        *deadline = None;
+        return AfterSend::Queued;
+    }
+    if output.is_closed()
+        || authority.check().is_err()
+        || env.clock.monotonic().saturating_sub(started) >= STALE_ADMIT
+    {
+        return AfterSend::Stop;
+    }
+    if pause_for_coverage(env, authority, output, deadline, wait).await {
+        return AfterSend::Retry;
+    }
+    if authority.check().is_ok() && !output.is_closed() {
+        let error = ApiError::new(
+            ErrorCode::SecretUnavailable,
+            "The retained secret identity or value is unavailable",
+        );
+        let _ = send(env, authority, output, failure_bytes(&error, sse)).await;
+    }
+    AfterSend::Stop
+}
+
 // One event-stream pump's plumbing: env, feed, cursor and its first page.
+// A refresh retires the publication a page already captured. The next one
+// serves the same events; ending the stream made every client reconnect for
+// a window a mutation waits out (#1228).
 #[allow(clippy::too_many_arguments)]
 async fn pump(
     env: Env,
@@ -425,7 +498,9 @@ async fn pump(
     first: (Page, AuthLease),
 ) {
     let mut first = Some(first);
-    loop {
+    let wait = feed.secret_page_wait();
+    let mut coverage_deadline = None;
+    'round: loop {
         let mut more = false;
         for source in feed.source_names().filter(|source| {
             selected_source
@@ -445,9 +520,19 @@ async fn pump(
             };
             let (page, disclosure) = match page {
                 Ok(page) => page,
+                Err(error) if error.code == ErrorCode::SecretUnavailable => {
+                    if pause_for_coverage(&env, &authority, &output, &mut coverage_deadline, wait)
+                        .await
+                    {
+                        continue 'round;
+                    }
+                    if authority.check().is_ok() && !output.is_closed() {
+                        let _ = send(&env, &authority, &output, failure_bytes(&error, sse)).await;
+                    }
+                    return;
+                }
                 Err(error) => {
-                    let frame = failure_bytes(&error, sse);
-                    let _ = send(&env, &authority, &output, frame).await;
+                    let _ = send(&env, &authority, &output, failure_bytes(&error, sse)).await;
                     return;
                 }
             };
@@ -460,8 +545,21 @@ async fn pump(
                 let Ok(frame) = frame else {
                     return;
                 };
-                if !send(&env, &disclosure, &output, frame).await {
-                    return;
+                match publish_frame(
+                    &env,
+                    &authority,
+                    &disclosure,
+                    &output,
+                    frame,
+                    sse,
+                    &mut coverage_deadline,
+                    wait,
+                )
+                .await
+                {
+                    AfterSend::Queued => {}
+                    AfterSend::Retry => continue 'round,
+                    AfterSend::Stop => return,
                 }
                 let Ok(next) = kronik_fleet::events::resume_after(event, &cursor) else {
                     return;
@@ -477,8 +575,21 @@ async fn pump(
                 let Ok(frame) = frame else {
                     return;
                 };
-                if !send(&env, &disclosure, &output, frame).await {
-                    return;
+                match publish_frame(
+                    &env,
+                    &authority,
+                    &disclosure,
+                    &output,
+                    frame,
+                    sse,
+                    &mut coverage_deadline,
+                    wait,
+                )
+                .await
+                {
+                    AfterSend::Queued => {}
+                    AfterSend::Retry => continue 'round,
+                    AfterSend::Stop => return,
                 }
             }
             cursor = page.cursor;
@@ -842,6 +953,155 @@ mod tests {
             .into_data()
             .unwrap();
         assert_eq!(delivered, expected);
+    }
+
+    /// A refresh retires the publication a page already captured. The stream
+    /// waits for the next one and delivers what was recorded after it, instead
+    /// of ending with SECRET_UNAVAILABLE (#1228).
+    #[tokio::test]
+    async fn a_secrets_refresh_does_not_end_the_stream() {
+        let data = tempfile::tempdir().unwrap();
+        let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let node = kronik_sched::start_local(env.clone(), data.path(), Default::default())
+            .await
+            .unwrap();
+        let api = crate::Api::new(node.clone());
+        let request = crate::ApiRequest {
+            method: "GET".into(),
+            path: "/v1/events/stream".into(),
+            query: String::new(),
+            body: Vec::new(),
+            token_id: "unix:uid=0".into(),
+            bearer: None,
+        };
+        let captured = api.capture(&request).unwrap();
+        published_inventory(&node).await;
+        let original = node.local_operator_authority().unwrap();
+        let audit = |reason: &str| kronik_proto::log::v1::Audit {
+            token_id: "unix:uid=0".into(),
+            reason: reason.into(),
+            wall_time_ms: env.clock.wall_ms(),
+        };
+        node.record_audit_event_authorized(
+            "test.before-refresh",
+            "fixture",
+            Default::default(),
+            audit("before the refresh"),
+            original.clone(),
+        )
+        .await
+        .unwrap();
+        let feed = std::sync::Arc::new(
+            crate::events::Events::native(
+                Identity {
+                    installation: "11".repeat(32),
+                    branch: node.branch().to_owned(),
+                },
+                node.clone(),
+            )
+            .unwrap(),
+        );
+        let api = std::sync::Arc::new(api.with_event_feed(feed.clone()));
+        let cursor = kronik_fleet::events::ResumeCursor::new(feed.identity.clone());
+        let (page, disclosure) =
+            page_after_publication(&node, &feed, &cursor, captured.authority(), None)
+                .await
+                .unwrap();
+        assert!(!page.events.is_empty());
+        let window = node.hold_secret_rebuild_window().await.unwrap();
+        let listed = {
+            let api = api.clone();
+            let authority = captured.authority().clone();
+            tokio::spawn(async move {
+                let query = crate::Query::parse("limit=8").unwrap();
+                api.event_page_response(&query, None, authority).await
+            })
+        };
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let running = env.spawn(
+            "events-coverage",
+            super::pump(
+                env.clone(),
+                feed,
+                cursor,
+                captured.authority().clone(),
+                None,
+                send,
+                true,
+                (page, disclosure),
+            ),
+        );
+        env.clock.sleep(std::time::Duration::from_millis(500)).await;
+        match receive.try_recv() {
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                panic!("the pump ended while the secret inventory was retired");
+            }
+            Ok(frame) => panic!(
+                "the pump published during the inventory window: {}",
+                String::from_utf8_lossy(frame.0.as_ref())
+            ),
+        }
+        drop(window);
+        refresh_settled(&node).await;
+        let (listed, _) = listed
+            .await
+            .unwrap()
+            .expect("events list waits out the refresh");
+        assert_eq!(
+            listed.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&listed.body)
+        );
+        assert!(
+            !listed
+                .body
+                .windows(19)
+                .any(|window| window == b"SECRET_UNAVAILABLE"),
+            "events list answered SECRET_UNAVAILABLE: {}",
+            String::from_utf8_lossy(&listed.body)
+        );
+        node.record_audit_event_authorized(
+            "test.coverage-survived",
+            "fixture",
+            Default::default(),
+            audit("after the refresh"),
+            original,
+        )
+        .await
+        .unwrap();
+        let mut saw = false;
+        for _ in 0..20 {
+            let frame = env
+                .timeout(std::time::Duration::from_secs(1), receive.recv())
+                .await
+                .expect("the pump did not resume after the inventory returned")
+                .expect("the pump ended after the inventory returned");
+            let frame = super::admitted_frame(frame).unwrap_or_else(|error| {
+                panic!("a resumed frame was refused: {error:?}");
+            });
+            let bytes = frame.into_data().unwrap();
+            assert!(
+                !bytes
+                    .windows(19)
+                    .any(|window| window == b"SECRET_UNAVAILABLE"),
+                "the stream ended with SECRET_UNAVAILABLE: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            if bytes
+                .windows(22)
+                .any(|window| window == b"test.coverage-survived")
+            {
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "the event recorded after the refresh never arrived");
+        drop(receive);
+        env.timeout(std::time::Duration::from_secs(2), running)
+            .await
+            .expect("the pump ignored its closed body");
     }
 
     struct Denied;

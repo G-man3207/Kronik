@@ -54,6 +54,21 @@ def shard(turn_id):
     parts = turn_id.split(":")
     return (int(parts[1]) if len(parts) == 3 else 0, int(parts[-1]))
 
+def tail_events(text):
+    """Event envelopes only. The tail also prints its cursor footer, and on
+    failure its error JSON; neither has a source (#1228)."""
+    events = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict) and item.get("schema") == "kronik.event/v1":
+            events.append(item)
+    return events
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -164,8 +179,8 @@ def main():
         raise SystemExit(f"counter/{key} moved from shard {t}: {out['turn_id']}")
     out, err = tail.stdout.read(), tail.stderr.read()
     tail.wait(timeout=90)
-    events = [json.loads(line) for line in out.splitlines() if line.strip()]
-    if not any(e["source"].get("shard") == t for e in events):
+    events = tail_events(out)
+    if not any((e.get("source") or {}).get("shard") == t for e in events):
         raise SystemExit(f"events tail: no event of shard {t}: {tail.returncode} {out!r} {err!r}")
     print(f"events tail: shard {t}'s new dead letter (member {leaders[t]})", flush=True)
     print("ok")
