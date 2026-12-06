@@ -559,6 +559,12 @@ impl Node {
                 });
                 match done {
                     Err(e) if operator && !not_dispatched && transient(&e) => {
+                        tracing::warn!(
+                            shard,
+                            actor = %to,
+                            error = %e.message,
+                            "an operator's message may have run on another shard: it is not sent again"
+                        );
                         let error = ApiError::new(
                             e.code,
                             format!(
