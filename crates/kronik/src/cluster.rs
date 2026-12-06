@@ -1487,11 +1487,32 @@ fn not_leader_response(msg: &str) -> kronik_gateway::HttpResponse {
     }
 }
 
+/// Why a request to a shard's leader got no answer ([`call_leader`]).
+#[derive(Debug)]
+enum Unanswered {
+    /// No connection: the request was not sent
+    /// ([`transport::TransportError::Connect`]).
+    NotSent(String),
+    /// The leader may have had it: its answer was lost, or this member
+    /// stopped hearing from it as the leader.
+    Lost(String),
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self {
+            Self::NotSent(why) | Self::Lost(why) => why,
+        };
+        f.write_str(why)
+    }
+}
+
 /// `path` on member `leader` while this member hears from it as the leader
 /// of `shard` ([`Member::while_leads`]): a leader that was cut off or
 /// deposed is given up within an election timeout (#1077). `wait` bounds
 /// the answer (`None`: what the request waits for has no bound of its own,
-/// [`transport::call_within`]).
+/// [`transport::call_within`]). A request that was not sent at all is told
+/// from one the leader may have had ([`Unanswered`]).
 async fn call_leader(
     member: &Member,
     tls: Arc<rustls::ClientConfig>,
@@ -1500,14 +1521,28 @@ async fn call_leader(
     path: &str,
     body: Bytes,
     wait: Option<Duration>,
-) -> Result<(u16, Bytes), String> {
+) -> Result<(u16, Bytes), Unanswered> {
     let call = transport::call_within(&leader.address, tls, path, body, wait);
     match member.while_leads(shard, leader.node, call).await {
-        Some(answer) => answer.map_err(|e| e.to_string()),
-        None => Err(format!(
+        Some(Err(transport::TransportError::Connect(why))) => Err(Unanswered::NotSent(why)),
+        Some(answer) => answer.map_err(|e| Unanswered::Lost(e.to_string())),
+        None => Err(Unanswered::Lost(format!(
             "member {} no longer leads shard {shard}, or this member stopped hearing from it",
             leader.node
-        )),
+        ))),
+    }
+}
+
+/// [`Unanswered`] as [`kronik_sched::ClusterLink::run`] answers it (#1170).
+/// A request that was not sent is the link's own `NOT_LEADER`, which says
+/// no job was dispatched: the scheduler sends it again, as when no leader
+/// was known. One the leader may have had is `UNAVAILABLE`: for an
+/// operator's message, it says the message may have run.
+fn as_run_error(unanswered: Unanswered) -> kronik_core::error::ApiError {
+    use kronik_core::error::ErrorCode;
+    match unanswered {
+        Unanswered::NotSent(why) => kronik_core::error::ApiError::new(ErrorCode::NotLeader, why),
+        Unanswered::Lost(why) => kronik_core::error::ApiError::new(ErrorCode::Unavailable, why),
     }
 }
 
@@ -1617,7 +1652,7 @@ impl kronik_sched::ClusterLink for Link {
             let (status, reply) =
                 call_leader(&member, tls.clone(), shard, &leader, &path, body, None)
                     .await
-                    .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
+                    .map_err(as_run_error)?;
             match status {
                 200 => {
                     let Dones { mut dones, keys } = Dones::decode(reply)
@@ -1680,7 +1715,7 @@ impl kronik_sched::ClusterLink for Link {
             let wait = Some(REQUEST_TIMEOUT);
             let (status, reply) = call_leader(&member, tls, 0, &leader, "/secret", body, wait)
                 .await
-                .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
+                .map_err(|e| ApiError::new(ErrorCode::Unavailable, e.to_string()))?;
             match status {
                 200 => kronik_sched::secrets::SecretAnswer::decode(reply)
                     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string())),
@@ -5034,5 +5069,39 @@ mod tests {
             addresses,
             ["one.test:7480", "two.test:7480", "three.test:7480"]
         );
+    }
+
+    /// #1170: a request to a shard's leader that could not connect was not
+    /// sent, and `/run` answers it as the link's own `NOT_LEADER`, which
+    /// says no job was dispatched and lets the scheduler send it again, as
+    /// when no leader was known. A lost answer is `UNAVAILABLE`, which for
+    /// an operator's message says it may have run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_could_not_connect_was_not_dispatched() {
+        let root = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(root.path()).await;
+        // The leader, at a port nobody listens at.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let leader = pb::ClusterMember {
+            node: file.node,
+            address: format!("127.0.0.1:{port}"),
+            ..Default::default()
+        };
+        let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
+        let (cert, key) = issue(&file.cluster_id, &ca_key, file.node).unwrap();
+        let identity = transport::Identity { ca, cert, key };
+        let tls = transport::client_config(&identity).unwrap();
+        let call = call_leader(&member, tls, 0, &leader, "/run/0", Bytes::new(), None).await;
+        let Err(unanswered) = call else {
+            panic!("a port nobody listens at answered");
+        };
+        assert!(matches!(unanswered, Unanswered::NotSent(_)), "{unanswered}");
+        assert_eq!(as_run_error(unanswered).code, ErrorCode::NotLeader);
+        let lost = as_run_error(Unanswered::Lost("the answer was lost".into()));
+        assert_eq!(lost.code, ErrorCode::Unavailable);
     }
 }

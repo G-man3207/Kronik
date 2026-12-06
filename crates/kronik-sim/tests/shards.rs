@@ -315,12 +315,7 @@ impl ClusterLink for Link {
                     .await;
                 answer = answer.or(ran);
             }
-            let Some(dones) = answer else {
-                return Err(ApiError::new(
-                    ErrorCode::NotLeader,
-                    format!("shard {shard} does not answer"),
-                ));
-            };
+            let dones = answer.ok_or_else(lost)?;
             if w.rng.chance(LOSS) {
                 return Err(lost());
             }
