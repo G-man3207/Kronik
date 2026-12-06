@@ -3284,7 +3284,7 @@ its output may still change.
 
 `kronik events list [--source actor-native|actor-N|metadata] [--cursor <CURSOR>] [--limit <N>]`
 
-Reads a bounded page from `GET /v1/events`; the limit is 1–256 (default 100).
+Reads a bounded page from `GET /v1/events`; the limit is 1–256 (default 100). A secrets refresh does not fail the page: the daemon waits for the next certified inventory, for the same bound a mutation waits, and then reads it. A lasting `SECRET_UNAVAILABLE` still fails the command.
 Pass the returned opaque cursor unchanged to continue. Cursors track installation,
 branch and typed source positions, never a fabricated global LSN: actor positions
 use the actual native/sharded actor-log LSN; metadata positions use the actual
@@ -3324,7 +3324,10 @@ the daemon reporting a failure: it exits non-zero with that stable code and
 message rather than pretending the catch-up completed. EOF before completion,
 malformed or oversized frames, disconnects and explicit gaps likewise fail
 visibly. A clean exit therefore means Ctrl-C or the requested `--limit`, never a
-silently truncated catch-up.
+silently truncated catch-up. A secrets refresh does not end the stream: the
+daemon waits for the next certified inventory, for the same bound a mutation
+waits, and continues from its cursor. A lasting `SECRET_UNAVAILABLE` still
+ends it.
 Startup API failures retain their stable error codes.
 Omitting `--source` follows all configured sources without inventing an order
 between them. Selecting a source preserves the original full typed cursor.

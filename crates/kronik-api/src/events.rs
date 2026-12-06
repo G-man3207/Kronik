@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kronik_core::authority::AuthLease;
 use kronik_core::error::{ApiError, ErrorCode};
@@ -266,6 +267,14 @@ impl Events {
         self.sources.iter().map(String::as_str)
     }
 
+    /// How long an event page waits for a secret inventory a refresh retired.
+    /// A mutation waits this long before it records a reason without one.
+    pub(crate) fn secret_page_wait(&self) -> Duration {
+        self.node
+            .fetch_timeout_for_coverage()
+            .saturating_add(Duration::from_secs(5))
+    }
+
     pub fn cursor(&self, raw: Option<&str>) -> Result<ResumeCursor> {
         let cursor = match raw {
             Some(raw) if raw.len() <= events::MAX_CURSOR_BYTES => {
@@ -430,6 +439,34 @@ impl Api {
     }
 
     pub(crate) async fn event_page_response(
+        &self,
+        query: &Query,
+        header_cursor: Option<&str>,
+        original: AuthLease,
+    ) -> Result<(ApiResponse, AuthLease)> {
+        // A refresh retires the publication for the same short window a
+        // mutation waits out. A one-shot page waits too, or `events list`
+        // fails the way the tail used to (#1228).
+        let started = self.node.env().clock.monotonic();
+        let bound = self.event_feed()?.secret_page_wait();
+        loop {
+            match self
+                .event_page_once(query, header_cursor, original.clone())
+                .await
+            {
+                Ok(page) => return Ok(page),
+                Err(error)
+                    if error.code == ErrorCode::SecretUnavailable
+                        && self.node.env().clock.monotonic().saturating_sub(started) < bound =>
+                {
+                    self.node.env().clock.sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn event_page_once(
         &self,
         query: &Query,
         header_cursor: Option<&str>,

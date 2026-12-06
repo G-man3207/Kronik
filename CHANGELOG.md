@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A secrets refresh no longer ends `kronik events tail` (#1228).**
+  A page that meets the refresh answered `SECRET_UNAVAILABLE`, so `kronik
+  events list` failed and `kronik events tail` ended. A page now waits for
+  the next certified inventory, for the same bound a mutation waits. The
+  tail continues from its cursor. A lasting failure still fails the list
+  and ends the tail, and the client reconnects with that cursor.
+  `scripts/cluster-lists.py` reads event envelopes only, and when the event
+  it wants did not arrive it reports the tail's return code and output
+  instead of `KeyError: 'source'`.
+
 - **A lost answer no longer repeats a cross-shard `kronik send` (#1170).**
   If the message may have run, the command reports that uncertainty and
   points to the actor's history instead of sending it a second time.
