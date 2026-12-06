@@ -86,7 +86,8 @@ libfaketime, `identity` skips `todo-ts` the same way, unless
 `KRONIK_TEST_FAKETIME=require`, as CI sets it. The `ui` step
 syntax-checks `ui/app.js` and runs the admin UI's Node+Chrome test scripts
 (`scripts/test-ui-session-retry.cjs`, `scripts/test-ui-paging-focus.cjs`,
-`scripts/test-ui-proposal-view.cjs` and `scripts/test-ui-oidc-refusal.cjs`),
+`scripts/test-ui-proposal-view.cjs`, `scripts/test-ui-approve-diff.cjs` and
+`scripts/test-ui-oidc-refusal.cjs`),
 which drive a real Chrome over CDP; it
 needs Node.js 22.20 or later, and a Chrome at `/usr/bin/google-chrome`
 unless `KRONIK_CHROME` names another binary. The `s3` step runs the

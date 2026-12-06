@@ -52,7 +52,11 @@ until the v1.0 compatibility promise takes effect.
   diff. `kronik approve --diff-hash <hash>` names the diff read, which
   `kronik diff show` prints for a proposal as `Diff hash`; without it the
   command prints the full hash it approved, in a dry run too, where it
-  stopped at ten hex characters.
+  stopped at ten hex characters. The admin UI's approve form sends the hash
+  of the diff its page rendered, and after a real promote that catch-up
+  refuses, or an approval refused for another diff, the page reloads the
+  proposal and shows the diff the daemon holds. The session, the typed
+  reason and the refusal stay.
 - **A member that joins again with an empty log catches up from the same
   leader (#1184).** The leader kept the match point from the member's old
   disk, so every refusal of that index was probed again there: the member
