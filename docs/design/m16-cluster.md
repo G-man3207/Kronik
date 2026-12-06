@@ -299,10 +299,10 @@ ADR 0171 records the decisions; this is how they run.
    process share one Wasm engine, code store and set of turn permits. A node
    runs on a scoped environment (`kronik_cluster::scope`): when the member
    loses the shard, the group stops, the scope drops every task the node
-   started, fails its later file operations and waits for the running ones,
-   and the group opens again from disk as a follower. The member's other
-   shards keep running. Turn ids of shards above 0 are
-   `<branch>:<shard>:<lsn>`; shard 0's stay `<branch>:<lsn>`.
+   started, fails its later file operations and blocking jobs, and waits
+   for those already running, and the group opens again from disk as a
+   follower. The member's other shards keep running. Turn ids of shards
+   above 0 are `<branch>:<shard>:<lsn>`; shard 0's stay `<branch>:<lsn>`.
 4. **Routing.** Shard 0's gateway matches the route and computes the
    actor's shard; a request for another shard's actor goes to the local
    node of that shard, or over the cluster port (`/gateway/<s>`) to the

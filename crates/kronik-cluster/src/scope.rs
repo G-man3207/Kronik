@@ -1,9 +1,9 @@
 //! An environment that can be stopped as a crash stops a process: the node
 //! of a shard runs on one, and a member that loses the shard stops it
 //! (docs/design/m16-cluster.md §8). Stopping drops every task the node
-//! spawned at its next await, refuses every later file operation, and waits
-//! for the operations already running, so nothing the node started writes
-//! after [`Scope::stop`] returns.
+//! spawned at its next await, refuses every later file operation and
+//! blocking job, and waits for the ones already running, so nothing the
+//! node started writes after [`Scope::stop`] returns.
 
 use std::io;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ struct State {
     idle: Notify,
 }
 
-/// One file operation that has started; [`Scope::stop`] waits for it.
+/// One file operation or blocking job that has started; [`Scope::stop`] waits for it.
 struct Running(Arc<State>);
 
 impl Drop for Running {
@@ -52,8 +52,8 @@ fn stopped() -> io::Error {
 pub struct Scope(Arc<State>);
 
 impl Scope {
-    /// Drops the environment's tasks and waits until no file operation of
-    /// it runs; later ones fail.
+    /// Drops the environment's tasks and waits until no file operation or
+    /// blocking job of it runs; later ones fail.
     pub async fn stop(&self) {
         self.0.stopped.store(true, Ordering::Release);
         self.0.stop.notify_waiters();
@@ -122,10 +122,17 @@ impl Spawner for ScopedSpawner {
     }
 
     fn spawn_blocking(&self, name: &'static str, f: Box<dyn FnOnce() + Send + 'static>) {
-        if self.state.stopped.load(Ordering::Acquire) {
+        // Held until the job returns. Dropping an unrun job ends the JoinHandle.
+        let Ok(running) = self.state.enter() else {
             return;
-        }
-        self.inner.spawn_blocking(name, f);
+        };
+        self.inner.spawn_blocking(
+            name,
+            Box::new(move || {
+                let _running = running;
+                f();
+            }),
+        );
     }
 }
 
@@ -298,5 +305,75 @@ mod tests {
         // The task is gone: its sender dropped.
         while rx.recv().await.is_some() {}
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_a_blocking_write_and_starts_no_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let (scoped_env, scope) = scoped(&env);
+        let path = dir.path().join("f");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let during = path.clone();
+        let started = scoped_env.blocking("during-stop", move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            std::fs::write(&during, b"during").unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let stop = scope.stop();
+        tokio::pin!(stop);
+        std::future::poll_fn(|cx| match stop.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => {
+                panic!("stop returned while a blocking write was still gated")
+            }
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+        })
+        .await;
+
+        // Stop is requested. A job from here must not write, and must not
+        // leave its JoinHandle waiting.
+        let late = path.clone();
+        let refused = scoped_env.blocking("after-request", move || {
+            std::fs::write(&late, b"late").unwrap();
+        });
+        assert!(
+            scoped_env
+                .timeout(std::time::Duration::from_secs(2), refused)
+                .await
+                .expect("a blocking job after stop was requested never finished")
+                .is_none()
+        );
+        assert!(!path.exists());
+
+        release_tx.send(()).unwrap();
+        scoped_env
+            .timeout(std::time::Duration::from_secs(5), stop)
+            .await
+            .expect("stop did not return after the blocking write");
+        assert!(
+            scoped_env
+                .timeout(std::time::Duration::from_secs(2), started)
+                .await
+                .expect("the in-progress blocking job did not finish")
+                .is_some()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"during");
+
+        let after = path.clone();
+        let later = scoped_env.blocking("after-stop", move || {
+            std::fs::write(&after, b"after").unwrap();
+        });
+        assert!(
+            scoped_env
+                .timeout(std::time::Duration::from_secs(2), later)
+                .await
+                .expect("a blocking job after stop returned never finished")
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"during");
     }
 }
