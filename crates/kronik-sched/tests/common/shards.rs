@@ -27,6 +27,7 @@ use prost::Message as _;
 #[derive(Default)]
 pub struct Link {
     nodes: Mutex<Vec<Weak<Node>>>,
+    pub next_run_fault: Mutex<Option<RunFault>>,
     pub shards: AtomicU32,
     barrier: AtomicU64,
     /// Calls to the gateway do not get there.
@@ -39,6 +40,13 @@ pub struct Link {
     pub frames_fail: AtomicBool,
     /// The frames that failed so.
     pub failed_frames: AtomicU32,
+}
+
+pub enum RunFault {
+    NoLeader,
+    LoseAnswer,
+    DuplicateAnswer,
+    Internal,
 }
 
 fn is_frame(job: &RemoteJob) -> bool {
@@ -98,7 +106,26 @@ impl ClusterLink for Link {
             };
             return Box::pin(async move { Ok(vec![failed; jobs.len()]) });
         }
-        Box::pin(async move { Ok(node?.run_remote(jobs).await) })
+        let fault = self.next_run_fault.lock().unwrap().take();
+        Box::pin(async move {
+            if matches!(fault, Some(RunFault::NoLeader)) {
+                return Err(ApiError::new(ErrorCode::NotLeader, "no leader"));
+            }
+            let mut answer = node?.run_remote(jobs).await;
+            match fault {
+                Some(RunFault::LoseAnswer) => return Err(lost()),
+                Some(RunFault::DuplicateAnswer) => answer.extend_from_within(..),
+                Some(RunFault::Internal) => {
+                    answer[0] = RemoteDone {
+                        error_code: ErrorCode::Internal.as_str().into(),
+                        error_message: "cannot return the result".into(),
+                        ..RemoteDone::default()
+                    };
+                }
+                _ => {}
+            }
+            Ok(answer)
+        })
     }
 
     fn pace(&self, _key: String, _rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {

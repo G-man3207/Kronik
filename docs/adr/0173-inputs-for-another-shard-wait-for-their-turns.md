@@ -12,7 +12,7 @@ leader over the cluster port (`/run/<s>`): a call, an outbox's batch of
 messages, a root input with a reply. The leader answers once each input's
 turn has committed. The caller waited at most the transport's 10 s for that
 answer, then treated the request as `UNAVAILABLE` and sent the inputs again
-(#1081). The leader deduplicates them, so the result was correct, but every
+(#1081). The leader deduplicates calls and outbox messages, but every
 resend queued behind whatever had reached the callee since. A call whose
 turn was due after 12 s, with more turns queued behind it, was answered
 only once the resend's place in the queue came up, after all of those turns.
@@ -45,8 +45,17 @@ lease does not see that, because Raft travels on connections of its own.
    keystore and secrets, and Raft's frames. On a slow link, a ping's answer
    can queue behind megabytes of their data.
 
-A failed `/run/<s>` is retried as before, and the leader's deduplication
-makes a resent input run once. A ping can wait behind a large batch that
+A call or outbox message can be retried after a lost `/run/<s>` answer:
+the leader deduplicates it. An operator's root input (`kronik send`) has
+no recorded outcome indexed by message id. Retry it only if the link
+refused the batch before dispatch (`NOT_LEADER`: no leader was known, or
+the endpoint did not run that shard). A lost or malformed reply, or the
+turn's own `INTERNAL`, does not establish that the turn did not run. In
+that case return the error, say that the message may have run, and point
+the operator to the actor's history. A new `send` is a new root, not a
+retry of the old one (amended 2026-12-06, #1170).
+
+A ping can wait behind a large batch that
 is still uploading, but only behind what the kernel's send buffer holds.
 The old 10 s bound covered the whole upload, so it was the stricter of the
 two.

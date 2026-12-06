@@ -108,6 +108,79 @@ async fn send(api: &Api, actor: &str, name: &str) -> Value {
     v
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_shard_operator_send_retries_only_before_delivery() {
+    use two::RunFault;
+
+    let dir = tempfile::tempdir().unwrap();
+    let two = two::Two::start(dir.path()).await;
+    let api = Api::new(two.zero.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![two.zero.clone(), two.one.clone()],
+        records: AtomicUsize::new(0),
+    }));
+    let counter = std::fs::read(format!("{}/counter.wasm", common::GUESTS)).unwrap();
+    let audit = pb::Audit {
+        token_id: "test".into(),
+        reason: "deploy".into(),
+        ..Default::default()
+    };
+    let authority = two.zero.local_operator_authority().unwrap();
+    two.zero
+        .deploy(&counter, audit, false, authority)
+        .await
+        .unwrap();
+    two.copy().await;
+    for (fault, key, code) in [
+        (RunFault::LoseAnswer, "one-lost", Some("UNAVAILABLE")),
+        (RunFault::Internal, "one-internal", Some("INTERNAL")),
+        (RunFault::DuplicateAnswer, "one-duplicate", Some("INTERNAL")),
+        (RunFault::NoLeader, "one-election", None),
+    ] {
+        let actor = format!("counter/{key}");
+        *two.link.next_run_fault.lock().unwrap() = Some(fault);
+        let (s, v) = call(
+            &api,
+            "POST",
+            &format!("/v1/actors/{actor}/messages"),
+            json!({"name": "increment", "reason": "test"}),
+        )
+        .await;
+        let (hs, history) = settled(
+            &api,
+            "GET",
+            &format!("/v1/actors/{actor}/history"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(hs, 200, "{history}");
+        let turns = history["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 1, "{actor}: {history}");
+        assert_eq!(turns[0]["outcome"]["kind"], "committed");
+        if let Some(code) = code {
+            assert!(s >= 500, "{v}");
+            assert_eq!(v["error"]["code"], code);
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("may have run"),
+                "{v}"
+            );
+            assert!(
+                v["error"]["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("kronik history {actor}")),
+                "{v}"
+            );
+        } else {
+            assert_eq!(s, 200, "{v}");
+            assert_eq!(v["turn_id"], turns[0]["turn_id"]);
+        }
+        assert!(two.link.next_run_fault.lock().unwrap().is_none());
+    }
+}
+
 fn ids(list: &Value, field: &str) -> Vec<String> {
     list.as_array()
         .unwrap()

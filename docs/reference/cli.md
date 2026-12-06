@@ -797,6 +797,12 @@ Sends an operator message to an actor and waits for its turn. The body is
 `text/plain` with `--text`, else the daemon's `application/octet-stream`. A
 turn that fails exits with 1; its message is then a dead letter.
 
+If the actor is on another shard, the daemon waits through a refusal from
+an endpoint that does not lead that shard. If the answer is lost after the
+message may have reached the leader, the command says it may have run and
+does not send it again. Check `kronik history <KIND/KEY>`: running `send`
+again creates a new message, even if the first turn is still in progress.
+
 ```text
 $ kronik send counter/a increment --reason "try it"
 Turn main:3 committed on counter/a
