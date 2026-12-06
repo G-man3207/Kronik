@@ -57,8 +57,11 @@ its leader is the only replica that appends.
   leader for the configuration and the barriers to agree with, without
   deciding anything that shard 0 does not (ADR 0169's amendment of
   2026-12-04). A member keeps the members it has read from the log in
-  `<data>/cluster/members`. The LSN that book covers is
-  `<data>/cluster/members-lsn`, a fixed-size file rewritten when shard 0's
+  `<data>/cluster/members`. The book stays in v0.6.5's bare Protobuf format,
+  with no version or CRC (#1192). A member reads those bytes on restart and
+  when installing a shard 0 snapshot (§5); requiring a version and CRC would
+  need a reader for old books or an explicit migration. The LSN that book
+  covers is `<data>/cluster/members-lsn`, a fixed-size file rewritten when shard 0's
   commit index moves and the book did not. The book file is rewritten only
   when its contents change, so a commit on shard 0 does not clone or fsync
   the pinned actors, and a shard lookup does not wait on that save (#1175).
@@ -81,7 +84,8 @@ or entry bytes (ADR 0168). Pre-vote, check-quorum, leases on votes,
 leadership transfer, learners and single-voter membership changes. A
 replica persists its group's state file (`<data>/cluster/shard-0.state`:
 term, vote, the runs of equal terms, the configurations, the compaction
-base; checksummed), written to a temporary file, fsynced and renamed.
+base; version 1 with a CRC32C over the Protobuf body), written to a temporary
+file, fsynced and renamed. A replica refuses other state versions.
 
 Entries are Kronik records. Their terms are not in the envelope: a leader's
 first entry of its term is a `ClusterTerm` record, the core keeps the runs
@@ -260,7 +264,8 @@ Each member's certificate is signed by the cluster CA and carries its
 member id as the serial number; a peer is the member its certificate names,
 whatever its messages say. Only `/join` is served without a client
 certificate, and it needs a valid token. Raft messages travel in batches
-(`POST /raft`), one connection per pair of members. The other member paths
+(`POST /raft`), one connection per pair of members. The receiver accepts only
+version 1 of the Raft frame. The other member paths
 are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,
 `/blob/<name>`, `/snapshots/<s>` and `/snapshot` (§5), and those of the
 shards (§8).

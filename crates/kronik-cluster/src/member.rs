@@ -1233,6 +1233,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reads_the_v0_6_5_members_book() {
+        let bytes =
+            kronik_proto::unhex(include_str!("../tests/fixtures/v0.6.5/members.hex").trim())
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("members");
+        std::fs::write(&path, bytes).unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let file = load_book(&env, &path).await.unwrap();
+        assert_eq!(file.configs.len(), 1);
+        assert_eq!(
+            file.configs[0].kind,
+            u32::from(kronik_proto::kind::PRIVACY_MODE)
+        );
+        let book = Book::from_file(file).unwrap();
+        assert_eq!(book.floor, 42);
+        assert_eq!(book.shards, 2);
+        let member = pb::ClusterMember {
+            node: 7,
+            address: "192.0.2.7:7500".into(),
+            labels: [("zone".into(), "west".into())].into(),
+            removed: true,
+            gateway: "192.0.2.7:7600".into(),
+        };
+        assert_eq!(book.members, [(7, member)].into());
+        assert_eq!(
+            book.pinned,
+            [ActorRef::new("counter", "primary").unwrap()].into()
+        );
+        assert_eq!(
+            book.barrier,
+            Some(pb::ClusterBarrier {
+                source_lsn: 31,
+                lsns: vec![31, 26],
+                epoch: 4,
+            })
+        );
+        let record = Record::PrivacyMode(pb::PrivacyMode {
+            epoch: 5,
+            mode: pb::PrivacyState::On as i32,
+            reseal_requested: true,
+            ..Default::default()
+        });
+        assert_eq!(book.configs, [(37, record)].into());
+    }
+
     /// The book names an erased subject no longer than the shards need it.
     #[test]
     fn the_book_keeps_an_erasure_until_its_barrier() {

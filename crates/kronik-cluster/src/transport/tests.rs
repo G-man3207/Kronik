@@ -112,6 +112,25 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
     assert_eq!(arrived.len(), 1);
     assert_eq!((arrived[0].0, arrived[0].1[0].term), (2, 3));
 
+    let frame = Frame {
+        version: FRAME_VERSION + 1,
+        messages: arrived[0].1.clone(),
+    };
+    let (status, body) = call(
+        &addr,
+        client_config(&two).unwrap(),
+        "/raft",
+        frame.encode_to_vec().into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 400);
+    assert_eq!(
+        &body[..],
+        format!("frame version {}", frame.version).as_bytes()
+    );
+    assert_eq!(*recorder.frames.lock().unwrap(), arrived);
+
     // A member reaches member paths.
     let (status, body) = call(&addr, client_config(&two).unwrap(), "/status", Bytes::new())
         .await

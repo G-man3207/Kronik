@@ -347,66 +347,156 @@ pub async fn save_file(env: &Env, path: &Path, bytes: &[u8]) -> std::io::Result<
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_message_and_the_state_survive_the_wire() {
-        let m = Membership {
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v0.6.5")
+            .join(format!("{name}.hex"));
+        kronik_proto::unhex(std::fs::read_to_string(path).unwrap().trim()).unwrap()
+    }
+
+    fn members() -> Membership {
+        Membership {
             voters: [1, 2].into(),
             learners: [3].into(),
-        };
-        let msgs = [
-            Msg::PreVote {
-                last_index: 4,
-                last_term: 2,
-            },
-            Msg::PreVoteReply { granted: true },
-            Msg::Vote {
-                last_index: 4,
-                last_term: 2,
-                force: true,
-            },
-            Msg::VoteReply { granted: false },
-            Msg::Append {
-                prev_index: 9,
-                prev_term: 3,
-                terms: vec![3, 4],
-                configs: vec![(11, m.clone())],
-                commit: 8,
-                probe: 7,
-                matched: 6,
-            },
-            Msg::AppendReply {
-                ok: false,
-                index: 9,
-                hint: 5,
-                probe: 7,
-                matched: 6,
-            },
-            Msg::Heartbeat { commit: 7 },
-            Msg::HeartbeatReply,
-            Msg::TimeoutNow,
-        ];
-        for msg in msgs {
-            let env = Envelope {
-                from: 2,
-                to: 1,
-                term: 5,
-                msg,
-            };
+        }
+    }
+
+    fn messages(probe: u64, matched: Index) -> [(&'static str, Msg); 9] {
+        [
+            (
+                "pre-vote",
+                Msg::PreVote {
+                    last_index: 4,
+                    last_term: 2,
+                },
+            ),
+            ("pre-vote-reply", Msg::PreVoteReply { granted: true }),
+            (
+                "vote",
+                Msg::Vote {
+                    last_index: 4,
+                    last_term: 2,
+                    force: true,
+                },
+            ),
+            ("vote-reply", Msg::VoteReply { granted: true }),
+            (
+                "append",
+                Msg::Append {
+                    prev_index: 9,
+                    prev_term: 3,
+                    terms: vec![5, 5],
+                    configs: vec![(11, members())],
+                    commit: 8,
+                    probe,
+                    matched,
+                },
+            ),
+            (
+                "append-reply",
+                Msg::AppendReply {
+                    ok: true,
+                    index: 9,
+                    hint: 5,
+                    probe,
+                    matched,
+                },
+            ),
+            ("heartbeat", Msg::Heartbeat { commit: 7 }),
+            ("heartbeat-reply", Msg::HeartbeatReply),
+            ("timeout-now", Msg::TimeoutNow),
+        ]
+    }
+
+    fn envelope(msg: Msg) -> Envelope {
+        Envelope {
+            from: 2,
+            to: 1,
+            term: 5,
+            msg,
+        }
+    }
+
+    #[test]
+    fn every_message_survives_the_wire() {
+        for (_, msg) in messages(7, 6) {
+            let env = envelope(msg);
             let w = encode(7, &env, Bytes::from_static(b"x"));
             let (g, back, entries) = decode(2, w).unwrap();
             assert_eq!((g, &back, &entries[..]), (7, &env, &b"x"[..]));
         }
-        let p = Persistent {
+    }
+
+    #[test]
+    fn reads_the_v0_6_5_frames() {
+        use kronik_proto::{Record, log::v1 as pb};
+        use prost::Message as _;
+
+        let mut entries = Vec::new();
+        kronik_log::encode_entry(
+            10,
+            &Record::ClusterTerm(pb::ClusterTerm {
+                term: 5,
+                leader: 2,
+                wall_time_ms: 123,
+            }),
+            &mut entries,
+        );
+        kronik_log::encode_entry(
+            11,
+            &Record::ClusterConfig(pb::ClusterConfig {
+                voters: vec![1, 2],
+                learners: vec![3],
+            }),
+            &mut entries,
+        );
+        for (name, msg) in messages(0, 0) {
+            let frame = Frame::decode(&fixture(&format!("frame-{name}"))[..]).unwrap();
+            assert_eq!(frame.version, FRAME_VERSION, "{name}");
+            let [w] = <[_; 1]>::try_from(frame.messages).unwrap();
+            let (keys, payload) = if matches!(msg, Msg::Append { .. }) {
+                ((17, 23), entries.as_slice())
+            } else {
+                ((0, 0), [].as_slice())
+            };
+            assert_eq!((w.keystore_revision, w.keystore), keys, "{name}");
+            let (group, env, bytes) = decode(2, w).unwrap();
+            assert_eq!(
+                (group, env, &bytes[..]),
+                (7, envelope(msg), payload),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_v0_6_5_raft_state() {
+        let base = 1 << 32;
+        let expected = Persistent {
             term: 9,
             vote: Some(2),
-            runs: vec![(1, 1), (40, 9)],
-            configs: vec![(0, Membership::voters([1])), (41, m)],
-            base: (0, 0),
+            runs: vec![(base, 7), (base + 10, 9)],
+            configs: vec![(base, Membership::voters([1])), (base + 11, members())],
+            base: (base, 7),
         };
-        assert_eq!(decode_state(&encode_state(&p)).unwrap(), p);
-        let mut bad = encode_state(&p);
-        let last = bad.len() - 1;
-        bad[last] ^= 1;
-        assert!(decode_state(&bad).is_err());
+        let bytes = fixture("raft-state");
+        assert_eq!(decode_state(&bytes).unwrap(), expected);
+        assert_eq!(decode_state(&encode_state(&expected)).unwrap(), expected);
+    }
+
+    #[test]
+    fn refuses_another_state_version_or_a_bad_crc() {
+        let mut bytes = fixture("raft-state");
+        *bytes.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            decode_state(&bytes).unwrap_err(),
+            "raft.state fails its CRC"
+        );
+        let mut bytes = fixture("raft-state");
+        bytes[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            decode_state(&bytes).unwrap_err(),
+            "raft.state has version 2"
+        );
     }
 }
