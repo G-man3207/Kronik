@@ -16,8 +16,9 @@ repository root says how to report a vulnerability.
 | Untrusted images | gVisor, no external network, images pinned by digest, resource limits | All of them since M7: gVisor sandboxes with no outbound network, images pinned by digest, CPU and memory limits ([M7 design](../design/m7-foreign.md)); `isolation = "trusted"` runs runc with a seccomp filter instead |
 | Agents with too much power | Tokens with scopes, policy and approvals, a reason on every mutation. A caller without `pii:read` cannot receive personal data in a fork. A token without `pii:read` always gets a fork without personal data; a Unix-socket caller without a token keeps subject values unless `--no-pii` | A reason on every mutation. Policy and approvals: M3. Tokens and scopes: M5. Forks without personal data: M8 |
 | Leaked secrets | Handles by default: the value is inserted at the effect boundary and never reaches the guest or the log. Revealing a value requires its own capability, and the value is scrubbed | All of them, since M2 |
-| Theft of the data directory | Sealed subject values and encrypted secrets, with their master seed held separately; encrypt the disk for plaintext log data | Privacy mode since M8; M23 B1 adds KMS-wrapped master seeds. This does not encrypt ordinary log inputs/metadata or protect a compromised live host |
+| Theft of the data directory | Sealed subject values and encrypted secrets, with their master seed held separately; encrypt the disk for plaintext log data | Privacy mode since M8; M23 B1 adds KMS-wrapped master seeds. This does not encrypt ordinary log inputs/metadata or protect a compromised live host. A [cluster member](#cluster-members) also keeps signing keys in its data directory |
 | Unauthorized API access | Unix socket with file permissions, TCP only with a token, TLS for external traffic | The Unix socket; TCP only with a bearer token and, off loopback, only with TLS (M5); scopes per token (M5); TLS for the gateway and the TCP API since M6 |
+| Unauthorized cluster access | Restrict the cluster port to member hosts; use mutual TLS between members and a secret token for joining | A join token is reusable until expiry. Removing a member does not revoke its keys (see [Cluster members](#cluster-members)) |
 | The supply chain | cargo-deny, SBOM and release builds that are as reproducible as possible | cargo-deny in CI, with recorded exceptions for unmaintained chrono and humantime (ADR 0154). A new duplicate crate version fails the check; the exact versions already duplicated are recorded in `deny.toml` (ADR 0163). Static release binaries arrive with M6, and the SBOM with the v0.1.0 release |
 
 ## Actor code
@@ -270,10 +271,54 @@ that a turn generated from `random-bytes`.
   `secrets.db`, `keystore.db`, `tokens.db`, with their SQLite `-wal` and
   `-shm` files) mode 0600. New or replaced KMS ciphertext envelopes are
   mode 0600; loading an existing or custom `wrapped_file` does not
-  universally reset its permissions. The API socket has mode 0660. Other
-  files get the process's default permissions; the directory's mode keeps
-  them private. The systemd unit that `kronik serve --init` installs creates
-  the data directory with mode 0700 too.
+  universally reset its permissions. The API socket has mode 0660. Where
+  Kronik sets no file mode, the process's default permissions apply; the
+  directory's mode keeps those files private. The systemd unit that
+  `kronik serve --init` installs creates the data directory with mode 0700 too.
+
+## Cluster members
+
+- **Listener.** `kronik cluster init` and `kronik cluster join` set the
+  daemon's cluster address with `--listen` (default `0.0.0.0:7480`, all
+  IPv4 interfaces). `--advertise` tells peers where to connect; it does
+  not restrict the bind. Allow TCP to this port only from member hosts,
+  including a host you intend to join. This is not the gateway or the API.
+  Members use HTTP/2 over mutually authenticated TLS 1.3: the cluster CA
+  signs each member's certificate, whose serial number identifies the
+  member. Only `/join` accepts a caller without a client certificate, and
+  it requires a valid join token.
+- **Admission.** `kronik cluster token` prints a bearer token valid for
+  60 minutes by default (`--ttl-minutes`). It names the cluster, the
+  issuing member's address, the CA's SHA-256 fingerprint and an expiry.
+  The joiner pins the CA to that fingerprint; the cluster checks the
+  token's keyed BLAKE3 hash, cluster id and expiry. Send the token
+  privately: anyone who holds it and can reach the port can reuse it
+  until expiry. There is no per-token revocation. A new member joins as
+  a learner and becomes a voter after catching up; token expiry does
+  not undo admission.
+- **Keys on disk.** The leader issues the new member an id, a certificate
+  and a private key (`node.pem`, `node.key`). It also sends the shared CA
+  certificate and signing key (`ca.pem`, `ca.key`), and the shared key
+  for signing join tokens (`cluster.key`). `init` and `join` write these
+  files with mode 0600 under `<data_dir>/cluster/`, alongside the member
+  settings (`member.json`), membership book (`members`) and Raft state
+  (`shard-<id>.state`). Every member can therefore issue certificates and join
+  tokens. A stolen copy of the data directory exposes those signing keys
+  even if the master key is kept out of its backups. Joining requires
+  `[keys] source = "file"`: if the leader has a configured master key
+  file, the joiner receives that key over TLS and writes it to the
+  configured `master_key_file` if absent. It keeps an identical key and
+  refuses to overwrite a different one.
+- **Leaving is not revocation.** Run `kronik cluster leave` on the departing
+  member while its daemon is running. It hands over the shards it leads
+  and waits for removal from every shard. Then stop the daemon and remove
+  the host's network access. The host still holds the data
+  replicated up to departure, its certificate and private key, the shared
+  signing keys and any file master key. `leave` neither wipes those copies
+  nor revokes the certificate or rotates shared keys. Protect or securely
+  dispose of the disks and backups when decommissioning the host.
+
+See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
 
 ## API access
 
