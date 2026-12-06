@@ -28,8 +28,11 @@ use crate::wire::{FRAME_VERSION, Frame, WireMessage};
 
 /// The name every member's certificate carries and every client checks.
 pub const SERVER_NAME: &str = "kronik-cluster";
-/// The largest request or response body.
 const MAX_BODY: usize = 64 << 20;
+const MAX_RAFT_BODY: usize =
+    2 * (kronik_log::MAX_RECORD as usize + crate::group::MAX_MESSAGE_BYTES) + (64 << 10);
+const MAX_FRAME_MESSAGES: usize = 4096;
+const FRAME_MESSAGE_TAG: u32 = 2;
 /// Messages queued for one peer before new ones are dropped.
 const QUEUE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -324,18 +327,23 @@ async fn request(
 ) -> (u16, Bytes) {
     let path = req.uri().path().to_owned();
     let post = req.method() == Method::POST;
-    let body = match read_body(req.into_body()).await {
+    let limit = if post && path == "/raft" && from.is_some() {
+        MAX_RAFT_BODY
+    } else {
+        MAX_BODY
+    };
+    let body = match read_body(req.into_body(), limit).await {
         Ok(b) => b,
         Err(e) => return (400, Bytes::from(e)),
     };
     match (path.as_str(), from) {
-        ("/raft", Some(from)) if post => match Frame::decode(body) {
+        ("/raft", Some(from)) if post => match decode_frame(body) {
             Ok(f) if f.version == FRAME_VERSION => {
                 handler.raft(from, f.messages);
                 (200, Bytes::new())
             }
             Ok(f) => (400, Bytes::from(format!("frame version {}", f.version))),
-            Err(e) => (400, Bytes::from(e.to_string())),
+            Err(e) => (400, Bytes::from(e)),
         },
         ("/join", _) => handler.call(from, path, body).await,
         (_, None) => (
@@ -344,6 +352,21 @@ async fn request(
         ),
         _ => handler.call(from, path, body).await,
     }
+}
+
+fn decode_frame(mut body: Bytes) -> Result<Frame, String> {
+    let mut frame = Frame::default();
+    let ctx = prost::encoding::DecodeContext::default();
+    while !body.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut body).map_err(|e| e.to_string())?;
+        if tag == FRAME_MESSAGE_TAG && frame.messages.len() == MAX_FRAME_MESSAGES {
+            return Err("too many messages in Raft frame".into());
+        }
+        frame
+            .merge_field(tag, wire_type, &mut body, ctx.clone())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(frame)
 }
 
 fn reply(mut respond: h2::server::SendResponse<Bytes>, status: u16, body: Bytes) {
@@ -359,12 +382,12 @@ fn reply(mut respond: h2::server::SendResponse<Bytes>, status: u16, body: Bytes)
     }
 }
 
-async fn read_body(mut body: h2::RecvStream) -> Result<Bytes, String> {
+async fn read_body(mut body: h2::RecvStream, limit: usize) -> Result<Bytes, String> {
     let mut buf = BytesMut::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
         let _ = body.flow_control().release_capacity(chunk.len());
-        if buf.len() + chunk.len() > MAX_BODY {
+        if chunk.len() > limit - buf.len() {
             return Err("body too large".into());
         }
         buf.extend_from_slice(&chunk);
@@ -424,7 +447,7 @@ async fn post(
     let answer = async {
         let res = res.await.map_err(io_err)?;
         let status = res.status().as_u16();
-        let body = read_body(res.into_body()).await.map_err(io_err)?;
+        let body = read_body(res.into_body(), MAX_BODY).await.map_err(io_err)?;
         Ok::<_, TransportError>((status, body))
     };
     let res = match wait {
@@ -537,6 +560,44 @@ impl Links {
     }
 }
 
+async fn next_frame(
+    id: NodeId,
+    rx: &mut mpsc::Receiver<WireMessage>,
+    pending: &mut Option<WireMessage>,
+) -> Option<Frame> {
+    loop {
+        let first = match pending.take() {
+            Some(m) => m,
+            None => rx.recv().await?,
+        };
+        let mut frame = Frame {
+            version: FRAME_VERSION,
+            messages: vec![first],
+        };
+        let mut bytes = frame.encoded_len();
+        if bytes > MAX_RAFT_BODY {
+            tracing::warn!(
+                member = id,
+                bytes,
+                limit = MAX_RAFT_BODY,
+                "Raft message exceeds the frame limit"
+            );
+            continue;
+        }
+        while bytes < MAX_BODY && frame.messages.len() < MAX_FRAME_MESSAGES {
+            let Ok(m) = rx.try_recv() else { break };
+            let size = prost::encoding::message::encoded_len(FRAME_MESSAGE_TAG, &m);
+            if size > MAX_BODY - bytes {
+                *pending = Some(m);
+                break;
+            }
+            frame.messages.push(m);
+            bytes += size;
+        }
+        return Some(frame);
+    }
+}
+
 async fn run_link(
     id: NodeId,
     addr: Arc<Mutex<String>>,
@@ -545,14 +606,8 @@ async fn run_link(
 ) {
     let mut conn: Option<Sender> = None;
     let mut backoff = Duration::from_millis(50);
-    while let Some(first) = rx.recv().await {
-        let mut messages = vec![first];
-        while messages.len() < 4096 {
-            match rx.try_recv() {
-                Ok(m) => messages.push(m),
-                Err(_) => break,
-            }
-        }
+    let mut pending = None;
+    while let Some(frame) = next_frame(id, &mut rx, &mut pending).await {
         if conn.is_none() {
             let to = addr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match connect(&to, cfg.clone()).await {
@@ -571,11 +626,8 @@ async fn run_link(
         let Some(send) = conn.as_mut() else {
             continue;
         };
-        let body = Frame {
-            version: FRAME_VERSION,
-            messages,
-        }
-        .encode_to_vec();
+        let body = frame.encode_to_vec();
+        drop(frame);
         match post(send, "/raft", Bytes::from(body), Some(REQUEST_TIMEOUT)).await {
             Ok((200, _)) => {}
             Ok((status, body)) => {

@@ -265,6 +265,22 @@ are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,
 `/blob/<name>`, `/snapshots/<s>` and `/snapshot` (§5), and those of the
 shards (§8).
 
+A link packs up to 4096 messages in FIFO order, counting the encoded frame
+(header, message lengths and payloads) against 64 MiB. A message that does
+not fit starts the next frame. One append can exceed 64 MiB: the group
+stops after reaching 8 MiB of entries, but never cuts the last record. Such
+an append travels alone, so even an older peer that refuses it does not
+lose another shard's heartbeat with it.
+
+Only an authenticated `POST /raft` has the larger body limit: twice
+(128 MiB of record + 8 MiB of preceding entries), plus 64 KiB. Membership
+IDs can appear twice, in a log record and in the append's configuration;
+the allowance covers the last envelope, terms, indices and protobuf framing
+for up to 512 entries. The receiver also enforces the 4096-message limit
+as it decodes. Other requests and all responses retain the 64 MiB limit.
+Neither the wire format nor the record limit changes. An append still has
+to reach its peer within the link's existing request timeout.
+
 ## 8. Shards
 
 ADR 0171 records the decisions; this is how they run.

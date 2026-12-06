@@ -29,6 +29,9 @@ until the v1.0 compatibility promise takes effect.
     re-enter Wasm on another native stack (0642) or call back into the guest
     from a resource destructor and suppress a trap (0643). The actor WIT
     exposes no list with a zero-sized element (0648).
+- **Raft replicates records up to the log's 128 MiB limit (#1173).** Links
+  split queued messages by encoded size. A larger append travels on its own
+  instead of stalling the shard and losing other shards' heartbeats with it.
 - **CI exercises secret version allocation and backend outages (#1177).**
   `scripts/ci.sh dst` runs the M23 `allocator` and `secret-outage` scenarios
   over 200 seeds each; the `nightly` workflow's `dst-seeds` job runs them
