@@ -413,7 +413,9 @@ then uses the sole typed publisher and actual committed source. Member
 publication requires its real metadata authority and barrier.
 
 An unreachable provider, wrong exclusive CA or valid startup-profile mismatch
-leaves OIDC inactive with a sanitized status reason and login 503. Ordinary
+leaves OIDC inactive with a sanitized status reason. A browser that opens
+login while OIDC is inactive is redirected to `/ui/?sign_in=refused`; the
+session endpoint still says why. Ordinary
 bearer and verified Unix administration remain available to admit a corrected
 profile through the same PUT; an explicit unchanged-profile PUT can reinitialize
 a recovered provider. There is no repair endpoint, anonymous fallback or
@@ -432,7 +434,12 @@ single-use and browser-bound. Sessions expire by the verified ID token or one
 hour and disappear on restart/logout. Cookie-authenticated writes require
 exact Origin and `X-Kronik-CSRF` from `GET /v1/auth/session`; the UI sends both.
 Do not copy raw tokens or authorization codes into logs; proxies must not log
-the callback query. Responses are no-store/no-referrer. Logout clears the UI.
+the callback query. A refused login or callback redirects the browser to
+`/ui/?sign_in=refused`. The page says that sign-in failed and links to sign-in
+again; the authorization code and state are not left in the address bar. The
+daemon logs the cause class (`no_binding`, `expired_or_reused`,
+`provider_error` or `unavailable`) and not the code, state, cookie or subject.
+Responses are no-store/no-referrer. Logout clears the UI.
 
 Cookies are scoped to a hostname, **not a port**. Use a dedicated trusted admin
 hostname; do not share it with untrusted services on another port. Gateway

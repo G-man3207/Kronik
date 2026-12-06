@@ -663,6 +663,7 @@ step_ui() {
     node scripts/test-ui-session-retry.cjs
     node scripts/test-ui-paging-focus.cjs
     node scripts/test-ui-proposal-view.cjs
+    node scripts/test-ui-oidc-refusal.cjs
 }
 
 # The GitHub Action and pure-Python boundary tests. Install the pinned,

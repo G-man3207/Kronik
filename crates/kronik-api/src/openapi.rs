@@ -1401,7 +1401,7 @@ fn operation(op: &Operation, g: &mut SchemaGenerator, error: &Schema) -> Value {
             "x-kronik-event-schema": schema::<kronik_fleet::events::Event>(g).to_value()
         }),
         Answer::Redirect => json!({
-            "description": "See Other. Login binds the browser transaction; callback installs the opaque cookie.",
+            "description": "See Other. Login redirects to the issuer, or to /ui/?sign_in=refused when sign-in cannot start. Callback installs the opaque session cookie, or redirects to that same address when sign-in is refused.",
             "headers": {
                 "Location": {"schema": {"type": "string"}},
                 "Set-Cookie": {"description": "Host-only HttpOnly Secure SameSite=Lax login/session cookie.", "schema": {"type": "string"}}
