@@ -9,7 +9,7 @@ use kronik_log::LogError;
 use kronik_privacy::sealer::Sealer;
 use kronik_proto::log::v1 as pb;
 use kronik_proto::{Record, sealables};
-use kronik_sched::scrub::AuditPositions;
+use kronik_sched::scrub::{AuditPositions, LogScrubber};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -68,7 +68,7 @@ impl Line {
 }
 
 /// What a line needs from outside the record.
-pub struct Ctx<'a> {
+pub struct Ctx<'a, 'inventory> {
     pub branch: &'a str,
     /// `[otel] actor_keys`, for the actor of a send, a reveal and a
     /// `fork.send` (§3.5).
@@ -78,7 +78,7 @@ pub struct Ctx<'a> {
     /// The protected, already-loaded identity key; absence fails closed.
     pub sealer: &'a Sealer,
     /// Every stored secret value, scrubbed from free text (I8).
-    pub secrets: &'a [(&'a str, &'a [u8])],
+    pub scrubber: &'a LogScrubber<'inventory>,
 }
 
 /// `[otel] actor_keys`, owned by the exporter and the API.
@@ -112,7 +112,7 @@ impl Mapper {
         record: &Record,
         secrets: &[(&str, &[u8])],
     ) -> Result<Vec<Line>, ApiError> {
-        self.lines_in(source, &self.branch, record, secrets)
+        self.lines_in(source, &self.branch, record, &LogScrubber::new(secrets))
     }
 
     pub fn lines_actor_at(
@@ -121,8 +121,17 @@ impl Mapper {
         record: &Record,
         secrets: &[(&str, &[u8])],
     ) -> Result<Vec<Line>, ApiError> {
+        self.lines_actor_with_scrubber(source, record, &LogScrubber::new(secrets))
+    }
+
+    pub(crate) fn lines_actor_with_scrubber(
+        &self,
+        source: &pb::ActorSource,
+        record: &Record,
+        scrubber: &LogScrubber<'_>,
+    ) -> Result<Vec<Line>, ApiError> {
         let (source, branch) = actor_source(source)?;
-        self.lines_in(source, branch, record, secrets)
+        self.lines_in(source, branch, record, scrubber)
     }
 
     fn lines_in(
@@ -130,7 +139,7 @@ impl Mapper {
         source: SourcePos,
         branch: &str,
         record: &Record,
-        secrets: &[(&str, &[u8])],
+        scrubber: &LogScrubber<'_>,
     ) -> Result<Vec<Line>, ApiError> {
         let hashed = |kind: &str, key: &str| match &self.keys {
             Keys::Hashed(h) => h.label(kind, key),
@@ -150,7 +159,7 @@ impl Mapper {
                 keys: &keys,
                 subject: &subject,
                 sealer: &self.sealer,
-                secrets,
+                scrubber,
             },
         )
     }
@@ -162,7 +171,7 @@ impl Mapper {
         secrets: &[(&str, &[u8])],
     ) -> Result<Vec<Line>, ApiError> {
         let (source, branch) = actor_source(source)?;
-        let mut out = self.lines_in(source, branch, record, secrets)?;
+        let mut out = self.lines_in(source, branch, record, &LogScrubber::new(secrets))?;
         let Record::TurnRecord(turn) = record else {
             return Ok(out);
         };
@@ -246,7 +255,7 @@ impl Mapper {
                 keys: &ActorKeys::Omit,
                 subject: &|s| subject_label(&self.sealer, s),
                 sealer: &self.sealer,
-                secrets: &[],
+                scrubber: &LogScrubber::new(&[]),
             },
         )
     }
@@ -563,9 +572,6 @@ fn projected_lines(
         }
         _ => None,
     };
-    // Compile once, only for actual persisted Audit fields. Operational lines
-    // without an Audit retain their empty reason rather than inventing one.
-    let reason_plan = std::cell::OnceCell::new();
     let line = |kind: &str, action: &str, audit: Option<&pb::Audit>, epoch, details| Line {
         schema: SCHEMA.into(),
         lsn: match source {
@@ -589,14 +595,7 @@ fn projected_lines(
                     }
                     _ => std::borrow::Cow::Borrowed(audit.reason.as_str()),
                 };
-                let plan = reason_plan.get_or_init(|| {
-                    kronik_effects::http::CompiledScrubber::new_output(
-                        ctx.secrets,
-                        kronik_sched::scrub::MAX_SECRET_PATTERN_BYTES,
-                    )
-                    .ok()
-                });
-                kronik_sched::scrub::persisted_audit_reason(reason, plan.as_ref()).into_owned()
+                ctx.scrubber.persisted_reason(reason).into_owned()
             })
             .unwrap_or_default(),
         reason_truncated: false,
@@ -852,7 +851,7 @@ fn projected_lines(
         return Ok(out);
     }
     let hash = hash()?;
-    finish_lines(&mut out, &hash, ctx.secrets, positions);
+    finish_lines(&mut out, &hash, ctx.scrubber, positions);
 
     Ok(out)
 }
@@ -995,7 +994,7 @@ fn limits_details(l: &pb::Limits) -> Map<String, Value> {
 fn finish_lines(
     out: &mut [Line],
     hash: &str,
-    secrets: &[(&str, &[u8])],
+    scrubber: &LogScrubber<'_>,
     positions: Option<AuditPositions>,
 ) {
     for l in out {
@@ -1004,7 +1003,7 @@ fn finish_lines(
         // replay, and coverage-gap maps. Validated positions, epochs, and
         // digest spellings stay intact. A scrub that cannot run withholds the
         // string; export preparation stalls when the inventory cannot be loaded.
-        scrub_details(&mut l.details, secrets, positions);
+        scrub_details(&mut l.details, scrubber, positions);
         if l.reason.len() > REASON_MAX {
             let mut cut = REASON_MAX;
             while !l.reason.is_char_boundary(cut) {
@@ -1209,14 +1208,14 @@ fn deployment_kinds(kinds: &[pb::KindVersion]) -> Vec<Value> {
 
 fn scrub_details(
     details: &mut Map<String, Value>,
-    secrets: &[(&str, &[u8])],
+    scrubber: &LogScrubber<'_>,
     positions: Option<AuditPositions>,
 ) {
-    fn scrub(value: &mut Value, secrets: &[(&str, &[u8])]) {
+    fn scrub(value: &mut Value, scrubber: &LogScrubber<'_>) {
         match value {
-            Value::String(text) => *text = kronik_sched::scrub::for_log(text, Some(secrets)),
-            Value::Array(values) => values.iter_mut().for_each(|v| scrub(v, secrets)),
-            Value::Object(values) => scrub_details(values, secrets, None),
+            Value::String(text) => *text = scrubber.text(text),
+            Value::Array(values) => values.iter_mut().for_each(|v| scrub(v, scrubber)),
+            Value::Object(values) => scrub_details(values, scrubber, None),
             _ => {}
         }
     }
@@ -1232,8 +1231,8 @@ fn scrub_details(
             if leave_structured(&key, &value) {
                 return (key, value);
             }
-            scrub(&mut value, secrets);
-            (kronik_sched::scrub::for_log(&key, Some(secrets)), value)
+            scrub(&mut value, scrubber);
+            (scrubber.text(&key), value)
         })
         .collect();
 }

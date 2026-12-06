@@ -209,7 +209,7 @@ async fn compare(
         branch: "main",
         keys: &keys,
         subject: &subject,
-        secrets: &[],
+        scrubber: &kronik_sched::scrub::LogScrubber::new(&[]),
         sealer: &sealer,
     };
     let mut expected = Vec::new();
