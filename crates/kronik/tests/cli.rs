@@ -1012,14 +1012,36 @@ fn m3_commands_against_a_daemon() {
             .starts_with(&format!("Proposal {id}   counter   b3:")),
         "{o:?}"
     );
+    let reviewed = v["proposals"][0]["diff_hash"].as_str().unwrap();
+    assert_eq!(
+        d.run(&["send", "counter/b", "increment", "--reason", "traffic"])
+            .code,
+        0
+    );
     assert_error(
         &d.run(&["promote", &id, "--reason", "ship it"]),
         "APPROVAL_REQUIRED",
     );
-    let o = d.run(&["approve", &id, "--reason", "reviewed the diff"]);
+    let approve = |hash: &str| {
+        d.run(&[
+            "approve",
+            &id,
+            "--diff-hash",
+            hash,
+            "--reason",
+            "reviewed the diff",
+        ])
+    };
+    assert_error(&approve(reviewed), "DIFF_CHANGED");
+    let current = d.run(&["--json", "proposals", "show", &id]).json();
+    assert_eq!(current["approvals"], json!([]), "{current}");
+    let hash = current["diff_hash"].as_str().unwrap();
+    assert_ne!(hash, reviewed);
+    let o = approve(hash);
     assert!(
         o.stdout
-            .starts_with(&format!("Approved proposal {id} at lsn ")),
+            .starts_with(&format!("Approved proposal {id} at lsn "))
+            && o.stdout.contains(&format!(", for its diff {hash}\n")),
         "{o:?}"
     );
     let o = d.run(&["promote", &id, "--reason", "ship it"]);

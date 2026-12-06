@@ -102,6 +102,14 @@ Content-Type: application/json
 {"reason":"Please review the checkout response change and unchanged exact effects before promotion."}
 ```
 
+For the approval itself, take `diff_hash` from `GET /v1/proposals/{id}` and
+request `GET /v1/proposals/{id}/diff?diff_hash=<hash>` to review that version.
+Pass the same hash to `POST /v1/proposals/{id}/approve` alongside `reason`
+(and `dry_run` for a preview). A mismatch returns `409 DIFF_CHANGED` and
+records no approval. Do not fetch a fresh hash just to retry: review the new
+diff first. Omitting `diff_hash` keeps the existing behavior of approving
+whichever diff the daemon holds.
+
 ## Required surface check
 
 ```sh

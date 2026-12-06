@@ -280,7 +280,7 @@ fn a_held_preview_request_blocks_no_operator_command() {
         let approve = env
             .timeout(
                 quick,
-                props.approve(&proposal, audit(), true, None, p.owner()),
+                props.approve(&proposal, audit(), true, None, None, p.owner()),
             )
             .await;
         assert!(

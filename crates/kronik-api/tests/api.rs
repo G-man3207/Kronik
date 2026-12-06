@@ -671,6 +671,19 @@ async fn m3_endpoints() {
     let (_, v) = call(&api, "GET", &format!("/v1/proposals/{id}"), Value::Null).await;
     assert_eq!(v["approval_requests"][0]["pending"], true, "{v}");
     assert_eq!(v["approval_requests"][0]["reason"], "please");
+    let reviewed = v["diff_hash"].as_str().unwrap();
+    let diff_path = format!("/v1/proposals/{id}/diff?diff_hash={reviewed}");
+    let (s, diff) = call(&api, "GET", &diff_path, Value::Null).await;
+    assert_eq!(s, 200, "{diff}");
+    assert!(diff["summary"]["changed"].as_bool().unwrap());
+    let (s, turn) = call(
+        &api,
+        "POST",
+        "/v1/actors/counter/a/messages",
+        json!({"name":"increment", "reason":"traffic"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{turn}");
     let (s, v) = call(
         &api,
         "POST",
@@ -683,14 +696,37 @@ async fn m3_endpoints() {
         (403, Some("APPROVAL_REQUIRED")),
         "{v}"
     );
+    let (s, err) = call(&api, "GET", &diff_path, Value::Null).await;
+    assert_eq!(
+        (s, err["error"]["code"].as_str()),
+        (409, Some("DIFF_CHANGED"))
+    );
+    let approve_path = format!("/v1/proposals/{id}/approve");
+    for dry_run in [true, false] {
+        let (s, err) = call(
+            &api,
+            "POST",
+            &approve_path,
+            json!({"reason":"reviewed", "diff_hash":reviewed, "dry_run":dry_run}),
+        )
+        .await;
+        assert_eq!(
+            (s, err["error"]["code"].as_str()),
+            (409, Some("DIFF_CHANGED"))
+        );
+    }
+    let (_, current) = call(&api, "GET", &format!("/v1/proposals/{id}"), Value::Null).await;
+    assert_ne!(current["diff_hash"], reviewed);
+    assert_eq!(current["approvals"], json!([]));
     let (s, v) = call(
         &api,
         "POST",
-        &format!("/v1/proposals/{id}/approve"),
-        json!({"reason": "r"}),
+        &approve_path,
+        json!({"reason":"r", "diff_hash":current["diff_hash"]}),
     )
     .await;
     assert_eq!(s, 200, "{v}");
+    assert_eq!(v["approval"]["diff_hash"], current["diff_hash"]);
     assert!(v["approval"]["lsn"].as_u64().unwrap() > 0);
     let (s, v) = call(
         &api,

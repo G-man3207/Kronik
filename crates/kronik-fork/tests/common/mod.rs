@@ -101,7 +101,7 @@ pub fn replay_fork(
             Err(error) => panic!("fork replay of {name}: {error}"),
         }
     }
-    p.rt.block_on(props.diff(name, false, false)).unwrap()
+    p.rt.block_on(props.diff(name, false, false, None)).unwrap()
 }
 
 /// The diff document against `docs/reference/diff-v1.schema.json`.
@@ -129,7 +129,7 @@ pub fn check_schema(what: &str, v: &Value) {
 
 /// Fork or proposal `id`'s diff as JSON.
 pub fn diff_json(p: &Proc, props: &Proposals, id: &str) -> serde_json::Value {
-    serde_json::from_slice(&p.rt.block_on(props.diff(id, false, false)).unwrap()).unwrap()
+    serde_json::from_slice(&p.rt.block_on(props.diff(id, false, false, None)).unwrap()).unwrap()
 }
 
 pub fn replay(

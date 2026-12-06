@@ -153,8 +153,11 @@ fn recorded_denies_an_unmatched_call_and_compute_does_not_leak_the_key() {
     assert_eq!(computations(), before, "a recording is not a computation");
     let diff_text = String::from_utf8_lossy(&diff_bytes);
     assert_key_absent("matched diff", &diff_bytes, &diff_text);
-    let markdown =
-        String::from_utf8(p.rt.block_on(props.diff("matched", true, false)).unwrap()).unwrap();
+    let markdown = String::from_utf8(
+        p.rt.block_on(props.diff("matched", true, false, None))
+            .unwrap(),
+    )
+    .unwrap();
     assert_key_absent("matched markdown", markdown.as_bytes(), &markdown);
 
     grant(&p, InForks::Compute);
@@ -194,7 +197,10 @@ fn recorded_denies_an_unmatched_call_and_compute_does_not_leak_the_key() {
     let compute_diff = replay_fork(&p, &props, "compute", DiffOptions::default(), None);
     let compute_diff_text = String::from_utf8_lossy(&compute_diff);
     assert_key_absent("compute diff", &compute_diff, &compute_diff_text);
-    let compute_md =
-        String::from_utf8(p.rt.block_on(props.diff("compute", true, false)).unwrap()).unwrap();
+    let compute_md = String::from_utf8(
+        p.rt.block_on(props.diff("compute", true, false, None))
+            .unwrap(),
+    )
+    .unwrap();
     assert_key_absent("compute markdown", compute_md.as_bytes(), &compute_md);
 }

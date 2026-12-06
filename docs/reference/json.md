@@ -4787,6 +4787,7 @@ below it was is unknown, and `frames_written` is null.
             "DEAD_LETTER_ALREADY_RESENT",
             "DEAD_LETTER_NOT_FOUND",
             "DEPLOYMENT_NOT_FOUND",
+            "DIFF_CHANGED",
             "EFFECT_BYTES_EXCEEDED",
             "EFFECT_OUTCOME_UNKNOWN",
             "ENGINE_UPGRADE_DIVERGED",

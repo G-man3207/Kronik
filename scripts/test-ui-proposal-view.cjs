@@ -29,8 +29,10 @@ const policy = {
   ],
   errors: [{ name: 'broken-rule', message: 'no such key: foo' }],
 };
+const initialHash = `b3:${'1'.repeat(64)}`;
+const laterHash = `b3:${'2'.repeat(64)}`;
 const proposal = {
-  id: 'p-1', status: 'evaluated', fork: 'p-1', fork_lsn: 9, verified_through_lsn: 300, diff_hash: 'b3:00',
+  id: 'p-1', status: 'evaluated', fork: 'p-1', fork_lsn: 9, verified_through_lsn: 300, diff_hash: initialHash,
   kinds: [{ kind: 'orders', code_hash: 'b3:01', schema_version: 1 }], unchanged: [], policy, approvals: [], approval_requests: [],
 };
 const proposals = [
@@ -157,14 +159,25 @@ const READ_SAMPLES = `(() => {
 
 async function main() {
   if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
+  let p3Hash = initialHash;
+  const p3Requests = [];
   const server = http.createServer((req, res) => {
     if (serveUi(req, res, '')) return;
     const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/v1/proposals/p-3/diff') {
+      p3Hash = laterHash;
+      p3Requests.push(url.searchParams.get('diff_hash'));
+      if (url.searchParams.get('diff_hash') !== p3Hash) {
+        res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: { code: 'DIFF_CHANGED', message: 'The proposal diff changed.', hint: 'Refresh this proposal and review its current diff.' } }));
+        return;
+      }
+    }
     const body = url.pathname === '/v1/auth/session' ? { authenticated: true, oidc_enabled: false, scopes: ['read'], principal: 'fixture-reviewer', csrf_token: null, expires_at_ms: null }
       : url.pathname === '/v1/proposals' ? { proposals }
         : url.pathname === '/v1/proposals/p-1' ? proposal
-          : url.pathname === '/v1/proposals/p-1/diff' ? diff
-            : url.pathname === '/v1/proposals/p-3' ? proposals[2]
+          : url.pathname === '/v1/proposals/p-1/diff' && url.searchParams.get('diff_hash') === initialHash ? diff
+            : url.pathname === '/v1/proposals/p-3' ? { ...proposals[2], diff_hash: p3Hash }
               : url.pathname === '/v1/proposals/p-3/diff' ? { ...diff, frames: undefined } : null;
     res.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(body || { error: { code: 'NOT_FOUND', message: url.pathname } }));
@@ -181,10 +194,10 @@ async function main() {
   };
   const width = (pixels) => page.send('Emulation.setDeviceMetricsOverride', { width: pixels, height: 900, deviceScaleFactor: 1, mobile: false });
   // The list, or the proposal `id`, has loaded.
-  async function loaded(id) {
+  async function loaded(id, status = 'Proposals loaded.') {
     const heading = JSON.stringify(id && `Proposal ${id}`);
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
-      if (await evaluate(`document.getElementById('status')?.textContent === 'Proposals loaded.' && (document.querySelector('#proposal-detail h2')?.textContent ?? null) === ${heading}`)) return;
+      if (await evaluate(`document.getElementById('status')?.textContent === ${JSON.stringify(status)} && (document.querySelector('#proposal-detail h2')?.textContent ?? null) === ${heading}`)) return;
     }
     throw new Error(`timeout: ${await evaluate(`document.getElementById('status')?.textContent + ' ' + document.getElementById('error')?.textContent`)}`);
   }
@@ -268,8 +281,21 @@ async function main() {
     // A diff without connections or frames has no frames section.
     await width(1280);
     await evaluate(`location.hash = '#proposals/p-3'`);
+    const failed = 'Operation failed. See the error above.';
+    const noReview = `!document.querySelector('#approve-form, #promote-form, #diff-summary') && document.activeElement === document.getElementById('error')`;
+    await loaded('p-3', failed);
+    assert.ok(await evaluate(`${noReview} && document.getElementById('error').textContent.includes('DIFF_CHANGED') && document.getElementById('error').textContent.includes('Refresh this proposal')`), 'a raced diff is not shown with stale review details');
+    await evaluate(`document.getElementById('refresh-button').click()`);
     await loaded('p-3');
+    assert.ok(await evaluate(`document.getElementById('approve-form') && document.getElementById('proposal-detail').textContent.includes(${JSON.stringify(laterHash)})`), 'refresh loads a matching diff and hash');
     assert.ok(await evaluate(`!document.getElementById('diff-frames') && !!document.getElementById('diff-effects')`), 'no frames section without frames');
+    for (const invalid of [undefined, 'b3:123', [laterHash]]) {
+      p3Hash = invalid;
+      await evaluate(`document.getElementById('refresh-button').click()`);
+      await loaded('p-3', failed);
+      assert.ok(await evaluate(`${noReview} && document.getElementById('error').textContent.includes('no valid diff hash')`), 'invalid metadata cannot authorize a diff');
+    }
+    assert.deepEqual(p3Requests, [initialHash, laterHash]);
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }

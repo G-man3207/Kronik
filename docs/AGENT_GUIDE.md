@@ -111,6 +111,7 @@ code, evaluates the policy, and returns:
 
 - `proposal.id`, such as `p-7h3k2a9c1d0e`. You need it for everything that
   follows.
+- `proposal.diff_hash`: keep this full hash with the diff you review.
 - `proposal.status`: one of
   - `evaluated`: waiting for a decision;
   - `approved`;
@@ -208,12 +209,13 @@ If the outcome is `require_approval`, call `request_approval` with
 `{"proposal": "<id>", "reason": "..."}`. Put your evidence in `reason`: what
 changed, why, and what you checked in the diff. Kronik records a pending
 request with your token's name; a human sees it with
-`kronik proposals show <id>`. The result's `request.command` is the exact
-command a human runs to approve. After the approval, promote puts the
-change live:
+`kronik proposals show <id>`. Give the reviewer `proposal.diff_hash` from
+step 4 along with `request.command`, so they can pin approval to the diff
+they read. If the hash no longer matches, the reviewer must read the
+new diff before approving. After the approval, promote puts the change live:
 
 ```text
-kronik approve p-7h3k2a9c1d0e --reason '...'
+kronik approve p-7h3k2a9c1d0e --diff-hash <reviewed-diff-hash> --reason '...'
 kronik promote p-7h3k2a9c1d0e --reason '...'
 ```
 

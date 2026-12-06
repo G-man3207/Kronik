@@ -307,7 +307,7 @@
     return { status: `${status} See the error above.`, error: unsent ? new Error(`${status} ${error.message}`) : error };
   }
 
-  function mutation(parent, name, label, scope, path, description, onSuccess, realLabel) {
+  function mutation(parent, name, label, scope, path, description, { requestFields, onSuccess, realLabel, realNotice } = {}) {
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
     const warning = element("p", description, { id: `${name}-effect` });
@@ -343,7 +343,7 @@
       event.preventDefault();
       perform(async () => {
         if (!has(scope)) throw new Error(`Missing ${scope} scope.`);
-        const body = { reason: reasonValue(reason), dry_run: dry.checked };
+        const body = { ...requestFields, reason: reasonValue(reason), dry_run: dry.checked };
         submit.disabled = true;
         $("error").hidden = true;
         if (!body.dry_run) $("status").textContent = "Working…";
@@ -351,7 +351,7 @@
           // The view signal aborts on Refresh. A real POST must finish: the server may already have accepted it.
           const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null });
           if (!body.dry_run && !form.isConnected) {
-            keepMutation({ status: `${label} completed.` });
+            keepMutation({ status: [`${label} completed.`, realNotice].filter(Boolean).join(" ") });
             return;
           }
           result.replaceChildren();
@@ -362,14 +362,16 @@
           if (!body.dry_run) {
             completed = name === "resend";
             if (completed) explanation.textContent = "This input has been resent. Select its new turn to inspect the outcome.";
+            if (realNotice) notice(result, realNotice);
             if (onSuccess) await onSuccess(data);
           }
         } catch (error) {
+          const failure = !body.dry_run && realNotice ? new Error(`${error.message}\n${realNotice}`) : error;
           if (!body.dry_run && !form.isConnected) {
-            keepMutation(mutationAway(label, error));
+            keepMutation(mutationAway(label, failure));
             return;
           }
-          throw error;
+          throw failure;
         } finally { submit.disabled = completed || !has(scope); }
         // Disabling the button dropped its focus to the document (#1182). Give it back,
         // or to the result when the form is done. Focus the user moved meanwhile stays.
@@ -658,14 +660,21 @@
     raw(detail, "Approval requests", proposal.approval_requests);
     table(detail, "Completed approvals", [["Authenticated principal", (approval) => approval.token_id], ["Historical verified OIDC identity (pii:read)", (approval) => approval.verified_identity || "Not disclosed or not recorded"], ["Reason", (approval) => approval.reason], ["Diff hash", (approval) => approval.diff_hash], ["Verified through LSN", (approval) => approval.verified_through_lsn], ["Approval LSN", (approval) => approval.lsn], ["Time", (approval) => new Date(approval.wall_time_ms).toLocaleString()]], proposal.approvals || []);
     if (!has("pii:read")) notice(detail, "No pii:read scope: values are displayed exactly as redacted by the server. Redacted does not mean verified.");
-    if (proposal.status !== "running" && proposal.status !== "failed") {
-      const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal });
-      renderDiff(content, diff);
-    } else notice(content, proposal.status === "running" ? "Replay is running. Refresh to read progress and the completed diff. Promotion is not available until replay finishes." : "Replay failed. Read the recorded error; no completed diff is available. Promotion is not available.");
-    mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the current diff hash and verified-through LSN to your authenticated principal. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.");
-    if (proposal.status !== "running" && proposal.status !== "failed") {
-      mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`);
+    if (proposal.status === "running" || proposal.status === "failed") {
+      notice(content, proposal.status === "running" ? "Replay is running. Refresh to read progress and the completed diff. Approval and promotion are not available until replay finishes." : "Replay failed. Read the recorded error; no completed diff is available for approval or promotion.");
+      return;
     }
+    const diffHash = proposal.diff_hash;
+    if (typeof diffHash !== "string" || !/^b3:[0-9a-f]{64}$/.test(diffHash)) {
+      throw new Error("The proposal has no valid diff hash. Refresh this proposal to review the current diff.");
+    }
+    const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff?diff_hash=${encodeURIComponent(diffHash)}`, { signal });
+    renderDiff(content, diff);
+    mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff shown here and its verified-through LSN to your authenticated principal. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", { requestFields: { diff_hash: diffHash } });
+    mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", {
+      realLabel: `Promote ${proposal.id}: production will change`,
+      realNotice: "The diff you reviewed may no longer be current. Even a refused promotion can replace it during catch-up. Refresh this proposal and review the current diff before approving.",
+    });
     notice(content, "Refresh this proposal after a real mutation to read its current status and any catch-up diff changes.");
   }
 
@@ -694,9 +703,11 @@
       if (letter.resent_as) {
         selected.append(element("p", "Already resent as "), turnLink(letter.resent_as));
       } else {
-        mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data) => {
-          if (data?.turn_id) letter.resent_as = data.turn_id;
-          await load();
+        mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", {
+          onSuccess: async (data) => {
+            if (data?.turn_id) letter.resent_as = data.turn_id;
+            await load();
+          },
         });
       }
       selected.setAttribute("tabindex", "-1");

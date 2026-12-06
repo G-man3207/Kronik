@@ -445,7 +445,7 @@ fn a_proposal_outlives_its_client_and_wait_shows_progress() {
 /// `answer(n, request line)`, a status and a JSON body, after its request
 /// is read; `None` closes it unanswered.
 fn fake_api(answer: impl Fn(usize, &str) -> Option<(u16, String)> + Send + 'static) -> String {
-    fake_api_raw(move |n, request| {
+    fake_api_raw(move |n, request, _| {
         answer(n, request).map(|(status, body)| {
             format!(
                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -456,7 +456,7 @@ fn fake_api(answer: impl Fn(usize, &str) -> Option<(u16, String)> + Send + 'stat
 }
 
 /// [`fake_api`] whose `answer` is the whole response as sent.
-fn fake_api_raw(answer: impl Fn(usize, &str) -> Option<String> + Send + 'static) -> String {
+fn fake_api_raw(answer: impl Fn(usize, &str, &[u8]) -> Option<String> + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     std::thread::spawn(move || {
@@ -477,12 +477,56 @@ fn fake_api_raw(answer: impl Fn(usize, &str) -> Option<String> + Send + 'static)
             }
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
-            if let Some(response) = answer(n, request.trim_end()) {
+            if let Some(response) = answer(n, request.trim_end(), &body) {
                 let _ = stream.write_all(response.as_bytes());
             }
         }
     });
     url
+}
+
+#[test]
+fn approve_sends_only_a_supplied_diff_hash_and_prints_the_full_result() {
+    const HASH: &str = "b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let url = fake_api_raw(|n, line, body| {
+        assert_eq!(line, "POST /v1/proposals/p-review/approve HTTP/1.1");
+        let dry_run = n != 1;
+        let mut expected = serde_json::json!({"reason": "reviewed", "dry_run": dry_run});
+        if n != 0 {
+            expected["diff_hash"] = HASH.into();
+        }
+        assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), expected);
+        let body = serde_json::json!({"dry_run": dry_run, "approval": {
+            "proposal_id": "p-review", "diff_hash": HASH, "verified_through_lsn": 5,
+            "lsn": if dry_run { 0 } else { 6 }
+        }})
+        .to_string();
+        Some(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+    });
+    let env = [("KRONIK_URL", url.as_str())];
+    let args = ["approve", "p-review", "--reason", "reviewed"];
+    let preview = remote(&env, &[&args[..], &["--dry-run"]].concat());
+    assert!(preview.status.success(), "{preview:?}");
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.lines().next().unwrap().contains(HASH), "{text}");
+    assert!(
+        text.contains(&format!("--diff-hash {HASH} --reason reviewed")),
+        "{text}"
+    );
+    let approved = remote(&env, &[&args[..], &["--diff-hash", HASH]].concat());
+    assert!(approved.status.success(), "{approved:?}");
+    assert!(String::from_utf8_lossy(&approved.stdout).contains(&format!("for its diff {HASH}\n")));
+    let preview = remote(
+        &env,
+        &[&args[..], &["--diff-hash", HASH, "--dry-run", "--json"]].concat(),
+    );
+    assert!(preview.status.success(), "{preview:?}");
+    let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(result["approval"]["diff_hash"], HASH);
+    assert_eq!(result["dry_run"], true);
 }
 
 /// A proposal as `GET /v1/proposals/{id}` answers it.
@@ -573,7 +617,7 @@ fn wait_retries_broken_connections_and_reports_progress() {
 /// malformed reply.
 #[test]
 fn wait_retries_a_response_cut_short() {
-    let url = fake_api_raw(|n, _| {
+    let url = fake_api_raw(|n, _, _| {
         Some(match n {
             0 => "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{".to_owned(),
             _ => {

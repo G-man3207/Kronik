@@ -13,10 +13,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::{Args, Subcommand};
 use kronik_api::types::{
-    ApproveResponse, DeployRequest, DeploymentKind, ForkCreateRequest, ForkCreateResponse,
-    ForkDeleteResponse, ForkDeployResponse, ForkPoint, ForksResponse, PolicyResponse,
-    PolicySetRequest, PolicySetResponse, PolicyTestRequest, PromoteResponse, ProposalInfo,
-    ProposalsResponse, ProposeRequest, ProposeResponse, RebaseRequest, ReplayOptions,
+    ApproveRequest, ApproveResponse, DeployRequest, DeploymentKind, ForkCreateRequest,
+    ForkCreateResponse, ForkDeleteResponse, ForkDeployResponse, ForkPoint, ForksResponse,
+    PolicyResponse, PolicySetRequest, PolicySetResponse, PolicyTestRequest, PromoteResponse,
+    ProposalInfo, ProposalsResponse, ProposeRequest, ProposeResponse, RebaseRequest, ReplayOptions,
     ReplayRequest, ReplayResponse, ResendRequest, RollbackResponse, SwitchInfo, WatchInfo,
     WatchRequest, WatchResponse, WatchTriggered, WatchesResponse,
 };
@@ -27,7 +27,7 @@ use kronik_fork::stubs::StubRule;
 use kronik_fork::watch::EVAL_ERROR;
 use serde_json::Value;
 
-use super::render::{clip, field, field8, next, shell_quote, table};
+use super::render::{field, field8, next, shell_quote, table};
 use super::{
     Ctx, Error, Mutation, arg_value, read_file, read_text, reason, required_reason, units,
 };
@@ -348,6 +348,18 @@ pub struct ProposalArgs {
     proposal: String,
     #[command(flatten)]
     mutation: Mutation,
+}
+
+#[derive(Debug, Args)]
+pub struct ApproveArgs {
+    #[command(flatten)]
+    proposal: ProposalArgs,
+    #[arg(
+        long,
+        value_name = "HASH",
+        help = "Approve only the reviewed diff (full b3: hash from the proposal)"
+    )]
+    diff_hash: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1487,34 +1499,37 @@ fn action(a: &str) -> String {
     }
 }
 
-pub fn approve(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
-    let reason = reason(&a.mutation)?;
+pub fn approve(ctx: &Ctx, a: ApproveArgs) -> Result<ExitCode, Error> {
+    let ProposalArgs { proposal, mutation } = a.proposal;
+    let reason = reason(&mutation)?;
     let body = ctx.post(
-        &format!("{}/approve", proposal_path(&a.proposal)),
-        &ResendRequest {
+        &format!("{}/approve", proposal_path(&proposal)),
+        &ApproveRequest {
             reason: reason.to_owned(),
-            dry_run: a.mutation.dry_run,
+            dry_run: mutation.dry_run,
+            diff_hash: a.diff_hash,
         },
     )?;
-    let id = shell_quote(&a.proposal);
-    let rerun = format!("kronik approve {id} --reason {}", shell_quote(reason));
+    let id = shell_quote(&proposal);
     ctx.show(&body, |r: ApproveResponse| {
         let ap = &r.approval;
         let mut out = String::new();
         if r.dry_run {
             let _ = writeln!(
                 out,
-                "Dry run: proposal {} can be approved; nothing was written",
-                ap.proposal_id
+                "Dry run: proposal {} can be approved for its diff {}; nothing was written",
+                ap.proposal_id, ap.diff_hash
             );
-            out.push_str(&next(&[rerun]));
+            out.push_str(&next(&[format!(
+                "kronik approve {id} --diff-hash {} --reason {}",
+                shell_quote(&ap.diff_hash),
+                shell_quote(reason)
+            )]));
         } else {
             let _ = writeln!(
                 out,
                 "Approved proposal {} at lsn {}, for its diff {}",
-                ap.proposal_id,
-                ap.lsn,
-                clip(&ap.diff_hash, 13)
+                ap.proposal_id, ap.lsn, ap.diff_hash
             );
             field(
                 &mut out,

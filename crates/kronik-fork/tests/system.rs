@@ -131,7 +131,7 @@ fn a_caller_and_its_new_callee_verify_together_and_fail_apart() {
         .sum();
     assert_eq!(per_kind, d["summary"]["divergent_turns"].as_u64().unwrap());
     let md = String::from_utf8(
-        p.rt.block_on(props.diff(&together.id, true, false))
+        p.rt.block_on(props.diff(&together.id, true, false, None))
             .unwrap(),
     )
     .unwrap();
