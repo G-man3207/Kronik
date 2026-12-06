@@ -38,7 +38,7 @@ pub trait Outbox: Send + Sync + 'static {
 pub type AppendFn = Arc<dyn Fn(Record) -> BoxFuture<'static, Result<Lsn, String>> + Send + Sync>;
 
 /// The largest append message, in bytes of entries; one entry always goes.
-const MAX_MESSAGE_BYTES: usize = 8 << 20;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 8 << 20;
 /// The cache of recent entries of a group that is the only one on its
 /// member, in bytes.
 pub const CACHE_BYTES: usize = 64 << 20;

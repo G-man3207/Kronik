@@ -926,6 +926,12 @@ than what is left for the turn is `too-large` for the actor. The per-kind
 limits (`effect_response_bytes`, `message_bytes`, `state_value_bytes`,
 `sql_bytes_per_actor`) apply within it.
 
+Cluster members can replicate a record up to the same 128 MiB limit. Raft
+normally batches messages into at most 64 MiB per request; a larger append
+travels alone. This requires the fix for #1173 on the receiving members:
+older releases refuse Raft requests over 64 MiB. Other cluster routes keep
+their 64 MiB limit.
+
 What the host buffers for a turn besides its record is bounded too: its
 guest logs and stdout/stderr, state writes, messages and timers share one
 per-turn budget, the kind's memory limit (64 MiB by default, at most 1 GiB),

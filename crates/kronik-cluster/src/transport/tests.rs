@@ -20,6 +20,83 @@ fn node_of_reads_short_and_long_serials() {
     assert_eq!(node_of(&[0x30, 0x05, 0x30]), None);
 }
 
+#[tokio::test]
+async fn a_peer_backlog_splits_at_encoded_frame_boundaries_in_order() {
+    let (tx, mut rx) = mpsc::channel(QUEUE);
+    let block = Bytes::from(vec![0; 8 << 20]);
+    let mut batch = Vec::new();
+    for i in 0..8 {
+        batch.push(WireMessage {
+            group: i,
+            entries: block.clone(),
+            ..Default::default()
+        });
+    }
+    let mut exact = Frame {
+        version: FRAME_VERSION,
+        messages: batch,
+    };
+    let excess = exact.encoded_len() - MAX_BODY;
+    exact.messages[7].entries = block.slice(..block.len() - excess);
+    assert_eq!(exact.encoded_len(), MAX_BODY);
+
+    for _ in 0..4 {
+        for m in &exact.messages {
+            tx.try_send(m.clone()).unwrap();
+        }
+    }
+    let mut over = exact.clone();
+    over.messages[7].entries = block.slice(..block.len() - excess + 1);
+    assert_eq!(over.encoded_len(), MAX_BODY + 1);
+    for m in &over.messages {
+        tx.try_send(m.clone()).unwrap();
+    }
+    let large = WireMessage {
+        group: 8,
+        entries: Bytes::from(vec![0; MAX_BODY]),
+        ..Default::default()
+    };
+    let heartbeat = WireMessage {
+        group: 9,
+        ..Default::default()
+    };
+    tx.try_send(heartbeat.clone()).unwrap();
+    tx.try_send(large.clone()).unwrap();
+    tx.try_send(heartbeat.clone()).unwrap();
+    drop(tx);
+
+    let mut pending = None;
+    assert!(5 * exact.encoded_len() > MAX_RAFT_BODY);
+    for _ in 0..4 {
+        let frame = next_frame(1, &mut rx, &mut pending).await.unwrap();
+        assert!(frame == exact);
+    }
+    let frame = next_frame(1, &mut rx, &mut pending).await.unwrap();
+    assert!(frame.messages == over.messages[..7]);
+    let frame = next_frame(1, &mut rx, &mut pending).await.unwrap();
+    assert!(frame.messages == [over.messages[7].clone(), heartbeat.clone()]);
+    for m in [large, heartbeat] {
+        let frame = next_frame(1, &mut rx, &mut pending).await.unwrap();
+        assert!(frame.encoded_len() <= MAX_RAFT_BODY);
+        assert!(frame.messages == [m]);
+    }
+    assert!(next_frame(1, &mut rx, &mut pending).await.is_none());
+}
+
+#[test]
+fn a_peer_frame_has_a_message_count_limit_even_when_its_messages_are_small() {
+    let mut frame = Frame {
+        version: FRAME_VERSION,
+        messages: vec![WireMessage::default(); MAX_FRAME_MESSAGES],
+    };
+    assert!(decode_frame(frame.encode_to_vec().into()).unwrap() == frame);
+    frame.messages.push(WireMessage::default());
+    assert_eq!(
+        decode_frame(frame.encode_to_vec().into()).unwrap_err(),
+        "too many messages in Raft frame"
+    );
+}
+
 fn ca_params() -> rcgen::CertificateParams {
     let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -72,6 +149,39 @@ impl Handler for Recorder {
     ) -> BoxFuture<'static, (u16, Bytes)> {
         Box::pin(async move { (200, Bytes::from(format!("{path} from {from:?}"))) })
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_members_raft_post_accepts_a_large_append() {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let peer = client_config(&member(&cluster, 2)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let recorder = Arc::new(Recorder::default());
+    let serving: Arc<dyn Handler> = recorder.clone();
+    tokio::spawn(async move { serve(listener, &one, serving).await });
+
+    let body = Bytes::from(
+        Frame {
+            version: FRAME_VERSION,
+            messages: vec![WireMessage {
+                to: 1,
+                entries: Bytes::from(vec![0; MAX_BODY]),
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec(),
+    );
+    let (status, error) = call(&addr, peer.clone(), "/status", body.clone())
+        .await
+        .unwrap();
+    assert_eq!((status, &error[..]), (400, &b"body too large"[..]));
+    let (status, _) = call(&addr, peer, "/raft", body).await.unwrap();
+    assert_eq!(status, 200);
+    let frames = recorder.frames.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!((frames[0].0, frames[0].1[0].entries.len()), (2, MAX_BODY));
 }
 
 fn ca_der(pem: &str) -> Vec<u8> {
