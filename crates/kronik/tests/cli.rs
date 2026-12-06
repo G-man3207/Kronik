@@ -1132,6 +1132,164 @@ fn m3_commands_against_a_daemon() {
     }
 }
 
+/// Issue #1187: an approval is for the diff the reviewer read. `kronik diff
+/// show` names that diff by its hash, in full, and `kronik approve
+/// --diff-hash` approves that one. After a real promote replaced the diff,
+/// an approval that names the one read before is refused, a dry run too,
+/// and nothing is recorded.
+#[test]
+fn approve_names_the_diff_it_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    let deploy = d.run(&["deploy", COUNTER, "--reason", "first deploy"]);
+    assert_eq!(deploy.code, 0, "{deploy:?}");
+    let traffic = || {
+        let o = d.run(&["send", "counter/a", "increment", "--reason", "traffic"]);
+        assert_eq!(o.code, 0, "{o:?}");
+    };
+    for _ in 0..3 {
+        traffic();
+    }
+    let strict = d.dir.join("strict.toml");
+    std::fs::write(
+        &strict,
+        "[[rule]]\nname = \"any-change\"\nwhen = \"diff.summary.changed\"\naction = \"require_approval\"\n",
+    )
+    .unwrap();
+    let o = d.run(&[
+        "policy",
+        "set",
+        strict.to_str().unwrap(),
+        "--reason",
+        "review every change",
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = d.run(&["propose", STEP2, "--threads", "2", "--reason", "step by 2"]);
+    assert_eq!(o.code, 0, "{o:?}");
+    let id = d.run(&["--json", "proposals", "list"]).json()["proposals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let diff_hash = || {
+        d.run(&["--json", "proposals", "show", &id]).json()["diff_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // The reviewer reads the diff. A proposal's names itself by its hash,
+    // which is the proposal's, in full, with the command that approves it.
+    let read = diff_hash();
+    assert!(read.starts_with("b3:") && read.len() == 67, "{read}");
+    let o = d.run(&["diff", "show", &id]);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(
+        o.stdout.contains(&format!(
+            "\n  Diff hash     {read}   (kronik approve --diff-hash <hash>)\n"
+        )),
+        "{o:?}"
+    );
+    assert!(
+        o.stdout.starts_with(&format!("Diff of fork {id}: ")),
+        "{o:?}"
+    );
+    assert!(
+        o.stdout.contains(&format!(
+            "\n         kronik approve {id} --diff-hash {read} --reason \"...\"\n"
+        )),
+        "{o:?}"
+    );
+    assert!(!o.stdout.contains('…'), "the hash is clipped: {o:?}");
+
+    // Traffic arrives, and a real promote catches up and is refused: the
+    // proposal's diff is another one now.
+    traffic();
+    assert_error(
+        &d.run(&["promote", &id, "--reason", "ship it"]),
+        "APPROVAL_REQUIRED",
+    );
+    let current = diff_hash();
+    assert_ne!(current, read, "catch-up did not change the diff");
+
+    // An approval for the diff read before that promote: refused, and it
+    // says the diff changed and which one the proposal holds now.
+    let stale = d.run(&["approve", &id, "--reason", "reviewed", "--diff-hash", &read]);
+    assert_error(&stale, "APPROVAL_DIFF_MISMATCH");
+    assert!(
+        stale.stderr.contains("the diff of proposal ") && stale.stderr.contains(" changed: "),
+        "{}",
+        stale.stderr
+    );
+    for hash in [&read, &current] {
+        assert!(stale.stderr.contains(hash.as_str()), "{}", stale.stderr);
+    }
+    assert_error(
+        &d.run(&[
+            "approve",
+            &id,
+            "--reason",
+            "reviewed",
+            "--diff-hash",
+            &read,
+            "--dry-run",
+        ]),
+        "APPROVAL_DIFF_MISMATCH",
+    );
+    let v = d.run(&["--json", "proposals", "show", &id]).json();
+    assert_eq!(v["status"], "evaluated", "{v}");
+    assert_eq!(v["approvals"].as_array().map(Vec::len), Some(0), "{v}");
+
+    // A dry run names the diff it validated, in full, and the real command
+    // that approves that same diff.
+    let o = d.run(&["approve", &id, "--reason", "reviewed the diff", "--dry-run"]);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(
+        o.stdout.starts_with(&format!(
+            "Dry run: proposal {id} can be approved, for its diff {current}; nothing was written\n"
+        )),
+        "{o:?}"
+    );
+    assert!(
+        o.stdout.contains(&format!(
+            "kronik approve {id} --diff-hash {current} --reason 'reviewed the diff'\n"
+        )),
+        "{o:?}"
+    );
+
+    // The current diff, by the hash just shown; the approval names it too.
+    let o = d.run(&[
+        "approve",
+        &id,
+        "--reason",
+        "reviewed the diff",
+        "--diff-hash",
+        &current,
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+    let first = o.stdout.lines().next().unwrap_or_default().to_owned();
+    assert!(
+        first.starts_with(&format!("Approved proposal {id} at lsn "))
+            && first.ends_with(&format!(", for its diff {current}")),
+        "{first}"
+    );
+    assert_eq!(diff_hash(), current, "an approval changed the diff");
+    let v = d.run(&["--json", "proposals", "show", &id]).json();
+    assert_eq!(
+        (
+            v["status"].as_str(),
+            v["approvals"][0]["diff_hash"].as_str()
+        ),
+        (Some("approved"), Some(current.as_str())),
+        "{v}"
+    );
+    let o = d.run(&["promote", &id, "--reason", "ship it"]);
+    assert!(
+        o.stdout
+            .starts_with(&format!("Promoted proposal {id} at lsn ")),
+        "{o:?}"
+    );
+}
+
 /// M9: a directory proposes every component in it as one system proposal;
 /// a component main already runs is skipped.
 #[test]

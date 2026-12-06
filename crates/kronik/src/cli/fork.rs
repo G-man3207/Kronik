@@ -13,10 +13,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::{Args, Subcommand};
 use kronik_api::types::{
-    ApproveResponse, DeployRequest, DeploymentKind, ForkCreateRequest, ForkCreateResponse,
-    ForkDeleteResponse, ForkDeployResponse, ForkPoint, ForksResponse, PolicyResponse,
-    PolicySetRequest, PolicySetResponse, PolicyTestRequest, PromoteResponse, ProposalInfo,
-    ProposalsResponse, ProposeRequest, ProposeResponse, RebaseRequest, ReplayOptions,
+    ApproveRequest, ApproveResponse, DeployRequest, DeploymentKind, ForkCreateRequest,
+    ForkCreateResponse, ForkDeleteResponse, ForkDeployResponse, ForkPoint, ForksResponse,
+    PolicyResponse, PolicySetRequest, PolicySetResponse, PolicyTestRequest, PromoteResponse,
+    ProposalInfo, ProposalsResponse, ProposeRequest, ProposeResponse, RebaseRequest, ReplayOptions,
     ReplayRequest, ReplayResponse, ResendRequest, RollbackResponse, SwitchInfo, WatchInfo,
     WatchRequest, WatchResponse, WatchTriggered, WatchesResponse,
 };
@@ -27,7 +27,7 @@ use kronik_fork::stubs::StubRule;
 use kronik_fork::watch::EVAL_ERROR;
 use serde_json::Value;
 
-use super::render::{clip, field, field8, next, shell_quote, table};
+use super::render::{field, field8, next, shell_quote, table};
 use super::{
     Ctx, Error, Mutation, arg_value, read_file, read_text, reason, required_reason, units,
 };
@@ -351,6 +351,21 @@ pub struct ProposalArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ApproveArgs {
+    /// The proposal, e.g. p-7h3k2a9c1d0e.
+    proposal: String,
+    /// The diff you read, by the hash `kronik diff show` prints for it. The
+    /// approval is for that diff: when the proposal's diff is another one by
+    /// now, as after a real promote caught it up, the approval is refused
+    /// with APPROVAL_DIFF_MISMATCH and nothing is recorded. Without it, the
+    /// approval is for the proposal's current diff.
+    #[arg(long, value_name = "HASH")]
+    diff_hash: Option<String>,
+    #[command(flatten)]
+    mutation: Mutation,
+}
+
+#[derive(Debug, Args)]
 pub struct RollbackArgs {
     /// The deployment to undo, by its epoch, which `kronik deploy` and
     /// `kronik promote` print.
@@ -664,16 +679,44 @@ pub fn diff(ctx: &Ctx, c: DiffCommand) -> Result<ExitCode, Error> {
         ctx.print_raw(&body);
         return Ok(ExitCode::SUCCESS);
     }
+    // A proposal's diff is what an approval names (#1187): its hash, read
+    // before the diff itself, since one read after it could belong to a
+    // later diff.
+    let hash = diff_hash(ctx, &name)?;
     ctx.get_show(&format!("{}/diff", fork_path(&name)), |d: Diff| {
         let mut out = diff_header(&d);
+        if let Some(hash) = &hash {
+            field(
+                &mut out,
+                "Diff hash",
+                &[format!("{hash}   (kronik approve --diff-hash <hash>)")],
+                "",
+            );
+        }
         shards_line(&mut out, &d);
         out.push_str(&diff_block(&d));
-        out.push_str(&next(&[format!(
-            "kronik diff show {} --md",
-            shell_quote(&name)
-        )]));
+        let mut nexts = vec![format!("kronik diff show {} --md", shell_quote(&name))];
+        if let Some(hash) = &hash {
+            nexts.push(format!(
+                "kronik approve {} --diff-hash {hash} --reason \"...\"",
+                shell_quote(&name)
+            ));
+        }
+        out.push_str(&next(&nexts));
         out
     })
+}
+
+/// A proposal's current `diff_hash`, which `kronik approve --diff-hash`
+/// names (#1187). `None` for a fork that is no proposal, whose diff no
+/// approval names, and before a proposal's first diff.
+fn diff_hash(ctx: &Ctx, name: &str) -> Result<Option<String>, Error> {
+    let hash = match ctx.get(&proposal_path(name)) {
+        Ok(body) => ctx.decode::<ProposalInfo>(&body)?.diff_hash,
+        Err(e) if e.api_error().code == ErrorCode::ProposalNotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok((!hash.is_empty()).then_some(hash))
 }
 
 /// The components to propose: each file as given, and the `.wasm` files
@@ -1487,34 +1530,40 @@ fn action(a: &str) -> String {
     }
 }
 
-pub fn approve(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
+/// `kronik approve`. The hash of the diff approved is printed in full, in a
+/// dry run too: it is what the caller can hold the approval to (#1187).
+pub fn approve(ctx: &Ctx, a: ApproveArgs) -> Result<ExitCode, Error> {
     let reason = reason(&a.mutation)?;
     let body = ctx.post(
         &format!("{}/approve", proposal_path(&a.proposal)),
-        &ResendRequest {
+        &ApproveRequest {
             reason: reason.to_owned(),
             dry_run: a.mutation.dry_run,
+            diff_hash: a.diff_hash,
         },
     )?;
     let id = shell_quote(&a.proposal);
-    let rerun = format!("kronik approve {id} --reason {}", shell_quote(reason));
     ctx.show(&body, |r: ApproveResponse| {
         let ap = &r.approval;
         let mut out = String::new();
         if r.dry_run {
             let _ = writeln!(
                 out,
-                "Dry run: proposal {} can be approved; nothing was written",
-                ap.proposal_id
+                "Dry run: proposal {} can be approved, for its diff {}; nothing was written",
+                ap.proposal_id, ap.diff_hash
             );
-            out.push_str(&next(&[rerun]));
+            // The real command names the diff the dry run validated, so it
+            // is refused if the diff changes before it runs.
+            out.push_str(&next(&[format!(
+                "kronik approve {id} --diff-hash {} --reason {}",
+                ap.diff_hash,
+                shell_quote(reason)
+            )]));
         } else {
             let _ = writeln!(
                 out,
                 "Approved proposal {} at lsn {}, for its diff {}",
-                ap.proposal_id,
-                ap.lsn,
-                clip(&ap.diff_hash, 13)
+                ap.proposal_id, ap.lsn, ap.diff_hash
             );
             field(
                 &mut out,

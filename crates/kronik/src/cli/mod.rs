@@ -171,7 +171,7 @@ pub enum Command {
     #[command(subcommand)]
     Proposal(fork::ProposalCommand),
     /// Approve a proposal's diff when the policy requires an approval.
-    Approve(fork::ProposalArgs),
+    Approve(fork::ApproveArgs),
     /// Switch to a proposal's code, after replaying the traffic since it.
     Promote(fork::ProposalArgs),
     /// Switch back to the code in force before a deployment.

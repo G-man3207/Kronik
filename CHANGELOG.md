@@ -49,7 +49,10 @@ until the v1.0 compatibility promise takes effect.
   catch-up refused replaced the diff, and an approve sent from a page or an
   output read before it was recorded for a diff nobody had seen. A request
   without the hash, as a released client sends, still approves the current
-  diff.
+  diff. `kronik approve --diff-hash <hash>` names the diff read, which
+  `kronik diff show` prints for a proposal as `Diff hash`; without it the
+  command prints the full hash it approved, in a dry run too, where it
+  stopped at ten hex characters.
 - **A member that joins again with an empty log catches up from the same
   leader (#1184).** The leader kept the match point from the member's old
   disk, so every refusal of that index was probed again there: the member

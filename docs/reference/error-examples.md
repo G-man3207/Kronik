@@ -19,14 +19,13 @@ kronik actors inspect counter/not-created
 
 ## APPROVAL_DIFF_MISMATCH
 
-Approve a fixture proposal naming the `diff_hash` of a diff it no longer
-holds, after a real promote caught it up and saved another one. Read the
-current diff again, then approve it; nothing was recorded for the refused
-request.
+Approve a fixture proposal by the hash of a diff it no longer holds, as
+after a real promote caught it up and saved another one. Read the diff again
+and approve it by the hash `kronik diff show` prints now; nothing was recorded
+for the refused request.
 
 ```sh
-kronik proposals show p-0123456789ab
-kronik approve p-0123456789ab --reason "reviewed the current diff"
+kronik approve p-0123456789ab --diff-hash b3:0000000000000000000000000000000000000000000000000000000000000000 --reason "approve the diff read earlier"
 ```
 
 ## APPROVAL_REQUIRED

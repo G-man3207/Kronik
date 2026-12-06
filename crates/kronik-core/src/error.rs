@@ -104,7 +104,7 @@ codes! {
         "Check the kind and key with `kronik actors list`.";
     ApprovalDiffMismatch = "APPROVAL_DIFF_MISMATCH", 409, "M3",
         "The proposal's diff changed since the one the approval names",
-        "Read the diff again with `kronik diff show <proposal>`, then approve that one.";
+        "Read the diff again with `kronik diff show <proposal>`, then `kronik approve <proposal> --diff-hash <hash> --reason '...'`.";
     ApprovalRequired = "APPROVAL_REQUIRED", 403, "M3",
         "The policy requires an approval first",
         "Read the diff, then run `kronik approve <proposal> --reason '...'`.";
