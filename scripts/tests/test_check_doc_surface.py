@@ -485,6 +485,24 @@ The root service remains the default.
             [], SURFACE["release_status"](self.README, security, self.CHANGELOG)
         )
 
+    def test_cluster_release_wording(self):
+        changelog = "## v0.6.5\n\nThe cluster (M16 of the build brief), not yet accepted.\n"
+        readme = "The latest release is **v0.6.5**"
+        model = "## Security model\n\n"
+        shipped = "The cluster (M16) first shipped in `v0.6.5`; M16 is not yet accepted."
+        stale = "The cluster (M16 is on `main`, in no\nrelease and not accepted yet)."
+        self.assertEqual([], SURFACE["release_status"](readme, model + shipped, changelog))
+        for text in (stale, shipped + "\n\n" + stale, "The UI shipped in `v0.6.5`.",
+                     shipped.replace("v0.6.5", "v0.6.1")):
+            with self.subTest(text=text):
+                problems = SURFACE["release_status"](readme, model + text, changelog)
+                self.assertTrue(any("cluster" in p for p in problems), problems)
+
+    def test_unreleased_cluster_does_not_change_the_security_model(self):
+        changelog = self.CHANGELOG.replace("## Unreleased", "## Unreleased\n\n- Cluster (M16)")
+        changelog += "\n## v0.4.0\n\nThe cluster (M16) is planned.\n"
+        self.assertEqual([], SURFACE["release_status"](self.README, self.SECURITY, changelog))
+
     def test_a_missing_security_model_is_a_failure(self):
         with self.assertRaisesRegex(SURFACE["InvalidSurface"], "Security model"):
             SURFACE["release_status"](self.README, "# Security Policy\n", self.CHANGELOG)

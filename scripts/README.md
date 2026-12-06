@@ -11,7 +11,7 @@ file starts with a comment that gives its usage and requirements.
 | `ci.sh` | Runs the CI steps locally, with the same commands as `ci.yml` |
 | `lib.sh` | Shell helpers that the other scripts and the demos source |
 | `check-ci-steps.py` | The workflow runs every default `ci.sh` step exactly once |
-| `check-doc-surface.py` | The CLI, API, WIT and error catalog have examples, and the security model matches the released isolation levels |
+| `check-doc-surface.py` | The CLI, API, WIT and error catalog have examples, and the security model matches the released isolation levels and cluster |
 | `check-book-links.py` | Internal links and anchors in the built book resolve |
 | `unsafe-allowlist.txt` | The files that may contain `unsafe` code, each with a reason (`ci.sh hygiene`) |
 | `dst.sh` | Deterministic simulation at the Definition of done's scale |
