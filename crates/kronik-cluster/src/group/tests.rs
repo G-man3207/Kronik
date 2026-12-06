@@ -391,6 +391,53 @@ fn marked() -> Record {
     })
 }
 
+#[tokio::test]
+async fn a_failed_fetch_writes_nothing_and_the_proposal_commits_on_retry() {
+    within(failed_fetch()).await.expect("in time");
+}
+
+async fn failed_fetch() {
+    let (reject, mut rejections) = mpsc::unbounded_channel();
+    let hook: BeforeWrite = Arc::new(move |_, entries| {
+        let marked = entries.windows(MARK.len()).any(|w| w == MARK.as_bytes());
+        let result = if marked && reject.send(entries).is_ok() {
+            Err("fetch failed".to_owned())
+        } else {
+            Ok(())
+        };
+        Box::pin(std::future::ready(result))
+    });
+    let c = Cluster::start_with(2, |_| Some(hook.clone())).await;
+    let leader = c.leader().await;
+    let follower = if leader == 1 { 2 } else { 1 };
+    let g = c.group(leader);
+    let before = g.commit();
+    committed_until(&c.group(follower), before).await;
+    let mut expected = c.records(follower).await;
+
+    let proposal = g.propose(marked());
+    tokio::pin!(proposal);
+    tokio::select! {
+        biased;
+        result = &mut proposal => panic!("proposal resolved while fetches failed: {result:?}"),
+        () = async {
+            let first = rejections.recv().await.unwrap();
+            assert_eq!(rejections.recv().await.unwrap(), first);
+        } => {}
+    }
+    assert_eq!(c.records(follower).await, expected);
+    let lsn = before + 1;
+    expected.push((lsn, marked()));
+    assert_eq!(c.records(leader).await, expected);
+    assert_eq!(g.commit(), before);
+
+    rejections.close();
+    assert_eq!(proposal.await.unwrap(), lsn);
+    assert_eq!(g.commit(), lsn);
+    committed_until(&c.group(follower), lsn).await;
+    assert_eq!(c.records(follower).await, expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_fetch_holds_its_append_but_not_the_group() {
     within(slow_fetch()).await.expect("in time");

@@ -448,8 +448,19 @@ ADR 0171 records the decisions; this is how they run.
   would place each shard on a few of them (M17).
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`), the
   shards' nodes with their outboxes and barrier (`tests/shards.rs`) and the
-  connections of every shard (`tests/shard_connections.rs`) separately; the
-  whole member runtime is tested on real machines, and its copy of the secret
+  connections of every shard (`tests/shard_connections.rs`) separately. Run
+  the three with `cargo test --locked --release -p kronik-sim --test cluster
+  --test shards --test shard_connections`. Set `KRONIK_SIM_SEEDS=A..B` for
+  a half-open range or `KRONIK_SIM_SEED=N` to reproduce a single seed. Each
+  simulation replays its first seed and compares timestamped event hashes.
+  Invariants hold per seed; coverage of random events, such as a secret
+  use before deletion or a snapshot install, is checked across ranges at
+  least as long as the default smoke run.
+  The `dst` CI step runs 200 seeds of each; `nightly` runs a new block of
+  2,000 per workflow run. The group simulation delays and fails follower
+  fetches and checks acknowledged records on a majority of durable disks;
+  skipping the segment directory sync must break that check at seed 0.
+  The whole member runtime is tested on real machines, and its copy of the secret
   store also by `kronik/tests/cluster_secrets.rs`, with three members on one.
   The checks of `scripts/cluster-*.py` repeat in the `cluster` job of the
   `nightly` workflow, each against a cluster of its own of three members in

@@ -404,6 +404,7 @@ step_sdks() {
 # twice. Last the mutation suite (ADR 0004 §7): each deliberate bug must make
 # the check that is there for it fail for some seed.
 step_dst() {
+    KRONIK_SIM_SEEDS=0..200 cargo test --locked --release -p kronik-sim --test cluster --test shards --test shard_connections
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario rebuild --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario blobs --twice

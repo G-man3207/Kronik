@@ -17,25 +17,27 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use kronik_cluster::group::{Group, GroupConfig, Outbox};
+use kronik_cluster::group::{BeforeWrite, Group, GroupConfig, Outbox};
 use kronik_cluster::raft::{self, Envelope, Membership, NodeId as Member, Persistent, Role};
 use kronik_cluster::wire::{self, GroupId};
 use kronik_core::env::{Clock, Env};
 use kronik_core::ids::Lsn;
-use kronik_log::{LogConfig, LogReader};
+use kronik_log::{LogConfig, LogReader, Mutation, decode_segment_image};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_sim::bao::SimNet;
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
-use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
+use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, Trace};
 
 const SEEDS: u64 = 16;
 const MEMBERS: Member = 3;
@@ -45,6 +47,7 @@ const CLIENT: Pid = 1;
 const LOSS: f64 = 0.02;
 const DUPLICATE: f64 = 0.01;
 const FSYNC_ERROR: f64 = 0.0005;
+const LOG_DIR: &str = "/member/log";
 
 /// One member: its disk and wall clock survive its processes.
 struct Seat {
@@ -57,6 +60,7 @@ struct Seat {
 
 struct World {
     seed: u64,
+    mutation: Option<Mutation>,
     handle: Handle,
     rng: SimRng,
     seats: Mutex<BTreeMap<Member, Seat>>,
@@ -71,7 +75,9 @@ struct World {
     quiet: AtomicBool,
     client_idle: AtomicBool,
     done: AtomicBool,
-    events: Mutex<Vec<String>>,
+    events: Mutex<Trace>,
+    deaths: AtomicUsize,
+    installs: AtomicUsize,
 }
 
 struct Port {
@@ -135,13 +141,69 @@ impl World {
             .and_then(|s| s.group.clone())
     }
 
+    fn durable_copies(&self, lsn: Lsn, record: &Record) -> usize {
+        let seats = self.seats.lock().unwrap();
+        seats
+            .values()
+            .filter(|s| {
+                let disk = s.disk.lock().unwrap();
+                let segment = disk
+                    .durable_files_in(Path::new(LOG_DIR))
+                    .into_iter()
+                    .rev()
+                    .find_map(|path| {
+                        let start = path.file_stem()?.to_str()?.parse::<Lsn>().ok()?;
+                        (path.extension()?.to_str()? == "seg" && start <= lsn)
+                            .then_some((start, path))
+                    });
+                let Some((start, path)) = segment else {
+                    return false;
+                };
+                disk.durable_contents(&path)
+                    .and_then(|image| {
+                        decode_segment_image(&image, "main", start, lsn, lsn, true).ok()
+                    })
+                    .is_some_and(|s| {
+                        s.records
+                            .iter()
+                            .any(|c| c.lsn == lsn && &c.record == record)
+                    })
+            })
+            .count()
+    }
+
     fn breach(&self, msg: String) {
         self.breaches.lock().unwrap().push(msg);
     }
 
     fn event(&self, msg: String) {
-        let now = self.handle.now().as_millis();
-        self.events.lock().unwrap().push(format!("{now} ms: {msg}"));
+        self.events.lock().unwrap().push(self.handle.now(), msg);
+    }
+
+    fn fetch(self: &Arc<Self>, m: Member, pid: Pid) -> BeforeWrite {
+        let world = self.clone();
+        let rng = SimRng::new(self.seed ^ u64::from(pid), b"fetch");
+        Arc::new(move |from, _entries| {
+            let w = world.clone();
+            let rng = rng.clone();
+            Box::pin(async move {
+                if w.handle.now() < FAULTS {
+                    if rng.chance(0.08) {
+                        let delay =
+                            rng.duration(Duration::from_millis(5), Duration::from_millis(150));
+                        w.event(format!(
+                            "member {m}: fetch from {from} delayed by {delay:?}"
+                        ));
+                        w.handle.sleep(delay).await;
+                    }
+                    if rng.chance(0.05) {
+                        w.event(format!("member {m}: fetch from {from} failed"));
+                        return Err("simulated fetch failure".into());
+                    }
+                }
+                Ok(())
+            })
+        })
     }
 
     fn env(&self, m: Member, pid: Pid) -> Env {
@@ -210,8 +272,9 @@ impl World {
                         return;
                     }
                 }
-                let mut log = LogConfig::new(PathBuf::from("/member/log"), "main");
+                let mut log = LogConfig::new(PathBuf::from(LOG_DIR), "main");
                 log.group_commit_window = Duration::ZERO;
+                log.mutation = world.mutation;
                 log.segment_max_bytes = if world.retains() { 1024 } else { 64 * 1024 };
                 let mut rc = raft::Config::new(m, world.rng.u64());
                 rc.election_ticks = 10;
@@ -224,7 +287,7 @@ impl World {
                         raft: rc,
                         committed: 0,
                         deliver_from: None,
-                        before_write: None,
+                        before_write: Some(world.fetch(m, pid)),
                         cache_bytes: kronik_cluster::group::CACHE_BYTES,
                     },
                     Arc::new(Port {
@@ -298,6 +361,7 @@ impl World {
                 &SimRng::new(self.rng.u64(), b"power"),
             );
         }
+        self.deaths.fetch_add(1, Ordering::Relaxed);
         self.event(format!("member {m} dies (power loss: {power})"));
     }
 
@@ -352,6 +416,7 @@ async fn retention(w: Arc<World>, m: Member) {
         if me.commit() >= base.index {
             let _ = me.trim(base.index + 1).await;
         } else if let Ok(true) = me.install(base.clone()).await {
+            w.installs.fetch_add(1, Ordering::Relaxed);
             w.event(format!("member {m} installed the base {}", base.index));
         }
     }
@@ -369,10 +434,18 @@ async fn client(w: Arc<World>) {
                 ..Default::default()
             });
             if let Some(Ok(lsn)) =
-                within(&w.handle, Duration::from_secs(2), g.propose(record)).await
-                && let Some(before) = w.acked.lock().unwrap().insert(lsn, text.clone())
+                within(&w.handle, Duration::from_secs(2), g.propose(record.clone())).await
             {
-                w.breach(format!("lsn {lsn} acknowledged twice: {before} and {text}"));
+                let copies = w.durable_copies(lsn, &record);
+                assert!(
+                    copies > MEMBERS as usize / 2,
+                    "seed {}: acknowledgement without a durable majority: {text} at lsn {lsn} on {copies} members",
+                    w.seed
+                );
+                w.event(format!("acknowledged {text} at lsn {lsn}"));
+                if let Some(before) = w.acked.lock().unwrap().insert(lsn, text.clone()) {
+                    w.breach(format!("lsn {lsn} acknowledged twice: {before} and {text}"));
+                }
             }
         }
         w.handle.sleep(Duration::from_millis(15)).await;
@@ -493,11 +566,18 @@ async fn chaos(w: Arc<World>) {
     w.done.store(true, Ordering::Relaxed);
 }
 
-fn run_seed(seed: u64) -> usize {
+#[test]
+#[should_panic(expected = "seed 0: acknowledgement without a durable majority:")]
+fn a_missing_segment_directory_sync_breaks_durable_majority() {
+    simulate(0, Some(Mutation::NoDirSync));
+}
+
+fn simulate(seed: u64, mutation: Option<Mutation>) -> ([bool; 1], String) {
     let exec = Executor::new(seed);
     let handle = exec.handle();
     let world = Arc::new(World {
         seed,
+        mutation,
         handle: handle.clone(),
         rng: SimRng::new(seed, b"cluster"),
         seats: Mutex::new(
@@ -523,7 +603,9 @@ fn run_seed(seed: u64) -> usize {
         quiet: AtomicBool::new(false),
         client_idle: AtomicBool::new(false),
         done: AtomicBool::new(false),
-        events: Mutex::new(Vec::new()),
+        events: Mutex::new(Trace::default()),
+        deaths: AtomicUsize::new(0),
+        installs: AtomicUsize::new(0),
     });
     for m in 1..=MEMBERS {
         world.start(m, true);
@@ -532,7 +614,7 @@ fn run_seed(seed: u64) -> usize {
     handle.spawn(CLIENT, "chaos", Box::pin(chaos(world.clone())));
     let w = world.clone();
     let end = exec.run(400_000_000, move || w.done.load(Ordering::Relaxed));
-    let story = || world.events.lock().unwrap().join("\n");
+    let story = || world.events.lock().unwrap().recent().join("\n");
     assert_eq!(
         end,
         RunEnd::Stopped,
@@ -557,7 +639,7 @@ fn run_seed(seed: u64) -> usize {
             "read",
             Box::pin(async move {
                 let mut entries = Vec::new();
-                let r = LogReader::new(env, PathBuf::from("/member/log"), "main")
+                let r = LogReader::new(env, PathBuf::from(LOG_DIR), "main")
                     .read(1, Lsn::MAX, |c| {
                         entries.push((c.lsn, c.record));
                         Ok(())
@@ -624,24 +706,20 @@ fn run_seed(seed: u64) -> usize {
             ),
         }
     }
-    let crashes = story().matches("dies").count();
-    let installs = story().matches("installed the base").count();
+    let crashes = world.deaths.load(Ordering::Relaxed);
+    let installs = world.installs.load(Ordering::Relaxed);
     println!(
         "seed {seed}: {} acknowledged, {} entries, {} terms, {crashes} deaths, {installs} installs",
         acked.len(),
         first.len(),
         world.leaders.lock().unwrap().len(),
     );
-    installs
+    ([installs > 0], world.events.lock().unwrap().hash())
 }
 
 #[test]
 fn replicas_agree_and_keep_what_they_acknowledged_under_faults() {
-    let seeds: Vec<u64> = match std::env::var("KRONIK_SIM_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..SEEDS).collect(),
-    };
-    let some = seeds.len() > 1;
-    let installs: usize = seeds.into_iter().map(run_seed).sum();
-    assert!(installs > 0 || !some, "no member installed a snapshot");
+    support::run(SEEDS, ["snapshot installation"], |seed| {
+        simulate(seed, None)
+    });
 }
