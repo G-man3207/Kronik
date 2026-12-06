@@ -1305,6 +1305,12 @@ when = "has(diff.base.shards)"
 action = "require_approval"
 ```
 
+**Engine changes.** There is no supported way to change engines on a cluster
+with more than one shard. Keep all members on the same engine. Running
+`kronik upgrade check` on every member still checks only shard 0's history;
+no member checks the turns of shards above 0. See [Upgrading to a new
+release](#upgrading-to-a-new-release) for when the report is consulted.
+
 A message, a call or a `kronik send` for an actor of another shard goes to
 that shard's leader, which answers once its turn has committed (ADR 0173).
 The wait has no timeout of its own, so a busy shard is waited for as the
@@ -1341,8 +1347,8 @@ every member that can lead shard 0. While shard 0 has no leader, such an
 effect waits for `[secrets] fetch_timeout` and then answers
 `SECRET_UNAVAILABLE`.
 
-Upgrade every member of a cluster of several shards before its first secret
-is set: an older version ignores the epoch in a secret version's record, and
+Before setting the first secret, make sure every member supports secret
+versions: an older version ignores the epoch in a secret version's record, and
 would not use the version that a turn's configuration names. A cluster that a
 `0.7.0-dev` build from before ADR 0178 (2026-12-02) made from a node with
 linked secrets did not copy their links to the other shards, and an upgrade
@@ -1362,8 +1368,8 @@ shard's first value of a subject waits for shard 0's leader, which makes the
 key. A shard's later `ERASURE_BLOCKED` (a row written between the check and
 the erasure, or a turn that runs and changes such rows) stops new turns until
 that row goes or the turn ends: look for `a row keeps this
-shard from copying an erasure` in the log of the shard's leader. Upgrade every
-member before privacy mode is turned on.
+shard from copying an erasure` in the log of the shard's leader. Turn on privacy
+mode only if every member supports it.
 
 WebSocket and SSE connections reach the actors of every shard (ADR 0180). The
 member that leads shard 0 holds them all, within its `[connections]` caps, and
@@ -1377,7 +1383,7 @@ unknown outcome. `kronik connections list`, `inspect` and `close` cover every
 shard. Foreign actors run on the member that leads shard 0, so any member that
 can lead it needs `runsc`; calls from actors on every shard go there, and
 answer `FOREIGN_UNAVAILABLE` while shard 0 has no leader. A foreign actor's
-`/data` does not move with it. Upgrade every member.
+`/data` does not move with it. These features require support on every member.
 
 Each shard's leader takes the shard's snapshots and deletes its log past
 `[retention] history`, with the same settings as a single node (ADR 0179).
@@ -1391,8 +1397,8 @@ you: it fetches a snapshot of each shard from the shard's leader and goes on
 with the log after it (`installed a snapshot` in its log). While one does,
 `backfilling` is true in `kronik cluster status` on the leader of shard 0.
 With `--shards` above 1, `kronik cluster init` refuses a node whose retention
-has already deleted the start of its log. Upgrade every member: followers of
-an older leader keep their whole log.
+has already deleted the start of its log. Followers of a leader without
+snapshot replication keep their whole log.
 
 A member that was stopped for less than `history` gets the entries it lacks
 from each shard's leader: from the leader's memory, which holds the shard's
@@ -2688,7 +2694,19 @@ subjects.
 ## Upgrading to a new release
 
 Each release has its own engine version, `kronik-<version>+wasmtime-<version>`
-(`kronik --version` prints it). Data written by another engine starts
+(`kronik --version` prints it).
+
+**Cluster members:** `kronik upgrade check` replays only the local copy of
+shard 0's history. On an engine mismatch, only the node starting as shard
+0's leader requires a passing `<data-dir>/upgrade/<engine>.json` on that
+member. Without it, that start fails with `ENGINE_VERSION_MISMATCH`. The
+file is not replicated; do not copy it from another member. A member can
+lead other shards without ever leading shard 0, and those shards start
+without an engine check. A pass, even on every member, is not clearance to
+change engines on a multi-shard cluster. There is no supported procedure
+for that change or for a rolling upgrade ([ADR 0182](../adr/0182-cluster-upgrade-check-scope.md)).
+
+**Single node:** Data written by another engine starts
 only after this binary has checked itself against it: a start without a
 passing check stops with `ENGINE_VERSION_MISMATCH` before it serves
 anything, and loses nothing (on data from v0.3.0 or older it has by then

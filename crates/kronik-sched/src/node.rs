@@ -1320,8 +1320,8 @@ impl Node {
 
     /// The engine upgrade this start records: `Some` when another engine
     /// wrote the data and a passing `kronik upgrade check` allows this one;
-    /// an error when it does not. Shard 0's start decides for the member: the
-    /// check's report is in its data directory.
+    /// an error when it does not. A member's report and gate cover only
+    /// shard 0, not the other shards it may lead (ADR 0182).
     fn upgrade_at_start(
         env: &Env,
         config: &NodeConfig,

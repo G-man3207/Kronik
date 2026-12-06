@@ -34,7 +34,8 @@
   the new binary must pass `kronik upgrade check` with the same code hashes
   in both replay modes, and startup requires a passing report for the exact
   old/new pair and records `EngineUpgrade` before serving (§3; amendment
-  2026-12-04).
+     2026-12-04). In M16 this gate covers shard 0 only; a multi-shard cluster
+   consequently has no supported engine change ([ADR 0182](0182-cluster-upgrade-check-scope.md)).
 - Precompiled artifacts are `code/<blake3-hex>.<engine-version>.cwasm` files
   that must come from Kronik's own data directory, never from user input or
   object storage, and snapshots and shipping never include `.cwasm` files

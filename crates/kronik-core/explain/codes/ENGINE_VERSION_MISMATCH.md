@@ -9,4 +9,6 @@ To fix it, run a binary with the recorded engine version (`kronik --version` pri
 
     kronik upgrade check --window 6h
 
+On a cluster member this gate runs only when starting shard 0's node, using that member's report. Other shards start without the gate. There is no supported engine change on a cluster with multiple shards; keep every member on the recorded engine.
+
 See also: `ENGINE_UPGRADE_DIVERGED`.

@@ -167,6 +167,20 @@ fn execute(args: CheckArgs) -> Result<Done, ApiError> {
     let dropped = crate::cli::userns::as_data_dir_owner(&data);
     kronik_privacy::key_source::protect_process().map_err(|e| e.api_error())?;
     dropped?;
+    let partial = crate::cluster::member_shards(&data)
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::StorageCorrupt,
+                format!("reading cluster membership: {e:#}"),
+            )
+        })?
+        .filter(|&count| count > 1);
+    if let Some(count) = partial {
+        eprintln!(
+            "Warning: upgrade check covers only shard 0 of {count} shards. Other shards start \
+             without an engine check. Changing engines on this cluster is not supported."
+        );
+    }
     let plan = match early {
         Some(plan) => plan,
         None => ask_state(&data)?,
@@ -245,7 +259,7 @@ fn execute(args: CheckArgs) -> Result<Done, ApiError> {
             .then(|| ErrorCode::EngineUpgradeDiverged.as_str().to_owned()),
     };
     let error = (!checked.report.passed).then(|| diverge_error(&value, &args.window));
-    let text = render(&value, &args, &data, selected_config.as_deref());
+    let text = render(&value, &args, &data, selected_config.as_deref(), partial);
     Ok(Done {
         text,
         value,
@@ -362,6 +376,7 @@ fn render(
     args: &CheckArgs,
     data: &Path,
     config_path: Option<&Path>,
+    partial: Option<u32>,
 ) -> String {
     let window = &args.window;
     let mut out = String::new();
@@ -389,6 +404,17 @@ fn render(
     }
     if v.dry_run {
         let _ = writeln!(out, "Nothing was written.");
+    }
+    if let Some(count) = partial {
+        field(
+            &mut out,
+            "Coverage",
+            &[format!("shard 0 of {count} shards")],
+            "",
+        );
+        if v.passed {
+            return out;
+        }
     }
     let dir = shell_quote(&data.display().to_string());
     let mut next_cmd = if v.passed && !v.dry_run {

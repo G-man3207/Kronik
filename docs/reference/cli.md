@@ -468,6 +468,11 @@ configuration with `--config` (or `KRONIK_CONFIG`). File/env sources use
 `master.wrapped`, provider key and credentials. Missing/mismatched material
 is refused; KMS never falls back to an environment seed or raw key file.
 
+On a multi-shard member, the command warns on stderr (also with `--json`):
+its counts, diff and verdict are for shard 0 only. The other shards do not
+consult the report when they start. A passing check does not authorize an
+engine change on a multi-shard cluster.
+
 A diff with no verified difference writes `<data-dir>/upgrade/<engine>.json`
 and exits 0; differences of turns that met erased data do not count as
 changes. A diff with a verified difference writes that report and

@@ -440,6 +440,10 @@ ADR 0171 records the decisions; this is how they run.
   actor in the fork without its state, and a turn whose input came from
   another shard does not run, so the diff can show differences at those
   places with the same code.
+- `kronik upgrade check` replays shard 0 only. Its report is local to the
+  member; only the node that starts as shard 0's leader reads it on an
+  engine mismatch. Other shards can start unchecked. A multi-shard cluster
+  has no supported engine change ([ADR 0182](../adr/0182-cluster-upgrade-check-scope.md)).
 - Clients of WebSocket and SSE connections connect to the member that leads
   shard 0: a follower's gateway forwards neither upgrades nor streams, and a
   change of that leader closes every connection. A foreign actor's `/data`

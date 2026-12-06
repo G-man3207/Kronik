@@ -666,6 +666,19 @@ fn load_member(dir: &Path) -> anyhow::Result<MemberFile> {
     serde_json::from_str(&read(dir, "member.json")?).context("member.json")
 }
 
+pub(super) fn member_shards(data: &Path) -> anyhow::Result<Option<u32>> {
+    let dir = data.join(DIR);
+    if dir
+        .join("member.json")
+        .try_exists()
+        .context("reading member.json")?
+    {
+        Ok(Some(load_member(&dir)?.shards))
+    } else {
+        Ok(None)
+    }
+}
+
 fn token(args: TokenArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config.config)?;
     let dir = cluster_dir(&config);

@@ -239,11 +239,27 @@ fn upgrade_check_writes_a_report_and_rejects_a_bad_window() {
         "--dry-run",
     ]);
     assert_eq!(dry.code, 0, "{dry:?}");
+    assert!(!dry.stderr.contains("shard 0"), "{dry:?}");
     let dry_v = dry.json();
     assert_eq!(dry_v["passed"], true, "{dry:?}");
     assert_eq!(dry_v["dry_run"], true);
     assert!(dry_v.get("report_path").is_none(), "{dry:?}");
     assert!(!data.join("upgrade").exists(), "dry-run wrote a report");
+
+    let member = data.join("cluster/member.json");
+    std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+    std::fs::write(&member, b"{").unwrap();
+    let invalid = kronik(&[
+        "--json",
+        "upgrade",
+        "check",
+        "--data-dir",
+        data.to_str().unwrap(),
+    ]);
+    assert_eq!(invalid.code, 1, "{invalid:?}");
+    assert_eq!(invalid.json()["error"]["code"], "STORAGE_CORRUPT");
+    assert!(!data.join("upgrade").exists());
+    std::fs::remove_file(member).unwrap();
 
     let ran = kronik(&[
         "--json",
@@ -267,6 +283,58 @@ fn upgrade_check_writes_a_report_and_rejects_a_bad_window() {
     let file: Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
     assert_eq!(file["passed"], true);
     assert_eq!(file["to_engine"], v["to_engine"]);
+}
+
+#[test]
+fn upgrade_check_reports_when_it_covers_only_one_of_several_shards() {
+    for count in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let serve = Serve::start(dir.path());
+        assert_eq!(serve.run(&["deploy", COUNTER, "--reason", "test"]).code, 0);
+        assert_eq!(
+            serve
+                .run(&["send", "counter/a", "increment", "--reason", "test"])
+                .code,
+            0
+        );
+        let data = serve.data.clone();
+        drop(serve);
+        let config = dir.path().join("member.toml");
+        std::fs::write(&config, format!("[server]\ndata_dir = {data:?}\n")).unwrap();
+        let path = config.to_str().unwrap();
+        let init = kronik(&[
+            "cluster",
+            "init",
+            "--config",
+            path,
+            "--advertise",
+            "localhost:7480",
+            "--shards",
+            &count.to_string(),
+        ]);
+        assert_eq!(init.code, 0, "{init:?}");
+
+        let json = kronik(&["--json", "upgrade", "check", "--config", path, "--dry-run"]);
+        assert_eq!(json.code, 0, "{json:?}");
+        assert_eq!(json.json()["passed"], true);
+        assert_eq!(json.json()["root_inputs"], 1);
+        assert!(!data.join("upgrade").exists());
+        let text = kronik(&["upgrade", "check", "--config", path]);
+        assert_eq!(text.code, 0, "{text:?}");
+        for out in [&json, &text] {
+            assert_eq!(
+                out.stderr.contains("only shard 0 of 3 shards"),
+                count > 1,
+                "{out:?}"
+            );
+        }
+        assert_eq!(text.stdout.contains("kronik serve"), count == 1, "{text:?}");
+        assert_eq!(
+            text.stdout.contains("shard 0 of 3 shards"),
+            count > 1,
+            "{text:?}"
+        );
+    }
 }
 
 /// F5: `upgrade check --workers 1`, the default on a one-CPU machine, over a
