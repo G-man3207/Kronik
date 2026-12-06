@@ -1298,7 +1298,7 @@ HTTP status 500, milestone M1. The log or state on disk is corrupt.
 
 Default hint: Stop the daemon and keep the data directory; do not delete log segments.
 
-Kronik found data on disk that it cannot trust, such as a log record with a bad checksum in the middle of a segment, or a record with the enum value 0 or an unknown enum value. Kronik never applies such a record or reads it as a default value, and a corrupt record in the middle of a segment stops the startup. A torn last record after a crash is not corruption: it is truncated at startup. A record that `state.db` has already applied was written and acknowledged before, so it is never truncated: if it is damaged, the start stops with this code and changes nothing.
+Kronik found data on disk that it cannot trust, such as a log record with a bad checksum in the middle of a segment, a record with the enum value 0 or an unknown enum value, or a cluster member's `members-lsn` that fails its check. Kronik never applies such a record or reads it as a default value, and a corrupt record in the middle of a segment stops the startup. A torn last record after a crash is not corruption: it is truncated at startup. A record that `state.db` has already applied was written and acknowledged before, so it is never truncated: if it is damaged, the start stops with this code and changes nothing.
 
 Typical causes: disk or file system errors, or files in the data directory that something other than Kronik changed.
 

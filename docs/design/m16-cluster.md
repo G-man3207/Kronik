@@ -57,7 +57,18 @@ its leader is the only replica that appends.
   leader for the configuration and the barriers to agree with, without
   deciding anything that shard 0 does not (ADR 0169's amendment of
   2026-12-04). A member keeps the members it has read from the log in
-  `<data>/cluster/members`, with the LSN it covers.
+  `<data>/cluster/members`. The LSN that book covers is
+  `<data>/cluster/members-lsn`, a fixed-size file rewritten when shard 0's
+  commit index moves and the book did not. The book file is rewritten only
+  when its contents change, so a commit on shard 0 does not clone or fsync
+  the pinned actors, and a shard lookup does not wait on that save (#1175).
+  A directory with no book file yet is given one the first time that
+  coverage is saved; the watermark is read only beside it. A restart uses
+  the later of the two LSNs. A save of the book that fails leaves the
+  watermark where it was, so the next start reads the change from the log
+  again. A directory written before that split has no `members-lsn`; the
+  `applied` field in `members` is the LSN. A `members-lsn` that fails its
+  check is `STORAGE_CORRUPT`, and the member does not start.
 
 Every member is a voter or a learner of every group, so a group has at most
 as many replicas as the cluster has members; three members give the
