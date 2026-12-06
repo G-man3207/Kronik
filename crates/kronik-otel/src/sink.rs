@@ -703,9 +703,11 @@ impl follow::Sink for AuditExport {
         let first = records.first().map_or(0, |(_, record)| record.lsn);
         let last = records.last().map_or(0, |(_, record)| record.lsn);
         let secrets = kronik_sched::effects::secret_patterns(&snapshot.values);
+        let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
         let mut body = Vec::new();
         let mut restored = false;
         for (source, c) in records {
+            tokio::task::consume_budget().await;
             if source.lsn != c.lsn || source.shard.is_some() {
                 return Err("STORAGE_CORRUPT".into());
             }
@@ -713,7 +715,7 @@ impl follow::Sink for AuditExport {
                 matches!(&c.record, kronik_proto::Record::AuditEvent(e) if e.action == "restore");
             for l in self
                 .mapper
-                .lines_actor_at(source, &c.record, &secrets)
+                .lines_actor_with_scrubber(source, &c.record, &scrubber)
                 .map_err(|error| error.code.as_str().to_owned())?
             {
                 body.extend_from_slice(l.to_json().as_bytes());
@@ -946,6 +948,139 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
 
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_exporters_compile_once_per_batch_of_turns() {
+        use crate::follow::Sink as _;
+        use crate::keys::KeyHasher;
+        use crate::otlp::collector::trace::v1::ExportTraceServiceRequest;
+        use crate::traces::{KeyMode, TraceSink};
+        use kronik_effects::http::output_compiles_on_thread;
+        use prost::Message as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = kronik_sched::start_local(
+            kronik_core::env::Env::real(tokio::runtime::Handle::current()),
+            dir.path(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let original = node.local_operator_authority().unwrap();
+        let audit = pb::Audit {
+            reason: "increment".into(),
+            ..Default::default()
+        };
+        node.deploy(
+            include_bytes!("../../../tests/guests/counter.wasm"),
+            audit.clone(),
+            false,
+            original.clone(),
+        )
+        .await
+        .unwrap();
+        let after = node.applied_lsn();
+        for _ in 0..8 {
+            node.send(
+                kronik_core::ids::ActorRef::parse("counter/test").unwrap(),
+                pb::Message {
+                    name: "increment".into(),
+                    ..Default::default()
+                },
+                audit.clone(),
+                false,
+                original.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        node.secret_set(
+            "needle",
+            b"increment".to_vec(),
+            &audit,
+            false,
+            original.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (snapshot, _) = node.native_secret_snapshot_with_publication().unwrap();
+        let reader = node.capture_system_export_reader().await.unwrap();
+        let mut turns = reader
+            .local_export_page(after, 64, follow::BATCH_BYTES)
+            .await
+            .unwrap()
+            .records;
+        turns.retain(|(_, c)| matches!(c.record, kronik_proto::Record::TurnRecord(_)));
+        assert_eq!(turns.len(), 8);
+        let mut trace_sink = TraceSink::open(
+            node.clone(),
+            crate::traces::Settings {
+                endpoint: String::new(),
+                headers: Vec::new(),
+                service_name: "test".into(),
+                keys: KeyMode::Omit,
+            },
+            KeyHasher::Local([7; 32]),
+            dir.path(),
+            &serde_json::Value::Null,
+            0,
+        )
+        .await
+        .unwrap();
+        let mut audit_sink = AuditExport {
+            node: node.clone(),
+            mapper: Arc::new(Mapper {
+                keys: crate::audit::Keys::Omit,
+                sealer: node.sealer().clone(),
+                branch: "main".into(),
+            }),
+            target: Target::Webhook {
+                url: String::new(),
+                headers: Vec::new(),
+            },
+            gap_coverage: None,
+        };
+        for batch in [&turns[..1], turns.as_slice()] {
+            let before = output_compiles_on_thread();
+            let spans = trace_sink
+                .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let trace_compiles = output_compiles_on_thread() - before;
+            let before = output_compiles_on_thread();
+            let lines = audit_sink
+                .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                (trace_compiles, output_compiles_on_thread() - before),
+                (1, 1)
+            );
+            let request = ExportTraceServiceRequest::decode(spans).unwrap();
+            let spans = &request.resource_spans[0].scope_spans[0].spans;
+            assert_eq!(spans.len(), batch.len());
+            assert!(
+                spans
+                    .iter()
+                    .all(|s| s.name == "counter message [secret:needle]")
+            );
+            let lines = std::str::from_utf8(&lines.body)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str::<crate::audit::Line>(s).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(lines.len(), batch.len());
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| l.reason == kronik_sched::scrub::WITHHELD
+                        && l.details["message"] == "[secret:needle]")
+            );
+        }
+    }
 
     #[test]
     fn gap_coverage_merges_only_proven_ranges() {
@@ -1656,7 +1791,7 @@ mod tests {
                 keys: &ActorKeys::Omit,
                 subject: &|s: &str| s.to_owned(),
                 sealer: test_sealer(),
-                secrets: &[],
+                scrubber: &kronik_sched::scrub::LogScrubber::new(&[]),
             };
             (
                 lines(lsn, &r, &ctx).unwrap(),

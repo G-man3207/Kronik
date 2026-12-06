@@ -1049,13 +1049,48 @@ pub fn http_response(
     Ok(())
 }
 
+pub struct LogScrubber<'a> {
+    secrets: &'a Secrets<'a>,
+    plan: std::sync::OnceLock<Option<CompiledScrubber<'a>>>,
+}
+
+impl<'a> LogScrubber<'a> {
+    pub const fn new(secrets: &'a Secrets<'a>) -> Self {
+        Self {
+            secrets,
+            plan: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn matcher(&self) -> Option<&CompiledScrubber<'a>> {
+        self.plan
+            .get_or_init(|| {
+                CompiledScrubber::new_output(self.secrets, MAX_SECRET_PATTERN_BYTES).ok()
+            })
+            .as_ref()
+    }
+
+    pub fn text(&self, text: &str) -> String {
+        self.matcher()
+            .and_then(|matcher| original_text(text, matcher).ok())
+            .unwrap_or_else(|| WITHHELD.to_owned())
+    }
+
+    pub fn persisted_reason<'r>(
+        &self,
+        reason: std::borrow::Cow<'r, str>,
+    ) -> std::borrow::Cow<'r, str> {
+        persisted_audit_reason(reason, self.matcher())
+    }
+}
+
 /// Operator text is matched once against BOTH original token bytes and
 /// original secret values. Generated markers never become another input.
 pub fn for_log(text: &str, secrets: Option<&Secrets<'_>>) -> String {
     let Some(secrets) = secrets else {
         return WITHHELD.to_owned();
     };
-    original_text(text, secrets).unwrap_or_else(|_| WITHHELD.to_owned())
+    LogScrubber::new(secrets).text(text)
 }
 
 /// Project an already-persisted audit reason, never mutable operator input.
@@ -1077,16 +1112,12 @@ pub fn persisted_audit_reason<'a>(
     }
 }
 pub fn for_target(text: &str, secrets: Option<&Secrets<'_>>) -> String {
-    match secrets {
-        Some(secrets) => for_log(text, Some(secrets)),
-        None => original_text(text, &[]).unwrap_or_else(|_| WITHHELD.to_owned()),
-    }
+    LogScrubber::new(secrets.unwrap_or_default()).text(text)
 }
 
 pub const WITHHELD: &str = "[withheld: secrets could not be loaded]";
 
-fn original_text(text: &str, secrets: &Secrets<'_>) -> Result<String, ScrubError> {
-    let matcher = CompiledScrubber::new_output(secrets, MAX_SECRET_PATTERN_BYTES)?;
+fn original_text(text: &str, matcher: &CompiledScrubber<'_>) -> Result<String, ScrubError> {
     match matcher.scrub_if_matched(text.as_bytes(), MAX_JSON_OUTPUT_BYTES)? {
         Some(bytes) => String::from_utf8(bytes).map_err(|error| {
             let _bytes = zeroize::Zeroizing::new(error.into_bytes());

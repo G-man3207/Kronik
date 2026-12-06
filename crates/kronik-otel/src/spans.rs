@@ -498,12 +498,12 @@ impl ActorKeys<'_> {
 }
 
 /// A committed turn and what its spans need from outside the record.
-pub struct Turn<'a> {
+pub struct Turn<'a, 'inventory> {
     pub record: &'a pb::TurnRecord,
     pub lsn: u64,
     pub branch: &'a str,
     /// Complete retained-secret inventory; unavailable coverage must not be mapped.
-    pub secrets: &'a [(&'a str, &'a [u8])],
+    pub scrubber: &'a kronik_sched::scrub::LogScrubber<'inventory>,
     /// The exporter's open turns, this turn's own entry included while its
     /// record is mapped.
     pub open: &'a OpenTurns,
@@ -836,7 +836,7 @@ pub fn spans(turn: &Turn, keys: &ActorKeys) -> Vec<Span> {
         },
     );
     for span in &mut out {
-        span.name = kronik_sched::scrub::for_log(&span.name, Some(turn.secrets));
+        span.name = turn.scrubber.text(&span.name);
         for attribute in span.attributes.iter_mut().chain(
             span.links
                 .iter_mut()
@@ -847,11 +847,11 @@ pub fn spans(turn: &Turn, keys: &ActorKeys) -> Vec<Span> {
                 .as_mut()
                 .and_then(|value| value.value.as_mut())
             {
-                *text = kronik_sched::scrub::for_log(text, Some(turn.secrets));
+                *text = turn.scrubber.text(text);
             }
         }
         if let Some(status) = &mut span.status {
-            status.message = kronik_sched::scrub::for_log(&status.message, Some(turn.secrets));
+            status.message = turn.scrubber.text(&status.message);
         }
     }
     clamp(&mut out);

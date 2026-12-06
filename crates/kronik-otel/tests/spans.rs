@@ -15,6 +15,7 @@ use kronik_otel::spans::{
     traceparent_of, turn_ref, turn_span_id,
 };
 use kronik_proto::log::v1 as pb;
+use kronik_sched::scrub::LogScrubber;
 use prost::Message as _;
 
 fn persisted(mut open: OpenTurns) -> OpenTurns {
@@ -127,15 +128,16 @@ fn record(
 /// The node's id key in these tests.
 const IDS: IdKey = IdKey([7; 32]);
 
+static NO_SECRETS: LogScrubber<'static> = LogScrubber::new(&[]);
 static NONE_OPEN: std::sync::LazyLock<OpenTurns> = std::sync::LazyLock::new(|| OpenTurns::new(IDS));
 
 /// A turn mapped while no other turn is open.
-fn turn(r: &pb::TurnRecord) -> Turn<'_> {
+fn turn(r: &pb::TurnRecord) -> Turn<'_, 'static> {
     Turn {
         record: r,
         lsn: 7,
         branch: "main",
-        secrets: &[],
+        scrubber: &NO_SECRETS,
         open: &NONE_OPEN,
         resend_of: None,
     }
@@ -1282,7 +1284,16 @@ fn no_needle_leaves_in_an_export_request() {
         ..Default::default()
     });
     let secrets: &[(&str, &[u8])] = &[("api-key", N.as_bytes())];
-    let map = |r: &pb::TurnRecord| spans(&Turn { secrets, ..turn(r) }, &ActorKeys::Hashed(&hasher));
+    let scrubber = &LogScrubber::new(secrets);
+    let map = |r: &pb::TurnRecord| {
+        spans(
+            &Turn {
+                scrubber,
+                ..turn(r)
+            },
+            &ActorKeys::Hashed(&hasher),
+        )
+    };
     let mut all = map(&http_root);
     assert_eq!(link(&all[0]).unwrap().1, "traceparent");
     let message_spans = map(&msg_turn);

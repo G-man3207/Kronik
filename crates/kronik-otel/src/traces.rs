@@ -186,8 +186,10 @@ impl Sink for TraceSink {
     ) -> Result<Self::Batch, String> {
         original.check().map_err(|e| e.code.as_str().to_owned())?;
         let secrets = kronik_sched::effects::secret_patterns(&snapshot.values);
+        let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
         let mut out = Vec::new();
         for (source, c) in records {
+            tokio::task::consume_budget().await;
             source
                 .validate()
                 .map_err(|_| "STORAGE_CORRUPT".to_owned())?;
@@ -221,7 +223,7 @@ impl Sink for TraceSink {
                         branch: &source.branch,
                         open: &self.open,
                         resend_of,
-                        secrets: &secrets,
+                        scrubber: &scrubber,
                     };
                     out.extend(spans::spans(&turn, &keys));
                     self.open.commit(r);

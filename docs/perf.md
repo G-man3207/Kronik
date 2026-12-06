@@ -58,6 +58,36 @@ Committed turns per second, and request latency in ms:
 `scripts/acceptance-m1.sh` (10 000 sequential-per-actor increments from 16
 clients to one actor) took 45.9 s on the development machine and 58.4 s on the VPS.
 
+### Trace export with retained secrets (2026-12-06, #1174)
+
+The table compares two rows of `scripts/perf-m1.sh`: equal offered load and
+closed-loop saturation. For each inventory size, start a fresh release build
+on disk, enable `[otel] traces`, disable OTLP metrics and leave `batch_spans`
+at 512 and `interval` at 5 s. After deploying the counter, set the indicated
+number of local secrets (distinct 64-byte values, one version each) before
+starting the load. The daemon, load generator and a loopback OTLP/HTTP
+receiver that decodes and acknowledges each request share four development
+machine vCPUs. The receiver does not persist spans.
+
+Sample `/v1/export` for the `traces` stream every 100 ms during each 10 s
+measurement, after the 2 s warm-up. Lag is `applied_lsn - cursor` in log
+records; p95 is the nearest-rank percentile. Drain time is from load-generator
+exit until the cursor reaches the final applied LSN. Wait for zero lag before
+starting each workload.
+
+| Retained secrets | 200 req/s: turns/s | p95 lag (records) | Drain (s) | 256 clients: turns/s | p95 lag (records) | Drain (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 200 | 499 | 3.45 | 4,882 | 42,153 | 11.76 |
+| 10 | 200 | 514 | 3.45 | 5,415 | 44,665 | 13.95 |
+| 100 | 200 | 499 | 3.45 | 5,842 | 47,294 | 12.85 |
+
+Across all five script workloads, including warm-up, the receiver counted
+139,579, 141,452 and 123,882 distinct counter spans respectively, matching
+the cursor advances. All three measured runs drained without dropped records,
+export errors or gaps. At 200 req/s the lag was about one batch; under
+saturation the exporter still fell behind. These are individual runs at
+different achieved rates, not a before/after speedup or a throughput guarantee.
+
 ## Against the build brief's targets
 
 - **At least 1 000 committed turns/s for the Rust counter with group

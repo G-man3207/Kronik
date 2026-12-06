@@ -560,6 +560,16 @@ pub struct CompiledScrubber<'a> {
     replaced: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(feature = "test-util")]
+thread_local! {
+    static OUTPUT_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-util")]
+pub fn output_compiles_on_thread() -> usize {
+    OUTPUT_COMPILES.get()
+}
+
 impl<'a> CompiledScrubber<'a> {
     pub fn new<N: AsRef<str>, V: AsRef<[u8]>>(
         secrets: &'a [(N, V)],
@@ -574,6 +584,8 @@ impl<'a> CompiledScrubber<'a> {
         secrets: &'a [(N, V)],
         pattern_bytes: usize,
     ) -> Result<Self, ScrubError> {
+        #[cfg(feature = "test-util")]
+        OUTPUT_COMPILES.set(OUTPUT_COMPILES.get() + 1);
         Self::build(secrets, pattern_bytes, usize::MAX, true)
     }
 

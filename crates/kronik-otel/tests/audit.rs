@@ -13,6 +13,7 @@ use kronik_otel::spans::ActorKeys;
 use kronik_privacy::sealer::Sealer;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
+use kronik_sched::scrub::LogScrubber;
 use prost::Message as _;
 
 const SECRET_VALUE: &str = "hunter2-NEEDLE-secret";
@@ -39,7 +40,6 @@ fn subject(s: &str) -> String {
     format!("s:{}", &blake3::hash(s.as_bytes()).to_hex()[..12])
 }
 
-/// The audit line helpers' stored secret values, borrowed for `Ctx.secrets`.
 fn secrets() -> Vec<(&'static str, &'static [u8])> {
     vec![("api-key", SECRET_VALUE.as_bytes())]
 }
@@ -78,7 +78,7 @@ fn export(lsn: u64, record: &Record) -> Vec<Line> {
             keys: &keys,
             subject: &subject,
             sealer: sealer(),
-            secrets: &secrets,
+            scrubber: &LogScrubber::new(&secrets),
         },
     )
     .unwrap()
@@ -93,7 +93,7 @@ fn expected_record(lsn: u64, record: &Record) -> Vec<Expected> {
             keys: &ActorKeys::Omit,
             subject: &subject,
             sealer: sealer(),
-            secrets: &[],
+            scrubber: &LogScrubber::new(&[]),
         },
     )
     .unwrap()
@@ -1231,7 +1231,7 @@ fn typed_positions_survive_secret_coincidence_and_versions_have_explicit_types()
         keys: &ActorKeys::Omit,
         subject: &subject,
         sealer: sealer(),
-        secrets: values,
+        scrubber: &LogScrubber::new(values),
     };
     for (action, details) in [
         (
@@ -1346,14 +1346,14 @@ fn linked_and_typed_details_scrub_secrets_without_rewriting_digests_or_numbers()
         keys: &keys,
         subject: &subject,
         sealer: sealer(),
-        secrets,
+        scrubber: &LogScrubber::new(secrets),
     };
     let unloaded = Ctx {
         branch: "main",
         keys: &keys,
         subject: &subject,
         sealer: sealer(),
-        secrets: &[],
+        scrubber: &LogScrubber::new(&[]),
     };
 
     let link = Record::SecretLink(pb::SecretLink {
@@ -1539,7 +1539,7 @@ fn malformed_source_positions_are_corruption_not_empty_or_redacted_projections()
         keys: &ActorKeys::Omit,
         subject: &subject,
         sealer: sealer(),
-        secrets: &[],
+        scrubber: &LogScrubber::new(&[]),
     };
     for (action, fields) in [
         ("restore", vec![]),
