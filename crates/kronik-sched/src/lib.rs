@@ -208,6 +208,8 @@ pub enum Mutation {
     /// record is appended, so a client can get a frame whose record is not
     /// durable, or never will be (M24 §14).
     DeliverBeforeFsync,
+    SkipSecretVersion,
+    NoSecretTimeoutFallback,
 }
 
 /// A crash test's hold (docs/design/m26-blobs.md §17): while the file

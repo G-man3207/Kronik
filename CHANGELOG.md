@@ -29,6 +29,10 @@ until the v1.0 compatibility promise takes effect.
     re-enter Wasm on another native stack (0642) or call back into the guest
     from a resource destructor and suppress a trap (0643). The actor WIT
     exposes no list with a zero-sized element (0648).
+- **CI exercises secret version allocation and backend outages (#1177).**
+  `scripts/ci.sh dst` runs the M23 `allocator` and `secret-outage` scenarios
+  over 200 seeds each; the `nightly` workflow's `dst-seeds` job runs them
+  over 10,000 each. Both run every seed twice and compare the traces.
 - **A refused OIDC sign-in returns the reviewer to the admin UI (#1191).**
   Login and the callback answered every refusal with the same
   `UNAUTHENTICATED` JSON document, so the browser stayed on the callback
@@ -1902,7 +1906,7 @@ M23, key and secret backends:
   doctor` check `secrets` warns about them.
 - DST scenarios `--scenario allocator` (one allocator of secret versions under
   concurrent first uses, refreshes and crashes) and `--scenario
-  secret-outage`; `scripts/dst.sh` runs them.
+  secret-outage` are available through `scripts/dst.sh` when explicitly selected.
 - `scripts/e2e-secrets.sh` runs the external-secret criteria against OpenBao
   (token and AppRole), moto's Secrets Manager and the GCP and Azure
   emulators, pinned by digest; `scripts/e2e-cloud-secrets.sh` runs them

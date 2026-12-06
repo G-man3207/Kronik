@@ -2049,7 +2049,12 @@ impl Node {
             })
             .await
             .ok_or_else(unavailable)??;
-        high.checked_add(1)
+        let step = if self.cfg.mutation == Some(crate::Mutation::SkipSecretVersion) {
+            2
+        } else {
+            1
+        };
+        high.checked_add(step)
             .filter(|version| *version <= MAX_SECRET_VERSION)
             .ok_or_else(|| {
                 ApiError::new(
@@ -3395,10 +3400,15 @@ impl Node {
         // failed with SECRET_UNAVAILABLE although a usable value was held
         // (found by the DST workload `secret-outage`).
         match result {
-            Err(error) if error.code == ErrorCode::SecretUnavailable => runtime
-                .cache
-                .stale_fallback(&scope, version)
-                .map_or(Err(error), |value| Ok(Some(value))),
+            Err(error)
+                if error.code == ErrorCode::SecretUnavailable
+                    && self.cfg.mutation != Some(crate::Mutation::NoSecretTimeoutFallback) =>
+            {
+                runtime
+                    .cache
+                    .stale_fallback(&scope, version)
+                    .map_or(Err(error), |value| Ok(Some(value)))
+            }
             other => other,
         }
     }
