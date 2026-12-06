@@ -224,6 +224,12 @@
         "additionalProperties": false,
         "description": "Identity and authority come only from the authenticated request, never JSON.",
         "properties": {
+          "diff_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "dry_run": {
             "default": false,
             "type": "boolean"
@@ -4172,6 +4178,7 @@
                   "DEAD_LETTER_ALREADY_RESENT",
                   "DEAD_LETTER_NOT_FOUND",
                   "DEPLOYMENT_NOT_FOUND",
+                  "DIFF_CHANGED",
                   "EFFECT_BYTES_EXCEEDED",
                   "EFFECT_OUTCOME_UNKNOWN",
                   "ENGINE_UPGRADE_DIVERGED",
@@ -14470,6 +14477,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Return this version only (full b3: hash); a mismatch answers DIFF_CHANGED.",
+            "in": "query",
+            "name": "diff_hash",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -16012,7 +16028,7 @@
             "browserSession": []
           }
         ],
-        "summary": "Approve a proposal's diff",
+        "summary": "Approve a proposal's diff; a supplied diff_hash must still match",
         "x-kronik-scope": "approve"
       }
     },
@@ -16032,6 +16048,15 @@
             "description": "`json` (the default), `md` for Markdown, or `summary` for the short Markdown summary without bodies or state values (M10).",
             "in": "query",
             "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return this version only (full b3: hash); a mismatch answers DIFF_CHANGED.",
+            "in": "query",
+            "name": "diff_hash",
             "required": false,
             "schema": {
               "type": "string"

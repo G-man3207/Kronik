@@ -55,7 +55,7 @@ fn request() -> ProposeRequest {
 }
 
 async fn diff(props: &Proposals, id: &str) -> Value {
-    serde_json::from_slice(&props.diff(id, false, false).await.unwrap()).unwrap()
+    serde_json::from_slice(&props.diff(id, false, false, None).await.unwrap()).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -89,8 +89,8 @@ async fn a_proposal_says_that_it_covers_shard_0_only() {
     let coverage = json!({"count": 2, "replayed": [0]});
     assert_eq!(d["base"]["shards"], coverage, "{}", d["base"]);
     check_schema("a diff on a cluster of two shards", &d);
-    let md = props.diff(&prop.id, true, false).await.unwrap();
-    let summary = props.diff_summary(&prop.id).await.unwrap();
+    let md = props.diff(&prop.id, true, false, None).await.unwrap();
+    let summary = props.diff_summary(&prop.id, None).await.unwrap();
     for shown in [md, summary] {
         let shown = String::from_utf8(shown).unwrap();
         assert!(shown.contains(COVERED), "{shown}");

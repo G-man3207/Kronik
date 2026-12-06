@@ -29,6 +29,11 @@ until the v1.0 compatibility promise takes effect.
     re-enter Wasm on another native stack (0642) or call back into the guest
     from a resource destructor and suppress a trap (0643). The actor WIT
     exposes no list with a zero-sized element (0648).
+- **Approve the diff you reviewed (#1187).** `kronik approve --diff-hash`
+  and the API's optional `diff_hash` refuse a changed diff without recording
+  an approval. The CLI prints the full hash on success and on a dry run.
+  The admin UI sends the hash it displayed and warns reviewers to refresh
+  after a real promote, even one refused during catch-up.
 - **CI exercises secret version allocation and backend outages (#1177).**
   `scripts/ci.sh dst` runs the M23 `allocator` and `secret-outage` scenarios
   over 200 seeds each; the `nightly` workflow's `dst-seeds` job runs them

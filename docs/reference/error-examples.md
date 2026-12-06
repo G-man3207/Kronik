@@ -173,6 +173,15 @@ deployment history before selecting a rollback target.
 kronik deployments list
 ```
 
+## DIFF_CHANGED
+
+Approve with the full hash from before a refused promote caught up to new
+traffic. No approval is written. Refresh the proposal and review the new diff:
+
+```sh
+kronik diff show p-0123456789ab --md
+```
+
 ## EFFECT_BYTES_EXCEEDED
 
 Have a fixture actor fetch, in one turn, responses that add up past its kind's

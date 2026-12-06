@@ -2086,12 +2086,22 @@ Proposal p-3c1f0e8a9b27   counter   b3:d440473283f4 -> b3:9ae922b13c24   (evalua
 
 ## kronik approve
 
-`kronik approve <PROPOSAL> --reason <REASON> [--dry-run]`
+`kronik approve <PROPOSAL> --reason <REASON> [--diff-hash <HASH>] [--dry-run]`
 
-Approves a proposal's diff when the policy requires an approval. The
-approval holds for that diff: if catch-up at promote changes the diff to a
-stricter outcome, to new changed targets, or no longer replays every root
-input the approved diff sampled, promote asks for a new one.
+To approve only the diff you reviewed, take `diff_hash` from `kronik proposals
+show <PROPOSAL> --json` **before** reading `kronik diff show <PROPOSAL> --md`.
+Pass that full value (`b3:` and 64 hex digits), not a component's code hash.
+If the diff changed, the daemon refuses the approval and records nothing.
+Read the new diff before trying again; do not just substitute the latest hash.
+
+Without `--diff-hash`, the daemon uses the diff it holds when the request
+arrives. Both real and dry-run results print the full hash; the dry run writes
+nothing and its suggested command includes that hash. In `--json` results the
+field is `approval.diff_hash`.
+
+Promote still asks for a new approval if catch-up yields a stricter policy
+outcome, changes a new target, or no longer replays every root input the
+approved diff sampled.
 
 ```text
 $ kronik promote p-d8e829aa6c7a --reason "ship it"
@@ -2099,8 +2109,8 @@ error: APPROVAL_REQUIRED: proposal p-d8e829aa6c7a needs an approval for this dif
 hint:  Read the diff, then run `kronik approve <proposal> --reason '...'`.
 docs:  kronik explain APPROVAL_REQUIRED
 
-$ kronik approve p-d8e829aa6c7a --reason "reviewed the diff"
-Approved proposal p-d8e829aa6c7a at lsn 6, for its diff b3:a1930a6fc…
+$ kronik approve p-d8e829aa6c7a --diff-hash b3:a1930a6fcfb410a79aa2d0781a9c099b854841a235d295a8a8b7f4e3b2cc876f --reason "reviewed the diff"
+Approved proposal p-d8e829aa6c7a at lsn 6, for its diff b3:a1930a6fcfb410a79aa2d0781a9c099b854841a235d295a8a8b7f4e3b2cc876f
   Verified      through lsn 5
 Next     kronik promote p-d8e829aa6c7a --reason "..."   (catches up to HEAD first)
 ```

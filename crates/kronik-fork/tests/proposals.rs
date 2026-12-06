@@ -219,7 +219,11 @@ fn promote_runs_catch_up_switches_code_and_rollback_restores_it() {
     // Proposals survive a reload from their directories.
     let again = Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap();
     assert_eq!(props_get(&p, &again, &prop.id).status, "promoted");
-    let md = String::from_utf8(p.rt.block_on(again.diff(&prop.id, true, false)).unwrap()).unwrap();
+    let md = String::from_utf8(
+        p.rt.block_on(again.diff(&prop.id, true, false, None))
+            .unwrap(),
+    )
+    .unwrap();
     assert!(md.contains("# Behavior diff"), "{md}");
     assert!(
         p.rt.block_on(again.promote(&prop.id, audit(), false, p.owner()))
@@ -425,7 +429,7 @@ fn approximate_effects_need_an_approval_for_promote() {
             .unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalRequired, "{}", err.message);
     let (approved, _) =
-        p.rt.block_on(props.approve(&prop.id, audit(), false, None, p.owner()))
+        p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
             .unwrap();
     assert!(approved.lsn > 0);
     let approvals = p.node.store().db().approvals(&prop.id).unwrap();
@@ -493,7 +497,9 @@ fn a_promote_after_a_restart_replays_the_same_sample() {
         "{}",
         before.summary
     );
-    let before_diff = p.rt.block_on(props.diff(&prop.id, false, false)).unwrap();
+    let before_diff =
+        p.rt.block_on(props.diff(&prop.id, false, false, None))
+            .unwrap();
 
     // The daemon restarts; its catch-up state is gone and no root input
     // arrived since. Replaying the window must give the same diff.
@@ -508,13 +514,14 @@ fn a_promote_after_a_restart_replays_the_same_sample() {
     assert_eq!(after.sampled, before.sampled);
     assert_eq!(after.diff_hash, before.diff_hash);
     assert_eq!(
-        p.rt.block_on(props.diff(&prop.id, false, false)).unwrap(),
+        p.rt.block_on(props.diff(&prop.id, false, false, None))
+            .unwrap(),
         before_diff
     );
     // The approval remembers the roots its diff replayed, so a later diff
     // can only use it if it covers them too.
     let (approved, _) =
-        p.rt.block_on(props.approve(&prop.id, audit(), false, None, p.owner()))
+        p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
             .unwrap();
     assert_eq!(approved.sampled, after.sampled);
 }
@@ -556,7 +563,9 @@ fn payments_full_coverage_stops_promote_under_a_sample() {
             .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicyDenied);
     // The same proposal samples the same inputs: its diff is stable.
-    let d1 = p.rt.block_on(props.diff(&prop.id, false, false)).unwrap();
+    let d1 =
+        p.rt.block_on(props.diff(&prop.id, false, false, None))
+            .unwrap();
     let again = propose(&p, &props, "counter-step2", sampled);
     assert_ne!(again.id, prop.id);
     assert_eq!(
@@ -883,12 +892,12 @@ fn a_running_proposal_refuses_send_approve_request_approval_and_diff() {
         p.rt.block_on(props.fork_send(&id, actor(), increment(), p.owner()));
     assert_eq!(r.unwrap_err().code, running);
     let r =
-        p.rt.block_on(props.approve(&id, audit(), false, None, p.owner()));
+        p.rt.block_on(props.approve(&id, audit(), false, None, None, p.owner()));
     assert_eq!(r.unwrap_err().code, running);
     let r =
         p.rt.block_on(props.request_approval(&id, audit(), false, p.owner()));
     assert_eq!(r.unwrap_err().code, running);
-    let r = p.rt.block_on(props.diff(&id, false, false));
+    let r = p.rt.block_on(props.diff(&id, false, false, None));
     assert_eq!(r.unwrap_err().code, running);
     let r = p.rt.block_on(props.promote(&id, audit(), false, p.owner()));
     assert_eq!(r.unwrap_err().code, running);
@@ -896,7 +905,7 @@ fn a_running_proposal_refuses_send_approve_request_approval_and_diff() {
 
     finish(&props, &gate, &id);
     assert_eq!(p.rt.block_on(props.get(&id)).unwrap().status, "evaluated");
-    p.rt.block_on(props.diff(&id, false, false)).unwrap();
+    p.rt.block_on(props.diff(&id, false, false, None)).unwrap();
     p.rt.block_on(props.fork_send(&id, actor(), increment(), p.owner()))
         .unwrap();
 }
@@ -916,7 +925,7 @@ fn a_proposal_running_at_a_restart_is_failed_and_refused() {
     assert_eq!(e.code, ErrorCode::Unavailable);
     assert!(e.message.contains("the daemon restarted"), "{e}");
     for err in [
-        p.rt.block_on(again.approve(&id, audit(), false, None, p.owner()))
+        p.rt.block_on(again.approve(&id, audit(), false, None, None, p.owner()))
             .unwrap_err(),
         p.rt.block_on(again.promote(&id, audit(), false, p.owner()))
             .unwrap_err(),
@@ -1121,7 +1130,7 @@ fn an_approval_answers_the_policy_in_force_when_it_was_given() {
             .unwrap();
         };
         let approve = || {
-            p.rt.block_on(props.approve(&prop.id, audit(), false, None, p.owner()))
+            p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
                 .unwrap()
                 .0
         };

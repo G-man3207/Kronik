@@ -554,8 +554,9 @@ This section is the contract for `kronik-policy`.
   verified_through_lsn, diff_hash, policy, created_lsn)` rebuilt from the
   fork directories at startup.
 - **`approve`** writes `Approval {proposal_id, diff_hash,
-  verified_through_lsn, audit}` in main's log. An approval holds for the
-  diff (hash) it was given for.
+  verified_through_lsn, audit}` in main's log. Supply `diff_hash` to require
+  the exact full hash reviewed; a mismatch is refused even on a dry run,
+  without recording an approval. Omit it to approve the current diff.
 - **`promote`**:
   1. Catch-up: continuous replay continues from `verified_through_lsn` to
      HEAD in rounds until the gap is at most `promote.max_gap` (2 s of
@@ -599,7 +600,7 @@ This section is the contract for `kronik-policy`.
 - New error codes: `PROPOSAL_NOT_FOUND` (404), `POLICY_DENIED` and
   `APPROVAL_REQUIRED` (exist), `PROPOSAL_STALE` (exists),
   `ROLLBACK_SCHEMA_CHANGED` (exists), `FORK_NOT_FOUND` (exists),
-  `DEPLOYMENT_NOT_FOUND` (404).
+  `DEPLOYMENT_NOT_FOUND` (404), `DIFF_CHANGED` (409).
 
 ## 9. API (`/v1`, conventions as in m1-core §4)
 
@@ -614,8 +615,8 @@ This section is the contract for `kronik-policy`.
 | `POST /v1/proposals` | `{"wasm_base64": ["…"], "window_ms": 3600000, "at": null, "mode": "both", "sample": 1.0, "ignore_headers": [], "ignore_json_paths": [], "reason", "dry_run"}` | `{"dry_run", "proposal": {"id", "fork", "status", "verified_through_lsn", "diff_hash", "policy": {§7}, "summary": {§5.1}}}` |
 | `GET /v1/proposals` | | `{"proposals": [{"id", "fork", "status", "verified_through_lsn", "policy": {"outcome"}}]}` |
 | `GET /v1/proposals/{id}` | | the proposal object |
-| `GET /v1/proposals/{id}/diff?format=json\|md` | | the diff or Markdown |
-| `POST /v1/proposals/{id}/approve` | `{"reason", "dry_run"}` | `{"dry_run", "approval": {"proposal_id", "diff_hash", "verified_through_lsn", "lsn"}}` |
+| `GET /v1/proposals/{id}/diff?format=json\|md\|summary` | Optional `diff_hash` query parameter to read only that version | the diff (§5) or Markdown; `DIFF_CHANGED` on a mismatch |
+| `POST /v1/proposals/{id}/approve` | `{"reason", "dry_run"}` with optional `diff_hash` from the reviewed diff | `{"dry_run", "approval": {"proposal_id", "diff_hash", "verified_through_lsn", "lsn"}}` |
 | `POST /v1/proposals/{id}/promote` | `{"reason", "dry_run"}` | `{"dry_run", "deployment": {"epoch", "lsn", "effective_lsn", "verified_through_lsn", "unverified_inputs", "kinds": [...]}, "policy": {§7}}` |
 | `POST /v1/deployments/{epoch}/rollback` | `{"reason", "dry_run"}` | `{"dry_run", "deployment": {...}}` |
 | `GET /v1/policy` | | `{"rules_toml", "epoch", "default": bool}` |

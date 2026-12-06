@@ -431,7 +431,11 @@ fn a_window_cut_by_retention_is_reported() {
         "{}",
         diff["base"]
     );
-    let md = String::from_utf8(p.rt.block_on(props.diff(&prop.id, true, false)).unwrap()).unwrap();
+    let md = String::from_utf8(
+        p.rt.block_on(props.diff(&prop.id, true, false, None))
+            .unwrap(),
+    )
+    .unwrap();
     assert!(md.contains("Window cut by retention"), "{md}");
 }
 

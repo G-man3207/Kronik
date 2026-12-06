@@ -399,6 +399,16 @@ fn not_found(id: &str) -> ApiError {
     )
 }
 
+fn check_diff_hash(expected: &str, actual: &str) -> Result<(), ApiError> {
+    if expected != actual {
+        return Err(ApiError::new(
+            ErrorCode::DiffChanged,
+            "the diff changed since review",
+        ));
+    }
+    Ok(())
+}
+
 fn changed_targets(d: &diff::Diff) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = d
         .grounding
@@ -1765,8 +1775,9 @@ impl Proposals {
         id: &str,
         markdown_format: bool,
         hide_credentials: bool,
+        expected_hash: Option<&str>,
     ) -> Result<Vec<u8>, ApiError> {
-        let (meta, bytes) = self.diff_bytes(id).await?;
+        let (meta, bytes) = self.diff_bytes(id, expected_hash).await?;
         if !markdown_format && !hide_credentials {
             return Ok(bytes);
         }
@@ -1784,8 +1795,12 @@ impl Proposals {
     /// The short Markdown summary of a fork's or proposal's diff, without
     /// bodies, state values or URL paths ([`markdown::summary`], M10); hosts
     /// show as the current `http:` grant patterns that match them.
-    pub async fn diff_summary(&self, id: &str) -> Result<Vec<u8>, ApiError> {
-        let (meta, bytes) = self.diff_bytes(id).await?;
+    pub async fn diff_summary(
+        &self,
+        id: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Vec<u8>, ApiError> {
+        let (meta, bytes) = self.diff_bytes(id, expected_hash).await?;
         let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
         let policy = (!meta.policy.is_null()).then_some(&meta.policy);
         let config = self.node.config_now();
@@ -1796,7 +1811,11 @@ impl Proposals {
         Ok(markdown::summary(&d, policy, &grants).into_bytes())
     }
 
-    async fn diff_bytes(&self, id: &str) -> Result<(Proposal, Vec<u8>), ApiError> {
+    async fn diff_bytes(
+        &self,
+        id: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<(Proposal, Vec<u8>), ApiError> {
         self.refresh_preview_diff(id).await?;
         let meta = self.get_any(id).await?;
         if let Some(e) = unfinished(&meta) {
@@ -1810,6 +1829,10 @@ impl Proposals {
             ));
         }
         let bytes = std::fs::read(path).map_err(internal)?;
+        if let Some(expected) = expected_hash {
+            check_diff_hash(expected, &meta.diff_hash)?;
+            check_diff_hash(expected, &diff::diff_hash(&bytes))?;
+        }
         Ok((meta, bytes))
     }
 
@@ -1819,6 +1842,7 @@ impl Proposals {
         id: &str,
         audit: pb::Audit,
         dry_run: bool,
+        expected_hash: Option<&str>,
         verified_identity: Option<pb::Sealable>,
         authority: AuthLease,
     ) -> Result<(Approved, Lsn), ApiError> {
@@ -1845,9 +1869,14 @@ impl Proposals {
             ));
         }
         let bytes = std::fs::read(self.dir(id).join("diff.json")).map_err(internal)?;
+        let digest = blake3::hash(&bytes);
+        let hash = format!("b3:{}", digest.to_hex());
+        if let Some(expected) = expected_hash {
+            check_diff_hash(expected, &meta.diff_hash)?;
+            check_diff_hash(expected, &hash)?;
+        }
         let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
         let targets = changed_targets(&d).into_iter().collect();
-        let hash_bytes = blake3::hash(&bytes).as_bytes().to_vec();
         // The bar this approval answers is the policy in force now, not the
         // one the proposal was evaluated under: a policy set since then
         // (stricter, say) is what `promote` evaluates, and what the
@@ -1855,7 +1884,7 @@ impl Proposals {
         let policy = self.evaluate(&bytes)?;
         let mut approved = Approved {
             lsn: 0,
-            diff_hash: meta.diff_hash.clone(),
+            diff_hash: hash,
             outcome: policy["outcome"].as_str().unwrap_or("deny").to_owned(),
             targets,
             sampled: meta.sampled.clone(),
@@ -1868,7 +1897,7 @@ impl Proposals {
             .record_approval(
                 pb::Approval {
                     proposal_id: id.to_owned(),
-                    diff_hash: hash_bytes,
+                    diff_hash: digest.as_bytes().to_vec(),
                     verified_through_lsn: meta.verified_through_lsn,
                     audit: Some(audit),
                     request: false,

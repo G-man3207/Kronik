@@ -205,6 +205,11 @@ const KIND: Param = Param {
     kind: "string",
     description: "Only this actor kind.",
 };
+const DIFF_HASH: Param = Param {
+    name: "diff_hash",
+    kind: "string",
+    description: "Return this version only (full b3: hash); a mismatch answers DIFF_CHANGED.",
+};
 const FORMAT: Param = Param {
     name: "format",
     kind: "string",
@@ -828,7 +833,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/v1/forks/{name}/diff",
         summary: "A fork's behavior diff",
-        query: &[FORMAT],
+        query: &[FORMAT, DIFF_HASH],
         request: None,
         answer: Answer::Diff,
     },
@@ -884,7 +889,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/v1/proposals/{id}/diff",
         summary: "A proposal's behavior diff",
-        query: &[FORMAT],
+        query: &[FORMAT, DIFF_HASH],
         request: None,
         answer: Answer::Diff,
     },
@@ -899,7 +904,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         method: "POST",
         path: "/v1/proposals/{id}/approve",
-        summary: "Approve a proposal's diff",
+        summary: "Approve a proposal's diff; a supplied diff_hash must still match",
         query: &[],
         request: Some(schema::<ApproveRequest>),
         answer: Answer::Json(schema::<ApproveResponse>),

@@ -52,7 +52,7 @@ function letters(after) {
   return { status: 200, body: { dead_letters: rows } };
 }
 const proposal = {
-  id: 'p-1', status: 'evaluated', fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1, diff_hash: 'abc',
+  id: 'p-1', status: 'evaluated', fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1, diff_hash: `b3:${'1'.repeat(64)}`,
   kinds: [], unchanged: [], policy: null, approvals: [], approval_requests: [],
 };
 const band = { p50: 0, p95: 0, p99: 0 };
@@ -272,14 +272,18 @@ async function main() {
       json(200, proposal);
       return;
     }
-    if (req.method === 'GET' && url.pathname === '/v1/proposals/p-1/diff') {
+    if (req.method === 'GET' && url.pathname === '/v1/proposals/p-1/diff' && url.searchParams.get('diff_hash') === proposal.diff_hash) {
       json(200, diff);
       return;
     }
     if (req.method === 'POST' && /^\/v1\/(proposals\/p-1\/(approve|promote)|dead-letters\/dl0\/resend)$/.test(url.pathname)) {
       const index = seen.length - 1;
       readBody(req).then((raw) => {
-        const dryRun = JSON.parse(raw).dry_run;
+        const { dry_run: dryRun, diff_hash: reviewed } = JSON.parse(raw);
+        if (reviewed !== (url.pathname.endsWith('/approve') ? proposal.diff_hash : undefined)) {
+          json(400, { error: { code: 'BAD_REQUEST', message: 'Unexpected or missing reviewed diff hash.' } });
+          return;
+        }
         seen[index] += dryRun ? ' dry run' : ' real';
         json(200, { dry_run: dryRun, ...(url.pathname.endsWith('/resend') && !dryRun ? { turn_id: 'resent-turn' } : {}) });
       });

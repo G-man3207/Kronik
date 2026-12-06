@@ -420,10 +420,17 @@ impl Api {
     async fn diff(&self, name: &str, q: &Query, caller: &Caller) -> Result<ApiResponse> {
         let props = self.proposals()?;
         let hide_credentials = !caller.has(Scope::PiiRead);
+        let expected = q.get("diff_hash");
         let (body, md) = match q.get("format") {
-            None | Some("json") => (props.diff(name, false, hide_credentials).await?, false),
-            Some("md") => (props.diff(name, true, hide_credentials).await?, true),
-            Some("summary") => (props.diff_summary(name).await?, true),
+            None | Some("json") => (
+                props.diff(name, false, hide_credentials, expected).await?,
+                false,
+            ),
+            Some("md") => (
+                props.diff(name, true, hide_credentials, expected).await?,
+                true,
+            ),
+            Some("summary") => (props.diff_summary(name, expected).await?, true),
             Some(other) => {
                 return Err(bad(format!(
                     "format must be json, md or summary, not {other:?}"
@@ -843,6 +850,7 @@ impl Api {
                 id,
                 self.audit(req, r.reason.clone()).await,
                 r.dry_run,
+                r.diff_hash.as_deref(),
                 req.verified_identity.as_deref().cloned(),
                 req.authority.clone(),
             )
@@ -1098,7 +1106,7 @@ impl Api {
         let hide_credentials = !caller.has(Scope::PiiRead);
         let bytes = self
             .proposals()?
-            .diff(&r.proposal, false, hide_credentials)
+            .diff(&r.proposal, false, hide_credentials, None)
             .await?;
         let diff: serde_json::Value = serde_json::from_slice(&bytes).map_err(internal)?;
         ok(&rules.evaluate(&diff))

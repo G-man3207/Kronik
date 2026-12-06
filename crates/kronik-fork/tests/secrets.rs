@@ -77,8 +77,11 @@ fn a_fork_reveals_only_the_placeholder_and_writes_no_secret_value() {
             "{mode:?}: {d}"
         );
         assert!(!d.to_string().contains(SECRET), "{mode:?}: {d}");
-        let md =
-            String::from_utf8(p.rt.block_on(props.diff("probe", true, false)).unwrap()).unwrap();
+        let md = String::from_utf8(
+            p.rt.block_on(props.diff("probe", true, false, None))
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!md.contains(SECRET), "{md}");
     }
     drop(props);

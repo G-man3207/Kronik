@@ -578,7 +578,7 @@ fn a_rollback_by_replay_brings_its_blobs_into_main() {
             p.owner(),
         ))
         .unwrap();
-    p.rt.block_on(props.approve(&rebase.id, audit(), false, None, p.owner()))
+    p.rt.block_on(props.approve(&rebase.id, audit(), false, None, None, p.owner()))
         .unwrap();
     p.rt.block_on(props.promote(&rebase.id, audit(), false, p.owner()))
         .unwrap();
@@ -1356,7 +1356,7 @@ fn a_replay_in_progress_keeps_the_blobs_it_reads() {
     let (proposal, _) = p.rt.block_on(task).unwrap().unwrap();
     let diff: serde_json::Value = serde_json::from_slice(
         &p.rt
-            .block_on(props.diff(&proposal.id, false, false))
+            .block_on(props.diff(&proposal.id, false, false, None))
             .unwrap(),
     )
     .unwrap();

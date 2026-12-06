@@ -49,6 +49,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | [`DEAD_LETTER_ALREADY_RESENT`](#dead_letter_already_resent) | 409 | M1 | The dead letter was already resent |
 | [`DEAD_LETTER_NOT_FOUND`](#dead_letter_not_found) | 404 | M1 | No such dead letter |
 | [`DEPLOYMENT_NOT_FOUND`](#deployment_not_found) | 404 | M3 | No such deployment |
+| [`DIFF_CHANGED`](#diff_changed) | 409 | M3 | The diff no longer matches the reviewed hash |
 | [`EFFECT_BYTES_EXCEEDED`](#effect_bytes_exceeded) | 413 | M1 | The turn's effects would record more than its effect bytes allow |
 | [`EFFECT_OUTCOME_UNKNOWN`](#effect_outcome_unknown) | 500 | M2 | An unsafe effect may or may not have happened |
 | [`ENGINE_UPGRADE_DIVERGED`](#engine_upgrade_diverged) | 409 | M6 | The new engine version changes behavior |
@@ -427,6 +428,16 @@ Typical causes: a typo, or an epoch that belongs to another configuration change
     kronik deployments list
 
 See also: [`deployment`](concepts/glossary.md#deployment), [`configuration-epoch`](concepts/glossary.md#configuration-epoch), [`ROLLBACK_SCHEMA_CHANGED`](#rollback_schema_changed).
+
+## DIFF_CHANGED
+
+HTTP status 409, milestone M3. The diff no longer matches the reviewed hash.
+
+Default hint: Refresh the proposal and review its current diff before approving it.
+
+The requested `diff_hash` does not match the saved diff. Even a refused promote can save a new diff when it catches up to recent traffic. A mismatched approval writes no `Approval` record, and a dry run makes the same check.
+
+Refresh the proposal and review its current diff. Only then pass that diff's full `b3:` hash to `kronik approve --diff-hash` or the approval API. Do not retry with a new hash automatically.
 
 ## EFFECT_BYTES_EXCEEDED
 

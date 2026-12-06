@@ -147,6 +147,9 @@ codes! {
     DeploymentNotFound = "DEPLOYMENT_NOT_FOUND", 404, "M3",
         "No such deployment",
         "List the deployments and their epochs with `kronik deployments list`.";
+    DiffChanged = "DIFF_CHANGED", 409, "M3",
+        "The diff no longer matches the reviewed hash",
+        "Refresh the proposal and review its current diff before approving it.";
     EffectBytesExceeded = "EFFECT_BYTES_EXCEEDED", 413, "M1",
         "The turn's effects would record more than its effect bytes allow",
         "Raise the kind's limit with `kronik limits set <kind> --effect-bytes-per-turn <size>`, move large bodies to blobs (streaming), or split the work over several turns.";

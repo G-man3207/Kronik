@@ -168,7 +168,7 @@ fn rebase(s: &Setup) -> kronik_fork::proposal::Proposal {
 
 fn switch(s: &Setup, id: &str) -> kronik_fork::proposal::PromoteResult {
     s.p.rt
-        .block_on(s.props.approve(id, audit(), false, None, s.p.owner()))
+        .block_on(s.props.approve(id, audit(), false, None, None, s.p.owner()))
         .unwrap();
     s.p.rt
         .block_on(s.props.promote(id, audit(), false, s.p.owner()))
@@ -202,7 +202,11 @@ fn rollback_by_replay_after_a_migration_restores_the_old_state() {
         .find(|x| x["actor"] == "counter/a")
         .unwrap_or_else(|| panic!("{}", d["state"]));
     assert!(a.to_string().contains("schema"), "{a}");
-    let md = String::from_utf8(p.rt.block_on(s.props.diff(&r.id, true, false)).unwrap()).unwrap();
+    let md = String::from_utf8(
+        p.rt.block_on(s.props.diff(&r.id, true, false, None))
+            .unwrap(),
+    )
+    .unwrap();
     assert!(md.contains("Irreversible effects"), "{md}");
 
     // A rebase must be newest, and the switch needs an approval.
@@ -334,7 +338,10 @@ fn no_root_input_is_lost_or_duplicated_during_the_switch() {
     let s = setup(dir.path(), Duration::from_secs(5));
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let go = AtomicBool::new(true);
     let (sent, done) = std::thread::scope(|scope| {
@@ -415,7 +422,10 @@ fn a_switch_that_cannot_pause_in_time_writes_nothing() {
     let s = setup(dir.path(), Duration::from_millis(300));
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let (slow, release) = hanging();
     std::thread::scope(|scope| {
@@ -446,7 +456,10 @@ fn a_switch_that_cannot_pause_in_time_writes_nothing() {
         Ok(d) => d,
         Err(e) if e.code == ErrorCode::ApprovalRequired => {
             s.p.rt
-                .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+                .block_on(
+                    s.props
+                        .approve(&r.id, audit(), false, None, None, s.p.owner()),
+                )
                 .unwrap();
             s.p.rt
                 .block_on(s.props.promote(&r.id, audit(), false, s.p.owner()))
@@ -498,8 +511,11 @@ fn no_turn_starts_with_old_code_after_a_rebase_switch() {
     let _release = Release(hold.clone());
     let p = &s.p;
     let r = rebase(&s);
-    p.rt.block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
-        .unwrap();
+    p.rt.block_on(
+        s.props
+            .approve(&r.id, audit(), false, None, None, s.p.owner()),
+    )
+    .unwrap();
     std::thread::scope(|scope| {
         let promote = scope.spawn(|| {
             p.rt.block_on(s.props.promote(&r.id, audit(), false, s.p.owner()))
@@ -536,8 +552,11 @@ fn a_set_switch_waits_for_a_rebase_switch() {
     let _release = Release(hold.clone());
     let p = &s.p;
     let r = rebase(&s);
-    p.rt.block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
-        .unwrap();
+    p.rt.block_on(
+        s.props
+            .approve(&r.id, audit(), false, None, None, s.p.owner()),
+    )
+    .unwrap();
     std::thread::scope(|scope| {
         let promote = scope.spawn(|| {
             p.rt.block_on(s.props.promote(&r.id, audit(), false, s.p.owner()))
@@ -708,7 +727,10 @@ fn a_deployment_after_the_rebase_makes_its_promote_stale() {
         .block_on(s.props.promote(&newer.id, audit(), false, s.p.owner()))
         .unwrap();
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let err =
         s.p.rt
@@ -799,7 +821,10 @@ fn consequences_in_flight_at_the_pause_run_on_main_after_the_switch() {
     let s = setup(dir.path(), Duration::from_secs(5));
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let go = AtomicBool::new(true);
     let (sent, done) = std::thread::scope(|scope| {
@@ -1025,7 +1050,10 @@ fn a_pause_deadline_releases_admission_before_catch_up_io_finishes() {
     );
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let armed = s.p.node.env().clock.monotonic();
     *pause.now.lock().unwrap() = Some(armed);
@@ -1111,7 +1139,10 @@ fn the_pause_holds_requests_at_most_max_pause() {
     };
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let go = AtomicBool::new(true);
     // Busy turns on 6 actors run in parallel on main (8 workers) but one
@@ -1371,7 +1402,7 @@ fn a_resend_of_a_message_the_old_code_ran_is_skipped() {
     p.rt.block_on(p.node.resend(lsn, audit(), false, p.owner()))
         .unwrap();
     let (rb, _) = rebase_of(&p, &props, epoch, false);
-    p.rt.block_on(props.approve(&rb.id, audit(), false, None, p.owner()))
+    p.rt.block_on(props.approve(&rb.id, audit(), false, None, None, p.owner()))
         .unwrap();
     p.rt.block_on(props.promote(&rb.id, audit(), false, p.owner()))
         .unwrap();
@@ -1402,7 +1433,10 @@ fn a_resume_that_cannot_prove_its_staged_turns_is_refused() {
     let s = setup(dir.path(), Duration::from_millis(300));
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let (slow, release) = hanging();
     std::thread::scope(|scope| {
@@ -1466,7 +1500,7 @@ fn a_rebase_replaces_and_clears_sql_actor_databases() {
             .is_some()
     );
     let (r, _) = rebase_of(&p, &props, epoch, false);
-    p.rt.block_on(props.approve(&r.id, audit(), false, None, p.owner()))
+    p.rt.block_on(props.approve(&r.id, audit(), false, None, None, p.owner()))
         .unwrap();
     p.rt.block_on(props.promote(&r.id, audit(), false, p.owner()))
         .unwrap();
@@ -1552,8 +1586,11 @@ fn a_rebase_promote_cut_short_after_its_switch_is_recorded() {
     let _release = Release(hold.clone());
     let p = &s.p;
     let r = rebase(&s);
-    p.rt.block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
-        .unwrap();
+    p.rt.block_on(
+        s.props
+            .approve(&r.id, audit(), false, None, None, s.p.owner()),
+    )
+    .unwrap();
     // The caller goes away once the switch is applied and parks.
     p.rt.block_on(async {
         let parked = async {
@@ -1622,7 +1659,10 @@ fn a_rebase_resumes_after_a_restart_with_privacy_on() {
     }
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let (slow, release) = hanging();
     std::thread::scope(|scope| {
@@ -1726,7 +1766,7 @@ fn a_rebase_resumes_after_a_restart_with_privacy_on() {
         p.rt.block_on(props.promote(&r.id, audit(), false, p.owner()))
             .unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalRequired, "{err}");
-    p.rt.block_on(props.approve(&r.id, audit(), false, None, p.owner()))
+    p.rt.block_on(props.approve(&r.id, audit(), false, None, None, p.owner()))
         .unwrap();
     let done =
         p.rt.block_on(props.promote(&r.id, audit(), false, p.owner()))
@@ -1788,7 +1828,10 @@ fn a_rebase_is_refused_below_the_disk_reserve() {
     let s = setup(dir.path(), Duration::from_secs(2));
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     let epoch = s.epoch;
     let Setup { p, props, .. } = s;
@@ -1973,7 +2016,10 @@ fn rebase_staging_keeps_to_the_disk_reserve() {
     );
     let r = rebase(&s);
     s.p.rt
-        .block_on(s.props.approve(&r.id, audit(), false, None, s.p.owner()))
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
         .unwrap();
     // The fork's turns as staging takes them.
     let fork_turns: Vec<(Lsn, pb::TurnRecord, kronik_sched::Born)> = (r.fork_lsn + 1
@@ -2140,7 +2186,7 @@ fn a_rebase_switch_closes_the_connections_of_the_rebased_kind() {
             p.owner(),
         ))
         .unwrap();
-    p.rt.block_on(props.approve(&rebase.id, audit(), false, None, p.owner()))
+    p.rt.block_on(props.approve(&rebase.id, audit(), false, None, None, p.owner()))
         .unwrap();
     p.rt.block_on(props.promote(&rebase.id, audit(), false, p.owner()))
         .unwrap();

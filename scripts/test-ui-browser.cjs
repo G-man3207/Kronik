@@ -482,7 +482,7 @@ async function main() {
     check(await page.locator('#view-title').evaluate(element => document.activeElement === element), 'keyboard-turn-submit-focus-' + label);
     return traceReply.json();
   }
-  async function submitMutation(name, route, dryRun) {
+  async function submitMutation(name, route, dryRun, expectedStatus = 200) {
     await page.waitForFunction(id => {
       const button = document.getElementById(id);
       return button && !button.disabled;
@@ -507,10 +507,18 @@ async function main() {
     check(await page.locator('#' + name + '-button').evaluate(element => document.activeElement === element), 'keyboard-dry-run-to-submit-' + name);
     await page.keyboard.press('Enter');
     const response = await responseWait;
-    check(response.status() === 200, 'successful-' + name + '-' + dryRun);
+    check(response.status() === expectedStatus, 'mutation-status-' + expectedStatus + '-' + name + '-' + dryRun);
     const body = response.request().postDataJSON();
     check(body.reason === 'Synthetic M27 acceptance ' + name && body.dry_run === dryRun, 'actual-reason-dry-run-' + name + '-' + dryRun);
+    if (name === 'approve') {
+      const shown = await page.locator('#proposal-detail dt').filter({hasText: /^diff hash$/}).evaluate(dt => dt.nextElementSibling.textContent);
+      check(/^b3:[0-9a-f]{64}$/.test(shown) && body.diff_hash === shown, 'approval-names-full-displayed-diff-hash-' + dryRun);
+    }
     const result = await response.json();
+    if (expectedStatus !== 200) {
+      await page.locator('#error').filter({hasText: result.error.code}).waitFor({state: 'visible'});
+      return result;
+    }
     check(result.dry_run === dryRun, 'public-mutation-result-' + name + '-' + dryRun);
     if (name === 'resend') check(dryRun ? result.turn_id === null : typeof result.turn_id === 'string' && result.outcome?.kind === 'committed', 'real-resend-outcome-' + dryRun);
     const label = {approve: 'Approve proposal', promote: 'Promote proposal', resend: 'Resend dead letter'}[name];
@@ -913,7 +921,10 @@ async function main() {
   check((await page.locator('#view-content').textContent()).includes('m27-child'), 'causal-child-rendered');
   await accessibility('selected-turn-causal-tree');
   await navigate('#nav-proposals', '/v1/proposals', 'proposal-list');
-  const proposalWait = page.waitForResponse(reply => new URL(reply.url()).pathname === proposalRoute + '/diff');
+  const proposalWait = page.waitForResponse(reply => {
+    const url = new URL(reply.url());
+    return url.pathname === proposalRoute + '/diff' && url.searchParams.get('diff_hash') === proposal.diff_hash;
+  });
   await page.getByTestId('proposal-open').filter({hasText: proposal.id}).focus();
   await page.keyboard.press('Enter');
   check((await proposalWait).status() === 200, 'proposal-diff-real-response');
@@ -931,8 +942,21 @@ async function main() {
   // checks cover the cards too.
   await page.evaluate(() => document.querySelectorAll('.change-group details').forEach(group => { group.open = true; }));
   await accessibility('proposal-diff');
-  const policyRefusal = await api('POST', proposalRoute + '/promote', {reason: 'Synthetic unapproved policy refusal', dry_run: false}, {}, 403);
+  const catchUpTurn = await send('m27-catch-up', 'increment');
+  check(catchUpTurn.outcome?.kind === 'committed', 'catch-up-traffic-committed');
+  const policyRefusal = await submitMutation('promote', proposalRoute + '/promote', false, 403);
   check(policyRefusal.error?.code === 'APPROVAL_REQUIRED', 'policy-prevents-unapproved-real-promotion');
+  check((await page.locator('#error').textContent()).includes('Refresh this proposal') &&
+    await page.locator('#promote-reason').inputValue() === 'Synthetic M27 acceptance promote' &&
+    !await page.locator('#promote-dry-run').isChecked(), 'refused-promotion-warns-and-preserves-inputs');
+  const caughtUp = await api('GET', proposalRoute);
+  check(caughtUp.diff_hash !== proposal.diff_hash && (await page.locator('#proposal-detail').textContent()).includes(proposal.diff_hash), 'catch-up-replaced-only-the-server-diff');
+  const staleDiff = await api('GET', proposalRoute + '/diff?diff_hash=' + encodeURIComponent(proposal.diff_hash), undefined, {}, 409);
+  check(staleDiff.error?.code === 'DIFF_CHANGED' && /refresh|review/i.test(staleDiff.error.hint), 'stale-diff-get-requires-review');
+  const staleApproval = await submitMutation('approve', proposalRoute + '/approve', false, 409);
+  check(staleApproval.error?.code === 'DIFF_CHANGED' && !(await api('GET', proposalRoute)).approvals.length, 'stale-approval-is-refused-with-no-record');
+  await page.locator('#refresh-button').click();
+  await page.locator('#proposal-detail').filter({hasText: caughtUp.diff_hash}).waitFor({state: 'visible'});
   await submitMutation('approve', proposalRoute + '/approve', true);
   check((await api('GET', proposalRoute)).approvals.length === 0, 'approval-dry-run-does-not-persist');
   for (const [field, value] of [

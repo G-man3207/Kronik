@@ -476,6 +476,13 @@ that warning is part of the button's description. Promote is not offered while t
 failed. A dry-run promote that policy denies still returns `POLICY_DENIED`
 and leaves the proposal and its fork as they were.
 
+Approve sends the full hash of the diff displayed on the page, including for
+its dry run. If another reviewer or CI has since changed the proposal's diff,
+the server refuses the approval and records nothing. Even a refused real
+Promote (`APPROVAL_REQUIRED`) can replace the diff during catch-up: the UI
+warns not to rely on the previous diff. Refresh the proposal and review the
+current diff before approving.
+
 A real approve, promote, or resend is not cancelled by Refresh or a view
 change. The status line says Working… while that POST is in flight. If the
 form is gone when it settles, the loaded page says the action completed,

@@ -19,6 +19,7 @@ const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-co
 const TOKEN = 'fixture-bearer';
 const KEPT = 'kept-secret';
 const PRINCIPAL = 'fixture-operator';
+const diffHash = `b3:${'1'.repeat(64)}`;
 let activeProfile = '';
 
 async function withPage(profile, fn) {
@@ -65,7 +66,7 @@ function proposal(status) {
     status: 200,
     body: {
       id: 'p-1', status, fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1,
-      diff_hash: 'abc', kinds: [], unchanged: false, policy: 'open', approvals: [], approval_requests: [],
+      diff_hash: diffHash, kinds: [], unchanged: false, policy: 'open', approvals: [], approval_requests: [],
     },
   };
 }
@@ -255,6 +256,9 @@ async function run() {
       const button = document.getElementById('promote-button');
       return button && !button.disabled;
     }, 'promote');
+    const real = expected === 'APPROVAL_REQUIRED';
+    if (real) document.getElementById('promote-dry-run').click();
+    document.getElementById('approve-reason').value = 'Reviewed before catch-up';
     document.getElementById('promote-reason').value = 'Synthetic policy refusal';
     document.getElementById('promote-form').requestSubmit();
     await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes(expected), 'focused error');
@@ -264,6 +268,8 @@ async function run() {
     assert(errorBox().textContent.includes('docs: kronik explain ' + expected), 'docs line missing');
     assert(document.getElementById('status').textContent.includes('Operation failed'), 'operation-failed not announced');
     assert(!errorBox().textContent.includes('Not signed in'), 'error announced sign-out');
+    assert(errorBox().textContent.includes('review the current diff') === real, 'catch-up warning for real promotion only');
+    assert(document.getElementById('approve-reason').value === 'Reviewed before catch-up' && document.getElementById('promote-reason').value === 'Synthetic policy refusal' && document.getElementById('promote-dry-run').checked === !real, 'refusal changed form inputs');
     if (recipe === 'keep-policy') assert(field().value === KEPT, 'password field changed');
     else {
       document.getElementById('refresh-button').click();
@@ -283,8 +289,8 @@ async function run() {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
     await waitFor(() => document.getElementById('proposal-detail') && document.getElementById('view-content').getAttribute('aria-busy') === 'false', 'detail');
     assert(!document.getElementById('promote-form') && !document.getElementById('promote-button'), 'promote offered');
-    assert(document.getElementById('view-content').textContent.includes('Promotion is not available'), 'notice missing');
-    assert(document.getElementById('approve-form'), 'approve form missing');
+    assert(document.getElementById('view-content').textContent.includes('completed diff'), 'notice missing');
+    assert(!document.getElementById('approve-form'), 'approval offered without a reviewed diff');
   } else if (recipe === 'enter-promote' || recipe === 'real-promote') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
     await waitFor(() => {
@@ -568,7 +574,7 @@ async function main() {
     const route = url.pathname === '/v1/auth/session' ? 'session'
       : url.pathname === '/v1/actors' ? 'actors'
       : url.pathname === '/v1/proposals/p-1' && req.method === 'GET' ? 'proposal'
-      : url.pathname === '/v1/proposals/p-1/diff' && req.method === 'GET' ? 'diff'
+      : url.pathname === '/v1/proposals/p-1/diff' && url.searchParams.get('diff_hash') === diffHash && req.method === 'GET' ? 'diff'
       : url.pathname === '/v1/proposals/p-1/promote' && req.method === 'POST' ? 'promote'
       : '';
     if (!route) {
