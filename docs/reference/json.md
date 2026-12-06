@@ -4772,6 +4772,7 @@ below it was is unknown, and `frames_written` is null.
           "description": "Stable; `kronik explain <code>` documents it.",
           "enum": [
             "ACTOR_NOT_FOUND",
+            "APPROVAL_DIFF_MISMATCH",
             "APPROVAL_REQUIRED",
             "AUDIT_RANGE_GONE",
             "BAD_REQUEST",

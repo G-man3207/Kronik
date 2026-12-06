@@ -42,6 +42,14 @@ until the v1.0 compatibility promise takes effect.
   again, and moves focus to that error. The daemon logs the cause class
   (`no_binding`, `expired_or_reused`, `provider_error` or `unavailable`)
   and not the code, state, cookie or subject.
+- **An approval names the diff its caller read (#1187).** `POST
+  /v1/proposals/{id}/approve` takes an optional `diff_hash`. Another hash
+  than the proposal's current diff answers `APPROVAL_DIFF_MISMATCH` (409)
+  and records nothing, a dry run included. Before, a real promote that
+  catch-up refused replaced the diff, and an approve sent from a page or an
+  output read before it was recorded for a diff nobody had seen. A request
+  without the hash, as a released client sends, still approves the current
+  diff.
 - **A member that joins again with an empty log catches up from the same
   leader (#1184).** The leader kept the match point from the member's old
   disk, so every refusal of that index was probed again there: the member

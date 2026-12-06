@@ -224,6 +224,13 @@
         "additionalProperties": false,
         "description": "Identity and authority come only from the authenticated request, never JSON.",
         "properties": {
+          "diff_hash": {
+            "description": "The diff the caller read, as the proposal's `diff_hash` (`b3:...`).\nAnother hash than the proposal's current one answers\n`APPROVAL_DIFF_MISMATCH`, and nothing is recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "dry_run": {
             "default": false,
             "type": "boolean"
@@ -4157,6 +4164,7 @@
                 "description": "Stable; `kronik explain <code>` documents it.",
                 "enum": [
                   "ACTOR_NOT_FOUND",
+                  "APPROVAL_DIFF_MISMATCH",
                   "APPROVAL_REQUIRED",
                   "AUDIT_RANGE_GONE",
                   "BAD_REQUEST",

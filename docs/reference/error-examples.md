@@ -17,6 +17,18 @@ or select an existing key from `actors list`.
 kronik actors inspect counter/not-created
 ```
 
+## APPROVAL_DIFF_MISMATCH
+
+Approve a fixture proposal naming the `diff_hash` of a diff it no longer
+holds, after a real promote caught it up and saved another one. Read the
+current diff again, then approve it; nothing was recorded for the refused
+request.
+
+```sh
+kronik proposals show p-0123456789ab
+kronik approve p-0123456789ab --reason "reviewed the current diff"
+```
+
 ## APPROVAL_REQUIRED
 
 Promote an evaluated fixture proposal whose policy requires approval but which

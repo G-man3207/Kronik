@@ -272,6 +272,11 @@ pub struct ApproveRequest {
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
+    /// The diff the caller read, as the proposal's `diff_hash` (`b3:...`).
+    /// Another hash than the proposal's current one answers
+    /// `APPROVAL_DIFF_MISMATCH`, and nothing is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

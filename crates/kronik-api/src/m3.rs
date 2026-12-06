@@ -843,6 +843,7 @@ impl Api {
                 id,
                 self.audit(req, r.reason.clone()).await,
                 r.dry_run,
+                r.diff_hash.as_deref(),
                 req.verified_identity.as_deref().cloned(),
                 req.authority.clone(),
             )
@@ -1229,6 +1230,17 @@ mod tests {
             crate::json::<ApproveRequest>(br#"{"reason":"reviewed","dry_run":true}"#)
                 .unwrap()
                 .dry_run
+        );
+        // The diff the caller read, when it names one (#1187): a released
+        // client names none, and the field is never sent as `null`.
+        let named: ApproveRequest =
+            crate::json(br#"{"reason":"reviewed","diff_hash":"b3:00"}"#).unwrap();
+        assert_eq!(named.diff_hash.as_deref(), Some("b3:00"));
+        let unnamed: ApproveRequest = crate::json(br#"{"reason":"reviewed"}"#).unwrap();
+        assert_eq!(unnamed.diff_hash, None);
+        assert_eq!(
+            serde_json::to_value(&unnamed).unwrap(),
+            serde_json::json!({"reason": "reviewed", "dry_run": false})
         );
         assert_eq!(
             serde_json::to_value(VerifiedApprovalIdentity::Erased).unwrap(),

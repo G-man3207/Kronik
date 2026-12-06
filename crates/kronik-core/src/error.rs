@@ -102,6 +102,9 @@ codes! {
     ActorNotFound = "ACTOR_NOT_FOUND", 404, "M1",
         "No such actor or actor type",
         "Check the kind and key with `kronik actors list`.";
+    ApprovalDiffMismatch = "APPROVAL_DIFF_MISMATCH", 409, "M3",
+        "The proposal's diff changed since the one the approval names",
+        "Read the diff again with `kronik diff show <proposal>`, then approve that one.";
     ApprovalRequired = "APPROVAL_REQUIRED", 403, "M3",
         "The policy requires an approval first",
         "Read the diff, then run `kronik approve <proposal> --reason '...'`.";

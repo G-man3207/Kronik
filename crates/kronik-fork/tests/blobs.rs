@@ -578,7 +578,7 @@ fn a_rollback_by_replay_brings_its_blobs_into_main() {
             p.owner(),
         ))
         .unwrap();
-    p.rt.block_on(props.approve(&rebase.id, audit(), false, None, p.owner()))
+    p.rt.block_on(props.approve(&rebase.id, audit(), false, None, None, p.owner()))
         .unwrap();
     p.rt.block_on(props.promote(&rebase.id, audit(), false, p.owner()))
         .unwrap();

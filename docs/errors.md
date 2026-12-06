@@ -34,6 +34,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | Code | HTTP status | Milestone | Meaning |
 | --- | --- | --- | --- |
 | [`ACTOR_NOT_FOUND`](#actor_not_found) | 404 | M1 | No such actor or actor type |
+| [`APPROVAL_DIFF_MISMATCH`](#approval_diff_mismatch) | 409 | M3 | The proposal's diff changed since the one the approval names |
 | [`APPROVAL_REQUIRED`](#approval_required) | 403 | M3 | The policy requires an approval first |
 | [`AUDIT_RANGE_GONE`](#audit_range_gone) | 410 | M28 | The requested log range is before the first retained record |
 | [`BAD_REQUEST`](#bad_request) | 400 | M1 | The request is malformed |
@@ -135,6 +136,27 @@ To fix it, list the actors that exist, or deploy the kind first:
     kronik deploy ./dist/billing.wasm --reason "first deploy"
 
 See also: [`actor`](concepts/glossary.md#actor), [`kind`](concepts/glossary.md#kind).
+
+## APPROVAL_DIFF_MISMATCH
+
+HTTP status 409, milestone M3. The proposal's diff changed since the one the approval names.
+
+Default hint: Read the diff again with `kronik diff show <proposal>`, then approve that one.
+
+An approval applies only to the diff it was given for, so `POST /v1/proposals/{id}/approve` can name the diff its caller read, by `diff_hash`. The proposal's current diff is another one, so nothing was recorded: no `Approval` is in the log and the proposal's status did not change. A dry run answers the same, since the real request would be refused the same way.
+
+Typical causes:
+
+- A reviewer read the diff, then they, a colleague or CI ran a real promote. Catch-up moved the verified point, the promote built a new diff and saved it before it answered `APPROVAL_REQUIRED`.
+- Two people looked at the same proposal: one read it again after that promote, the other approved from the page or the output they had read before it.
+- A script approved with the `diff_hash` of an earlier `kronik proposals show`.
+
+To fix it, read the current diff again, then approve it:
+
+    kronik diff show p-7h3k
+    kronik approve p-7h3k --reason "reviewed the VAT change"
+
+See also: [`proposal`](concepts/glossary.md#proposal), [`behavior-diff`](concepts/glossary.md#behavior-diff), [`APPROVAL_REQUIRED`](#approval_required).
 
 ## APPROVAL_REQUIRED
 
