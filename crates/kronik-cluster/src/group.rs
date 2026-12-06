@@ -55,6 +55,7 @@ pub struct GroupStatus {
     pub last: Index,
     pub persisted: Index,
     pub membership: Membership,
+    pub membership_committed: bool,
     pub peers: Vec<PeerStatus>,
     /// A leader whose first entry of its term committed.
     pub ready: bool,
@@ -1177,6 +1178,12 @@ impl Driver {
             last: self.raft.last_index(),
             persisted: self.raft.persisted(),
             membership: self.raft.membership(),
+            membership_committed: self
+                .raft
+                .persistent()
+                .configs
+                .last()
+                .is_some_and(|(at, _)| *at <= self.raft.commit()),
             peers: self.raft.peers(),
             ready: self.raft.leader_ready(),
             writer: self.writer.is_some(),

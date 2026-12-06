@@ -62,6 +62,10 @@ until the v1.0 compatibility promise takes effect.
   it, and the active segment only when its length has changed. The read,
   the record scan and compression run on the blocking pool. A segment that
   is gone by the time it would be read is skipped, and the round continues.
+- **`kronik cluster leave` can confirm removal after the heartbeats stop
+  (#1190).** A member removed from shard 0 could time out even after every
+  shard had removed it. Its daemon now asks the remaining members which
+  shards they lead and waits for each shard's leader to confirm removal.
 - **`kronik cluster leave` fails at once when the member's daemon has not
   answered (#1183).** The command retried every transport error for three
   minutes in silence, including a daemon that was never there, and then

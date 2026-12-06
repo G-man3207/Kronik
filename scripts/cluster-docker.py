@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Three members of a cluster in containers on this machine, and the checks of
-the eight cluster scripts against them (#1108).
+the cluster acceptance scripts against them.
 
 Usage: sudo python3 scripts/cluster-docker.py --bin KRONIK --out DIR [--only NAME...]
 
@@ -17,7 +17,7 @@ port and for the privileged containers.
 Each script gets a cluster of its own, so that what one leaves behind (a
 member stopped, traffic, open state) decides no other's result. It is formed
 as the operations guide's "A cluster" says, with 16 shards, the test guests
-counter, media and room deployed, and the settings that the scripts' usage
+its check needs deployed, and the settings that the scripts' usage
 lines ask for, and removed after the script. The script starts once every
 shard has the leader the cluster moves it to on its own, so that no
 leadership moves in the middle of it. cluster-connections.py runs
@@ -57,7 +57,7 @@ CMD ["/sbin/init"]
 # The scripts, in the order they run.
 CHECKS = ["cluster-partition.py", "cluster-slow-call.py", "cluster-failover.py",
           "cluster-lists.py", "cluster-secrets.py", "cluster-connections.py",
-          "cluster-retention.py", "cluster-privacy.py"]
+          "cluster-retention.py", "cluster-privacy.py", "cluster-leave.py"]
 
 
 def run(cmd, stdin=None, check=True, timeout=300):
@@ -192,16 +192,18 @@ def form(binary, proxy):
     settle()
 
 
-def deploy(serve_host):
+def deploy(serve_host, guests):
     """The guests and the grants and limits the scripts need, through the
     leader of shard 0."""
     lead = leader()
-    for guest in ["counter", "media", "room"]:
+    for guest in guests:
         run(["docker", "cp", str(ROOT / f"tests/guests/{guest}.wasm"), f"{lead}:/root/"])
         on(lead, f"kronik deploy /root/{guest}.wasm {REASON}")
-    on(lead, f"kronik limits set counter --effect-timeout 60s {REASON}")
-    on(lead, f"kronik grant counter http:{serve_host} {REASON}")
-    on(lead, f"kronik grant room connection:send-now {REASON}")
+    if "counter" in guests:
+        on(lead, f"kronik limits set counter --effect-timeout 60s {REASON}")
+        on(lead, f"kronik grant counter http:{serve_host} {REASON}")
+    if "room" in guests:
+        on(lead, f"kronik grant room connection:send-now {REASON}")
 
 
 def remove(image=False):
@@ -234,7 +236,7 @@ def check(name, binary, d, timeout):
         proxy = run(["docker", "network", "inspect", "-f",
                      "{{range .IPAM.Config}}{{.Gateway}}{{end}}", NETWORK]).strip()
         form(binary, proxy)
-        deploy(proxy)
+        deploy(proxy, ["notes"] if name == "cluster-leave.py" else ["counter", "media", "room"])
         # Its arguments besides --hosts.
         args = {"cluster-partition.py": ["--out", str(d / "partition-attempts.jsonl")],
                 "cluster-slow-call.py": ["--serve-host", proxy]}.get(name, [])
