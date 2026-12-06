@@ -95,6 +95,13 @@ compacted away, which only a planted bug makes, gets into an exchange of
 appends and refusals that no heartbeat paces. The simulation fails at 1,000
 packets in flight instead of running on; correct replicas reach about 300.
 
+The changing-membership simulation (#1190) starts with three voters and an
+empty fourth replica. Across 162 seeds it adds a learner, promotes it and
+removes a voter while the same faults and safety checks run. After healing,
+only members of the surviving configuration must converge. Counting learner
+acknowledgements toward a commit breaks the committed-entry check at seed
+89; that seed also runs against the correct core.
+
 ## Amendment 2026-12-05: a follower saves its state when an append changes it
 
 The context asks that a commit "cost one fsync per replica, not two". A

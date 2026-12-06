@@ -1268,7 +1268,10 @@ runs; it returns once every shard has removed the member, and then you stop
 the daemon. If that daemon has not answered once, the command fails within
 a few seconds with `UNAVAILABLE` and names the address, instead of waiting
 the three minutes. After a first answer it waits through the restart that
-handing over shard 0 causes, and prints what it is waiting for. API tokens made or revoked through the leader of shard 0, and
+handing over shard 0 causes, and prints what it is waiting for. Once the
+member no longer hears shard 0's heartbeats, it can still ask the surviving
+members for confirmation. Keep its cluster port connected until `leave`
+returns. API tokens made or revoked through the leader of shard 0, and
 the blobs the log refers to, are on a majority of members before the request
 that made them is answered, so they outlast a failover: a token keeps
 working, and a revoked token stays refused, through any member that becomes
@@ -1428,11 +1431,11 @@ What a cluster does not do yet (the features refused above) is listed in the
 design's §9.
 
 The scripts `scripts/cluster-*.py` check a running cluster: partitions, a
-slow call, failover, the lists, secrets, connections, retention and privacy.
-Each takes the members as `--hosts`, SSH targets, or `docker:CONTAINER` for a
-member in a container on the machine that runs it. The `cluster` job of the
-`nightly` workflow runs each of the eight against a cluster of its own, three
-members in containers on one runner (`scripts/cluster-docker.py`); each run
+slow call, failover, the lists, secrets, connections, retention, privacy and
+a member leaving under load. Each takes the members as `--hosts`, SSH targets,
+or `docker:CONTAINER` for a member in a container on the machine that runs it.
+The `cluster` job of the `nightly` workflow gives each a cluster of its own:
+three members in containers on one runner (`scripts/cluster-docker.py`). Each run
 keeps their output and every member's configuration, cluster status and
 journal as its `cluster` artifact, for 30 days (`docs/perf.md`, "Nightly
 checks"). That covers the checks, not real hosts: the members share one

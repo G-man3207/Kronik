@@ -49,9 +49,7 @@ const MAX_FORWARD_BYTES: usize = 64 << 20;
 /// What a request forwarded to another shard's gateway may take beyond that
 /// gateway's timeout: the trip and the answer's way back.
 const FORWARD_SLACK: Duration = Duration::from_secs(5);
-/// How many times `leave` asks the member's daemon, one second apart: three
-/// minutes. A daemon that has not answered once fails on the first attempt.
-const LEAVE_ATTEMPTS: u32 = 180;
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
@@ -1004,12 +1002,13 @@ async fn leave(args: ConfigArg) -> anyhow::Result<()> {
     let tls = transport::client_config(&identity(&dir)?)?;
     let local = loopback(&member.listen);
     let mut wait = LeaveWait::default();
-    for _ in 0..LEAVE_ATTEMPTS {
-        let turn = leave_turn(
-            &mut wait,
-            &local,
-            transport::call(&local, tls.clone(), "/leave", Bytes::new()).await,
-        );
+    let deadline = tokio::time::Instant::now() + LEAVE_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        let ask = transport::call(&local, tls.clone(), "/leave", Bytes::new());
+        let Ok(answer) = tokio::time::timeout_at(deadline, ask).await else {
+            break;
+        };
+        let turn = leave_turn(&mut wait, &local, answer);
         match turn {
             LeaveTurn::Left => {
                 println!(
@@ -1026,7 +1025,10 @@ async fn leave(args: ConfigArg) -> anyhow::Result<()> {
             }
             LeaveTurn::Stop(err) => return Err(err),
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(1)),
+        )
+        .await;
     }
     Err(coded(leave_gave_up(member.node)))
 }
@@ -2430,6 +2432,7 @@ impl Handler for MemberHandler {
                 ("/pace", Some(_)) => pace(&pacer, || led_term(&member), body).await,
                 ("/leave", Some(from)) if from == me => leaving(&member, me, &links).await,
                 ("/remove", Some(from)) => remove(&member, from).await,
+                ("/leave-status", Some(from)) => Ok(leave_status(&member, from)),
                 _ => Ok((404, Bytes::new())),
             };
             result.unwrap_or_else(|e| (500, Bytes::from(format!("{e:#}"))))
@@ -2696,31 +2699,24 @@ async fn pace(
 }
 
 /// `/leave` from this member's own CLI: marks it removed through the leader
-/// of shard 0, then answers 200 once no shard has it any more (in the
-/// leader of shard 0's view), 202 with the progress before that.
+/// of shard 0, then answers 200 once each shard's leader confirms the removal.
 async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(u16, Bytes)> {
     let leader = member.leader();
-    if !member.is_removed() {
-        match &leader {
-            Some(l) if l.node == me => member.remove(me).await.map_err(|e| anyhow!(e))?,
-            Some(l) => {
-                let (code, why) =
-                    transport::call(&l.address, links.client_config(), "/remove", Bytes::new())
-                        .await?;
-                if code != 200 {
-                    return Ok((
-                        202,
-                        Bytes::from(format!(
-                            "the leader of shard 0 did not remove this member yet ({code}: {})",
-                            String::from_utf8_lossy(&why)
-                        )),
-                    ));
-                }
-            }
-            None => {
+    if !member.is_removed()
+        && let Some(l) = &leader
+    {
+        if l.node == me {
+            member.remove(me).await.map_err(|e| anyhow!(e))?;
+        } else {
+            let (code, why) =
+                transport::call(&l.address, links.client_config(), "/remove", Bytes::new()).await?;
+            if code != 200 {
                 return Ok((
                     202,
-                    Bytes::from_static(b"shard 0 has no leader now; waiting"),
+                    Bytes::from(format!(
+                        "the leader of shard 0 did not remove this member yet ({code}: {})",
+                        String::from_utf8_lossy(&why)
+                    )),
                 ));
             }
         }
@@ -2729,50 +2725,79 @@ async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(
             Bytes::from_static(b"removed; handing over this member's shards"),
         ));
     }
-    let status = match &leader {
-        Some(l) if l.node == me => {
-            return Ok((202, Bytes::from_static(b"handing over shard 0")));
-        }
-        Some(l) => {
-            let (code, body) =
-                transport::call(&l.address, links.client_config(), "/status", Bytes::new()).await?;
-            if code != 200 {
-                return Ok((
-                    202,
-                    Bytes::from_static(b"waiting for the leader of shard 0"),
-                ));
-            }
-            serde_json::from_slice::<serde_json::Value>(&body)?
-        }
-        None => {
-            return Ok((
-                202,
-                Bytes::from_static(b"shard 0 has no leader now; waiting"),
-            ));
-        }
-    };
-    let has_me = |list: &serde_json::Value| {
-        list.as_array()
-            .is_some_and(|l| l.iter().any(|v| v.as_u64() == Some(me)))
-    };
-    let left: Vec<u64> = status["shards"]
-        .as_array()
-        .map(|shards| {
-            shards
-                .iter()
-                .filter(|s| has_me(&s["local"]["voters"]) || has_me(&s["local"]["learners"]))
-                .filter_map(|s| s["shard_id"].as_u64())
-                .collect()
-        })
-        .unwrap_or_default();
-    if left.is_empty() {
-        Ok((200, Bytes::new()))
-    } else {
-        Ok((
-            202,
-            Bytes::from(format!("still in {} shard(s)", left.len())),
-        ))
+    if leader.is_some_and(|l| l.node == me) {
+        return Ok((202, Bytes::from_static(b"handing over shard 0")));
     }
+    let shards = member.shards();
+    let mut replies = tokio::task::JoinSet::new();
+    for peer in member
+        .members()
+        .into_values()
+        .filter(|m| m.node != me && !m.removed)
+    {
+        let tls = links.client_config();
+        replies.spawn(async move {
+            let (200, body) = transport::call(&peer.address, tls, "/leave-status", Bytes::new())
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            serde_json::from_slice::<Vec<u32>>(&body).ok()
+        });
+    }
+    let mut pending = (0..shards).collect::<BTreeSet<_>>();
+    let collect = async {
+        while let Some(reply) = replies.join_next().await {
+            if let Ok(Some(confirmed)) = reply {
+                for shard in confirmed {
+                    pending.remove(&shard);
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(REQUEST_TIMEOUT / 2, collect).await;
+    Ok(if pending.is_empty() {
+        (200, Bytes::new())
+    } else {
+        (
+            202,
+            Bytes::from(format!(
+                "waiting for confirmed removal on {} shard(s)",
+                pending.len()
+            )),
+        )
+    })
+}
+
+fn confirmed_out(status: &GroupStatus, from: NodeId) -> bool {
+    status.ready
+        && status.role == Some(Role::Leader)
+        && status.fatal.is_none()
+        && status.membership_committed
+        && !status.membership.voters.is_empty()
+        && !status.membership.voters.contains(&from)
+        && !status.membership.learners.contains(&from)
+}
+
+fn leave_status(member: &Member, from: NodeId) -> (u16, Bytes) {
+    if !member.members().get(&from).is_some_and(|m| m.removed) {
+        return (
+            202,
+            Bytes::from_static(b"waiting for the removal on shard 0"),
+        );
+    }
+    let confirmed: Vec<_> = (0..member.shards())
+        .filter(|&s| {
+            member
+                .group(s)
+                .is_some_and(|g| confirmed_out(&g.status(), from))
+        })
+        .collect();
+    (200, Bytes::from(serde_json::json!(confirmed).to_string()))
 }
 
 /// `/remove` on the leader of shard 0: the calling member leaves.
@@ -4779,6 +4804,25 @@ mod tests {
         // Refused before any file is read, with the usage exit code.
         let code = run(ClusterCommand::Leave(config()), true);
         assert_eq!(code, std::process::ExitCode::from(2));
+    }
+
+    #[test]
+    fn leave_needs_a_committed_nonempty_membership_without_the_member() {
+        let mut status = GroupStatus::default();
+        assert!(!confirmed_out(&status, 2));
+        status.membership.voters.insert(1);
+        assert!(!confirmed_out(&status, 2));
+        status.membership_committed = true;
+        assert!(!confirmed_out(&status, 2));
+        status.role = Some(Role::Leader);
+        assert!(!confirmed_out(&status, 2));
+        status.ready = true;
+        assert!(confirmed_out(&status, 2));
+        status.membership.learners.insert(2);
+        assert!(!confirmed_out(&status, 2));
+        status.membership.learners.clear();
+        status.membership.voters.insert(2);
+        assert!(!confirmed_out(&status, 2));
     }
 
     /// #1183: until the daemon has answered, a transport error fails the

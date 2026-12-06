@@ -302,6 +302,7 @@ enum Planted {
     VotesForAnyLog,
     /// A voter does not record its vote: it votes again in the same term.
     ForgetsItsVote,
+    CountsLearnerAcks,
 }
 
 impl Raft {
@@ -774,6 +775,12 @@ impl Raft {
                 }
             })
             .collect();
+        #[cfg(test)]
+        if self.planted == Some(Planted::CountsLearnerAcks) {
+            for id in self.membership().learners {
+                matched.extend(self.progress.get(&id).map(|p| p.matched));
+            }
+        }
         if matched.is_empty() {
             return;
         }
