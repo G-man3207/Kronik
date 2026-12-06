@@ -5,15 +5,16 @@
 - **Updated:** 2026-10-30 (security patch and upgrade contract), 2026-11-25
   (engine version literal), 2026-11-27 (security patch to 50.0.3), 2026-11-30
   (the import allowlist since M22 and M24), 2026-12-04 (the upgrade check
-  from 50.0.1 to 50.0.3 on a real binary's data)
+  from 50.0.1 to 50.0.3 on a real binary's data), 2026-12-06 (security patch
+  to 50.0.4 and upgrade check on v0.6.5 data)
 
 ## Current decision
 
 - The five Wasmtime packages (`wasmtime`, `wasmtime-environ`,
   `wasmtime-wasi`, `wasmtime-wasi-io` and `wasmtime-wasi-http`) are pinned at
-  exactly `=50.0.3`, `wasmtime-environ` transitively through `wasmtime`, and
+  exactly `=50.0.4`, `wasmtime-environ` transitively through `wasmtime`, and
   share the exact linked version, checked against the lockfile (§1; §3;
-  amendment 2026-11-25; amendment 2026-11-27).
+  amendments 2026-11-25 and 2026-12-06).
 - The `threads`, `component-model-async` and `gc` features are not compiled
   in, and the engine configuration sets `cranelift_nan_canonicalization`,
   `wasm_relaxed_simd`, `relaxed_simd_deterministic` and `consume_fuel` to
@@ -21,9 +22,9 @@
   `false` (§1; §2).
 - The engine version has the format
   `kronik-<kronik semver>+wasmtime-<wasmtime semver>`, and `WASMTIME_VERSION`
-  and the Wasmtime part of `ENGINE_VERSION` are the literal `"50.0.3"`,
+  and the Wasmtime part of `ENGINE_VERSION` are the literal `"50.0.4"`,
   guarded by tests rather than read from `wasmtime_environ::VERSION` (§3;
-  amendment 2026-11-25; amendment 2026-11-27).
+  amendments 2026-11-25 and 2026-12-06).
 - Any change to the engine configuration ships as a new Kronik version and
   therefore as a new engine version; a Wasmtime patch follows the same
   contract, because patch versions are not replay-compatible by assumption,
@@ -95,8 +96,8 @@ Wasmtime 50.0.0 (the latest stable release on crates.io on 2026-10-24).
 ### 1. Wasmtime version and features
 
 `wasmtime`, `wasmtime-environ`, `wasmtime-wasi`, `wasmtime-wasi-io` and
-`wasmtime-wasi-http` are all pinned at exactly `=50.0.1` (`=50.0.3` since
-the amendment of 2026-11-27). `wasmtime` uses `default-features = false` with
+`wasmtime-wasi-http` are pinned together (now `=50.0.4`; see the amendment
+of 2026-12-06). `wasmtime` uses `default-features = false` with
 these features: `runtime`, `cranelift`, `component-model`, `async`,
 `pooling-allocator`, `parallel-compilation` and `std` (`addr2line` and
 `demangle` are only for diagnostics). The `threads`, `component-model-async`
@@ -540,3 +541,20 @@ build, so the 50.0.1 data of v0.4.0, v0.4.1 and v0.5.0 stays checked against
 the current engine. Each release also runs a drill like the one above from
 the previous release's data, and `CONTRIBUTING.md` lists it next to the
 hosted `ci` run.
+
+## Amendment (2026-12-06): security patch to Wasmtime 50.0.4
+
+Wasmtime, its WASI crates and Cranelift move together to the first patched
+50.x release for the 18 advisories in [#1169](https://github.com/G-man3207/Kronik/issues/1169).
+The Unreleased entry in `CHANGELOG.md` distinguishes the affected
+configurations. The engine features, determinism settings and comparison
+rules stay as in §1–3. No advisory is ignored and old records and compiled
+artifacts keep their original engine identities.
+
+The `0.7.0-dev` binary reported `kronik-0.7.0-dev+wasmtime-50.0.4`.
+On a copy of the frozen `tests/compatibility/v0.6.5` data, written by the
+published `kronik-0.6.5+wasmtime-50.0.3`, `kronik upgrade check --window 6h
+--workers 2` passed for that exact pair: fork LSN 12, checked through LSN 66,
+33 root inputs, 37 turns, none unverifiable. This checks released data
+against the development binary; a release candidate still needs its own
+upgrade drill under the release procedure.

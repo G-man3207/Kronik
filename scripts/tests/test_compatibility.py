@@ -296,7 +296,7 @@ class ComponentsStartTest(unittest.TestCase):
 class OriginalRootIdentityTest(unittest.TestCase):
     def summary(self, roots=9):
         return {"changed": False, "divergent_turns": 0, "root_inputs": roots,
-                "replayed": roots, "approximate": 0, "synthetic": 0}
+                "replayed": roots, "approximate": 0, "synthetic": 0, "unverifiable": 0}
 
     def test_all_original_roots_are_required_not_just_one_successful_root(self):
         VERIFY["corpus"].check_identity_summary(self.summary(), 9)
@@ -304,7 +304,8 @@ class OriginalRootIdentityTest(unittest.TestCase):
             VERIFY["corpus"].check_identity_summary(self.summary(8), 9)
 
     def test_recorded_effect_identity_cannot_be_approximate_or_synthetic(self):
-        for field, value in (("changed", True), ("divergent_turns", 1), ("approximate", 1), ("synthetic", 1), ("replayed", 8)):
+        for field, value in (("changed", True), ("divergent_turns", 1), ("approximate", 1),
+                             ("synthetic", 1), ("unverifiable", 1), ("replayed", 8)):
             with self.subTest(field=field), self.assertRaises(VERIFY["Violation"]):
                 VERIFY["corpus"].check_identity_summary({**self.summary(), field: value}, 9)
 

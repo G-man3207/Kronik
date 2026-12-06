@@ -52,6 +52,18 @@ class CompareIntegrityHashesTest(unittest.TestCase):
         self.assertIsNone(COMPARE(self.MANIFEST, integrity("state-1", "log-1"), "b" * 40))
 
 
+class UpgradeEngineTest(unittest.TestCase):
+    def test_a_passing_report_must_cover_the_exact_wasmtime_patch_pair(self):
+        old = "kronik-1.0.0+wasmtime-50.0.3"
+        new = "kronik-1.0.0+wasmtime-50.0.4"
+        report = {"passed": True, "from_engine": old, "to_engine": new, "root_inputs": 3, "unverifiable": 0}
+        check = CORPUS["check_upgrade_report"]
+        check(report, 3, old, new)
+        for wrong in ({"from_engine": new}, {"to_engine": old}, {"unverifiable": 1}, {"root_inputs": 2}, {"passed": False}):
+            with self.subTest(wrong=wrong), self.assertRaises(REASON):
+                check({**report, **wrong}, 3, old, new)
+
+
 class ReleaseIdentityTest(unittest.TestCase):
     def test_each_actual_release_reports_its_own_version_line(self):
         self.assertEqual("kronik 0.1.0-dev", EXPECTED_VERSION("v0.1.0"))

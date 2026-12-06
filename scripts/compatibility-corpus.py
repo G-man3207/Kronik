@@ -838,13 +838,23 @@ def compare_integrity_hashes(manifest, after, candidate_revision):
             "candidate": after["state_hash"]}
 
 
+def check_upgrade_report(report, expected_roots, producer, candidate):
+    if (report.get("passed") is not True or type(report.get("root_inputs")) is not int
+            or report["root_inputs"] != expected_roots or type(report.get("unverifiable")) is not int
+            or report["unverifiable"] != 0):
+        raise Violation(f"candidate upgrade check did not verify every producer root: {report}")
+    if report.get("from_engine") != producer or report.get("to_engine") != candidate:
+        raise Violation(f"upgrade report names {report.get('from_engine')} -> {report.get('to_engine')}, "
+                        f"expected {producer} -> {candidate}")
+
+
 def check_identity_summary(summary, expected_roots):
     if (type(expected_roots) is not int or expected_roots <= 0
             or any(type(summary.get(field)) is not int for field in
-                   ("root_inputs", "replayed", "divergent_turns", "approximate", "synthetic"))
+                   ("root_inputs", "replayed", "divergent_turns", "approximate", "synthetic", "unverifiable"))
             or summary.get("changed") is not False or summary.get("divergent_turns") != 0
             or summary.get("root_inputs") != expected_roots or summary.get("replayed") != expected_roots
-            or summary.get("approximate") != 0 or summary.get("synthetic") != 0):
+            or summary.get("approximate") != 0 or summary.get("synthetic") != 0 or summary.get("unverifiable") != 0):
         raise Violation(f"candidate did not identity-replay every original root: {summary}")
 
 
@@ -878,9 +888,9 @@ def verify(args):
     try:
         report = run_json([str(binary), "--json", "upgrade", "check", "--data-dir", str(data),
                            "--config", env["KRONIK_CONFIG"], "--workers", "2"], work, "upgrade", timeout=120, env=process_env)
-        if report.get("passed") is not True or type(report.get("root_inputs")) is not int or report.get("root_inputs") != args.expected_roots:
-            raise Violation("candidate upgrade check did not prove actual producer roots")
         daemon.start(env)
+        health = checked_api(daemon, "GET", "/v1/health")
+        check_upgrade_report(report, args.expected_roots, manifest["engine"], health["engine"])
         after = checked_api(daemon, "GET", f"/v1/integrity?through={manifest['integrity']['applied_lsn']}")
         if after.get("through_lsn") != manifest["integrity"]["applied_lsn"]:
             raise Violation("candidate did not confirm the requested historical integrity bound; use a candidate supporting through_lsn")

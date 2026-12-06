@@ -8,7 +8,7 @@
 
 ## Current decision
 
-- `kronik-runtime` uses `wasmtime-wasi-http = { version = "=50.0.3",
+- `kronik-runtime` uses `wasmtime-wasi-http = { version = "=50.0.4",
   default-features = false, features = ["p2"] }`, never
   `default-send-request`, `p3` or `component-model-async`, and keeps no
   network code (§1; amendment 2026-11-07).
@@ -170,9 +170,9 @@ componentize-js 0.23 has no WASI 0.3 target [INFERENCE from its feature list].
 
 ### 1. Dependency
 
-Use `wasmtime-wasi-http = { version = "=50.0.3", default-features = false,
-features = ["p2"] }` in `kronik-runtime` (security patches, 2026-10-30 and
-2026-11-27;
+Use `wasmtime-wasi-http = { version = "=50.0.4", default-features = false,
+features = ["p2"] }` in `kronik-runtime` (security patches, 2026-10-30,
+2026-11-27 and 2026-12-06;
 [ADR 0001](0001-wasmtime-determinism.md#3-engine-version)). The findings
 above describe the original 50.0.0 spike. Never `default-send-request`, `p3`
 or `component-model-async`. `kronik-runtime` keeps no network code.
