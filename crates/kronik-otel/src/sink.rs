@@ -995,17 +995,6 @@ mod tests {
             .unwrap()
             .unwrap();
         }
-        node.secret_set(
-            "needle",
-            b"increment".to_vec(),
-            &audit,
-            false,
-            original.clone(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let (snapshot, _) = node.native_secret_snapshot_with_publication().unwrap();
         let reader = node.capture_system_export_reader().await.unwrap();
         let mut turns = reader
             .local_export_page(after, 64, follow::BATCH_BYTES)
@@ -1042,43 +1031,59 @@ mod tests {
             },
             gap_coverage: None,
         };
-        for batch in [&turns[..1], turns.as_slice()] {
-            let before = output_compiles_on_thread();
-            let spans = trace_sink
-                .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
-                .await
-                .unwrap()
-                .unwrap();
-            let trace_compiles = output_compiles_on_thread() - before;
-            let before = output_compiles_on_thread();
-            let lines = audit_sink
-                .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
-                .await
-                .unwrap();
-            assert_eq!(
-                (trace_compiles, output_compiles_on_thread() - before),
-                (1, 1)
-            );
-            let request = ExportTraceServiceRequest::decode(spans).unwrap();
-            let spans = &request.resource_spans[0].scope_spans[0].spans;
-            assert_eq!(spans.len(), batch.len());
-            assert!(
-                spans
-                    .iter()
-                    .all(|s| s.name == "counter message [secret:needle]")
-            );
-            let lines = std::str::from_utf8(&lines.body)
-                .unwrap()
-                .lines()
-                .map(|s| serde_json::from_str::<crate::audit::Line>(s).unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(lines.len(), batch.len());
-            assert!(
-                lines
-                    .iter()
-                    .all(|l| l.reason == kronik_sched::scrub::WITHHELD
-                        && l.details["message"] == "[secret:needle]")
-            );
+        for (value, message, reason) in [
+            ("unused", "increment", "increment"),
+            (
+                "increment",
+                "[secret:needle]",
+                kronik_sched::scrub::WITHHELD,
+            ),
+        ] {
+            node.secret_set(
+                "needle",
+                value.as_bytes().to_vec(),
+                &audit,
+                false,
+                original.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (snapshot, _) = node.native_secret_snapshot_with_publication().unwrap();
+            let name = format!("counter message {message}");
+            for batch in [&turns[..1], turns.as_slice()] {
+                let before = output_compiles_on_thread();
+                let spans = trace_sink
+                    .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let trace_compiles = output_compiles_on_thread() - before;
+                let before = output_compiles_on_thread();
+                let lines = audit_sink
+                    .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (trace_compiles, output_compiles_on_thread() - before),
+                    (1, 1)
+                );
+                let request = ExportTraceServiceRequest::decode(spans).unwrap();
+                let spans = &request.resource_spans[0].scope_spans[0].spans;
+                assert_eq!(spans.len(), batch.len());
+                assert!(spans.iter().all(|s| s.name == name));
+                let lines = std::str::from_utf8(&lines.body)
+                    .unwrap()
+                    .lines()
+                    .map(|s| serde_json::from_str::<crate::audit::Line>(s).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(lines.len(), batch.len());
+                assert!(
+                    lines
+                        .iter()
+                        .all(|l| l.reason == reason && l.details["message"] == message)
+                );
+            }
         }
     }
 
