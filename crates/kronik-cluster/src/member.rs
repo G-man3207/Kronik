@@ -24,6 +24,14 @@ use crate::wire::{self, GroupId, WireMessage};
 /// The metadata group, and the shard of a single node's actors.
 pub const SHARD_0: GroupId = 0;
 
+/// The LSN through which `<data>/cluster/members` covers shard 0's log,
+/// kept apart from the book so a commit that does not change the book does
+/// not rewrite it (#1175).
+const COVERAGE_FILE: &str = "members-lsn";
+const COVERAGE_MAGIC: [u8; 4] = *b"KMLS";
+const COVERAGE_VERSION: u32 = 1;
+const COVERAGE_LEN: usize = 20;
+
 /// How a member reaches the others.
 pub trait Network: Send + Sync + 'static {
     fn send(&self, to: NodeId, msg: WireMessage);
@@ -89,6 +97,27 @@ struct Book {
     /// The book covers shard 0's log through here at least: a book taken
     /// from a leader with a snapshot.
     floor: Lsn,
+    /// Set by tests that pause a copy of the book. A lookup must not be
+    /// waiting on the book's lock while this runs (#1175).
+    #[cfg(test)]
+    copy_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Clone for Book {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        self.pause_copy();
+        Self {
+            members: self.members.clone(),
+            shards: self.shards,
+            pinned: self.pinned.clone(),
+            barrier: self.barrier.clone(),
+            configs: self.configs.clone(),
+            floor: self.floor,
+            #[cfg(test)]
+            copy_hook: self.copy_hook.clone(),
+        }
+    }
 }
 
 impl Book {
@@ -115,7 +144,16 @@ impl Book {
                 })
                 .collect::<Result<_, String>>()?,
             floor: file.applied,
+            #[cfg(test)]
+            copy_hook: None,
         })
+    }
+
+    #[cfg(test)]
+    fn pause_copy(&self) {
+        if let Some(hook) = &self.copy_hook {
+            hook();
+        }
     }
 
     fn raise_barrier(&mut self, barrier: pb::ClusterBarrier) {
@@ -138,6 +176,8 @@ impl Book {
 
     /// The book as a file that covers shard 0's log through `applied`.
     fn to_file(&self, applied: Lsn) -> BookFile {
+        #[cfg(test)]
+        self.pause_copy();
         BookFile {
             applied: applied.max(self.floor),
             members: self.members.values().cloned().collect(),
@@ -161,6 +201,65 @@ impl Book {
                 })
                 .collect(),
         }
+    }
+
+    /// Folds `record` into the book. `false` when it changes nothing: the
+    /// coverage watermark still advances, and the book file stays (#1175).
+    fn take(&mut self, lsn: Lsn, record: &Record) -> bool {
+        if lsn <= self.floor {
+            return false;
+        }
+        if config_epoch(record).is_some() {
+            self.configs.insert(lsn, record.clone());
+            return true;
+        }
+        let Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(change),
+        }) = record
+        else {
+            return false;
+        };
+        match change {
+            pb::cluster_meta::Change::Member(m) => {
+                self.members.insert(m.node, m.clone());
+            }
+            pb::cluster_meta::Change::Shards(s) => self.shards = s.count,
+            pb::cluster_meta::Change::Pinned(p) => {
+                self.pinned.extend(p.actors.iter().map(|a| ActorRef {
+                    kind: a.kind.clone(),
+                    key: a.key.clone(),
+                }));
+            }
+            pb::cluster_meta::Change::Barrier(b) => self.raise_barrier(b.clone()),
+            // The token store and the keystore are copied before the entry
+            // is written. The book keeps nothing of either.
+            pb::cluster_meta::Change::Tokens(_) | pb::cluster_meta::Change::Keys(_) => {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Whether `record` can change the book. Anything else only moves the LSN
+/// the saved book covers.
+/// Whether `Book::take` folds `record` in. The same match, so a new
+/// `ClusterMeta` change fails to compile in both places.
+fn record_writes_book(record: &Record) -> bool {
+    if config_epoch(record).is_some() {
+        return true;
+    }
+    match record {
+        Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(change),
+        }) => match change {
+            pb::cluster_meta::Change::Member(_)
+            | pb::cluster_meta::Change::Shards(_)
+            | pb::cluster_meta::Change::Pinned(_)
+            | pb::cluster_meta::Change::Barrier(_) => true,
+            pb::cluster_meta::Change::Tokens(_) | pb::cluster_meta::Change::Keys(_) => false,
+        },
+        _ => false,
     }
 }
 
@@ -191,7 +290,15 @@ pub struct Member {
     env: Env,
     dir: PathBuf,
     net: Arc<dyn Network>,
-    book: Mutex<Book>,
+    /// Readers clone this `Arc` and drop the lock. The book is never cloned
+    /// or encoded while the lock is held, so shard lookup does not wait for
+    /// a save (#1175).
+    book: Mutex<Arc<Book>>,
+    /// Bumped when the in-memory book changes. [`Self::saved_gen`] catches
+    /// up only after that book is written to `members`, so a failed save
+    /// cannot advance the coverage watermark past the change (#1175).
+    content_gen: AtomicU64,
+    saved_gen: AtomicU64,
     /// The LSN through which the book has read shard 0's log: its task reads
     /// the records after they have committed.
     read: AtomicU64,
@@ -219,6 +326,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The book as of this instant. The lock is not held after it returns.
+fn current_book(book: &Mutex<Arc<Book>>) -> Arc<Book> {
+    Arc::clone(&lock(book))
+}
+
 /// The state file of shard `s`'s group in `<data>/cluster`.
 pub fn state_file(dir: &std::path::Path, s: GroupId) -> PathBuf {
     dir.join(format!("shard-{s}.state"))
@@ -232,6 +344,7 @@ impl Member {
         net: Arc<dyn Network>,
     ) -> Result<Arc<Member>, String> {
         let file = load_book(env, &cfg.dir.join("members")).await?;
+        let covered = covered_through(env, &cfg.dir, file.applied).await?;
         for m in file
             .members
             .iter()
@@ -250,14 +363,14 @@ impl Member {
                 shards,
                 s,
                 (cfg.shard)(s),
-                (s == SHARD_0).then_some(file.applied),
+                (s == SHARD_0).then_some(covered),
                 outbox.clone(),
             )
             .await?;
             groups.push(Mutex::new(group));
         }
-        let saved = file.applied;
         let mut book = Book::from_file(file)?;
+        book.floor = covered;
         if book.shards == 0 {
             book.shards = shards;
         }
@@ -269,9 +382,11 @@ impl Member {
             env: env.clone(),
             dir: cfg.dir,
             net,
-            book: Mutex::new(book),
-            read: AtomicU64::new(saved),
-            saved: tokio::sync::Mutex::new(saved),
+            book: Mutex::new(Arc::new(book)),
+            content_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
+            read: AtomicU64::new(covered),
+            saved: tokio::sync::Mutex::new(covered),
             changes: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
             asked: tokio::sync::Notify::new(),
@@ -370,7 +485,7 @@ impl Member {
     }
 
     pub fn members(&self) -> BTreeMap<NodeId, pb::ClusterMember> {
-        lock(&self.book).members.clone()
+        current_book(&self.book).members.clone()
     }
 
     /// The member that leads shard 0, if this member knows one.
@@ -383,7 +498,7 @@ impl Member {
     /// leader cut off from this member (#1077).
     pub fn leader_of(&self, shard: GroupId) -> Option<pb::ClusterMember> {
         let leader = self.group(shard)?.status().live_leader?;
-        lock(&self.book).members.get(&leader).cloned()
+        current_book(&self.book).members.get(&leader).cloned()
     }
 
     /// Runs `work`, a request to member `node` as the leader of `shard`,
@@ -407,7 +522,7 @@ impl Member {
 
     /// The shard of `actor`: shard 0 for a pinned actor, else its hash.
     pub fn shard_of(&self, actor: &ActorRef) -> GroupId {
-        let book = lock(&self.book);
+        let book = current_book(&self.book);
         if book.pinned.contains(actor) {
             return SHARD_0;
         }
@@ -416,18 +531,21 @@ impl Member {
 
     /// The last configuration barrier committed on shard 0.
     pub fn barrier(&self) -> Option<pb::ClusterBarrier> {
-        lock(&self.book).barrier.clone()
+        current_book(&self.book).barrier.clone()
     }
 
     /// The epoch of the last barrier: every shard has its configuration.
     pub fn barrier_epoch(&self) -> u64 {
-        lock(&self.book).barrier.as_ref().map_or(0, |b| b.epoch)
+        current_book(&self.book)
+            .barrier
+            .as_ref()
+            .map_or(0, |b| b.epoch)
     }
 
     /// Shard 0's committed configuration records of epochs above `epoch`,
     /// in log order: what a shard at `epoch` copies next.
     pub fn configs_after(&self, epoch: u64) -> Vec<Record> {
-        lock(&self.book)
+        current_book(&self.book)
             .configs
             .values()
             .filter(|r| config_epoch(r).is_some_and(|e| e > epoch))
@@ -437,7 +555,7 @@ impl Member {
 
     /// The highest configuration epoch of shard 0 this member has read.
     pub fn config_epoch(&self) -> u64 {
-        lock(&self.book).epoch()
+        current_book(&self.book).epoch()
     }
 
     /// Waits until this member's log of shard 0 has committed through `lsn`:
@@ -472,7 +590,7 @@ impl Member {
         }
         let members = status.membership.members();
         let node = {
-            let book = lock(&self.book);
+            let book = current_book(&self.book);
             let known = (book.members.values()).find(|m| m.address == address && !m.removed);
             match known {
                 Some(m) => m.node,
@@ -529,7 +647,7 @@ impl Member {
 
     /// Marks `node` removed; the leaders take it out of their shards.
     pub async fn remove(&self, node: NodeId) -> Result<(), String> {
-        let mut member = lock(&self.book)
+        let mut member = current_book(&self.book)
             .members
             .get(&node)
             .cloned()
@@ -556,7 +674,7 @@ impl Member {
 
     /// Whether this member was removed from the cluster (`cluster leave`).
     pub fn is_removed(&self) -> bool {
-        lock(&self.book)
+        current_book(&self.book)
             .members
             .get(&self.id)
             .is_some_and(|m| m.removed)
@@ -594,24 +712,56 @@ impl Member {
                 () = self.asked.notified() => None,
                 () = sleep => None,
             };
-            let mut changed = false;
             if let Some((lsn, r)) = record {
-                changed |= self.apply(lsn, r);
+                self.apply(lsn, r);
             }
             // Everything queued through `delivered` is taken now.
             let delivered = meta.delivered();
             while let Some((lsn, r)) = meta.try_committed() {
-                changed |= self.apply(lsn, r);
+                self.apply(lsn, r);
             }
             // Before the save: a join waits for the book, not for its file.
             self.read.fetch_max(delivered, Ordering::AcqRel);
             self.changed.notify_waiters();
             let mut saved = self.saved.lock().await;
-            if changed || delivered > *saved {
-                let file = lock(&self.book).to_file(delivered);
-                if let Err(e) = self.save_book(&mut saved, file).await {
-                    tracing::warn!(error = %e, "saving the cluster's members");
+            // The book file holds the pinned actors and the configuration.
+            // Shard 0's commit index moves on every turn, and rewriting the
+            // file to name that index cloned it under the lock `shard_of`
+            // takes (#1175). The index lives in `members-lsn` instead. That
+            // watermark is read only beside a book file, so the first time
+            // there is none the book itself is written; later commits of an
+            // unchanged book rewrite the watermark alone. A generation the
+            // file has not caught keeps the watermark back: a failed save
+            // must not claim the change is covered.
+            let generation = self.content_gen.load(Ordering::Acquire);
+            let write_book = if generation != self.saved_gen.load(Ordering::Acquire) {
+                true
+            } else if delivered > *saved {
+                match self.env.fs.exists(self.dir.join("members")).await {
+                    Ok(present) => !present,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "saving how far the members book covers");
+                        continue;
+                    }
                 }
+            } else {
+                false
+            };
+            if write_book {
+                // `generation` is the book this file is built from. A later
+                // change leaves `saved_gen` behind it, and the next pass writes
+                // again.
+                let file = current_book(&self.book).to_file(delivered);
+                match self.save_book(&mut saved, file).await {
+                    Ok(()) => {
+                        self.saved_gen.fetch_max(generation, Ordering::Release);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "saving the cluster's members"),
+                }
+            } else if delivered > *saved
+                && let Err(e) = self.save_coverage(&mut saved, delivered).await
+            {
+                tracing::warn!(error = %e, "saving how far the members book covers");
             }
         }
     }
@@ -621,15 +771,29 @@ impl Member {
         wire::save_file(&self.env, &path, &file.encode_to_vec())
             .await
             .map_err(|e| e.to_string())?;
-        *saved = file.applied;
+        // The watermark follows the book. A crash between the two leaves
+        // the book file's `applied`, which a restart takes when it is ahead.
+        let applied = file.applied.max(*saved);
+        self.save_coverage(saved, applied).await
+    }
+
+    /// Writes the coverage watermark and then records it. Never moves the
+    /// saved LSN backwards: a follower trims shard 0's log to it.
+    async fn save_coverage(&self, saved: &mut Lsn, applied: Lsn) -> Result<(), String> {
+        let applied = applied.max(*saved);
+        let path = self.dir.join(COVERAGE_FILE);
+        wire::save_file(&self.env, &path, &encode_coverage(applied))
+            .await
+            .map_err(|e| e.to_string())?;
+        *saved = applied;
         Ok(())
     }
 
     /// The book as a file, which covers shard 0's log through the LSN the
     /// saved one does: for a member that installs a snapshot of shard 0.
     pub async fn book(&self) -> Vec<u8> {
-        let saved = self.saved.lock().await;
-        lock(&self.book).to_file(*saved).encode_to_vec()
+        let saved = *self.saved.lock().await;
+        current_book(&self.book).to_file(saved).encode_to_vec()
     }
 
     /// [`Group::trim`] of `shard`'s group, as far as the saved book covers
@@ -678,7 +842,16 @@ impl Member {
                 if group.delivered() > file.applied {
                     return Ok(false);
                 }
-                *mine = book;
+                #[cfg(test)]
+                let book = {
+                    let mut book = book;
+                    book.copy_hook = mine.copy_hook.clone();
+                    book
+                };
+                *mine = Arc::new(book);
+                // The file is not this book until `save_book` below, and a
+                // change applied on top of it has to be written too.
+                self.content_gen.fetch_add(1, Ordering::Release);
             }
             self.changed.notify_waiters();
             self.save_book(&mut saved, file).await?;
@@ -690,42 +863,52 @@ impl Member {
     }
 
     fn apply(&self, lsn: Lsn, record: Record) -> bool {
-        let mut book = lock(&self.book);
-        if lsn <= book.floor {
-            return false;
-        }
-        if config_epoch(&record).is_some() {
-            book.configs.insert(lsn, record);
+        // Copy the book outside the lock. A reader (`shard_of`,
+        // `barrier_epoch`) holds the lock only to clone an `Arc`, including
+        // while this copy or a later encode runs (#1175). A snapshot install
+        // can replace the book between the copy and the swap; retry against
+        // the book that is there now rather than copying under the lock.
+        loop {
+            let current = current_book(&self.book);
+            if lsn <= current.floor || !record_writes_book(&record) {
+                return false;
+            }
+            let mut next = Book::clone(&current);
+            if !next.take(lsn, &record) {
+                return false;
+            }
+            {
+                let mut guard = lock(&self.book);
+                if !Arc::ptr_eq(&*guard, &current) {
+                    continue;
+                }
+                *guard = Arc::new(next);
+            }
+            self.content_gen.fetch_add(1, Ordering::Release);
+            self.observe_member(&record);
             return true;
         }
+    }
+
+    /// Pauses inside a copy of the book. Tests use it to show that a shard
+    /// lookup does not wait for that copy (#1175).
+    #[cfg(test)]
+    fn set_copy_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = lock(&self.book);
+        Arc::make_mut(&mut *guard).copy_hook = Some(hook);
+    }
+
+    fn observe_member(&self, record: &Record) {
         let Record::ClusterMeta(pb::ClusterMeta {
-            change: Some(change),
+            change: Some(pb::cluster_meta::Change::Member(m)),
         }) = record
         else {
-            return false;
+            return;
         };
-        match change {
-            pb::cluster_meta::Change::Member(m) => {
-                if m.node != self.id && !m.removed {
-                    self.net.set_address(m.node, m.address.clone());
-                }
-                tracing::info!(member = m.node, address = %m.address, removed = m.removed, "cluster member");
-                book.members.insert(m.node, m);
-            }
-            pb::cluster_meta::Change::Shards(s) => book.shards = s.count,
-            pb::cluster_meta::Change::Pinned(p) => {
-                book.pinned.extend(p.actors.into_iter().map(|a| ActorRef {
-                    kind: a.kind,
-                    key: a.key,
-                }));
-            }
-            pb::cluster_meta::Change::Barrier(b) => book.raise_barrier(b),
-            // The token store is copied before the entry is written (the
-            // member's `before_write`); the book keeps nothing of it.
-            // Nor of the keystore.
-            pb::cluster_meta::Change::Tokens(_) | pb::cluster_meta::Change::Keys(_) => {}
+        if m.node != self.id && !m.removed {
+            self.net.set_address(m.node, m.address.clone());
         }
-        true
+        tracing::info!(member = m.node, address = %m.address, removed = m.removed, "cluster member");
     }
 
     /// The upkeep of the shards this member leads, every second: members the
@@ -735,7 +918,8 @@ impl Member {
         let mut moved_at = Duration::ZERO;
         loop {
             self.env.clock.sleep(Duration::from_secs(1)).await;
-            let book: Vec<pb::ClusterMember> = lock(&self.book).members.values().cloned().collect();
+            let book: Vec<pb::ClusterMember> =
+                current_book(&self.book).members.values().cloned().collect();
             // A member that leaves leads nothing: the shards' new leaders
             // take it out of their groups.
             if self.is_removed() {
@@ -930,6 +1114,88 @@ async fn load_book(env: &Env, path: &std::path::Path) -> Result<BookFile, String
     BookFile::decode(&bytes[..]).map_err(|e| format!("STORAGE_CORRUPT: {}: {e}", path.display()))
 }
 
+fn encode_coverage(applied: Lsn) -> [u8; COVERAGE_LEN] {
+    let mut bytes = [0u8; COVERAGE_LEN];
+    bytes[..4].copy_from_slice(&COVERAGE_MAGIC);
+    bytes[4..8].copy_from_slice(&COVERAGE_VERSION.to_le_bytes());
+    bytes[8..16].copy_from_slice(&applied.to_le_bytes());
+    let crc = crc32c::crc32c(&bytes[..16]);
+    bytes[16..].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn decode_coverage(bytes: &[u8]) -> Result<Lsn, String> {
+    if bytes.len() != COVERAGE_LEN {
+        return Err(format!("members-lsn is {} bytes", bytes.len()));
+    }
+    if bytes[..4] != COVERAGE_MAGIC {
+        return Err("members-lsn has another format".into());
+    }
+    let version = u32::from_le_bytes(
+        bytes[4..8]
+            .try_into()
+            .map_err(|_| String::from("members-lsn version"))?,
+    );
+    if version != COVERAGE_VERSION {
+        return Err(format!("members-lsn has version {version}"));
+    }
+    let crc = u32::from_le_bytes(
+        bytes[16..20]
+            .try_into()
+            .map_err(|_| String::from("members-lsn crc"))?,
+    );
+    if crc != crc32c::crc32c(&bytes[..16]) {
+        return Err("members-lsn fails its CRC".into());
+    }
+    bytes[8..16]
+        .try_into()
+        .map(u64::from_le_bytes)
+        .map_err(|_| String::from("members-lsn lsn"))
+}
+
+async fn load_coverage(env: &Env, path: &std::path::Path) -> Result<Option<Lsn>, String> {
+    if !env
+        .fs
+        .exists(path.to_path_buf())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    let file = env
+        .fs
+        .open(path.to_path_buf(), OpenMode::Read)
+        .await
+        .map_err(|e| e.to_string())?;
+    let len = file.len().await.map_err(|e| e.to_string())?;
+    let bytes = file
+        .read_at(0, len as usize)
+        .await
+        .map_err(|e| e.to_string())?;
+    decode_coverage(&bytes)
+        .map(Some)
+        .map_err(|e| format!("STORAGE_CORRUPT: {}: {e}", path.display()))
+}
+
+/// The LSN a restart's book covers: the later of the book file and the
+/// watermark. A directory with no book file ignores a stray watermark.
+async fn covered_through(
+    env: &Env,
+    dir: &std::path::Path,
+    file_applied: Lsn,
+) -> Result<Lsn, String> {
+    if !env
+        .fs
+        .exists(dir.join("members"))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(file_applied);
+    }
+    let marked = load_coverage(env, &dir.join(COVERAGE_FILE)).await?;
+    Ok(marked.unwrap_or(file_applied).max(file_applied))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,10 +1300,20 @@ mod tests {
     }
 
     async fn alone(dir: &std::path::Path, voters: &[NodeId]) -> Arc<Member> {
-        alone_on(Env::real(tokio::runtime::Handle::current()), dir, voters).await
+        open_member(Env::real(tokio::runtime::Handle::current()), dir, voters)
+            .await
+            .unwrap()
     }
 
     async fn alone_on(env: Env, dir: &std::path::Path, voters: &[NodeId]) -> Arc<Member> {
+        open_member(env, dir, voters).await.unwrap()
+    }
+
+    async fn open_member(
+        env: Env,
+        dir: &std::path::Path,
+        voters: &[NodeId],
+    ) -> Result<Arc<Member>, String> {
         std::fs::create_dir_all(dir).unwrap();
         let state = state_file(dir, 0);
         if !state.exists() {
@@ -1059,14 +1335,15 @@ mod tests {
                 before_write: None,
             }),
         };
-        Member::start(&env, cfg, Arc::new(Deaf)).await.unwrap()
+        Member::start(&env, cfg, Arc::new(Deaf)).await
     }
 
     async fn saved_through(dir: &std::path::Path, lsn: Lsn) -> BookFile {
         let env = Env::real(tokio::runtime::Handle::current());
         loop {
             let file = load_book(&env, &dir.join("members")).await.unwrap();
-            if file.applied >= lsn {
+            let covered = covered_through(&env, dir, file.applied).await.unwrap();
+            if covered >= lsn {
                 return file;
             }
             env.clock.sleep(Duration::from_millis(20)).await;
@@ -1304,5 +1581,442 @@ mod tests {
         // Not to a member that lacks entries.
         let s = status(&[1, 2, 3], &[], &[(2, 99), (3, 100)]);
         assert_eq!(preferred_leader(1, &s), None);
+    }
+
+    #[test]
+    fn the_coverage_file_rejects_damage_and_a_token_is_not_part_of_the_book() {
+        let bytes = encode_coverage(9);
+        assert_eq!(decode_coverage(&bytes).unwrap(), 9);
+        let mut flipped = bytes;
+        flipped[8] ^= 0xff;
+        assert!(decode_coverage(&flipped).unwrap_err().contains("CRC"));
+        let mut later = bytes;
+        later[4] = 9;
+        assert!(decode_coverage(&later).unwrap_err().contains("version"));
+        assert!(decode_coverage(&[0u8; 4]).unwrap_err().contains("bytes"));
+        let mut foreign = bytes;
+        foreign[0] = b'X';
+        assert!(decode_coverage(&foreign).unwrap_err().contains("format"));
+
+        let mut book = Book::default();
+        let token = Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Tokens(pb::ClusterTokens {
+                revision: 3,
+            })),
+        });
+        assert!(!record_writes_book(&token));
+        assert!(!book.take(1, &token));
+        assert!(book.members.is_empty());
+        assert!(book.configs.is_empty());
+    }
+
+    fn write_pinned(dir: &std::path::Path, n: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        let pinned = (0..n)
+            .map(|i| pb::ActorRef {
+                kind: "actor".into(),
+                key: format!("pinned-{i:08}"),
+            })
+            .collect();
+        std::fs::write(dir.join("members"), initial_book(Vec::new(), 1, pinned)).unwrap();
+    }
+
+    async fn covered_of(dir: &std::path::Path) -> Lsn {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let file = load_book(&env, &dir.join("members")).await.unwrap();
+        covered_through(&env, dir, file.applied).await.unwrap()
+    }
+
+    /// Ordinary commits move the coverage file, not the book. The bytes
+    /// written stay a watermark however many actors are pinned (#1175).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ordinary_commits_do_not_rewrite_the_members_book() {
+        use std::sync::atomic::AtomicU64;
+
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = 2_000;
+        write_pinned(dir.path(), pinned);
+        let book_bytes = std::fs::metadata(dir.path().join("members")).unwrap().len();
+        assert!(
+            book_bytes > 20_000,
+            "the fixture book is {book_bytes} bytes, too small to show a rewrite"
+        );
+
+        let content = Arc::new(AtomicU64::new(0));
+        let mark = Arc::new(AtomicU64::new(0));
+        let mut env = Env::real(tokio::runtime::Handle::current());
+        let (content_c, mark_c) = (content.clone(), mark.clone());
+        env.fs = hooked(env.fs.clone(), move |call| {
+            if let FsCall::WriteAt { path, len, .. } = call {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let counter = match name {
+                    "members" | "members.tmp" => Some(&content_c),
+                    "members-lsn" | "members-lsn.tmp" => Some(&mark_c),
+                    _ => None,
+                };
+                if let Some(counter) = counter {
+                    counter.fetch_add(*len as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Then::Forward
+        });
+        let leader = alone_on(env.clone(), dir.path(), &[1]).await;
+        leader.meta().wait_for(|s| s.ready).await;
+        content.store(0, std::sync::atomic::Ordering::Relaxed);
+        mark.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        let actor = ActorRef {
+            kind: "actor".into(),
+            key: "pinned-00000000".into(),
+        };
+        for _ in 0..4 {
+            leader
+                .meta()
+                .propose(Record::SnapshotMarker(pb::SnapshotMarker::default()))
+                .await
+                .unwrap();
+        }
+        let commit = leader.meta().commit();
+        let caught = env
+            .timeout(Duration::from_secs(5), async {
+                loop {
+                    // Overlaps the coverage save. These must not wait on it.
+                    assert_eq!(leader.shard_of(&actor), SHARD_0);
+                    assert_eq!(leader.barrier_epoch(), 0);
+                    if covered_of(dir.path()).await >= commit {
+                        return;
+                    }
+                    env.clock.sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+        assert!(caught.is_ok(), "coverage did not catch commit {commit}");
+        let written = std::fs::metadata(dir.path().join("members")).unwrap().len();
+        let content_bytes = content.load(std::sync::atomic::Ordering::Relaxed);
+        let mark_bytes = mark.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(written, book_bytes, "the members file was replaced");
+        assert_eq!(
+            content_bytes, 0,
+            "wrote {content_bytes} bytes of a {book_bytes}-byte book"
+        );
+        assert!(
+            (1..1024u64).contains(&mark_bytes),
+            "coverage writes were {mark_bytes} bytes for {pinned} pinned actors"
+        );
+        let file = load_book(&env, &dir.path().join("members")).await.unwrap();
+        assert!(
+            file.applied < commit,
+            "the book file's LSN moved to {} for ordinary commits",
+            file.applied
+        );
+
+        // A change of the book itself is still written.
+        let lsn = leader
+            .record(pb::cluster_meta::Change::Member(member(4, false)))
+            .await
+            .unwrap();
+        saved_through(dir.path(), lsn).await;
+        assert!(content.load(std::sync::atomic::Ordering::Relaxed) > 10_000);
+        assert_eq!(leader.members().len(), 1);
+    }
+
+    /// The lookup does not take the lock the coverage save waits on (#1175).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shard_lookup_does_not_wait_for_the_coverage_save() {
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let stopped = Arc::new(tokio::sync::Notify::new());
+        let mut env = Env::real(tokio::runtime::Handle::current());
+        let (held, at) = (gate.clone(), stopped.clone());
+        env.fs = hooked(env.fs.clone(), move |call| match call {
+            FsCall::Rename { to, .. } if to.ends_with(COVERAGE_FILE) => {
+                at.notify_one();
+                let held = held.clone();
+                Then::Wait(Box::pin(async move {
+                    drop(held.lock().await);
+                    Ok(())
+                }))
+            }
+            _ => Then::Forward,
+        });
+        let closed = gate.lock_owned().await;
+        let leader = alone_on(env.clone(), dir.path(), &[1]).await;
+        let blocked = env
+            .timeout(Duration::from_secs(5), stopped.notified())
+            .await;
+        assert!(blocked.is_ok(), "the coverage save did not start");
+        let leader = Arc::clone(&leader);
+        let looked = env
+            .timeout(Duration::from_millis(200), {
+                let env = env.clone();
+                async move {
+                    env.blocking("shard-lookup", move || {
+                        let actor = ActorRef {
+                            kind: "actor".into(),
+                            key: "one".into(),
+                        };
+                        leader.shard_of(&actor);
+                        leader.barrier_epoch();
+                    })
+                    .await
+                    .unwrap();
+                }
+            })
+            .await;
+        drop(closed);
+        assert!(
+            looked.is_ok(),
+            "shard_of or barrier_epoch waited for the coverage save"
+        );
+    }
+
+    /// A process that starts again reads a book covering the LSN the
+    /// watermark names, including the pinned actors (#1175).
+    #[test]
+    fn a_restart_reads_a_book_that_covers_the_log_through_its_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let pinned = 3;
+        // The first runtime ends, and its tasks close the log, before the
+        // second start opens the same directory.
+        let commit = {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                write_pinned(&path, pinned);
+                let member = alone(&path, &[1]).await;
+                member.meta().wait_for(|s| s.ready).await;
+                for _ in 0..4 {
+                    member
+                        .meta()
+                        .propose(Record::SnapshotMarker(pb::SnapshotMarker::default()))
+                        .await
+                        .unwrap();
+                }
+                let commit = member.meta().commit();
+                let env = Env::real(tokio::runtime::Handle::current());
+                let caught = env
+                    .timeout(Duration::from_secs(5), async {
+                        loop {
+                            if covered_of(&path).await >= commit {
+                                return;
+                            }
+                            env.clock.sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await;
+                assert!(caught.is_ok(), "coverage did not catch commit {commit}");
+                let file = load_book(&env, &path.join("members")).await.unwrap();
+                assert_eq!(file.pinned.len(), pinned);
+                assert!(
+                    file.applied < commit,
+                    "book file LSN {} caught the ordinary commits",
+                    file.applied
+                );
+                assert!(covered_of(&path).await >= commit);
+                commit
+            })
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let member = alone(&path, &[1]).await;
+            let file = BookFile::decode(member.book().await.as_slice()).unwrap();
+            assert!(
+                file.applied >= commit,
+                "restart covered {}, commit {commit}",
+                file.applied
+            );
+            assert_eq!(file.pinned.len(), pinned);
+            let actor = ActorRef {
+                kind: "actor".into(),
+                key: "pinned-00000000".into(),
+            };
+            assert_eq!(member.shard_of(&actor), SHARD_0);
+            assert_eq!(member.barrier_epoch(), 0);
+            // The log was not trimmed past the book: the markers are still
+            // there once the group has opened it.
+            let again = member.meta().wait_for(|s| s.commit >= commit).await;
+            assert!(again.commit >= commit);
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_members_lsn_refuses_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pinned(dir.path(), 1);
+        std::fs::write(dir.path().join(COVERAGE_FILE), [0u8; COVERAGE_LEN]).unwrap();
+        let err = open_member(
+            Env::real(tokio::runtime::Handle::current()),
+            dir.path(),
+            &[1],
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(err.contains("STORAGE_CORRUPT"), "{err}");
+        assert!(err.contains(COVERAGE_FILE), "{err}");
+    }
+
+    /// A members-file save that keeps failing must not let the watermark
+    /// move past that change: a restart would then skip it (#1175).
+    #[test]
+    fn a_failed_members_save_does_not_cover_the_change() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let lsn = {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                write_pinned(&path, 1);
+                let fail = Arc::new(AtomicBool::new(false));
+                let failures = Arc::new(AtomicUsize::new(0));
+                let mut env = Env::real(tokio::runtime::Handle::current());
+                let (fail_h, failures_h) = (fail.clone(), failures.clone());
+                env.fs = hooked(env.fs.clone(), move |call| match call {
+                    FsCall::Rename { to, .. }
+                        if fail_h.load(Ordering::Acquire) && to.ends_with("members") =>
+                    {
+                        failures_h.fetch_add(1, Ordering::Release);
+                        Then::Fail(std::io::Error::other("members book not written"))
+                    }
+                    _ => Then::Forward,
+                });
+                let leader = alone_on(env.clone(), &path, &[1]).await;
+                leader.meta().wait_for(|s| s.ready).await;
+                fail.store(true, Ordering::Release);
+                let lsn = leader
+                    .record(pb::cluster_meta::Change::Member(member(4, false)))
+                    .await
+                    .unwrap();
+                let saw = env
+                    .timeout(Duration::from_secs(5), async {
+                        loop {
+                            let covered = covered_of(&path).await;
+                            if failures.load(Ordering::Acquire) >= 2 || covered >= lsn {
+                                return covered;
+                            }
+                            env.clock.sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await;
+                let covered = saw.expect("the members save was not retried");
+                assert!(
+                    covered < lsn,
+                    "watermark {covered} passed unsaved member record {lsn}"
+                );
+                let file = load_book(&env, &path.join("members")).await.unwrap();
+                assert!(file.members.iter().all(|m| m.node != 4));
+                lsn
+            })
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let leader = alone(&path, &[1]).await;
+            let file = saved_through(&path, lsn).await;
+            assert!(
+                file.members.iter().any(|m| m.node == 4),
+                "restart did not read the member the failed save skipped"
+            );
+            assert!(leader.members().contains_key(&4));
+        });
+    }
+
+    /// `shard_of` and `barrier_epoch` return while the book is being copied
+    /// and while it is being encoded (#1175).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn shard_lookup_does_not_wait_while_the_book_is_copied() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let leader = alone(dir.path(), &[1]).await;
+        leader.meta().wait_for(|s| s.ready).await;
+        settled(&leader, dir.path()).await;
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicUsize::new(0));
+        let (phase_h, release_h) = (phase.clone(), release.clone());
+        leader.set_copy_hook(Arc::new(move || {
+            let n = phase_h.fetch_add(1, Ordering::Release) + 1;
+            while release_h.load(Ordering::Acquire) < n {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+
+        // Unblocks every pause if this test panics while one is held.
+        struct Unblock(Arc<AtomicUsize>);
+        impl Drop for Unblock {
+            fn drop(&mut self) {
+                self.0.store(usize::MAX, Ordering::Release);
+            }
+        }
+        let _unblock = Unblock(release.clone());
+
+        let env = Env::real(tokio::runtime::Handle::current());
+        let leader_r = Arc::clone(&leader);
+        let recorded = env.spawn("record-member", async move {
+            leader_r
+                .record(pb::cluster_meta::Change::Member(member(4, false)))
+                .await
+        });
+
+        for step in 1..=2 {
+            let entered = env
+                .timeout(Duration::from_secs(5), async {
+                    loop {
+                        if phase.load(Ordering::Acquire) >= step {
+                            return;
+                        }
+                        env.clock.sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+            assert!(entered.is_ok(), "book copy step {step} did not start");
+            let looked = env
+                .timeout(Duration::from_secs(2), {
+                    let env = env.clone();
+                    let leader_l = Arc::clone(&leader);
+                    async move {
+                        env.blocking("shard-lookup", move || {
+                            let actor = ActorRef {
+                                kind: "actor".into(),
+                                key: "one".into(),
+                            };
+                            leader_l.shard_of(&actor);
+                            leader_l.barrier_epoch();
+                        })
+                        .await
+                    }
+                })
+                .await;
+            release.store(step, Ordering::Release);
+            assert!(
+                looked.is_ok(),
+                "shard_of or barrier_epoch waited for book copy step {step}"
+            );
+        }
+        recorded.await.unwrap().unwrap();
+        settled(&leader, dir.path()).await;
     }
 }
