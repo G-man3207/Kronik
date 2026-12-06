@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Require examples for the actual CLI, routed API, WIT and error catalog, and
-that the security model matches the released opt-in isolation levels."""
+that the security model matches the released isolation levels and cluster."""
 import argparse
 import json
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -103,13 +103,23 @@ def sentences(text):
     return [sentence for sentence in re.split(r"(?<=[.!?])\s+", flat) if sentence.strip()]
 
 
-def release_status(readme, security, changelog):
-    """Why the security model contradicts the released isolation levels.
+def cluster_release_status(model: str, released: dict[str, str]) -> list[str]:
+    first = "0.6.5"
+    if first not in released:
+        return []
+    claims = [s for block in statements(model.lower()) for s in sentences(block)
+              if re.search(r"\b(?:cluster|m16)\b", s)]
+    if any(re.search(r"\bin no release\b|\bnot (?:yet )?(?:shipped|released|in a release)\b", s)
+           for s in claims):
+        return ["Security model describes the shipped cluster as unreleased"]
+    if not any(re.search(rf"\b(?:shipped in|released in|since) `?v{re.escape(first)}\b", s)
+               for s in claims):
+        return [f"Security model does not state that the cluster shipped in v{first}"]
+    return []
 
-    A released level that the changelog records as opt-in must be described as
-    shipped and opt-in in `SECURITY.md`, not listed among the absent or partial
-    tracks or as "not implemented yet".
-    """
+
+def release_status(readme, security, changelog):
+    """Check release claims in the security model against the released changelog sections."""
     problems = []
     latest = re.search(r"The latest release is \*\*v([0-9]+\.[0-9]+\.[0-9]+)\*\*", readme)
     released = release_sections(changelog)
@@ -120,6 +130,7 @@ def release_status(readme, security, changelog):
     model = sections(security).get("Security model")
     if model is None:
         raise InvalidSurface("SECURITY.md has no 'Security model' section")
+    problems.extend(cluster_release_status(model, released))
     shipped = shipped_isolation_levels(changelog)
     absent = re.compile(
         r"\babsent or partial\b"
@@ -149,7 +160,7 @@ def release_status(readme, security, changelog):
 
 def help_output(binary, arguments):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-        result = subprocess.run([str(binary), *arguments, "--help"], stdout=output, stderr=errors, timeout=5)
+        result = subprocess.run([str(binary), *arguments, "--help"], check=False, stdout=output, stderr=errors, timeout=5)
         output.seek(0)
         help_bytes = output.read(131073)
         errors.seek(0)

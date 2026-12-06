@@ -205,15 +205,13 @@ backend nor a helper protocol fixture closes those gates.
 
 ### Cluster and fleet
 
-No cluster/fleet security guarantee is established by this single-node baseline.
-The integration work must reconcile these boundaries before they can be
-advertised as protection:
+This assessment covers the single-node baseline of 2026-10-30, not the
+cluster runtime that first shipped in `v0.6.5` (M16, not yet accepted).
+For the shipped member transport, join credentials and limits of removal,
+see [Cluster members](../guides/security.md#cluster-members). The boundaries
+below are the baseline's requirements, not findings about the released
+cluster or guarantees about the fleet.
 
-There is no `kronik-cluster` crate and no cluster runtime in this tree
-([ADR 0162](../adr/0162-member-seams-wait-for-a-member-runtime.md)). The
-cluster boundaries below are what a future Member runtime has to meet. They
-are not implemented here. Partial fleet source, not a baseline interface, is
-`crates/kronik-fleet/src/{enrollment,identity,transport,events,webhook}.rs`.
 The intended cluster contract uses TLS 1.3 mutual authentication, committed membership
 and receiver-local revocable admission; its canonical endpoint/boot proof
 excludes compliant different-listener clones, not Byzantine holders of stolen
@@ -222,6 +220,8 @@ Turn-caused provider I/O must follow the exact majority-fsynced `TurnBegin`,
 not merely committed secret-version metadata. External values must not be
 side-replicated as if they were built-in encrypted secrets.
 
+Partial fleet source, not a baseline interface, is
+`crates/kronik-fleet/src/{enrollment,identity,transport,events,webhook}.rs`.
 The fleet contract pins an HTTPS controller and its CA identity, stages a local
 leaf key and CSR before enrollment and uses an installation-originated mTLS
 tunnel. Full ordinary HTTP/SSE/WebSocket parity through the existing API server
