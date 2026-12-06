@@ -35,6 +35,19 @@ struct Replica {
     commit_seen: Index,
 }
 
+impl Replica {
+    fn empty(id: NodeId, seed: u64) -> Self {
+        Self {
+            raft: Some(Raft::new(cfg(id, seed), Persistent::default(), 0, 0)),
+            seed,
+            saved: Persistent::default(),
+            log: Vec::new(),
+            durable: 0,
+            commit_seen: 0,
+        }
+    }
+}
+
 struct Packet {
     at: u64,
     env: Envelope,
@@ -378,6 +391,45 @@ impl Sim {
         self.drive(id, Step::None, &[], 0);
     }
 
+    fn change_membership(&mut self) -> Option<(Entry, Change)> {
+        let id = self.leader()?;
+        let ids = self.nodes.keys().copied().collect::<BTreeSet<_>>();
+        let rep = self.nodes.get_mut(&id)?;
+        let raft = rep.raft.as_mut()?;
+        let mut next = raft.membership();
+        let change = if let Some(&learner) = next.learners.first() {
+            if !raft
+                .peers()
+                .iter()
+                .any(|p| p.id == learner && p.matched >= raft.commit())
+            {
+                return None;
+            }
+            next.learners.remove(&learner);
+            next.voters.insert(learner);
+            Change::Promote
+        } else if let Some(&new) = ids.difference(&next.voters).next() {
+            next.learners.insert(new);
+            Change::AddLearner
+        } else {
+            let pick = self.rng.below(next.voters.len() as u64) as usize;
+            let remove = *next.voters.iter().nth(pick)?;
+            next.voters.remove(&remove);
+            Change::RemoveVoter
+        };
+        let at = match raft.propose_config(next) {
+            Ok(at) => at,
+            Err(RaftError::NotReady | RaftError::ConfigPending) => return None,
+            Err(e) => panic!("unexpected membership refusal: {e}"),
+        };
+        let entry = (raft.term(), self.next_payload);
+        self.next_payload += 1;
+        assert_eq!(at, rep.log.len() as u64 + 1);
+        rep.log.push(entry);
+        self.drive(id, Step::None, &[], 0);
+        Some((entry, change))
+    }
+
     fn crash(&mut self, id: NodeId) {
         if let Some(rep) = self.nodes.get_mut(&id) {
             rep.raft = None;
@@ -458,10 +510,12 @@ impl Sim {
                 let raft = rl.raft.as_ref().expect("leader is up");
                 let target = raft.last_index();
                 if raft.commit() == target
-                    && self
-                        .nodes
-                        .values()
-                        .all(|r| r.raft.as_ref().is_some_and(|x| x.commit() == target))
+                    && raft.membership().members().iter().all(|id| {
+                        self.nodes[id]
+                            .raft
+                            .as_ref()
+                            .is_some_and(|x| x.commit() == target)
+                    })
                 {
                     return;
                 }
@@ -508,6 +562,51 @@ fn run(seed: u64, ids: &[NodeId], bug: Option<Planted>) -> Sim {
     sim
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    AddLearner,
+    Promote,
+    RemoveVoter,
+}
+
+fn run_membership(seed: u64, bug: Option<Planted>) -> BTreeSet<Change> {
+    let mut sim = Sim::new(seed, &[1, 2, 3]);
+    sim.nodes.insert(4, Replica::empty(4, seed));
+    if let Some(bug) = bug {
+        sim.plant(bug);
+    }
+    let mut proposals = BTreeMap::new();
+    for _ in 0..1500 {
+        sim.faults();
+        sim.step();
+        if sim.rng.chance(200)
+            && let Some((entry, change)) = sim.change_membership()
+        {
+            proposals.insert(entry, change);
+        }
+    }
+    let changes = sim
+        .committed
+        .values()
+        .filter_map(|e| proposals.get(e).copied())
+        .collect();
+    sim.converge(seed);
+    changes
+}
+
+#[test]
+fn membership_changes_stay_safe_under_faults_and_converge() {
+    let mut complete = false;
+    for seed in seeds().into_iter().take(162) {
+        eprintln!("membership seed {seed}");
+        complete |= run_membership(seed, None).len() == 3;
+    }
+    assert!(
+        complete || std::env::var_os("KRONIK_RAFT_SEED").is_some(),
+        "no seed committed all three changes under faults"
+    );
+}
+
 #[test]
 fn three_replicas_stay_safe_under_faults_and_converge() {
     let mut installs = 0;
@@ -539,9 +638,16 @@ fn the_simulation_catches_planted_bugs() {
         (Planted::VotesForAnyLog, "committed another entry"),
         (Planted::VotesForAnyLog, "diverge before"),
         (Planted::ForgetsItsVote, "two leaders in term"),
+        (Planted::CountsLearnerAcks, "committed another entry"),
     ] {
         let caught = (1..=3_400).any(|seed| {
-            let Err(panic) = std::panic::catch_unwind(|| run(seed, &[1, 2, 3], Some(bug))) else {
+            let Err(panic) = std::panic::catch_unwind(|| {
+                if bug == Planted::CountsLearnerAcks {
+                    run_membership(seed, Some(bug));
+                } else {
+                    run(seed, &[1, 2, 3], Some(bug));
+                }
+            }) else {
                 return false;
             };
             let what = panic
@@ -865,23 +971,47 @@ fn leadership_transfers_to_a_caught_up_follower() {
 }
 
 #[test]
+fn membership_changes_wait_for_the_current_term_and_the_previous_change_to_commit() {
+    let saved = Persistent {
+        term: 1,
+        runs: vec![(1, 1)],
+        configs: vec![(0, Membership::voters([1]))],
+        ..Persistent::default()
+    };
+    let mut config = cfg(1, 19);
+    config.election_ticks = 1;
+    let mut raft = Raft::new(config, saved, 1, 1);
+    raft.tick();
+    let noop = raft.take_noop().expect("leader's first entry");
+    let learner = Membership {
+        voters: [1].into(),
+        learners: [2].into(),
+    };
+    assert_eq!(
+        raft.propose_config(learner.clone()),
+        Err(RaftError::NotReady)
+    );
+    raft.local_persisted(noop);
+    let added = raft.propose_config(learner).expect("add learner");
+    assert_eq!(added, noop + 1);
+
+    let promoted = Membership::voters([1, 2]);
+    assert_eq!(
+        raft.propose_config(promoted.clone()),
+        Err(RaftError::ConfigPending)
+    );
+    raft.local_persisted(added);
+    assert_eq!(raft.propose_config(promoted), Ok(added + 1));
+}
+
+#[test]
 fn membership_changes_one_voter_at_a_time() {
     let mut sim = Sim::new(19, &[1, 2, 3]);
     sim.drop_per_mille = 0;
     sim.proposing = false;
     // Node 4 starts empty and without a configuration: it never campaigns
     // until a configuration that names it reaches it.
-    sim.nodes.insert(
-        4,
-        Replica {
-            raft: Some(Raft::new(cfg(4, 19), Persistent::default(), 0, 0)),
-            seed: 19,
-            saved: Persistent::default(),
-            log: Vec::new(),
-            durable: 0,
-            commit_seen: 0,
-        },
-    );
+    sim.nodes.insert(4, Replica::empty(4, 19));
     for _ in 0..100 {
         sim.step();
     }
@@ -1000,15 +1130,7 @@ fn a_learner_catches_up_without_counting_and_is_promoted() {
     let mut sim = Sim::new(29, &[1, 2, 3]);
     sim.drop_per_mille = 0;
     sim.proposing = false;
-    let empty = |id| Replica {
-        raft: Some(Raft::new(cfg(id, 29), Persistent::default(), 0, 0)),
-        seed: 29,
-        saved: Persistent::default(),
-        log: Vec::new(),
-        durable: 0,
-        commit_seen: 0,
-    };
-    sim.nodes.insert(4, empty(4));
+    sim.nodes.insert(4, Replica::empty(4, 29));
     for _ in 0..100 {
         sim.step();
     }
