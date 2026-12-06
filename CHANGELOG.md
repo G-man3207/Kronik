@@ -6,6 +6,29 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Security: Wasmtime 50.0.4 (#1169).** Existing data needs a passing
+  `kronik upgrade check` with the new binary before startup. The patch
+  fixes 18 advisories without changing the engine settings or ignoring any
+  advisory. Their reach in the v0.6.5 daemon, by RUSTSEC-2026 identifier:
+  - **0634, 0637, 0638, 0646:** Kronik compiles untrusted components with
+    Cranelift and meters turns by fuel. The fixes cover large function
+    frames and branch offsets, work out of proportion to the fuel charged,
+    and instantiation of components with nested resources.
+  - **0629, 0639:** Kronik uses the affected WASIp2 HTTP body writer, but
+    buffers requests and checks the body before sending it through the fetch
+    gate; forwarding excess bytes was not established. The Spectre fix
+    hardens bulk memory operations. The native engine uses Wasmtime's default
+    memory guards and guests see logical time, not a high-resolution clock;
+    disclosure in this configuration was not established.
+  - **0631, 0632, 0635, 0636, 0640, 0641, 0644, 0647:** Kronik keeps
+    the default HTTP field limit, below the threshold for 0631. It does not
+    build WASIp3 HTTP (0632), guest component-model async (0635, 0644,
+    0647), call hooks (0636, 0641), or the host GC downcasts (0640).
+  - **0633, 0642, 0643, 0648:** The host instantiates whole components,
+    not extracted non-exported modules (0633). It does not synchronously
+    re-enter Wasm on another native stack (0642) or call back into the guest
+    from a resource destructor and suppress a trap (0643). The actor WIT
+    exposes no list with a zero-sized element (0648).
 - **A refused OIDC sign-in returns the reviewer to the admin UI (#1191).**
   Login and the callback answered every refusal with the same
   `UNAUTHENTICATED` JSON document, so the browser stayed on the callback
