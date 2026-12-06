@@ -431,6 +431,12 @@ ADR 0171 records the decisions; this is how they run.
   barrier until it can, with an error in its leader's log. While shard 0 has
   no leader, a turn that needs a key its shard has not used in this term
   waits, and a shard above 0 that changed leaders does not start (ADR 0181).
+- `[ship]` uploads shard 0's log and snapshots only (#1185). The snapshots
+  followers copy for every shard (ADR 0179) stay on their disks. With several
+  shards, `kronik restore` recovers no actors from the other shards, even when
+  `ship` in `GET /v1/health` and `kronik_ship_behind_seconds` show no lag:
+  both describe shard 0. Only `--shards 1` lets shipping cover the whole
+  cluster's retained history.
 - With more than one shard, refused with `NOT_IMPLEMENTED`:
   `rollback --by-replay` (#1071).
 - With more than one shard, `kronik propose` replays shard 0's history only

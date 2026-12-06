@@ -122,6 +122,52 @@ fn serve_takes_its_settings_from_the_file_and_flags_override_them() {
     assert!(TcpStream::connect(format!("127.0.0.1:{file_port}")).is_err());
 }
 
+#[test]
+fn serve_warns_when_shipping_covers_only_part_of_the_cluster() {
+    for (shards, enabled) in [
+        (None, true),
+        (Some(1), true),
+        (Some(2), false),
+        (Some(2), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let config = format!(
+            "[ship]\nenabled = {enabled}\nurl = \"file://{}\"\n",
+            dir.join("bucket").display()
+        );
+        let mut serve = common::Daemon::command(env!("CARGO_BIN_EXE_kronik"), dir, Some(&config));
+        serve.env("KRONIK_LOG", "warn");
+        if let Some(shards) = shards {
+            std::fs::create_dir(dir.join("data")).unwrap();
+            let addr = format!("127.0.0.1:{}", free_port());
+            let init = common::Out::from(
+                command()
+                    .args(["cluster", "init", "--config"])
+                    .arg(dir.join("kronik.toml"))
+                    .args([
+                        "--listen",
+                        &addr,
+                        "--advertise",
+                        &addr,
+                        "--shards",
+                        &shards.to_string(),
+                    ])
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(init.code, 0, "{init:?}");
+        }
+        let daemon = common::Daemon::spawn(dir, serve);
+        let log = daemon.log();
+        assert_eq!(
+            log.matches("only shard 0 is shipped").count(),
+            usize::from(enabled && shards == Some(2)),
+            "{shards:?} shards, shipping {enabled}: {log}"
+        );
+    }
+}
+
 /// `0.0.0.0` serves IPv4 only; `[::]` serves both families, which is what
 /// the operations guide tells a host with an `AAAA` record to listen on
 /// (#1193).

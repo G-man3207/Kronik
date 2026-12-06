@@ -836,6 +836,13 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     )
     .await?;
     if let Some(cluster) = &cluster {
+        let shards = cluster.member.shards();
+        if config.ship.enabled && shards > 1 {
+            tracing::warn!(
+                shards,
+                "only shard 0 is shipped; kronik restore cannot recover actors on other shards"
+            );
+        }
         node_config.cluster = Some(cluster.handle());
         let admin = early.admin.as_ref().and_then(|admin| admin.as_ref().ok());
         let refusing = crate::cluster::refuse_while_following(

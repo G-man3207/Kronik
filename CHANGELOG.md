@@ -53,6 +53,10 @@ until the v1.0 compatibility promise takes effect.
   the committed entries the member has not acknowledged. A member that is
   gone for good still cannot be removed except by its own `kronik cluster
   leave`.
+- **Cluster members warn when shipping covers only shard 0 (#1185).** With
+  `[ship] enabled = true` and more than one shard, each member logs the
+  limit at startup. `kronik restore` cannot recover the other shards'
+  actors from the bucket, even when shipping reports no lag.
 - **A shipping round no longer reads the retained log when nothing new is
   waiting (#1188).** Every round read every segment into memory before it
   consulted `ship.json`, so the cost of an idle round was the whole
