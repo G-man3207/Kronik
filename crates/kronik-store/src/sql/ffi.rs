@@ -172,12 +172,14 @@ fn rc_err(rc: c_int, what: &str) -> rusqlite::Error {
 
 unsafe extern "C" fn skip_kronik_tables(_ctx: *mut c_void, tab: *const c_char) -> c_int {
     // SAFETY: SQLite passes a NUL-terminated table name.
+    // Exact `_kronik` only. A case-variant name is a guest table: skipping it
+    // would roll a scrub of rows already in the log back (issue #1276).
     let name = unsafe { CStr::from_ptr(tab) }.to_bytes();
     c_int::from(!name.starts_with(b"_kronik"))
 }
 
 /// A session recording every table of `main` except Kronik's own
-/// `_kronik*` tables. Must be dropped before its connection.
+/// `_kronik*` tables (that exact prefix). Must be dropped before its connection.
 pub struct Session {
     raw: *mut ffi::sqlite3_session,
 }

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25
-- **Updated:** 2026-12-04 (a snapshot copies every database at the applied LSN)
+- **Updated:** 2026-12-07 (a case-variant `_kronik` name is still scrubbed)
 
 ## Current decision
 
@@ -647,3 +647,17 @@ actor database is copied again, changed or not. `VACUUM INTO` copies live
 rows only, so pages that an erasure freed never reach a snapshot (M8).
 Turns keep running during a snapshot; an apply waits for the copy in
 progress.
+
+## Amendment (2026-12-07): a case-variant `_kronik` name
+
+§5 reserves names starting with `_kronik`. The authorizer compared that
+prefix as bytes, and the catalog queries used `LIKE`, which folds ASCII
+case. `CREATE TABLE "_KRONIK_notes"` was allowed, then left out of scrub,
+erasure and the state hash, while the session still recorded its rows.
+
+The prefix is reserved in any ASCII case: create, read, write and rename.
+SQLite does not tell the authorizer the new name of a rename, so the
+statement is refused if it stores one. A table already stored under another
+spelling stays a guest table: the session records it, and scrub, erasure and
+the hash include it. `_kronik_meta` and `_kronik_scrubbed` stay internal.
+Issue #1276.
