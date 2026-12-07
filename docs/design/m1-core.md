@@ -61,7 +61,10 @@ enforcement in CI.
   truncated. A failure in a closed segment, or an entry that passes its CRC
   but does not decode or validate, is `STORAGE_CORRUPT`. Its length alone
   never makes an entry torn: a complete entry whose CRC holds is read,
-  whatever its length (below).
+  whatever its length (below). A header whose magic, version or CRC does
+  not check, on a file longer than the header (24 bytes plus the branch
+  name), is `STORAGE_CORRUPT` and the file is not replaced. A file shorter
+  than the header is a torn create and is rewritten.
 
 ### Record size
 

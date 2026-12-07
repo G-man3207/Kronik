@@ -26,6 +26,9 @@
 //! is the crash after that header's fsync: the last record is the previous
 //! segment's, not none. Any such failure in a closed segment, and any entry
 //! that passes its CRC but does not decode or validate, is `STORAGE_CORRUPT`.
+//! A header that does not parse, on a file longer than the header, is
+//! `STORAGE_CORRUPT` too and the file is left alone: it can hold records
+//! fsynced before apply. A shorter file is a torn create and is rewritten.
 //!
 //! Record size: a writer never appends a body larger than [`MAX_RECORD`]
 //! ([`LogError::TooLarge`], nothing written). Readers accept a larger entry
@@ -124,6 +127,8 @@ pub struct LogConfig {
     /// fsync (default 0: nothing known). [`Log::open`] never truncates such a
     /// record as a torn tail; an invalid entry at or below it in the active
     /// segment is `STORAGE_CORRUPT` instead.
+    /// A header that does not parse on a file longer than the header is
+    /// `STORAGE_CORRUPT` even when the segment's start LSN is above this.
     pub acknowledged_through: Lsn,
     /// Test hook: the largest body [`Log::append`] accepts, so a test can
     /// reach the limit without 128 MiB records. Values above [`MAX_RECORD`]
@@ -269,8 +274,13 @@ fn parse_segment_name(name: &str) -> Option<Lsn> {
         .flatten()
 }
 
+/// Bytes in a segment header for `branch`: 24 plus the branch name.
+fn header_len(branch: &str) -> usize {
+    24 + branch.len()
+}
+
 fn header_bytes(branch: &str, start_lsn: Lsn) -> Vec<u8> {
-    let mut h = Vec::with_capacity(24 + branch.len());
+    let mut h = Vec::with_capacity(header_len(branch));
     h.extend_from_slice(MAGIC);
     h.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     h.extend_from_slice(&start_lsn.to_le_bytes());
@@ -1028,6 +1038,8 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
         Some(&start) => {
             let path = cfg.dir.join(segment_name(start));
             let image = read_file(env, path.clone()).await?;
+            // A complete header is this long. Anything past it can be a record.
+            let header_len = header_len(&cfg.branch);
             match parse_header(&image) {
                 None if start <= cfg.acknowledged_through => {
                     // A segment is created, header fsynced, before its
@@ -1038,10 +1050,23 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                         path.display()
                     )));
                 }
+                None if image.len() > header_len => {
+                    // Fsynced before the first record. A longer file whose
+                    // header does not check can hold records apply has not
+                    // reached; do not replace it or reuse its start LSN.
+                    return Err(corrupt(format!(
+                        "segment {} has no valid header and is {} bytes, longer than a header \
+                             ({header_len} bytes); a header failure on a file that can hold a \
+                             record is corruption, not a torn create, and nothing was truncated",
+                        path.display(),
+                        image.len()
+                    )));
+                }
                 None => {
-                    // A torn header: the segment was being created and
-                    // can hold no acknowledged record. The head, if any,
-                    // is the previous segment's last record.
+                    // Not longer than a header, so it cannot hold a record:
+                    // a torn create, or a header-sized file whose check
+                    // failed. The head, if any, is the previous segment's
+                    // last record.
                     recreated_active = true;
                     truncated_bytes = image.len() as u64;
                     if let Some(&prev) = starts.iter().rev().nth(1) {
