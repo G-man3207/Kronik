@@ -3454,6 +3454,11 @@ is no pending erasure to look after: once the command has answered that the
 subject is erased, its rows are deleted and no turn can bring back a reference
 to them.
 
+A failure after the keys were deleted is not `ERASURE_BLOCKED`. The keys
+are gone, the rows are already hidden, and the daemon stops so no turn can
+read them. `privacy status` still counts the erasure. Restart the daemon:
+the start records it. Do not erase the subject again before that restart.
+
 A turn that was running when the subject was erased, and whose SQL no longer
 applies without the subject's rows, fails instead of being recorded as
 committed. Its error in `kronik history` is `SUBJECT_ERASED` ("a row the

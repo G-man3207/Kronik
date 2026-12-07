@@ -156,6 +156,10 @@ without it.
    deletion until the record is applied, no turn seals and appends a record
    (§6.8).
 2. Commit `Erasure { epoch, subject, key_version: last_version, audit }`.
+   If that commit fails, the mark stays, `privacy status` counts the
+   subject, the erasure operation of step 3 runs so the rows are not
+   readable, and the node stops. The next start commits the one record
+   (`recover_erasures`). The mark is not cleared.
 3. **The erasure operation** runs when the record is applied, once in
    production and again on every rebuild. It is recorded as this record, not
    as a changeset, because a changeset's old values would be the erased data
@@ -236,9 +240,11 @@ without it.
      the recorded effects of turns still open (`open_effects`, which a re-run
      hands to its guest), become tombstones (step 3); reseal rewrites
      `open_effects` with the effect results it rewrites (§8).
-   - `privacy status` counts an erasure as pending while the log, `state.db`,
-     or an input still queued in this process holds a plain value of it, and
-     while a turn that began before its record was applied still runs.
+   - `privacy status` counts an erasure as pending while its record is not
+     applied (the keys are gone and the mark has no LSN), while the log,
+     `state.db`, or an input still queued in this process holds a plain
+     value of it, and while a turn that began before its record was applied
+     still runs.
    - A fork never creates a key version for an erased subject: what it
      writes of one (its log, its samples, the turns a rebase stages into
      main's log) is the erasure's tombstone. Privacy mode off does not

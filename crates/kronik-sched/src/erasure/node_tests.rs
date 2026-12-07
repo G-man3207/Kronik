@@ -1496,3 +1496,147 @@ fn a_reference_an_open_turn_deletes_still_blocks_the_erasure() {
         assert_eq!(fk_subjects(node, "account"), ["user:1".to_string()]);
     });
 }
+
+async fn erasure_count(node: &Node) -> usize {
+    let mut n = 0usize;
+    node.reader()
+        .read(1, u64::MAX, |c| {
+            if matches!(c.record, Record::Erasure(_)) {
+                n += 1;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    n
+}
+
+fn tombstone_of(record: &Record) -> Option<pb::sealable::Value> {
+    let Record::TurnRecord(t) = record else {
+        return None;
+    };
+    t.writes.first()?.value.as_ref()?.value.clone()
+}
+
+fn plain_of_user(text: &str) -> Record {
+    Record::TurnRecord(pb::TurnRecord {
+        writes: vec![pb::StateWrite {
+            key: "n".into(),
+            op: pb::StateOp::Set as i32,
+            value: Some(pb::Sealable::new_plain(
+                Some("user:1".into()),
+                text.as_bytes().to_vec(),
+            )),
+        }],
+        ..Default::default()
+    })
+}
+
+/// Issue #1244: a commit that fails after the keys are deleted leaves the
+/// subject pending and its SQL rows unreadable, does not undo the mark, and
+/// the next start writes one `Erasure` record.
+#[test]
+fn a_failed_erasure_commit_leaves_the_subject_pending_and_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let rt = fk_runtime();
+        rt.block_on(async {
+            let config = NodeConfig {
+                test_fail_erasure_commit: true,
+                ..NodeConfig::default()
+            };
+            let node = crate::start_local(
+                Env::real(tokio::runtime::Handle::current()),
+                dir.path(),
+                config,
+            )
+            .await
+            .unwrap();
+            let authority = node.local_operator_authority().unwrap();
+            load_fk(
+                &node,
+                &["CREATE TABLE account (id INTEGER PRIMARY KEY, _subject TEXT)"],
+                &[
+                    "INSERT INTO account(id, _subject) VALUES (1, 'user:1')",
+                    "INSERT INTO account(id, _subject) VALUES (2, 'user:2')",
+                ],
+            )
+            .await;
+            assert_eq!(
+                fk_subjects(&node, "account"),
+                ["user:1".to_string(), "user:2".to_string()]
+            );
+            let err = node
+                .erase_subject("user:1", audit(), false, authority.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Internal, "{err}");
+            assert!(
+                err.hint.as_deref().is_some_and(|h| h.contains("Restart")),
+                "{err:?}"
+            );
+            assert!(
+                node.sealer()
+                    .erasures()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.subject == "user:1"),
+                "the keys were restored"
+            );
+            assert!(node.store().db().erasures().unwrap().is_empty());
+            assert_eq!(erasure_count(&node).await, 0);
+            assert_eq!(node.pending_erasures().await.unwrap(), 1);
+            // The same delete an applied erasure runs: a turn's SELECT finds
+            // nothing of the subject, and another subject's row stays.
+            assert_eq!(fk_subjects(&node, "account"), ["user:2".to_string()]);
+            let refused = node
+                .send(
+                    ActorRef::parse("notes/n").unwrap(),
+                    message("list", "user:1", None),
+                    audit(),
+                    false,
+                    authority,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Unavailable, "{refused}");
+            let version = node
+                .sealer()
+                .erasures()
+                .unwrap()
+                .iter()
+                .find(|e| e.subject == "user:1")
+                .unwrap()
+                .last_version;
+            let mut stuck = plain_of_user("still-here");
+            drop(node.seal_born(&mut stuck, node.born_now()).await.unwrap());
+            assert_eq!(
+                tombstone_of(&stuck),
+                Some(pb::sealable::Value::Sealed(
+                    kronik_privacy::sealer::erased_value(version)
+                )),
+                "the mark was undone"
+            );
+            assert!(node.fatal().is_some());
+        });
+    }
+    fk_runtime().block_on(async {
+        let node = crate::start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            dir.path(),
+            NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node.fatal(), None);
+        assert_eq!(erasure_count(&node).await, 1);
+        assert_eq!(node.store().db().erasure_records().unwrap().len(), 1);
+        assert_eq!(fk_subjects(&node, "account"), ["user:2".to_string()]);
+        let mut later = plain_of_user("after");
+        drop(node.seal_born(&mut later, node.born_now()).await.unwrap());
+        assert!(
+            matches!(tombstone_of(&later), Some(pb::sealable::Value::Plain(_))),
+            "a value born after the recorded erasure was still a tombstone"
+        );
+    });
+}

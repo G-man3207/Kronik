@@ -141,6 +141,10 @@ pub struct NodeConfig {
     #[cfg(test)]
     #[doc(hidden)]
     pub test_hold_open_connections: Option<Arc<StartupPark>>,
+    /// Test hook: an `Erasure` commit fails before it is appended (#1244).
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub test_fail_erasure_commit: bool,
     /// `privacy.keystore_backup_retention` (default 30 days). Erasure
     /// completion and keystore backup expiry use this window.
     pub keystore_backup_retention: Duration,
@@ -335,6 +339,8 @@ impl Default for NodeConfig {
             test_hold_fork_seal: None,
             #[cfg(test)]
             test_hold_open_connections: None,
+            #[cfg(test)]
+            test_fail_erasure_commit: false,
             keystore_backup_retention: Duration::from_secs(30 * 86_400),
             sql_bytes_per_actor: 1 << 30,
             disk_reserve: 0,

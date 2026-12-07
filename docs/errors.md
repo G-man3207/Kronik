@@ -756,7 +756,7 @@ Default hint: This is a bug in Kronik; please report it with the daemon log.
 
 Something failed inside Kronik that should not fail: this is a bug. Kronik uses this code instead of guessing a more specific one, so that clients do not act on a wrong diagnosis.
 
-To fix it, report the bug with the message, the request and the daemon log. Retrying may or may not help. If a cross-shard `kronik send` says its message may have run, check `kronik history <KIND/KEY>` before sending again; the turn may already have performed effects. If it does not say that, the turn was refused before it was queued, and sending again does not repeat it.
+To fix it, report the bug with the message, the request and the daemon log. Retrying may or may not help. A `privacy erase` whose commit fails after the keys were deleted also answers this code, or `UNAVAILABLE` if the log write failed, and stops the daemon: restart it so the start records the erasure, and do not erase again first. If a cross-shard `kronik send` says its message may have run, check `kronik history <KIND/KEY>` before sending again; the turn may already have performed effects. If it does not say that, the turn was refused before it was queued, and sending again does not repeat it.
 
 ## KEYSTORE_INCOMPLETE
 
@@ -1447,7 +1447,7 @@ Default hint: Retry shortly; if it persists, check the daemon log.
 
 The daemon cannot serve the request right now: it is starting or shutting down, it stopped accepting turns after a fatal error such as a failed log write, or the data directory's file system is below `[log] disk_reserve`, where new inputs and changes are refused until there is room. This code exists so that clients can tell a temporary state of the daemon from an error in their request.
 
-To fix it, retry shortly. If it persists, read the message and the daemon log. Below the reserve, free disk space (old snapshots, foreign actors' data; `kronik foreign remove` and rollback still work) or lower the reserve. After a fatal error, fix the cause, for example a full disk, and restart the daemon.
+To fix it, retry shortly. If it persists, read the message and the daemon log. Below the reserve, free disk space (old snapshots, foreign actors' data; `kronik foreign remove` and rollback still work) or lower the reserve. After a fatal error, fix the cause, for example a full disk, and restart the daemon. A `privacy erase` that fails after the subject's keys were deleted stops the daemon this way: the rows are already hidden, `privacy status` still counts the erasure, and the restart records it. Do not erase again before that restart.
 
 For a cross-shard `kronik send`, if the message says it may have run, **do not retry blindly**. The leader may have committed the turn even though its answer was lost. Check `kronik history <KIND/KEY>`; a new send can repeat the change. If it does not say that, the turn was refused before it was queued, and sending again does not repeat it.
 

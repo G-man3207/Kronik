@@ -4041,6 +4041,18 @@ impl Node {
         record: Record,
         origin: OperationOrigin,
     ) -> Result<Lsn, ApiError> {
+        // A turn waiting on the erasure fence must not append after that
+        // commit failed and the node stopped (#1244).
+        if let Some(fatal) = self.fatal() {
+            return Err(ApiError::new(ErrorCode::Unavailable, fatal));
+        }
+        #[cfg(test)]
+        if self.cfg.test_fail_erasure_commit && matches!(record, Record::Erasure(_)) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "injected failure of the erasure commit",
+            ));
+        }
         if matches!(record, Record::Erasure(_)) {
             self.mark_state()?;
         }

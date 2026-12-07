@@ -1,6 +1,6 @@
 # 0123. An erasure stops the plaintext already in flight
 
-- **Status:** Accepted (2026-11-14), amended 2026-11-16
+- **Status:** Accepted (2026-11-14), amended 2026-11-16 and 2026-12-07
 - **Date:** 2026-11-13
 
 ## Context
@@ -83,9 +83,13 @@ running turns: it must not depend on how long other work takes.
    orphan and the compensation the call carried is delivered exactly once;
    the caller's guest still sees `SUBJECT_ERASED` as the call error
    ([ADR 0124](0124-an-erased-answer-keeps-the-callees-commit.md)).
-6. **Count.** `privacy status` counts an erasure as pending while the log,
-   `state.db`, or an input queued in this process holds a plain value of it,
-   and while a turn that began before it was applied still runs.
+6. **Count.** `privacy status` counts an erasure as pending while its
+   record is not applied, while the log, `state.db`, or an input queued in
+   this process holds a plain value of it, and while a turn that began
+   before it was applied still runs. A commit that fails after the keys are
+   deleted does not clear the mark: the node stops, the rows are hidden by
+   the same deletes the applied record runs, and the next start writes the
+   one record (amended 2026-12-07).
 7. **Forks.** A fork seals what it writes without creating a key version
    for an erased subject - its log, its samples, and the turns a rebase
    stages into main's log: such a value becomes the erasure's tombstone. The

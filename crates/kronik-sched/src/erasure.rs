@@ -20,9 +20,11 @@
 //! shared; an erasure takes it exclusively from before its keys go until its
 //! record is applied. So a turn's record is either in the log before the
 //! `Erasure` record, sealed under the version it erases, or sealed knowing
-//! of the erasure. Until the record is applied the subject's rows are still
-//! in `state.db` and the actor databases, so whatever a turn starts with
-//! then counts as born before the erasure too ([`Marks::now`]).
+//! of the erasure. Until the record is applied, what the node takes in
+//! counts as born before the erasure ([`Marks::now`]): the rows are still
+//! there while the commit is in progress. A commit that fails after the
+//! keys are gone deletes those rows at once and stops the node; the mark
+//! stays until the next start records the erasure.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -201,6 +203,13 @@ impl Marks {
             .get(subject)
             .map(|m| m.key_version)
             .filter(|v| *v > 0)
+    }
+    /// Subjects whose keys are gone and whose `Erasure` record is not applied.
+    pub(crate) fn unrecorded(&self) -> impl Iterator<Item = &String> {
+        self.subjects
+            .iter()
+            .filter(|(_, mark)| mark.lsn.is_none())
+            .map(|(subject, _)| subject)
     }
 
     /// The subjects erased after `born`: what a turn born then may still
