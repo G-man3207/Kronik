@@ -53,6 +53,7 @@ message ClusterMeta {
 }
 
 // The shard map: the number of shards, fixed when the cluster is made.
+// `count` is from 1 to 4096 inclusive. 0 and a count above 4096 do not decode.
 message ClusterShards {
   uint32 count = 1;
 }

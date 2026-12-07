@@ -278,7 +278,8 @@ shards (§8).
 ADR 0171 records the decisions; this is how they run.
 
 1. **Shard map.** `kronik cluster init --shards N` fixes N for the cluster's
-   life and writes it to shard 0's log (`ClusterShards`). An actor's shard is
+   life and writes it to shard 0's log (`ClusterShards`). N is from 1 to
+   4096; a record outside that range does not decode. An actor's shard is
    the first 8 bytes of BLAKE3(`kind/key`), little endian, modulo N. The
    actors a single node already had when it became the first member stay on
    shard 0 with their state and history, listed in shard 0's log at init

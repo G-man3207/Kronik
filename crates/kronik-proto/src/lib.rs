@@ -215,7 +215,11 @@ impl Record {
             }
             Record::ClusterMeta(m) => match &m.change {
                 Some(pb::cluster_meta::Change::Member(member)) if member.node != 0 => Ok(()),
-                Some(pb::cluster_meta::Change::Shards(s)) if s.count != 0 => Ok(()),
+                Some(pb::cluster_meta::Change::Shards(s))
+                    if (1..=MAX_SHARD_COUNT).contains(&s.count) =>
+                {
+                    Ok(())
+                }
                 Some(pb::cluster_meta::Change::Pinned(p))
                     if !p.actors.is_empty()
                         && p.actors
@@ -237,8 +241,11 @@ impl Record {
                 Some(pb::cluster_meta::Change::Keys(_)) => Ok(()),
                 _ => Err(invalid(
                     "ClusterMeta",
-                    "needs a member with a node id, a shard count, pinned actors, a barrier \
-                     with shard 0's LSN first, a token store revision or a keystore's",
+                    format!(
+                        "needs a member with a node id, a shard count from 1 to {MAX_SHARD_COUNT}, \
+                         pinned actors, a barrier with shard 0's LSN first, a token store revision \
+                         or a keystore's"
+                    ),
                 )),
             },
             Record::OutboxDelivered(o) => {
@@ -1269,6 +1276,42 @@ mod tests {
         g.outcome = 0;
         let err = Record::decode(kind::GUARD_TRIGGERED, &Record::GuardTriggered(g).encode());
         assert!(matches!(err, Err(DecodeError::Invalid { .. })));
+    }
+
+    /// Decode is the check a restored log hits; init already refuses this range.
+    #[test]
+    fn cluster_shard_count_is_one_to_max() {
+        let decode = |count| {
+            Record::decode(
+                kind::CLUSTER_META,
+                &Record::ClusterMeta(pb::ClusterMeta {
+                    change: Some(pb::cluster_meta::Change::Shards(pb::ClusterShards {
+                        count,
+                    })),
+                })
+                .encode(),
+            )
+        };
+        for count in [1, MAX_SHARD_COUNT] {
+            match decode(count) {
+                Ok(Record::ClusterMeta(pb::ClusterMeta {
+                    change: Some(pb::cluster_meta::Change::Shards(s)),
+                })) if s.count == count => {}
+                other => panic!("{count}: {other:?}"),
+            }
+        }
+        for count in [0, MAX_SHARD_COUNT + 1, u32::MAX] {
+            assert!(
+                matches!(
+                    decode(count),
+                    Err(DecodeError::Invalid {
+                        what: "ClusterMeta",
+                        ..
+                    })
+                ),
+                "{count}"
+            );
+        }
     }
 }
 
