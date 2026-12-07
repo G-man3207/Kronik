@@ -146,7 +146,7 @@ after any failure, and it is tested by the 1,000 `kill -9` cycles.
 ## 5. What a follower runs
 
 A follower runs no node. It replicates shard 0 and serves its gateway's
-address, which forwards each request to the leader's gateway and answers
+address, which forwards each plain request to the leader's gateway and answers
 `NOT_LEADER` when no leader is known or the leader cannot be reached. When
 the gateway speaks TLS, that forward dials with TLS and checks the leader's
 member certificate ([ADR 0182](../adr/0182-a-followers-gateway-hop-speaks-tls.md));
@@ -156,7 +156,16 @@ the leader checks ([ADR 0183](../adr/0183-a-member-forward-is-not-the-client.md)
 on a match that address is the peer, so the subject follows the client. The
 hop is exempt from the per-client connection share, not counted as the
 follower or as that client. Members are not added to
-`trusted_proxies`. The API socket and the API's listener are the leader's
+`trusted_proxies`.
+
+It forwards plain HTTP only. A WebSocket upgrade, and a GET that an SSE
+route of a deployment in the book answers, is `NOT_LEADER` with no hop
+(#1230). A response is kept up to 64 MiB; a larger one is `PAYLOAD_TOO_LARGE`
+and the rest is not read. Response headers must arrive within the gateway
+timeout plus 5 s, and each body frame within 10 s, or the forward is
+`NOT_LEADER` while the leader may still be heard on the cluster port.
+
+The API socket and the API's listener are the leader's
 alone;
 `kronik cluster status` works on every member over the cluster port. A
 member under the nonroot service (M21) binds its listeners before it gives

@@ -930,6 +930,8 @@ Default hint: Retry shortly, or send the request to the leader that the message 
 
 A cluster member (M16) that follows forwards gateway requests to the member that leads shard 0 and runs the node, and that member sends a request for another shard's actor to that shard's leader. A member answers with this code when it cannot: no leader is known, or the leader has not been heard from within an election timeout (an election is under way, or this member cannot reach a majority); the leader's gateway cannot be reached; or the leader stopped leading, or stopped answering, while it held the request. A member that loses its leadership while it holds a request answers it with this code as it steps down. A forward never waits longer than an election timeout (one second) for a leader it no longer hears from. A TLS handshake failure on the hop to the leader's gateway is `UNAVAILABLE`, not this code: the leader is still leading (ADR 0182). A request that was forwarded and then failed may still have been carried out; send it again with the same `Idempotency-Key` to get its result instead of running it twice.
 
+A follower forwards plain HTTP only. A WebSocket upgrade, or a GET that an SSE route answers, is this code: connect those clients to the member that leads shard 0. A hop that sends no response headers within the gateway timeout plus 5 s, or whose response body sends nothing for 10 s, is also this code. The leader may still be leading.
+
 To fix it, retry shortly: an election takes one to two seconds. If it persists, run `kronik cluster status` on the members and check that a majority can reach each other on the cluster port. The API socket and the API's TCP listener are served only by the leader of shard 0. A follower under the root service has neither; one under the nonroot service, which binds them when it starts, answers the API socket's clients with this code and closes connections to its API's TCP listener and its admin listener at once. `kronik cluster status` works on every member.
 
 ## PAYLOAD_TOO_LARGE
@@ -945,6 +947,8 @@ For an actor type whose code imports `kronik:actor/blobs` (M25, the SDKs' blob A
     kronik limits set media --upload-size 1Gi --reason "albums take camera originals"
 
 To fix it, send less data, or raise the actor type's limits with `kronik limits set` (M2) if larger messages are expected.
+
+A follower forwarding a request to the leader's gateway refuses a response larger than 64 MiB with this code and does not keep reading it. The leader may already have answered. Send that request to the member that leads shard 0 to receive it.
 
 ## POLICY_DENIED
 
