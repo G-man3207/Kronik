@@ -2407,3 +2407,254 @@ fn a_fatal_node_does_not_block_the_unavailable_retry() {
         assert_eq!(node.store().db().open_turns().unwrap().len(), 1);
     });
 }
+
+/// Issue #1242: a turn the gate admitted, closed from the log's sealed copy,
+/// keeps its effect payloads and compensations. Ciphertext plus another seal
+/// allowance would strip them.
+#[tokio::test]
+async fn a_sealed_open_turn_that_fit_closes_without_stripping() {
+    let _serial = TESTS.lock().await;
+    let mut cfg = config();
+    cfg.test_max_record_bytes = Some(64 << 10);
+    let data = tempfile::tempdir().unwrap();
+    let node = crate::start_local(env(), data.path(), cfg).await.unwrap();
+    let authority = node.local_operator_authority().unwrap();
+    node.set_privacy_mode(pb::PrivacyState::On, audit(), false, authority)
+        .await
+        .unwrap();
+    assert!(node.sealer().is_on());
+    let limit = node.turn_record_limit();
+    let (begin, effects) = sealed_budget_crossing(&node, limit);
+    let execution_id = begin.execution_id.clone();
+    node.commit(Record::TurnBegin(begin.clone())).await.unwrap();
+    node.commit(Record::EffectResult(pb::EffectResult {
+        execution_id: execution_id.clone(),
+        effect: Some(effects[0].clone()),
+    }))
+    .await
+    .unwrap();
+    let recorded = node.store().db().open_effects(&execution_id).unwrap();
+    let result = node
+        .close_open_turn(
+            begin,
+            recorded,
+            kronik_core::error::ErrorCode::Unavailable,
+            "closed after the seal allowance was billed twice".into(),
+            false,
+            crate::erasure::Born::Lsn(1),
+        )
+        .await
+        .unwrap();
+    let committed = node.read_record(result.turn_id.lsn).await.unwrap().unwrap();
+    let Record::TurnRecord(closed) = committed.record else {
+        panic!("closing record is not a turn");
+    };
+    assert!(
+        closed
+            .effects
+            .iter()
+            .all(|e| e.request.is_some() && e.response.is_some()),
+        "payloads stripped: {:?}",
+        closed.outcome
+    );
+    assert_eq!(closed.compensations.len(), 1, "{:?}", closed.outcome);
+    let outcome = closed.outcome.as_ref().unwrap();
+    assert!(
+        !outcome.message.contains("left out") && !outcome.message.contains("orphans"),
+        "{outcome:?}"
+    );
+    let mut wrapped = Record::TurnRecord(closed);
+    assert_eq!(node.sealer().unseal_record(&mut wrapped), 0);
+    let Record::TurnRecord(closed) = wrapped else {
+        unreachable!("unseal keeps the turn record");
+    };
+    let body = closed.compensations[0]
+        .msg
+        .as_ref()
+        .unwrap()
+        .body
+        .as_ref()
+        .unwrap();
+    let pb::sealable::Value::Plain(body) = body.value.as_ref().unwrap() else {
+        panic!("compensation did not unseal");
+    };
+    assert!(body.starts_with(b"KEEP"), "{body:?}");
+    assert!(node.store().db().open_turns().unwrap().is_empty());
+}
+
+fn subject_bytes(bytes: Vec<u8>) -> pb::Sealable {
+    pb::Sealable::new_plain(Some("user:1".into()), bytes)
+}
+
+fn http_input() -> pb::Input {
+    pb::Input {
+        kind: Some(pb::input::Kind::Http(pb::HttpInput {
+            method: "POST".into(),
+            route: "/counter/{key}/{op}".into(),
+            sealed_path: Some(subject_bytes(b"/counter/a/call".to_vec())),
+            sealed_query: Some(subject_bytes(b"n=1".to_vec())),
+            headers: (0..8)
+                .map(|i| pb::Header {
+                    name: format!("x-h{i}"),
+                    value: Some(subject_bytes(format!("hv{i}").into_bytes())),
+                })
+                .collect(),
+            body: Some(pb::Body {
+                value: Some(pb::body::Value::Inline(subject_bytes(b"call".to_vec()))),
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+fn budget_begin(node: &Node) -> pb::TurnBegin {
+    pb::TurnBegin {
+        execution_id: "0123456789abcdef0123456789abcdef".into(),
+        actor: Some(
+            kronik_core::ids::ActorRef::parse("counter/a")
+                .unwrap()
+                .to_pb(),
+        ),
+        code_hash: vec![9; 32],
+        engine_version: kronik_runtime::ENGINE_VERSION.into(),
+        causal_key: Some(kronik_core::causal::root("seal-budget".into())),
+        logical_time_ms: 29,
+        random_seed: vec![6; 32],
+        config_epoch: node.epoch(),
+        input: Some(http_input()),
+    }
+}
+
+fn sized_call(begin: &pb::TurnBegin, body: Vec<u8>) -> pb::EffectRecord {
+    let key = begin.causal_key.as_ref().unwrap();
+    let to = kronik_core::ids::ActorRef::parse("counter/callee").unwrap();
+    let compensate = pb::Message {
+        name: "increment".into(),
+        content_type: "text/plain".into(),
+        body: Some(subject_bytes(body)),
+        blobs: Vec::new(),
+        retained_compensation_source: None,
+    };
+    let request = pb::CallEffectRequest {
+        to: Some(to.to_pb()),
+        msg: Some(message("increment")),
+        compensate: Some(compensate),
+        message_id: kronik_core::causal::message_id(key, 0),
+        fingerprint_version: 2,
+    };
+    pb::EffectRecord {
+        ordinal: 0,
+        kind: "actor.call".into(),
+        status: pb::EffectStatus::Ok as i32,
+        target: format!("actor:{to}"),
+        request: Some(subject_bytes(request.encode_to_vec())),
+        response: Some(subject_bytes(
+            pb::CallEffectResponse {
+                reply: Some(message("recorded-reply")),
+                turn_id: "main:1".into(),
+            }
+            .encode_to_vec(),
+        )),
+        fingerprint: vec![7; 32],
+        grounding: pb::Grounding::Exact as i32,
+        ..Default::default()
+    }
+}
+
+fn seal_copy(node: &Node, record: Record) -> Record {
+    let mut record = record;
+    node.seal(&mut record).unwrap();
+    record
+}
+
+fn closing_cost(
+    node: &Node,
+    begin: &pb::TurnBegin,
+    effect: &pb::EffectRecord,
+    unseal: bool,
+) -> usize {
+    let mut input = begin.input.clone().unwrap();
+    if unseal {
+        node.sealer().unseal_input(&mut input).unwrap();
+    }
+    let input_cost = crate::record_budget::input_cost(&mut input);
+    let key = begin.causal_key.as_ref().unwrap();
+    let actor = kronik_core::ids::ActorRef::from_pb(begin.actor.as_ref().unwrap());
+    let to = kronik_core::ids::ActorRef::parse("counter/callee").unwrap();
+    let bytes = super::request_bytes(node.sealer(), effect.request.as_ref()).unwrap();
+    let request = pb::CallEffectRequest::decode(bytes.as_ref()).unwrap();
+    let compensations = vec![compensation(
+        &actor,
+        key,
+        effect.ordinal,
+        &to,
+        request.compensate.unwrap(),
+    )];
+    let mut record = pb::TurnRecord {
+        execution_id: begin.execution_id.clone(),
+        actor: begin.actor.clone(),
+        code_hash: begin.code_hash.clone(),
+        engine_version: begin.engine_version.clone(),
+        causal_key: begin.causal_key.clone(),
+        logical_time_ms: begin.logical_time_ms,
+        random_seed: begin.random_seed.clone(),
+        input: begin.input.clone(),
+        effects: vec![effect.clone()],
+        outcome: Some(pb::Outcome {
+            kind: pb::OutcomeKind::Failed as i32,
+            error_code: kronik_core::error::ErrorCode::Unavailable.as_str().into(),
+            message: "closed after the seal allowance was billed twice".into(),
+            output: None,
+        }),
+        compensations,
+        config_epoch: begin.config_epoch,
+        ..Default::default()
+    };
+    if unseal {
+        node.unseal_effects(&mut record.effects);
+    }
+    crate::record_budget::turn_cost(&mut record, input_cost)
+}
+
+/// Largest compensation whose plaintext cost fits, and whose sealed cost does not.
+fn sealed_budget_crossing(node: &Node, limit: usize) -> (pb::TurnBegin, Vec<pb::EffectRecord>) {
+    let mut lo = 0usize;
+    let mut hi = limit;
+    let mut best = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let begin = budget_begin(node);
+        let mut body = b"KEEP".to_vec();
+        body.resize(body.len() + mid, b'x');
+        let effect = sized_call(&begin, body);
+        let Record::TurnBegin(sealed_begin) = seal_copy(node, Record::TurnBegin(begin)) else {
+            unreachable!("seal keeps the begin");
+        };
+        let Record::EffectResult(sealed) = seal_copy(
+            node,
+            Record::EffectResult(pb::EffectResult {
+                execution_id: sealed_begin.execution_id.clone(),
+                effect: Some(effect),
+            }),
+        ) else {
+            unreachable!("seal keeps the effect");
+        };
+        let sealed_effect = sealed.effect.unwrap();
+        let plain = closing_cost(node, &sealed_begin, &sealed_effect, true);
+        if plain <= limit {
+            let sealed_cost = closing_cost(node, &sealed_begin, &sealed_effect, false);
+            best = Some((plain, sealed_cost, sealed_begin, sealed_effect));
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let (plain, sealed, begin, effect) = best.expect("no plaintext closing record fits");
+    assert!(
+        sealed > limit,
+        "plaintext {plain} fits in {limit}, sealed {sealed} does too"
+    );
+    (begin, vec![effect])
+}

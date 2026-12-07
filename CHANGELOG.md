@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Closing an open turn no longer strips a record the gate admitted (#1242).**
+  The log stores sealed values. The close billed that ciphertext and then the
+  seal allowance again, so effect payloads and compensations that fit when the
+  turn ran were left out. It now bills the plaintext, as a live turn does.
+
 - **An erased subject's HTTP answer is no longer a successful call (#1245).**
   A tombstoned header, or a blob of the erased subject, is the call error
   `SUBJECT_ERASED` on a callee that committed, not a reply that keeps the
