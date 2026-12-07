@@ -817,7 +817,7 @@ impl pb::EffectRecord {
                     && self.observed_callee_status == Some(pb::EffectStatus::Ok as i32))
                 // Records from v0.5.0 carry the committed fact only in the
                 // error: the host wrote this exact text for a tombstoned
-                // answer, never for a failed callee turn.
+                // answer. A failed callee is not stored as these bytes.
                 || (self.status == pb::EffectStatus::Failed as i32
                     && self.callee_source.is_some()
                     && erased_call_error(&self.error)
