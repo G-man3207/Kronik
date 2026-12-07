@@ -1117,6 +1117,27 @@ fn failed_from_a(blob: &pb::BlobRef, execution_id: &str, message_id: &str) -> Re
     failed
 }
 
+fn taken_from_a(blob: &pb::BlobRef, execution_id: &str, message_id: &str) -> Record {
+    let taken = pb::input::Kind::Message(pb::MessageInput {
+        source: pb::MessageSource::Actor as i32,
+        sender: Some(pb::ActorRef {
+            kind: "media".into(),
+            key: "a".into(),
+        }),
+        msg: Some(msg_with(vec![blob.clone()])),
+        message_id: message_id.into(),
+        ..Default::default()
+    });
+    let mut consumed = turn(execution_id, taken, true, vec![], vec![], vec![]);
+    if let Record::TurnRecord(rec) = &mut consumed {
+        rec.actor = Some(pb::ActorRef {
+            kind: "media".into(),
+            key: "b".into(),
+        });
+    }
+    consumed
+}
+
 fn release_count(db: &StateDb) -> i64 {
     db.conn
         .query_row("SELECT count(*) FROM blob_charge_releases", [], |r| {
@@ -1242,4 +1263,141 @@ fn erase_again_after_a_staged_dead_letter_keeps_the_charge() {
     )])
     .unwrap();
     assert_settled(&db, &blob);
+}
+
+/// Ending a pin after the sender's quota has already dropped the blob,
+/// because the subject was erased at or before the sender's last turn, must
+/// not put those bytes back. A blob erased after that turn, and a blob that
+/// was not erased, still count until the sender's next turn (ADR 0119).
+#[test]
+fn a_release_of_a_blob_already_dropped_by_erasure_adds_nothing() {
+    let stayed = subject_blob(0x61, 40);
+    let early = subject_blob(0x62, 15);
+    let orphan = subject_blob(0x63, 7);
+    let plain = blob(0x64, 9);
+    let mut db = db();
+    let send = |blob: &pb::BlobRef, id: &str, ordinal: u32| pb::OutboundMessage {
+        to: Some(pb::ActorRef {
+            kind: "media".into(),
+            key: "b".into(),
+        }),
+        msg: Some(msg_with(vec![blob.clone()])),
+        ordinal,
+        message_id: id.into(),
+    };
+    db.apply(&[at(
+        1,
+        turn(
+            "e1",
+            operator(),
+            true,
+            vec![],
+            vec![
+                send(&stayed, "m-stay", 1),
+                send(&early, "m-early", 2),
+                send(&orphan, "m-orphan", 3),
+                send(&plain, "m-plain", 4),
+            ],
+            vec![],
+        ),
+    )])
+    .unwrap();
+    let all = stayed.size + early.size + orphan.size + plain.size;
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), all);
+
+    db.apply(&[at(
+        2,
+        Record::Erasure(pb::Erasure {
+            subject: SUBJECT.into(),
+            key_version: 1,
+            ..Default::default()
+        }),
+    )])
+    .unwrap();
+    // Erased after the sender's last turn: the mailbox pins remain and
+    // still count.
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), all);
+    assert_eq!(
+        sources(&db, &stayed.hash),
+        [(source::MAILBOX, "m-stay".into())]
+    );
+    assert!(db.charged_by_pin("media", "a", &early.hash).unwrap());
+
+    db.apply(&[at(3, taken_from_a(&early, "e-early", "m-early"))])
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), all);
+    assert!(db.charged_by_pin("media", "a", &early.hash).unwrap());
+    assert_eq!(
+        release_row(&db),
+        ("media/a".into(), early.hash.clone(), early.size as i64, 3)
+    );
+
+    db.apply(&[at(4, turn("e4", operator(), true, vec![], vec![], vec![]))])
+        .unwrap();
+    // The early release settled. Pins of the erased blobs remain and count
+    // for nothing. The plain blob is still pinned.
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), plain.size);
+    assert!(!db.charged_by_pin("media", "a", &stayed.hash).unwrap());
+    assert!(!db.charged_by_pin("media", "a", &early.hash).unwrap());
+    assert!(db.charged_by_pin("media", "a", &plain.hash).unwrap());
+    assert_eq!(release_count(&db), 0);
+    assert_eq!(
+        sources(&db, &stayed.hash),
+        [(source::MAILBOX, "m-stay".into())]
+    );
+
+    // A release row already there, after last_lsn, must not count.
+    db.conn
+        .execute(
+            "INSERT INTO blob_charge_releases (actor, hash, size, lsn) \
+             VALUES ('media/a', ?1, ?2, 5)",
+            rusqlite::params![stayed.hash, stayed.size as i64],
+        )
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), plain.size);
+    assert!(!db.charged_by_pin("media", "a", &stayed.hash).unwrap());
+    db.conn
+        .execute("DELETE FROM blob_charge_releases", [])
+        .unwrap();
+
+    db.apply(&[at(5, taken_from_a(&stayed, "e-stay", "m-stay"))])
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), plain.size);
+    assert!(!db.charged_by_pin("media", "a", &stayed.hash).unwrap());
+    assert_eq!(
+        release_count(&db),
+        0,
+        "unpin does not release a dropped blob"
+    );
+    assert!(sources(&db, &stayed.hash).is_empty());
+
+    db.conn
+        .execute("DELETE FROM mailbox WHERE message_id = 'm-orphan'", [])
+        .unwrap();
+    let tx = db.conn.transaction().unwrap();
+    assert_eq!(prune_orphan_pins(&tx, source::MAILBOX, Some(8)).unwrap(), 1);
+    tx.commit().unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), plain.size);
+    assert!(!db.charged_by_pin("media", "a", &orphan.hash).unwrap());
+    assert_eq!(
+        release_count(&db),
+        0,
+        "prune does not release a dropped blob"
+    );
+    assert!(sources(&db, &orphan.hash).is_empty());
+
+    db.apply(&[at(6, taken_from_a(&plain, "e-plain", "m-plain"))])
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), plain.size);
+    assert!(db.charged_by_pin("media", "a", &plain.hash).unwrap());
+    assert_eq!(
+        release_row(&db),
+        ("media/a".into(), plain.hash.clone(), plain.size as i64, 6)
+    );
+
+    db.apply(&[at(7, turn("e7", operator(), true, vec![], vec![], vec![]))])
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), 0);
+    assert!(!db.charged_by_pin("media", "a", &plain.hash).unwrap());
+    assert_eq!(release_count(&db), 0, "the plain release settled");
 }
