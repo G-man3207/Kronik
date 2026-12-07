@@ -737,6 +737,15 @@ impl Node {
             if !rewritten.changed {
                 continue;
             }
+            let through = rewritten
+                .offsets
+                .last()
+                .map(|(lsn, _)| *lsn)
+                .unwrap_or(start);
+            // The group's reader and entry cache still hold this segment's
+            // old bytes. Wait until they are dropped, so a follower that
+            // asks after this returns is not served the pre-rewrite image.
+            self.note_segment_rewritten(start, through).await;
             #[cfg(test)]
             crate::durable::test_ops::point(&path, "resealed")
                 .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reseal: {e}")))?;

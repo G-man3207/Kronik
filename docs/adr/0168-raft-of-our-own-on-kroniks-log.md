@@ -4,7 +4,8 @@
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-11-30)
 - **Date:** 2026-11-30, amended 2026-12-03 (the seeds and the planted bugs of
-  the verification) and 2026-12-05 (when a follower saves its state)
+  the verification), 2026-12-05 (when a follower saves its state) and
+  2026-12-07 (a reseal's new envelopes)
 
 ## Context
 
@@ -134,3 +135,12 @@ term. `a_state_saved_ahead_of_its_log_is_saved_again_before_entries_follow`
 checks it directly, from a cut that was not followed by its save, and
 `a_follower_persists_its_state_only_when_an_append_changes_it` checks which
 appends save the state.
+
+## Amendment 2026-12-07: a reseal's leader sends the new envelopes
+
+A privacy reseal rewrites a closed segment in place (#1254). A follower
+still stores the leader's envelopes byte for byte, and a committed entry's
+LSN does not move, but the envelopes are the ones in the file after that
+rewrite. The group's reader and entry cache drop that segment before the
+reseal returns, so a follower that does not already have it is sent the
+file. One that stored the old envelopes does not ask again.

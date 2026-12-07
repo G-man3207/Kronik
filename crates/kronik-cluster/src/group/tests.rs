@@ -585,6 +585,84 @@ async fn behind_the_cache() {
     assert_eq!(c.records(behind).await, c.records(leader).await);
 }
 
+/// A privacy reseal rewrites a closed segment in place. A follower that
+/// asks after [`Group::segment_rewritten`] is sent the file, not the
+/// envelopes the group cached (#1254).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewritten_closed_segment_is_not_served_from_the_group_cache() {
+    within(rewritten_segment_is_reread())
+        .await
+        .expect("in time");
+}
+
+fn policy_text(records: &[(Lsn, kronik_proto::Record)]) -> Vec<(Lsn, String)> {
+    records
+        .iter()
+        .filter_map(|(lsn, record)| match record {
+            kronik_proto::Record::Policy(p) => Some((*lsn, p.rules_toml.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn rewritten_segment_is_reread() {
+    // Five voters: two can miss the rewrite and the leader still commits.
+    let c = Cluster::start_cached(5, CACHE_BYTES, |_| None).await;
+    let leader = c.leader().await;
+    let mut others = (1..=5).filter(|id| *id != leader);
+    let stale = others.next().unwrap();
+    let fresh = others.next().unwrap();
+    let g = c.group(leader);
+    let log = c.dirs[(leader - 1) as usize].path().join("log");
+    committed_until(&c.group(stale), 1).await;
+    committed_until(&c.group(fresh), 1).await;
+    c.net.cut.lock().unwrap().insert(stale);
+    c.net.cut.lock().unwrap().insert(fresh);
+    let mut last = 0;
+    let mut n = 0u32;
+    while kronik_log::segment_starts(&log).unwrap().len() < 2 {
+        n += 1;
+        last = g.propose(policy(n)).await.unwrap();
+        assert!(n < 80, "the segment never closed");
+    }
+    let starts = kronik_log::segment_starts(&log).unwrap();
+    let path = log.join(kronik_log::segment_name(starts[0]));
+    kronik_log::rewrite_segment(&path, |_lsn, record| {
+        let kronik_proto::Record::Policy(p) = record else {
+            return Ok(false);
+        };
+        p.rules_toml.push_str("-resealed");
+        Ok(true)
+    })
+    .unwrap();
+    // The entry cache still holds the pre-rewrite envelopes.
+    c.net.cut.lock().unwrap().remove(&stale);
+    committed_until(&c.group(stale), last).await;
+    let stale_policies = policy_text(&c.records(stale).await);
+    assert!(
+        !stale_policies.is_empty(),
+        "the closed segment held no policy to rewrite"
+    );
+    assert!(
+        stale_policies
+            .iter()
+            .all(|(_, text)| !text.ends_with("-resealed")),
+        "the cache already served the rewritten file: {stale_policies:?}"
+    );
+    g.segment_rewritten(starts[0], starts[1] - 1).await;
+    c.net.cut.lock().unwrap().remove(&fresh);
+    committed_until(&c.group(fresh), last).await;
+    let fresh_policies = policy_text(&c.records(fresh).await);
+    assert_eq!(fresh_policies, policy_text(&c.records(leader).await));
+    assert!(
+        fresh_policies
+            .iter()
+            .any(|(_, text)| text.ends_with("-resealed")),
+        "the follower was not sent the rewritten segment"
+    );
+    assert_ne!(fresh_policies, stale_policies);
+}
+
 /// The events logged on the thread that holds its guard, one line each.
 #[derive(Clone, Default)]
 struct Lines(Arc<StdMutex<Vec<String>>>);

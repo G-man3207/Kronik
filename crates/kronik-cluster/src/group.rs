@@ -154,6 +154,13 @@ enum Input {
     },
     /// The running fetch ended: `None` when the driver gave it up.
     Fetched(Option<Result<(), String>>),
+    /// A closed segment was rewritten in place: drop it from the reader
+    /// and the entry cache, then answer.
+    SegmentRewritten {
+        start: Lsn,
+        through: Lsn,
+        done: oneshot::Sender<()>,
+    },
 }
 
 /// An append whose [`GroupConfig::before_write`] fetch runs off the driver.
@@ -273,6 +280,25 @@ impl Group {
 
     pub fn deliver(&self, env: Envelope, entries: Bytes) {
         self.send(Input::Message(Box::new(env), entries));
+    }
+
+    /// Drops a closed segment the log rewrote in place, and returns once
+    /// the driver has dropped it, so the next send reads the file.
+    /// `through` is the segment's last LSN.
+    pub async fn segment_rewritten(&self, start: Lsn, through: Lsn) {
+        let (done, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Input::SegmentRewritten {
+                start,
+                through,
+                done,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let _ = rx.await;
     }
 
     pub fn status(&self) -> GroupStatus {
@@ -454,6 +480,19 @@ impl Cache {
         for (_, b) in self.entries.split_off(&from) {
             self.bytes -= b.len();
         }
+    }
+
+    /// Drops entries from `from` through `through`, inclusive: that segment
+    /// was rewritten in place.
+    fn drop_range(&mut self, from: Lsn, through: Lsn) {
+        if through < from {
+            return;
+        }
+        let kept = self.entries.split_off(&through.saturating_add(1));
+        for (_, bytes) in self.entries.split_off(&from) {
+            self.bytes = self.bytes.saturating_sub(bytes.len());
+        }
+        self.entries.extend(kept);
     }
 }
 
@@ -677,6 +716,15 @@ impl Driver {
                 let _ = commits.send(Ok(last));
                 self.writer = Some((commits, append));
                 let _ = done.send(Ok(()));
+            }
+            Input::SegmentRewritten {
+                start,
+                through,
+                done,
+            } => {
+                self.reader.forget_segment(start);
+                self.cache.drop_range(start, through);
+                let _ = done.send(());
             }
         }
         Ok(())
@@ -1231,3 +1279,26 @@ async fn save(env: &Env, path: &std::path::Path, p: &Persistent) -> Result<(), S
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_rewritten_segment_drops_only_its_cached_entries() {
+        let mut cache = Cache {
+            limit: 64,
+            ..Default::default()
+        };
+        cache.insert(1, Bytes::from_static(b"old"));
+        cache.insert(2, Bytes::from_static(b"also"));
+        cache.insert(4, Bytes::from_static(b"later"));
+        cache.drop_range(1, 2);
+        assert!(!cache.entries.contains_key(&1));
+        assert!(!cache.entries.contains_key(&2));
+        assert_eq!(&cache.entries[&4][..], b"later");
+        assert_eq!(cache.bytes, 5);
+        cache.drop_range(9, 8);
+        assert_eq!(cache.entries.len(), 1);
+    }
+}
