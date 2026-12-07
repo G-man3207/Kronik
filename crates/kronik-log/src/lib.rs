@@ -1050,11 +1050,24 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                     }
                     let scan = scan_entries(&image, &h, Lsn::MAX, Lsn::MAX, no_records)?;
                     last_record = scanned_last(start, &scan);
+                    // Kind 255 consumes no LSN, so a CRC-valid one must not
+                    // license truncating an acknowledged suffix.
+                    if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {
+                        return Err(corrupt(format!(
+                            "the active segment {} is invalid at offset {} (lsn {}), \
+                                 but records through lsn {} were acknowledged and \
+                                 applied: an acknowledged record is damaged, not a torn \
+                                 tail, and nothing was truncated. Keep the data \
+                                 directory; restore it from a shipped copy or a backup",
+                            path.display(),
+                            scan.valid_end,
+                            scan.next_lsn,
+                            cfg.acknowledged_through
+                        )));
+                    }
                     if scan.ends_with_footer {
-                        // Closed. Do not append after the footer. A torn
-                        // tail after a valid footer is truncated so a
-                        // later read does not see a corrupt closed
-                        // segment; the next segment starts at next_lsn.
+                        // Junk past the applied LSN: truncate it so a later
+                        // read does not see a corrupt closed segment.
                         if scan.has_tail {
                             let file = env.fs.open(path, OpenMode::ReadWriteCreate).await?;
                             truncated_bytes = image.len() as u64 - scan.valid_end;
@@ -1067,22 +1080,6 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                             scan.next_lsn,
                         )
                     } else {
-                        if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {
-                            // A torn write can only hit the batch being
-                            // written when the process died; an
-                            // applied record was fsynced before.
-                            return Err(corrupt(format!(
-                                "the active segment {} is invalid at offset {} (lsn {}), \
-                                     but records through lsn {} were acknowledged and \
-                                     applied: an acknowledged record is damaged, not a torn \
-                                     tail, and nothing was truncated. Keep the data \
-                                     directory; restore it from a shipped copy or a backup",
-                                path.display(),
-                                scan.valid_end,
-                                scan.next_lsn,
-                                cfg.acknowledged_through
-                            )));
-                        }
                         let file = env.fs.open(path, OpenMode::ReadWriteCreate).await?;
                         let mut offset = scan.valid_end;
                         if scan.has_tail && cfg.mutation == Some(Mutation::NoTruncateTail) {
