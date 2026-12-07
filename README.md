@@ -20,7 +20,7 @@ a reviewer signs in with OIDC to read a diff and approve it.
 [Project status](https://github.com/G-man3207/Kronik/wiki/Project-status) ·
 [Build brief](https://github.com/G-man3207/Kronik/wiki/Build-Brief)
 
-> **Status: pre-alpha.** Kronik is not ready for production, and interfaces
+> **Status: beta.** Kronik is not ready for production, and interfaces
 > may change between releases. See [Status](#status).
 
 ## Install
