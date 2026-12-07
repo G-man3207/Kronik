@@ -1372,3 +1372,134 @@ fn cluster_records_v1() {
         );
     }
 }
+
+/// Decodes the committed fixture for `record` and checks `validate` accepts
+/// the sample. Kinds 11 to 14 have an empty field check; this is what still
+/// accepts them.
+fn pinned(name: &str, record: &Record) -> Record {
+    record.validate().unwrap();
+    decoded(name, record)
+}
+
+/// Kinds 1, 7 and 11 to 14 had no committed hex, so a field-number change on
+/// them did not fail this suite. The identity fields are non-default, so they
+/// are in the bytes.
+#[test]
+fn envelope_records_v1() {
+    let audit = Some(pb::Audit {
+        token_id: "admin".into(),
+        reason: "recorded".into(),
+        wall_time_ms: 1_793_000_000_000,
+    });
+    let actor = Some(pb::ActorRef {
+        kind: "billing".into(),
+        key: "a".into(),
+    });
+    let begin = Record::TurnBegin(pb::TurnBegin {
+        execution_id: "00112233445566778899aabbccddeeff".into(),
+        actor: actor.clone(),
+        code_hash: vec![7; 32],
+        engine_version: "kronik-0.6.0+wasmtime-50.0.4".into(),
+        causal_key: Some(pb::CausalKey {
+            root: "r1".into(),
+            path: vec![],
+        }),
+        logical_time_ms: 1_700_000_000_000,
+        random_seed: vec![9; 32],
+        input: Some(pb::Input {
+            kind: Some(pb::input::Kind::Migrate(pb::MigrateInput {
+                from_schema_version: 1,
+                to_schema_version: 2,
+            })),
+        }),
+        config_epoch: 4,
+    });
+    let Record::TurnBegin(b) = pinned("turn-begin-v1", &begin) else {
+        panic!("TurnBegin");
+    };
+    assert_eq!(b.execution_id, "00112233445566778899aabbccddeeff");
+    assert_eq!(b.actor, actor);
+
+    let rules = "[[rule]]\nname = \"floor\"\nwhen = \"true\"\naction = \"deny\"\n";
+    let Record::Policy(p) = pinned(
+        "policy-v1",
+        &Record::Policy(pb::Policy {
+            epoch: 3,
+            rules_toml: rules.into(),
+            rules_hash: vec![0xab; 32],
+            audit: audit.clone(),
+        }),
+    ) else {
+        panic!("Policy");
+    };
+    assert_eq!(p.rules_toml, rules);
+
+    let Record::BranchCreated(created) = pinned(
+        "branch-created-v1",
+        &Record::BranchCreated(pb::BranchCreated {
+            branch: "p-0123456789ab".into(),
+            parent_branch: "main".into(),
+            fork_lsn: 40,
+            no_pii: true,
+            proposal_id: "p-0123456789ab".into(),
+            audit: audit.clone(),
+        }),
+    ) else {
+        panic!("BranchCreated");
+    };
+    assert_eq!(
+        (created.branch.as_str(), created.fork_lsn),
+        ("p-0123456789ab", 40)
+    );
+
+    let Record::Erasure(erasure) = pinned(
+        "erasure-v1",
+        &Record::Erasure(pb::Erasure {
+            epoch: 8,
+            subject: "user:1".into(),
+            key_version: 2,
+            audit: audit.clone(),
+        }),
+    ) else {
+        panic!("Erasure");
+    };
+    assert_eq!(erasure.subject, "user:1");
+
+    let Record::EngineUpgrade(upgrade) = pinned(
+        "engine-upgrade-v1",
+        &Record::EngineUpgrade(pb::EngineUpgrade {
+            epoch: 9,
+            from_engine_version: "kronik-0.6.0+wasmtime-50.0.4".into(),
+            to_engine_version: "kronik-0.7.0+wasmtime-50.0.4".into(),
+            effective_lsn: 80,
+            check_report_hash: vec![0xcd; 32],
+            checked_through_lsn: 90,
+            audit,
+        }),
+    ) else {
+        panic!("EngineUpgrade");
+    };
+    assert_eq!(
+        (
+            upgrade.from_engine_version.as_str(),
+            upgrade.to_engine_version.as_str()
+        ),
+        (
+            "kronik-0.6.0+wasmtime-50.0.4",
+            "kronik-0.7.0+wasmtime-50.0.4"
+        )
+    );
+
+    let Record::SnapshotMarker(marker) = pinned(
+        "snapshot-marker-v1",
+        &Record::SnapshotMarker(pb::SnapshotMarker {
+            snapshot_id: "s-0123456789ab".into(),
+            lsn: 40,
+            manifest_hash: vec![0x11; 32],
+            engine_version: "kronik-0.7.0+wasmtime-50.0.4".into(),
+        }),
+    ) else {
+        panic!("SnapshotMarker");
+    };
+    assert_eq!(marker.lsn, 40);
+}
