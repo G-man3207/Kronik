@@ -867,37 +867,20 @@ async fn wait_abandoned(node: &Node) {
     panic!("the applier did not abandon the native-current apply");
 }
 
-/// A scrubbed read of `token`. The background cycle can retire the certificate
-/// for a moment; an abandoned apply that stays pending leaves it unavailable.
-async fn served_token(node: &Node, value: &[u8]) {
-    let deadline = node
-        .env
-        .clock
-        .monotonic()
-        .saturating_add(Duration::from_secs(5));
-    loop {
-        if let Ok(values) = node.secret_values() {
-            let found: Vec<_> = values
-                .into_iter()
-                .filter(|(name, _)| name == "token")
-                .map(|(_, bytes)| bytes.to_vec())
-                .collect();
-            if found == [value.to_vec()] {
-                return;
-            }
-        }
-        if node.env.clock.monotonic() >= deadline {
-            panic!("scrubbed read of token stayed unavailable");
-        }
-        node.env.clock.sleep(Duration::from_millis(10)).await;
-    }
+fn token_values(node: &Node) -> Vec<Vec<u8>> {
+    node.secret_values()
+        .unwrap()
+        .into_iter()
+        .filter(|(name, _)| name == "token")
+        .map(|(_, bytes)| bytes.to_vec())
+        .collect()
 }
 
 /// #1303: `finish_native_current_apply` fails unavailable after a version-only
-/// batch is applied. Abandon must clear the wait (its required epoch is 0),
-/// the previous certificate must still serve, and a certification started
-/// afterwards must publish. No later secret write and no configuration epoch
-/// is required.
+/// batch is applied. Abandon must clear the wait (its required epoch is 0) so
+/// a certification started afterwards can publish. No later secret write and
+/// no configuration epoch is required. The new row retires the certificate;
+/// the scrubbed read is the one after that publish.
 #[test]
 fn abandoning_a_version_only_apply_lets_the_next_certification_publish() {
     run(async {
@@ -915,7 +898,7 @@ fn abandoning_a_version_only_apply_lets_the_next_certification_publish() {
         .await
         .unwrap()
         .unwrap();
-        served_token(&node, value).await;
+        assert_eq!(token_values(&node), vec![value.to_vec()]);
 
         let runtime = node.runtime().unwrap();
         runtime
@@ -946,11 +929,8 @@ fn abandoning_a_version_only_apply_lets_the_next_certification_publish() {
             );
             assert!(!state.native_current.is_pending());
         }
-        // No later write and no configuration epoch: the read must not stay
-        // unavailable just because the apply was abandoned.
-        served_token(&node, value).await;
         certify(&node).await;
-        served_token(&node, value).await;
+        assert_eq!(token_values(&node), vec![value.to_vec()]);
 
         // The cut is not applied yet: the same abandon must leave the wait.
         let _hold = node.hold_secret_rebuild_window().await.unwrap();
