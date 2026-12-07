@@ -498,7 +498,9 @@ Long-lived connections ([Connections](https://github.com/G-man3207/Kronik/wiki/C
   that stops reading is closed as a slow consumer within `ping_timeout`.
 - **`connection:send-now`** sends during a turn, before it commits, and
   needs its grant (always delivery class `unsafe`); buffered `send`,
-  `broadcast` and `close` on the actor's own connections need none.
+  `broadcast` and `close` on the actor's own connections need none. A
+  revealed secret in the frame is replaced with `[secret:<name>]` before
+  it is sent or recorded, the same as a buffered send.
 - **Closing a client.** An operator closes any open connection, such as an
   abusive client's, with `kronik connections close` (scope `operate`); the
   reason is audited.

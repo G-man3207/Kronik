@@ -16,7 +16,7 @@ use kronik::actor::connections::{
 use kronik::actor::types::{
     ActorRef, HandlerError, Header, HttpBody, HttpResponse, Input, Manifest, Message, Output, Route,
 };
-use kronik::actor::{context, messaging, state};
+use kronik::actor::{context, messaging, secrets, state};
 
 struct Room;
 
@@ -377,6 +377,24 @@ impl ConnectionGuest for Room {
                     Err(SendError::Denied(m)) => format!("now denied {m}"),
                 };
                 connections::send(&conn, &Frame::Text(answer));
+            }
+            "leak" => {
+                let value = secrets::reveal(arg.trim())
+                    .map_err(|e| HandlerError::Failed(format!("reveal: {e}")))?;
+                match connections::send_now(&conn, &Frame::Text(value.clone())) {
+                    Ok(()) => connections::send(&conn, &Frame::Text(value)),
+                    Err(SendError::OutcomeUnknown) => {
+                        return Err(HandlerError::Failed(
+                            "send-now: the outcome is unknown".to_string(),
+                        ));
+                    }
+                    Err(SendError::Closed) => {
+                        return Err(HandlerError::Failed("send-now: closed".to_string()));
+                    }
+                    Err(SendError::Denied(m)) => {
+                        return Err(HandlerError::Failed(format!("send-now: {m}")));
+                    }
+                }
             }
             "fail" => return Err(HandlerError::Failed("the frame failed on request".to_string())),
             "trap" => panic!("the frame trapped on request"),

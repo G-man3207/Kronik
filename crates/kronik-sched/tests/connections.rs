@@ -1360,3 +1360,200 @@ fn send_now_results(records: &[Record], execution_id: &str) -> Vec<pb::EffectRec
         .filter(|e| e.kind == "connection.send-now")
         .collect()
 }
+
+fn opened(p: &Proc, sealable: &pb::Sealable) -> Vec<u8> {
+    p.node
+        .sealer()
+        .open(sealable)
+        .into_owned()
+        .unwrap_or_else(|| panic!("unreadable effect payload"))
+}
+
+fn opened_send_now(p: &Proc, e: &pb::EffectRecord) -> pb::ConnectionSendRequest {
+    use prost::Message as _;
+    let bytes = opened(p, e.request.as_ref().expect("send-now request"));
+    pb::ConnectionSendRequest::decode(bytes.as_slice()).unwrap()
+}
+
+fn grant_cap(p: &Proc, cap: &str) {
+    p.rt.block_on(p.node.grant(
+        "room",
+        cap,
+        None,
+        None,
+        kronik_effects::InForks::default(),
+        audit(),
+        false,
+        p.node.local_operator_authority().unwrap(),
+    ))
+    .unwrap();
+}
+
+fn scan_secret(dir: &Path, needle: &[u8]) -> Vec<String> {
+    fn walk(dir: &Path, needle: &[u8], hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, needle, hits);
+            } else if std::fs::read(&path)
+                .unwrap()
+                .windows(needle.len())
+                .any(|w| w == needle)
+            {
+                hits.push(path.display().to_string());
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    walk(dir, needle, &mut hits);
+    hits
+}
+
+/// I8: a revealed secret in a `send-now` frame is the placeholder on the
+/// socket and in the effect request, as it is in the buffered `send` of
+/// the same bytes. Privacy mode does not change that.
+#[test]
+fn a_send_now_of_a_revealed_secret_is_scrubbed_like_a_buffered_send() {
+    const SECRET: &str = "send-now-secret-91c4e7";
+    const NAME: &str = "room-token";
+    let placeholder = format!("[secret:{NAME}]");
+    for mode in [pb::PrivacyState::Off, pb::PrivacyState::On] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path());
+        p.deploy(ROOM, false).unwrap();
+        p.rt.block_on(p.node.set_privacy_mode(
+            mode,
+            audit(),
+            false,
+            p.node.local_operator_authority().unwrap(),
+        ))
+        .unwrap();
+        p.rt.block_on(p.node.secret_set(
+            NAME,
+            SECRET.as_bytes().to_vec(),
+            &audit(),
+            false,
+            p.node.local_operator_authority().unwrap(),
+        ))
+        .unwrap();
+        grant_send_now(&p);
+        grant_cap(&p, "secret-reveal:room-token");
+        let (a, ta) = p.join("lobby", "ada");
+        p.frame(&a, "leak room-token");
+        p.wait_until("the scrubbed frames", |_| {
+            frames(&ta.recording())
+                .iter()
+                .filter(|(_, text)| text == &placeholder)
+                .count()
+                >= 2
+        });
+        let sent: Vec<String> = frames(&ta.recording())
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(
+            sent.iter().all(|text| !text.contains(SECRET)),
+            "{mode:?}: the socket has the secret: {sent:?}"
+        );
+        let t = last_turn(&p, "lobby");
+        assert!(t.outcome.unwrap().kind == pb::OutcomeKind::Committed as i32);
+        let send_now = t
+            .effects
+            .iter()
+            .find(|e| e.kind == "connection.send-now")
+            .expect("send-now effect");
+        let req = opened_send_now(&p, send_now);
+        assert_eq!(req.data, placeholder.as_bytes(), "{mode:?}");
+        let buffered = t
+            .connection_ops
+            .iter()
+            .find_map(|op| match &op.op {
+                Some(pb::connection_op::Op::Send(frame)) => frame.data.as_ref(),
+                _ => None,
+            })
+            .expect("buffered send");
+        assert_eq!(opened(&p, buffered), placeholder.as_bytes(), "{mode:?}");
+        drop(p);
+        let leaks = scan_secret(dir.path(), SECRET.as_bytes());
+        assert!(leaks.is_empty(), "{mode:?}: the secret is in {leaks:?}");
+    }
+}
+
+/// A crash after the scrubbed frame was handed over does not send the
+/// secret again: the re-run records the placeholder and does not send.
+#[test]
+fn a_rerun_of_send_now_does_not_send_the_revealed_secret() {
+    const SECRET: &str = "send-now-rerun-4c1d9e";
+    const PLACEHOLDER: &str = "[secret:room-token]";
+    let dir = tempfile::tempdir().unwrap();
+    let conn = {
+        let p = start_proc(
+            dir.path(),
+            NodeConfig {
+                concurrency: 8,
+                test_hold_after_send_now: true,
+                ..NodeConfig::default()
+            },
+        );
+        p.deploy(ROOM, false).unwrap();
+        p.rt.block_on(p.node.secret_set(
+            "room-token",
+            SECRET.as_bytes().to_vec(),
+            &audit(),
+            false,
+            p.node.local_operator_authority().unwrap(),
+        ))
+        .unwrap();
+        grant_send_now(&p);
+        grant_cap(&p, "secret-reveal:room-token");
+        let (conn, ta) = p.join("lobby", "ada");
+        p.frame(&conn, "leak room-token");
+        p.wait_until("the scrubbed send-now", |_| {
+            frames(&ta.recording())
+                .iter()
+                .any(|(_, text)| text == PLACEHOLDER)
+        });
+        assert!(
+            frames(&ta.recording())
+                .iter()
+                .all(|(_, text)| !text.contains(SECRET)),
+            "the first send wrote the secret"
+        );
+        conn
+    };
+    let p = start(dir.path());
+    p.wait_until("the re-run and the restart close", |p| {
+        p.row(&conn).is_some_and(|r| r.closed_lsn.is_some())
+    });
+    let turns = p
+        .node
+        .store()
+        .db()
+        .history("room", "lobby", None, 10)
+        .unwrap();
+    let rerun = turns
+        .into_iter()
+        .map(|r| p.record(r.lsn))
+        .find(|t| !t.effects.is_empty())
+        .unwrap();
+    let send_now = rerun
+        .effects
+        .iter()
+        .find(|e| e.kind == "connection.send-now")
+        .expect("send-now effect");
+    let req = opened_send_now(&p, send_now);
+    assert_eq!(send_now.status, pb::EffectStatus::OutcomeUnknown as i32);
+    assert_eq!(req.data, PLACEHOLDER.as_bytes());
+    assert_eq!(
+        rerun
+            .effects
+            .iter()
+            .filter(|e| e.kind == "connection.send-now")
+            .count(),
+        1,
+        "the re-run sent again"
+    );
+    drop(p);
+    let leaks = scan_secret(dir.path(), SECRET.as_bytes());
+    assert!(leaks.is_empty(), "the re-run wrote the secret: {leaks:?}");
+}
