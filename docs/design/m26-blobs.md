@@ -254,6 +254,7 @@ The applier (single writer, LSN order, the same transaction as
 | `TurnRecord`, committed | `blob_refs`: `RETAIN` inserts (ignore if present), `RELEASE` deletes; each message: with its `mailbox` row, pins 1; each timer `SCHEDULE`: replace the timer's pins 2; `CANCEL`: delete them |
 | `TurnRecord`, failed | each compensation: with its `mailbox` row, pins 1 |
 | `TurnRecord`, by input | message from the mailbox: delete its pins 1; timer: delete its pins 2; a failed message or timer becomes a dead letter: pins 3; a resend: delete the pins 3 of the dead letter it resends; a call (callee): with its `deliveries` row, pins 5; an HTTP input with an idempotency key: replace the key's pins 4 |
+| `OutboxDelivered` | delete pins 1 of each message id, at the record's LSN, writing `blob_charge_releases` so the sender's charge lasts until its next turn (ADR 0119), as a delivery on this shard does |
 | `TurnRecord`, always | delete pins 6 and 7 of its execution id |
 | `Erasure` | mark the subject's rows with key version up to the record's erased, at the record's LSN (`erased_lsn`); after the apply commits, the node deletes their files (§9.3) |
 | `StateRebase` switch | `blob_refs` and the pins follow the rows the switch replaces (holds of the rebased actors, their mailbox, timers, dead letters, deliveries and ingress keys), as the switch does for `kv` |

@@ -361,10 +361,12 @@ ADR 0171 records the decisions; this is how they run.
    leader (`/run/<s>`), which deduplicates on the message id (`deliveries`,
    as within a node), takes the actor's messages in order and answers once
    the turn that took each one has committed. The sender then writes
-   `OutboxDelivered`, which removes the rows. A crash on either side, a
-   lost answer or a leader change leaves the rows; they go again and are
-   answered as delivered. Messages carry the sender's logical time, and the
-   receiver's turn does not go below it (I15). The blobs a message, a call
+   `OutboxDelivered`, which removes the rows and their pins. The sender's
+   charge lasts until its next turn, as a delivery on this shard does
+   (ADR 0119). A crash on either side, a lost answer or a leader change
+   leaves the rows; they go again and are answered as delivered. Messages
+   carry the sender's logical time, and the receiver's turn does not go
+   below it (I15). The blobs a message, a call
    or a call's answer references are brought into the receiving node's
    store before it runs the input or records the answer: from another store
    of the member, or else from the member that sent it, leased until the

@@ -7,7 +7,8 @@
 //! The sender's outbox for that shard takes the messages in order, in
 //! batches, to the shard's leader, which deduplicates them on their message
 //! id and answers once each turn that took one has committed; the sender
-//! then writes `OutboxDelivered`, which removes the rows. A node that stops
+//! then writes `OutboxDelivered`, which removes the rows and their pins.
+//! The sender's charge lasts until its next turn. A node that stops
 //! before that sends them again from its mailbox when it starts, and the
 //! receiver answers the ones it has as delivered: each runs once.
 //!

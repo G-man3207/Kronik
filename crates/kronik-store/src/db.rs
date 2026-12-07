@@ -965,11 +965,13 @@ impl StateDb {
                 | Record::ClusterConfig(_)
                 | Record::ClusterMeta(_) => {}
                 // A leader of another shard took these messages (M16): their
-                // rows leave this shard's mailbox, as a delivery here does.
+                // rows leave this shard's mailbox, as a delivery here does,
+                // and the pin's charge lasts until the sender's next turn.
                 Record::OutboxDelivered(o) => {
                     let mut del = tx.prepare_cached("DELETE FROM mailbox WHERE message_id = ?1")?;
                     for id in &o.message_ids {
                         del.execute(params![id])?;
+                        blobs::unpin(&tx, blob_source::MAILBOX, id, c.lsn)?;
                     }
                 }
                 // A rebased turn changes nothing until its switch (ADR 0017),

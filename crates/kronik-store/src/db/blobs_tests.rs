@@ -835,6 +835,80 @@ fn an_actors_charge_is_its_holds_timers_messages_and_dead_letters() {
     assert_eq!(pending, 0, "settled at media/a's turn");
 }
 
+/// A leader of another shard took the messages (`OutboxDelivered`): the
+/// mailbox pin goes with the row, and the sender's charge lasts until its
+/// next turn. A retention pass that probes orphan pins with no LSN does not
+/// drop that charge (ADR 0119, #1287).
+#[test]
+fn an_outbox_delivery_keeps_the_senders_charge_until_its_next_turn() {
+    let sent = blob(0x45, 11);
+    let mut db = db();
+    let to = Some(pb::ActorRef {
+        kind: "media".into(),
+        key: "b".into(),
+    });
+    db.apply(&[at(
+        1,
+        turn(
+            "e1",
+            operator(),
+            true,
+            vec![],
+            vec![
+                pb::OutboundMessage {
+                    to: to.clone(),
+                    msg: Some(msg_with(vec![sent.clone()])),
+                    ordinal: 1,
+                    message_id: "m1".into(),
+                },
+                // No blob: the same record must still delete the row, and
+                // must not write a release for a pin that was never there.
+                pb::OutboundMessage {
+                    to,
+                    msg: Some(msg_with(vec![])),
+                    ordinal: 2,
+                    message_id: "m2".into(),
+                },
+            ],
+            vec![],
+        ),
+    )])
+    .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), sent.size);
+    assert_eq!(sources(&db, &sent.hash), [(source::MAILBOX, "m1".into())]);
+    assert_eq!(db.mailbox().unwrap().len(), 2);
+
+    db.apply(&[at(
+        2,
+        Record::OutboxDelivered(pb::OutboxDelivered {
+            message_ids: vec!["m1".into(), "m2".into()],
+            ..Default::default()
+        }),
+    )])
+    .unwrap();
+    assert!(db.mailbox().unwrap().is_empty());
+    assert!(sources(&db, &sent.hash).is_empty(), "the pin is gone");
+    assert_eq!(
+        release_row(&db),
+        ("media/a".into(), sent.hash.clone(), sent.size as i64, 2)
+    );
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), sent.size);
+    assert!(db.charged_by_pin("media", "a", &sent.hash).unwrap());
+
+    let tx = db.conn.transaction().unwrap();
+    assert_eq!(prune_orphan_pins(&tx, source::MAILBOX, None).unwrap(), 0);
+    tx.commit().unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), sent.size);
+    assert!(db.charged_by_pin("media", "a", &sent.hash).unwrap());
+    assert_eq!(release_count(&db), 1);
+
+    db.apply(&[at(3, turn("e3", operator(), true, vec![], vec![], vec![]))])
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), 0);
+    assert!(!db.charged_by_pin("media", "a", &sent.hash).unwrap());
+    assert_eq!(release_count(&db), 0, "settled at media/a's turn");
+}
+
 /// The retention pass probes each pin's row through the owner index of its
 /// source: 500 pins against 200 000 saved responses stay bounded by the pins,
 /// not by the pins times the table.
