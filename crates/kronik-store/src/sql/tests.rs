@@ -1845,17 +1845,21 @@ fn quoted_bodies(a: &mut SqlActor) -> Vec<String> {
 }
 
 /// A statement that fails during erasure rolls `kronik_apply` back before
-/// the error is returned. The failure is a trigger, not parent-before-child
-/// order. Rows deleted earlier in the same erasure come back, the applied
-/// LSN does not move, the savepoint is not left open, and a later erasure
-/// of the same quoted parent and child still deletes both.
+/// the error is returned. The failure is a foreign-key action that cannot
+/// null a NOT NULL column, not parent-before-child order. The applied LSN
+/// does not move, the savepoint is not left open, triggers are back on, and
+/// a later erasure of the same quoted parent and child still deletes both.
 #[test]
 fn a_failed_erasure_statement_rolls_the_savepoint_back() {
     let schema = [
         "CREATE TABLE early (id INTEGER PRIMARY KEY, body TEXT NOT NULL, \
          _subject TEXT DEFAULT (kronik_subject()))",
-        "CREATE TRIGGER block_early BEFORE DELETE ON early \
-         BEGIN SELECT RAISE(ABORT, 'erasure trigger'); END",
+        "CREATE TABLE fired (n INTEGER, _subject TEXT)",
+        "CREATE TRIGGER mark AFTER INSERT ON early \
+         BEGIN INSERT INTO fired(n, _subject) VALUES (1, new._subject); END",
+        "CREATE TABLE hold (id INTEGER PRIMARY KEY, \
+         early_id INTEGER NOT NULL REFERENCES early(id) ON DELETE SET NULL, \
+         _subject TEXT)",
         "CREATE TABLE \"m\"\"parent\" (id INTEGER PRIMARY KEY, _subject TEXT)",
         "CREATE TABLE \"z\"\"child\" (id INTEGER PRIMARY KEY, \
          parent INTEGER NOT NULL REFERENCES \"m\"\"parent\"(id), _subject TEXT)",
@@ -1865,6 +1869,7 @@ fn a_failed_erasure_statement_rolls_the_savepoint_back() {
     let inserts = [
         "INSERT INTO early(body) VALUES ('kept')",
         "INSERT INTO early(body, _subject) VALUES ('other', 'user:2')",
+        "INSERT INTO hold(early_id, _subject) VALUES (1, 'user:1')",
         "INSERT INTO \"m\"\"parent\"(id, _subject) VALUES (1, 'user:1')",
         "INSERT INTO \"z\"\"child\"(id, parent, _subject) VALUES (1, 1, 'user:1')",
     ];
@@ -1872,8 +1877,8 @@ fn a_failed_erasure_statement_rolls_the_savepoint_back() {
 
     let err = a.erase_subject("user:1", 3).unwrap_err();
     assert!(
-        err.contains("erasure trigger"),
-        "the quoted names parse; a trigger, not delete order, fails the statement: {err}"
+        err.contains("NOT NULL"),
+        "the quoted names parse; a nulling action, not delete order, fails the statement: {err}"
     );
     assert!(
         !err.contains("FOREIGN KEY"),
@@ -1896,11 +1901,25 @@ fn a_failed_erasure_statement_rolls_the_savepoint_back() {
         [[Value::Text("kept".into())], [Value::Text("other".into())]],
         "the earlier delete in the same erasure was committed"
     );
+    a.begin_turn(&opts(8, 8, false)).unwrap();
+    a.execute(
+        "INSERT INTO early(body, _subject) VALUES ('later', 'user:9')",
+        &[],
+    )
+    .unwrap();
+    let fired = a.query("SELECT count(*) FROM fired", &[]).unwrap();
+    a.end_turn(false).unwrap();
+    assert_eq!(
+        fired.values,
+        [[Value::Integer(3)]],
+        "a failed erasure left triggers off"
+    );
 
-    commit_ok(&mut a, &opts(4, 4, true), &["DROP TRIGGER block_early"], 3);
-    let n = a.erase_subject("user:1", 4).unwrap();
+    a.set_host();
+    a.conn.execute("DROP TABLE hold", []).unwrap();
+    let n = a.erase_subject("user:1", 3).unwrap();
     assert!(n >= 3, "erasure after the rollback did not delete: {n}");
-    assert_eq!(a.applied_lsn().unwrap(), 4);
+    assert_eq!(a.applied_lsn().unwrap(), 3);
     assert!(a.conn.is_autocommit());
     a.begin_turn(&opts(0, 0, false)).unwrap();
     let left = a.query("SELECT body FROM early ORDER BY id", &[]).unwrap();
@@ -2068,8 +2087,8 @@ fn an_erasure_inside_an_overlay_restores_immediate_foreign_keys() {
     assert_eq!(fk_rows(&mut fork).len(), 2);
 }
 
-/// The rollback path clears the pragma too. A trigger aborts the delete
-/// inside the overlay; a later dangling insert still fails.
+/// The rollback path clears the pragma too. A nulling action aborts the
+/// delete inside the overlay; a later dangling insert still fails.
 #[test]
 fn a_failed_erasure_inside_an_overlay_leaves_foreign_keys_immediate() {
     let mut a = actor("fk-overlay-rollback");
@@ -2078,16 +2097,16 @@ fn a_failed_erasure_inside_an_overlay_leaves_foreign_keys_immediate() {
         &opts(1, 1, true),
         &[
             FK_SCHEMA[0],
-            FK_SCHEMA[1],
-            "CREATE TRIGGER block_account BEFORE DELETE ON account \
-             BEGIN SELECT RAISE(ABORT, 'erasure trigger'); END",
+            "CREATE TABLE line (id INTEGER PRIMARY KEY, \
+             account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE SET NULL, \
+             _subject TEXT)",
         ],
         1,
     );
     commit_ok(&mut a, &as_subject(2, "user:1"), FK_INSERTS, 2);
     a.overlay_begin().unwrap();
     let err = a.erase_subject("user:1", 3).unwrap_err();
-    assert!(err.contains("erasure trigger"), "{err}");
+    assert!(err.contains("NOT NULL"), "{err}");
     assert!(
         !a.conn.is_autocommit(),
         "the overlay savepoint was released"
@@ -2111,6 +2130,132 @@ fn a_failed_erasure_inside_an_overlay_leaves_foreign_keys_immediate() {
         [[Value::Integer(1)], [Value::Integer(2)]],
         "the failed erasure committed a delete"
     );
+}
+
+/// #1275: an `AFTER DELETE` trigger must not copy an erased row into a table
+/// the delete does not cover. A rebuild of the same log does not copy it
+/// either, and a later guest insert still runs the trigger.
+#[test]
+fn a_guest_trigger_does_not_copy_an_erased_row() {
+    let schema = [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, _subject TEXT)",
+        "CREATE TABLE archive (body TEXT)",
+        "CREATE TRIGGER copy_notes AFTER DELETE ON notes \
+         BEGIN INSERT INTO archive(body) VALUES (old.body); END",
+    ];
+    let mut live = actor("trigger-erase");
+    let schema_turn = commit_ok(&mut live, &opts(1, 1, true), &schema, 1);
+    let inserted = commit_ok(
+        &mut live,
+        &as_subject(2, "user:1"),
+        &["INSERT INTO notes(id, body, _subject) VALUES (1, 'secret-row', 'user:1')"],
+        2,
+    );
+    let n = live.erase_subject("user:1", 3).unwrap();
+    assert!(n >= 1, "the notes row was not deleted: {n}");
+    assert_eq!(live.applied_lsn().unwrap(), 3);
+    assert!(
+        table_texts(&mut live, "SELECT body FROM archive").is_empty(),
+        "erasure copied the row"
+    );
+    assert!(table_texts(&mut live, "SELECT body FROM notes").is_empty());
+
+    let mut rebuilt = actor("trigger-erase-rebuilt");
+    rebuilt.apply(&schema_turn, 1, &BTreeSet::new()).unwrap();
+    rebuilt.apply(&inserted, 2, &BTreeSet::new()).unwrap();
+    rebuilt.erase_subject("user:1", 3).unwrap();
+    assert_eq!(rebuilt.applied_lsn().unwrap(), 3);
+    assert!(table_texts(&mut rebuilt, "SELECT body FROM archive").is_empty());
+    live.set_host();
+    rebuilt.set_host();
+    assert_eq!(
+        rebuilt.canonical_hash().unwrap(),
+        live.canonical_hash().unwrap()
+    );
+
+    live.begin_turn(&opts(9, 9, false)).unwrap();
+    live.execute(
+        "INSERT INTO notes(id, body, _subject) VALUES (2, 'after', 'user:2')",
+        &[],
+    )
+    .unwrap();
+    live.execute("DELETE FROM notes WHERE id = 2", &[]).unwrap();
+    let copied = live.query("SELECT body FROM archive", &[]).unwrap();
+    live.end_turn(false).unwrap();
+    assert_eq!(
+        copied.values,
+        [[Value::Text("after".into())]],
+        "erasure left triggers off"
+    );
+}
+
+fn table_texts(a: &mut SqlActor, sql: &str) -> Vec<String> {
+    a.begin_turn(&opts(0, 0, false)).unwrap();
+    let rows = a.query(sql, &[]).unwrap();
+    a.end_turn(false).unwrap();
+    rows.values
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [Value::Text(body)] => body.clone(),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect()
+}
+
+/// #1275: an `AFTER UPDATE` trigger must not copy a secret while scrub
+/// rewrites the cell, on the first sighting or the already-seen path.
+#[test]
+fn a_guest_trigger_does_not_copy_a_secret_during_scrub() {
+    let secret = "sk-live-0123456789";
+    let schema = [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, _subject TEXT)",
+        "CREATE TABLE copy (id INTEGER PRIMARY KEY, body TEXT, _subject TEXT)",
+        "CREATE TRIGGER copy_old AFTER UPDATE ON notes \
+         BEGIN INSERT INTO copy(body, _subject) VALUES (old.body, old._subject); END",
+    ];
+    let mut a = actor("trigger-scrub");
+    commit_ok(&mut a, &opts(1, 1, true), &schema, 1);
+
+    a.begin_turn(&as_subject(2, "user:1")).unwrap();
+    a.execute(
+        "INSERT INTO notes(id, body, _subject) VALUES (1, ?1, 'user:1')",
+        &[Value::Text(secret.into())],
+    )
+    .unwrap();
+    a.scrub(&[("api", secret.as_bytes())]).unwrap();
+    let first = a.end_turn(true).unwrap();
+    assert_no_secret(&first, secret);
+    a.apply(&first, 2, &BTreeSet::new()).unwrap();
+    assert_scrubbed(&mut a, secret);
+
+    a.begin_turn(&as_subject(3, "user:1")).unwrap();
+    a.execute(
+        "INSERT INTO notes(id, body, _subject) VALUES (2, ?1, 'user:1')",
+        &[Value::Text(secret.into())],
+    )
+    .unwrap();
+    let changed = a.scrub(&[("api", secret.as_bytes())]).unwrap();
+    assert!(changed >= 1, "the written cell was not scrubbed");
+    assert_eq!(a.last_scrub_fullscan_steps, 0, "the seen path scanned");
+    let second = a.end_turn(true).unwrap();
+    assert_no_secret(&second, secret);
+    a.apply(&second, 3, &BTreeSet::new()).unwrap();
+    assert_scrubbed(&mut a, secret);
+}
+
+fn assert_no_secret(t: &TurnSql, secret: &str) {
+    for (_, cs) in &t.changesets {
+        assert!(!holds(cs, secret.as_bytes()), "a changeset kept the secret");
+    }
+}
+
+fn assert_scrubbed(a: &mut SqlActor, secret: &str) {
+    let notes = table_texts(a, "SELECT body FROM notes ORDER BY id");
+    let copy = table_texts(a, "SELECT body FROM copy");
+    assert!(copy.is_empty(), "the trigger copied a row: {copy:?}");
+    for body in notes {
+        assert!(!body.contains(secret), "a cell kept the secret: {body}");
+    }
 }
 
 /// A row of another subject that references the erased parent is not

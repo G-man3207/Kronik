@@ -740,6 +740,20 @@ impl SqlActor {
         Ok(())
     }
 
+    /// Scrub and erasure must not run guest triggers: they copy a secret or an erased row (#1275).
+    fn set_triggers(&self, enabled: bool) -> Result<(), String> {
+        use rusqlite::config::DbConfig;
+        self.conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, enabled)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn with_triggers<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        self.set_triggers(true)?;
+        result
+    }
+
     pub fn applied_lsn(&self) -> rusqlite::Result<u64> {
         lock(&self.shared).host = true;
         self.conn
@@ -1050,21 +1064,25 @@ impl SqlActor {
             .iter()
             .copied()
             .partition(|(name, value)| !self.seen_secrets.contains(&secret_id(name, value)));
-        let mut changed = 0u64;
-        if !unseen.is_empty() {
-            changed += self.scrub_tables(&unseen)?;
-            self.pending_scrub = Some(PendingScrub {
-                secrets: unseen
-                    .iter()
-                    .map(|(name, value)| secret_id(name, value))
-                    .collect(),
-                cs_hash: None,
-            });
-        }
-        if !seen.is_empty() {
-            changed += self.scrub_written(&changes, &seen)?;
-        }
-        Ok(changed)
+        self.set_triggers(false)?;
+        let changed = (|| {
+            let mut changed = 0u64;
+            if !unseen.is_empty() {
+                changed += self.scrub_tables(&unseen)?;
+                self.pending_scrub = Some(PendingScrub {
+                    secrets: unseen
+                        .iter()
+                        .map(|(name, value)| secret_id(name, value))
+                        .collect(),
+                    cs_hash: None,
+                });
+            }
+            if !seen.is_empty() {
+                changed += self.scrub_written(&changes, &seen)?;
+            }
+            Ok(changed)
+        })();
+        self.with_triggers(changed)
     }
 
     fn note_captured_scrub(&mut self, changesets: &[(Option<String>, Vec<u8>)]) {
@@ -1585,50 +1603,54 @@ impl SqlActor {
             self.deferred_erasures.push((subject.to_owned(), lsn));
             return Ok((0, false));
         }
-        lock(&self.shared).host = true;
-        if let Some(why) = other_subject_reference(&self.conn, subject)? {
-            return Err(erasure_constraint(&why));
-        }
-        let tables = tables_with_subject_column(&self.conn)?;
-        self.host_batch("SAVEPOINT kronik_apply")
-            .map_err(|e| e.to_string())?;
-        let deleted: Result<u64, String> = (|| {
-            // Deferred until this erasure's deletes finish. The close turns it off.
-            self.conn
-                .pragma_update(None, "defer_foreign_keys", "ON")
-                .map_err(|e| e.to_string())?;
-            // Nested RELEASE does not check; a violation already present is not this erasure's.
-            let before = foreign_key_violations(&self.conn)?;
-            let mut n = 0u64;
-            for t in &tables {
-                n += self
-                    .conn
-                    .execute(&subject_delete_sql(t), [subject])
-                    .map_err(|e| e.to_string())? as u64;
+        self.set_triggers(false)?;
+        let result = (|| {
+            lock(&self.shared).host = true;
+            if let Some(why) = other_subject_reference(&self.conn, subject)? {
+                return Err(erasure_constraint(&why));
             }
-            n += rows_without_subject_column(&self.conn, subject)?;
-            self.conn
-                .execute(
-                    "UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn'",
-                    [lsn as i64],
-                )
+            let tables = tables_with_subject_column(&self.conn)?;
+            self.host_batch("SAVEPOINT kronik_apply")
                 .map_err(|e| e.to_string())?;
-            if foreign_key_violations(&self.conn)?
-                .difference(&before)
-                .next()
-                .is_some()
-            {
-                return Err(erasure_constraint("FOREIGN KEY constraint failed"));
+            let deleted: Result<u64, String> = (|| {
+                // Deferred until this erasure's deletes finish. The close turns it off.
+                self.conn
+                    .pragma_update(None, "defer_foreign_keys", "ON")
+                    .map_err(|e| e.to_string())?;
+                // Nested RELEASE does not check; a violation already present is not this erasure's.
+                let before = foreign_key_violations(&self.conn)?;
+                let mut n = 0u64;
+                for t in &tables {
+                    n += self
+                        .conn
+                        .execute(&subject_delete_sql(t), [subject])
+                        .map_err(|e| e.to_string())? as u64;
+                }
+                n += rows_without_subject_column(&self.conn, subject)?;
+                self.conn
+                    .execute(
+                        "UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn'",
+                        [lsn as i64],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if foreign_key_violations(&self.conn)?
+                    .difference(&before)
+                    .next()
+                    .is_some()
+                {
+                    return Err(erasure_constraint("FOREIGN KEY constraint failed"));
+                }
+                Ok(n)
+            })();
+            let closed = self.finish_erasure_savepoint(deleted.is_ok());
+            match (deleted, closed) {
+                (Ok(n), Ok(())) => Ok((n, self.conn.is_autocommit())),
+                (Err(e), Ok(())) => Err(e),
+                (Ok(_), Err(e)) => Err(e),
+                (Err(e), Err(close)) => Err(format!("{e}; savepoint: {close}")),
             }
-            Ok(n)
         })();
-        let closed = self.finish_erasure_savepoint(deleted.is_ok());
-        match (deleted, closed) {
-            (Ok(n), Ok(())) => Ok((n, self.conn.is_autocommit())),
-            (Err(e), Ok(())) => Err(e),
-            (Ok(_), Err(e)) => Err(e),
-            (Err(e), Err(close)) => Err(format!("{e}; savepoint: {close}")),
-        }
+        self.with_triggers(result)
     }
 
     /// Rolls `kronik_apply` back when `release` is false, or when releasing
