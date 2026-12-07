@@ -1039,6 +1039,95 @@ fn scrubbing_covers_blob_cells_and_binary_secrets() {
     );
 }
 
+/// Issue #1281: `[secret:<name>]` contains `secret`, and it contains the
+/// name. `replace` leaves that value in the cell. The cell and the changeset
+/// must not. A value the marker does not contain is still `[secret:<name>]`.
+#[test]
+fn a_marker_that_contains_the_secret_does_not_keep_it() {
+    let mut a = actor("scrub-marker");
+    commit_ok(
+        &mut a,
+        &opts(1, 1, true),
+        &["CREATE TABLE keys (id INTEGER PRIMARY KEY, t TEXT, b BLOB)"],
+        1,
+    );
+    let secret: &[u8] = b"secret";
+    let named: &[u8] = b"token";
+    a.begin_turn(&opts(2, 2, false)).unwrap();
+    a.execute(
+        "INSERT INTO keys(t, b) VALUES (?1, ?2)",
+        &[
+            Value::Text("please secret".into()),
+            Value::Blob(b"xxsecretyy".to_vec()),
+        ],
+    )
+    .unwrap();
+    a.execute(
+        "INSERT INTO keys(t, b) VALUES (?1, ?2)",
+        &[
+            Value::Text("pre-token-post".into()),
+            Value::Blob(named.to_vec()),
+        ],
+    )
+    .unwrap();
+    let changed = a.scrub(&[("api", secret), ("token", named)]).unwrap();
+    assert_eq!(changed, 4, "two text cells and two blob cells");
+    let t = a.end_turn(true).unwrap();
+    for (_, cs) in &t.changesets {
+        assert!(!holds(cs, secret), "the changeset kept secret");
+        assert!(!holds(cs, named), "the changeset kept the name");
+    }
+    a.apply(&t, 2, &BTreeSet::new()).unwrap();
+    a.begin_turn(&opts(3, 3, false)).unwrap();
+    let rows = a
+        .query("SELECT t, typeof(b), b FROM keys ORDER BY id", &[])
+        .unwrap();
+    a.end_turn(false).unwrap();
+    let wipe = Value::Text("[~]".into());
+    let wipe_blob = Value::Blob(b"[~]".to_vec());
+    assert_eq!(
+        rows.values,
+        [
+            vec![wipe.clone(), Value::Text("blob".into()), wipe_blob.clone()],
+            vec![wipe, Value::Text("blob".into()), wipe_blob],
+        ]
+    );
+
+    let ordinary = b"sk-live-0123456789";
+    a.begin_turn(&opts(4, 4, false)).unwrap();
+    a.execute(
+        "INSERT INTO keys(t) VALUES (?1)",
+        &[Value::Text(format!(
+            "x{}y",
+            str::from_utf8(ordinary).unwrap()
+        ))],
+    )
+    .unwrap();
+    a.scrub(&[("kept", ordinary)]).unwrap();
+    let ordinary_turn = a.end_turn(true).unwrap();
+    for (_, cs) in &ordinary_turn.changesets {
+        assert!(
+            !holds(cs, ordinary),
+            "the ordinary secret stayed in the log"
+        );
+        assert!(
+            holds(cs, b"[secret:kept]"),
+            "a value outside the marker was not replaced with it"
+        );
+    }
+    a.apply(&ordinary_turn, 4, &BTreeSet::new()).unwrap();
+
+    a.begin_turn(&opts(5, 5, false)).unwrap();
+    a.execute("INSERT INTO keys(t) VALUES ('again')", &[])
+        .unwrap();
+    a.scrub(&[("api", secret), ("token", named)]).unwrap();
+    assert_eq!(
+        a.last_scrub_fullscan_steps, 0,
+        "a replacement that did not stick forced another scan"
+    );
+    a.end_turn(false).unwrap();
+}
+
 /// #198: a turn that uses a secret and does not write SQL does not run `instr`.
 #[test]
 fn a_read_only_sql_turn_does_not_scrub() {
