@@ -321,14 +321,31 @@ impl Replica {
     /// Deletes the closed segments that hold nothing from `first` on, the
     /// oldest first and at most `most` of them, and returns the first LSN the
     /// log holds then: retention on a follower.
+    ///
+    /// That LSN moves only after the directory sync of the deletion, so a
+    /// crash can still bring the name back. A sync that failed after the
+    /// unlink leaves the name gone and this LSN behind the files. The next
+    /// call reads the directory first and, if that name is not there, reports
+    /// the first segment that is, even when it deletes nothing.
     pub async fn trim(&mut self, first: Lsn, most: usize) -> Result<Lsn, LogError> {
         let dir = self.cfg.dir.clone();
         let starts = list_segments(&self.env, &dir).await?;
+        // The listing, not the remembered LSN: the file may already be gone.
+        if !starts.contains(&self.first_lsn) {
+            let Some(&start) = starts.first() else {
+                return Err(corrupt("the log directory has no segment"));
+            };
+            self.first_lsn = start;
+        }
         for w in starts.windows(2).take(most).take_while(|w| w[1] <= first) {
             let path = dir.join(segment_name(w[0]));
             self.env.fs.remove_file(path).await?;
             // Each on its own: a power loss must not keep a segment before
-            // one that went.
+            // one that went. The LSN moves only after this sync.
+            #[cfg(test)]
+            if crate::FAIL_DIR_SYNC.with(std::cell::Cell::get) {
+                return Err(std::io::Error::other("injected directory fsync failure").into());
+            }
             self.env.fs.sync_dir(dir.clone()).await?;
             self.first_lsn = w[1];
         }

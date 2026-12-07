@@ -843,7 +843,7 @@ fn sync_dir_of(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    /// Fails [`sync_dir_of`] on this thread (tests).
+    /// Fails [`sync_dir_of`] and a follower trim's directory sync on this thread.
     static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

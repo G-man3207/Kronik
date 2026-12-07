@@ -214,10 +214,13 @@ asks for `/snapshots/<s>`, per shard
   own segments', and the snapshot is one that a start here can use. The
   others it holds are deleted.
 - It deletes the closed segments of its log before the leader's first, which
-  is behind its commit index, once a snapshot here reaches what is left. On
-  shard 0 it has copied the leader's `secret-coverage.json` before: a node
-  whose log no longer starts at its beginning certifies its secret inventory
-  from what that file says has been read (ADR 0164).
+  is behind its commit index, once a snapshot here reaches what is left. The
+  reported first LSN moves only after that directory entry is synced away; a
+  failed sync leaves it unmoved, and the next trim reports the first segment
+  still listed even when it deletes nothing. On shard 0 it has copied the
+  leader's `secret-coverage.json` before: a node whose log no longer starts
+  at its beginning certifies its secret inventory from what that file says
+  has been read (ADR 0164).
 - If it has not committed the leader's base, because it was away past
   retention or has just joined, it takes the newest snapshot first, and for
   shard 0 the keystore, the secrets, the tokens and the members' book. The
