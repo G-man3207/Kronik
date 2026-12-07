@@ -1099,7 +1099,7 @@ impl TurnFx {
         &self.spec.actor.kind
     }
 
-    fn rerun(&self) -> bool {
+    pub(crate) fn rerun(&self) -> bool {
         self.spec.recorded.is_some()
     }
 
