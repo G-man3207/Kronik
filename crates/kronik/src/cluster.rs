@@ -44,14 +44,18 @@ mod snapshots;
 const DIR: &str = "cluster";
 const DEFAULT_LISTEN: &str = "0.0.0.0:7480";
 const TOKEN_PREFIX: &str = "KRONIK-JOIN-1.";
-/// The largest request a follower forwards to the leader's gateway.
+/// The largest request a follower forwards, and the largest response it
+/// buffers (#1230).
 const MAX_FORWARD_BYTES: usize = 64 << 20;
 /// What a request forwarded to another shard's gateway may take beyond that
 /// gateway's timeout: the trip and the answer's way back.
 const FORWARD_SLACK: Duration = Duration::from_secs(5);
-/// How long the gateway hop's TLS handshake may take. The cluster port's
-/// connect uses the same bound.
+/// How long the gateway hop's connect, TLS handshake and HTTP/1 handshake
+/// may take. The cluster port's connect uses the same bound.
 const HOP_TLS_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a forwarded response may sit between body frames. A live body
+/// keeps its place; a stall ends while the leader may still be heard (#1230).
+const BODY_IDLE: Duration = Duration::from_secs(10);
 /// How many times `leave` asks the member's daemon, one second apart: three
 /// minutes. A daemon that has not answered once fails on the first attempt.
 const LEAVE_ATTEMPTS: u32 = 180;
@@ -3748,7 +3752,15 @@ impl Cluster {
             .context("sharing the gateway's listener with the follower")?;
         let hop = gateway_hop_tls(config)?;
         let key = cluster_key(&cluster_dir(config))?;
-        let front = follow(self.member.clone(), config.http_listen(), early, hop, key);
+        let wait = config.gateway.timeout.0 + FORWARD_SLACK;
+        let front = follow(
+            self.member.clone(),
+            config.http_listen(),
+            early,
+            hop,
+            key,
+            wait,
+        );
         tokio::pin!(front);
         loop {
             let meta = self.member.meta();
@@ -4272,14 +4284,17 @@ fn under_replicated(s: &GroupStatus) -> Option<bool> {
     })
 }
 
-/// A follower's gateway: every request goes to the leader's gateway. When
-/// the gateway speaks TLS, the dial checks the leader's member certificate.
+/// A follower's gateway: plain requests go to the leader's gateway. A
+/// WebSocket upgrade or an SSE route is refused (#1230). When the gateway
+/// speaks TLS, the dial checks the leader's member certificate. `wait` is
+/// how long response headers may take.
 async fn follow(
     member: Arc<Member>,
     listen: SocketAddr,
     early: Option<std::net::TcpListener>,
     tls: Option<Arc<rustls::ClientConfig>>,
     key: [u8; 32],
+    wait: Duration,
 ) -> anyhow::Result<()> {
     let listener = match early {
         Some(listener) => tokio::net::TcpListener::from_std(listener),
@@ -4306,7 +4321,7 @@ async fn follow(
                 let member = member.clone();
                 let tls = tls.clone();
                 let key = key;
-                async move { Ok::<_, Infallible>(forward(&member, req, peer, tls, &key).await) }
+                async move { Ok::<_, Infallible>(forward(&member, req, peer, tls, &key, wait).await) }
             });
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
@@ -4410,13 +4425,60 @@ fn hop_tls_failed() -> hyper::Response<Full<Bytes>> {
     )
 }
 
+/// A WebSocket upgrade or a GET that an SSE route answers. A follower does
+/// not forward those (#1230, ADR 0180).
+fn refuses_long_lived(
+    routes: &[(String, String)],
+    method: &str,
+    path: &str,
+    headers: &hyper::HeaderMap,
+) -> bool {
+    if method != "GET" {
+        return false;
+    }
+    let head = kronik_gateway::HttpRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: String::new(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+        body: Vec::new(),
+        peer: None,
+    };
+    kronik_gateway::is_websocket_upgrade(&head)
+        || kronik_gateway::is_sse_route(routes.iter().map(|(m, p)| (m.as_str(), p.as_str())), path)
+}
+
 async fn forward(
     member: &Member,
     req: hyper::Request<hyper::body::Incoming>,
     peer: SocketAddr,
     tls: Option<Arc<rustls::ClientConfig>>,
     key: &[u8; 32],
+    wait: Duration,
 ) -> hyper::Response<Full<Bytes>> {
+    if refuses_long_lived(
+        &member.routes(),
+        req.method().as_str(),
+        req.uri().path(),
+        req.headers(),
+    ) {
+        let named = member.leader().map(|m| m.gateway).filter(|g| !g.is_empty());
+        let msg = match named {
+            Some(gateway) => format!(
+                "a follower forwards plain requests only; connect WebSocket and SSE clients to the leader's gateway at {gateway}"
+            ),
+            None => "a follower forwards plain requests only; connect WebSocket and SSE clients to the member that leads shard 0".to_owned(),
+        };
+        return not_leader(&msg);
+    }
     let Some(leader) = member
         .leader()
         .filter(|m| m.node != member.id && !m.gateway.is_empty())
@@ -4453,7 +4515,7 @@ async fn forward(
         .while_leads(
             0,
             leader.node,
-            relay(&leader.gateway, req, tls.as_ref(), pin),
+            relay(&leader.gateway, req, tls.as_ref(), pin, wait),
         )
         .await
     {
@@ -4553,15 +4615,17 @@ fn hop_client(ca_pem: &str) -> anyhow::Result<Arc<rustls::ClientConfig>> {
 }
 
 /// `req` to the leader's gateway at `gateway`, on a connection of its own.
-/// `tls` is set when the gateway speaks TLS (#1229).
+/// `tls` is set when the gateway speaks TLS (#1229). `wait` is how long
+/// response headers may take: the gateway timeout plus the trip (#1230).
 async fn relay(
     gateway: &str,
     mut req: hyper::Request<Full<Bytes>>,
     tls: Option<&Arc<rustls::ClientConfig>>,
     pin: Option<(&[u8; 32], IpAddr)>,
+    wait: Duration,
 ) -> hyper::Response<Full<Bytes>> {
     let stream = match tokio::time::timeout(
-        Duration::from_secs(3),
+        HOP_TLS_TIMEOUT,
         tokio::net::TcpStream::connect(gateway),
     )
     .await
@@ -4575,14 +4639,14 @@ async fn relay(
         stamp_forward(req.headers_mut(), key, addr.ip(), client);
     }
     let Some(cfg) = tls else {
-        return http_on(stream, req).await;
+        return http_on(stream, req, wait, BODY_IDLE, MAX_FORWARD_BYTES).await;
     };
     let Ok(name) = rustls::pki_types::ServerName::try_from(transport::SERVER_NAME) else {
         return hop_tls_failed();
     };
     let handshake = tokio_rustls::TlsConnector::from(Arc::clone(cfg)).connect(name, stream);
     match tokio::time::timeout(HOP_TLS_TIMEOUT, handshake).await {
-        Ok(Ok(tls)) => http_on(tls, req).await,
+        Ok(Ok(tls)) => http_on(tls, req, wait, BODY_IDLE, MAX_FORWARD_BYTES).await,
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "gateway hop TLS handshake failed");
             hop_tls_failed()
@@ -4594,24 +4658,94 @@ async fn relay(
     }
 }
 
-async fn http_on<S>(stream: S, req: hyper::Request<Full<Bytes>>) -> hyper::Response<Full<Bytes>>
+async fn http_on<S>(
+    stream: S,
+    req: hyper::Request<Full<Bytes>>,
+    wait: Duration,
+    idle: Duration,
+    limit: usize,
+) -> hyper::Response<Full<Bytes>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok((mut send, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-    else {
-        return not_leader("the leader's gateway refused the connection");
+    let handshake = hyper::client::conn::http1::handshake(TokioIo::new(stream));
+    let (mut send, conn) = match tokio::time::timeout(HOP_TLS_TIMEOUT, handshake).await {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(_)) => return not_leader("the leader's gateway refused the connection"),
+        Err(_) => return not_leader("the leader's gateway stopped answering"),
     };
     let _conn = AbortOnDrop(tokio::spawn(conn));
-    let res = match send.send_request(req).await {
-        Ok(r) => r,
-        Err(_) => return not_leader("the leader's gateway failed"),
+    let res = match tokio::time::timeout(wait, send.send_request(req)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => return not_leader("the leader's gateway failed"),
+        Err(_) => return not_leader("the leader's gateway stopped answering"),
     };
-    let (parts, body) = res.into_parts();
-    match body.collect().await {
-        Ok(b) => hyper::Response::from_parts(parts, Full::new(b.to_bytes())),
-        Err(_) => not_leader("the leader's gateway failed mid-response"),
+    let (mut parts, body) = res.into_parts();
+    if content_length(&parts.headers).is_some_and(|n| n > limit) {
+        return refused(
+            ErrorCode::PayloadTooLarge,
+            "the response is too large to forward",
+        );
     }
+    let body = match take_forward_body(body, limit, idle).await {
+        Ok(bytes) => bytes,
+        Err(ForwardBody::TooLarge) => {
+            return refused(
+                ErrorCode::PayloadTooLarge,
+                "the response is too large to forward",
+            );
+        }
+        Err(ForwardBody::Stalled) => return not_leader("the leader's gateway stopped answering"),
+        Err(ForwardBody::Failed) => return not_leader("the leader's gateway failed mid-response"),
+    };
+    // The body is buffered, so a chunked encoding no longer describes it.
+    parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+    hyper::Response::from_parts(parts, Full::new(body))
+}
+
+fn content_length(headers: &hyper::HeaderMap) -> Option<usize> {
+    headers
+        .get(hyper::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+enum ForwardBody {
+    TooLarge,
+    Stalled,
+    Failed,
+}
+
+/// Reads `body` up to `limit`, giving up when a frame does not arrive within
+/// `idle`. The idle bound starts again at each frame.
+async fn take_forward_body(
+    mut body: hyper::body::Incoming,
+    limit: usize,
+    idle: Duration,
+) -> Result<Bytes, ForwardBody> {
+    let mut buf = bytes::BytesMut::new();
+    loop {
+        let frame = match tokio::time::timeout(idle, body.frame()).await {
+            Err(_) => return Err(ForwardBody::Stalled),
+            Ok(None) => break,
+            Ok(Some(Err(_))) => return Err(ForwardBody::Failed),
+            Ok(Some(Ok(frame))) => frame,
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if buf.len().saturating_add(data.len()) > limit {
+            return Err(ForwardBody::TooLarge);
+        }
+        buf.extend_from_slice(&data);
+    }
+    Ok(buf.freeze())
 }
 
 #[cfg(test)]
@@ -5503,7 +5637,14 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let res = relay(&addr.to_string(), post(b"ping"), Some(&client), None).await;
+        let res = relay(
+            &addr.to_string(),
+            post(b"ping"),
+            Some(&client),
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
         assert_eq!(res.status(), 200);
         assert_eq!(body_of(res), "ok");
         assert_eq!(rx.await.unwrap(), b"ping");
@@ -5523,7 +5664,14 @@ mod tests {
             let mut buf = [0u8; 8];
             let _ = stream.read(&mut buf).await;
         });
-        let res = relay(&plain_addr.to_string(), post(b"ping"), Some(&client), None).await;
+        let res = relay(
+            &plain_addr.to_string(),
+            post(b"ping"),
+            Some(&client),
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
         assert_eq!(error_code(&res), "UNAVAILABLE");
 
         let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5535,7 +5683,14 @@ mod tests {
             };
             let _ = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await;
         });
-        let res = relay(&other_addr.to_string(), post(b"ping"), Some(&client), None).await;
+        let res = relay(
+            &other_addr.to_string(),
+            post(b"ping"),
+            Some(&client),
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
         assert_eq!(error_code(&res), "UNAVAILABLE");
         let bytes = body_of(res);
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -5562,7 +5717,14 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let res = relay(&addr.to_string(), post(b"ping"), None, None).await;
+        let res = relay(
+            &addr.to_string(),
+            post(b"ping"),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
         assert_eq!(res.status(), 200);
         assert_eq!(body_of(res), "pong");
         assert_eq!(rx.await.unwrap(), b"ping");
@@ -5662,7 +5824,14 @@ mod tests {
             hyper::header::HeaderValue::from_static("client-supplied"),
         );
         append_client(req.headers_mut(), client);
-        let res = relay(&addr.to_string(), req, None, Some((&key, client))).await;
+        let res = relay(
+            &addr.to_string(),
+            req,
+            None,
+            Some((&key, client)),
+            Duration::from_secs(5),
+        )
+        .await;
         assert_eq!(res.status(), 204);
         let (source, raw) = rx.await.unwrap();
         let head = String::from_utf8_lossy(&raw);
@@ -5672,6 +5841,196 @@ mod tests {
             head.to_ascii_lowercase()
                 .contains(&format!("x-kronik-forward: {token}")),
             "{head}"
+        );
+    }
+
+    fn header_map(pairs: &[(&'static str, &'static str)]) -> hyper::HeaderMap {
+        let mut headers = hyper::HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(*name, hyper::header::HeaderValue::from_static(value));
+        }
+        headers
+    }
+
+    /// #1230: a follower refuses a WebSocket upgrade and an SSE route, and
+    /// forwards a plain GET.
+    #[test]
+    fn a_follower_refuses_a_websocket_upgrade_and_an_sse_route() {
+        let routes = vec![
+            ("SSE".into(), "/room/{key}/events".into()),
+            ("GET".into(), "/room/{key}/members".into()),
+            ("WEBSOCKET".into(), "/room/{key}/ws".into()),
+        ];
+        let upgrade = header_map(&[("upgrade", "websocket"), ("connection", "Upgrade")]);
+        let none = hyper::HeaderMap::new();
+        assert!(refuses_long_lived(
+            &routes,
+            "GET",
+            "/room/lobby/events",
+            &none
+        ));
+        assert!(refuses_long_lived(
+            &routes,
+            "GET",
+            "/room/lobby/ws",
+            &upgrade
+        ));
+        assert!(!refuses_long_lived(
+            &routes,
+            "GET",
+            "/room/lobby/members",
+            &none
+        ));
+        assert!(!refuses_long_lived(
+            &routes,
+            "POST",
+            "/room/lobby/events",
+            &none
+        ));
+        assert!(!refuses_long_lived(&routes, "GET", "/room/lobby/ws", &none));
+        assert!(!refuses_long_lived(
+            &routes,
+            "GET",
+            "/room/lobby/members",
+            &header_map(&[("upgrade", "websocket")])
+        ));
+    }
+
+    /// #1230: a gateway that accepts and then sends nothing ends within the
+    /// header bound, while the caller is still waiting.
+    #[tokio::test]
+    async fn a_stalled_gateway_hop_ends_within_the_header_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = [0u8; 8];
+            let _ = stream.read(&mut buf).await;
+            std::future::pending::<()>().await;
+        });
+        let wait = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let res = relay(&addr.to_string(), post(b"ping"), None, None, wait).await;
+        let elapsed = started.elapsed();
+        assert_eq!(error_code(&res), "NOT_LEADER");
+        assert!(
+            elapsed >= wait && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&body_of(res)).unwrap();
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("stopped answering"),
+            "{v}"
+        );
+    }
+
+    /// #1230: a response whose length is over the cap is refused before the
+    /// body is read.
+    #[tokio::test]
+    async fn a_response_over_the_forward_cap_is_not_buffered() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut stream).await;
+            use tokio::io::AsyncWriteExt as _;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                MAX_FORWARD_BYTES + 1
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let res = relay(
+            &addr.to_string(),
+            post(b"ping"),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(error_code(&res), "PAYLOAD_TOO_LARGE");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #1230: a chunked body stops at the cap, and does not wait for the rest.
+    #[tokio::test]
+    async fn a_chunked_response_over_the_cap_stops_without_the_rest() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut stream).await;
+            use tokio::io::AsyncWriteExt as _;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            stream
+                .write_all(b"5\r\nhello\r\n5\r\nhello\r\n")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let started = std::time::Instant::now();
+        let res = http_on(
+            stream,
+            post(b"ping"),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            8,
+        )
+        .await;
+        assert_eq!(error_code(&res), "PAYLOAD_TOO_LARGE");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #1230: body frames reset the idle bound; a gap longer than it ends the hop.
+    #[tokio::test]
+    async fn a_body_stall_ends_and_a_live_body_is_kept() {
+        async fn once(gap: Duration, idle: Duration) -> hyper::Response<Full<Bytes>> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_body(&mut stream).await;
+                use tokio::io::AsyncWriteExt as _;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                for byte in b"pong" {
+                    tokio::time::sleep(gap).await;
+                    stream.write_all(&[*byte]).await.unwrap();
+                }
+            });
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            http_on(stream, post(b"ping"), Duration::from_secs(2), idle, 64).await
+        }
+        let kept = once(Duration::from_millis(20), Duration::from_secs(1)).await;
+        assert_eq!(kept.status(), 200);
+        assert_eq!(body_of(kept), "pong");
+        let started = std::time::Instant::now();
+        let stalled = once(Duration::from_secs(5), Duration::from_millis(100)).await;
+        assert_eq!(error_code(&stalled), "NOT_LEADER");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
         );
     }
 }

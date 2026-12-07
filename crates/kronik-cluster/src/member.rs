@@ -280,6 +280,34 @@ pub fn config_epoch(record: &Record) -> Option<u64> {
     }
 }
 
+/// Routes of the latest deployment of each kind, in kind order.
+fn routes_of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<(String, String)> {
+    let mut kinds: BTreeMap<&str, &[pb::Route]> = BTreeMap::new();
+    for record in records {
+        let Record::Deployment(d) = record else {
+            continue;
+        };
+        for version in &d.kinds {
+            match version.manifest.as_ref() {
+                Some(manifest) => {
+                    kinds.insert(version.kind.as_str(), manifest.routes.as_slice());
+                }
+                None => {
+                    kinds.remove(version.kind.as_str());
+                }
+            }
+        }
+    }
+    kinds
+        .into_values()
+        .flat_map(|routes| {
+            routes
+                .iter()
+                .map(|route| (route.method.clone(), route.pattern.clone()))
+        })
+        .collect()
+}
+
 pub struct Member {
     pub id: NodeId,
     /// Each shard's group; a group that stopped is replaced by one opened
@@ -551,6 +579,12 @@ impl Member {
             .filter(|r| config_epoch(r).is_some_and(|e| e > epoch))
             .cloned()
             .collect()
+    }
+
+    /// Deployed routes, the latest deployment of each kind. A deployment this
+    /// member has not read yet is absent until it has.
+    pub fn routes(&self) -> Vec<(String, String)> {
+        routes_of(current_book(&self.book).configs.values())
     }
 
     /// The highest configuration epoch of shard 0 this member has read.
@@ -1231,6 +1265,48 @@ mod tests {
             removed,
             ..Default::default()
         }
+    }
+
+    fn deployment(kind: &str, routes: &[(&str, &str)]) -> Record {
+        Record::Deployment(pb::Deployment {
+            kinds: vec![pb::KindVersion {
+                kind: kind.into(),
+                manifest: Some(pb::Manifest {
+                    routes: routes
+                        .iter()
+                        .map(|(method, pattern)| pb::Route {
+                            method: (*method).into(),
+                            pattern: (*pattern).into(),
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn routes_follow_the_latest_deployment_of_each_kind() {
+        let first = deployment("room", &[("SSE", "/room/{key}/events")]);
+        let other = deployment("chat", &[("WEBSOCKET", "/chat/{key}/ws")]);
+        let kept = deployment("board", &[("SSE", "/board/{key}/events")]);
+        let replaced = deployment("room", &[("GET", "/room/{key}/members")]);
+        let gone = Record::Deployment(pb::Deployment {
+            kinds: vec![pb::KindVersion {
+                kind: "chat".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            routes_of([&first, &other, &kept, &replaced, &gone]),
+            vec![
+                ("SSE".into(), "/board/{key}/events".into()),
+                ("GET".into(), "/room/{key}/members".into()),
+            ]
+        );
     }
 
     #[tokio::test]

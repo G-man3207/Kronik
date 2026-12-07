@@ -1270,6 +1270,13 @@ actor's shard. The API socket and `admin_listen` answer only on the leader
 of shard 0. A request that fails with `NOT_LEADER` during an election is
 safe to retry with the same `Idempotency-Key`.
 
+A follower forwards plain HTTP only. A WebSocket upgrade, or a GET of an SSE
+route, is `NOT_LEADER`: connect those clients to the member that leads shard
+0. A forwarded response larger than 64 MiB is `PAYLOAD_TOO_LARGE`. If the
+leader's gateway sends no response headers within `[gateway] timeout` plus 5
+seconds, or its body stalls for 10 seconds, the forward is `NOT_LEADER` even
+while this member still hears the leader on the cluster port.
+
 When `[tls]` is not `off`, that forward dials the leader's gateway with TLS
 and checks the leader's member certificate: the name `kronik-cluster`, signed
 by the cluster CA ([ADR 0182](../adr/0182-a-followers-gateway-hop-speaks-tls.md)).
@@ -1411,7 +1418,8 @@ member before privacy mode is turned on.
 
 WebSocket and SSE connections reach the actors of every shard (ADR 0180). The
 member that leads shard 0 holds them all, within its `[connections]` caps, and
-clients must connect to that member: a follower forwards plain requests only.
+clients must connect to that member: a follower forwards plain requests only,
+and answers a WebSocket upgrade or an SSE route with `NOT_LEADER`.
 A connection stays open while the leader of its actor's shard changes; its
 frames wait until the new one runs. When the leader of shard 0 changes, every
 connection closes, the actors get a close with the cause `restart`, and

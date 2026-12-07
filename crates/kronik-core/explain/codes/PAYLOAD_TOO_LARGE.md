@@ -5,3 +5,5 @@ For an actor type whose code imports `kronik:actor/blobs` (M25, the SDKs' blob A
     kronik limits set media --upload-size 1Gi --reason "albums take camera originals"
 
 To fix it, send less data, or raise the actor type's limits with `kronik limits set` (M2) if larger messages are expected.
+
+A follower forwarding a request to the leader's gateway refuses a response larger than 64 MiB with this code and does not keep reading it. The leader may already have answered. Send that request to the member that leads shard 0 to receive it.

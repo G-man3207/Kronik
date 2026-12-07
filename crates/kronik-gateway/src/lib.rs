@@ -488,6 +488,22 @@ pub fn is_websocket_upgrade(req: &HttpRequest) -> bool {
         && header_has_token(req, "connection", "upgrade")
 }
 
+/// Whether a GET of `path` is an SSE route among `(method, pattern)` pairs.
+/// The same match as [`Gateway::classify`]: a GET also matches `SSE`, and the
+/// most specific route wins.
+pub fn is_sse_route<'a>(routes: impl IntoIterator<Item = (&'a str, &'a str)>, path: &str) -> bool {
+    let table: Vec<Route> = routes
+        .into_iter()
+        .map(|(method, pattern)| Route {
+            kind: String::new(),
+            method: method.to_owned(),
+            pattern: pattern.to_owned(),
+            segs: parse_pattern(pattern),
+        })
+        .collect();
+    matches!(find(&table, "GET", path), Ok(matched) if matched.method == "SSE")
+}
+
 /// What [`Gateway::open_connection`] answers: the response for the client,
 /// and the connection's id when its owner accepted it. The caller then
 /// attaches the connection's transport to the hub, or abandons it
@@ -2009,6 +2025,24 @@ mod tests {
             body: Vec::new(),
             peer: None,
         }
+    }
+
+    /// The follower's refusal uses this match, so a more specific GET stays
+    /// HTTP and a more specific SSE stays SSE.
+    #[test]
+    fn an_sse_route_is_the_most_specific_get() {
+        let routes = [
+            ("GET", "/room/{key}/events"),
+            ("SSE", "/room/{key}/events"),
+            ("SSE", "/feed/{key}"),
+            ("GET", "/room/lobby/events"),
+            ("GET", "/room/{key}/members"),
+        ];
+        assert!(!is_sse_route(routes, "/room/other/events"));
+        assert!(!is_sse_route(routes, "/room/lobby/events"));
+        assert!(is_sse_route(routes, "/feed/ada"));
+        assert!(!is_sse_route(routes, "/room/ada/members"));
+        assert!(!is_sse_route(routes, "/missing"));
     }
 
     /// P-F1, P-F6: the prefix only without a preview domain; with one, any
