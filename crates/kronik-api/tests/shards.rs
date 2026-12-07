@@ -181,6 +181,100 @@ async fn a_cross_shard_operator_send_retries_only_before_delivery() {
     }
 }
 
+/// #1237: a leader that refuses before enqueue did not run the turn. Its
+/// `NOT_LEADER` is retried. A stopped node and a lookup failure are returned
+/// as that error, not as "may have run".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_queue_refusal_is_not_reported_as_may_have_run() {
+    use two::RunFault;
+
+    let dir = tempfile::tempdir().unwrap();
+    let two = two::Two::start(dir.path()).await;
+    let api = Api::new(two.zero.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![two.zero.clone(), two.one.clone()],
+        records: AtomicUsize::new(0),
+    }));
+    let counter = std::fs::read(format!("{}/counter.wasm", common::GUESTS)).unwrap();
+    let audit = pb::Audit {
+        token_id: "test".into(),
+        reason: "deploy".into(),
+        ..Default::default()
+    };
+    two.zero
+        .deploy(
+            &counter,
+            audit,
+            false,
+            two.zero.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+    two.copy().await;
+
+    let send = |key: &str| {
+        let api = &api;
+        let path = format!("/v1/actors/counter/{key}/messages");
+        async move {
+            call(
+                api,
+                "POST",
+                &path,
+                json!({"name": "increment", "reason": "test"}),
+            )
+            .await
+        }
+    };
+    let absent = |node: &Arc<Node>, key: &str| {
+        assert!(
+            node.store().db().actor("counter", key).unwrap().is_none(),
+            "{key} was queued"
+        );
+    };
+
+    *two.link.next_run_fault.lock().unwrap() = Some(RunFault::NotOnShard);
+    let (s, v) = send("one-moved").await;
+    assert_eq!(s, 200, "{v}");
+    assert!(two.link.next_run_fault.lock().unwrap().is_none());
+    absent(&two.zero, "one-moved");
+    let (hs, history) = settled(
+        &api,
+        "GET",
+        "/v1/actors/counter/one-moved/history",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(hs, 200, "{history}");
+    assert_eq!(history["turns"].as_array().unwrap().len(), 1, "{history}");
+
+    *two.link.next_run_fault.lock().unwrap() = Some(RunFault::NotQueued);
+    let (s, v) = send("one-lookup").await;
+    assert_eq!(s, 500, "{v}");
+    assert_eq!(v["error"]["code"], "INTERNAL");
+    assert_eq!(v["error"]["message"], "delivery lookup failed");
+    assert!(
+        !v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("may have run")
+    );
+    assert!(
+        !v["error"]["hint"].as_str().unwrap().contains("history"),
+        "{v}"
+    );
+    absent(&two.one, "one-lookup");
+
+    two.one.halt("the log is full".into());
+    let (s, v) = send("one-stopped").await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["code"], "UNAVAILABLE");
+    assert_eq!(v["error"]["message"], "the log is full");
+    assert!(
+        !v["error"]["hint"].as_str().unwrap().contains("history"),
+        "{v}"
+    );
+    absent(&two.one, "one-stopped");
+}
+
 fn ids(list: &Value, field: &str) -> Vec<String> {
     list.as_array()
         .unwrap()

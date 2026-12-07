@@ -44,6 +44,8 @@ pub trait ClusterLink: Send + Sync + 'static {
     /// Runs `jobs` on the node that leads `shard`, in order; resolves with
     /// one result per input. A link-level `NotLeader` means no job was
     /// dispatched; a lost answer after dispatch is `Unavailable` instead.
+    /// A result with [`RemoteDone::not_queued`] was refused before its turn
+    /// was queued.
     fn run(
         &self,
         shard: u32,
@@ -136,6 +138,10 @@ pub struct RemoteDone {
     /// A call's callee turn, for its caller's record.
     #[prost(message, optional, tag = "6")]
     pub source: Option<pb::ActorSource>,
+    /// The leader refused this job before queueing its turn. Absent on an
+    /// answer from a leader that does not set it, which is treated as queued.
+    #[prost(bool, tag = "7")]
+    pub not_queued: bool,
 }
 
 impl RemoteDone {
@@ -144,6 +150,14 @@ impl RemoteDone {
             error_code: e.code.as_str().to_owned(),
             error_message: e.message.clone(),
             ..RemoteDone::default()
+        }
+    }
+
+    /// Refused before [`Node::enqueue_local`]: the turn did not run.
+    fn refused(e: &ApiError) -> RemoteDone {
+        RemoteDone {
+            not_queued: true,
+            ..Self::failed(e)
         }
     }
 
@@ -552,14 +566,24 @@ impl Node {
                     () = reply.closed() => return,
                     done = link.run(shard, vec![remote.clone()]) => done,
                 };
-                let not_dispatched = matches!(&done, Err(e) if e.code == ErrorCode::NotLeader);
-                let done = done.and_then(|results| {
-                    let [result] = <[_; 1]>::try_from(results)
-                        .map_err(|_| internal("expected one result from the shard"))?;
-                    result.result()
-                });
+                // `not_queued` is a refusal before enqueue. An old leader
+                // omits it, which is treated as queued.
+                let (not_queued, done) = match done {
+                    Err(e) => (e.code == ErrorCode::NotLeader, Err(e)),
+                    Ok(results) => match <[_; 1]>::try_from(results) {
+                        Ok([result]) => (result.not_queued, result.result()),
+                        Err(_) => (
+                            false,
+                            Err(internal("expected one result from the shard")),
+                        ),
+                    },
+                };
                 match done {
-                    Err(e) if operator && !not_dispatched && transient(&e) => {
+                    Err(e) if operator && not_queued && e.code != ErrorCode::NotLeader => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                    Err(e) if operator && !not_queued && transient(&e) => {
                         tracing::warn!(
                             shard,
                             actor = %to,
@@ -832,7 +856,7 @@ impl Node {
             out.push(match s {
                 Ok(Started::Done(d)) => d,
                 Ok(Started::Running(rx, check)) => self.finish_remote(rx, check).await,
-                Err(e) => RemoteDone::failed(&e),
+                Err(e) => RemoteDone::refused(&e),
             });
         }
         out

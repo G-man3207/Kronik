@@ -799,11 +799,12 @@ turn that fails exits with 1; its message is then a dead letter.
 
 If the actor is on another shard, the daemon waits while the message has
 not reached that shard's leader: the shard has no leader, the endpoint
-does not lead it, or the leader cannot be connected to. If the answer is
-lost after the message may have reached the leader, the command says it
-may have run and does not send it again. Check `kronik history
-<KIND/KEY>`: running `send` again creates a new message, even if the first
-turn is still in progress.
+does not lead it, or the leader cannot be connected to. A leader that
+refuses before queueing the turn returns that error, and the command does
+not say the message may have run. If the answer is lost after the message
+may have reached the leader, the command says it may have run and does not
+send it again. Check `kronik history <KIND/KEY>`: running `send` again
+creates a new message, even if the first turn is still in progress.
 
 ```text
 $ kronik send counter/a increment --reason "try it"
