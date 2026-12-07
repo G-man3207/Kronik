@@ -44,6 +44,12 @@ impl Wheel {
         self.by_id.insert((actor, id), (due, deadline));
     }
 
+    /// The due time of a timer still on the wheel, not one only firing.
+    #[cfg(test)]
+    pub(crate) fn due(&self, actor: &ActorRef, id: u64) -> Option<u64> {
+        self.by_id.get(&(actor.clone(), id)).map(|(due, _)| *due)
+    }
+
     pub fn remove(&mut self, actor: &ActorRef, id: u64) {
         if let Some((due, deadline)) = self.by_id.remove(&(actor.clone(), id)) {
             self.due.remove(&(due, actor.clone(), id));

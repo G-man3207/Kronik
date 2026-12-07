@@ -62,6 +62,14 @@ fn schedule(id: u64, due: u64, name: &str, body: &str) -> pb::TimerOp {
     }
 }
 
+fn cancel(id: u64) -> pb::TimerOp {
+    pb::TimerOp {
+        kind: pb::TimerOpKind::Cancel as i32,
+        timer_id: id,
+        ..Default::default()
+    }
+}
+
 fn arm(node: &Node, actor: &ActorRef, id: u64, due: u64) {
     let now = node.timer_now();
     super::lock(&node.wheel).add(actor.clone(), id, due, now);
@@ -210,4 +218,141 @@ async fn a_queued_fire_does_not_delete_a_later_schedule() {
         timer_fires(&node).await,
         vec![("a".into(), "store".into(), later)]
     );
+}
+
+/// #1243: a turn that commits while start is still before the timer wheel
+/// (the window of `open_connections` and the restart closes) reschedules
+/// timer 7 and cancels timer 8, the way a recovered turn does. The wheel
+/// must keep the new due. Filling it from the rows read at the top of start
+/// puts 7 back at the old due, and `fire_timer` drops the mismatch.
+#[test]
+fn a_recovered_reschedule_is_not_replaced_by_the_startup_snapshot() {
+    const FAR: u64 = 1 << 62;
+    let dir = tempfile::tempdir().unwrap();
+    crate::test_support::run(async {
+        let node = start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            dir.path(),
+            NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        node.deploy(
+            &std::fs::read(COUNTER).unwrap(),
+            audit(),
+            false,
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+        node.commit(turn(
+            "seed-a",
+            "a",
+            1,
+            vec![schedule(7, FAR, "increment", "")],
+        ))
+        .await
+        .unwrap();
+        node.commit(turn(
+            "seed-b",
+            "b",
+            1,
+            vec![schedule(8, 1, "increment", "")],
+        ))
+        .await
+        .unwrap();
+    });
+
+    crate::test_support::run(async {
+        let (park, rx) = crate::StartupPark::new();
+        let hold = park.clone();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let mut start = Box::pin(start_local(
+            env.clone(),
+            dir.path(),
+            NodeConfig {
+                test_hold_open_connections: Some(park),
+                ..NodeConfig::default()
+            },
+        ));
+        let parked = env
+            .timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    biased;
+                    result = &mut start => Err(result),
+                    weak = rx => Ok(weak),
+                }
+            })
+            .await
+            .expect("start did not reach the timer park");
+        let node = match parked {
+            Ok(weak) => weak
+                .expect("the park dropped the node")
+                .upgrade()
+                .expect("the node was dropped"),
+            Err(Ok(_)) => panic!("start ended before the timer park"),
+            Err(Err(error)) => panic!("start ended before the timer park: {error}"),
+        };
+        let due_new = node.timer_now().logical_ms.saturating_add(1_500);
+        let a = ActorRef::parse("counter/a").unwrap();
+        let b = ActorRef::parse("counter/b").unwrap();
+        node.commit(turn(
+            "re-a",
+            "a",
+            node.timer_now().logical_ms,
+            vec![schedule(7, due_new, "store", "fresh")],
+        ))
+        .await
+        .unwrap();
+        arm(&node, &a, 7, due_new);
+        node.commit(turn(
+            "re-b",
+            "b",
+            node.timer_now().logical_ms,
+            vec![cancel(8)],
+        ))
+        .await
+        .unwrap();
+        super::lock(&node.wheel).remove(&b, 8);
+        assert_eq!(super::lock(&node.wheel).due(&a, 7), Some(due_new));
+        assert_eq!(
+            node.store().db().timers(Some(("counter", "a"))).unwrap()[0].due_ms,
+            due_new
+        );
+        assert!(
+            node.store()
+                .db()
+                .timers(Some(("counter", "b")))
+                .unwrap()
+                .is_empty()
+        );
+        hold.go();
+        let node = env
+            .timeout(Duration::from_secs(10), start)
+            .await
+            .expect("start did not finish")
+            .unwrap();
+        assert_eq!(
+            super::lock(&node.wheel).due(&a, 7),
+            Some(due_new),
+            "the startup snapshot put timer 7 back at its old due"
+        );
+        assert!(
+            super::lock(&node.wheel).due(&b, 8).is_none(),
+            "the cancelled timer was installed"
+        );
+        until(&node, "the rescheduled timer", || {
+            kv(&node, "a", "stored").as_deref() == Some(b"fresh".as_slice()) && node.actors_idle()
+        })
+        .await;
+        assert!(
+            kv(&node, "a", "n").is_none(),
+            "the snapshot's increment ran"
+        );
+        assert!(kv(&node, "b", "n").is_none(), "the cancelled timer fired");
+        assert_eq!(
+            timer_fires(&node).await,
+            vec![("a".into(), "store".into(), due_new)]
+        );
+    });
 }

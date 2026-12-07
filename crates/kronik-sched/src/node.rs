@@ -867,7 +867,7 @@ impl Node {
             store.refill_subject_indexes()?;
         }
 
-        let (hwm, epoch, kind_rows, mailbox, config_records, open_turns, timers, erasures) = {
+        let (hwm, epoch, kind_rows, mailbox, config_records, open_turns, erasures) = {
             let db = store.db();
             (
                 db.time_hwm()?,
@@ -876,7 +876,6 @@ impl Node {
                 db.mailbox()?,
                 db.config_records()?,
                 db.open_turns()?,
-                db.timers(None)?,
                 db.erasure_records()?,
             )
         };
@@ -1244,6 +1243,18 @@ impl Node {
             }
             node.admit_restart_close(row, last);
         }
+        #[cfg(test)]
+        if let Some(hold) = node.cfg.test_hold_open_connections.clone() {
+            hold.park(&node).await;
+        }
+        // After recovered turns. A snapshot from the top of start would put
+        // a reschedule back at the old due, and the fire would be dropped
+        // until the next process start (#1243).
+        let timers = node
+            .store
+            .db()
+            .timers(None)
+            .map_err(|e| node.start_failure(e.into()))?;
         {
             let now = node.timer_now();
             let mut w = lock(&node.wheel);
