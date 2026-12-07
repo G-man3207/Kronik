@@ -560,6 +560,104 @@ async fn bounded_reads_preserve_segment_boundaries_and_reject_damaged_frames() {
     ));
 }
 
+/// A finite `read` must not report a hole in the active segment as success.
+/// `read_while` already failed these; `read` returned the prefix (#1253).
+#[tokio::test]
+async fn a_finite_read_of_a_damaged_active_segment_is_corrupt() {
+    let h = harness();
+    std::fs::create_dir_all(&h.cfg.dir).unwrap();
+    let record = &samples()[2];
+    let mut first = header_bytes("main", 10);
+    for lsn in 10..=12 {
+        encode_entry(lsn, record, &mut first);
+    }
+    encode_raw_entry(
+        0,
+        FOOTER_KIND,
+        &footer_payload(&FooterIndex::new()).unwrap(),
+        &mut first,
+    );
+    let mut second = header_bytes("main", 13);
+    for lsn in 13..=15 {
+        encode_entry(lsn, record, &mut second);
+    }
+    let first_path = h.cfg.dir.join(segment_name(10));
+    let second_path = h.cfg.dir.join(segment_name(13));
+    std::fs::write(&first_path, &first).unwrap();
+    std::fs::write(&second_path, &second).unwrap();
+    let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main");
+
+    let mut damaged = second.clone();
+    let crc_at = {
+        let start = parse_header(&damaged).unwrap().len;
+        let first_entry = parse_entry(&damaged, start).unwrap();
+        let hole = parse_entry(&damaged, first_entry.end).unwrap();
+        assert_eq!(hole.lsn, 14);
+        first_entry.end + 4
+    };
+    damaged[crc_at] ^= 1;
+    std::fs::write(&second_path, &damaged).unwrap();
+
+    let mut delivered = false;
+    let err = reader
+        .read(13, 15, |_| {
+            delivered = true;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().starts_with("STORAGE_CORRUPT"), "{err}");
+    assert!(
+        !delivered,
+        "a damaged range must not be delivered as a prefix"
+    );
+    let mut prefix = Vec::new();
+    reader
+        .read(13, Lsn::MAX, |c| {
+            prefix.push(c.lsn);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(prefix, vec![13]);
+
+    // The torn entry is lsn 15, after a read that stops at 14.
+    let mut torn = second.clone();
+    torn.pop();
+    std::fs::write(&second_path, &torn).unwrap();
+    assert!(matches!(
+        reader.read(13, 15, |_| Ok(())).await,
+        Err(LogError::Corrupt(_))
+    ));
+    let mut seen = Vec::new();
+    reader
+        .read(13, 14, |c| {
+            seen.push(c.lsn);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(seen, vec![13, 14]);
+    prefix.clear();
+    reader
+        .read(13, Lsn::MAX, |c| {
+            prefix.push(c.lsn);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(prefix, vec![13, 14]);
+
+    let mut closed = first.clone();
+    let crc_at = parse_header(&closed).unwrap().len + 4;
+    closed[crc_at] ^= 1;
+    std::fs::write(&first_path, &closed).unwrap();
+    assert!(matches!(
+        reader.read(10, 15, |_| Ok(())).await,
+        Err(LogError::Corrupt(_))
+    ));
+}
+
 /// `read`, `read_while` and `capture_readset` share the segment open and
 /// header check, so a damaged header reads the same through all three.
 #[tokio::test]

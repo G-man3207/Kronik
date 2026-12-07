@@ -334,3 +334,106 @@ async fn a_failed_directory_sync_during_trim_is_repaired_by_the_next_listing() {
     assert_eq!(replica.first_lsn(), next);
     assert_eq!(crate::segment_starts(&c.dir).unwrap()[0], next);
 }
+
+/// A flipped byte before a valid footer is corrupt, not a short success.
+/// A byte cap still stops early and resumes at the next LSN (#1253).
+#[tokio::test]
+async fn a_damaged_closed_segment_is_not_a_short_envelope_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 400);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    while crate::segment_starts(&c.dir).unwrap().len() < 2 {
+        replica
+            .append_record(&policy(replica.next_lsn() as u32))
+            .await
+            .unwrap();
+    }
+    let starts = crate::segment_starts(&c.dir).unwrap();
+    let (closed_start, next_start) = (starts[0], starts[1]);
+    let path = c.dir.join(crate::segment_name(closed_start));
+    let image = std::fs::read(&path).unwrap();
+    let header = crate::parse_header(&image).unwrap();
+    let first = crate::parse_entry(&image, header.len).unwrap();
+    let second = crate::parse_entry(&image, first.end).unwrap();
+    assert_ne!(
+        second.kind,
+        crate::FOOTER_KIND,
+        "closed segment has one record"
+    );
+    assert_eq!(second.lsn, closed_start + 1);
+
+    let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
+    // `upto` past this segment: the read ends on the footer, not on `upto`.
+    let (_, across) = reader
+        .read(closed_start, next_start + 5, usize::MAX)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(across, next_start - closed_start);
+    let (_, one) = reader
+        .read(closed_start, next_start - 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(one, 1);
+    let (_, rest) = reader
+        .read(closed_start + one, next_start - 1, usize::MAX)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(one + rest, next_start - closed_start);
+
+    let mut bad = image.clone();
+    bad[first.end + crate::ENVELOPE_LEN] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
+    let err = reader
+        .read(closed_start, next_start - 1, usize::MAX)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().starts_with("STORAGE_CORRUPT"), "{err}");
+    // The cap stops on the undamaged first entry. The resume includes the flip.
+    let (_, capped) = reader
+        .read(closed_start, next_start - 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capped, 1);
+    assert!(matches!(
+        reader
+            .read(closed_start + capped, next_start - 1, usize::MAX)
+            .await,
+        Err(LogError::Corrupt(_))
+    ));
+
+    let mut extra = 0u32;
+    let (active, last) = loop {
+        let active = *crate::segment_starts(&c.dir).unwrap().last().unwrap();
+        let last = replica.next_lsn() - 1;
+        if last > active {
+            break (active, last);
+        }
+        replica
+            .append_record(&policy(90_000 + extra))
+            .await
+            .unwrap();
+        extra += 1;
+        assert!(extra < 20, "active segment never held two records");
+    };
+    let active_path = c.dir.join(crate::segment_name(active));
+    let mut torn = std::fs::read(&active_path).unwrap();
+    torn.pop();
+    std::fs::write(&active_path, &torn).unwrap();
+    let mut reader = EnvelopeReader::new(env, c.dir.clone());
+    let (_, before) = reader
+        .read(active, last - 1, usize::MAX)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before, last - active);
+    assert!(matches!(
+        reader.read(active, last, usize::MAX).await,
+        Err(LogError::Corrupt(_))
+    ));
+}
