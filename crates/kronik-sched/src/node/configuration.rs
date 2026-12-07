@@ -151,7 +151,18 @@ impl Node {
             self.sealer
                 .set_on(self.privacy_mode().0 == pb::PrivacyState::On);
         }
-        let lsn = committed?;
+        let lsn = match committed {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                if let Some((subject, key_version)) = &erasure {
+                    self.stop_for_unrecorded_erasure(subject, *key_version);
+                    return Err(error.with_hint(
+                        "Restart the daemon: the start records the erasure. The subject's keys are already deleted",
+                    ));
+                }
+                return Err(error);
+            }
+        };
         if let Some((subject, key_version)) = &erasure {
             self.erasure_applied(subject, *key_version, lsn, epoch);
         }
@@ -168,6 +179,25 @@ impl Node {
         }
         recertified?;
         Ok(lsn)
+    }
+
+    /// The keys are gone and the `Erasure` record is not in the log. The mark
+    /// stays. The same deletes an applied record runs make the rows unreadable,
+    /// and the node stops so no turn commits a read of them; the next start
+    /// records the erasure ([`Node::recover_erasures`]).
+    fn stop_for_unrecorded_erasure(&self, subject: &str, key_version: u32) {
+        if self.fatal().is_none() {
+            self.fatal.set(format!(
+                "erasure of {subject} was not recorded; the node stops until a start records it"
+            ));
+        }
+        if let Err(error) = self.store.erase_again(subject, key_version) {
+            tracing::error!(
+                subject,
+                error = %error,
+                "hiding the rows of an unrecorded erasure failed"
+            );
+        }
     }
 
     /// `kronik grant`: writes a `Grant` record. Returns (epoch, lsn); lsn is 0

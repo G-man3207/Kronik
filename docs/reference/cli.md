@@ -2767,7 +2767,10 @@ Erases a subject (M8), such as `user:42`, for a request under GDPR article
 anywhere: in the log, in the state, in replays and in forks. It also
 deletes the subject's SQL rows. If another subject's row references one of
 those rows, the command fails with `ERASURE_BLOCKED` and writes nothing:
-the keys stay, and no `Erasure` record is appended. A turn that is running
+the keys stay, and no `Erasure` record is appended. If the commit fails
+after the keys were deleted, the daemon stops, the rows are already hidden,
+and a restart records the erasure; do not erase again before that restart.
+A turn that is running
 and changes such rows blocks it the same way until it has ended, also after a
 dry run that succeeded. An input that held a value of the subject
 before the erasure fails its turn with `SUBJECT_ERASED` instead of

@@ -109,7 +109,9 @@ impl Node {
     ///    commits the record: [`Node::recover_erasures`]); from then on, a
     ///    value of the subject the node held before is never handed to a
     ///    guest nor sealed under a newer key (§6.8, crate::erasure);
-    /// 2. an `Erasure` record is committed with the next epoch;
+    /// 2. an `Erasure` record is committed with the next epoch; if that
+    ///    commit fails, the mark stays, the rows are hidden, and the node
+    ///    stops until a start records the erasure ([`Node::recover_erasures`]);
     /// 3. applying it deletes the subject's state values and its rows in
     ///    every actor database's tables with a `_subject` column (replayed
     ///    on every rebuild), and tombstones its queued values.
@@ -319,8 +321,14 @@ impl Node {
             .into_iter()
             .map(|(s, _)| s)
             .collect();
+        // Keys gone, record not applied: pending even when no plaintext remains.
+        let unrecorded: std::collections::HashSet<String> =
+            kronik_core::sync::lock(&self.erasure_marks)
+                .unrecorded()
+                .cloned()
+                .collect();
         if erased.is_empty() {
-            return Ok(erased);
+            return Ok(unrecorded);
         }
         let mut pending: std::collections::HashSet<String> =
             kronik_store::db::plain_subjects(self.store().db().conn())
@@ -328,6 +336,7 @@ impl Node {
                 .into_iter()
                 .filter(|s| erased.contains(s))
                 .collect();
+        pending.extend(unrecorded);
         // Plaintext from before an erasure still waiting in a queue, or held
         // by a turn that runs across it (§6.8).
         pending.extend(self.queued_predating());
