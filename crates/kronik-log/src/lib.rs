@@ -30,7 +30,9 @@
 //! ([`LogError::TooLarge`], nothing written). Readers accept a larger entry
 //! when it is complete and its CRC holds, because releases before 0.5 could
 //! write one (I16); such an entry is never mistaken for a torn tail. A
-//! length field never makes a reader allocate more than the file holds.
+//! length field never makes a reader allocate more than the file holds. The
+//! footer's offset count is the same: one that does not fit in the payload is
+//! `STORAGE_CORRUPT`, not an allocation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -377,6 +379,10 @@ fn parse_footer_payload(
         off += 4;
         if kind.is_empty() || key.is_empty() {
             return Err(corrupt("segment footer has an empty actor"));
+        }
+        // CRC does not bound count; with_capacity aborts if the allocator refuses.
+        if count > payload.len().saturating_sub(off) / 8 {
+            return Err(corrupt("segment footer is truncated"));
         }
         let mut offsets = Vec::with_capacity(count);
         let mut prev_off = None;
