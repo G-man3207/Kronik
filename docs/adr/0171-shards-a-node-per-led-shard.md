@@ -44,8 +44,9 @@ must hold per shard and across them.
    sender's mailbox until the receiving shard's leader answers that the turn
    that took it has committed, or that it had (the receiver deduplicates on
    the message id, as a node does for its own messages). The sender then
-   writes `OutboxDelivered`, which deletes the row. A sender that restarts,
-   or a new leader of the sender's shard, sends the rows again.
+   writes `OutboxDelivered`, which deletes the row and its pin. The
+   sender's charge lasts until its next turn (ADR 0119). A sender that
+   restarts, or a new leader of the sender's shard, sends the rows again.
    The message carries the sender's logical time, which the receiver's
    turn does not go below.
 5. **Calls and root inputs** to another shard's actor go to its leader at

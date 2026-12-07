@@ -94,7 +94,8 @@ message ClusterKeys {
 }
 
 // Messages from this shard's actors that a leader of another shard has
-// taken: their mailbox rows go. Kind 53.
+// taken: their mailbox rows and pins go. The sender's charge lasts until
+// its next turn, as a delivery on this shard does. Kind 53.
 message OutboxDelivered {
   // The recipient's shard.
   uint32 shard = 1;
