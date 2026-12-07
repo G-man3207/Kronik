@@ -1478,10 +1478,12 @@ impl SqlActor {
     ///
     /// A parent deleted before its child fails an immediate foreign-key
     /// check. Checks are deferred until every delete of this subject has
-    /// run, then the savepoint is released only if they pass. A row of
-    /// another subject that references a row this would delete is refused
-    /// before any delete: `ON DELETE CASCADE` or `SET NULL` would change
-    /// that row, and turning foreign keys off would leave it dangling.
+    /// run, then the savepoint is released only if they pass. The deferral
+    /// does not outlive that savepoint, including when an outer savepoint
+    /// is open. A row of another subject that references a row this would
+    /// delete is refused before any delete: `ON DELETE CASCADE` or
+    /// `SET NULL` would change that row, and turning foreign keys off would
+    /// leave it dangling.
     pub(crate) fn erase_subject_at(
         &mut self,
         subject: &str,
@@ -1499,7 +1501,7 @@ impl SqlActor {
         self.host_batch("SAVEPOINT kronik_apply")
             .map_err(|e| e.to_string())?;
         let deleted: Result<u64, String> = (|| {
-            // Inside the savepoint: the pragma resets on commit or rollback.
+            // Deferred until this erasure's deletes finish. The close turns it off.
             self.conn
                 .pragma_update(None, "defer_foreign_keys", "ON")
                 .map_err(|e| e.to_string())?;
@@ -1540,21 +1542,32 @@ impl SqlActor {
     /// Rolls `kronik_apply` back when `release` is false, or when releasing
     /// it fails, so a failed statement does not leave the savepoint open.
     fn finish_erasure_savepoint(&self, release: bool) -> Result<(), String> {
-        if !release {
-            return self
-                .host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
-                .map_err(|e| e.to_string());
-        }
-        if let Err(e) = self.host_batch("RELEASE kronik_apply") {
+        let closed = if !release {
+            self.host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
+                .map_err(|e| e.to_string())
+        } else if let Err(e) = self.host_batch("RELEASE kronik_apply") {
             self.host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
                 .map_err(|rb| rb.to_string())?;
             let msg = e.to_string();
             if msg.contains("FOREIGN KEY") {
-                return Err(erasure_constraint(&msg));
+                Err(erasure_constraint(&msg))
+            } else {
+                Err(msg)
             }
-            return Err(msg);
+        } else {
+            Ok(())
+        };
+        // Clear after the close. An inner RELEASE does not, and turning the
+        // pragma off zeroes the counters the outermost commit checks.
+        let off = self
+            .conn
+            .pragma_update(None, "defer_foreign_keys", "OFF")
+            .map_err(|e| e.to_string());
+        match (closed, off) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+            (Err(e), Err(off)) => Err(format!("{e}; {off}")),
         }
-        Ok(())
     }
 
     /// Why erasing `subject` would change or dangle a row that is not

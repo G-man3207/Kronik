@@ -23,6 +23,9 @@ Neither is an erasure of the subject.
 1. Inside the erasure savepoint, foreign-key checks are deferred until every
    delete of this subject has run. The savepoint is released only if the
    check passes. A failed statement still rolls the savepoint back.
+   `defer_foreign_keys` is off when that savepoint ends, including when an
+   outer savepoint is still open. SQLite clears the pragma only when the
+   transaction ends, not when an inner savepoint is released.
 2. Before the keys are destroyed, and before an `Erasure` record is
    appended, the same actors the apply would open are checked. If a row that
    is not the subject's references a row the erasure would delete, the call

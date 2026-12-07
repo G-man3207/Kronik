@@ -1741,6 +1741,151 @@ fn fk_rows(a: &mut SqlActor) -> Vec<(i64, i64, String)> {
         .collect()
 }
 
+fn defer_foreign_keys(a: &SqlActor) -> i64 {
+    a.set_host();
+    a.conn
+        .query_row("PRAGMA defer_foreign_keys", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Runs one guest statement and returns its result, the turn, and the
+/// `line` ids 8 and 9 visible before the turn savepoint rolls back.
+fn guest_line(a: &mut SqlActor, sql: &str) -> (SqlResult<Rows>, TurnSql, Vec<Vec<Value>>) {
+    a.begin_turn(&as_subject(9, "user:3")).unwrap();
+    let res = a.query(sql, &[]);
+    let seen = a
+        .query(
+            "SELECT id FROM line WHERE id = 8 OR id = 9 ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    let turn = a.end_turn(res.is_ok()).unwrap();
+    (res, turn, seen.values)
+}
+
+const FK_SCHEMA: &[&str] = &[
+    "CREATE TABLE account (id INTEGER PRIMARY KEY, _subject TEXT)",
+    "CREATE TABLE line (id INTEGER PRIMARY KEY, \
+     account_id INTEGER NOT NULL REFERENCES account(id), _subject TEXT)",
+];
+
+const FK_INSERTS: &[&str] = &[
+    "INSERT INTO account(id, _subject) VALUES (1, 'user:1')",
+    "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:1')",
+    "INSERT INTO account(id, _subject) VALUES (2, 'user:2')",
+    "INSERT INTO line(id, account_id, _subject) VALUES (2, 2, 'user:2')",
+];
+
+fn fk_actor(name: &str) -> SqlActor {
+    let mut a = actor(name);
+    commit_ok(&mut a, &opts(1, 1, true), FK_SCHEMA, 1);
+    commit_ok(&mut a, &as_subject(2, "user:1"), FK_INSERTS, 2);
+    a
+}
+
+/// Issue #1283: `RELEASE kronik_apply` does not clear `defer_foreign_keys`
+/// when a fork overlay is the outer transaction. After the erasure, a guest
+/// statement is accepted or rejected as it is in production, and a dangling
+/// insert is not in the changeset.
+#[test]
+fn an_erasure_inside_an_overlay_restores_immediate_foreign_keys() {
+    let mut prod = fk_actor("fk-overlay-prod");
+    let n = prod.erase_subject("user:1", 3).unwrap();
+    assert!(n >= 2, "parent and child were not both deleted: {n}");
+    assert_eq!(defer_foreign_keys(&prod), 0);
+    assert!(prod.conn.is_autocommit());
+    let dangling = "INSERT INTO line(id, account_id, _subject) VALUES (9, 99, 'user:3')";
+    let (prod_err, prod_turn, prod_seen) = guest_line(&mut prod, dangling);
+    assert!(
+        matches!(&prod_err, Err(SqlError::Constraint(m)) if m.contains("FOREIGN KEY")),
+        "{prod_err:?}"
+    );
+    assert!(
+        prod_seen.is_empty(),
+        "production kept the row: {prod_seen:?}"
+    );
+    assert!(prod_turn.changesets.is_empty(), "{prod_turn:?}");
+    let valid = "INSERT INTO line(id, account_id, _subject) VALUES (8, 2, 'user:3')";
+    let (prod_ok, prod_cs, _) = guest_line(&mut prod, valid);
+    assert!(prod_ok.is_ok(), "{prod_ok:?}");
+    assert!(!prod_cs.changesets.is_empty());
+
+    let mut fork = fk_actor("fk-overlay-fork");
+    fork.overlay_begin().unwrap();
+    let n = fork.erase_subject("user:1", 3).unwrap();
+    assert!(n >= 2, "parent and child were not both deleted: {n}");
+    assert!(
+        !fork.conn.is_autocommit(),
+        "the overlay savepoint was released"
+    );
+    assert_eq!(defer_foreign_keys(&fork), 0, "defer_foreign_keys stayed on");
+    assert_eq!(fk_rows(&mut fork), [(2, 2, "user:2".into())]);
+    let (fork_err, fork_turn, fork_seen) = guest_line(&mut fork, dangling);
+    assert_eq!(fork_err, prod_err);
+    assert!(
+        fork_seen.is_empty(),
+        "the overlay kept the dangling row: {fork_seen:?}"
+    );
+    assert!(
+        fork_turn.changesets.is_empty(),
+        "the dangling row entered the changeset: {fork_turn:?}"
+    );
+    let (fork_ok, fork_cs, _) = guest_line(&mut fork, valid);
+    assert!(fork_ok.is_ok(), "{fork_ok:?}");
+    assert_eq!(fork_cs.changesets, prod_cs.changesets);
+
+    fork.overlay_rollback().unwrap();
+    assert!(fork.conn.is_autocommit());
+    assert_eq!(defer_foreign_keys(&fork), 0);
+    assert_eq!(fork.applied_lsn().unwrap(), 2);
+    assert_eq!(fk_rows(&mut fork).len(), 2);
+}
+
+/// The rollback path clears the pragma too. A trigger aborts the delete
+/// inside the overlay; a later dangling insert still fails.
+#[test]
+fn a_failed_erasure_inside_an_overlay_leaves_foreign_keys_immediate() {
+    let mut a = actor("fk-overlay-rollback");
+    commit_ok(
+        &mut a,
+        &opts(1, 1, true),
+        &[
+            FK_SCHEMA[0],
+            FK_SCHEMA[1],
+            "CREATE TRIGGER block_account BEFORE DELETE ON account \
+             BEGIN SELECT RAISE(ABORT, 'erasure trigger'); END",
+        ],
+        1,
+    );
+    commit_ok(&mut a, &as_subject(2, "user:1"), FK_INSERTS, 2);
+    a.overlay_begin().unwrap();
+    let err = a.erase_subject("user:1", 3).unwrap_err();
+    assert!(err.contains("erasure trigger"), "{err}");
+    assert!(
+        !a.conn.is_autocommit(),
+        "the overlay savepoint was released"
+    );
+    assert_eq!(defer_foreign_keys(&a), 0, "defer_foreign_keys stayed on");
+    let (res, turn, seen) = guest_line(
+        &mut a,
+        "INSERT INTO line(id, account_id, _subject) VALUES (9, 99, 'user:3')",
+    );
+    assert!(
+        matches!(&res, Err(SqlError::Constraint(m)) if m.contains("FOREIGN KEY")),
+        "{res:?}"
+    );
+    assert!(seen.is_empty(), "{seen:?}");
+    assert!(turn.changesets.is_empty(), "{turn:?}");
+    a.begin_turn(&opts(0, 0, false)).unwrap();
+    let accounts = a.query("SELECT id FROM account ORDER BY id", &[]).unwrap();
+    a.end_turn(false).unwrap();
+    assert_eq!(
+        accounts.values,
+        [[Value::Integer(1)], [Value::Integer(2)]],
+        "the failed erasure committed a delete"
+    );
+}
+
 /// A row of another subject that references the erased parent is not
 /// deleted, and the failure does not leave the savepoint open or advance
 /// the applied LSN. Cascade would otherwise delete that row.

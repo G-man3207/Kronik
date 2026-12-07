@@ -140,7 +140,9 @@ row of another subject, or a row with no subject, references a row the
 erasure would delete, the call fails with `ERASURE_BLOCKED`. Nothing is
 written and the keys stay, so a restart does not replay a record it cannot
 apply. A parent and a child of the same subject are both deleted: foreign
-key checks are deferred until every delete of that subject has run
+key checks are deferred until every delete of that subject has run, and
+that deferral ends with the erasure savepoint, so a later statement on the
+connection, including a fork turn inside an overlay, is checked immediately
 ([ADR 0159](../adr/0159-erasure-defers-foreign-keys.md)). The check is made
 again behind the fence of §6.8, over every record in the log, so no turn
 commits such a reference before step 3 is done. A change of a turn whose SQL
