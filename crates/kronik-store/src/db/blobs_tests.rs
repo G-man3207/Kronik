@@ -1001,3 +1001,171 @@ fn source_owner_columns_migrate_old_databases() {
         assert_eq!(indexed, 1, "{table}_owner");
     }
 }
+
+const SUBJECT: &str = "user:1";
+
+fn subject_blob(n: u8, size: u64) -> pb::BlobRef {
+    pb::BlobRef {
+        subject: Some(SUBJECT.into()),
+        key_version: 1,
+        ..blob(n, size)
+    }
+}
+
+fn body_of(blob: &pb::BlobRef) -> pb::Message {
+    pb::Message {
+        name: "m".into(),
+        content_type: "text/plain".into(),
+        body: Some(pb::Sealable::new_plain(Some(SUBJECT.into()), b"x")),
+        blobs: vec![blob.clone()],
+        retained_compensation_source: None,
+    }
+}
+
+fn failed_from_a(blob: &pb::BlobRef, execution_id: &str, message_id: &str) -> Record {
+    let delivered = pb::input::Kind::Message(pb::MessageInput {
+        source: pb::MessageSource::Actor as i32,
+        sender: Some(pb::ActorRef {
+            kind: "media".into(),
+            key: "a".into(),
+        }),
+        msg: Some(body_of(blob)),
+        message_id: message_id.into(),
+        ..Default::default()
+    });
+    let mut failed = turn(execution_id, delivered, false, vec![], vec![], vec![]);
+    if let Record::TurnRecord(rec) = &mut failed {
+        rec.actor = Some(pb::ActorRef {
+            kind: "media".into(),
+            key: "b".into(),
+        });
+    }
+    failed
+}
+
+fn release_count(db: &StateDb) -> i64 {
+    db.conn
+        .query_row("SELECT count(*) FROM blob_charge_releases", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+fn release_row(db: &StateDb) -> (String, String, i64, i64) {
+    db.conn
+        .query_row(
+            "SELECT actor, hash, size, lsn FROM blob_charge_releases",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+}
+
+/// Send, fail at the receiver, then a turn of the sender that settles the
+/// mailbox release. The dead-letter pin is the only charge. Applied LSN is
+/// 3; `media/a`'s `last_lsn` is 3.
+fn dead_letter_only_charge(blob: &pb::BlobRef) -> StateDb {
+    let mut db = db();
+    let out = pb::OutboundMessage {
+        to: Some(pb::ActorRef {
+            kind: "media".into(),
+            key: "b".into(),
+        }),
+        msg: Some(body_of(blob)),
+        ordinal: 1,
+        message_id: "m1".into(),
+    };
+    db.apply(&[at(
+        1,
+        turn("e1", operator(), true, vec![], vec![out], vec![]),
+    )])
+    .unwrap();
+    db.apply(&[at(2, failed_from_a(blob, "e2", "m1"))]).unwrap();
+    db.apply(&[at(3, turn("e3", operator(), true, vec![], vec![], vec![]))])
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), blob.size);
+    assert_eq!(release_count(&db), 0, "the mailbox release settled");
+    db
+}
+
+fn assert_held(db: &StateDb, blob: &pb::BlobRef, lsn: i64) {
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), blob.size);
+    assert!(db.charged_by_pin("media", "a", &blob.hash).unwrap());
+    assert_eq!(
+        release_row(db),
+        ("media/a".into(), blob.hash.clone(), blob.size as i64, lsn)
+    );
+    assert!(sources(db, &blob.hash).is_empty(), "the pin is gone");
+    assert!(db.dead_letters(0, 10).unwrap().is_empty());
+}
+
+fn assert_settled(db: &StateDb, blob: &pb::BlobRef) {
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), 0);
+    assert!(!db.charged_by_pin("media", "a", &blob.hash).unwrap());
+}
+
+/// An erasure outside a record keeps a dead-letter blob charged until the
+/// sender's next turn, matching an `Erasure` record (ADR 0119, #1288). The
+/// turn gate's `BLOB_QUOTA_EXCEEDED` reads `charged_bytes` and
+/// `charged_by_pin`, so the fork and production agree on it.
+#[test]
+fn a_fork_erasure_keeps_a_dead_letter_charge_until_the_senders_next_turn() {
+    let blob = subject_blob(0x51, 40);
+
+    let mut fork = dead_letter_only_charge(&blob);
+    fork.erase_subject_rows(SUBJECT, 1, 4).unwrap();
+    assert_held(&fork, &blob, 4);
+    fork.apply(&[at(4, turn("e4", operator(), true, vec![], vec![], vec![]))])
+        .unwrap();
+    assert_settled(&fork, &blob);
+
+    let mut prod = dead_letter_only_charge(&blob);
+    prod.apply(&[at(
+        4,
+        Record::Erasure(pb::Erasure {
+            subject: SUBJECT.into(),
+            key_version: 1,
+            ..Default::default()
+        }),
+    )])
+    .unwrap();
+    assert_held(&prod, &blob, 4);
+    prod.apply(&[at(5, turn("e5", operator(), true, vec![], vec![], vec![]))])
+        .unwrap();
+    assert_settled(&prod, &blob);
+}
+
+/// A staged turn after the `Erasure` can dead-letter the subject again.
+/// `erase_again` passes `applied + 1` here; that must not drop the new
+/// pin's charge before the sender's next turn (#1288).
+#[test]
+fn erase_again_after_a_staged_dead_letter_keeps_the_charge() {
+    let blob = subject_blob(0x52, 40);
+    let mut db = db();
+    db.apply(&[at(1, turn("e1", operator(), true, vec![], vec![], vec![]))])
+        .unwrap();
+    db.apply(&[at(
+        2,
+        Record::Erasure(pb::Erasure {
+            subject: SUBJECT.into(),
+            key_version: 1,
+            ..Default::default()
+        }),
+    )])
+    .unwrap();
+    db.apply(&[at(3, failed_from_a(&blob, "e2", "m-staged"))])
+        .unwrap();
+    assert_eq!(db.charged_bytes("media", "a").unwrap(), blob.size);
+    assert_eq!(release_count(&db), 0, "the pin is the only charge");
+
+    let place = db.applied_lsn().unwrap() + 1;
+    db.erase_subject_rows(SUBJECT, 1, place).unwrap();
+    assert_held(&db, &blob, place as i64);
+
+    db.apply(&[at(
+        place,
+        turn("e3", operator(), true, vec![], vec![], vec![]),
+    )])
+    .unwrap();
+    assert_settled(&db, &blob);
+}
