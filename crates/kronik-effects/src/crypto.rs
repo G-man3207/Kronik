@@ -19,8 +19,15 @@ pub fn sign_ed25519(secret: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
             let t = std::str::from_utf8(secret)
                 .map_err(|_| "the key is not hex")?
                 .trim();
+            // One surrounding whitespace byte is the 65-byte arm. A 65th
+            // hex digit is not a seed: `trim` used to leave it unread (#1328).
+            if t.len() != 64 {
+                return Err(
+                    "an ed25519 key must be a 32-byte seed (raw or 64 hex characters)".into(),
+                );
+            }
             for (i, b) in seed.iter_mut().enumerate() {
-                *b = u8::from_str_radix(t.get(2 * i..2 * i + 2).ok_or("the key is not hex")?, 16)
+                *b = u8::from_str_radix(&t[2 * i..2 * i + 2], 16)
                     .map_err(|_| "the key is not hex")?;
             }
         }
@@ -68,6 +75,18 @@ mod tests {
             kronik_core::ids::hex(&sign_ed25519(padded.as_bytes(), b"").unwrap()),
             hex
         );
-        assert!(sign_ed25519(b"short", b"").is_err());
+        let trailing = format!("{seed}\n");
+        assert_eq!(trailing.len(), 65);
+        assert_eq!(
+            kronik_core::ids::hex(&sign_ed25519(trailing.as_bytes(), b"").unwrap()),
+            hex
+        );
+        let short = sign_ed25519(b"short", b"").unwrap_err();
+        let extra = format!("{seed}a");
+        assert_eq!(extra.len(), 65);
+        assert_eq!(sign_ed25519(extra.as_bytes(), b"").unwrap_err(), short);
+        let bad = format!("{seed}z");
+        assert_eq!(bad.len(), 65);
+        assert_eq!(sign_ed25519(bad.as_bytes(), b"").unwrap_err(), short);
     }
 }

@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An extra Ed25519 hex digit no longer signs as the first 64 (#1328).**
+  `crypto.sign-ed25519` accepts a 32-byte seed, raw or as 64 hex
+  characters, and one leading or trailing whitespace byte around that
+  hex. A 65th byte that was not whitespace was ignored, so two secrets
+  signed the same. That secret is now the same error as a short key,
+  and nothing is signed.
+
 - **A failed rebase feed no longer skips the records it did not apply (#1279).**
   The shadow's counters move only after those records are applied, so the
   same feed applies them on the next try. A switch whose counters name
