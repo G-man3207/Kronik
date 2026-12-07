@@ -351,6 +351,15 @@ pub fn prepare_call_outcome(
     prepared_scope: Option<&[pb::SecretRef]>,
 ) -> Result<CallOutcome, GateError> {
     record.observed_callee_status = None;
+    // Those exact bytes are a v0.5.0 tombstone, so a failed callee keeps the words, not the bytes.
+    let outcome = match outcome {
+        CallOutcome::Failed(error)
+            if error == ERASED_ANSWER || error == kronik_proto::ERASED_CALL_MESSAGE =>
+        {
+            CallOutcome::Failed(format!("callee failed: {error}"))
+        }
+        other => other,
+    };
     // An erased answer is the callee's committed outcome, even though the
     // guest gets a call error: the caller's failure still owes its orphan
     // and compensation (ADR 0123, ADR 0124).
@@ -3766,6 +3775,84 @@ mod secret_tests {
         assert_eq!(failed.status, pb::EffectStatus::Failed as i32);
         assert!(failed.observed_callee_status.is_none());
         assert!(!failed.successful_call());
+    }
+
+    /// A callee that fails with the host's erasure sentence is a failed call,
+    /// not a v0.5.0 tombstone. The guest's words stay in the record; the
+    /// bytes are not the sentence `successful_call` treats as committed, so
+    /// a re-run sees `Failed` and the caller records no compensation.
+    #[test]
+    fn a_failed_callee_with_the_erasure_sentence_is_not_a_committed_erasure() {
+        let secrets = [("none", b"none".as_slice())];
+        let matcher = CompiledScrubber::new(&secrets, 1024).unwrap();
+        let source = pb::ActorSource {
+            shard: None,
+            lsn: 11,
+            branch: "main".into(),
+        };
+        for sentence in [ERASED_ANSWER, kronik_proto::ERASED_CALL_MESSAGE] {
+            let mut record = pb::EffectRecord {
+                kind: "actor.call".into(),
+                callee_source: Some(source.clone()),
+                grounding: pb::Grounding::Live as i32,
+                ..Default::default()
+            };
+            let outcome = prepare_call_outcome(
+                &mut record,
+                CallOutcome::Failed(sentence.into()),
+                String::new(),
+                &matcher,
+                4096,
+                None,
+                None,
+            )
+            .unwrap();
+            let CallOutcome::Failed(message) = outcome else {
+                panic!("a failed callee stays failed, got {outcome:?}");
+            };
+            assert_ne!(message, ERASED_ANSWER);
+            assert_ne!(message, kronik_proto::ERASED_CALL_MESSAGE);
+            assert!(
+                message.contains(sentence),
+                "the guest message stays available: {message}"
+            );
+            assert_eq!(record.error, message);
+            assert_eq!(record.status, pb::EffectStatus::Failed as i32);
+            assert!(record.observed_callee_status.is_none());
+            assert!(!record.successful_call());
+            assert!(!record.timed_out_call());
+            let stored = Record::EffectResult(pb::EffectResult {
+                execution_id: "0".repeat(32),
+                effect: Some(record),
+            });
+            stored.validate().unwrap();
+            let Record::EffectResult(decoded) =
+                Record::decode(stored.kind(), &stored.encode()).unwrap()
+            else {
+                panic!("effect did not decode");
+            };
+            let decoded = decoded.effect.unwrap();
+            assert!(!decoded.successful_call());
+            assert!(matches!(
+                outcome_of_call(&decoded),
+                Ok(CallOutcome::Failed(m)) if m == message
+            ));
+        }
+        // A v0.5.0 tombstone already has these bytes. This version does not
+        // write them for a failed callee.
+        let legacy = pb::EffectRecord {
+            kind: "actor.call".into(),
+            status: pb::EffectStatus::Failed as i32,
+            error: ERASED_ANSWER.into(),
+            callee_source: Some(source),
+            grounding: pb::Grounding::Live as i32,
+            ..Default::default()
+        };
+        assert!(legacy.successful_call());
+        assert!(matches!(
+            outcome_of_call(&legacy),
+            Ok(CallOutcome::Erased(m)) if m == ERASED_ANSWER
+        ));
     }
 
     /// A committed HTTP answer with a tombstoned header, or a blob of an
