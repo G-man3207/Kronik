@@ -1373,6 +1373,14 @@ impl StateDb {
             .query_row([i(lsn)], turn_ref)
             .optional()?)
     }
+    /// Applied turns in `first..=last`.
+    pub fn turn_count(&self, first: Lsn, last: Lsn) -> Result<u64, StoreError> {
+        let n: i64 = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM turn_index WHERE lsn >= ?1 AND lsn <= ?2")?
+            .query_row([i(first), i(last)], |row| row.get(0))?;
+        u64::try_from(n).map_err(|_| corrupt("a negative turn count"))
+    }
 
     /// An open `TurnBegin` at exactly `lsn`, if that begin has not closed.
     pub fn open_turn(&self, lsn: Lsn) -> Result<Option<TurnRef>, StoreError> {

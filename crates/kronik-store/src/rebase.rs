@@ -93,13 +93,24 @@ impl Shadow {
     /// Feeds main's records after the base, in LSN order: this rebase's
     /// turns are applied as turn records at their own LSN and position,
     /// erasures as erasures; everything else changes nothing here.
+    ///
+    /// Counters move only after the apply of those records returns, so a
+    /// failed feed leaves the shadow reusable (#1279). A later chunk's
+    /// error retries earlier chunks; apply skips an LSN it already
+    /// committed.
     pub fn feed(&mut self, records: &[Committed]) -> Result<(), StoreError> {
         let mut apply = Vec::new();
+        let mut read_to = self.read_to;
+        let mut first_turn = self.first_turn;
+        let mut last_turn = self.last_turn;
+        let mut turns = self.turns;
+        let mut staged_fork_lsn = self.staged_fork_lsn;
+        let mut erased = Vec::new();
         for c in records {
-            if c.lsn <= self.read_to {
+            if c.lsn <= read_to {
                 continue;
             }
-            self.read_to = c.lsn;
+            read_to = c.lsn;
             match &c.record {
                 Record::StateRebase(r) if r.rebase_id == self.rebase_id => {
                     if let Some(pb::state_rebase::Part::Turn(t)) = &r.part {
@@ -107,12 +118,12 @@ impl Shadow {
                             .record
                             .clone()
                             .ok_or_else(|| corrupt("a rebased turn without its record"))?;
-                        if self.turns == 0 {
-                            self.first_turn = c.lsn;
+                        if turns == 0 {
+                            first_turn = c.lsn;
                         }
-                        self.last_turn = c.lsn;
-                        self.turns += 1;
-                        self.staged_fork_lsn = t.fork_lsn;
+                        last_turn = c.lsn;
+                        turns += 1;
+                        staged_fork_lsn = t.fork_lsn;
                         apply.push(Committed {
                             lsn: c.lsn,
                             pos: c.pos,
@@ -121,7 +132,7 @@ impl Shadow {
                     }
                 }
                 Record::Erasure(e) => {
-                    self.erased.push((e.subject.clone(), e.key_version));
+                    erased.push((e.subject.clone(), e.key_version));
                     apply.push(c.clone());
                 }
                 _ => {}
@@ -130,10 +141,17 @@ impl Shadow {
         for chunk in apply.chunks(4096) {
             self.store.apply(chunk)?;
         }
+        self.read_to = read_to;
+        self.first_turn = first_turn;
+        self.last_turn = last_turn;
+        self.turns = turns;
+        self.staged_fork_lsn = staged_fork_lsn;
+        self.erased.extend(erased);
         Ok(())
     }
 
-    /// The switch names the turns this shadow applied.
+    /// The switch names the turns this shadow applied, and the shadow's
+    /// state has those turns. Counters alone do not pass (#1279).
     pub fn check(&self, sw: &pb::RebaseSwitch) -> Result<(), StoreError> {
         if (self.first_turn, self.last_turn, self.turns)
             != (sw.first_turn_lsn, sw.last_turn_lsn, sw.turns)
@@ -149,7 +167,7 @@ impl Shadow {
                 self.turns
             )));
         }
-        Ok(())
+        applied_turns_cover(&self.store, self.first_turn, self.last_turn, self.turns)
     }
 
     /// Before the switch installs it: [`Shadow::check`], then every
@@ -163,6 +181,29 @@ impl Shadow {
         }
         Ok(())
     }
+}
+
+/// The turns `first..=last` (`turns` of them) are in `store`. Written in
+/// the same transaction as the actor rows, so a switch that passes this
+/// has applied the turns it would copy into actor databases (#1279).
+pub(crate) fn applied_turns_cover(
+    store: &Store,
+    first: Lsn,
+    last: Lsn,
+    turns: u64,
+) -> Result<(), StoreError> {
+    if turns == 0 {
+        return Ok(());
+    }
+    let db = store.db();
+    let applied = db.turn_count(first, last)?;
+    if db.turn(first)?.is_none() || db.turn(last)?.is_none() || applied != turns {
+        return Err(corrupt(format!(
+            "the rebase shadow names turns {first}..={last} ({turns}), \
+             but its state has not applied them ({applied} in that range)"
+        )));
+    }
+    Ok(())
 }
 
 /// The shadow of the switch `id` at `lsn`, from `records` (continuing

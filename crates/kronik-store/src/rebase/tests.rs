@@ -337,3 +337,69 @@ fn an_erasure_in_the_window_removes_the_subjects_dead_letters_after_the_switch()
     let letters = main.db().dead_letters(0, 100).unwrap();
     assert!(letters.is_empty(), "{letters:?}");
 }
+
+/// Issue #1279: a failed apply must not consume the records. The same feed
+/// applies them, and the switch installs that state.
+#[test]
+fn a_failed_feed_keeps_the_records_and_a_retry_installs_them() {
+    let records = log();
+    let mut shadow = Shadow::at_base("r-1", 2, None, &records, Arc::new(Sealer::plain())).unwrap();
+    crate::FAIL_NEXT_APPLY.with(|c| c.set(true));
+    let fed = shadow.feed(&records[2..7]);
+    crate::FAIL_NEXT_APPLY.with(|c| c.set(false));
+    let err = fed.unwrap_err();
+    assert!(err.to_string().contains("test: apply failed"), "{err}");
+    assert_eq!(shadow.read_to, 2);
+    assert_eq!(shadow.turns, 0);
+    assert_eq!(shadow.first_turn, 0);
+    assert_eq!(shadow.last_turn, 0);
+    assert_eq!(shadow.staged_fork_lsn, 0);
+    assert_eq!(kv(&shadow.store, "a", "n").as_deref(), Some("1"));
+
+    shadow.feed(&records[2..7]).unwrap();
+    let mut once = Shadow::at_base("r-1", 2, None, &records, Arc::new(Sealer::plain())).unwrap();
+    once.feed(&records[2..7]).unwrap();
+    assert_eq!(
+        shadow.store.state_hash().unwrap(),
+        once.store.state_hash().unwrap()
+    );
+    assert_eq!(kv(&shadow.store, "a", "n").as_deref(), Some("2"));
+    assert_eq!(kv(&shadow.store, "c", "n").as_deref(), Some("1"));
+
+    let (_, sw) = records[7].record.rebase_switch().unwrap();
+    shadow.check(sw).unwrap();
+    let main = Store::memory().unwrap();
+    main.apply(&records[..7]).unwrap();
+    let installed = shadow.store.clone();
+    main.apply_with(&records[7..8], &mut |_| Ok(installed.clone()))
+        .unwrap();
+    assert_eq!(kv(&main, "a", "n").as_deref(), Some("2"));
+    assert_eq!(kv(&main, "c", "n").as_deref(), Some("1"));
+    assert_eq!(kv(&main, "b", "n"), None);
+}
+
+/// Issue #1279: counters that name a turn the actor database does not
+/// contain must not install that database over main.
+#[test]
+fn a_switch_refuses_a_shadow_whose_actor_database_lacks_the_turn() {
+    let records = sql_log();
+    let main = Store::memory().unwrap();
+    main.apply(&records[..6]).unwrap();
+    assert_eq!(tables(&main), ["t1", "t2"]);
+
+    let mut shadow = Shadow::at_base("r-1", 2, None, &records, Arc::new(Sealer::plain())).unwrap();
+    assert_eq!(tables(&shadow.store), ["t1"]);
+    shadow.first_turn = 5;
+    shadow.last_turn = 5;
+    shadow.turns = 1;
+    let (_, sw) = records[6].record.rebase_switch().unwrap();
+    let err = shadow.check(sw).unwrap_err();
+    assert!(err.to_string().contains("has not applied"), "{err}");
+
+    let err = main
+        .apply_with(&records[6..7], &mut |_| Ok(shadow.store.clone()))
+        .unwrap_err();
+    assert!(err.to_string().contains("has not applied"), "{err}");
+    assert_eq!(tables(&main), ["t1", "t2"]);
+    assert_eq!(tables(&shadow.store), ["t1"]);
+}

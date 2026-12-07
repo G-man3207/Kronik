@@ -27,6 +27,8 @@ thread_local! {
     /// Test hook: a rebase switch fails right after an actor database's
     /// copy, like a crash there.
     pub(crate) static CRASH_AFTER_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: the next [`Store::apply`] fails before it writes, once.
+    pub(crate) static FAIL_NEXT_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static APPLY_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static APPLY_LOCK_ACQUIRES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Actor WAL checkpoints after an erasure. A test asserts this moved.
@@ -442,6 +444,10 @@ impl Store {
                 c.lsn
             )));
         }
+        #[cfg(test)]
+        if FAIL_NEXT_APPLY.with(|c| c.replace(false)) {
+            return Err(StoreError::Corrupt("test: apply failed".into()));
+        }
         let (actors, checkpoint_state) = loop {
             let names = self.sql_targets(batch)?;
             let pinned = self.pin_sql(names.iter())?;
@@ -560,6 +566,8 @@ impl Store {
         sw: &pb::RebaseSwitch,
         shadow: &Store,
     ) -> Result<(), StoreError> {
+        // Counters can name turns this shadow never applied (#1279).
+        crate::rebase::applied_turns_cover(shadow, sw.first_turn_lsn, sw.last_turn_lsn, sw.turns)?;
         let actors = self.db().rebase_actors(&shadow.db(), sw.base_lsn, c.lsn)?;
         let pinned = self.pin_copies(&actors, shadow)?;
         {
