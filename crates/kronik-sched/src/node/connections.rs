@@ -115,6 +115,7 @@ impl Node {
         let hub = self.hub.clone();
         let done = waiter.clone();
         let conn = id.clone();
+        let env = self.env.clone();
         self.env.spawn("connection-open", async move {
             let r = rx.await.unwrap_or_else(|_| {
                 Err(ApiError::new(
@@ -122,6 +123,25 @@ impl Node {
                     "the turn was abandoned",
                 ))
             });
+            // A committed accept is published only once the hub has settled
+            // it. While the row is still opening the client must not see
+            // 101, and open_finished must not drop an accept the log holds
+            // (#1239).
+            let accepted = r.as_ref().is_ok_and(|t| {
+                t.committed() && matches!(t.outcome.output, Some(pb::outcome::Output::Accept(_)))
+            });
+            if accepted {
+                while hub.opening(&conn) {
+                    env.clock.sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if !hub.accept_ready(&conn) {
+                    done.complete(Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        "the client left before the connection was open",
+                    )));
+                    return;
+                }
+            }
             // A committed turn settled the open before its result came
             // (accepted or not); one that ended otherwise (no record, or a
             // failed record without a run) did not.

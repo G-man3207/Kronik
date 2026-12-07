@@ -440,8 +440,9 @@ impl Edge {
     }
 
     /// A committed turn's operations, and the open it settled, to the hub.
-    /// When they do not get there they are in the log, and go when the node
-    /// is in step again.
+    /// Frames that do not get there are in the log and go when the node is
+    /// in step again. An open's answer waits until this delivery lands: the
+    /// client is not told it is open while the hub has not settled it (#1239).
     pub async fn deliver(
         &self,
         node: &Node,
@@ -450,9 +451,12 @@ impl Edge {
         open: Option<(&pb::ConnectionInput, &pb::Outcome)>,
         ops: &[pb::ConnectionOp],
     ) {
-        if !self.deliver_now(node, owner, lsn, open, ops).await && open.is_some() {
-            // Its client is told that it is open once the hub knows.
-            self.stepped(node.env(), READY_TIMEOUT).await;
+        if open.is_some() {
+            while !self.deliver_now(node, owner, lsn, open, ops).await {
+                self.stepped(node.env(), READY_TIMEOUT).await;
+            }
+        } else {
+            let _ = self.deliver_now(node, owner, lsn, open, ops).await;
         }
     }
 

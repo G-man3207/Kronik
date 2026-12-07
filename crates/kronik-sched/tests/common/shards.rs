@@ -34,6 +34,9 @@ pub struct Link {
     pub gateway_down: AtomicBool,
     /// Calls to the gateway get there, and their answers are lost.
     pub answers_lost: AtomicBool,
+    /// A turn's delivery to the hub does not get there. Other calls do, so
+    /// an open can commit and then wait to be settled (#1239).
+    pub deliver_down: AtomicBool,
     /// Shard 1 has no leader.
     pub one_down: AtomicBool,
     /// A frame's turn fails inside its shard, without a record.
@@ -176,7 +179,12 @@ impl ClusterLink for Link {
     }
 
     fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
-        let down = self.gateway_down.load(Ordering::SeqCst);
+        let deliver = matches!(
+            call.ask,
+            Some(kronik_sched::connections::remote::Ask::Deliver(_))
+        );
+        let down = self.gateway_down.load(Ordering::SeqCst)
+            || (deliver && self.deliver_down.load(Ordering::SeqCst));
         let answer_lost = self.answers_lost.load(Ordering::SeqCst);
         let node = self.node(0);
         Box::pin(async move {
