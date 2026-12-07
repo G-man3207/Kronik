@@ -32,6 +32,8 @@
 //!   `now denied <error>`;
 //! - `burst <n> <size>`: `n` buffered frames of `size` characters to the
 //!   sender, in one turn;
+//! - `leak <name>`: reveals that secret, `send-now`s the value, then
+//!   `send`s the same bytes; an `outcome-unknown` fails the turn;
 //! - `fail`: the turn fails; `trap`: the guest panics.
 //!
 //! The close handler records the close and broadcasts `left`. HTTP

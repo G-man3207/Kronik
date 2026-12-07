@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `send-now` frame is scrubbed like a buffered send (#1240).**
+  A revealed secret in a `connections.send-now` frame is replaced with
+  `[secret:<name>]` before the frame is handed to the connection and before
+  it is stored in the effect request, with privacy mode on or off. If
+  scrubbing fails, the frame is not sent and the effect records
+  `HOST_REDACTION_FAILURE` without the frame. A re-run still matches the
+  guest's frame and does not send the secret.
 - **A cluster replicates a record of the log's full size (#1173).**
   A Raft frame is cut below the `/raft` body limit, which holds one record
   of 128 MiB plus its framing. Other cluster routes stay at 64 MiB. A

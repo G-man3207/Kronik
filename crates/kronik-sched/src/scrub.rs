@@ -333,6 +333,15 @@ pub fn output(
     outcome_budget(&mut out.outcome.output, matcher, remaining)
 }
 
+/// A `send-now` frame, scrubbed as a buffered send's frame is before it
+/// leaves (I8): data, event name and id.
+pub fn frame(frame: &mut pb::Frame, matcher: &CompiledScrubber<'_>) -> Result<(), ScrubError> {
+    let mut remaining = MAX_JSON_OUTPUT_BYTES;
+    sealable_budget(&mut frame.data, matcher, &mut remaining)?;
+    text_budget(&mut frame.event, matcher, &mut remaining)?;
+    text_budget(&mut frame.id, matcher, &mut remaining)
+}
+
 fn outcome_budget(
     o: &mut Option<pb::outcome::Output>,
     matcher: &CompiledScrubber<'_>,

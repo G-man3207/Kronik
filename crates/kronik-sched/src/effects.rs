@@ -2903,6 +2903,52 @@ impl TurnFx {
         Ok(outcome)
     }
 
+    /// The frame a `send-now` may store or hand over: the same output
+    /// matcher as a buffered frame (I8). On failure the frame is wiped, so
+    /// a dropped error does not keep the secret.
+    fn scrub_send_now_frame(&self, mut frame: pb::Frame) -> Result<pb::Frame, ScrubError> {
+        let result = (|| {
+            let state = lock(&self.state);
+            let patterns = secret_patterns(&state.secrets);
+            let matcher =
+                CompiledScrubber::new_output(&patterns, crate::scrub::MAX_SECRET_PATTERN_BYTES)?;
+            crate::scrub::frame(&mut frame, &matcher)
+        })();
+        if result.is_err() {
+            if let Some(pb::sealable::Value::Plain(bytes)) =
+                frame.data.as_mut().and_then(|data| data.value.as_mut())
+            {
+                bytes.zeroize();
+            }
+            frame.event.zeroize();
+            frame.id.zeroize();
+        }
+        result?;
+        Ok(frame)
+    }
+
+    /// Scrubbing failed closed: nothing is sent, and the effect records the
+    /// failure without the frame.
+    fn send_now_redaction(
+        &self,
+        ordinal: u32,
+        target: String,
+        fingerprint: Vec<u8>,
+        error: ScrubError,
+    ) -> Result<SendNowOutcome, GateError> {
+        let mut rec = self.base(
+            ordinal,
+            kronik_proto::connection::SEND_NOW_KIND,
+            target,
+            fingerprint,
+        );
+        rec.status = pb::EffectStatus::HostRedactionFailure as i32;
+        rec.error = error.to_string();
+        rec.delivery = Delivery::Unsafe.as_str().into();
+        self.note(rec)?;
+        Err(GateError::HostRedactionFailure)
+    }
+
     /// `connections.send-now` (M24 §4.4): an `unsafe` effect of kind
     /// `connection.send-now` on the target `connection:<id>`. An id without
     /// a live connection answers `closed` and a kind without the grant
@@ -2911,7 +2957,9 @@ impl TurnFx {
     /// lacks (`OUTCOME_UNKNOWN`, I17). A new one appends and fsyncs the
     /// `TurnBegin` (I14), hands the frame to the connection's writer (the
     /// hub waits up to the effect timeout for room in its queue) and
-    /// records the result before the guest sees it.
+    /// records the result before the guest sees it. The frame is scrubbed
+    /// with the same matcher as a buffered send before it is stored or
+    /// handed over (I8).
     async fn send_now(
         &self,
         ordinal: u32,
@@ -2921,14 +2969,43 @@ impl TurnFx {
             SEND_NOW_KIND as KIND, send_now_fingerprint, send_now_request,
         };
         let target = format!("connection:{}", req.connection);
+        // Fingerprint the guest's frame, not the scrubbed one: a re-run and
+        // a record from before scrubbing match on this hash (I17). The bytes
+        // that leave, and the request below, are the scrubbed frame.
         let fp = self.node.sealer().effect_fingerprint(
             req.subject.as_deref(),
             send_now_fingerprint(&req.connection, &req.frame),
         );
+        let scrubbed = self.scrub_send_now_frame(req.frame);
+        let cap = kronik_effects::Capability::SEND_NOW;
+        if req.live && self.spec.config.grant(self.kind(), cap).is_none() {
+            let e = not_granted(cap);
+            self.note(self.denied(ordinal, KIND, target, e.clone()))?;
+            send_now_metric(self.kind(), pb::EffectStatus::Denied);
+            return Ok(SendNowOutcome::Denied(e));
+        }
+        if req.live {
+            let ereq = EffectRequest {
+                ordinal,
+                kind: KIND.into(),
+                target: target.clone(),
+                fingerprint: fp.clone(),
+                http: None,
+            };
+            if let Some(rec) = self.recorded(&ereq)? {
+                let outcome = outcome_of_send_now(&rec)?;
+                self.push_recorded(rec);
+                return Ok(outcome);
+            }
+        }
+        let frame = match scrubbed {
+            Ok(frame) => frame,
+            Err(error) => return self.send_now_redaction(ordinal, target, fp, error),
+        };
         let request = |seq: u64| {
             Some(pb::Sealable::new_plain(
                 req.subject.clone(),
-                send_now_request(&req.connection, seq, &req.frame).encode_to_vec(),
+                send_now_request(&req.connection, seq, &frame).encode_to_vec(),
             ))
         };
         if !req.live {
@@ -2940,28 +3017,9 @@ impl TurnFx {
             send_now_metric(self.kind(), pb::EffectStatus::Closed);
             return Ok(SendNowOutcome::Closed);
         }
-        let cap = kronik_effects::Capability::SEND_NOW;
-        if self.spec.config.grant(self.kind(), cap).is_none() {
-            let e = not_granted(cap);
-            self.note(self.denied(ordinal, KIND, target, e.clone()))?;
-            send_now_metric(self.kind(), pb::EffectStatus::Denied);
-            return Ok(SendNowOutcome::Denied(e));
-        }
-        let ereq = EffectRequest {
-            ordinal,
-            kind: KIND.into(),
-            target: target.clone(),
-            fingerprint: fp.clone(),
-            http: None,
-        };
-        if let Some(rec) = self.recorded(&ereq)? {
-            let outcome = outcome_of_send_now(&rec)?;
-            self.push_recorded(rec);
-            return Ok(outcome);
-        }
         // A request and a result without a body must fit, as for a fetch.
         let need = crate::record_budget::fetch_need(
-            send_now_request(&req.connection, req.seq, &req.frame).encoded_len(),
+            send_now_request(&req.connection, req.seq, &frame).encoded_len(),
         );
         self.admit(ordinal, KIND, need)?;
         // The frame as recorded must fit in what is left of the turn's
@@ -2995,13 +3053,13 @@ impl TurnFx {
                     &self.node.env,
                     &req.connection,
                     req.seq,
-                    req.frame.clone(),
+                    frame.clone(),
                     timeout,
                 )
                 .await
             }
             None => {
-                hub.send_now(&req.connection, req.seq, req.frame.clone(), timeout)
+                hub.send_now(&req.connection, req.seq, frame.clone(), timeout)
                     .await
             }
         };
@@ -3205,6 +3263,9 @@ pub fn outcome_of_send_now(rec: &pb::EffectRecord) -> Result<SendNowOutcome, Gat
         match pb::EffectStatus::try_from(rec.status)
             .map_err(|_| GateError::Host("The recorded send-now status is invalid".into()))?
         {
+            pb::EffectStatus::HostRedactionFailure => {
+                return Err(GateError::HostRedactionFailure);
+            }
             pb::EffectStatus::Ok => SendNowOutcome::Ok,
             pb::EffectStatus::Closed | pb::EffectStatus::Timeout => SendNowOutcome::Closed,
             pb::EffectStatus::OutcomeUnknown => SendNowOutcome::OutcomeUnknown,

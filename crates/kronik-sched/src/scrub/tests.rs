@@ -724,3 +724,19 @@ fn historical_http_identity_is_inventory_but_not_prepared_coverage() {
             .is_none()
     );
 }
+
+#[test]
+fn a_send_now_frame_is_scrubbed_like_a_buffered_send() {
+    let secrets = [("room-token", b"send-now-secret".as_slice())];
+    let matcher = CompiledScrubber::new_output(&secrets, MAX_SECRET_PATTERN_BYTES).unwrap();
+    let mut frame = pb::Frame {
+        kind: pb::frame::Kind::Event as i32,
+        data: body(b"token send-now-secret tail"),
+        event: "send-now-secret".into(),
+        id: "id-send-now-secret".into(),
+    };
+    super::frame(&mut frame, &matcher).unwrap();
+    assert_eq!(bytes(&frame.data), b"token [secret:room-token] tail");
+    assert_eq!(frame.event, "[secret:room-token]");
+    assert_eq!(frame.id, "id-[secret:room-token]");
+}

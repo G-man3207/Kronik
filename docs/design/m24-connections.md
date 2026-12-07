@@ -400,6 +400,13 @@ An external effect, as the brief requires:
 
   The request in the record is `ConnectionSendRequest` (§6.2): the
   connection, the frame and its `seq`.
+- **Scrubbing (I8).** Before the frame is stored or handed to the hub, it
+  is scrubbed with the same matcher as a buffered send. A revealed value
+  becomes `[secret:<name>]` on the socket and in the effect request, with
+  privacy mode on or off. The fingerprint is still the guest's frame, so a
+  re-run matches a record written before this scrub and does not send
+  again. If scrubbing fails, the frame is not sent; the effect is recorded
+  as `HOST_REDACTION_FAILURE` without the frame and the turn traps.
 - **Results:**
 
   | Status | Guest sees | Meaning |
