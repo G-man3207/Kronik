@@ -270,7 +270,12 @@ member id as the serial number; a peer is the member its certificate names,
 whatever its messages say. Only `/join` is served without a client
 certificate, and it needs a valid token. Raft messages travel in batches
 (`POST /raft`), one connection per pair of members. The receiver accepts only
-version 1 of the Raft frame. The other member paths
+version 1 of the Raft frame. A frame is cut by bytes under the `/raft` body
+limit (the log's 128 MiB record limit plus 1 MiB of framing), so one entry
+of that size replicates and a rejoining member's backlog is not refused as
+one frame. A message that alone exceeds the limit is sent by itself, so a
+refusal does not cost other groups their heartbeats. The other member paths
+stay at 64 MiB. They
 are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,
 `/blob/<name>`, `/snapshots/<s>` and `/snapshot` (§5), and those of the
 shards (§8).

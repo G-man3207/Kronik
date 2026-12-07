@@ -74,6 +74,12 @@ used, and the writer goes on, so the node does not stop. This holds for
 every record kind, the `StateRebase` records a rollback by replay stages
 included; a segment rewrite (reseal) never makes a record that fit larger.
 
+A cluster replicates a record of that size. `POST /raft` accepts a body of
+the record limit plus 1 MiB of framing, and a member cuts each frame below
+that, so one entry always fits and a catch-up is not refused for its size.
+One message that alone is over the limit goes by itself: its refusal does
+not drop other groups' heartbeats. The other cluster routes stay at 64 MiB.
+
 Readers accept a larger entry when it is complete and its CRC holds:
 releases up to 0.4.1 could append one (a turn's record had no size check),
 and their logs must stay readable (I16). Before 0.5 every reader refused
