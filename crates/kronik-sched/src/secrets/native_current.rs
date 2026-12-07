@@ -51,11 +51,19 @@ impl NativeCurrentState {
     /// certification) on a state the next batch re-establishes anyway. The
     /// revision sentinel set by `begin` is restored to the abandoned cut:
     /// leaving it at `u64::MAX` would make `capture_revision` answer `None`
-    /// forever, silently disabling every certification attempt.
-    pub(super) fn abandon(&mut self, cut: u64) {
+    /// forever, silently disabling every certification attempt. The same
+    /// completion check as `finish` then runs. `awaiting_config` clears when
+    /// the cut is applied and the required config epoch is already satisfied,
+    /// which a version-only batch's epoch of 0 always is. A link epoch that
+    /// is still unpublished stays pending: leaving that wait set is what
+    /// kept `is_pending` true and the scheduled rebuild from publishing (#1303).
+    pub(super) fn abandon(&mut self, cut: u64, applied: u64) {
         self.applying = None;
         if self.revision.load(Ordering::Acquire) == u64::MAX {
             self.revision.store(cut, Ordering::Release);
+        }
+        if let Some((wait_cut, required)) = self.awaiting_config {
+            self.finish(wait_cut, required, applied);
         }
     }
     pub(super) fn is_pending(&self) -> bool {
@@ -305,6 +313,13 @@ impl SecretRuntime {
             || !std::ptr::eq(ticket.store.as_ptr(), store)
             || store.applied.get() < ticket.cut
         {
+            return Err(unavailable());
+        }
+        // After the records are applied: the applier abandons and retries
+        // the rebuild. The hook must not fire before that check, or a cut
+        // that is not applied yet would look like this failure.
+        #[cfg(test)]
+        if self.fail_next_native_finish.swap(false, Ordering::AcqRel) {
             return Err(unavailable());
         }
         let denial = unavailable();

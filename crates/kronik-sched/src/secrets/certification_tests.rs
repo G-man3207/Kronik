@@ -851,3 +851,180 @@ async fn persist(node: &Node, begin: &pb::TurnBegin, effects: &[pb::EffectRecord
     }
     first
 }
+
+async fn wait_abandoned(node: &Node) {
+    let runtime = node.runtime().unwrap();
+    for _ in 0..400 {
+        let in_flight = lock(&runtime.cache.state).native_current.apply_in_flight();
+        let armed = runtime
+            .fail_next_native_finish
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !in_flight && !armed {
+            return;
+        }
+        node.env.clock.sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the applier did not abandon the native-current apply");
+}
+
+/// A scrubbed read of `token`. The background cycle can retire the certificate
+/// for a moment; an abandoned apply that stays pending leaves it unavailable.
+async fn served_token(node: &Node, value: &[u8]) {
+    let deadline = node
+        .env
+        .clock
+        .monotonic()
+        .saturating_add(Duration::from_secs(5));
+    loop {
+        if let Ok(values) = node.secret_values() {
+            let found: Vec<_> = values
+                .into_iter()
+                .filter(|(name, _)| name == "token")
+                .map(|(_, bytes)| bytes.to_vec())
+                .collect();
+            if found == [value.to_vec()] {
+                return;
+            }
+        }
+        if node.env.clock.monotonic() >= deadline {
+            panic!("scrubbed read of token stayed unavailable");
+        }
+        node.env.clock.sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// #1303: `finish_native_current_apply` fails unavailable after a version-only
+/// batch is applied. Abandon must clear the wait (its required epoch is 0),
+/// the previous certificate must still serve, and a certification started
+/// afterwards must publish. No later secret write and no configuration epoch
+/// is required.
+#[test]
+fn abandoning_a_version_only_apply_lets_the_next_certification_publish() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let node = start(data.path(), env()).await;
+        settle(&node).await;
+        let value = b"value-still-served-after-abandon";
+        node.secret_set(
+            "token",
+            value.to_vec(),
+            &audit(),
+            false,
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        served_token(&node, value).await;
+
+        let runtime = node.runtime().unwrap();
+        runtime
+            .fail_next_native_finish
+            .store(true, std::sync::atomic::Ordering::Release);
+        let version = node.next_secret_version("token").await.unwrap();
+        let hash = runtime
+            .file
+            .version_hash("token", version, b"not-in-force")
+            .unwrap();
+        let row = node.secret_record(
+            &Scope::file("token", 0),
+            version,
+            version.to_string(),
+            hash,
+            false,
+            audit(),
+        );
+        assert_eq!(row.epoch, 0);
+        assert!(!active(&row));
+        let lsn = node.commit(Record::SecretVersion(row)).await.unwrap();
+        wait_abandoned(&node).await;
+        {
+            let state = lock(&runtime.cache.state);
+            assert!(
+                state.native_current.capture_revision().is_some(),
+                "abandon left the version-only apply pending"
+            );
+            assert!(!state.native_current.is_pending());
+        }
+        // No later write and no configuration epoch: the read must not stay
+        // unavailable just because the apply was abandoned.
+        served_token(&node, value).await;
+        certify(&node).await;
+        served_token(&node, value).await;
+
+        // The cut is not applied yet: the same abandon must leave the wait.
+        let _hold = node.hold_secret_rebuild_window().await.unwrap();
+        let mut batch = Vec::new();
+        node.reader()
+            .read(lsn, lsn, |committed| {
+                batch.push(committed);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let committed = batch.pop().expect("the version record is in the log");
+        let ticket = runtime
+            .begin_native_current_apply(
+                std::slice::from_ref(&committed),
+                node.store(),
+                node.reader(),
+            )
+            .await
+            .unwrap()
+            .expect("the version batch prepares an apply");
+        runtime.abandon_in_flight_apply(ticket.cut(), ticket.cut().saturating_sub(1));
+        {
+            let state = lock(&runtime.cache.state);
+            assert!(state.native_current.is_pending());
+            assert!(state.native_current.capture_revision().is_none());
+        }
+        runtime.abandon_in_flight_apply(ticket.cut(), ticket.cut());
+        {
+            let state = lock(&runtime.cache.state);
+            assert!(state.native_current.capture_revision().is_some());
+            assert!(!state.native_current.is_pending());
+        }
+    });
+}
+
+/// A link batch whose epoch is not published yet stays pending after the same
+/// failure. Certification cannot publish over that wait.
+#[test]
+fn abandoning_an_unpublished_link_apply_stays_pending() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let node = start(data.path(), env()).await;
+        settle(&node).await;
+        quiesce(&node).await;
+        let epoch = node.epoch();
+        assert_eq!(node.store().db().config_epoch().unwrap(), epoch);
+        let runtime = node.runtime().unwrap();
+        runtime
+            .fail_next_native_finish
+            .store(true, std::sync::atomic::Ordering::Release);
+        node.commit(Record::SecretLink(pb::SecretLink {
+            name: "token".into(),
+            generation: 1,
+            epoch: epoch + 1,
+            audit: Some(audit()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        wait_abandoned(&node).await;
+        {
+            let state = lock(&runtime.cache.state);
+            assert!(!state.native_current.apply_in_flight());
+            assert!(
+                state.native_current.is_pending(),
+                "abandon cleared a link epoch that is not published"
+            );
+            assert!(state.native_current.capture_revision().is_none());
+        }
+        let error = node
+            .refresh_secret_inventory(node.local_operator_authority().unwrap())
+            .await
+            .expect_err("an unpublished link epoch must keep certification pending");
+        assert_eq!(error.code, ErrorCode::SecretUnavailable);
+    });
+}

@@ -1119,6 +1119,10 @@ pub struct SecretRuntime {
     background: AtomicBool,
     /// The outcome of the cycle's last pass.
     certified: PassOutcome,
+    /// Test hook: the next native-current finish returns unavailable after
+    /// the records are applied, so the applier abandons the bookkeeping.
+    #[cfg(test)]
+    fail_next_native_finish: AtomicBool,
 }
 /// A rebuild window held open by a test ([`Node::hold_secret_rebuild_window`]).
 #[doc(hidden)]
@@ -1247,9 +1251,11 @@ impl SecretRuntime {
     }
 
     /// Abandons an in-flight native-current apply's bookkeeping after an
-    /// availability-class publish failure (see NativeCurrentState::abandon).
-    pub(crate) fn abandon_in_flight_apply(&self, cut: u64) {
-        lock(&self.cache.state).native_current.abandon(cut);
+    /// availability-class publish failure (see `NativeCurrentState::abandon`).
+    /// `applied` is the store's applied LSN. The wait clears only when that
+    /// cut is applied and the required config epoch is already satisfied.
+    pub(crate) fn abandon_in_flight_apply(&self, cut: u64, applied: u64) {
+        lock(&self.cache.state).native_current.abandon(cut, applied);
     }
 
     /// Wakes the background rebuild after an availability-class degrade:
@@ -1298,6 +1304,8 @@ impl SecretRuntime {
             initialized: AtomicBool::new(false),
             background: AtomicBool::new(false),
             certified: PassOutcome::default(),
+            #[cfg(test)]
+            fail_next_native_finish: AtomicBool::new(false),
         });
         runtime.cache.bind_physical(physical, &runtime)?;
         Ok(runtime)

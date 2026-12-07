@@ -5082,7 +5082,7 @@ async fn applier(
                     error = %error.message,
                     "native-current publish unavailable; abandoning the in-flight apply bookkeeping and retrying the rebuild"
                 );
-                runtime.abandon_in_flight_apply(current_cut);
+                runtime.abandon_in_flight_apply(current_cut, store.applied.get());
                 runtime.schedule_rebuild();
                 continue;
             }
