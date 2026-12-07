@@ -855,6 +855,57 @@ async fn invalid_record_with_valid_crc_is_storage_corrupt() {
     }
 }
 
+/// A complete entry whose CRC holds but whose body does not decode is
+/// corrupt, not a torn tail. Open refuses it and leaves the file alone,
+/// whether or not that LSN was applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn crc_valid_undecodable_body_is_corrupt_at_open() {
+    let mut h = harness();
+    let (log, _, _rx) = h.open().await.unwrap();
+    log.append(samples()[3].clone()).await.unwrap();
+    drop(log);
+    let seg = h.segment_files().pop().unwrap();
+    let mut image = std::fs::read(&seg).unwrap();
+    // TurnRecord with outcome kind 0: a protobuf that fails validation.
+    let payload = Record::TurnRecord(pb::TurnRecord {
+        execution_id: "e".into(),
+        actor: actor(),
+        causal_key: causal(),
+        input: input(),
+        outcome: Some(pb::Outcome::default()),
+        ..Default::default()
+    })
+    .encode();
+    assert!(Record::decode(kronik_proto::kind::TURN_RECORD, &payload).is_err());
+    encode_raw_entry(2, kronik_proto::kind::TURN_RECORD, &payload, &mut image);
+    std::fs::write(&seg, &image).unwrap();
+
+    h.cfg.acknowledged_through = 2;
+    let err = h
+        .open()
+        .await
+        .err()
+        .expect("an applied CRC-valid body that does not decode");
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    assert!(
+        err.to_string().contains("lsn 2"),
+        "the refusal should name the bad record: {err}"
+    );
+    assert_eq!(std::fs::read(&seg).unwrap(), image, "the file changed");
+    assert_eq!(h.segment_files().len(), 1, "open created a segment");
+
+    // Not yet applied: still corrupt, and not a tail to truncate or append after.
+    h.cfg.acknowledged_through = 0;
+    let err = h
+        .open()
+        .await
+        .err()
+        .expect("an unapplied CRC-valid body that does not decode");
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    assert_eq!(std::fs::read(&seg).unwrap(), image, "the file changed");
+    assert_eq!(h.segment_files().len(), 1, "open created a segment");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn torn_header_of_new_segment_is_recreated() {
     let h = harness();

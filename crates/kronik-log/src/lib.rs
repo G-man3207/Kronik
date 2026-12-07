@@ -1048,7 +1048,10 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                             h.branch
                         )));
                     }
-                    let scan = scan_entries(&image, &h, Lsn::MAX, Lsn::MAX, no_records)?;
+                    // A CRC-valid body that does not decode is corrupt, not a
+                    // torn tail, including below the applied LSN. Decode every
+                    // entry so open refuses it and leaves the file alone.
+                    let scan = scan_entries(&image, &h, h.start_lsn, Lsn::MAX, no_records)?;
                     last_record = scanned_last(start, &scan);
                     // Kind 255 consumes no LSN, so a CRC-valid one must not
                     // license truncating an acknowledged suffix.
