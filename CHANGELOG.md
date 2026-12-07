@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An erasure inside a fork overlay no longer defers later foreign keys (#1283).**
+  Erasure deferred foreign-key checks and left them deferred when an outer
+  savepoint was still open. A fork turn after that erasure could insert a
+  child with no parent and record it. The deferral now ends with the erasure
+  savepoint, so that statement fails as it does in production. A parent and
+  child of the same subject still erase together.
+
 - **A rebase switch no longer keeps a discarded database's secret scans (#1284).**
   Replacing an actor database reloads which secrets were scanned from the
   file now connected. A secret the discarded database had scanned, and the
