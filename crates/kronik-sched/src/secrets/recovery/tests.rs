@@ -2122,3 +2122,288 @@ async fn last_turn_of(node: &Node, kind: &str, key: &str) -> pb::TurnRecord {
     };
     turn
 }
+
+const FETCH_EXTRA: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/guests/counter-fetch-extra.wasm"
+);
+
+/// A fetch the re-run is in the middle of. The listener outlives the node:
+/// dropping the runtime is the crash, and this thread is not on it.
+struct Hang {
+    addr: String,
+    state: Arc<(Mutex<HangState>, std::sync::Condvar)>,
+}
+
+struct HangState {
+    seen: usize,
+    released: bool,
+}
+
+impl Hang {
+    fn start() -> Hang {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let state = Arc::new((
+            Mutex::new(HangState {
+                seen: 0,
+                released: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let st = st.clone();
+                std::thread::spawn(move || hang_serve(&mut stream, &st));
+            }
+        });
+        Hang { addr, state }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn seen(&self) -> usize {
+        self.state.0.lock().unwrap().seen
+    }
+
+    fn release(&self) {
+        let mut g = self.state.0.lock().unwrap();
+        g.released = true;
+        self.state.1.notify_all();
+    }
+}
+
+fn hang_serve(stream: &mut std::net::TcpStream, st: &(Mutex<HangState>, std::sync::Condvar)) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 1024];
+    let mut got = Vec::new();
+    loop {
+        match std::io::Read::read(stream, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") || got.len() > 4096 {
+                    break;
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&got);
+    let path = text.split_whitespace().nth(1).unwrap_or("");
+    if !path.ends_with("/hang") {
+        return;
+    }
+    let (m, cv) = st;
+    {
+        let mut g = m.lock().unwrap();
+        g.seen += 1;
+        cv.notify_all();
+        while !g.released {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    let reply = b"released";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n",
+        reply.len()
+    );
+    let _ = std::io::Write::write_all(stream, resp.as_bytes());
+    let _ = std::io::Write::write_all(stream, reply);
+}
+
+async fn deploy_fetch_extra(node: &Node) {
+    let authority = node.local_operator_authority().unwrap();
+    node.deploy(
+        &std::fs::read(FETCH_EXTRA).unwrap(),
+        audit(),
+        false,
+        authority.clone(),
+    )
+    .await
+    .unwrap();
+    node.grant(
+        "counter",
+        "http:127.0.0.1",
+        None,
+        None,
+        kronik_effects::InForks::Recorded,
+        audit(),
+        false,
+        authority,
+    )
+    .await
+    .unwrap();
+}
+
+fn fetch_rerun_begin(node: &Node, execution_id: &str, spec: &str) -> pb::TurnBegin {
+    let mut begin = unavailable_rerun_begin(node, execution_id);
+    begin.input = Some(pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: pb::MessageSource::Operator as i32,
+            msg: Some(text_message("fetch-ok", spec)),
+            message_id: execution_id.into(),
+            sent_logical_time_ms: begin.logical_time_ms,
+            ..Default::default()
+        })),
+    });
+    begin
+}
+
+/// An open turn whose re-run will fetch `/hang`, then meet an unprojectable
+/// call. The listener stays up across the dropped runtime.
+fn prepare_open_fetch(hang: &Hang, dir: &std::path::Path) -> String {
+    let execution_id = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".to_string();
+    let spec = format!("GET {}\nT call counter/callee ping", hang.url("/hang"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let node = crate::start_local(env(), dir, config()).await.unwrap();
+        deploy_fetch_extra(&node).await;
+        let begin = fetch_rerun_begin(&node, &execution_id, &spec);
+        persist(&node, &begin, &[unprojectable_call(&begin, 1)]).await;
+    });
+    execution_id
+}
+
+/// Starts the re-run with the applier parked after the fetch is in the log
+/// and before the retry reads `open_effects`. Returns once 400 ms have
+/// passed with the fetch sent once: the old retry would have sent it again.
+async fn parked_fetch_retry(
+    hang: &Hang,
+    dir: &std::path::Path,
+    reached: &std::path::Path,
+) -> Arc<Node> {
+    let node = crate::start_local(env(), dir, parked_config(dir))
+        .await
+        .unwrap();
+    wait_hang(&node, hang, 1).await;
+    let node2 = node.clone();
+    node.env.spawn("park", async move {
+        let _ = node2
+            .send(
+                ActorRef::parse("counter/park").unwrap(),
+                text_message("increment", ""),
+                audit(),
+                false,
+                node2.local_operator_authority().unwrap(),
+            )
+            .await;
+    });
+    node.env
+        .timeout(Duration::from_secs(5), async {
+            while !reached.exists() {
+                node.env.clock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the applier did not park");
+    hang.release();
+    node.env
+        .timeout(Duration::from_secs(5), async {
+            while *super::super::lock(&STALLED) == 0 {
+                node.env.clock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the re-run did not enter the unavailable retry");
+    node.env.clock.sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        hang.seen(),
+        1,
+        "the recorded fetch was sent again while its result was still unapplied"
+    );
+    node
+}
+
+fn parked_config(dir: &std::path::Path) -> crate::NodeConfig {
+    let mut cfg = config();
+    cfg.concurrency = 4;
+    cfg.test_rerun_unavailable_attempts = Some(1);
+    cfg.test_hold = Some(crate::TestHold {
+        point: crate::HoldPoint::RecordAppended,
+        armed: dir.join("hold-armed"),
+        reached: dir.join("hold-reached"),
+    });
+    cfg
+}
+
+async fn wait_hang(node: &Node, hang: &Hang, n: usize) {
+    node.env
+        .timeout(Duration::from_secs(5), async {
+            while hang.seen() < n {
+                node.env.clock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("saw {} of {n} fetches", hang.seen()));
+}
+
+fn arm_hold(dir: &std::path::Path) -> std::path::PathBuf {
+    let armed = dir.join("hold-armed");
+    std::fs::write(&armed, b"armed").unwrap();
+    armed
+}
+
+/// Issue #1241: the unavailable retry waits for this attempt's effect result
+/// to be applied before it reads `open_effects`, so a fetch already in the
+/// log is not sent again. Releasing the hold lets that attempt finish.
+#[test]
+fn an_unavailable_rerun_does_not_resend_an_effect_still_being_applied() {
+    let hang = Hang::start();
+    let data = tempfile::tempdir().unwrap();
+    let execution_id = prepare_open_fetch(&hang, data.path());
+    let armed = arm_hold(data.path());
+    let reached = data.path().join("hold-reached");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let _serial = TESTS.lock().await;
+        assert_eq!(*super::super::lock(&STALLED), 0);
+        let node = parked_fetch_retry(&hang, data.path(), &reached).await;
+        std::fs::remove_file(&armed).unwrap();
+        node.env
+            .timeout(Duration::from_secs(5), async {
+                while *super::super::lock(&STALLED) != 0 {
+                    node.env.clock.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the retry did not continue once the effect was applied");
+        assert_eq!(hang.seen(), 1, "the second attempt sent the fetch again");
+        let effects = node.store().db().open_effects(&execution_id).unwrap();
+        assert_eq!(
+            effects.iter().filter(|e| e.kind == "http.fetch").count(),
+            1,
+            "{effects:?}"
+        );
+    });
+}
+
+/// Issue #1241: a fatal node stops the apply wait and leaves the turn open.
+#[test]
+fn a_fatal_node_does_not_block_the_unavailable_retry() {
+    let hang = Hang::start();
+    let data = tempfile::tempdir().unwrap();
+    let _execution_id = prepare_open_fetch(&hang, data.path());
+    let _armed = arm_hold(data.path());
+    let reached = data.path().join("hold-reached");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let _serial = TESTS.lock().await;
+        assert_eq!(*super::super::lock(&STALLED), 0);
+        let node = parked_fetch_retry(&hang, data.path(), &reached).await;
+        node.stop("disk full".into());
+        node.env
+            .timeout(Duration::from_secs(5), async {
+                while *super::super::lock(&STALLED) != 0 {
+                    node.env.clock.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a fatal node left the retry waiting");
+        assert_eq!(hang.seen(), 1);
+        assert_eq!(node.store().db().open_turns().unwrap().len(), 1);
+    });
+}

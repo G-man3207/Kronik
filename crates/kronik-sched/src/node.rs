@@ -519,6 +519,10 @@ pub struct Node {
     /// turn that met a full blob store after writing it: the worker runs it
     /// again as a re-run (ADR 0117 §9).
     blob_waits: Mutex<HashMap<ActorRef, (pb::TurnBegin, u64)>>,
+    /// Effect-result LSN an open turn fsynced before `Unavailable` or
+    /// `SecretUnavailable`, so the re-run waits for it before `open_effects`
+    /// (#1241).
+    unavailable_result_lsn: Mutex<HashMap<String, u64>>,
     /// The sandboxes behind `foreign://` (docs/design/m7-foreign.md).
     pub(crate) foreign: Option<Arc<dyn kronik_effects::foreign::ForeignHost>>,
     pub(crate) rates: RateLimiter,
@@ -1012,6 +1016,7 @@ impl Node {
             blobs,
             blob_gc: Default::default(),
             blob_waits: Mutex::new(HashMap::new()),
+            unavailable_result_lsn: Mutex::new(HashMap::new()),
             rates: RateLimiter::starting_full(env.clock.monotonic()),
             wheel: Mutex::new(Wheel::default()),
             wheel_notify: Arc::new(Notify::new()),
@@ -1070,6 +1075,7 @@ impl Node {
                     .clone()
                     .map(|hold| (hold, node.env.fs.clone())),
                 node.applied_cut.clone(),
+                env.clock.clone(),
             ),
         );
         if let Some(u) = upgrade {
@@ -1698,6 +1704,13 @@ impl Node {
                     delay = delay
                         .saturating_mul(2)
                         .min(crate::secrets::recovery::RETRY_MAX);
+                    // open_effects misses a result this attempt fsynced until
+                    // it is applied (#1241). A fatal node must not wait it out.
+                    let last = self.take_unavailable_result(&begin.execution_id);
+                    if let Err(error) = Box::pin(self.wait_applied_or_fatal(last)).await {
+                        result = Err(error);
+                        break;
+                    }
                     let recorded = match self.store.db().open_effects(&begin.execution_id) {
                         Ok(recorded) => recorded,
                         Err(error) => {
@@ -1775,6 +1788,15 @@ impl Node {
                 let _ = reply.send(result);
             }
             self.gate.turn_ended();
+        }
+    }
+
+    /// Resolves once `lsn` is applied, or the node is fatal (#1241).
+    async fn wait_applied_or_fatal(&self, lsn: u64) -> Result<(), ApiError> {
+        tokio::select! {
+            biased;
+            () = self.store.applied.wait(lsn) => Ok(()),
+            message = self.fatal.wait() => Err(ApiError::new(ErrorCode::Unavailable, message)),
         }
     }
 
@@ -1896,6 +1918,18 @@ impl Node {
         if begun {
             lock(&self.blob_waits).insert(actor.clone(), (begin.clone(), last_result_lsn));
         }
+    }
+
+    fn note_unavailable_result(&self, execution_id: &str, lsn: u64) {
+        if lsn != 0 {
+            lock(&self.unavailable_result_lsn).insert(execution_id.to_owned(), lsn);
+        }
+    }
+
+    fn take_unavailable_result(&self, execution_id: &str) -> u64 {
+        lock(&self.unavailable_result_lsn)
+            .remove(execution_id)
+            .unwrap_or(0)
     }
 
     /// The blob store, for tests.
@@ -3153,6 +3187,7 @@ impl Node {
             self.cfg.test_hold.as_ref(),
             &self.env.fs,
             crate::HoldPoint::BeforeCommit,
+            self.env.clock.as_ref(),
         )
         .await;
         // An erasure that began while the turn ran: its values of the subject
@@ -3357,6 +3392,7 @@ impl Node {
             return Err(ApiError::new(ErrorCode::Unavailable, message));
         }
         if matches!(code, ErrorCode::SecretUnavailable | ErrorCode::Unavailable) {
+            self.note_unavailable_result(execution_id, lock(&fx.state).last_result_lsn);
             return Err(ApiError::new(
                 code,
                 "An immutable recorded effect prerequisite is temporarily unavailable",
@@ -4946,6 +4982,7 @@ async fn applier(
     runtime: Option<Arc<crate::secrets::SecretRuntime>>,
     hold: Option<(crate::TestHold, Arc<dyn kronik_core::env::Fs>)>,
     cut: Arc<records::AppliedCut>,
+    clock: Arc<dyn kronik_core::env::Clock>,
 ) {
     while let Some(first) = rx.recv().await {
         let mut batch = vec![first];
@@ -4961,7 +4998,13 @@ async fn applier(
                 .iter()
                 .any(|c| matches!(c.record, Record::TurnRecord(_)))
         {
-            crate::test_hold(Some(hold), fs, crate::HoldPoint::RecordAppended).await;
+            crate::test_hold(
+                Some(hold),
+                fs,
+                crate::HoldPoint::RecordAppended,
+                clock.as_ref(),
+            )
+            .await;
         }
         let current = match &runtime {
             Some(runtime) => match runtime
