@@ -273,6 +273,79 @@ async fn an_open_out_of_step_reaches_its_gateway_first() {
     assert!(row(&two, &first).closed_lsn.is_none());
 }
 
+/// #1239: an accepted open is not published while the hub row is still
+/// opening, including after the 5s catch-up pause. Releasing the gateway
+/// settles it, and the handshake attaches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_open_waits_past_five_seconds_for_its_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    two.link.deliver_down.store(true, Ordering::SeqCst);
+    let (id, waiter) = begin(&two);
+    until("the open committed on the owner", || {
+        two.one.store().db().connection_any(&id).unwrap().is_some()
+    })
+    .await;
+    pause(5_500).await;
+    let early = tokio::time::timeout(Duration::from_millis(50), waiter.wait()).await;
+    assert!(
+        early.is_err(),
+        "the accept was published before the hub settled"
+    );
+    let stats = two.zero.hub().live_stats(&id);
+    assert!(
+        stats.is_some_and(|s| !s.open),
+        "the hub row should still be opening, got {stats:?}"
+    );
+    two.link.deliver_down.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the handshake")
+        .unwrap();
+    assert!(r.committed(), "{:?}", r.outcome);
+    let transport = RecordingTransport::attach(two.zero.hub(), &id).unwrap();
+    assert_eq!(transport.recording().frames.len(), 1, "its welcome");
+}
+
+/// #1239: a client that leaves while the hub has not settled the accept is
+/// not told the connection is open, and the row stays for the close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_leaves_during_the_wait_is_not_told_it_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    two.link.deliver_down.store(true, Ordering::SeqCst);
+    let (id, waiter) = begin(&two);
+    until("the open committed on the owner", || {
+        two.one.store().db().connection_any(&id).unwrap().is_some()
+    })
+    .await;
+    two.zero.hub().abandon(&id);
+    assert!(
+        two.zero.hub().live_stats(&id).is_some(),
+        "open_finished removed the row"
+    );
+    two.link.deliver_down.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the client was not answered");
+    assert!(r.is_err(), "got an accept: {r:?}");
+    until("closed from the row the hub kept", || {
+        two.one
+            .store()
+            .db()
+            .connection_any(&id)
+            .unwrap()
+            .is_some_and(|row| row.closed_lsn.is_some())
+    })
+    .await;
+    let closed = row(&two, &id);
+    assert!(
+        closed.cause == Some(pb::CloseCause::Abandoned as i32)
+            || closed.cause == Some(pb::CloseCause::Restart as i32),
+        "{closed:?}"
+    );
+}
+
 /// An open waits for its shard only as long as its client does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_whose_client_left_is_not_sent_again() {

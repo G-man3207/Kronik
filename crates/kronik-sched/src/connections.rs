@@ -671,6 +671,15 @@ impl Hub {
             .is_some_and(|l| l.state == State::Opening && !l.abandoned)
     }
 
+    /// A committed accept may be told to the client: the row is open and
+    /// the handshake was not abandoned (#1239).
+    pub(crate) fn accept_ready(&self, conn: &str) -> bool {
+        lock(&self.inner)
+            .live
+            .get(conn)
+            .is_some_and(|l| l.state == State::Open && !l.abandoned)
+    }
+
     /// The open turn of `conn` finished. One that did not settle the open
     /// (its turn recorded nothing, or failed without running) frees the
     /// connection's slot.
