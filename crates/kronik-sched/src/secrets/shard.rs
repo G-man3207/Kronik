@@ -133,14 +133,39 @@ impl Node {
         let mut version = (query.version > 0).then_some(query.version);
         if version.is_none() && scope.backend == "file" {
             // The version in force at the turn's epoch, which may be older
-            // than the newest. One of another scope is first used under this
-            // one, after an unlink, and recorded by the resolver.
-            let row = self
-                .secret_rows(Some(&query.name))
-                .await?
-                .into_iter()
+            // than the newest. Epoch 0 is not an epoch (ADR 0178): a version
+            // from before the cluster had several shards, or a reserved
+            // version a start finishes behind a newer one. One of another
+            // scope is first used under this one, after an unlink, and
+            // recorded by the resolver.
+            // shortcut: an epoch-0 finish is not distinct from a pre-cluster
+            // version once a later epoch exists, so a shard still below that
+            // epoch can be handed the finish; record that a finish was not in
+            // force if that case shows up.
+            let rows = self.secret_rows(Some(&query.name)).await?;
+            let row = rows
+                .iter()
                 .rev()
-                .find(|row| active(row) && row.backend == "file" && row.epoch <= query.epoch);
+                .find(|row| {
+                    active(row)
+                        && row.backend == "file"
+                        && row.epoch > 0
+                        && row.epoch <= query.epoch
+                })
+                .or_else(|| {
+                    rows.iter().rev().find(|row| {
+                        active(row)
+                            && row.backend == "file"
+                            && row.epoch == 0
+                            && !rows.iter().any(|newer| {
+                                active(newer)
+                                    && newer.backend == "file"
+                                    && newer.version > row.version
+                                    && newer.epoch <= query.epoch
+                            })
+                    })
+                })
+                .cloned();
             match row {
                 Some(row) if row.deleted => return Ok(None),
                 Some(row) if Scope::row(&row) == scope => version = Some(row.version),

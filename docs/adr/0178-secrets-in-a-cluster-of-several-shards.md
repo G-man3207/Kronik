@@ -114,3 +114,14 @@ two shards would use different versions for as long as the copy takes.
   leader and a deletion, and no value in a file of any member. By hand on the
   same members, the same actors with a secret linked to OpenBao: rotated,
   through a failover, and with the backend stopped.
+
+## Amendment (2026-12-07): epoch 0 is not an epoch in the leader's answer
+
+Point 4's "newest built-in version whose epoch is not above the turn's" does
+not include a row whose `epoch` is 0. That field means no epoch: a version
+from before the cluster had several shards, or a reserved version a start
+finishes behind a newer active one (point 1). The leader answers with the
+newest active built-in version whose epoch is greater than 0 and not above
+the turn's. When none is in range, a pre-cluster version is the answer while
+no newer active row is visible at that epoch. An epoch-0 deletion is not "no
+secret" while an older epoch-qualified version is in range.
