@@ -1022,14 +1022,16 @@ impl StateDb {
     /// state.db (its kv values, ingress keys and dead letters deleted, saved
     /// call outcomes and queued timer and message bodies tombstoned),
     /// outside a record: a rebase shadow after its staged turns (M13), and
-    /// a fork's continuous replay at the erasure's place.
+    /// a fork's continuous replay at the erasure's place. `lsn` is that
+    /// place: a dead letter's blob keeps counting against its sender until
+    /// the sender's next turn, as an `Erasure` record does (ADR 0119).
     pub fn erase_subject_rows(
         &self,
         subject: &str,
         key_version: u32,
         lsn: Lsn,
     ) -> Result<(), StoreError> {
-        erase_rows(&self.conn, subject, key_version, None)?;
+        erase_rows(&self.conn, subject, key_version, Some(lsn))?;
         blobs::erase_blobs(&self.conn, subject, key_version, lsn)?;
         Ok(())
     }
@@ -3119,9 +3121,9 @@ fn tombstone(subject: &str, key_version: u32) -> impl FnMut(&mut pb::Sealable) -
 /// instead of handing the value to the guest and sealing it again under a
 /// new key version (issue #31). So do the subject's values in the recorded
 /// effects of turns still open, which a re-run would hand to its guest.
-/// `lsn`: the erasure record's, when it is applied as one: the subject's
-/// rows that counted against an actor's quota count until that actor's next
-/// turn ([`blobs::unpin`]).
+/// `lsn`: the erasure's place. A pin that counted against an actor's quota
+/// keeps counting until that actor's next turn ([`blobs::unpin`]). `None`
+/// is the migration of rows erased before these tables had a subject.
 fn erase_rows(
     tx: &Connection,
     subject: &str,
