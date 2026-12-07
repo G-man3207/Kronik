@@ -1655,6 +1655,107 @@ async fn an_acknowledged_record_is_never_truncated() {
     assert_eq!(std::fs::read(&seg).unwrap(), header_damaged);
 }
 
+/// A header that does not check, on a file longer than the header, is not a
+/// torn create: the header is fsynced before any record, so those bytes can
+/// be records the state database has not applied. Open refuses and leaves
+/// the file alone. A file shorter than a header is still rewritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_file_with_a_bad_header_is_not_recreated() {
+    let mut h = harness();
+    let (log, _, _rx) = h.open().await.unwrap();
+    let written = [
+        samples()[3].clone(),
+        samples()[4].clone(),
+        samples()[5].clone(),
+    ];
+    log.append(written[0].clone()).await.unwrap();
+    drop(log);
+
+    // Two records in the next segment, the bytes a roll would have fsynced
+    // before apply. Planted, so the test does not depend on batching.
+    let mut image = header_bytes(&h.cfg.branch, 2);
+    encode_entry(2, &written[1], &mut image);
+    encode_entry(3, &written[2], &mut image);
+    let seg = h.cfg.dir.join(segment_name(2));
+    std::fs::write(&seg, &image).unwrap();
+    let original = image;
+    let header = parse_header(&original).expect("planted segment header");
+    assert_eq!(header.start_lsn, 2);
+    assert_eq!(header.len, 24 + h.cfg.branch.len());
+    assert!(original.len() > header.len);
+    assert_eq!(h.segment_files().len(), 2);
+    h.cfg.acknowledged_through = header.start_lsn - 1;
+
+    // Magic, version, and the header CRC.
+    for at in [0usize, 4, header.len - 1] {
+        let mut damaged = original.clone();
+        damaged[at] ^= 0xff;
+        std::fs::write(&seg, &damaged).unwrap();
+
+        let err = h
+            .open()
+            .await
+            .err()
+            .expect("Log::open recreated a long file with a bad header");
+        assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("nothing was truncated"), "{err}");
+        assert_eq!(
+            std::fs::read(&seg).unwrap(),
+            damaged,
+            "Log::open changed the file"
+        );
+        assert_eq!(h.segment_files().len(), 2, "Log::open added a segment");
+
+        let err = Replica::open(&h.env, h.cfg.clone())
+            .await
+            .err()
+            .expect("Replica::open recreated a long file with a bad header");
+        assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("nothing was truncated"), "{err}");
+        assert_eq!(
+            std::fs::read(&seg).unwrap(),
+            damaged,
+            "Replica::open changed the file"
+        );
+        assert_eq!(h.segment_files().len(), 2);
+    }
+
+    // The refused open did not replace the records.
+    std::fs::write(&seg, &original).unwrap();
+    let (_replica, opened) = Replica::open(&h.env, h.cfg.clone()).await.unwrap();
+    assert!(!opened.recreated_active);
+    assert_eq!(opened.truncated_bytes, 0);
+    let next = opened.next_lsn;
+    drop(_replica);
+    let (log, opened, _rx) = h.open().await.unwrap();
+    assert_eq!(opened.next_lsn, next);
+    assert_eq!(opened.truncated_bytes, 0);
+    drop(log);
+    let got = h.read_all().await.unwrap();
+    assert_eq!(got.iter().map(|c| c.lsn).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert!(got.iter().skip(1).all(|c| c.pos.segment == 2));
+    assert_eq!(
+        got.iter().map(|c| &c.record).collect::<Vec<_>>(),
+        written.iter().collect::<Vec<_>>()
+    );
+
+    // A file shorter than a header, named for the next LSN, is still a torn
+    // create. The next append uses that LSN.
+    std::fs::write(h.cfg.dir.join(segment_name(next)), b"KRN").unwrap();
+    let (log, opened, _rx) = h.open().await.unwrap();
+    assert!(opened.recreated_active);
+    assert_eq!(opened.next_lsn, next);
+    assert_eq!(opened.truncated_bytes, 3);
+    assert_eq!(log.append(samples()[6].clone()).await.unwrap(), next);
+    drop(log);
+
+    std::fs::write(h.cfg.dir.join(segment_name(next)), b"KRN").unwrap();
+    let (_replica, opened) = Replica::open(&h.env, h.cfg.clone()).await.unwrap();
+    assert!(opened.recreated_active);
+    assert_eq!(opened.next_lsn, next);
+    assert_eq!(opened.truncated_bytes, 3);
+}
+
 #[tokio::test]
 async fn canceling_an_unpolled_real_writer_publishes_native_closure_synchronously() {
     struct HeldWriter {
