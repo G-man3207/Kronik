@@ -213,8 +213,8 @@ pub enum Mutation {
 }
 
 /// A crash test's hold (docs/design/m26-blobs.md §17): while the file
-/// `armed` exists, a turn that reaches `point` writes `reached` and waits
-/// forever, for the test to kill the daemon.
+/// `armed` exists, a turn that reaches `point` writes `reached` and waits.
+/// Removing `armed` releases the wait; a crash test drops the process instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestHold {
     pub point: HoldPoint,
@@ -237,12 +237,13 @@ pub enum HoldPoint {
     BeforeCommit,
 }
 
-/// Waits forever at `point` when `hold` is set for it and armed, after
-/// writing its `reached` file.
+/// Waits at `point` while `hold` is set for it and `armed` exists, after
+/// writing `reached`. Removing `armed` ends the wait.
 pub(crate) async fn test_hold(
     hold: Option<&TestHold>,
     fs: &Arc<dyn kronik_core::env::Fs>,
     point: HoldPoint,
+    clock: &dyn kronik_core::env::Clock,
 ) {
     let Some(hold) = hold.filter(|h| h.point == point) else {
         return;
@@ -252,7 +253,7 @@ pub(crate) async fn test_hold(
     }
     tracing::warn!(
         ?point,
-        "test hold: the turn waits here for the test to kill the daemon"
+        "test hold: the turn waits here until the armed file is removed"
     );
     if let Ok(file) = fs
         .open(
@@ -266,7 +267,9 @@ pub(crate) async fn test_hold(
             .await;
         let _ = file.sync_data().await;
     }
-    std::future::pending::<()>().await;
+    while fs.exists(hold.armed.clone()).await.unwrap_or(false) {
+        clock.sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// `[blobs]` (docs/design/m25-streaming-bodies.md §12).

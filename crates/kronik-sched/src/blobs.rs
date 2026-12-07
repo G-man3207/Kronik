@@ -734,7 +734,13 @@ impl BlobHost for TurnBlobs {
             );
             lock(&inner.created).push(meta.id);
             if let Some((hold, fs)) = inner.after_finish.get() {
-                crate::test_hold(Some(hold), fs, crate::HoldPoint::BlobFinished).await;
+                crate::test_hold(
+                    Some(hold),
+                    fs,
+                    crate::HoldPoint::BlobFinished,
+                    inner.env.clock.as_ref(),
+                )
+                .await;
             }
             Ok(meta.to_pb())
         })
