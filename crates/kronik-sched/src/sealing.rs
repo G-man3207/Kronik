@@ -121,7 +121,9 @@ impl Node {
     /// [`Node::seal`], except that a value of a subject erased after the
     /// record's provenance `born` becomes the erasure's tombstone instead of
     /// being sealed under a new key version, and a fork never creates a key
-    /// version for an erased subject (`keep_erased_without_keys`). A fork's
+    /// version for an erased subject (`keep_erased_without_keys`). Privacy
+    /// mode off still tombstones: there is no key to wrap with, and a value
+    /// that predates the erasure must not land as plaintext. A fork's
     /// turns hold what it revealed or computed; none of it may bring an
     /// erased subject back (docs/design/m8-privacy.md §6.8).
     ///
@@ -156,16 +158,22 @@ impl Node {
     /// [`Node::seal_fork_record`] for a caller that already holds the
     /// erasure fence `_fence`: one fence covers a batch, so sealing does not
     /// acquire a second read guard behind a waiting erasure (deadlock).
+    ///
+    /// Tombstones a value that predates its erasure even when privacy mode
+    /// is off, then returns: mode off has no key to seal with, and a value
+    /// born after the erasure is left as it is.
     pub async fn seal_fork_record_fenced(
         &self,
         _fence: &tokio::sync::RwLockReadGuard<'_, ()>,
         record: &mut Record,
         born: Born,
     ) -> Result<(), ApiError> {
+        // Mode off used to return first, so a copied value landed in the
+        // clear after its keys were gone (ADR 0123 §7).
+        self.tombstone_fork_record(record, born);
         if !self.sealer.is_on() {
             return Ok(());
         }
-        self.tombstone_fork_record(record, born);
         self.sealer
             .keep_erased_without_keys(record)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("sealing: {e}")))?;
