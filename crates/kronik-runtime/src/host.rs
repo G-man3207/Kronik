@@ -494,6 +494,8 @@ pub(crate) struct MemoryLimiter {
     total_bytes: usize,
     pub(crate) peak_bytes: usize,
     pub(crate) hit: bool,
+    /// Total and peak before a grow Wasmtime has not confirmed.
+    undo: Option<(usize, usize)>,
 }
 
 impl ResourceLimiter for MemoryLimiter {
@@ -503,14 +505,30 @@ impl ResourceLimiter for MemoryLimiter {
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        let next = self.total_bytes - current.min(self.total_bytes) + desired;
+        // The previous `Ok(true)` was committed. A failure calls
+        // `memory_grow_failed` before the next grow.
+        self.undo = None;
+        let base = self.total_bytes - current.min(self.total_bytes);
+        // Adding the clamped huge size wraps in release and panics in debug (#1310).
+        let Some(next) = base.checked_add(desired) else {
+            return Ok(false);
+        };
         if next > self.max_bytes {
             self.hit = true;
             return Ok(false);
         }
+        self.undo = Some((self.total_bytes, self.peak_bytes));
         self.total_bytes = next;
         self.peak_bytes = self.peak_bytes.max(next);
         Ok(true)
+    }
+
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        if let Some((total, peak)) = self.undo.take() {
+            self.total_bytes = total;
+            self.peak_bytes = peak;
+        }
+        Ok(())
     }
 
     fn table_growing(
@@ -607,6 +625,7 @@ impl TurnHost {
                 total_bytes: 0,
                 peak_bytes: 0,
                 hit: false,
+                undo: None,
             },
             logs,
             host_bytes,
@@ -1460,5 +1479,70 @@ mod host_budget_tests {
         assert!(budget.charge(41, "test").is_err());
         budget.charge(40, "test").unwrap();
         assert!(budget.charge(1, "test").is_err());
+    }
+}
+
+#[cfg(test)]
+mod memory_limiter_tests {
+    use super::MemoryLimiter;
+    use wasmtime::ResourceLimiter;
+
+    const MIB: usize = 1 << 20;
+    const CAP: usize = 64 * MIB;
+    /// Wasmtime clamps a grow whose byte size does not fit in `usize` to this.
+    const HUGE: usize = 0usize.wrapping_sub(64 * 1024);
+
+    fn limiter() -> MemoryLimiter {
+        MemoryLimiter {
+            max_bytes: CAP,
+            total_bytes: 0,
+            peak_bytes: 0,
+            hit: false,
+            undo: None,
+        }
+    }
+
+    /// #1310: two memories under the 64 MiB cap, a failing huge grow, then a
+    /// grow that fits only if that failure was counted.
+    #[test]
+    fn a_failed_huge_grow_does_not_raise_the_sum() {
+        let mut lim = limiter();
+        assert!(lim.memory_growing(0, 20 * MIB, None).unwrap());
+        assert!(lim.memory_growing(0, 40 * MIB, None).unwrap());
+        assert_eq!(lim.total_bytes, 60 * MIB);
+
+        assert!(!lim.memory_growing(40 * MIB, HUGE, None).unwrap());
+        assert_eq!(lim.total_bytes, 60 * MIB);
+        assert!(!lim.hit);
+        assert!(lim.total_bytes <= CAP);
+
+        // 20 -> 60 would pass against the wrapped total (~20 MiB) and exceed
+        // the live sum (60 + 40).
+        assert!(!lim.memory_growing(20 * MIB, 60 * MIB, None).unwrap());
+        assert_eq!(lim.total_bytes, 60 * MIB);
+        assert!(lim.total_bytes <= CAP);
+
+        // A grow that still fits is allowed, so the refusal was the sum.
+        assert!(lim.memory_growing(20 * MIB, 24 * MIB, None).unwrap());
+        assert_eq!(lim.total_bytes, 64 * MIB);
+    }
+
+    /// A grow this limiter allows, which Wasmtime then rejects, leaves the
+    /// sum at the bytes the instance still has.
+    #[test]
+    fn a_rejected_grow_restores_the_sum() {
+        let mut lim = limiter();
+        assert!(lim.memory_growing(0, 10 * MIB, None).unwrap());
+        assert!(
+            lim.memory_growing(10 * MIB, 30 * MIB, Some(20 * MIB))
+                .unwrap()
+        );
+        assert_eq!(lim.total_bytes, 30 * MIB);
+        lim.memory_grow_failed(wasmtime::Error::msg("maximum exceeded"))
+            .unwrap();
+        assert_eq!(lim.total_bytes, 10 * MIB);
+        assert_eq!(lim.peak_bytes, 10 * MIB);
+        assert!(lim.memory_growing(10 * MIB, 20 * MIB, None).unwrap());
+        assert_eq!(lim.total_bytes, 20 * MIB);
     }
 }
