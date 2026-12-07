@@ -407,7 +407,8 @@ cannot use a header template or `crypto`. It needs its own capability,
 `CAPABILITY_NOT_GRANTED: secret-reveal:<name>`, and an unknown secret gives
 `SECRET_NOT_FOUND: <name>`. The log records only the secret's name and
 version hash. Exact occurrences of a value that the turn used or revealed
-are replaced by `[secret:<name>]` before anything from the turn is written,
+are replaced by `[secret:<name>]` before anything from the turn is written
+(a SQL cell whose marker would contain the value is set to `[~]`),
 but code that has seen a value can always leak it (I8). In a fork, `reveal`
 returns `[secret:<name>]` itself, never the value. `crypto` returns a
 matching recording, or else follows the grant's in-forks mode: `recorded`

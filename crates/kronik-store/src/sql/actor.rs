@@ -232,6 +232,10 @@ const DENIED_FUNCTIONS: &[&str] = &[
 /// not call it ([`DENIED_FUNCTIONS`]).
 const SCRUB_REPLACE: &str = "kronik_scrub_replace";
 
+/// Whole-cell stand-in when `[secret:<name>]` contains the value. Shorter
+/// than any scrubbed secret, so the cell cannot still hold the bytes.
+const SCRUB_WIPE: &str = "[~]";
+
 /// `haystack` with every occurrence of `needle` replaced by `with`, left to
 /// right, byte for byte. An empty needle replaces nothing.
 fn replace_bytes(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
@@ -250,6 +254,22 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.len() >= 4 && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `[secret:<name>]`, or [`SCRUB_WIPE`] when that marker contains `value`.
+/// A replacement that contains the needle leaves it in the cell, and a second
+/// `replace` of the same marker never finishes.
+fn scrub_marker(name: &str, value: &[u8]) -> (String, bool) {
+    let ordinary = format!("[secret:{name}]");
+    if contains_bytes(ordinary.as_bytes(), value) {
+        (SCRUB_WIPE.to_string(), true)
+    } else {
+        (ordinary, false)
+    }
 }
 
 /// Eponymous virtual tables that expose physical state.
@@ -934,7 +954,8 @@ impl SqlActor {
 
     /// Replaces exact occurrences of each secret with `[secret:<name>]`
     /// inside the turn, so the captured changeset and the applied database
-    /// do not hold the value (#37, #198).
+    /// do not hold the value (#37, #198). When that marker contains the
+    /// value, the cell is set to `[~]` instead (#1281).
     ///
     /// A turn that wrote nothing does not run `instr`. The first write that
     /// presents a secret value scans every user cell once; that scan is part
@@ -1102,10 +1123,15 @@ impl SqlActor {
         let col = quote_ident(col);
         let mut changed = 0u64;
         for (name, value) in secrets {
-            let marker = format!("[secret:{name}]");
+            let (marker, wipe) = scrub_marker(name, value);
             if let Ok(text) = std::str::from_utf8(value) {
+                let assign = if wipe {
+                    "?2".to_string()
+                } else {
+                    format!("replace({col}, ?1, ?2)")
+                };
                 let sql = format!(
-                    "UPDATE {table} SET {col} = replace({col}, ?1, ?2) \
+                    "UPDATE {table} SET {col} = {assign} \
                      WHERE {extra_where}typeof({col}) = 'text' AND instr({col}, ?1) > 0"
                 );
                 let mut params = vec![Value::Text(text.to_owned()), Value::Text(marker.clone())];
@@ -1113,12 +1139,23 @@ impl SqlActor {
                 changed += self.exec_scrub(&sql, &params)?;
             }
             // A blob needle makes instr() compare bytes. The host's replace
-            // answers a blob, byte for byte.
+            // answers a blob, byte for byte. A wipe binds a blob so the cell
+            // stays a blob.
+            let assign = if wipe {
+                "?2".to_string()
+            } else {
+                format!("{SCRUB_REPLACE}({col}, ?1, ?2)")
+            };
             let sql = format!(
-                "UPDATE {table} SET {col} = {SCRUB_REPLACE}({col}, ?1, ?2) \
+                "UPDATE {table} SET {col} = {assign} \
                  WHERE {extra_where}typeof({col}) = 'blob' AND instr({col}, ?1) > 0"
             );
-            let mut params = vec![Value::Blob(value.to_vec()), Value::Text(marker)];
+            let replacement = if wipe {
+                Value::Blob(marker.into_bytes())
+            } else {
+                Value::Text(marker)
+            };
+            let mut params = vec![Value::Blob(value.to_vec()), replacement];
             params.extend(extra.iter().cloned());
             changed += self.exec_scrub(&sql, &params)?;
         }

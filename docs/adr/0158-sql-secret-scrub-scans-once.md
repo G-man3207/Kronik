@@ -60,3 +60,12 @@ pooled connection. The connection then reloads which secrets were scanned
 from that file's `_kronik_scrubbed` table, and drops a scan whose changeset
 was not applied. The set from the database just discarded is not that
 memory. Issue #1284.
+
+## Amendment (2026-12-07): a marker that contains the secret
+
+`[secret:<name>]` contains the bytes `secret`, and it contains the name.
+`replace` of a value that is a substring of that marker leaves the value in
+the cell, and a second pass rewrites the marker forever. When the marker
+would, the SQL cell is set to `[~]` (text, or a blob of those bytes). That
+token is shorter than any value this scrub replaces, so it cannot contain
+the value. The ordinary marker is unchanged when it does not. Issue #1281.
