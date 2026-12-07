@@ -1398,6 +1398,11 @@ pub fn read_markers(
 fn open_applied_lsn(file: &Path, flags: rusqlite::OpenFlags) -> rusqlite::Result<Lsn> {
     let conn = Connection::open_with_flags(file, flags)?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
+    // Closing checkpoints and fsyncs. This connection only reads the marker.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     let v: i64 = conn.query_row(
         "SELECT v FROM _kronik_meta WHERE k = 'applied_lsn'",
         [],
@@ -2205,6 +2210,29 @@ mod tests {
             read_markers(empty.path(), false, Some(50))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// A start that only needs `applied_lsn` must not checkpoint the WAL
+    /// (#1285). The idle pass is what empties a quiet WAL.
+    #[test]
+    fn reading_applied_lsn_does_not_checkpoint_the_actor_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), 100, &[("a/idle", 50)]);
+        drop(store);
+        let file = actor_file(&dir.path().join("sql"), "a/idle");
+        let wal = with_suffix(&file, "-wal");
+        let before = std::fs::metadata(&wal).unwrap().len();
+        assert!(before > 0, "the actor has no WAL to keep");
+        let markers = read_markers(dir.path(), false, Some(50)).unwrap().unwrap();
+        assert_eq!(
+            (markers.state, markers.lowest, markers.unread),
+            (100, 50, 0)
+        );
+        let after = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            after, before,
+            "reading applied_lsn checkpointed the actor WAL"
         );
     }
 
