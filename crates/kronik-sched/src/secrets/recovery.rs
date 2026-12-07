@@ -431,13 +431,16 @@ impl Node {
         };
         let time = begin.logical_time_ms;
         let key = begin.causal_key.ok_or_else(corrupt)?;
-        // The record that closes the open turn must fit in one log record
-        // (#26), or the turn would stay open for every later start.
-        let input_cost = begin
-            .input
-            .clone()
-            .as_mut()
-            .map_or(0, crate::record_budget::input_cost);
+        // The log holds ciphertext. Bill the plaintext a live turn bills:
+        // ciphertext plus another seal allowance strips a record the gate
+        // admitted (#1242).
+        let input_cost = match begin.input.clone() {
+            Some(mut input) => {
+                let _ = self.sealer().unseal_input(&mut input);
+                crate::record_budget::input_cost(&mut input)
+            }
+            None => 0,
+        };
         let mut record = pb::TurnRecord {
             execution_id: begin.execution_id,
             actor: begin.actor,
@@ -453,6 +456,7 @@ impl Node {
             config_epoch: begin.config_epoch,
             ..Default::default()
         };
+        self.unseal_effects(&mut record.effects);
         let fitted =
             crate::record_budget::fit_closing(&mut record, self.turn_record_limit(), input_cost);
         match fitted {
