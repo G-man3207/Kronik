@@ -137,12 +137,14 @@ fork's log (a timer input's `scheduled_by`) are kept as recorded.
 2. **Staging**: every fork turn not yet in main's log is appended as a
    `RebasedTurn` (fork order), after it is in the fork's own log. The node
    builds the shadow in memory from main's log (the state at `base_lsn`)
-   and applies each staged record to it. Staging resumes where it stopped
-   after an abort. A round that failed or was cancelled drops the replay
-   state; the replay that replaces it (also after a restart) must give
-   exactly the turns already staged, compared by fork LSN and record hash
-   with the fork's log, else promote refuses with `PROPOSAL_STALE` and a
-   hint to create the rebase again (the staged turns stay inert). Each
+   and applies each staged record to it. The shadow's counters move only
+   after that apply returns, so an abort feeds those records again.
+   Staging resumes where it stopped after an abort. A round that failed
+   or was cancelled drops the replay state; the replay that replaces it
+   (also after a restart) must give exactly the turns already staged,
+   compared by fork LSN and record hash with the fork's log, else promote
+   refuses with `PROPOSAL_STALE` and a hint to create the rebase again
+   (the staged turns stay inert). Each
    round also queues the fork store's pending timers and messages that
    main has run since the previous round.
 3. **Pause**: the node stops starting turns: root inputs (gateway, API
@@ -154,7 +156,8 @@ fork's log (a timer input's `scheduled_by`) are kept as recorded.
    main's records after the previous round are read) and their fork turns
    staged, under the pause's deadline.
 5. **Switch**: erasures since `base_lsn` are applied to the shadow and the
-   `StateRebase` switch is committed; the applier transplants the shadow.
+   `StateRebase` switch is committed; the applier transplants the shadow,
+   and refuses one that has not applied the turns the switch names.
    The node then switches its code to the old code, reloads its timer wheel
    and replaces the queued messages and timers with the rebased mailbox,
    and resumes. With storage configured it takes a snapshot at `R`.
@@ -299,6 +302,7 @@ No new error codes: refusals are `BAD_REQUEST`, `PROPOSAL_STALE`,
 | Recovery from the log after a `StateRebase` gives the same state as before the restart | `kronik-fork` `the_rebased_state_is_rebuilt_from_the_log` (state hash after the switch = after a restart = after a rebuild from a snapshot before the switch, which crosses the switch and builds the shadow from the log). |
 | No root input is lost or duplicated during the switch | `kronik-fork` `no_root_input_is_lost_or_duplicated_during_the_switch` (requests with idempotency keys sent from threads during promote: each key in exactly one root turn of main's effective history, the counter equals the number of answered requests), and `a_switch_that_cannot_pause_in_time_writes_nothing` (a turn hanging on an effect: `PROPOSAL_STALE`, no switch record, held requests answered). |
 | Hardening | `kronik-fork` `tests/rebase.rs`: `a_deployment_after_the_rebase_makes_its_promote_stale`, `a_proposal_from_before_a_rebase_switch_is_stale` (§1, §6); `a_timer_fired_during_catch_up_is_replayed_in_its_place`, `a_resume_that_cannot_prove_its_staged_turns_is_refused` (§4 step 2); `consequences_in_flight_at_the_pause_run_on_main_after_the_switch` (§4); `the_pause_holds_requests_at_most_max_pause` (step 6); `a_rebase_scrubs_revealed_secrets_like_production`, `a_rebase_uses_recordings_only_and_its_dry_run_writes_nothing` (§8, I8, I12); `a_message_pending_at_the_fork_point_is_replayed`, `a_resend_of_a_message_the_old_code_ran_is_skipped` (§4); `a_rebase_replaces_and_clears_sql_actor_databases` (§3, SQL actors). |
+| A failed shadow feed is retried, and a switch does not install turns the shadow has not applied | `kronik-store` `a_failed_feed_keeps_the_records_and_a_retry_installs_them`, `a_switch_refuses_a_shadow_whose_actor_database_lacks_the_turn` (#1279). |
 
 Plus `kronik-proto` compatibility fixtures for both parts of
 `StateRebase`, `kronik-api` `rebase_endpoints`, and the schema checks of a

@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A failed rebase feed no longer skips the records it did not apply (#1279).**
+  The shadow's counters move only after those records are applied, so the
+  same feed applies them on the next try. A switch whose counters name
+  turns the shadow has not applied is refused, and that shadow is not
+  installed.
+
 - **A follower's gateway hop is not the client (#1232).**
   The leader accepts `X-Kronik-Forward` only when it is a MAC, under the
   cluster key, of the connection's source and the address the follower
