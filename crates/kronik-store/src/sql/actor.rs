@@ -1832,10 +1832,29 @@ impl SqlActor {
         Ok(out.into_iter().collect())
     }
 
-    /// Forgets cached schema facts (after the database was replaced).
-    pub fn reset_caches(&mut self) {
+    /// Forgets cached schema facts after the database bytes were replaced.
+    /// Which secrets were scanned is the `_kronik_scrubbed` table now
+    /// connected, not the set from the database just discarded (#1284). A
+    /// failed read clears that set: a retry that skips the copy must not
+    /// keep the old scans.
+    pub fn reset_caches(&mut self) -> rusqlite::Result<()> {
+        let seen = load_scrubbed(&self.conn);
         self.subject_cols.clear();
         self.has_triggers = None;
+        self.pending_scrub = None;
+        self.seen_secrets = match &seen {
+            Ok(ids) => ids.clone(),
+            Err(_) => HashSet::new(),
+        };
+        seen.map(|_| ())
+    }
+
+    /// `(ids already scanned, whether a scan is waiting to be applied)`.
+    #[cfg(test)]
+    pub(crate) fn scrub_memory(&self) -> (Vec<(String, [u8; 32])>, bool) {
+        let mut ids: Vec<_> = self.seen_secrets.iter().cloned().collect();
+        ids.sort();
+        (ids, self.pending_scrub.is_some())
     }
 }
 

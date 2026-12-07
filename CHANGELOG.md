@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A rebase switch no longer keeps a discarded database's secret scans (#1284).**
+  Replacing an actor database reloads which secrets were scanned from the
+  file now connected. A secret the discarded database had scanned, and the
+  new file had not, is removed from cells that file still holds on the next
+  reveal. A snapshot restore does the same.
+
 - **A finite log read no longer hides a corrupt segment (#1253).**
   `LogReader::read` of a finite range, and `EnvelopeReader::read`, returned
   the records before a hole and reported success. A caller that asked
