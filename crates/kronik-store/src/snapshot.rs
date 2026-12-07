@@ -445,6 +445,33 @@ fn epoch_stable(store: &Store, g: u64) -> bool {
     store.apply_epoch.load(Ordering::Acquire) == g
 }
 
+/// An even apply epoch and a quiet deferred-erasure cut, or `None` while
+/// either is in progress.
+fn hash_cut(store: &Store) -> Option<(u64, u64)> {
+    if store.sql.erasure_deferred() {
+        return None;
+    }
+    let epoch = wait_even_epoch(store);
+    let cut = store.sql_cut.sample()?;
+    if hash_cut_stable(store, epoch, cut) {
+        Some((epoch, cut))
+    } else {
+        None
+    }
+}
+
+fn hash_cut_stable(store: &Store, epoch: u64, cut: u64) -> bool {
+    !store.sql.erasure_deferred() && epoch_stable(store, epoch) && store.sql_cut.stable(cut)
+}
+
+fn hash_moved(waiting: bool) -> StoreError {
+    StoreError::Corrupt(if waiting {
+        "state hash: an erasure is waiting for an open SQL turn".into()
+    } else {
+        "state hash: the applied state kept moving".into()
+    })
+}
+
 /// A staging directory under `sql/` so [`sweep_hash_copies`] removes one a crash left.
 struct HashStaging(PathBuf);
 
@@ -532,20 +559,33 @@ impl Store {
     /// `dir` (created). The apply lock is taken only to read the LSN and for
     /// each database copy, never for the whole-state hash (v0.1 re-review R1
     /// hashes actor copies, not live savepoints). If the applied LSN moves
-    /// during the copies the pass retries.
+    /// during the copies the pass retries. A deferred SQL erasure is the
+    /// same: the actor file still has the rows, so the pass waits it out
+    /// and does not publish that mix (#1277).
     pub fn snapshot_to(&self, dir: &Path) -> Result<SnapshotCopy, StoreError> {
         std::fs::create_dir_all(dir.join("sql")).map_err(io)?;
         let state_path = dir.join("state.db");
+        let mut waiting = false;
         for _ in 0..SNAPSHOT_LSN_RETRIES {
+            if self.sql.erasure_deferred() {
+                waiting = true;
+                std::thread::yield_now();
+                continue;
+            }
             let (lsn, actors) = {
                 let _apply = snapshot_apply_lock(self);
+                if self.sql.erasure_deferred() {
+                    waiting = true;
+                    continue;
+                }
                 let lsn = self.applied.get();
                 let actors = self.db().sql_actors()?;
                 (lsn, actors)
             };
             {
                 let _apply = snapshot_apply_lock(self);
-                if self.applied.get() != lsn {
+                if self.applied.get() != lsn || self.sql.erasure_deferred() {
+                    waiting |= self.sql.erasure_deferred();
                     continue;
                 }
                 self.db().backup_to(&state_path)?;
@@ -564,11 +604,26 @@ impl Store {
                     break;
                 }
                 let db = self.sql.get(name)?;
-                lock(&db).backup_to(&dest)?;
+                let actor = lock(&db);
+                if actor.erasure_deferred() {
+                    waiting = true;
+                    complete = false;
+                    break;
+                }
+                actor.backup_to(&dest)?;
                 files.push(rel);
             }
             if !complete {
                 remove_snapshot_copies(dir, &actors)?;
+                if waiting {
+                    std::thread::yield_now();
+                }
+                continue;
+            }
+            if holds_erased_sql(dir)? {
+                waiting = true;
+                remove_snapshot_copies(dir, &actors)?;
+                std::thread::yield_now();
                 continue;
             }
             let actors = sql_actors_at(&state_path)?;
@@ -579,9 +634,11 @@ impl Store {
                 files,
             });
         }
-        Err(StoreError::Corrupt(
-            "snapshot: the applied LSN kept moving during copy".into(),
-        ))
+        Err(StoreError::Corrupt(if waiting {
+            "snapshot: an erasure is waiting for an open SQL turn".into()
+        } else {
+            "snapshot: the applied LSN kept moving during copy".into()
+        }))
     }
 
     /// The state hash (m6-storage §8) at the applied LSN.
@@ -608,27 +665,39 @@ impl Store {
 
     fn state_hash_from_files(&self, state_path: &Path) -> Result<String, StoreError> {
         let mut last = None;
+        let mut waiting = false;
         for _ in 0..SNAPSHOT_LSN_RETRIES {
-            let g = wait_even_epoch(self);
             #[cfg(test)]
             fire_state_hash_hook();
-            if !epoch_stable(self, g) {
+            let Some((epoch, cut)) = hash_cut(self) else {
+                waiting = true;
+                std::thread::yield_now();
+                continue;
+            };
+            if !hash_cut_stable(self, epoch, cut) {
+                waiting |= self.sql.erasure_deferred();
                 continue;
             }
-            match self.copy_and_hash(state_path, g) {
+            match self.copy_and_hash(state_path, epoch, cut) {
                 Ok(Some(hash)) => return Ok(hash),
-                Ok(None) => continue,
+                Ok(None) => {
+                    waiting |= self.sql.erasure_deferred();
+                    continue;
+                }
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.unwrap_or_else(|| {
-            StoreError::Corrupt("state hash: the applied state kept moving".into())
-        }))
+        Err(last.unwrap_or_else(|| hash_moved(waiting)))
     }
 
     /// Copies `state.db` and every actor database, then hashes the copies.
-    /// `None` when an apply landed during the copy: the bytes may be mixed.
-    fn copy_and_hash(&self, state_path: &Path, epoch: u64) -> Result<Option<String>, StoreError> {
+    /// `None` when an apply or a deferred erasure landed during the copy.
+    fn copy_and_hash(
+        &self,
+        state_path: &Path,
+        epoch: u64,
+        cut: u64,
+    ) -> Result<Option<String>, StoreError> {
         let staging = HashStaging::create(state_path)?;
         let dest_state = staging.0.join("state.db");
         copy_db(state_path, &dest_state).map_err(io)?;
@@ -638,7 +707,7 @@ impl Store {
             let dest = staging.0.join(actor_file(Path::new("sql"), name));
             copy_db(&src, &dest).map_err(io)?;
         }
-        if !epoch_stable(self, epoch) {
+        if !hash_cut_stable(self, epoch, cut) {
             return Ok(None);
         }
         Ok(Some(hash_snapshot_at(&staging.0, &dest_state, &actors)?))
@@ -656,21 +725,26 @@ impl Store {
     }
 
     fn state_hash_consistent(&self) -> Result<String, StoreError> {
+        let mut waiting = false;
         for _ in 0..SNAPSHOT_LSN_RETRIES {
-            let g = wait_even_epoch(self);
             #[cfg(test)]
             fire_state_hash_hook();
-            if !epoch_stable(self, g) {
+            let Some((epoch, cut)) = hash_cut(self) else {
+                waiting = true;
+                std::thread::yield_now();
+                continue;
+            };
+            if !hash_cut_stable(self, epoch, cut) {
+                waiting |= self.sql.erasure_deferred();
                 continue;
             }
             let hash = self.state_hash_locked()?;
-            if epoch_stable(self, g) {
+            if hash_cut_stable(self, epoch, cut) {
                 return Ok(hash);
             }
+            waiting |= self.sql.erasure_deferred();
         }
-        Err(StoreError::Corrupt(
-            "state hash: the applied state kept moving".into(),
-        ))
+        Err(hash_moved(waiting))
     }
 
     fn state_hash_locked(&self) -> Result<String, StoreError> {
@@ -1014,6 +1088,57 @@ pub fn erasures(snapshot: &Path) -> Result<Vec<(String, u32)>, StoreError> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Whether an actor file is still behind an erasure and still holds that
+/// subject's rows. A subject who writes again after the erasure has an
+/// applied LSN at or above it; those rows are new and are not this mix
+/// (#1277, ADR 0123).
+pub fn holds_erased_sql(snapshot: &Path) -> Result<bool, StoreError> {
+    let points = erasure_points(snapshot)?;
+    if points.is_empty() {
+        return Ok(false);
+    }
+    let mut held = false;
+    for_each_db(&snapshot.join("sql"), &mut |path| {
+        if held {
+            return Ok(());
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite)?;
+        let applied: i64 = conn
+            .query_row(
+                "SELECT v FROM _kronik_meta WHERE k = 'applied_lsn'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite)?;
+        let applied = applied as Lsn;
+        for (subject, elsn) in &points {
+            if *elsn <= applied {
+                continue;
+            }
+            if crate::sql::connection_holds_subject(&conn, subject).map_err(StoreError::Corrupt)? {
+                held = true;
+                return Ok(());
+            }
+        }
+        Ok(())
+    })?;
+    Ok(held)
+}
+
+fn erasure_points(snapshot: &Path) -> Result<Vec<(String, Lsn)>, StoreError> {
+    let conn = Connection::open_with_flags(
+        snapshot.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(sqlite)?;
+    let mut st = conn
+        .prepare("SELECT subject, lsn FROM erasures")
+        .map_err(sqlite)?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as Lsn)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The blobs the state in `state_db` roots (M26 §7: pinned, not erased; M26
 /// adds holds), sorted, read without changing the file. A state from before
 /// blobs has no blob tables and roots none.
@@ -1069,12 +1194,19 @@ pub fn deployment_code_hashes(
 
 /// Installs a snapshot directory as a branch's state: `state.db` and the
 /// actor databases are copied into `branch_dir` (`state.db`, `sql/`),
-/// replacing what is there. The daemon must not run on it.
+/// replacing what is there. The daemon must not run on it. A snapshot whose
+/// actor file is still behind an erasure is refused: stamping it would skip
+/// the turns in between (#1277).
 ///
 /// The copies are staged and fsynced, and their directories fsynced, before
 /// the live tree is replaced. A failure before that directory fsync leaves
 /// the previous `state.db`.
 pub fn install(snapshot: &Path, branch_dir: &Path) -> Result<(), StoreError> {
+    if holds_erased_sql(snapshot)? {
+        return Err(StoreError::Corrupt(
+            "snapshot install: an actor file still holds rows an erasure deletes".into(),
+        ));
+    }
     recover_interrupted_install(branch_dir)?;
     let stage = branch_dir.join(INSTALL_STAGE);
     #[cfg(test)]
@@ -1234,12 +1366,35 @@ impl Drop for FailInstallDirSync {
 /// actor database's own applied LSN says only where its last change was
 /// (`SqlActor::apply`), and `Store::replay_from` reads it as the point the
 /// log is needed from, so the copies carry the cut: otherwise an idle actor
-/// would send the start back to a log the snapshot replaced. The snapshot
+/// would send the start back to a log the snapshot replaced. An actor file
+/// that still holds rows of a subject erased after its own applied LSN is
+/// not that case: raising the marker would skip the erasure. The snapshot
 /// itself is not touched (its manifest hashes the files).
 fn stamp_installed(snapshot: &Path, sql: &Path) -> Result<(), StoreError> {
     let lsn = snapshot_lsn(snapshot)?;
+    let points = erasure_points(snapshot)?;
     for_each_db(sql, &mut |path| {
         let conn = Connection::open(path).map_err(sqlite)?;
+        let applied: i64 = conn
+            .query_row(
+                "SELECT v FROM _kronik_meta WHERE k = 'applied_lsn'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite)?;
+        let applied = applied as Lsn;
+        if applied < lsn {
+            for (subject, elsn) in &points {
+                if *elsn <= applied {
+                    continue;
+                }
+                if crate::sql::connection_holds_subject(&conn, subject)
+                    .map_err(StoreError::Corrupt)?
+                {
+                    return Ok(());
+                }
+            }
+        }
         conn.execute(
             "UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn' AND v < ?1",
             [lsn as i64],
@@ -1690,6 +1845,7 @@ mod tests {
 
     use super::*;
     use crate::sql::TurnOpts;
+    use kronik_proto::log::v1 as pb;
 
     /// A follower's state from before an erasure goes whole, also when a
     /// crash cut the removal short (#1070).
@@ -2161,6 +2317,268 @@ mod tests {
             (markers.state, markers.lowest, markers.unread),
             (100, 100, 0)
         );
+    }
+
+    fn erasure_opts(n: u8) -> TurnOpts {
+        TurnOpts {
+            seed: [n; 32],
+            time_ms: i64::from(n),
+            default_subject: Some("user:1".into()),
+            migrate: false,
+            sql_budget: 1_000_000,
+            max_bytes: 0,
+        }
+    }
+
+    fn erasure_of(lsn: u64) -> kronik_log::Committed {
+        crate::committed(
+            lsn,
+            kronik_proto::Record::Erasure(kronik_proto::log::v1::Erasure {
+                subject: "user:1".into(),
+                key_version: 1,
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn notes(store: &Store) {
+        store
+            .apply(&[crate::sql_turn(
+                1,
+                "n",
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, _subject TEXT)",
+            )])
+            .unwrap();
+    }
+
+    /// `end_turn` rolls the insert back; applying its changeset is what commits it.
+    fn commit_row(store: &Store, lsn: u64, body: &str) {
+        let db = store.sql.get("notes/n").unwrap();
+        let bytes = {
+            let mut actor = db.lock().unwrap();
+            actor.begin_turn(&erasure_opts(lsn as u8)).unwrap();
+            actor
+                .query(
+                    &format!("INSERT INTO notes(body, _subject) VALUES ('{body}', 'user:1')"),
+                    &[],
+                )
+                .unwrap();
+            actor
+                .end_turn(true)
+                .unwrap()
+                .changesets
+                .into_iter()
+                .next()
+                .unwrap()
+                .1
+        };
+        store
+            .apply(&[crate::committed(
+                lsn,
+                kronik_proto::Record::TurnRecord(pb::TurnRecord {
+                    actor: Some(pb::ActorRef {
+                        kind: "notes".into(),
+                        key: "n".into(),
+                    }),
+                    causal_key: Some(kronik_core::causal::root(format!("r{lsn}"))),
+                    input: Some(pb::Input {
+                        kind: Some(pb::input::Kind::Http(pb::HttpInput::default())),
+                    }),
+                    outcome: Some(pb::Outcome {
+                        kind: pb::OutcomeKind::Committed as i32,
+                        ..Default::default()
+                    }),
+                    sql_changes: vec![pb::SqlChangeset {
+                        changeset: Some(pb::Sealable::new_plain(Some("user:1".into()), bytes)),
+                    }],
+                    ..Default::default()
+                }),
+            )])
+            .unwrap();
+    }
+
+    fn note_rows(file: &Path) -> i64 {
+        Connection::open(file)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM notes WHERE _subject = 'user:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_deferred_erasure_is_not_published_and_replay_removes_the_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        // An open turn with nothing deferred is not this bug.
+        store
+            .sql
+            .get("notes/n")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .begin_turn(&erasure_opts(9))
+            .unwrap();
+        let idle = dir.path().join("idle-turn");
+        store.snapshot_to(&idle).unwrap();
+        assert_eq!(note_rows(&actor_file(&idle.join("sql"), "notes/n")), 1);
+        store
+            .sql
+            .get("notes/n")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .end_turn(false)
+            .unwrap();
+
+        store
+            .sql
+            .get("notes/n")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .begin_turn(&erasure_opts(3))
+            .unwrap();
+        store.apply(&[erasure_of(3)]).unwrap();
+        let snap = dir.path().join("snap");
+        let err = store.snapshot_to(&snap).unwrap_err().to_string();
+        assert!(err.contains("erasure is waiting"), "{err}");
+        assert!(!snap.join("state.db").exists());
+        store
+            .sql
+            .get("notes/n")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .end_turn(false)
+            .unwrap();
+        store.snapshot_to(&snap).unwrap();
+        assert!(!holds_erased_sql(&snap).unwrap());
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 0);
+        let first = store.state_hash().unwrap();
+        assert_eq!(store.state_hash().unwrap(), first);
+
+        let branch = dir.path().join("restored");
+        std::fs::create_dir_all(&branch).unwrap();
+        install(&snap, &branch).unwrap();
+        assert_eq!(note_rows(&actor_file(&branch.join("sql"), "notes/n")), 0);
+        let restored = crate::file_store(&branch, 4);
+        assert!(restored.replay_from().unwrap() >= 3);
+        drop(restored);
+        drop(store);
+
+        // A crash before the turn ends leaves the row. Replay of the erasure removes it.
+        let crash = tempfile::tempdir().unwrap();
+        {
+            let store = crate::file_store(crash.path(), 4);
+            notes(&store);
+            commit_row(&store, 2, "secret");
+            store
+                .sql
+                .get("notes/n")
+                .unwrap()
+                .lock()
+                .unwrap()
+                .begin_turn(&erasure_opts(3))
+                .unwrap();
+            store.apply(&[erasure_of(3)]).unwrap();
+            assert!(store.replay_from().unwrap() < 3);
+        }
+        let store = crate::file_store(crash.path(), 4);
+        assert!(store.replay_from().unwrap() < 3);
+        store.apply(&[erasure_of(3)]).unwrap();
+        drop(store);
+        assert_eq!(
+            note_rows(&actor_file(&crash.path().join("sql"), "notes/n")),
+            0
+        );
+    }
+
+    std::thread_local! {
+        static END_DURING_HASH: std::cell::Cell<Option<Arc<std::sync::Mutex<crate::sql::SqlActor>>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn end_deferred_turn() {
+        if let Some(db) = END_DURING_HASH.with(std::cell::Cell::take) {
+            db.lock().unwrap().end_turn(false).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_state_hash_across_a_deferred_erasure_matches_the_hash_after_it() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::STATE_HASH_HOOK.with(|c| c.set(None));
+                END_DURING_HASH.with(|c| c.set(None));
+            }
+        }
+        let _clear = Clear;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        let db = store.sql.get("notes/n").unwrap();
+        db.lock().unwrap().begin_turn(&erasure_opts(3)).unwrap();
+        store.apply(&[erasure_of(3)]).unwrap();
+        END_DURING_HASH.with(|c| c.set(Some(db)));
+        super::STATE_HASH_HOOK.with(|c| c.set(Some(end_deferred_turn)));
+        let during = store.state_hash().unwrap();
+        assert_eq!(store.state_hash().unwrap(), during);
+        drop(store);
+        assert_eq!(
+            note_rows(&actor_file(&dir.path().join("sql"), "notes/n")),
+            0
+        );
+    }
+
+    #[test]
+    fn install_refuses_an_actor_still_holding_an_erased_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        let pre = dir.path().join("pre.db");
+        store
+            .sql
+            .get("notes/n")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .backup_to(&pre)
+            .unwrap();
+        store.apply(&[erasure_of(3)]).unwrap();
+        let snap = dir.path().join("mixed");
+        std::fs::create_dir_all(snap.join("sql")).unwrap();
+        store.db().backup_to(&snap.join("state.db")).unwrap();
+        let dest = actor_file(&snap.join("sql"), "notes/n");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(&pre, &dest).unwrap();
+        assert!(holds_erased_sql(&snap).unwrap());
+        let branch = dir.path().join("restored");
+        std::fs::create_dir_all(&branch).unwrap();
+        let err = install(&snap, &branch).unwrap_err().to_string();
+        assert!(err.contains("still holds"), "{err}");
+        assert!(!branch.join("state.db").exists());
+    }
+
+    #[test]
+    fn a_subject_who_writes_again_is_not_a_mixed_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        store.apply(&[erasure_of(3)]).unwrap();
+        commit_row(&store, 4, "again");
+        let snap = dir.path().join("snap");
+        store.snapshot_to(&snap).unwrap();
+        assert!(!holds_erased_sql(&snap).unwrap());
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 1);
     }
 
     #[test]

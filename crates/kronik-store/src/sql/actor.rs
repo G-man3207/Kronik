@@ -527,6 +527,9 @@ pub struct SqlActor {
     /// Erasures applied while a turn had its savepoint open (subject, LSN):
     /// they run when the turn ends ([`SqlActor::erase_subject`]).
     deferred_erasures: Vec<(String, u64)>,
+    /// The store's cut, so a deferred delete invalidates a state-hash copy.
+    /// `None` for an actor opened outside a store (tests, a side session).
+    sql_cut: Option<Arc<crate::SqlCut>>,
     /// A delete already ran, but its WAL checkpoint could not: a turn had
     /// the connection. [`SqlActor::end_turn`] and [`SqlActor::abort_turn`]
     /// checkpoint once the connection is idle (H11).
@@ -723,6 +726,7 @@ impl SqlActor {
             has_triggers: None,
             page_size: page_size.max(512) as u64,
             deferred_erasures: Vec::new(),
+            sql_cut: None,
             erasure_checkpoint: false,
             seen_secrets,
             pending_scrub: None,
@@ -1014,7 +1018,16 @@ impl SqlActor {
     }
 
     /// The erasures applied while the turn that just ended was open.
+    ///
+    /// The cut moves before the deletes and again when they finish, so a
+    /// state hash that copied the pre-delete files discards itself. The
+    /// apply lock is not taken: a snapshot holds it and then this actor's
+    /// mutex.
     fn run_deferred_erasures(&mut self) -> Result<(), String> {
+        if self.deferred_erasures.is_empty() {
+            return Ok(());
+        }
+        let _cut = self.sql_cut.as_ref().map(crate::SqlCut::begin);
         for (subject, lsn) in std::mem::take(&mut self.deferred_erasures) {
             self.erase_subject(&subject, lsn)?;
         }
@@ -1573,7 +1586,9 @@ impl SqlActor {
     /// back: run inside it, the turn's end would roll the deletes back with
     /// it, and its session would record them as the turn's own changes.
     /// Until then the database's applied LSN stays below `lsn`, so a stop
-    /// in between replays the erasure.
+    /// in between replays the erasure. A snapshot and a state hash are not
+    /// published in that window: the cut would keep the rows and then skip
+    /// the record (issue #1277).
     pub fn erase_subject(&mut self, subject: &str, lsn: u64) -> Result<u64, String> {
         let (n, checkpoint) = self.erase_subject_at(subject, lsn)?;
         if checkpoint {
@@ -1943,6 +1958,16 @@ impl SqlActor {
 
     pub(crate) fn has_session(&self) -> bool {
         self.session.is_some()
+    }
+    pub(crate) fn bind_sql_cut(&mut self, cut: Arc<crate::SqlCut>) {
+        if self.sql_cut.is_none() {
+            self.sql_cut = Some(cut);
+        }
+    }
+
+    /// An erasure is queued for the open turn and has not been applied.
+    pub(crate) fn erasure_deferred(&self) -> bool {
+        !self.deferred_erasures.is_empty()
     }
 
     /// Distinct non-empty `_subject` values. One scan on open, for databases
@@ -2337,6 +2362,22 @@ fn tables_with_subject_column(conn: &Connection) -> Result<Vec<String>, String> 
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| e.to_string())
+}
+
+/// Whether `conn` still has a row of `subject` in a table with `_subject`.
+pub(crate) fn connection_holds_subject(conn: &Connection, subject: &str) -> Result<bool, String> {
+    for table in tables_with_subject_column(conn)? {
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE _subject = ?1 LIMIT 1",
+            quote_ident(&table)
+        );
+        match conn.query_row(&sql, [subject], |r| r.get::<_, i64>(0)) {
+            Ok(_) => return Ok(true),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(false)
 }
 
 /// Rows in tables without a `_subject` column. A turn with a default

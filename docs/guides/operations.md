@@ -2238,7 +2238,9 @@ A snapshot is a consistent copy of the materialized state as of one log
 position: `state.db`, every actor's SQL database, and the secret store
 (`keys/secrets.db`, still encrypted under the master key, with the scrub-only
 copies of the external secret versions the node recorded, [ADR
-0142](../adr/0142-scrub-only-copies-of-external-secret-versions.md)). It lives in
+0142](../adr/0142-scrub-only-copies-of-external-secret-versions.md)). It is
+not taken while an erasure is waiting for an open SQL turn: the actor file
+would still hold the rows the erasure deletes. It lives in
 `<data_dir>/snapshots/main/<lsn>/`, with a `manifest.json` listing every
 file's size and BLAKE3 hash. The daemon takes one:
 

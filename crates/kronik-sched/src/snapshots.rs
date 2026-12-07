@@ -1415,6 +1415,16 @@ impl Node {
                 "the snapshot after an erasure is older than the erasure",
             ));
         }
+        let dir =
+            snapshots_dir(&self.storage()?.data_dir, self.branch()).join(dir_name(manifest.lsn));
+        if kronik_store::snapshot::holds_erased_sql(&dir)
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")))?
+        {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "the snapshot after an erasure still holds SQL rows the erasure deletes",
+            ));
+        }
         self.delete_snapshots_before(erasure_lsn)
     }
 

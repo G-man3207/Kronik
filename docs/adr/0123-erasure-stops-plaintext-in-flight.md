@@ -106,6 +106,7 @@ running turns: it must not depend on how long other work takes.
    turn's own changes. The deletes now wait for the turn to end and run
    right after its savepoint is rolled back; until then the database's
    applied LSN stays below the erasure's, so a stop in between replays it.
+   A snapshot and a state hash are not published from that window (#1277).
 
 A value that arrives after the erasure began (a new request of the subject)
 is new data: it is sealed under a new key version, as before.
