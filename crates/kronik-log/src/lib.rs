@@ -1782,6 +1782,11 @@ impl LogReader {
     }
 
     /// Calls `f` for every record with `from <= lsn <= upto`, in LSN order.
+    ///
+    /// A hole or torn entry at an LSN inside a finite `upto` is
+    /// [`LogError::Corrupt`], in the active segment as well as a closed one,
+    /// and `f` is not called. `upto == Lsn::MAX` still returns the valid
+    /// prefix of a torn active tail.
     pub async fn read(
         &self,
         from: Lsn,
@@ -1819,6 +1824,15 @@ impl LogReader {
             if scan.has_tail && !last {
                 return Err(corrupt(format!(
                     "closed segment {} is invalid at offset {}",
+                    path.display(),
+                    scan.valid_end
+                )));
+            }
+            // A finite range must not treat a hole in the active segment as
+            // a torn tail: the caller cannot tell the prefix from the range.
+            if scan.has_tail && upto != Lsn::MAX && scan.next_lsn <= upto {
+                return Err(corrupt(format!(
+                    "segment {} is invalid at offset {}",
                     path.display(),
                     scan.valid_end
                 )));

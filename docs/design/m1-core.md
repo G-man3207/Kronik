@@ -398,7 +398,10 @@ draft still link). The WIT is frozen for v0.1 from here.
   segment: a torn write can only hit the batch being written when the
   process died, never a record that was fsynced and applied. Before 0.5 a
   length over 128 MiB also counted as invalid, so the start truncated a
-  complete record an earlier append had written past that limit (#26).
+  complete record an earlier append had written past that limit (#26). A
+  finite range read reports a hole in that range as `STORAGE_CORRUPT`, not
+  a short success, including in the active segment. A read through
+  `Lsn::MAX` still returns the prefix of a torn active tail.
 - **The code store** writes `code/` with `std::fs` (write, fsync, rename,
   fsync dir) rather than `Env::fs`; the simulator keeps code in memory, as a
   code directory that survives crashes.

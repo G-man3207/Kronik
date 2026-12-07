@@ -395,6 +395,13 @@ impl EnvelopeReader {
     /// about `max_bytes`; at least one entry when `from <= upto`. Returns the
     /// bytes and the number of entries, or `None` when `from` is no longer
     /// in the log.
+    ///
+    /// An entry that does not parse, or whose LSN does not continue, before
+    /// `upto` is [`LogError::Corrupt`]: the prefix is not the range. A read
+    /// that stops at `max_bytes` is `Ok` and resumes at the next LSN. A torn
+    /// tail of the active segment strictly after `upto`, and a closed segment
+    /// that ends on its footer, are `Ok`. A segment with no footer still
+    /// reads (ADR 0011).
     pub async fn read(
         &mut self,
         from: Lsn,
@@ -424,12 +431,30 @@ impl EnvelopeReader {
         let header = parse_header(&image)
             .ok_or_else(|| corrupt(format!("segment {start} has no header")))?;
         let mut off = header.len;
+        let mut expected = header.start_lsn;
         let mut begin = None;
         let mut count = 0u64;
         let mut end = off;
-        while let Some(e) = parse_entry(&image, off) {
-            if e.kind == FOOTER_KIND || e.lsn > upto {
+        while off < image.len() && expected <= upto {
+            let Some(e) = parse_entry(&image, off) else {
+                return Err(corrupt(format!(
+                    "segment {start} is invalid at offset {off}"
+                )));
+            };
+            if e.kind == FOOTER_KIND {
+                // Nothing is appended after a footer. One that is not the
+                // last byte is not this segment's close.
+                if e.end != image.len() {
+                    return Err(corrupt(format!(
+                        "segment {start} is invalid at offset {off}"
+                    )));
+                }
                 break;
+            }
+            if e.lsn != expected {
+                return Err(corrupt(format!(
+                    "segment {start} is invalid at offset {off}"
+                )));
             }
             if e.lsn >= from {
                 if begin.is_none() {
@@ -441,6 +466,7 @@ impl EnvelopeReader {
                     break;
                 }
             }
+            expected += 1;
             off = e.end;
         }
         match begin {

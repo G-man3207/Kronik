@@ -1411,7 +1411,9 @@ an append: its entries are not in the log` says that it found the entries it
 has to send neither in memory nor in its log files; the line names the shard
 (`group`), the member (`to`) and the first of them (`first`), and is logged
 once for each entry that a member waits at. `reading entries for a follower`
-says that reading them failed, with the error.
+says that reading them failed, with the error. A checksum failure or a hole
+in that range is `STORAGE_CORRUPT` on that line, not the dropped-append
+line: the entries are in the file and do not check.
 
 A member whose data directory was lost joins again from the same address:
 an empty data directory, a current token, and the same `--advertise` and
