@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A timer rescheduled while the node is starting fires at the new due (#1243).**
+  The wheel was filled from timer rows read before a recovered turn ran. A
+  reschedule that committed in that window was put back at the old due, and
+  the fire was dropped until the next start. The wheel is filled from the
+  rows after those turns may have committed. A cancel in that window is not
+  put back.
+
 - **A cross-shard send refused before queue is not reported as may have run (#1237).**
   The leader's `NOT_LEADER` before enqueue is retried, as a link refusal
   is. A node that has already stopped, or a lookup that fails before

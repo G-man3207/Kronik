@@ -135,6 +135,12 @@ pub struct NodeConfig {
     #[cfg(test)]
     #[doc(hidden)]
     pub test_hold_fork_seal: Option<Arc<ForkSealHold>>,
+    /// Test hook: start parks after restart closes are admitted and before
+    /// the timer wheel is installed, so a turn can reschedule in that
+    /// window (#1243).
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub test_hold_open_connections: Option<Arc<StartupPark>>,
     /// `privacy.keystore_backup_retention` (default 30 days). Erasure
     /// completion and keystore backup expiry use this window.
     pub keystore_backup_retention: Duration,
@@ -327,6 +333,8 @@ impl Default for NodeConfig {
             test_hold_switch: None,
             #[cfg(test)]
             test_hold_fork_seal: None,
+            #[cfg(test)]
+            test_hold_open_connections: None,
             keystore_backup_retention: Duration::from_secs(30 * 86_400),
             sql_bytes_per_actor: 1 << 30,
             disk_reserve: 0,
@@ -401,6 +409,55 @@ impl Default for ForkSealHold {
             arrived: Default::default(),
             release: tokio::sync::Semaphore::new(0),
         }
+    }
+}
+
+/// Test hook for [`NodeConfig::test_hold_open_connections`]. Start sends the
+/// node and waits until [`StartupPark::go`].
+#[cfg(test)]
+#[doc(hidden)]
+pub struct StartupPark {
+    release: tokio::sync::Semaphore,
+    node: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<std::sync::Weak<Node>>>>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for StartupPark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StartupPark")
+    }
+}
+
+#[cfg(test)]
+impl StartupPark {
+    pub fn new() -> (
+        Arc<Self>,
+        tokio::sync::oneshot::Receiver<std::sync::Weak<Node>>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (
+            Arc::new(Self {
+                release: tokio::sync::Semaphore::new(0),
+                node: std::sync::Mutex::new(Some(tx)),
+            }),
+            rx,
+        )
+    }
+
+    /// The start task is in the window before the timer wheel is installed.
+    pub(crate) async fn park(&self, node: &Arc<Node>) {
+        let tx = self.node.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(tx) = tx {
+            let _ = tx.send(Arc::downgrade(node));
+        }
+        if let Ok(permit) = self.release.acquire().await {
+            permit.forget();
+        }
+    }
+
+    /// Lets the parked start install the timer wheel and return.
+    pub fn go(&self) {
+        self.release.add_permits(1);
     }
 }
 
