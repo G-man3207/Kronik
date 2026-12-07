@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25
-- **Updated:** 2026-12-07 (a case-variant `_kronik` name is still scrubbed)
+- **Updated:** 2026-12-07 (guest triggers stay off during scrub and erasure)
 
 ## Current decision
 
@@ -44,8 +44,9 @@
   it in a later one moves it (§6).
 - Erasure is a recorded erasure operation in the log, not a changeset: the
   host runs `DELETE FROM t WHERE _subject = ?` on every table that has a
-  `_subject` column, and a rebuild skips the erased subject's unreadable
-  changesets and replays the erasure operation (§6).
+  `_subject` column, with guest triggers off, and a rebuild skips the erased
+  subject's unreadable changesets and replays the erasure operation (§6).
+  Secret scrub also runs with guest triggers off (amendment 2026-12-07).
 - A turn that has a default subject may only write tables that have a
   `_subject` column, and a write to any other table fails the turn with
   `subjects/table-without-subject`; turns without a subject may still write
@@ -661,3 +662,13 @@ statement is refused if it stores one. A table already stored under another
 spelling stays a guest table: the session records it, and scrub, erasure and
 the hash include it. `_kronik_meta` and `_kronik_scrubbed` stay internal.
 Issue #1276.
+
+## Amendment (2026-12-07): scrub and erasure do not run guest triggers
+
+Apply already disables triggers, because their effects are in the changeset.
+Scrub and erasure did not. An `AFTER UPDATE` trigger can insert the old
+secret into a table the scan has finished, and an `AFTER DELETE` trigger can
+insert an erased row into a table with no `_subject`. Both passes now turn
+`SQLITE_DBCONFIG_ENABLE_TRIGGER` off and back on, including when the
+statement fails. A rebuild of the erasure runs the same delete, so it does
+not copy the row either. Issue #1275.
