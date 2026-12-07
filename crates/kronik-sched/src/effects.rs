@@ -351,15 +351,6 @@ pub fn prepare_call_outcome(
     prepared_scope: Option<&[pb::SecretRef]>,
 ) -> Result<CallOutcome, GateError> {
     record.observed_callee_status = None;
-    // Those exact bytes are a v0.5.0 tombstone, so a failed callee keeps the words, not the bytes.
-    let outcome = match outcome {
-        CallOutcome::Failed(error)
-            if error == ERASED_ANSWER || error == kronik_proto::ERASED_CALL_MESSAGE =>
-        {
-            CallOutcome::Failed(format!("callee failed: {error}"))
-        }
-        other => other,
-    };
     // An erased answer is the callee's committed outcome, even though the
     // guest gets a call error: the caller's failure still owes its orphan
     // and compensation (ADR 0123, ADR 0124).
@@ -543,6 +534,18 @@ pub fn prepare_call_outcome(
             Ok(CallOutcome::Rejected(error))
         }
         CallOutcome::Failed(error) => {
+            // Those exact bytes are a v0.5.0 tombstone. Keep the words when they fit.
+            let error = if error == ERASED_ANSWER || error == kronik_proto::ERASED_CALL_MESSAGE {
+                let marked = format!("callee failed: {error}");
+                if marked.len() <= output_bytes {
+                    marked
+                } else {
+                    // Shorter than either sentence, so a fit stays Failed.
+                    "callee failed".into()
+                }
+            } else {
+                error
+            };
             record.error = error.clone();
             Ok(CallOutcome::Failed(error))
         }
@@ -3836,6 +3839,36 @@ mod secret_tests {
             assert!(matches!(
                 outcome_of_call(&decoded),
                 Ok(CallOutcome::Failed(m)) if m == message
+            ));
+        }
+        // A prefix that no longer fits must not become a redaction failure.
+        for sentence in [ERASED_ANSWER, kronik_proto::ERASED_CALL_MESSAGE] {
+            let mut record = pb::EffectRecord {
+                kind: "actor.call".into(),
+                callee_source: Some(source.clone()),
+                grounding: pb::Grounding::Live as i32,
+                ..Default::default()
+            };
+            let outcome = prepare_call_outcome(
+                &mut record,
+                CallOutcome::Failed(sentence.into()),
+                String::new(),
+                &matcher,
+                sentence.len(),
+                None,
+                None,
+            )
+            .unwrap();
+            let CallOutcome::Failed(message) = outcome else {
+                panic!("a fitting sentence stays failed, got {outcome:?}");
+            };
+            assert_eq!(message, "callee failed");
+            assert_eq!(record.error, message);
+            assert_eq!(record.status, pb::EffectStatus::Failed as i32);
+            assert!(!record.successful_call());
+            assert!(matches!(
+                outcome_of_call(&record),
+                Ok(CallOutcome::Failed(m)) if m == "callee failed"
             ));
         }
         // A v0.5.0 tombstone already has these bytes. This version does not
