@@ -274,7 +274,8 @@ version 1 of the Raft frame. A frame is cut by bytes under the `/raft` body
 limit (the log's 128 MiB record limit plus 1 MiB of framing), so one entry
 of that size replicates and a rejoining member's backlog is not refused as
 one frame. A message that alone exceeds the limit is sent by itself, so a
-refusal does not cost other groups their heartbeats. The other member paths
+size refusal of that message does not cost other groups their heartbeats.
+The other member paths
 stay at 64 MiB. They
 are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,
 `/blob/<name>`, `/snapshots/<s>` and `/snapshot` (§5), and those of the
