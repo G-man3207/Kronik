@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A crash after a segment roll no longer hides the applied head (#1256).**
+  The new segment's header is fsynced before its first record. Open treated
+  that empty segment as the whole log, so the node never published the
+  applied head and a native source capture failed until another record was
+  applied. Open now reports the previous segment's last record. An empty log
+  still has none.
+
 - **Closing an open turn no longer strips a record the gate admitted (#1242).**
   The log stores sealed values. The close billed that ciphertext and then the
   seal allowance again, so effect payloads and compensations that fit when the
