@@ -181,3 +181,4 @@
 - [ADR 0179: A follower copies its leader's snapshots](adr/0179-a-follower-copies-its-leaders-snapshots.md)
 - [ADR 0180: Connections and foreign calls in a cluster of several shards](adr/0180-connections-and-foreign-calls-in-a-cluster.md)
 - [ADR 0181: Privacy mode and erasure in a cluster of several shards](adr/0181-privacy-mode-and-erasure-in-a-cluster.md)
+- [ADR 0182: A follower's gateway hop speaks TLS when the gateway does](adr/0182-a-followers-gateway-hop-speaks-tls.md)

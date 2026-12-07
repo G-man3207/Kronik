@@ -26,7 +26,9 @@ and retention on every replica, and the member that was away past it) and
 [ADR 0180](../adr/0180-connections-and-foreign-calls-in-a-cluster.md)
 (connections and foreign calls of actors on every shard) and
 [ADR 0181](../adr/0181-privacy-mode-and-erasure-in-a-cluster.md) (privacy
-mode and erasure on every shard).
+mode and erasure on every shard) and
+[ADR 0182](../adr/0182-a-followers-gateway-hop-speaks-tls.md) (a follower's
+gateway hop speaks TLS when the gateway does).
 
 How this design upholds the invariants it touches:
 
@@ -145,8 +147,12 @@ after any failure, and it is tested by the 1,000 `kill -9` cycles.
 
 A follower runs no node. It replicates shard 0 and serves its gateway's
 address, which forwards each request to the leader's gateway and answers
-`NOT_LEADER` when no leader is known or the leader cannot be reached. The
-API socket and the API's listener are the leader's alone;
+`NOT_LEADER` when no leader is known or the leader cannot be reached. When
+the gateway speaks TLS, that forward dials with TLS and checks the leader's
+member certificate ([ADR 0182](../adr/0182-a-followers-gateway-hop-speaks-tls.md));
+a handshake failure is `UNAVAILABLE`, not `NOT_LEADER`. With TLS off, the
+forward is plaintext. The API socket and the API's listener are the leader's
+alone;
 `kronik cluster status` works on every member over the cluster port. A
 member under the nonroot service (M21) binds its listeners before it gives
 up its privileges: while it follows, it serves the gateway on that

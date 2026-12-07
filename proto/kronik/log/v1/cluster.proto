@@ -35,7 +35,9 @@ message ClusterMember {
   map<string, string> labels = 3;
   // The member left the cluster; its id is never reused.
   bool removed = 4;
-  // host:port of its gateway, for forwarded requests.
+  // host:port of its gateway, for forwarded requests. When the gateway
+  // speaks TLS, the follower dials this port with TLS and checks the member
+  // certificate (ADR 0182); the string stays host:port.
   string gateway = 5;
 }
 

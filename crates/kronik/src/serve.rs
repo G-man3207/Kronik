@@ -983,6 +983,10 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         .map(kronik_gateway::tls::start)
         .transpose()
         .map_err(|e| anyhow::anyhow!("gateway TLS: {e}"))?;
+    let tls = match (&cluster, tls) {
+        (Some(_), Some(cfg)) => Some(crate::cluster::with_hop_cert(&config, cfg)?),
+        (_, tls) => tls,
+    };
     let http_listen = config.http_listen();
     let tcp = match early.gateway {
         Some(listener) => tokio::net::TcpListener::from_std(listener),
