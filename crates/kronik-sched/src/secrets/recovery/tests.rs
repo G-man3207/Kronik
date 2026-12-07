@@ -1572,11 +1572,9 @@ async fn a_certification_takes_a_lost_version_from_its_copy_and_never_uses_it() 
         })
         .await
         .unwrap();
-    assert!(
-        values
-            .iter()
-            .any(|(name, value)| name == "token" && value.as_slice() == b"immutable-provider-value")
-    );
+    assert!(values
+        .iter()
+        .any(|(name, value)| name == "token" && value.as_slice() == b"immutable-provider-value"));
     let config = node.config_now();
     // No operational value: the read answers nothing or an error.
     assert!(matches!(
@@ -1667,11 +1665,9 @@ async fn a_restore_puts_back_the_scrub_only_copy_of_a_lost_external_version() {
         })
         .await
         .unwrap();
-    assert!(
-        values
-            .iter()
-            .any(|(name, value)| name == "token" && value.as_slice() == b"immutable-provider-value")
-    );
+    assert!(values
+        .iter()
+        .any(|(name, value)| name == "token" && value.as_slice() == b"immutable-provider-value"));
     // Scrub-only: neither a read of the name nor an effect gets the copy, by
     // the current version or by the restored one.
     let config = node.config_now();
@@ -2056,6 +2052,142 @@ fn an_open_turn_is_closed_after_three_starts_whose_rerun_is_unavailable() {
         assert_eq!(node.store().db().dead_letters(0, 10).unwrap().len(), 1);
         assert!(node.store().db().open_turns().unwrap().is_empty());
     });
+}
+/// #1235: a re-run left open stays the actor's next input. A mailbox
+/// message behind it has no turn record until the third start closes the
+/// open turn, and that close is ordered before the message.
+#[test]
+fn an_open_turn_left_unavailable_blocks_later_inputs() {
+    let data = tempfile::tempdir().unwrap();
+    let execution_id = "abababababababababababababababab";
+    {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let node = crate::start_local(env(), data.path(), config())
+                .await
+                .unwrap();
+            counter_with_grants(&node).await;
+            let begin = unavailable_rerun_begin(&node, execution_id);
+            let effect = unprojectable_call(&begin, 0);
+            persist(&node, &begin, std::slice::from_ref(&effect)).await;
+        });
+    }
+    let input = pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: pb::MessageSource::Actor as i32,
+            sender: Some(ActorRef::parse("counter/sender").unwrap().to_pb()),
+            msg: Some(text_message("increment", "")),
+            message_id: "behind".into(),
+            sent_logical_time_ms: 1,
+            ..Default::default()
+        })),
+    };
+    let causal = causal::child(
+        &causal::root("behind-root".into()),
+        &ActorRef::parse("counter/sender").unwrap(),
+        0,
+    );
+    let state = data.path().join("branches/main/state.db");
+    rusqlite::Connection::open(&state)
+        .unwrap()
+        .execute(
+            "INSERT INTO mailbox \
+             (message_id, to_kind, to_key, lsn, ordinal, input, causal) \
+             VALUES ('behind', 'counter', 'a', 1, 0, ?1, ?2)",
+            rusqlite::params![input.encode_to_vec(), causal.encode_to_vec()],
+        )
+        .unwrap();
+
+    let mut config = config();
+    config.test_rerun_unavailable_attempts = Some(0);
+    for start in 1..=super::RERUN_UNAVAILABLE_STARTS {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let node = crate::start_local(env(), data.path(), config.clone())
+                .await
+                .unwrap();
+            let open = || node.store().db().open_turns().unwrap();
+            let mailbox = || node.store().db().mailbox().unwrap();
+            if start < super::RERUN_UNAVAILABLE_STARTS {
+                node.env
+                    .timeout(Duration::from_secs(30), async {
+                        while node
+                            .store()
+                            .db()
+                            .rerun_unavailable_starts("main", execution_id)
+                            .unwrap()
+                            < start
+                        {
+                            node.env.clock.sleep(Duration::from_millis(2)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("start {start}: the failed re-run was not counted"));
+                // Long enough for the message to commit if the worker moved on.
+                node.env.clock.sleep(Duration::from_secs(1)).await;
+                assert_eq!(open().len(), 1, "start {start}: the open turn was closed");
+                assert_eq!(
+                    mailbox().len(),
+                    1,
+                    "start {start}: the later message was consumed"
+                );
+                assert!(
+                    node.store().db().actor("counter", "a").unwrap().is_none(),
+                    "start {start}: a later input committed"
+                );
+            } else {
+                node.env
+                    .timeout(Duration::from_secs(30), async {
+                        while !open().is_empty()
+                            || !mailbox().is_empty()
+                            || node
+                                .store()
+                                .db()
+                                .kv_get("counter", "a", "n")
+                                .unwrap()
+                                .is_none()
+                        {
+                            node.env.clock.sleep(Duration::from_millis(2)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "start {start}: open {:?} mailbox {:?} n {:?}",
+                            open(),
+                            mailbox(),
+                            node.store().db().kv_get("counter", "a", "n").unwrap()
+                        )
+                    });
+                assert_eq!(node.store().db().dead_letters(0, 10).unwrap().len(), 1);
+                let history = node.store().db().history("counter", "a", None, 10).unwrap();
+                assert!(history.len() >= 2, "{history:?}");
+                let newer = history[0].lsn;
+                let older = history[1].lsn;
+                assert!(older < newer);
+                let Record::TurnRecord(closed) = record(&node, older).await else {
+                    panic!("not a turn");
+                };
+                assert_eq!(closed.execution_id, execution_id);
+                assert_eq!(closed.outcome.as_ref().unwrap().error_code, "UNAVAILABLE");
+                let Record::TurnRecord(followed) = record(&node, newer).await else {
+                    panic!("not a turn");
+                };
+                let Some(pb::input::Kind::Message(m)) = followed.input.unwrap().kind else {
+                    panic!("the later input was not the mailbox message");
+                };
+                assert_eq!(m.message_id, "behind");
+                assert_eq!(
+                    node.store()
+                        .db()
+                        .kv_get("counter", "a", "n")
+                        .unwrap()
+                        .unwrap(),
+                    b"1"
+                );
+            }
+        });
+    }
 }
 
 /// A recorded successful call a re-run cannot hand to the guest: the reply's

@@ -249,8 +249,9 @@ between is subtracted from the reading, so concurrent writers stop at the
 reserve rather than one reading later. A turn whose own writes take the
 store below the reserve cannot finish by waiting: after five attempts in a
 row that began with room and met the reserve anyway, its caller gets
-`BLOB_STORE_FULL` and the worker moves on; nothing is recorded, so an open
-turn is re-run at the next start and a message stays in the mailbox.
+`BLOB_STORE_FULL` and the worker does not run that actor's later inputs;
+nothing is recorded, so an open turn is re-run at the next start and a
+message stays in the mailbox, ahead of them.
 
 ## 5. The WIT and the turn host
 

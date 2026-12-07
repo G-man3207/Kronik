@@ -301,6 +301,9 @@ struct Rerun {
 struct Slot {
     queue: VecDeque<Job>,
     running: bool,
+    /// A job ended without a terminal record. Later inputs stay queued
+    /// until this process stops (#1235).
+    held: bool,
 }
 
 /// A turn result several callers can wait for (ingress dedup).
@@ -1580,11 +1583,22 @@ impl Node {
             // A drained worker runs callee turns.
             self.gate.changed.notify_waiters();
         }
-        if !slot.running {
-            slot.running = true;
-            drop(actors);
-            self.env.spawn("actor", me.worker(actor));
+        // Held: the head job has not committed, so nothing behind it starts.
+        if slot.held || slot.running {
+            return;
         }
+        slot.running = true;
+        drop(actors);
+        self.env.spawn("actor", me.worker(actor));
+    }
+
+    /// Parks `actor` until this process stops (#1235). The durable row (an
+    /// open turn, or a mailbox message) is what the next start runs first.
+    fn hold_actor(&self, actor: &ActorRef) {
+        let mut actors = lock(&self.actors);
+        let slot = actors.entry(actor.clone()).or_default();
+        slot.held = true;
+        slot.running = false;
     }
 
     /// The size of an actor worker's future, which a turn spawns in a box
@@ -1645,6 +1659,20 @@ impl Node {
             let retry_begin = job.rerun.as_ref().map(|rerun| rerun.begin.clone());
             let retry_subject = job.subject.clone();
             let born = job.born;
+            // A mailbox row is deleted only when a turn record is applied.
+            // An open turn is the job's re-run, or a `TurnBegin` this attempt
+            // wrote (`blob_waits` after the blob retry). Either is still the
+            // actor's next input at the next start, so later inputs wait.
+            let queued_message = matches!(
+                &job.input.kind,
+                Some(pb::input::Kind::Message(m))
+                    if matches!(
+                        pb::MessageSource::try_from(m.source),
+                        Ok(pb::MessageSource::Actor | pb::MessageSource::Compensation)
+                    )
+            );
+            let was_rerun = job.rerun.is_some();
+            let mut left_open = false;
             // What an unchanged run needs, should the turn meet a full blob
             // store (ADR 0117 §9).
             let blob_retry = self.blobs.as_ref().map(|_| BlobRetry {
@@ -1754,7 +1782,7 @@ impl Node {
                 {
                     match Box::pin(self.close_exhausted_unavailable_rerun(begin, born)).await {
                         Ok(Some(closed)) => result = Ok(closed),
-                        Ok(None) => {}
+                        Ok(None) => left_open = true,
                         Err(error) => result = Err(error),
                     }
                 } else if result.is_ok()
@@ -1777,6 +1805,12 @@ impl Node {
                     Box::pin(self.retry_blob_store_full(&actor, result, again, job.parent_time))
                         .await;
             }
+            // The give-up leaves a `TurnBegin` here so this, not a second
+            // read of `open_turns`, says the turn is open (#1235).
+            let began = lock(&self.blob_waits).remove(&actor).is_some();
+            let hold = left_open
+                || (matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull)
+                    && (queued_message || was_rerun || began));
             if let Some(lsn) = resend {
                 lock(&self.resending).remove(&lsn);
             }
@@ -1786,10 +1820,16 @@ impl Node {
             if let Err(e) = &result {
                 tracing::warn!(actor = %actor, error = %e, "input not processed");
             }
+            if hold {
+                self.hold_actor(&actor);
+            }
             if let Some(reply) = job.reply {
                 let _ = reply.send(result);
             }
             self.gate.turn_ended();
+            if hold {
+                return;
+            }
         }
     }
 
@@ -1894,7 +1934,8 @@ impl Node {
                         "a turn needs more room in the blob store than there is above \
                          [blobs] disk_reserve: it is not run again until the node restarts"
                     );
-                    lock(&self.blob_waits).remove(actor);
+                    // Leave `blob_waits`: the worker holds the actor when
+                    // this attempt wrote a `TurnBegin` (#1235).
                     return Err(ApiError::new(
                         ErrorCode::BlobStoreFull,
                         "the turn needs more room in the blob store than there is above \
