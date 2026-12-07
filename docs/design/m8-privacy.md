@@ -239,7 +239,9 @@ without it.
      while a turn that began before its record was applied still runs.
    - A fork never creates a key version for an erased subject: what it
      writes of one (its log, its samples, the turns a rebase stages into
-     main's log) is the erasure's tombstone. Sealing a fork's record takes
+     main's log) is the erasure's tombstone. Privacy mode off does not
+     skip that: there is no key to seal with, and a value that predates
+     the erasure is still the tombstone. Sealing a fork's record takes
      the same fence, from before the tombstone check until the record is
      written (a rebase's until main applies it): an erasure that begins
      meanwhile waits, so the key version the seal creates is already

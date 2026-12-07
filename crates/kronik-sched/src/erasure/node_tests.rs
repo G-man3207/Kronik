@@ -148,6 +148,150 @@ async fn a_copied_value_of_a_come_back_subject_is_the_tombstone() {
     );
 }
 
+/// Issue #1238: privacy mode off still tombstones a fork copy of a value
+/// that predates its erasure, and a rebase does not append that plaintext
+/// into main. A value born after the erasure is left as it is. Before,
+/// `seal_fork_record_fenced` returned before the tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mode_off_rebase_does_not_append_erased_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = counter_node(dir.path()).await;
+    assert!(!node.sealer().is_on(), "the bug is the mode-off path");
+    let authority = node.local_operator_authority().unwrap();
+    let erased = node
+        .erase_subject("user:1", audit(), false, authority.clone())
+        .await
+        .unwrap();
+    assert_eq!(erased.key_version, 0);
+    let erased_lsn = erased.lsn.unwrap();
+    assert!(erased_lsn > 0);
+
+    let copied = |needle: &[u8]| pb::TurnRecord {
+        execution_id: "x".into(),
+        actor: Some(pb::ActorRef {
+            kind: "counter".into(),
+            key: "a".into(),
+        }),
+        causal_key: Some(pb::CausalKey {
+            root: "r1".into(),
+            path: vec![],
+        }),
+        input: Some(pb::Input {
+            kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                method: "POST".into(),
+                path: "/n".into(),
+                body: Some(pb::Body {
+                    value: Some(pb::body::Value::Inline(pb::Sealable::new_plain(
+                        None,
+                        Vec::new(),
+                    ))),
+                }),
+                ..Default::default()
+            })),
+        }),
+        writes: vec![pb::StateWrite {
+            key: "n".into(),
+            op: pb::StateOp::Set as i32,
+            value: Some(pb::Sealable::new_plain(
+                Some("user:1".into()),
+                needle.to_vec(),
+            )),
+        }],
+        outcome: Some(pb::Outcome {
+            kind: pb::OutcomeKind::Committed as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let tombstone = pb::sealable::Value::Sealed(kronik_privacy::sealer::erased_value(0));
+
+    let mut before = Record::TurnRecord(copied(b"NEEDLE"));
+    drop(
+        node.seal_fork_record(&mut before, Born::Lsn(erased_lsn - 1))
+            .await
+            .unwrap(),
+    );
+    let Record::TurnRecord(t) = &before else {
+        unreachable!()
+    };
+    assert_eq!(
+        t.writes[0].value.as_ref().unwrap().value,
+        Some(tombstone.clone())
+    );
+
+    let mut after = Record::TurnRecord(copied(b"NEEDLE-AFTER"));
+    drop(
+        node.seal_fork_record(&mut after, Born::Lsn(erased_lsn + 1))
+            .await
+            .unwrap(),
+    );
+    let Record::TurnRecord(t) = &after else {
+        unreachable!()
+    };
+    assert_eq!(
+        t.writes[0].value.as_ref().unwrap().value,
+        Some(pb::sealable::Value::Plain(b"NEEDLE-AFTER".to_vec()))
+    );
+
+    let base = node.applied_lsn();
+    node.rebase_prepare("r-off", base, authority.clone())
+        .await
+        .unwrap();
+    node.rebase_stage(
+        "r-off",
+        vec![(1, copied(b"NEEDLE"), Born::Lsn(erased_lsn - 1))],
+        base,
+        None,
+        authority,
+    )
+    .await
+    .unwrap();
+
+    let mut staged = None;
+    node.reader()
+        .read(base + 1, node.applied_lsn(), |c| {
+            if let Record::StateRebase(r) = &c.record
+                && let Some(pb::state_rebase::Part::Turn(t)) = &r.part
+            {
+                staged = t.record.clone();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let staged = staged.expect("the rebased turn was appended");
+    assert_eq!(
+        staged.writes[0].value.as_ref().unwrap().value,
+        Some(tombstone)
+    );
+    assert!(
+        !staged.encode_to_vec().windows(6).any(|w| w == b"NEEDLE"),
+        "the appended record still holds the plaintext"
+    );
+
+    let mut records = Vec::new();
+    node.reader()
+        .read(1, node.applied_lsn(), |c| {
+            records.push(c);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut shadow =
+        kronik_store::rebase::Shadow::at_base("r-off", base, None, &records, node.sealer().clone())
+            .unwrap();
+    shadow.feed(&records).unwrap();
+    let kv = shadow.store.db().kv_get("counter", "a", "n").unwrap();
+    assert_eq!(
+        kv.as_deref(),
+        Some(
+            kronik_privacy::sealer::erased_value(0)
+                .encode_to_vec()
+                .as_slice()
+        )
+    );
+}
+
 /// Issue #125: a fork's seal takes the erasure fence before its tombstone
 /// check and key-version creation. An erasure that begins while the seal is
 /// between them waits for the seal instead of deleting the keys first, so
