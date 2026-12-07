@@ -231,7 +231,9 @@ without it.
      its savepoint open, and run right after the turn's end rolls it back:
      run inside it, they were rolled back with it (and recorded by its
      session as the turn's own changes). The database's applied LSN stays
-     below the erasure's until then, so a stop in between replays it.
+     below the erasure's until then, so a stop in between replays it. A
+     snapshot is not published in that window, and a state hash is not
+     returned from it: the actor file still holds the rows (#1277).
    - A turn that ended its SQL before the erasure and is recorded after it
      may reference a row that went, or change one. Its record is tried in a
      savepoint that is rolled back, under the fence, and if it does not apply

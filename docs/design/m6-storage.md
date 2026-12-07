@@ -127,7 +127,9 @@ a pass the start would refuse. An installed snapshot carries its cut
 to every database it installs: a
 snapshot is a consistent cut, complete through its LSN for each of them
 (`install` stamps the copies; the snapshot's own files are untouched, its
-manifest hashes them). Compaction does the same before it deletes (§5).
+manifest hashes them). `install` refuses a snapshot whose actor file is
+still behind an erasure and still holds that subject: stamping it would
+skip the turns in between (#1277).
 No stored shape changes: the stamp is the row `stamp_applied` already
 writes for a rebase switch.
 

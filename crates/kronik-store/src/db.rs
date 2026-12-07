@@ -762,6 +762,16 @@ impl StateDb {
     /// or below `applied_lsn` are skipped. SQL changes are applied to the
     /// actor databases by the caller before this runs.
     pub fn apply(&mut self, batch: &[Committed]) -> Result<(), StoreError> {
+        self.apply_keeping(batch, &[])
+    }
+
+    /// [`Self::apply`], keeping `sql_subjects` for subjects whose actor
+    /// delete has not committed. A crash then still finds the actor (#1277).
+    pub(crate) fn apply_keeping(
+        &mut self,
+        batch: &[Committed],
+        keep_subjects: &[String],
+    ) -> Result<(), StoreError> {
         if self.bulk
             && let Some(rows) = CatchupRows::of(batch, self.catchup_applied()?)?
         {
@@ -931,7 +941,13 @@ impl StateDb {
                     // subject's state values and saved responses and dead
                     // letters go with its keys; its queued bodies become
                     // tombstones.
-                    erase_rows(&tx, &e.subject, e.key_version, Some(c.lsn))?;
+                    erase_rows(
+                        &tx,
+                        &e.subject,
+                        e.key_version,
+                        Some(c.lsn),
+                        !keep_subjects.iter().any(|s| s == &e.subject),
+                    )?;
                     // Its blobs are erased too; the node deletes their files
                     // (M26 §9.3).
                     blobs::erase_blobs(&tx, &e.subject, e.key_version, c.lsn)?;
@@ -1033,7 +1049,7 @@ impl StateDb {
         key_version: u32,
         lsn: Lsn,
     ) -> Result<(), StoreError> {
-        erase_rows(&self.conn, subject, key_version, Some(lsn))?;
+        erase_rows(&self.conn, subject, key_version, Some(lsn), true)?;
         blobs::erase_blobs(&self.conn, subject, key_version, lsn)?;
         Ok(())
     }
@@ -3131,6 +3147,7 @@ fn erase_rows(
     subject: &str,
     key_version: u32,
     lsn: Option<Lsn>,
+    clear_index: bool,
 ) -> Result<(), StoreError> {
     for sql in SUBJECT_DELETES {
         tx.prepare_cached(sql)?.execute([subject])?;
@@ -3205,7 +3222,9 @@ fn erase_rows(
             .execute(params![id, ordinal, effect.encode_to_vec()])?;
         }
     }
-    tx.prepare_cached(SQL_SUBJECT_CLEAR)?.execute([subject])?;
+    if clear_index {
+        tx.prepare_cached(SQL_SUBJECT_CLEAR)?.execute([subject])?;
+    }
     Ok(())
 }
 
@@ -3260,7 +3279,7 @@ fn add_subject_columns(conn: &Connection) -> Result<(), StoreError> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (s, v) in &erased {
-        erase_rows(&tx, s, *v, None)?;
+        erase_rows(&tx, s, *v, None, true)?;
     }
     tx.commit()?;
     Ok(())

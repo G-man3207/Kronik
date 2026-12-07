@@ -9,6 +9,7 @@ mod rewrite;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub(crate) use actor::connection_holds_subject;
 pub use actor::{
     FileOpener, MemOpener, Rows, SqlActor, SqlError, SqlResult, SqliteOpener, TableRows, TurnOpts,
     TurnSql, actor_file, canonical_hash_raw,
@@ -81,6 +82,8 @@ pub struct SqlPool {
     inner: Mutex<PoolInner>,
     /// Wakes a `get` waiting on another thread's open of the same actor.
     cv: Condvar,
+    /// Set by [`crate::Store::open`] before any actor is opened.
+    sql_cut: Mutex<Option<Arc<crate::SqlCut>>>,
 }
 
 #[derive(Default)]
@@ -129,6 +132,7 @@ impl SqlPool {
                 ..PoolInner::default()
             }),
             cv: Condvar::new(),
+            sql_cut: Mutex::new(None),
         }
     }
 
@@ -148,6 +152,26 @@ impl SqlPool {
         g.retain_max = Some(g.retain_max.map_or(max, |had| had.max(max)));
     }
 
+    pub(crate) fn set_sql_cut(&self, cut: Arc<crate::SqlCut>) {
+        *lock(&self.sql_cut) = Some(cut);
+    }
+
+    fn bind_cut(&self, actor: &Arc<Mutex<SqlActor>>) {
+        let Some(cut) = lock(&self.sql_cut).clone() else {
+            return;
+        };
+        lock(actor).bind_sql_cut(cut);
+    }
+
+    /// An erasure is waiting for an open turn on some actor in this pool.
+    pub(crate) fn erasure_deferred(&self) -> bool {
+        let open: Vec<Arc<Mutex<SqlActor>>> = {
+            let g = lock(&self.inner);
+            g.open.values().map(|(_, a)| Arc::clone(a)).collect()
+        };
+        open.iter().any(|a| lock(a).erasure_deferred())
+    }
+
     /// The database of `actor` ("kind/key"), opened (and created) on demand.
     pub fn get(&self, actor: &str) -> rusqlite::Result<Arc<Mutex<SqlActor>>> {
         let mut g = lock(&self.inner);
@@ -158,6 +182,8 @@ impl SqlPool {
                 *t = tick;
                 let a = a.clone();
                 self.finish(&mut g, actor, &a)?;
+                drop(g);
+                self.bind_cut(&a);
                 return Ok(a);
             }
             if g.opening.contains(actor) {
@@ -200,6 +226,8 @@ impl SqlPool {
         };
         self.cv.notify_all();
         self.finish(&mut g, actor, &a)?;
+        drop(g);
+        self.bind_cut(&a);
         Ok(a)
     }
 

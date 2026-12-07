@@ -167,6 +167,59 @@ impl Drop for ApplyLock<'_> {
     }
 }
 
+/// In-flight deferred SQL erasures. A state hash copies files without the
+/// apply lock or the actor mutex, and this delete cannot take the apply
+/// lock: a snapshot holds that lock and then the actor mutex, which this
+/// delete already holds. `generation` moves at the start and the end;
+/// `inflight` stays above zero for the whole delete, including when two
+/// actors finish one at the same time.
+pub(crate) struct SqlCut {
+    inflight: AtomicU64,
+    generation: AtomicU64,
+}
+
+pub(crate) struct SqlCutGuard(Arc<SqlCut>);
+
+impl SqlCut {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inflight: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    /// `None` while a deferred delete is committing, else the generation a
+    /// copy must still see when it finishes.
+    pub(crate) fn sample(&self) -> Option<u64> {
+        if self.inflight.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.inflight.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some(generation)
+    }
+
+    pub(crate) fn stable(&self, generation: u64) -> bool {
+        self.inflight.load(Ordering::Acquire) == 0
+            && self.generation.load(Ordering::Acquire) == generation
+    }
+
+    pub(crate) fn begin(self: &Arc<Self>) -> SqlCutGuard {
+        self.inflight.fetch_add(1, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+        SqlCutGuard(Arc::clone(self))
+    }
+}
+
+impl Drop for SqlCutGuard {
+    fn drop(&mut self) {
+        self.0.generation.fetch_add(1, Ordering::Release);
+        self.0.inflight.fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("state.db: {0}")]
@@ -252,6 +305,9 @@ pub struct Store {
     /// Odd while [`Self::apply_lock`] is held. A state hash copies files only
     /// while this stays even, so the copy does not take the lock.
     apply_epoch: AtomicU64,
+    /// Moves around a deferred SQL erasure ([`SqlCut`]). Separate from
+    /// [`Self::apply_epoch`]: that one is the apply lock.
+    sql_cut: Arc<SqlCut>,
     /// Reads sealed SQL changesets (docs/design/m8-privacy.md §4, §6);
     /// plain until the node sets its own.
     sealer: Mutex<Arc<kronik_privacy::sealer::Sealer>>,
@@ -274,6 +330,8 @@ impl Store {
         sql: sql::SqlPool,
         cow: Option<Arc<sql::CowShare>>,
     ) -> Result<Arc<Store>, StoreError> {
+        let sql_cut = SqlCut::new();
+        sql.set_sql_cut(Arc::clone(&sql_cut));
         let db = StateDb::open(state)?;
         let applied = AppliedLsn::default();
         applied.set(db.applied_lsn()?);
@@ -283,6 +341,7 @@ impl Store {
             applied,
             apply_lock: Mutex::new(()),
             apply_epoch: AtomicU64::new(0),
+            sql_cut,
             sealer: Mutex::new(Arc::new(kronik_privacy::sealer::Sealer::plain())),
             sql_rewrite: Mutex::new(None),
             cow,
@@ -394,16 +453,22 @@ impl Store {
                     continue;
                 }
                 let mut actors = Vec::new();
+                let mut keep_subjects = Vec::new();
                 for (i, c) in batch.iter().enumerate() {
                     match &c.record {
                         Record::TurnRecord(t) => self.apply_sql(c.lsn, t)?,
                         Record::Erasure(e) => {
-                            actors.extend(self.erase_sql(c.lsn, &e.subject, &batch[..i])?);
+                            let (names, deferred) =
+                                self.erase_sql(c.lsn, &e.subject, &batch[..i])?;
+                            actors.extend(names);
+                            if deferred {
+                                keep_subjects.push(e.subject.clone());
+                            }
                         }
                         _ => {}
                     }
                 }
-                self.db().apply(batch)?;
+                self.db().apply_keeping(batch, &keep_subjects)?;
                 let checkpoint_state = batch.iter().any(|c| matches!(c.record, Record::Erasure(_)));
                 self.applied.set(self.applied.get().max(last.lsn));
                 (actors, checkpoint_state)
@@ -807,8 +872,9 @@ impl Store {
         lsn: Lsn,
         subject: &str,
         earlier: &[Committed],
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<(Vec<String>, bool), StoreError> {
         let mut checkpoint = Vec::new();
+        let mut deferred = false;
         for name in self.actors_for_erasure(subject, earlier)? {
             let db = self.sql.get(&name)?;
             let mut db = lock(&db);
@@ -818,11 +884,15 @@ impl Store {
             let (_n, needs) = db
                 .erase_subject_at(subject, lsn)
                 .map_err(|e| erasure_store_error(&format!("erasure in {name} at lsn {lsn}"), e))?;
-            if needs {
+            // The index stays until this delete commits, so a crash replays
+            // the record onto the actor (#1277).
+            if db.erasure_deferred() {
+                deferred = true;
+            } else if needs {
                 checkpoint.push(name);
             }
         }
-        Ok(checkpoint)
+        Ok((checkpoint, deferred))
     }
 
     /// Actors an erasure of `subject` must open: the index, turns in

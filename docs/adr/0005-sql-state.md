@@ -672,3 +672,14 @@ insert an erased row into a table with no `_subject`. Both passes now turn
 `SQLITE_DBCONFIG_ENABLE_TRIGGER` off and back on, including when the
 statement fails. A rebuild of the erasure runs the same delete, so it does
 not copy the row either. Issue #1275.
+
+## Amendment (2026-12-07): a deferred erasure is not a published cut
+
+An erasure applied while an actor's savepoint is open waits for the turn
+to end (ADR 0123). Until then the actor file still holds the subject's
+rows and its applied LSN trails the erasure. Publishing that pair, or
+raising the file's marker to the snapshot LSN, makes replay skip the
+erasure and keep the rows. `snapshot_to` and `state_hash` retry until the
+deletes have run, or fail; `install` refuses a snapshot whose actor file
+is still behind the erasure and still holds the subject. A subject who writes
+again after the erasure is not that case. Issue #1277.
