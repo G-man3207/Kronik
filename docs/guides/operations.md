@@ -1270,6 +1270,16 @@ actor's shard. The API socket and `admin_listen` answer only on the leader
 of shard 0. A request that fails with `NOT_LEADER` during an election is
 safe to retry with the same `Idempotency-Key`.
 
+When `[tls]` is not `off`, that forward dials the leader's gateway with TLS
+and checks the leader's member certificate: the name `kronik-cluster`, signed
+by the cluster CA ([ADR 0182](../adr/0182-a-followers-gateway-hop-speaks-tls.md)).
+The address `cluster init` records is that TLS port, and it is not dialed as
+plaintext. A handshake that fails is `UNAVAILABLE`, not `NOT_LEADER`: the
+leader is still leading. When `[tls]` is `off` and the gateway listens on an
+address the other members can reach, the forward is plaintext HTTP and
+carries the request, including its body and headers, in the clear. Turn TLS
+on to protect it. The cluster port stays mutually authenticated TLS either way.
+
 `kronik send` to an actor of another shard waits through an election as
 well. If that shard's leader refuses before it queues the turn, the command
 returns that error: `NOT_LEADER` is retried until a leader of the actor's

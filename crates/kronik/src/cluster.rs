@@ -49,6 +49,9 @@ const MAX_FORWARD_BYTES: usize = 64 << 20;
 /// What a request forwarded to another shard's gateway may take beyond that
 /// gateway's timeout: the trip and the answer's way back.
 const FORWARD_SLACK: Duration = Duration::from_secs(5);
+/// How long the gateway hop's TLS handshake may take. The cluster port's
+/// connect uses the same bound.
+const HOP_TLS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How many times `leave` asks the member's daemon, one second apart: three
 /// minutes. A daemon that has not answered once fails on the first attempt.
 const LEAVE_ATTEMPTS: u32 = 180;
@@ -90,6 +93,7 @@ pub struct InitArgs {
     listen: String,
     /// Where the other members forward gateway requests to while this one
     /// leads, as host:port (default: the advertised host, the gateway's port).
+    /// When `[tls]` is on, that dial is TLS and checks this member's certificate.
     #[arg(long)]
     gateway: Option<String>,
     /// The cluster's number of shards, fixed for its life. Actors are
@@ -116,6 +120,8 @@ pub struct JoinArgs {
     advertise: String,
     #[arg(long, default_value = DEFAULT_LISTEN)]
     listen: String,
+    /// Where the other members forward gateway requests, as host:port. When
+    /// `[tls]` is on, that dial is TLS and checks this member's certificate.
     #[arg(long)]
     gateway: Option<String>,
     /// The token from `kronik cluster token`.
@@ -337,6 +343,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The address other members dial for this member's gateway: `gateway`, or
+/// the advertised host and the gateway's port. When `[tls]` is on, that port
+/// speaks TLS and the dial checks the member certificate; the address is not
+/// a plaintext forward target (#1229).
 fn gateway_of(config: &Config, advertise: &str, gateway: Option<String>) -> anyhow::Result<String> {
     if let Some(g) = gateway {
         return Ok(g);
@@ -348,6 +358,19 @@ fn gateway_of(config: &Config, advertise: &str, gateway: Option<String>) -> anyh
         )
     })?;
     Ok(format!("{host}:{}", config.http_listen().port()))
+}
+
+/// Whether the gateway speaks TLS, so the hop to it must too (#1229).
+fn gateway_speaks_tls(config: &Config) -> bool {
+    config.tls.mode != crate::config::TlsMode::Off
+}
+
+/// The client configuration of the gateway hop when the gateway speaks TLS.
+fn gateway_hop_tls(config: &Config) -> anyhow::Result<Option<Arc<rustls::ClientConfig>>> {
+    if !gateway_speaks_tls(config) {
+        return Ok(None);
+    }
+    Ok(Some(hop_client(&identity(&cluster_dir(config))?.ca)?))
 }
 
 fn random32() -> anyhow::Result<[u8; 32]> {
@@ -3650,7 +3673,8 @@ impl Cluster {
             .map(std::net::TcpListener::try_clone)
             .transpose()
             .context("sharing the gateway's listener with the follower")?;
-        let front = follow(self.member.clone(), config.http_listen(), early);
+        let hop = gateway_hop_tls(config)?;
+        let front = follow(self.member.clone(), config.http_listen(), early, hop);
         tokio::pin!(front);
         loop {
             let meta = self.member.meta();
@@ -4174,18 +4198,24 @@ fn under_replicated(s: &GroupStatus) -> Option<bool> {
     })
 }
 
-/// A follower's gateway: every request goes to the leader's gateway.
+/// A follower's gateway: every request goes to the leader's gateway. When
+/// the gateway speaks TLS, the dial checks the leader's member certificate.
 async fn follow(
     member: Arc<Member>,
     listen: SocketAddr,
     early: Option<std::net::TcpListener>,
+    tls: Option<Arc<rustls::ClientConfig>>,
 ) -> anyhow::Result<()> {
     let listener = match early {
         Some(listener) => tokio::net::TcpListener::from_std(listener),
         None => tokio::net::TcpListener::bind(listen).await,
     }
     .with_context(|| format!("binding the follower's gateway on {listen}"))?;
-    tracing::info!(%listen, "following: gateway requests go to the leader");
+    tracing::info!(
+        %listen,
+        tls = tls.is_some(),
+        "following: gateway requests go to the leader"
+    );
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(c) => c,
@@ -4195,10 +4225,12 @@ async fn follow(
             }
         };
         let member = member.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let service = service_fn(move |req| {
                 let member = member.clone();
-                async move { Ok::<_, Infallible>(forward(&member, req, peer).await) }
+                let tls = tls.clone();
+                async move { Ok::<_, Infallible>(forward(&member, req, peer, tls).await) }
             });
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
@@ -4269,10 +4301,14 @@ async fn not_leader_over(stream: std::os::unix::net::UnixStream) {
 }
 
 fn refused(code: kronik_core::error::ErrorCode, msg: &str) -> hyper::Response<Full<Bytes>> {
-    let error = kronik_core::error::ApiError::new(code, msg);
+    error_response(kronik_core::error::ApiError::new(code, msg))
+}
+
+fn error_response(error: kronik_core::error::ApiError) -> hyper::Response<Full<Bytes>> {
+    let status = error.code.http_status();
     let mut r = hyper::Response::new(Full::new(Bytes::from(error.to_json().to_string())));
-    *r.status_mut() = hyper::StatusCode::from_u16(code.http_status())
-        .unwrap_or(hyper::StatusCode::SERVICE_UNAVAILABLE);
+    *r.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::SERVICE_UNAVAILABLE);
     r.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/json"),
@@ -4284,10 +4320,25 @@ fn not_leader(msg: &str) -> hyper::Response<Full<Bytes>> {
     refused(kronik_core::error::ErrorCode::NotLeader, msg)
 }
 
+/// A TLS handshake failure is not a lost leadership (#1229).
+fn hop_tls_failed() -> hyper::Response<Full<Bytes>> {
+    error_response(
+        kronik_core::error::ApiError::new(
+            kronik_core::error::ErrorCode::Unavailable,
+            "the leader's gateway TLS handshake failed",
+        )
+        .with_hint(
+            "The leader is still leading. This hop checks the leader's member certificate \
+             (name kronik-cluster, signed by the cluster CA).",
+        ),
+    )
+}
+
 async fn forward(
     member: &Member,
     req: hyper::Request<hyper::body::Incoming>,
     peer: SocketAddr,
+    tls: Option<Arc<rustls::ClientConfig>>,
 ) -> hyper::Response<Full<Bytes>> {
     let Some(leader) = member
         .leader()
@@ -4323,7 +4374,7 @@ async fn forward(
     // request answers nothing this member would hear: the request ends
     // when this member stops hearing from it (#1077).
     match member
-        .while_leads(0, leader.node, relay(&leader.gateway, req))
+        .while_leads(0, leader.node, relay(&leader.gateway, req, tls.as_ref()))
         .await
     {
         Some(res) => res,
@@ -4343,8 +4394,91 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// The leader's member certificate, presented for [`transport::SERVER_NAME`]
+/// beside the public gateway certificate (#1229).
+struct HopCert {
+    inner: Arc<dyn rustls::server::ResolvesServerCert>,
+    cert: Arc<rustls::sign::CertifiedKey>,
+}
+
+impl std::fmt::Debug for HopCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HopCert")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl rustls::server::ResolvesServerCert for HopCert {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let acme = hello.alpn().is_some_and(|mut protocols| {
+            protocols.any(|p| p == kronik_gateway::tls::ACME_TLS_ALPN)
+        });
+        if !acme && hello.server_name() == Some(transport::SERVER_NAME) {
+            return Some(Arc::clone(&self.cert));
+        }
+        self.inner.resolve(hello)
+    }
+}
+
+fn install_hop_cert(tls: &mut rustls::ServerConfig, cert: Arc<rustls::sign::CertifiedKey>) {
+    let inner = Arc::clone(&tls.cert_resolver);
+    tls.cert_resolver = Arc::new(HopCert { inner, cert });
+}
+
+fn member_certified(id: &Identity) -> anyhow::Result<Arc<rustls::sign::CertifiedKey>> {
+    let (key, _) = kronik_gateway::tls::parse_pem(id.cert.as_bytes(), id.key.as_bytes())
+        .map_err(|e| anyhow!("member certificate: {e}"))?;
+    Ok(Arc::new(key))
+}
+
+/// The leader's gateway also presents this member's certificate, so a
+/// follower can check the hop. `tls` must not be shared yet.
+pub(crate) fn with_hop_cert(
+    config: &Config,
+    tls: Arc<rustls::ServerConfig>,
+) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    let cert = member_certified(&identity(&cluster_dir(config))?)?;
+    let Some(mut tls) = Arc::into_inner(tls) else {
+        bail!("gateway TLS configuration is shared before the member certificate is added");
+    };
+    install_hop_cert(&mut tls, cert);
+    Ok(Arc::new(tls))
+}
+
+/// Trusts the cluster CA and checks the name `kronik-cluster`. No client
+/// certificate: the gateway does not ask for one.
+fn hop_client(ca_pem: &str) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    use rustls::pki_types::pem::PemObject as _;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+        roots
+            .add(cert.map_err(|e| anyhow!("cluster CA: {e}"))?)
+            .map_err(|e| anyhow!("cluster CA: {e}"))?;
+    }
+    if roots.is_empty() {
+        bail!("cluster CA: no certificate");
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("gateway hop TLS: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// `req` to the leader's gateway at `gateway`, on a connection of its own.
-async fn relay(gateway: &str, req: hyper::Request<Full<Bytes>>) -> hyper::Response<Full<Bytes>> {
+/// `tls` is set when the gateway speaks TLS (#1229).
+async fn relay(
+    gateway: &str,
+    req: hyper::Request<Full<Bytes>>,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> hyper::Response<Full<Bytes>> {
     let stream = match tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::TcpStream::connect(gateway),
@@ -4354,6 +4488,30 @@ async fn relay(gateway: &str, req: hyper::Request<Full<Bytes>>) -> hyper::Respon
         Ok(Ok(s)) => s,
         _ => return not_leader("the leader's gateway is unreachable; retry shortly"),
     };
+    let Some(cfg) = tls else {
+        return http_on(stream, req).await;
+    };
+    let Ok(name) = rustls::pki_types::ServerName::try_from(transport::SERVER_NAME) else {
+        return hop_tls_failed();
+    };
+    let handshake = tokio_rustls::TlsConnector::from(Arc::clone(cfg)).connect(name, stream);
+    match tokio::time::timeout(HOP_TLS_TIMEOUT, handshake).await {
+        Ok(Ok(tls)) => http_on(tls, req).await,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "gateway hop TLS handshake failed");
+            hop_tls_failed()
+        }
+        Err(_) => {
+            tracing::warn!("gateway hop TLS handshake timed out");
+            hop_tls_failed()
+        }
+    }
+}
+
+async fn http_on<S>(stream: S, req: hyper::Request<Full<Bytes>>) -> hyper::Response<Full<Bytes>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let Ok((mut send, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     else {
         return not_leader("the leader's gateway refused the connection");
@@ -5118,5 +5276,209 @@ mod tests {
         assert_eq!(as_run_error(unanswered).code, ErrorCode::NotLeader);
         let lost = as_run_error(Unanswered::Lost("the answer was lost".into()));
         assert_eq!(lost.code, ErrorCode::Unavailable);
+    }
+
+    /// #1229: `init` records the TLS listen port, and the dial is not plaintext.
+    #[test]
+    fn a_tls_listen_port_is_not_a_plaintext_forward_address() {
+        let path = std::path::Path::new("kronik.toml");
+        let files = crate::config::Config::parse(
+            "[tls]\nmode = \"files\"\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"\n",
+            path,
+        )
+        .unwrap();
+        let acme = crate::config::Config::parse(
+            "[tls]\nmode = \"acme\"\ndomains = [\"api.example.com\"]\nacme_email = \"ops@example.com\"\n",
+            path,
+        )
+        .unwrap();
+        let off = crate::config::Config::parse("", path).unwrap();
+        assert_eq!(
+            gateway_of(&files, "192.0.2.1:7480", None).unwrap(),
+            "192.0.2.1:443"
+        );
+        assert_eq!(
+            gateway_of(&acme, "192.0.2.1:7480", None).unwrap(),
+            "192.0.2.1:443"
+        );
+        assert!(gateway_speaks_tls(&files));
+        assert!(gateway_speaks_tls(&acme));
+        assert_eq!(
+            gateway_of(&off, "192.0.2.1:7480", None).unwrap(),
+            "192.0.2.1:8080"
+        );
+        assert!(!gateway_speaks_tls(&off));
+    }
+
+    fn member_hop() -> (Arc<rustls::ClientConfig>, Arc<rustls::sign::CertifiedKey>) {
+        let (ca, ca_key) = new_ca("cluster").unwrap();
+        let (cert, key) = issue("cluster", &ca_key, 1).unwrap();
+        let id = Identity {
+            ca: ca.clone(),
+            cert,
+            key,
+        };
+        (hop_client(&ca).unwrap(), member_certified(&id).unwrap())
+    }
+
+    /// A gateway certificate that is not the member's, so a hop that skips
+    /// the check, or presents the public certificate, fails.
+    fn other_server() -> Arc<rustls::ServerConfig> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["public.example".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(server)
+    }
+
+    fn post(body: &'static [u8]) -> hyper::Request<Full<Bytes>> {
+        hyper::Request::builder()
+            .method("POST")
+            .uri("/echo")
+            .body(Full::new(Bytes::from_static(body)))
+            .unwrap()
+    }
+
+    async fn read_body(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "closed before the request");
+            buf.extend_from_slice(&tmp[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let len = buf[..end]
+                .split(|&b| b == b'\n')
+                .find_map(|line| {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    let colon = line.iter().position(|b| *b == b':')?;
+                    let (name, value) = line.split_at(colon);
+                    name.eq_ignore_ascii_case(b"content-length").then(|| {
+                        std::str::from_utf8(value.get(1..)?)
+                            .ok()?
+                            .trim()
+                            .parse()
+                            .ok()
+                    })?
+                })
+                .unwrap_or(0);
+            let at = end + 4;
+            if buf.len() >= at + len {
+                return buf[at..at + len].to_vec();
+            }
+        }
+    }
+
+    fn body_of(res: hyper::Response<Full<Bytes>>) -> Bytes {
+        res.into_body().into_inner().unwrap_or_default()
+    }
+
+    fn error_code(res: &hyper::Response<Full<Bytes>>) -> String {
+        let bytes = res.body().clone().into_inner().unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["error"]["code"].as_str().unwrap().to_owned()
+    }
+
+    /// #1229: a follower forwards the body to a gateway that speaks TLS, and
+    /// the leader's answer comes back.
+    #[tokio::test]
+    async fn a_follower_forwards_to_a_gateway_that_speaks_tls() {
+        let (client, member) = member_hop();
+        let mut server = Arc::into_inner(other_server()).unwrap();
+        install_hop_cert(&mut server, member);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(stream)
+                .await
+                .unwrap();
+            let body = read_body(&mut tls).await;
+            let _ = tx.send(body);
+            use tokio::io::AsyncWriteExt as _;
+            tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let res = relay(&addr.to_string(), post(b"ping"), Some(&client)).await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(body_of(res), "ok");
+        assert_eq!(rx.await.unwrap(), b"ping");
+        served.await.unwrap();
+    }
+
+    /// #1229: a handshake that fails, against plaintext or another certificate,
+    /// is not `NOT_LEADER`.
+    #[tokio::test]
+    async fn a_tls_handshake_failure_is_not_not_leader() {
+        let (client, _) = member_hop();
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = plain.accept().await.unwrap();
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = [0u8; 8];
+            let _ = stream.read(&mut buf).await;
+        });
+        let res = relay(&plain_addr.to_string(), post(b"ping"), Some(&client)).await;
+        assert_eq!(error_code(&res), "UNAVAILABLE");
+
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other.local_addr().unwrap();
+        let tls = other_server();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = other.accept().await else {
+                return;
+            };
+            let _ = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await;
+        });
+        let res = relay(&other_addr.to_string(), post(b"ping"), Some(&client)).await;
+        assert_eq!(error_code(&res), "UNAVAILABLE");
+        let bytes = body_of(res);
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["code"], "UNAVAILABLE");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("TLS"),
+            "{bytes:?}"
+        );
+    }
+
+    /// With TLS off, the hop stays plaintext and still carries the body.
+    #[tokio::test]
+    async fn a_plaintext_gateway_hop_still_forwards_the_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let body = read_body(&mut stream).await;
+            let _ = tx.send(body);
+            use tokio::io::AsyncWriteExt as _;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\npong")
+                .await
+                .unwrap();
+        });
+        let res = relay(&addr.to_string(), post(b"ping"), None).await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(body_of(res), "pong");
+        assert_eq!(rx.await.unwrap(), b"ping");
     }
 }
