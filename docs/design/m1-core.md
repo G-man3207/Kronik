@@ -56,10 +56,12 @@ enforcement in CI.
   CRC or LSN-continuity check is a torn tail and is truncated (and fsynced).
   The start passes the state database's applied LSN to the log: an invalid
   entry at or below it was fsynced and acknowledged before it was applied,
-  so it is `STORAGE_CORRUPT`, with nothing truncated. A failure in a closed
-  segment, or an entry that passes its CRC but does not decode or validate,
-  is `STORAGE_CORRUPT`. Its length alone never makes an entry torn: a
-  complete entry whose CRC holds is read, whatever its length (below).
+  so it is `STORAGE_CORRUPT`, with nothing truncated. A CRC-valid kind 255
+  does not change that: bytes after it at or below the applied LSN are not
+  truncated. A failure in a closed segment, or an entry that passes its CRC
+  but does not decode or validate, is `STORAGE_CORRUPT`. Its length alone
+  never makes an entry torn: a complete entry whose CRC holds is read,
+  whatever its length (below).
 
 ### Record size
 

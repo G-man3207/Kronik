@@ -1053,6 +1053,90 @@ async fn a_torn_footer_is_truncated() {
     assert_eq!(h.read_all().await.unwrap().len(), 2);
 }
 
+/// A CRC-valid kind 255 in front of an acknowledged record is not a closing
+/// footer: recovery must not fsync that suffix away (#1251). The same suffix
+/// past the applied LSN is still a torn tail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kind_255_before_an_acknowledged_record_is_not_truncated() {
+    let mut h = harness();
+    let (log, _, _rx) = h.open().await.unwrap();
+    for record in samples().into_iter().take(6) {
+        log.append(record).await.unwrap();
+    }
+    drop(log);
+    let seg = h.segment_files().pop().unwrap();
+    let original = std::fs::read(&seg).unwrap();
+    let header = parse_header(&original).unwrap();
+    let mut off = header.len;
+    let mut cut = None;
+    while let Some(e) = parse_entry(&original, off) {
+        if e.lsn == 6 {
+            cut = Some(off);
+            break;
+        }
+        off = e.end;
+    }
+    let cut = cut.expect("record 6");
+    let mut image = original[..cut].to_vec();
+    encode_raw_entry(0, FOOTER_KIND, b"not-a-footer", &mut image);
+    image.extend_from_slice(&original[cut..]);
+    let n = image.len();
+    image[n - 1] ^= 0xff;
+    std::fs::write(&seg, &image).unwrap();
+
+    h.cfg.acknowledged_through = 6;
+    let err = h
+        .open()
+        .await
+        .err()
+        .expect("acknowledged suffix after kind 255");
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    let text = err.to_string();
+    assert!(
+        text.contains("lsn 6") && text.contains("nothing was truncated"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&seg).unwrap(), image, "the file changed");
+    assert_eq!(h.segment_files().len(), 1, "a new segment was created");
+
+    // Nothing applied: the damaged record is a torn tail, and the kind 255
+    // stays as the close of the segment.
+    h.cfg.acknowledged_through = 0;
+    let (_log, opened, _rx) = h.open().await.unwrap();
+    assert_eq!(opened.next_lsn, 6);
+    assert_eq!(opened.truncated_bytes, (original.len() - cut) as u64);
+    assert_eq!(
+        std::fs::read(&seg).unwrap(),
+        image[..image.len() - (original.len() - cut)]
+    );
+    assert!(h.cfg.dir.join(segment_name(6)).is_file());
+}
+
+/// Junk after a real footer, past the applied LSN, is still truncated. The
+/// applied record itself is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn junk_after_a_footer_past_the_applied_lsn_is_truncated() {
+    let mut h = harness();
+    let (log, _, _rx) = h.open().await.unwrap();
+    log.append(begin("a")).await.unwrap();
+    drop(log);
+    let seg = h.segment_files().pop().unwrap();
+    let full = std::fs::read(&seg).unwrap();
+    let payload = footer_payload(&turn_offsets(&full)).unwrap();
+    let mut closed = full.clone();
+    encode_raw_entry(0, FOOTER_KIND, &payload, &mut closed);
+    let mut image = closed.clone();
+    image.extend_from_slice(&[1, 2, 3, 4]);
+    std::fs::write(&seg, &image).unwrap();
+
+    h.cfg.acknowledged_through = 1;
+    let (_log, opened, _rx) = h.open().await.unwrap();
+    assert_eq!(opened.next_lsn, 2);
+    assert_eq!(opened.truncated_bytes, 4);
+    assert_eq!(std::fs::read(&seg).unwrap(), closed);
+    assert!(h.cfg.dir.join(segment_name(2)).is_file());
+}
+
 /// A segment of two records, closed by its writer's drop, and its bytes.
 async fn closed_segment(h: &Harness) -> (PathBuf, Vec<u8>) {
     let (log, _, _rx) = h.open().await.unwrap();
