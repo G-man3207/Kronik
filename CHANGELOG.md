@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A superseded secret version is no longer served as the one in force (#1298).**
+  On a cluster of more than one shard, a reserved built-in version that a
+  start finishes behind a newer one is `ACTIVE` with epoch 0: it was never
+  in force. Shard 0's leader treated that 0 as an epoch, so a shard still at
+  the older epoch was told the secret was gone, or was handed that version.
+  The answer is the newest version whose epoch is a real epoch at or below
+  the asker's. A version from before the cluster had several shards, which
+  is also epoch 0, is still served.
+
 - **An empty keystore copy is no longer reported as no such key (#1301).**
   A shared sealer whose copy was not installed yet answered every blob
   key lookup as missing. A plaintext blob of an erased subject was then

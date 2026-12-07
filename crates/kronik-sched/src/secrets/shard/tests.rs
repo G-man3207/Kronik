@@ -364,6 +364,85 @@ async fn an_older_version_finished_at_start_is_no_epoch() {
     assert_eq!(s.both("token", None).await, some("third-value"));
 }
 
+/// A reserved version finished behind a newer one is epoch 0 and not in
+/// force. A shard still at the older epoch, whose copy has no bytes, asks
+/// the leader and must get that older version: not the epoch-0 value, and
+/// not an empty answer for an epoch-0 deletion (#1298).
+#[tokio::test]
+async fn a_shard_at_the_older_epoch_is_not_given_a_superseded_version() {
+    for deleted in [false, true] {
+        let s = Shards::start().await;
+        s.link.shards.store(2, Ordering::Relaxed);
+        assert_eq!(s.set("token", "first-value").await, 1);
+        assert_eq!(s.zero.epoch(), 1);
+        s.copy().await;
+        assert_eq!(s.one.epoch(), 1);
+
+        let audit = system_audit(&s.zero.env, "test");
+        let mut row = if deleted {
+            s.zero.secret_record(
+                &Scope::file("token", 0),
+                2,
+                "1".into(),
+                Vec::new(),
+                true,
+                audit,
+            )
+        } else {
+            let hash = s
+                .zero
+                .secrets()
+                .unwrap()
+                .version_hash("token", 2, b"stale-value")
+                .unwrap();
+            s.zero
+                .secret_record(&Scope::file("token", 0), 2, "2".into(), hash, false, audit)
+        };
+        s.zero
+            .commit(Record::SecretVersion(row.clone()))
+            .await
+            .unwrap();
+        // The newer version is in force on shard 0. Shard 1 is still at
+        // version 1, and must not be handed version 2.
+        assert_eq!(s.set("token", "second-value").await, 3);
+        assert_eq!(s.one.epoch(), 1);
+        if deleted {
+            // What a start publishes when the reserved deletion is behind a
+            // newer version: ACTIVE, no epoch. The file still holds version
+            // 1, which that epoch names.
+            row.phase = pb::secret_version::Phase::Active as i32;
+            s.zero.commit(Record::SecretVersion(row)).await.unwrap();
+        } else {
+            s.zero
+                .secrets()
+                .unwrap()
+                .set_at("token", 2, b"stale-value", [9; 24], 1, "test", "test")
+                .unwrap();
+            let authority = s.zero.local_operator_authority().unwrap();
+            s.zero
+                .initialize_secret_versions(false, authority)
+                .await
+                .unwrap();
+        }
+        let rows = s.zero.secret_rows(Some("token")).await.unwrap();
+        let finished = rows.iter().find(|row| row.version == 2).unwrap();
+        assert!(active(finished) && finished.epoch == 0, "{deleted}");
+        assert_eq!(finished.deleted, deleted);
+        assert!(rows.iter().any(|row| row.version == 3 && row.epoch > 1));
+
+        let asked = s.link.asked.load(Ordering::Relaxed);
+        assert_eq!(
+            s.both("token", None).await,
+            some("first-value"),
+            "{deleted}"
+        );
+        assert!(
+            s.link.asked.load(Ordering::Relaxed) > asked,
+            "{deleted}: the leader was not asked"
+        );
+    }
+}
+
 /// A record that is sealed but not yet in the log is before a `PrivacyMode`
 /// or an `Erasure` that this shard copies (ADR 0181, point 4).
 #[tokio::test]
