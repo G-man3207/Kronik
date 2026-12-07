@@ -173,6 +173,144 @@ fn storage_affecting_statements_are_denied() {
     }
 }
 
+/// #1276: `_KRONIK_…` is reserved like `_kronik_…`, and a table already stored
+/// under that spelling is still scrubbed, erased and included in the hash.
+#[test]
+fn a_case_variant_kronik_table_is_reserved_and_still_scrubbed() {
+    let mut a = actor("case-deny");
+    let before = a.canonical_hash().unwrap();
+    a.set_host();
+    a.conn
+        .execute("UPDATE _kronik_meta SET v = 42 WHERE k = 'applied_lsn'", [])
+        .unwrap();
+    assert_eq!(
+        a.canonical_hash().unwrap(),
+        before,
+        "_kronik_meta must stay out of the hash"
+    );
+    commit_ok(
+        &mut a,
+        &opts(1, 1, true),
+        &["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"],
+        1,
+    );
+    for q in [
+        "CREATE TABLE \"_KRONIK_notes\" (body TEXT)",
+        "CREATE TABLE _KRONIK_notes (body TEXT)",
+        "CREATE TABLE _kronik_meta (x)",
+    ] {
+        a.begin_turn(&opts(2, 2, true)).unwrap();
+        let err = a.query(q, &[]).unwrap_err();
+        a.end_turn(false).unwrap();
+        assert!(
+            matches!(&err, SqlError::Denied(m) if m.contains("_kronik")),
+            "{q} -> {err:?}"
+        );
+    }
+    commit_ok(
+        &mut a,
+        &opts(3, 3, true),
+        &["ALTER TABLE notes RENAME TO pages"],
+        2,
+    );
+    for q in [
+        "ALTER TABLE pages RENAME TO \"_KRONIK_notes\"",
+        "ALTER TABLE pages RENAME TO _KRONIK_pages",
+        "ALTER TABLE pages RENAME TO \"_kronik_hidden\"",
+    ] {
+        let (_, res) = commit(&mut a, &opts(4, 4, true), &[q], 3);
+        assert!(
+            matches!(&res[0], Err(SqlError::Denied(m)) if m.contains("_kronik")),
+            "{q} -> {res:?}"
+        );
+    }
+    a.set_host();
+    let still_pages: i64 = a
+        .conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'pages'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_pages, 1, "a denied rename must not stick");
+    a.conn
+        .execute_batch(
+            "CREATE TABLE \"_KRONIK_notes\" (id INTEGER PRIMARY KEY, body TEXT, _subject TEXT)",
+        )
+        .unwrap();
+    a.begin_turn(&opts(5, 5, false)).unwrap();
+    let read = a.query("SELECT body FROM \"_KRONIK_notes\"", &[]);
+    a.end_turn(false).unwrap();
+    assert!(matches!(read, Err(SqlError::Denied(_))), "{read:?}");
+    a.begin_turn(&opts(6, 6, false)).unwrap();
+    let write = a.query(
+        "INSERT INTO \"_KRONIK_notes\" (body) VALUES ('secret-value')",
+        &[],
+    );
+    a.end_turn(false).unwrap();
+    assert!(matches!(write, Err(SqlError::Denied(_))), "{write:?}");
+    a.begin_turn(&opts(7, 7, true)).unwrap();
+    let rename = a.query("ALTER TABLE \"_KRONIK_notes\" RENAME TO notes", &[]);
+    a.end_turn(false).unwrap();
+    assert!(matches!(rename, Err(SqlError::Denied(_))), "{rename:?}");
+
+    let secret = "sk-live-0123456789";
+    let schema = "CREATE TABLE \"_KRONIK_notes\" (\
+         id INTEGER PRIMARY KEY, body TEXT NOT NULL, \
+         _subject TEXT DEFAULT (kronik_subject()))";
+    let mut src = actor("case-src");
+    src.set_host();
+    src.conn.execute_batch(schema).unwrap();
+    src.begin_turn(&opts(2, 2, false)).unwrap();
+    src.conn
+        .execute(
+            "INSERT INTO \"_KRONIK_notes\" (body, _subject) VALUES (?1, 'user:1')",
+            [secret],
+        )
+        .unwrap();
+    src.scrub(&[("api", secret.as_bytes())]).unwrap();
+    let captured = src.end_turn(true).unwrap();
+    assert_eq!(captured.changesets.len(), 1, "{captured:?}");
+    assert_eq!(captured.changesets[0].0.as_deref(), Some("user:1"));
+    assert!(
+        !holds(&captured.changesets[0].1, secret.as_bytes()),
+        "the changeset kept the secret"
+    );
+    let turn = TurnSql {
+        ddl: vec![schema.to_string()],
+        changesets: captured.changesets,
+        ..TurnSql::default()
+    };
+    let mut live = actor("case-live");
+    live.apply(&turn, 2, &BTreeSet::new()).unwrap();
+    assert_ne!(
+        live.canonical_hash().unwrap(),
+        actor("case-empty").canonical_hash().unwrap(),
+        "the case-variant table is missing from the hash"
+    );
+    live.set_host();
+    let body: String = live
+        .conn
+        .query_row("SELECT body FROM \"_KRONIK_notes\"", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(body, "[secret:api]");
+    assert_eq!(live.erase_subject("user:1", 3).unwrap(), 1);
+    let left: i64 = live
+        .conn
+        .query_row("SELECT count(*) FROM \"_KRONIK_notes\"", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0, "erasure left the case-variant row");
+
+    let mut rebuilt = actor("case-rebuilt");
+    rebuilt.apply(&turn, 2, &BTreeSet::new()).unwrap();
+    assert_eq!(rebuilt.erase_subject("user:1", 3).unwrap(), 1);
+    assert_eq!(
+        live.canonical_hash().unwrap(),
+        rebuilt.canonical_hash().unwrap()
+    );
+}
+
 #[test]
 fn physical_diagnostics_are_denied_in_guest_private_prepare_and_schema_replay() {
     let raw = rusqlite::Connection::open_in_memory().unwrap();

@@ -210,12 +210,14 @@ placeholders in order.
   `DETACH`, `VACUUM`, `ANALYZE`, a standalone `REINDEX`, transaction control
   (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), TEMP tables,
   views, triggers and indexes, virtual tables, `CREATE TABLE ... AS`,
-  `changes()` and `total_changes()`, the `dbstat` table, tables named
-  `_kronik*`, and every pragma except a read-only allowlist (`table_info`,
+  `changes()` and `total_changes()`, the `dbstat` table, tables whose names
+  start with `_kronik` in any ASCII case, and every pragma except a read-only allowlist (`table_info`,
   `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`,
   `foreign_key_list`, `foreign_key_check`, `collation_list`,
   `function_list`, `pragma_list` and `compile_options`, plus reading
   `user_version`, `schema_version`, `application_id` and `encoding`).
+  A table already stored under another spelling of that prefix is still
+  scrubbed, erased and included in the state hash.
 - **Deterministic.** `'now'` in every date and time function and
   `CURRENT_TIMESTAMP` give the turn's logical time; `localtime` is UTC;
   `random()` and `randomblob()` draw from the turn's seed;

@@ -67,6 +67,32 @@ fn is_subject_column(name: &str) -> bool {
     name.eq_ignore_ascii_case("_subject")
 }
 
+/// ADR 0005 §5 reserves this prefix in any ASCII case.
+fn is_kronik_reserved(name: &str) -> bool {
+    name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"_kronik")
+}
+
+/// Guest objects. `GLOB` is case-sensitive, so `_kronik_meta` stays internal
+/// and a table already stored as `_KRONIK_…` is still scrubbed and erased.
+fn not_internal(col: &str) -> String {
+    format!("{col} NOT GLOB '_kronik*' AND {col} NOT LIKE 'sqlite\\_%' ESCAPE '\\'")
+}
+
+fn reserved_table_names(conn: &Connection) -> Result<BTreeSet<String>, String> {
+    let mut st = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        .map_err(|e| e.to_string())?;
+    let names = st
+        .query_map([], |r| r.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(names
+        .into_iter()
+        .filter(|n| is_kronik_reserved(n))
+        .collect())
+}
+
 /// What a turn contributes to its turn record.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnSql {
@@ -319,7 +345,7 @@ fn authorize(s: &mut Shared, ctx: &AuthContext<'_>) -> Authorization {
     if s.host {
         return Authorization::Allow;
     }
-    let internal = |t: &str| t.starts_with("_kronik");
+    let internal = is_kronik_reserved;
     match &ctx.action {
         AuthAction::Pragma {
             pragma_name,
@@ -418,9 +444,16 @@ fn authorize(s: &mut Shared, ctx: &AuthContext<'_>) -> Authorization {
         | AuthAction::DropIndex { .. }
         | AuthAction::DropTable { .. }
         | AuthAction::DropTrigger { .. }
-        | AuthAction::DropView { .. }
-        | AuthAction::AlterTable { .. } => {
+        | AuthAction::DropView { .. } => {
             s.stmt.ddl = true;
+            Authorization::Allow
+        }
+        // SQLite reports the table being altered, not the name it is given.
+        AuthAction::AlterTable { table_name, .. } => {
+            s.stmt.ddl = true;
+            if is_kronik_reserved(table_name) {
+                return deny(s, "names starting with _kronik are reserved".into());
+            }
             Authorization::Allow
         }
         AuthAction::Unknown { code, .. } => deny(s, format!("unknown authorizer action {code}")),
@@ -832,6 +865,14 @@ impl SqlActor {
             }
         }
         lock(&self.shared).host = true;
+        let reserved_before = if kind.ddl {
+            match reserved_table_names(&self.conn) {
+                Ok(names) => names,
+                Err(e) => return Err(SqlError::Syntax(e)),
+            }
+        } else {
+            BTreeSet::new()
+        };
         if let Err(e) = self.host_batch("SAVEPOINT kronik_stmt") {
             return Err(SqlError::Syntax(e.to_string()));
         }
@@ -860,13 +901,27 @@ impl SqlActor {
         let changed = self.conn.changes();
         let rowid_max = std::mem::take(&mut lock(&self.shared).rowid_max);
         lock(&self.shared).host = true;
-        let outcome = match result {
+        let mut outcome = match result {
             Err(e) => Err(sql_err(e, &self.shared)),
             Ok(()) if rowid_max => Err(SqlError::Denied(
                 "rowid 9223372036854775807 may not be stored".into(),
             )),
             Ok(()) => Ok(()),
         };
+        if outcome.is_ok() && kind.ddl {
+            outcome = match reserved_table_names(&self.conn) {
+                Ok(after) => match after
+                    .into_iter()
+                    .find(|name| !reserved_before.contains(name))
+                {
+                    Some(name) => Err(SqlError::Denied(format!(
+                        "names starting with _kronik are reserved ({name})"
+                    ))),
+                    None => Ok(()),
+                },
+                Err(e) => Err(SqlError::Syntax(e)),
+            };
+        }
         if self.conn.is_autocommit() {
             // No savepoints left to release or roll back.
             self.poisoned = true;
@@ -1686,9 +1741,10 @@ impl SqlActor {
     /// subject could write before ADR 0005 §6 option B refused it.
     pub fn has_table_without_subject(&self) -> Result<bool, String> {
         lock(&self.shared).host = true;
+        let guest = not_internal("m.name");
         let sql = format!(
             "SELECT count(*) > 0 FROM sqlite_schema m WHERE m.type = 'table' \
-             AND m.name NOT LIKE '\\_kronik%' ESCAPE '\\' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+             AND {guest} \
              AND NOT EXISTS (SELECT 1 FROM pragma_table_info(m.name) c WHERE {SUBJECT_COL_EQ})"
         );
         self.conn
@@ -2135,10 +2191,11 @@ fn canonical_hash(conn: &Connection, shared: &Mutex<Shared>) -> rusqlite::Result
 
 pub fn canonical_hash_raw(conn: &Connection) -> rusqlite::Result<String> {
     let mut h = blake3::Hasher::new();
-    let mut st = conn.prepare(
+    let guest = not_internal("name");
+    let mut st = conn.prepare(&format!(
         "SELECT type, name, tbl_name, sql FROM sqlite_schema \
-         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_kronik%' ESCAPE '\\' ORDER BY type, name",
-    )?;
+         WHERE {guest} ORDER BY type, name",
+    ))?;
     let schema: Vec<(String, String, String, Option<String>)> = st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -2247,10 +2304,11 @@ fn subject_index_name(table: &str) -> String {
 }
 
 fn tables_with_subject_column(conn: &Connection) -> Result<Vec<String>, String> {
+    let guest = not_internal("m.name");
     let sql = format!(
         "SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) c \
          WHERE m.type = 'table' AND {SUBJECT_COL_EQ} \
-         AND m.name NOT LIKE '\\_kronik%' ESCAPE '\\' ORDER BY m.name"
+         AND {guest} ORDER BY m.name"
     );
     let mut st = conn.prepare(&sql).map_err(|e| e.to_string())?;
     st.query_map([], |r| r.get(0))
@@ -2377,11 +2435,10 @@ fn parent_key_columns(conn: &Connection, parent: &str) -> Result<Vec<String>, St
 }
 
 fn user_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut st = conn.prepare(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' \
-         AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-         AND name NOT LIKE '\\_kronik%' ESCAPE '\\' ORDER BY name",
-    )?;
+    let guest = not_internal("name");
+    let mut st = conn.prepare(&format!(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND {guest} ORDER BY name",
+    ))?;
     st.query_map([], |r| r.get(0))?.collect()
 }
 
