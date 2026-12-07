@@ -437,3 +437,186 @@ async fn a_damaged_closed_segment_is_not_a_short_envelope_read() {
         Err(LogError::Corrupt(_))
     ));
 }
+
+fn empty_footer() -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(crate::FOOTER_MAGIC);
+    payload.extend_from_slice(&crate::FOOTER_VERSION.to_le_bytes());
+    let mut out = Vec::new();
+    crate::encode_raw_entry(0, crate::FOOTER_KIND, &payload, &mut out);
+    out
+}
+
+fn flip_payload(image: &mut [u8], lsn: u64) {
+    let header = crate::parse_header(image).expect("header");
+    let mut off = header.len;
+    while let Some(e) = crate::parse_entry(image, off) {
+        if e.kind != crate::FOOTER_KIND && e.lsn == lsn {
+            image[off + crate::ENVELOPE_LEN] ^= 1;
+            return;
+        }
+        off = e.end;
+    }
+    panic!("no entry at lsn {lsn}");
+}
+
+fn insert_before(image: &[u8], lsn: u64, entry: &[u8]) -> Vec<u8> {
+    let header = crate::parse_header(image).expect("header");
+    let mut off = header.len;
+    while let Some(e) = crate::parse_entry(image, off) {
+        if e.kind != crate::FOOTER_KIND && e.lsn == lsn {
+            let mut out = image[..off].to_vec();
+            out.extend_from_slice(entry);
+            out.extend_from_slice(&image[off..]);
+            return out;
+        }
+        off = e.end;
+    }
+    panic!("no entry at lsn {lsn}");
+}
+
+/// LSNs of a segment with no footer and no bytes after the last entry.
+fn kept_lsns(image: &[u8]) -> Vec<u64> {
+    let header = crate::parse_header(image).expect("header");
+    let mut off = header.len;
+    let mut lsns = Vec::new();
+    while let Some(e) = crate::parse_entry(image, off) {
+        assert_ne!(e.kind, crate::FOOTER_KIND, "footer at offset {off}");
+        lsns.push(e.lsn);
+        off = e.end;
+    }
+    assert_eq!(off, image.len(), "bytes after the last entry");
+    lsns
+}
+
+fn ends_with_footer(image: &[u8]) -> bool {
+    let header = crate::parse_header(image).expect("header");
+    let mut off = header.len;
+    let mut kind = 0;
+    while let Some(e) = crate::parse_entry(image, off) {
+        kind = e.kind;
+        off = e.end;
+    }
+    kind == crate::FOOTER_KIND && off == image.len()
+}
+
+/// Records 1 through 10 and a closing footer. `next_lsn` stays 11: a footer
+/// consumes no LSN.
+async fn ten_with_footer(dir: &std::path::Path) -> (Replica, std::path::PathBuf) {
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir, 64 << 20);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    for n in 1..=10 {
+        replica.append_record(&policy(n)).await.unwrap();
+    }
+    assert_eq!((replica.next_lsn(), replica.first_lsn()), (11, 1));
+    let path = c.dir.join(crate::segment_name(1));
+    let mut image = std::fs::read(&path).unwrap();
+    image.extend_from_slice(&empty_footer());
+    std::fs::write(&path, &image).unwrap();
+    (replica, path)
+}
+
+/// A follower truncate cuts at `from`, or refuses without changing the file
+/// when the prefix does not parse that far (#1252).
+#[tokio::test]
+async fn a_follower_truncate_cuts_at_from_or_refuses() {
+    let env = Env::real(tokio::runtime::Handle::current());
+
+    // Records through 10 and a footer: cut at 8, drop the footer.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut replica, path) = ten_with_footer(dir.path()).await;
+    replica.truncate(8).await.unwrap();
+    assert_eq!((replica.next_lsn(), replica.first_lsn()), (8, 1));
+    assert_eq!(
+        kept_lsns(&std::fs::read(&path).unwrap()),
+        (1..8).collect::<Vec<_>>()
+    );
+    drop(replica);
+    let c = cfg(dir.path(), 64 << 20);
+    let (replica, opened) = Replica::open(&env, c.clone()).await.unwrap();
+    assert_eq!((replica.next_lsn(), opened.truncated_bytes), (8, 0));
+    let mut read = Vec::new();
+    LogReader::new(env.clone(), c.dir.clone(), "main")
+        .read(1, Lsn::MAX, |rec| {
+            read.push(rec.lsn);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(read, (1..8).collect::<Vec<_>>());
+
+    // A flipped byte in record 4 is not a cut.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut replica, path) = ten_with_footer(dir.path()).await;
+    let mut image = std::fs::read(&path).unwrap();
+    flip_payload(&mut image, 4);
+    std::fs::write(&path, &image).unwrap();
+    let err = replica.truncate(8).await.unwrap_err();
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), image);
+    assert_eq!((replica.next_lsn(), replica.first_lsn()), (11, 1));
+
+    // A CRC-valid kind 255 before record 6 is not a cut either.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut replica, path) = ten_with_footer(dir.path()).await;
+    let image = insert_before(&std::fs::read(&path).unwrap(), 6, &empty_footer());
+    std::fs::write(&path, &image).unwrap();
+    let err = replica.truncate(8).await.unwrap_err();
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), image);
+    assert_eq!((replica.next_lsn(), replica.first_lsn()), (11, 1));
+}
+
+/// Truncating at the next segment's start drops that segment and the closed
+/// segment's footer. A damaged prefix does not take the later segment with
+/// it (#1252).
+#[tokio::test]
+async fn a_follower_truncate_across_a_segment_boundary_drops_only_the_footer() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 300);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    while crate::segment_starts(&c.dir).unwrap().len() < 2 {
+        replica
+            .append_record(&policy(replica.next_lsn() as u32))
+            .await
+            .unwrap();
+    }
+    let starts = crate::segment_starts(&c.dir).unwrap();
+    let boundary = starts[1];
+    let closed = c.dir.join(crate::segment_name(starts[0]));
+    let later = c.dir.join(crate::segment_name(boundary));
+    let closed_bytes = std::fs::read(&closed).unwrap();
+    assert!(
+        ends_with_footer(&closed_bytes),
+        "closed segment has no footer"
+    );
+
+    // Damaged prefix: the later segment stays.
+    let mut bad = closed_bytes.clone();
+    flip_payload(&mut bad, starts[0]);
+    std::fs::write(&closed, &bad).unwrap();
+    let next = replica.next_lsn();
+    let first = replica.first_lsn();
+    let later_bytes = std::fs::read(&later).unwrap();
+    let err = replica.truncate(boundary).await.unwrap_err();
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    assert_eq!(std::fs::read(&closed).unwrap(), bad);
+    assert_eq!(std::fs::read(&later).unwrap(), later_bytes);
+    assert_eq!((replica.next_lsn(), replica.first_lsn()), (next, first));
+
+    // Restored prefix: only the suffix and the footer go.
+    std::fs::write(&closed, &closed_bytes).unwrap();
+    replica.truncate(boundary).await.unwrap();
+    assert_eq!((replica.next_lsn(), replica.first_lsn()), (boundary, first));
+    assert_eq!(crate::segment_starts(&c.dir).unwrap(), vec![starts[0]]);
+    assert!(!later.exists());
+    assert_eq!(
+        kept_lsns(&std::fs::read(&closed).unwrap()),
+        (starts[0]..boundary).collect::<Vec<_>>()
+    );
+    drop(replica);
+    let (replica, opened) = Replica::open(&env, c).await.unwrap();
+    assert_eq!((replica.next_lsn(), opened.truncated_bytes), (boundary, 0));
+}

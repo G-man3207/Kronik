@@ -262,6 +262,11 @@ impl Replica {
     /// Removes every entry from `from` on, durably: later segments go
     /// first, then the one that holds `from` is cut there and becomes the
     /// active segment again.
+    ///
+    /// The kept prefix must parse, with contiguous LSNs, up to `from`. A
+    /// footer is the cut only when it is the last valid entry and the next
+    /// LSN is `from`. Otherwise this is [`LogError::Corrupt`] and nothing
+    /// is removed (#1252).
     pub async fn truncate(&mut self, from: Lsn) -> Result<(), LogError> {
         if from >= self.next_lsn {
             return Ok(());
@@ -275,25 +280,24 @@ impl Replica {
         let dir = self.cfg.dir.clone();
         let starts = list_segments(&self.env, &dir).await?;
         let keep = starts.iter().rev().find(|s| **s < from).copied();
+        // Known before any removal: a prefix that does not parse up to
+        // `from` is corruption, not a shorter log.
+        let cut = match keep {
+            Some(start) => {
+                let image = read_file(&self.env, dir.join(segment_name(start))).await?;
+                Some((start, truncation_cut(&image, start, from)?, image))
+            }
+            None => None,
+        };
         for s in starts.iter().rev().filter(|s| **s >= from) {
             self.env.fs.remove_file(dir.join(segment_name(*s))).await?;
         }
         // The removals are durable before the cut: a power loss must not
         // bring back a later segment after a gap.
         self.env.fs.sync_dir(dir.clone()).await?;
-        match keep {
-            Some(start) => {
+        match cut {
+            Some((start, off, image)) => {
                 let path = dir.join(segment_name(start));
-                let image = read_file(&self.env, path.clone()).await?;
-                let header = parse_header(&image)
-                    .ok_or_else(|| corrupt(format!("segment {start} has no valid header")))?;
-                let mut off = header.len;
-                while let Some(e) = parse_entry(&image, off) {
-                    if e.kind == FOOTER_KIND || e.lsn >= from {
-                        break;
-                    }
-                    off = e.end;
-                }
                 let file = self.env.fs.open(path, OpenMode::ReadWriteCreate).await?;
                 file.set_len(off as u64).await?;
                 file.sync_data().await?;
@@ -481,6 +485,58 @@ impl EnvelopeReader {
             ))),
         }
     }
+}
+
+/// Offset at which a truncation at `from` cuts `image`.
+///
+/// The kept prefix parses, with contiguous LSNs, up to `from`. A footer is
+/// that cut only when it is the last valid entry and the next LSN is `from`.
+/// A kind 255 that is not that footer is not a cut: do not fsync away bytes
+/// the caller did not ask to drop.
+fn truncation_cut(image: &[u8], start: Lsn, from: Lsn) -> Result<usize, LogError> {
+    let header = parse_header(image).ok_or_else(|| {
+        corrupt(format!(
+            "segment {start} has no valid header; nothing was truncated"
+        ))
+    })?;
+    if header.start_lsn != start {
+        return Err(corrupt(format!(
+            "segment {start} has start lsn {}; nothing was truncated",
+            header.start_lsn
+        )));
+    }
+    let mut off = header.len;
+    let mut expected = header.start_lsn;
+    while off < image.len() {
+        let Some(e) = parse_entry(image, off) else {
+            break;
+        };
+        if e.kind == FOOTER_KIND {
+            if expected == from && parse_entry(image, e.end).is_none() {
+                return Ok(off);
+            }
+            return Err(corrupt(format!(
+                "segment {start} has a kind 255 entry at offset {off} before lsn {from}; nothing was truncated"
+            )));
+        }
+        if e.lsn != expected {
+            return Err(corrupt(format!(
+                "segment {start} has lsn {} at offset {off}, expected {expected}; nothing was truncated",
+                e.lsn
+            )));
+        }
+        if e.lsn >= from {
+            return Ok(off);
+        }
+        expected += 1;
+        off = e.end;
+    }
+    if expected == from {
+        return Ok(off);
+    }
+    Err(corrupt(format!(
+        "segment {start} is invalid at offset {off} before lsn {from}; nothing was truncated"
+    )))
 }
 
 #[cfg(test)]
