@@ -1189,6 +1189,31 @@ fn footer_index_rejects_a_footer_that_does_not_parse() {
     assert!(err.to_string().contains("outside the segment"), "{err}");
 }
 
+/// A CRC-valid footer whose offset count does not fit in the payload is
+/// corrupt. The count must not size an allocation: `u32::MAX` is about 32 GiB.
+#[test]
+fn footer_index_rejects_a_count_larger_than_the_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(segment_name(1));
+    let mut image = header_bytes("main", 1);
+    encode_entry(1, &begin("a"), &mut image);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"FIDX");
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(b"k");
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(b"a");
+    payload.extend_from_slice(&u32::MAX.to_le_bytes());
+    encode_raw_entry(0, FOOTER_KIND, &payload, &mut image);
+    std::fs::write(&path, &image).unwrap();
+    let err = footer_index(&path).unwrap_err().to_string();
+    assert!(
+        err.starts_with("STORAGE_CORRUPT") && err.contains("truncated"),
+        "{err}"
+    );
+}
+
 /// An `EffectResult` whose body is `body` bytes of response plus a few
 /// bytes of envelope fields.
 fn effect_result_with(body: Vec<u8>) -> Record {

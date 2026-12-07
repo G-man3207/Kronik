@@ -74,7 +74,8 @@ releases up to 0.4.1 could append one (a turn's record had no size check),
 and their logs must stay readable (I16). Before 0.5 every reader refused
 such an entry, `history` answered `STORAGE_CORRUPT`, and the start cut the
 acknowledged record off as a torn tail. A length field never makes a reader
-allocate more than the file holds.
+allocate more than the file holds. The footer's offset count is the same: a
+count that does not fit in the payload is `STORAGE_CORRUPT`, not an allocation.
 
 Everything a turn records goes into its one `TurnRecord`: its input, the
 request and result of every effect and `call`, its compensations, state
