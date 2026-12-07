@@ -519,9 +519,9 @@ pub struct Node {
     /// turn that met a full blob store after writing it: the worker runs it
     /// again as a re-run (ADR 0117 §9).
     blob_waits: Mutex<HashMap<ActorRef, (pb::TurnBegin, u64)>>,
-    /// Effect-result LSN an open turn fsynced before `Unavailable` or
-    /// `SecretUnavailable`, so the re-run waits for it before `open_effects`
-    /// (#1241).
+    /// Effect-result LSN a re-run fsynced before `Unavailable` or
+    /// `SecretUnavailable`, so the next attempt waits for it before
+    /// `open_effects` (#1241). Dropped when that retry ends.
     unavailable_result_lsn: Mutex<HashMap<String, u64>>,
     /// The sandboxes behind `foreign://` (docs/design/m7-foreign.md).
     pub(crate) foreign: Option<Arc<dyn kronik_effects::foreign::ForeignHost>>,
@@ -1741,6 +1741,8 @@ impl Node {
                         )
                         .await;
                 }
+                // The last attempt may have noted an LSN this loop did not take.
+                let _ = self.take_unavailable_result(&execution_id);
                 // A prerequisite that is still unavailable after this
                 // start's retries is not retried at every later start for
                 // ever: once its starts are spent, the turn is closed
@@ -3392,7 +3394,9 @@ impl Node {
             return Err(ApiError::new(ErrorCode::Unavailable, message));
         }
         if matches!(code, ErrorCode::SecretUnavailable | ErrorCode::Unavailable) {
-            self.note_unavailable_result(execution_id, lock(&fx.state).last_result_lsn);
+            if fx.rerun() {
+                self.note_unavailable_result(execution_id, lock(&fx.state).last_result_lsn);
+            }
             return Err(ApiError::new(
                 code,
                 "An immutable recorded effect prerequisite is temporarily unavailable",
