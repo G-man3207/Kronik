@@ -119,6 +119,26 @@ fn charged_to(kind: &str, key: &str) -> String {
     format!("{kind}/{key}")
 }
 
+/// SQL scalar: `last_lsn` of the actor `charged` names, the inverse of
+/// [`charged_to`]. Kind contains no `/`.
+fn last_lsn_sql(charged: &str) -> String {
+    format!(
+        "SELECT last_lsn FROM actors \
+         WHERE kind = substr({charged}, 1, instr({charged}, '/') - 1) \
+           AND key = substr({charged}, instr({charged}, '/') + 1)"
+    )
+}
+
+/// SQL: blob row `b` is already out of the quota of the actor `charged`
+/// names, erased at or before that actor's last turn. A release of it must
+/// not put those bytes back (ADR 0119).
+fn already_dropped(charged: &str) -> String {
+    format!(
+        "b.erased = 1 AND coalesce(b.erased_lsn, 0) <= coalesce(({}), 0)",
+        last_lsn_sql(charged)
+    )
+}
+
 /// The actor a message input counts against: its sender (an actor's
 /// message or a caller's compensation); none for an operator's.
 fn sender(input: &pb::Input) -> Option<String> {
@@ -308,15 +328,18 @@ fn charges(source: i64) -> bool {
 
 /// Deletes the pins of one row, at the record of `lsn`. A pin that counted
 /// against an actor's quota keeps counting until that actor's next turn
-/// ([`StateDb::charged_bytes`]).
+/// ([`StateDb::charged_bytes`]), unless the blob is already out of that
+/// quota ([`already_dropped`]).
 pub(super) fn unpin(tx: &Connection, source: i64, owner: &str, lsn: Lsn) -> Result<(), StoreError> {
     if charges(source) {
-        tx.prepare_cached(
+        let dropped = already_dropped("p.charged");
+        tx.prepare_cached(&format!(
             "INSERT INTO blob_charge_releases (actor, hash, size, lsn) \
              SELECT p.charged, p.hash, b.size, ?3 FROM blob_pins p JOIN blobs b ON b.hash = p.hash \
              WHERE p.source = ?1 AND p.owner = ?2 AND p.charged IS NOT NULL \
+               AND NOT ({dropped}) \
              ON CONFLICT (actor, hash) DO UPDATE SET lsn = max(lsn, excluded.lsn)",
-        )?
+        ))?
         .execute(params![source, owner, i(lsn)])?;
     }
     tx.prepare_cached("DELETE FROM blob_pins WHERE source = ?1 AND owner = ?2")?
@@ -342,7 +365,8 @@ pub(super) fn settle_charges(
 /// usual paths delete (an erasure, the cap on connection dead letters, a
 /// rebase switch). Each source's rows by their owner. In a record's
 /// application (`lsn`), a pin that counted against an actor's quota keeps
-/// counting until that actor's next turn, as [`unpin`] does.
+/// counting until that actor's next turn, as [`unpin`] does, unless the
+/// blob is already out of that quota ([`already_dropped`]).
 ///
 /// A source's owner is a generated column on the row it mirrors (or its
 /// primary key), indexed, so the probe is one lookup per pin rather than a
@@ -356,12 +380,14 @@ pub(super) fn prune_orphan_pins(
         return Ok(0);
     };
     if let Some(lsn) = lsn.filter(|_| charges(source)) {
+        let dropped = already_dropped("blob_pins.charged");
         tx.execute(
             &format!(
                 "INSERT INTO blob_charge_releases (actor, hash, size, lsn) \
                  SELECT blob_pins.charged, blob_pins.hash, b.size, ?2 FROM blob_pins \
                  JOIN blobs b ON b.hash = blob_pins.hash \
                  WHERE blob_pins.source = ?1 AND blob_pins.charged IS NOT NULL AND NOT {exists} \
+                   AND NOT ({dropped}) \
                  ON CONFLICT (actor, hash) DO UPDATE SET lsn = max(lsn, excluded.lsn)"
             ),
             params![source, i(lsn)],
@@ -975,7 +1001,9 @@ impl StateDb {
     /// for nothing: its bytes are gone, and the rows that named it went with
     /// the subject, so the actor cannot release it (ADR 0119 as amended
     /// 2026-11-14, second note). One erased after that still counts, until
-    /// the actor's next turn, for the same reason as the rows above.
+    /// the actor's next turn, for the same reason as the rows above. A
+    /// release of a blob already out of the quota that way adds nothing,
+    /// including a row already in `blob_charge_releases`.
     pub fn charged_bytes(&self, kind: &str, key: &str) -> Result<u64, StoreError> {
         Ok(self
             .conn
@@ -987,8 +1015,12 @@ impl StateDb {
                      AND NOT (b.erased = 1 AND coalesce(b.erased_lsn, 0) <= \
                        coalesce((SELECT last_lsn FROM actors WHERE kind = ?1 AND key = ?2), 0)) \
                    UNION \
-                   SELECT hash, size FROM blob_charge_releases WHERE actor = ?3 AND lsn > \
-                     coalesce((SELECT last_lsn FROM actors WHERE kind = ?1 AND key = ?2), 0))",
+                   SELECT r.hash, r.size FROM blob_charge_releases r \
+                   WHERE r.actor = ?3 AND r.lsn > \
+                     coalesce((SELECT last_lsn FROM actors WHERE kind = ?1 AND key = ?2), 0) \
+                     AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.hash = r.hash \
+                       AND b.erased = 1 AND coalesce(b.erased_lsn, 0) <= \
+                         coalesce((SELECT last_lsn FROM actors WHERE kind = ?1 AND key = ?2), 0)))",
             )?
             .query_row(params![kind, key, charged_to(kind, key)], |r| {
                 r.get::<_, i64>(0)
@@ -1012,15 +1044,22 @@ impl StateDb {
     /// Whether a row the actor `kind`/`key`'s turns left (a timer, a queued
     /// message or compensation, a dead letter) carries `hash`, or carried it
     /// after the actor's last turn: it counts against its quota without a
-    /// hold ([`StateDb::charged_bytes`]).
+    /// hold ([`StateDb::charged_bytes`]). A blob erased at or before that
+    /// turn does not, pin or release.
     pub fn charged_by_pin(&self, kind: &str, key: &str, hash: &str) -> Result<bool, StoreError> {
         Ok(self
             .conn
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM blob_pins WHERE hash = ?1 AND charged = ?2 \
-                   AND source IN (1, 2, 3)) \
-                 OR EXISTS(SELECT 1 FROM blob_charge_releases WHERE actor = ?2 AND hash = ?1 \
-                   AND lsn > coalesce((SELECT last_lsn FROM actors WHERE kind = ?3 AND key = ?4), 0))",
+                   AND source IN (1, 2, 3) AND NOT EXISTS (SELECT 1 FROM blobs b \
+                   WHERE b.hash = blob_pins.hash AND b.erased = 1 \
+                     AND coalesce(b.erased_lsn, 0) <= \
+                       coalesce((SELECT last_lsn FROM actors WHERE kind = ?3 AND key = ?4), 0))) \
+                 OR EXISTS(SELECT 1 FROM blob_charge_releases r WHERE r.actor = ?2 AND r.hash = ?1 \
+                   AND r.lsn > coalesce((SELECT last_lsn FROM actors WHERE kind = ?3 AND key = ?4), 0) \
+                   AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.hash = r.hash AND b.erased = 1 \
+                     AND coalesce(b.erased_lsn, 0) <= \
+                       coalesce((SELECT last_lsn FROM actors WHERE kind = ?3 AND key = ?4), 0)))",
             )?
             .query_row(params![hash, charged_to(kind, key), kind, key], |r| {
                 r.get(0)

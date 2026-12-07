@@ -216,7 +216,10 @@ when a row became erased, as `blobs.erased_lsn`:
 A blob counts for nothing when `erased_lsn` is at or below the actor's
 `last_lsn`. This holds in `StateDb::charged_bytes` and in each turn's gates
 (`BlobHost::erased_for_charge`): a retain or an edge of such a blob adds
-nothing, and its release takes nothing off. A state rebuilt from the log
-charges the same. A database of an earlier development build gains the
-column on open, and its erased rows count as erased at LSN 0.
+nothing, and its release takes nothing off. Ending a pin of a blob already
+out of the quota that way does not write a `blob_charge_releases` row, and a
+release row already there adds nothing: writing one would put the bytes back
+until the actor's following turn. A state rebuilt from the log charges the
+same. A database of an earlier development build gains the column on open,
+and its erased rows count as erased at LSN 0.
 

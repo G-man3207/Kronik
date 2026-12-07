@@ -222,10 +222,12 @@ and for a dead letter the sender of its message or the actor of its timer
 (none for other inputs). A database of an earlier development build gains
 the column on open, and `blobs.erased_lsn` as well (its erased rows count as
 erased at LSN 0). When a record deletes a charged pin, its blob goes to
-`blob_charge_releases` with the record's LSN. It counts while that LSN is
-after the actor's `last_lsn`, so a turn's charge depends only on the log
-up to the actor's last turn. The actor's next turn record deletes the
-release.
+`blob_charge_releases` with the record's LSN, unless that blob is already
+out of the quota because it was erased at or before the actor's `last_lsn`.
+A release counts while its LSN is after the actor's `last_lsn` and the blob
+is not already out of the quota that way, so a turn's charge depends only on
+the log up to the actor's last turn. The actor's next turn record deletes
+the release.
 
 Known bounds (v0.5): two kinds of rows keep blobs without counting against
 any actor's quota.
