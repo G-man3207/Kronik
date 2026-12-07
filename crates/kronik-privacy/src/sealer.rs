@@ -546,7 +546,8 @@ impl Sealer {
     }
 
     fn opening_key(&self, subject: &str, version: u32) -> Result<KeyLookup, PrivacyError> {
-        let Ok(Some(ks)) = self.reading(subject) else {
+        // An error is a copy that could not answer, not "no such key".
+        let Some(ks) = self.reading(subject)? else {
             return Ok(KeyLookup::Missing);
         };
         {
@@ -1197,6 +1198,46 @@ mod tests {
         assert!(own.with_grants(BTreeMap::new()).is_none());
         refused(shard.seal_value(&mut val(Some("user:1"), b"x"), &fill, 3));
         assert_eq!(slot.get().unwrap().stats().unwrap().keys, 1);
+    }
+
+    /// An empty shared slot cannot answer a blob key. Missing would let a
+    /// plaintext blob of an erased subject be read. A copy that holds the
+    /// erasure still answers erased. A sealer with no keystore still
+    /// answers missing.
+    #[test]
+    fn an_empty_shared_slot_cannot_answer_a_blob_key() {
+        use kronik_blob::KeyAccess as _;
+        let master = MasterKey::from_bytes([1; 32]).unwrap();
+        let own = Sealer::new(Arc::new(Keystore::open_memory(&master).unwrap()));
+        let version = own
+            .blob_keys("user:1", &|b: &mut [u8]| b.fill(3), 1)
+            .unwrap()
+            .key_version;
+        own.erase("user:1", 2).unwrap();
+        let slot = Arc::new(KeystoreSlot::default());
+        let shard = Sealer::shared(slot.clone());
+        assert!(!shard.is_on());
+        let unavailable = |answer: KeyAnswer| match answer {
+            KeyAnswer::Unavailable(why) => assert!(why.contains("granted"), "{why}"),
+            KeyAnswer::Missing => panic!("reported as no such key"),
+            KeyAnswer::Erased => panic!("reported as erased"),
+            KeyAnswer::Found(_) => panic!("returned a key"),
+        };
+        let access = shard.blob_key_access();
+        unavailable(access.identity_key("user:1", version));
+        unavailable(access.seal_key("user:1", version));
+        let backup = own.keystore().unwrap().export_backup([9; 24]).unwrap();
+        slot.set(Arc::new(
+            Keystore::copy_of_backup(&master, &backup).unwrap(),
+        ));
+        assert!(matches!(
+            shard.blob_key_access().identity_key("user:1", version),
+            KeyAnswer::Erased
+        ));
+        assert!(matches!(
+            Sealer::plain().blob_key_access().identity_key("user:1", 2),
+            KeyAnswer::Missing
+        ));
     }
 
     fn val(subject: Option<&str>, v: &[u8]) -> pb::Sealable {

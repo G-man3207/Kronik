@@ -4036,6 +4036,60 @@ mod secret_tests {
         assert!(matches!(mapped, CallOutcome::Erased(m) if m == ERASED_ANSWER));
     }
 
+    /// An empty shared slot is not "no such key". A call whose answer is
+    /// that subject's blob is a missing prerequisite, not a recorded
+    /// success. The same copy, once installed, is an erasure.
+    #[test]
+    fn an_empty_shared_slot_does_not_record_a_subject_blob_as_success() {
+        let master = kronik_privacy::MasterKey::from_bytes([1; 32]).unwrap();
+        let own = kronik_privacy::sealer::Sealer::new(std::sync::Arc::new(
+            kronik_privacy::keystore::Keystore::open_memory(&master).unwrap(),
+        ));
+        let version = own
+            .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(3), 1)
+            .unwrap()
+            .key_version;
+        own.erase("user:1", 2).unwrap();
+        let blob = pb::BlobRef {
+            hash: format!("b3s:{}", "ab".repeat(32)),
+            size: 4,
+            subject: Some("user:1".into()),
+            key_version: version,
+        };
+        let slot = std::sync::Arc::new(kronik_privacy::sealer::KeystoreSlot::default());
+        let shard = kronik_privacy::sealer::Sealer::shared(slot.clone());
+        let prerequisite = Err(GateError::Prerequisite(ErrorCode::Unavailable));
+        assert_eq!(erased_subject_blob(&shard, &blob), prerequisite);
+        let outcome = pb::Outcome {
+            kind: pb::OutcomeKind::Committed as i32,
+            output: Some(pb::outcome::Output::Http(pb::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Some(pb::Body {
+                    value: Some(pb::body::Value::Blob(blob.clone())),
+                }),
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            map_call_outcome(outcome.clone(), |b| erased_subject_blob(&shard, b)),
+            Err(GateError::Prerequisite(ErrorCode::Unavailable))
+        ));
+        let backup = own.keystore().unwrap().export_backup([9; 24]).unwrap();
+        slot.set(std::sync::Arc::new(
+            kronik_privacy::keystore::Keystore::copy_of_backup(&master, &backup).unwrap(),
+        ));
+        assert_eq!(erased_subject_blob(&shard, &blob), Ok(true));
+        assert!(matches!(
+            map_call_outcome(outcome, |b| erased_subject_blob(&shard, b)),
+            Ok(CallOutcome::Erased(m)) if m == ERASED_ANSWER
+        ));
+        assert_eq!(
+            erased_subject_blob(&kronik_privacy::sealer::Sealer::plain(), &blob),
+            Ok(false)
+        );
+    }
+
     #[test]
     fn unsafe_successful_legacy_cleanup_is_refused_and_a_safe_one_is_kept() {
         let secrets = [("S", b"ab".as_slice())];
