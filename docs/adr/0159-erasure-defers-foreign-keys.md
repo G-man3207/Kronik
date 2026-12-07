@@ -1,7 +1,7 @@
 # 0159. Erasure defers foreign keys and refuses another subject's reference
 
 - **Status:** Accepted
-- **Date:** 2026-11-19, amended 2026-12-03 (points 4 to 7)
+- **Date:** 2026-11-19, amended 2026-12-03 (points 4 to 7) and 2026-12-07 (point 1)
 
 ## Context
 

@@ -1545,17 +1545,26 @@ impl SqlActor {
         let closed = if !release {
             self.host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
                 .map_err(|e| e.to_string())
-        } else if let Err(e) = self.host_batch("RELEASE kronik_apply") {
-            self.host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
-                .map_err(|rb| rb.to_string())?;
-            let msg = e.to_string();
-            if msg.contains("FOREIGN KEY") {
-                Err(erasure_constraint(&msg))
-            } else {
-                Err(msg)
-            }
         } else {
-            Ok(())
+            match self.host_batch("RELEASE kronik_apply") {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let why = if msg.contains("FOREIGN KEY") {
+                        erasure_constraint(&msg)
+                    } else {
+                        msg
+                    };
+                    // A failed rollback must not skip turning the pragma off.
+                    match self
+                        .host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
+                        .map_err(|rb| rb.to_string())
+                    {
+                        Ok(()) => Err(why),
+                        Err(rb) => Err(format!("{why}; savepoint: {rb}")),
+                    }
+                }
+            }
         };
         // Clear after the close. An inner RELEASE does not, and turning the
         // pragma off zeroes the counters the outermost commit checks.
