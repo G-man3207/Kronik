@@ -467,6 +467,85 @@ async fn an_untrusted_peer_cannot_replay_another_subjects_saved_response() {
     );
 }
 
+/// #1232: a member hop's subject is the appended client's, not the follower's.
+/// A peer that is not that member cannot keep the header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_forward_keeps_the_appended_clients_subject() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path()).await;
+    let follower: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+    let gw = Gateway::new(
+        node.clone(),
+        GatewayConfig {
+            subject_from: SubjectFrom::parse("header:x-user-id"),
+            trusted_proxies: vec![kronik_gateway::IpNet::parse("10.0.0.0/8").unwrap()],
+            ..GatewayConfig::default()
+        },
+    )
+    .with_member_forward(Arc::new(move |req| {
+        let pinned = req.headers.iter().any(|(n, v)| {
+            n.eq_ignore_ascii_case(kronik_gateway::MEMBER_FORWARD_HEADER) && v == "pin"
+        });
+        if !pinned || req.peer != Some(follower) {
+            return None;
+        }
+        kronik_gateway::forwarded_peer(req)
+    }));
+    let hop = |peer: &str, xff: &str, pin: bool| {
+        let mut r = post("/counter/a/increment", None, b"");
+        r.headers.push(("x-user-id".into(), "user:1".into()));
+        r.headers.push(("x-forwarded-for".into(), xff.into()));
+        if pin {
+            r.headers
+                .push((kronik_gateway::MEMBER_FORWARD_HEADER.into(), "pin".into()));
+        }
+        r.peer = Some(peer.parse().unwrap());
+        r
+    };
+    let admitted = gw
+        .handle(hop("192.0.2.2", "203.0.113.5, 10.1.2.3", true))
+        .await;
+    assert_eq!(
+        admitted.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&admitted.body)
+    );
+    let lsn: u64 = header(&admitted, TURN_ID_HEADER)
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let c = node.read_record(lsn).await.unwrap().unwrap();
+    let kronik_proto::Record::TurnRecord(t) = c.record else {
+        panic!("not a turn")
+    };
+    let Some(pb::input::Kind::Http(http)) = t.input.and_then(|i| i.kind) else {
+        panic!("not HTTP")
+    };
+    assert!(http.headers.iter().all(|h| {
+        !h.name
+            .eq_ignore_ascii_case(kronik_gateway::MEMBER_FORWARD_HEADER)
+    }));
+    let pb::body::Value::Inline(body) = http.body.unwrap().value.unwrap() else {
+        panic!("not inline")
+    };
+    assert_eq!(body.subject.as_deref(), Some("user:1"));
+
+    let direct = gw.handle(hop("192.0.2.2", "192.0.2.9", true)).await;
+    assert_eq!(
+        (direct.status, code(&direct)),
+        (400, "BAD_REQUEST".to_string())
+    );
+    let bare = gw.handle(hop("192.0.2.2", "10.1.2.3", false)).await;
+    assert_eq!(bare.status, 400);
+    let stolen = gw.handle(hop("198.51.100.7", "10.1.2.3", true)).await;
+    assert_eq!(stolen.status, 400);
+    assert!(String::from_utf8_lossy(&stolen.body).contains("trusted_proxies"));
+}
+
 /// A library config can still omit the list. That must not mean every peer
 /// is a proxy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

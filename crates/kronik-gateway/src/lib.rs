@@ -42,6 +42,15 @@ use kronik_sched::{BodyPolicy, Ingress, IngressExtras, Node, RouteEntry, TurnRes
 /// The path prefix of preview requests: `/__preview/<id>/...`.
 pub const PREVIEW_PREFIX: &str = "/__preview/";
 
+/// Header a cluster member sets on a gateway hop. The leader's
+/// [`MemberForward`] accepts it; a client copy is stripped and does not
+/// name the peer.
+pub const MEMBER_FORWARD_HEADER: &str = "x-kronik-forward";
+
+/// Checks a member's gateway hop. `Some(client)` when `req` is a forward
+/// the cluster key accepts, and `client` is the address the member appended.
+pub type MemberForward = Arc<dyn Fn(&HttpRequest) -> Option<IpAddr> + Send + Sync>;
+
 /// Preview forks (M11, ADR 0025): `kronik serve` sets one on the gateway;
 /// the simulator and the test host do not.
 pub trait PreviewRouter: Send + Sync {
@@ -269,6 +278,8 @@ pub struct Gateway {
     routes: Mutex<(Option<u64>, Arc<Vec<Route>>)>,
     preview: Option<Arc<dyn PreviewRouter>>,
     shards: Option<Arc<dyn ShardRouter>>,
+    /// A cluster member's hop ([`MemberForward`]). None outside a cluster.
+    member_forward: Option<MemberForward>,
     /// How often [`Gateway::route_table`] read the routes from the node.
     #[cfg(test)]
     route_reads: std::sync::atomic::AtomicUsize,
@@ -437,6 +448,29 @@ fn header_values<'a>(req: &'a HttpRequest, name: &'a str) -> impl Iterator<Item 
         .iter()
         .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+/// The host of one `X-Forwarded-For` entry: `[v6]:port`, `v4:port` or a
+/// bare address.
+fn forwarded_host(entry: &str) -> &str {
+    entry
+        .strip_prefix('[')
+        .and_then(|r| r.split_once(']').map(|(h, _)| h))
+        .unwrap_or_else(|| match entry.split_once(':') {
+            Some((h, port)) if !port.contains(':') => h,
+            _ => entry,
+        })
+}
+
+/// The rightmost `X-Forwarded-For` address, if it parses. A member hop
+/// appends the client it accepted, so this is that client.
+pub fn forwarded_peer(req: &HttpRequest) -> Option<IpAddr> {
+    header_values(req, "x-forwarded-for")
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .last()
+        .and_then(|entry| forwarded_host(entry).parse().ok())
 }
 
 /// Whether a header of `name` lists `token` (comma-separated, any case).
@@ -899,6 +933,7 @@ impl Gateway {
             routes: Mutex::new((None, Arc::default())),
             preview: None,
             shards: None,
+            member_forward: None,
             #[cfg(test)]
             route_reads: Default::default(),
         }
@@ -915,6 +950,33 @@ impl Gateway {
     pub fn with_shards(mut self, router: Arc<dyn ShardRouter>) -> Gateway {
         self.shards = Some(router);
         self
+    }
+
+    /// A cluster's leader checks member hops with `pin` (#1232).
+    pub fn with_member_forward(mut self, pin: MemberForward) -> Gateway {
+        self.member_forward = Some(pin);
+        self
+    }
+
+    /// The per-client connection cap waits for the first request, so a
+    /// member hop is not refused at accept.
+    pub(crate) fn defers_client_cap(&self) -> bool {
+        self.member_forward.is_some()
+    }
+
+    /// The client a verified member hop appended, if `req` is one.
+    pub(crate) fn member_client(&self, req: &HttpRequest) -> Option<IpAddr> {
+        self.member_forward.as_ref().and_then(|pin| pin(req))
+    }
+
+    /// A verified hop's peer is the address the member appended. The pin
+    /// header is not recorded, matched or not.
+    fn admit_member_forward(&self, req: &mut HttpRequest) {
+        if let Some(client) = self.member_client(req) {
+            req.peer = Some(client);
+        }
+        req.headers
+            .retain(|(n, _)| !n.eq_ignore_ascii_case(MEMBER_FORWARD_HEADER));
     }
 
     /// The shard of the actor `m` routes to, when another node runs it.
@@ -989,6 +1051,9 @@ impl Gateway {
     }
 
     async fn serve(&self, mut req: HttpRequest, body: RequestBody) -> Result<Answer, ApiError> {
+        // Before a shard forward: the other shard has no pin, so the peer
+        // it sees has to already be the appended client (#1232).
+        self.admit_member_forward(&mut req);
         if let Some(router) = &self.preview
             && let Some((id, path)) = preview_target(&req, self.cfg.preview_domain.as_deref())
         {
@@ -1463,14 +1528,7 @@ impl Gateway {
             .map(str::trim)
             .collect();
         for entry in forwarded.iter().rev() {
-            // `[v6]:port`, `v4:port` and bare addresses.
-            let host = entry
-                .strip_prefix('[')
-                .and_then(|r| r.split_once(']').map(|(h, _)| h))
-                .unwrap_or_else(|| match entry.split_once(':') {
-                    Some((h, port)) if !port.contains(':') => h,
-                    _ => entry,
-                });
+            let host = forwarded_host(entry);
             match host.parse::<IpAddr>() {
                 Ok(ip) if trusted(ip) => continue,
                 Ok(ip) => return (Some(ip), false),
@@ -1508,7 +1566,8 @@ impl Gateway {
         }
     }
 
-    async fn open(&self, req: HttpRequest) -> Result<OpenAnswer, ApiError> {
+    async fn open(&self, mut req: HttpRequest) -> Result<OpenAnswer, ApiError> {
+        self.admit_member_forward(&mut req);
         if self.preview.is_some()
             && preview_target(&req, self.cfg.preview_domain.as_deref()).is_some()
         {

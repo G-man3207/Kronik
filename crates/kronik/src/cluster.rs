@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -464,6 +464,79 @@ struct TokenBody {
 
 fn sign(key: &[u8; 32], body: &[u8]) -> [u8; 32] {
     *blake3::keyed_hash(key, body).as_bytes()
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        other => other,
+    }
+}
+
+fn forward_mac(key: &[u8; 32], source: IpAddr, client: IpAddr) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(4 + 17 + 17);
+    msg.extend_from_slice(b"fwd1");
+    for ip in [canonical_ip(source), canonical_ip(client)] {
+        match ip {
+            IpAddr::V4(v4) => {
+                msg.push(4);
+                msg.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                msg.push(6);
+                msg.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    sign(key, &msg)
+}
+
+fn forward_token(key: &[u8; 32], source: IpAddr, client: IpAddr) -> String {
+    hex(&forward_mac(key, source, client))
+}
+
+/// Drops a client pin and appends `client` to `X-Forwarded-For`.
+fn append_client(headers: &mut hyper::HeaderMap, client: IpAddr) -> bool {
+    while headers
+        .remove(kronik_gateway::MEMBER_FORWARD_HEADER)
+        .is_some()
+    {}
+    let Ok(v) = hyper::header::HeaderValue::from_str(&client.to_string()) else {
+        return false;
+    };
+    headers.append("x-forwarded-for", v);
+    true
+}
+
+fn stamp_forward(headers: &mut hyper::HeaderMap, key: &[u8; 32], source: IpAddr, client: IpAddr) {
+    let Ok(v) = hyper::header::HeaderValue::from_str(&forward_token(key, source, client)) else {
+        return;
+    };
+    headers.insert(kronik_gateway::MEMBER_FORWARD_HEADER, v);
+}
+
+/// The leader's check of a follower's gateway hop (#1232).
+pub(crate) fn member_forward(key: [u8; 32]) -> kronik_gateway::MemberForward {
+    Arc::new(move |req| {
+        let token = req
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(kronik_gateway::MEMBER_FORWARD_HEADER))
+            .map(|(_, v)| v.as_str())?;
+        let source = canonical_ip(req.peer?);
+        let client = canonical_ip(kronik_gateway::forwarded_peer(req)?);
+        let mac: [u8; 32] = unhex(token).ok()?.as_slice().try_into().ok()?;
+        // shortcut: the MAC binds the leader's source to the follower's
+        // local_addr(); a NAT between members fails closed. Upgrade when the
+        // hop presents a member certificate.
+        (forward_mac(&key, source, client) == mac).then_some(client)
+    })
+}
+
+pub(crate) fn load_member_forward(
+    config: &Config,
+) -> anyhow::Result<kronik_gateway::MemberForward> {
+    Ok(member_forward(cluster_key(&cluster_dir(config))?))
 }
 
 fn cluster_key(dir: &Path) -> anyhow::Result<[u8; 32]> {
@@ -3674,7 +3747,8 @@ impl Cluster {
             .transpose()
             .context("sharing the gateway's listener with the follower")?;
         let hop = gateway_hop_tls(config)?;
-        let front = follow(self.member.clone(), config.http_listen(), early, hop);
+        let key = cluster_key(&cluster_dir(config))?;
+        let front = follow(self.member.clone(), config.http_listen(), early, hop, key);
         tokio::pin!(front);
         loop {
             let meta = self.member.meta();
@@ -4205,6 +4279,7 @@ async fn follow(
     listen: SocketAddr,
     early: Option<std::net::TcpListener>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    key: [u8; 32],
 ) -> anyhow::Result<()> {
     let listener = match early {
         Some(listener) => tokio::net::TcpListener::from_std(listener),
@@ -4230,7 +4305,8 @@ async fn follow(
             let service = service_fn(move |req| {
                 let member = member.clone();
                 let tls = tls.clone();
-                async move { Ok::<_, Infallible>(forward(&member, req, peer, tls).await) }
+                let key = key;
+                async move { Ok::<_, Infallible>(forward(&member, req, peer, tls, &key).await) }
             });
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
@@ -4339,6 +4415,7 @@ async fn forward(
     req: hyper::Request<hyper::body::Incoming>,
     peer: SocketAddr,
     tls: Option<Arc<rustls::ClientConfig>>,
+    key: &[u8; 32],
 ) -> hyper::Response<Full<Bytes>> {
     let Some(leader) = member
         .leader()
@@ -4366,15 +4443,18 @@ async fn forward(
     ] {
         parts.headers.remove(h);
     }
-    if let Ok(v) = hyper::header::HeaderValue::from_str(&peer.ip().to_string()) {
-        parts.headers.append("x-forwarded-for", v);
-    }
+    let client = append_client(&mut parts.headers, peer.ip()).then_some(peer.ip());
     let req = hyper::Request::from_parts(parts, Full::new(body));
     // A leader cut off from this member, or deposed, while it holds the
     // request answers nothing this member would hear: the request ends
     // when this member stops hearing from it (#1077).
+    let pin = client.map(|c| (key, c));
     match member
-        .while_leads(0, leader.node, relay(&leader.gateway, req, tls.as_ref()))
+        .while_leads(
+            0,
+            leader.node,
+            relay(&leader.gateway, req, tls.as_ref(), pin),
+        )
         .await
     {
         Some(res) => res,
@@ -4476,8 +4556,9 @@ fn hop_client(ca_pem: &str) -> anyhow::Result<Arc<rustls::ClientConfig>> {
 /// `tls` is set when the gateway speaks TLS (#1229).
 async fn relay(
     gateway: &str,
-    req: hyper::Request<Full<Bytes>>,
+    mut req: hyper::Request<Full<Bytes>>,
     tls: Option<&Arc<rustls::ClientConfig>>,
+    pin: Option<(&[u8; 32], IpAddr)>,
 ) -> hyper::Response<Full<Bytes>> {
     let stream = match tokio::time::timeout(
         Duration::from_secs(3),
@@ -4488,6 +4569,11 @@ async fn relay(
         Ok(Ok(s)) => s,
         _ => return not_leader("the leader's gateway is unreachable; retry shortly"),
     };
+    if let Some((key, client)) = pin
+        && let Ok(addr) = stream.local_addr()
+    {
+        stamp_forward(req.headers_mut(), key, addr.ip(), client);
+    }
     let Some(cfg) = tls else {
         return http_on(stream, req).await;
     };
@@ -5417,7 +5503,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let res = relay(&addr.to_string(), post(b"ping"), Some(&client)).await;
+        let res = relay(&addr.to_string(), post(b"ping"), Some(&client), None).await;
         assert_eq!(res.status(), 200);
         assert_eq!(body_of(res), "ok");
         assert_eq!(rx.await.unwrap(), b"ping");
@@ -5437,7 +5523,7 @@ mod tests {
             let mut buf = [0u8; 8];
             let _ = stream.read(&mut buf).await;
         });
-        let res = relay(&plain_addr.to_string(), post(b"ping"), Some(&client)).await;
+        let res = relay(&plain_addr.to_string(), post(b"ping"), Some(&client), None).await;
         assert_eq!(error_code(&res), "UNAVAILABLE");
 
         let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5449,7 +5535,7 @@ mod tests {
             };
             let _ = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await;
         });
-        let res = relay(&other_addr.to_string(), post(b"ping"), Some(&client)).await;
+        let res = relay(&other_addr.to_string(), post(b"ping"), Some(&client), None).await;
         assert_eq!(error_code(&res), "UNAVAILABLE");
         let bytes = body_of(res);
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -5476,9 +5562,116 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let res = relay(&addr.to_string(), post(b"ping"), None).await;
+        let res = relay(&addr.to_string(), post(b"ping"), None, None).await;
         assert_eq!(res.status(), 200);
         assert_eq!(body_of(res), "pong");
         assert_eq!(rx.await.unwrap(), b"ping");
+    }
+
+    #[test]
+    fn a_client_pin_is_not_a_member_hop() {
+        let key = [9u8; 32];
+        let source: IpAddr = "192.0.2.2".parse().unwrap();
+        let client: IpAddr = "10.1.2.3".parse().unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            kronik_gateway::MEMBER_FORWARD_HEADER,
+            hyper::header::HeaderValue::from_static("forged"),
+        );
+        assert!(append_client(&mut headers, client));
+        assert!(headers.get(kronik_gateway::MEMBER_FORWARD_HEADER).is_none());
+        stamp_forward(&mut headers, &key, source, client);
+        let token = headers
+            .get(kronik_gateway::MEMBER_FORWARD_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let pin = member_forward(key);
+        let req = |peer: IpAddr, xff: &str, token: &str| kronik_gateway::HttpRequest {
+            method: "GET".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: vec![
+                ("x-forwarded-for".into(), xff.into()),
+                (kronik_gateway::MEMBER_FORWARD_HEADER.into(), token.into()),
+            ],
+            body: vec![],
+            peer: Some(peer),
+        };
+        assert_eq!(
+            pin(&req(source, "203.0.113.5, 10.1.2.3", &token)),
+            Some(client)
+        );
+        assert_eq!(
+            pin(&req(
+                "192.0.2.9".parse().unwrap(),
+                "203.0.113.5, 10.1.2.3",
+                &token
+            )),
+            None
+        );
+        assert_eq!(pin(&req(source, "10.9.9.9", &token)), None);
+        assert_eq!(pin(&req(source, "203.0.113.5, 10.1.2.3", "forged")), None);
+        // The leader may see the follower's v4 address as v4-mapped.
+        let mapped: IpAddr = "::ffff:192.0.2.2".parse().unwrap();
+        assert_eq!(
+            pin(&req(
+                mapped,
+                "10.1.2.3",
+                &forward_token(&key, mapped, client)
+            )),
+            Some(client)
+        );
+    }
+
+    /// The hop's pin is the MAC of the address the leader accepts from, not
+    /// a header the client sent.
+    #[tokio::test]
+    async fn a_member_hop_binds_the_pin_to_the_source_the_leader_sees() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, peer) = listener.accept().await.unwrap();
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "closed before the request");
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = tx.send((peer.ip(), buf));
+            use tokio::io::AsyncWriteExt as _;
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let key = [3u8; 32];
+        let client: IpAddr = "10.1.2.3".parse().unwrap();
+        let mut req = post(b"ping");
+        req.headers_mut().insert(
+            kronik_gateway::MEMBER_FORWARD_HEADER,
+            hyper::header::HeaderValue::from_static("client-supplied"),
+        );
+        append_client(req.headers_mut(), client);
+        let res = relay(&addr.to_string(), req, None, Some((&key, client))).await;
+        assert_eq!(res.status(), 204);
+        let (source, raw) = rx.await.unwrap();
+        let head = String::from_utf8_lossy(&raw);
+        assert!(!head.contains("client-supplied"), "{head}");
+        let token = forward_token(&key, source, client);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("x-kronik-forward: {token}")),
+            "{head}"
+        );
     }
 }

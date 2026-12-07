@@ -118,6 +118,26 @@ async fn read_head(s: &mut dyn Stream) {
     .expect("the gateway answers");
 }
 
+/// One keep-alive answer, leaving the connection open. Enough to tell a
+/// route miss from the cap refusal.
+async fn read_verdict(s: &mut dyn Stream) -> String {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 1024];
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed: {}", String::from_utf8_lossy(&bytes));
+            bytes.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("ROUTE_NOT_FOUND") || text.contains("503") {
+                return text.into_owned();
+            }
+        }
+    })
+    .await
+    .expect("the gateway answers")
+}
+
 /// The gateway has one slot: a validation that kept its connection would
 /// hold it, and the request after it would not be answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -174,4 +194,75 @@ async fn a_connection_over_its_clients_share_is_answered_503_plain_and_over_tls(
         );
         assert!(refused.contains("retry-after: 1"), "{refused}");
     }
+}
+
+/// #1232: forwards from one member are not one client's share of the
+/// gateway slots. Six stay open, past that share, so a deleted exemption
+/// caps the next. A peer without the pin still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_hop_is_not_capped_as_one_client() {
+    let (_dir, node) = room_node(ConnectionsConfig::default()).await;
+    let gw = std::sync::Arc::new(
+        kronik_gateway::Gateway::new(node, kronik_gateway::GatewayConfig::default())
+            .with_member_forward(std::sync::Arc::new(|req| {
+                req.headers
+                    .iter()
+                    .any(|(n, v)| {
+                        n.eq_ignore_ascii_case(kronik_gateway::MEMBER_FORWARD_HEADER) && v == "pin"
+                    })
+                    .then(|| "203.0.113.5".parse().unwrap())
+            })),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // 16 slots: six hops plus four of one client's share, and the refused fifth.
+    let _task = tokio::spawn(kronik_gateway::server::serve(listener, gw, None, 16));
+    let hold = concat!(
+        "GET / HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "x-kronik-forward: pin\r\n",
+        "\r\n",
+    );
+    let mut hops = Vec::new();
+    for _ in 0..6 {
+        let mut s = connect(addr, None, b"http/1.1").await;
+        s.write_all(hold.as_bytes()).await.unwrap();
+        let answered = read_verdict(&mut s).await;
+        assert!(
+            answered.contains("ROUTE_NOT_FOUND"),
+            "a member hop was capped: {answered}"
+        );
+        hops.push(s);
+    }
+    let seventh = answer(
+        addr,
+        None,
+        concat!(
+            "GET / HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Connection: close\r\n",
+            "x-kronik-forward: pin\r\n",
+            "\r\n",
+        ),
+    )
+    .await;
+    assert!(
+        seventh.contains("ROUTE_NOT_FOUND"),
+        "a member hop was capped: {seventh}"
+    );
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let mut s = connect(addr, None, b"http/1.1").await;
+        s.write_all(KEEP_ALIVE.as_bytes()).await.unwrap();
+        read_head(&mut s).await;
+        held.push(s);
+    }
+    let refused = answer(addr, None, GET).await;
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    assert!(
+        refused.contains("too many connections from this address"),
+        "{refused}"
+    );
+    drop(hops);
+    drop(held);
 }
