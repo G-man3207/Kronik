@@ -132,7 +132,9 @@ impl CapturedLogReadset {
 
     /// Reads from a known file offset. `Ok(false)` when the bytes at `at`
     /// are not record `expected`: a reseal moved them, and the offset must
-    /// not be trusted. Does not read earlier records in the segment.
+    /// not be trusted. An offset past the file, on a footer, or not a
+    /// complete envelope is that case, not a corrupt segment. Does not read
+    /// earlier records in the segment.
     pub async fn read_from_offset(
         &self,
         at: Position,
@@ -228,15 +230,16 @@ pub(super) async fn read_segment(
         Some((offset, lsn)) => (offset, lsn),
         None => (header.len as u64, start),
     };
-    if let Some((offset, lsn)) = resume_at
-        && offset < file_len
-    {
-        let envelope = file.read_at(offset, ENVELOPE_LEN).await?;
-        let moved = if envelope.len() != ENVELOPE_LEN {
-            true
+    if let Some((offset, lsn)) = resume_at {
+        // A reseal can shrink the file and write a footer over the old offset.
+        let envelope_fits = offset < file_len && file_len - offset >= ENVELOPE_LEN as u64;
+        let moved = if envelope_fits {
+            let envelope = file.read_at(offset, ENVELOPE_LEN).await?;
+            envelope.len() != ENVELOPE_LEN
+                || envelope[16] == FOOTER_KIND
+                || u64_at(&envelope, 8).is_none_or(|got| got != lsn)
         } else {
-            let kind = envelope[16];
-            kind != FOOTER_KIND && u64_at(&envelope, 8).is_none_or(|got| got != lsn)
+            true
         };
         if moved {
             return Ok(SegmentProgress {

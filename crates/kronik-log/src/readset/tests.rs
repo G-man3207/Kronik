@@ -145,3 +145,120 @@ async fn zero_cut_is_only_an_empty_data_view_and_never_opens_a_missing_root() {
         .await
         .unwrap();
 }
+
+/// A reseal can shorten a closed segment and write a footer where a caller
+/// still holds an offset. That is a moved record, not a corrupt segment. A
+/// CRC failure at an offset whose LSN still matches stays corrupt.
+#[tokio::test]
+async fn a_resume_past_a_shorter_file_or_on_its_footer_is_moved_not_corrupt() {
+    let root = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let mut config = LogConfig::new(root.path().join("log"), "native-reseal");
+    config.group_commit_window = Duration::ZERO;
+    let (log, _received, _failed) = open(&env, &config).await;
+    let long = "x".repeat(400);
+    assert_eq!(log.append(record(&long)).await.unwrap(), 1);
+    assert_eq!(log.append(record(&long)).await.unwrap(), 2);
+    assert_eq!(log.append(record(&long)).await.unwrap(), 3);
+    drop(log);
+
+    let path = config.dir.join(segment_name(1));
+    let old_len = std::fs::metadata(&path).unwrap().len();
+    let reader = LogReader::new(env, config.dir.clone(), config.branch.clone());
+    let rewritten = rewrite_segment(&path, |lsn, record| {
+        if lsn == 1
+            && let Record::AuditEvent(event) = record
+        {
+            event.target = "z".into();
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .unwrap();
+    assert!(rewritten.changed);
+    let image = std::fs::read(&path).unwrap();
+    assert!(
+        (image.len() as u64) < old_len,
+        "the rewrite must shorten the segment"
+    );
+    let last = rewritten.offsets.last().unwrap().1 as usize;
+    let body = u32::from_le_bytes(image[last..last + 4].try_into().unwrap()) as usize;
+    let footer = last + ENVELOPE_LEN + body;
+    assert_eq!(image[footer + 16], FOOTER_KIND);
+    let captured = reader.capture_readset(1, 3).await.unwrap();
+    assert_eq!(captured.through(), 3);
+
+    for offset in [
+        image.len() as u64,
+        old_len,
+        image.len() as u64 - 1,
+        footer as u64,
+    ] {
+        let mut calls = 0;
+        let got = captured
+            .read_from_offset(Position { segment: 1, offset }, 2, 3, |_, _| {
+                calls += 1;
+                Ok(true)
+            })
+            .await;
+        assert!(
+            matches!(got, Ok(false)),
+            "offset {offset} must be moved, not {got:?}"
+        );
+        assert_eq!(calls, 0, "a moved offset must not deliver a record");
+    }
+
+    let mut seen = Vec::new();
+    captured
+        .read_while_with_namespace(2, 3, |_, committed| {
+            seen.push((committed.lsn, committed.pos.offset));
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        seen,
+        vec![(2, rewritten.offsets[1].1), (3, rewritten.offsets[2].1)]
+    );
+
+    let mut got = Vec::new();
+    let anchored = captured
+        .read_from_offset(
+            Position {
+                segment: 1,
+                offset: rewritten.offsets[1].1,
+            },
+            2,
+            3,
+            |_, committed| {
+                got.push(committed.lsn);
+                Ok(true)
+            },
+        )
+        .await;
+    assert!(anchored.unwrap());
+    assert_eq!(got, vec![2, 3]);
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let flip_at = rewritten.offsets[1].1 + ENVELOPE_LEN as u64;
+    let mut byte = [0u8];
+    file.read_exact_at(&mut byte, flip_at).unwrap();
+    byte[0] ^= 0x80;
+    file.write_all_at(&byte, flip_at).unwrap();
+    let damaged = captured
+        .read_from_offset(
+            Position {
+                segment: 1,
+                offset: rewritten.offsets[1].1,
+            },
+            2,
+            3,
+            |_, _| Ok(true),
+        )
+        .await;
+    assert!(matches!(damaged, Err(LogError::Corrupt(_))), "{damaged:?}");
+}
