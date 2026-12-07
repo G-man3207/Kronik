@@ -229,6 +229,12 @@ impl Keystore {
         )?;
         {
             let mut connection = conn.lock().map_err(|_| PublicationError::Uncertified)?;
+            // A leftover stage file still holds the previous backup. Those
+            // rows are deleted below; secure_delete has to already be on, or
+            // the wrapped keys stay in free pages and the rename installs them.
+            connection.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
+            )?;
             Self::replace_backup(&mut connection, master, &rows)?;
         }
         let keys = Self::open_connection(conn, master, Custody::Owned(store.clone()))?;

@@ -1401,6 +1401,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_retried_stage_file_does_not_keep_an_erased_subjects_wrapped_key() {
+        let master = MasterKey::from_bytes([1; 32]).unwrap();
+        let ks = store(1);
+        ks.key_for_sealing("user:1", [0xab; 32], [1; 24], 0)
+            .unwrap();
+        let wrapped: Vec<u8> = ks
+            .conn()
+            .query_row("SELECT wrapped FROM subject_keys", [], |row| row.get(0))
+            .unwrap();
+        let first = ks.export_backup([4; 24]).unwrap();
+        ks.erase("user:1", 100).unwrap();
+        let second = ks.export_backup([5; 24]).unwrap();
+        let holds = |root: &std::path::Path| {
+            ["", "-wal", "-shm"].into_iter().any(|suffix| {
+                std::fs::read(root.join(format!("keystore.db{suffix}")))
+                    .is_ok_and(|bytes| bytes.windows(wrapped.len()).any(|window| window == wrapped))
+            })
+        };
+
+        // Crash after staging the first backup, before the rename onto
+        // keys/keystore.db. The next install reuses that stage file.
+        let dir = tempfile::tempdir().unwrap();
+        let stage = std::path::Path::new(".cluster-keystore");
+        {
+            let owner = crate::key_source::lock_data(dir.path()).unwrap();
+            let restore = owner.begin_keystore_restore().unwrap();
+            drop(Keystore::restore_staged(&restore, stage, &master, &first).unwrap());
+            drop(restore);
+        }
+        assert!(
+            holds(&dir.path().join(".cluster-keystore")),
+            "the crashed stage does not hold the wrapped key"
+        );
+
+        let owner = crate::key_source::lock_data(dir.path()).unwrap();
+        let restore = owner.begin_keystore_restore().unwrap();
+        let staged = Keystore::restore_staged(&restore, stage, &master, &second).unwrap();
+        assert!(matches!(
+            staged.key("user:1", 1).unwrap(),
+            KeyLookup::Erased
+        ));
+        restore.close_stage(staged).unwrap();
+        std::fs::create_dir_all(dir.path().join("keys")).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let from = dir
+                .path()
+                .join(format!(".cluster-keystore/keystore.db{suffix}"));
+            let to = dir.path().join(format!("keys/keystore.db{suffix}"));
+            if from.exists() {
+                std::fs::rename(from, to).unwrap();
+            } else if to.exists() {
+                std::fs::remove_file(to).unwrap();
+            }
+        }
+        let installed = restore.finish(Some(&master)).unwrap().unwrap();
+        assert!(matches!(
+            installed.key("user:1", 1).unwrap(),
+            KeyLookup::Erased
+        ));
+        drop(installed);
+        assert!(
+            !holds(&dir.path().join("keys")),
+            "the installed keystore still holds the erased subject's wrapped key"
+        );
+    }
+
     /// Review F4: a key of the right version from another lineage (a new
     /// keystore after a restore without one) does not cover old values.
     #[test]

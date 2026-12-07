@@ -548,7 +548,11 @@ Where the code differs from the sections above:
   under the erased key); resending one fails with `SUBJECT_ERASED`.
 - **Nothing left in the files (v0.1 fix).** `state.db`, every actor
   database and `keys/keystore.db` run with `PRAGMA secure_delete = ON`, so
-  deleted rows are zeroed in their pages. `Keystore::erase` runs
+  deleted rows are zeroed in their pages. A staged restore sets that
+  pragma, with the same WAL and synchronous settings, before it replaces
+  an existing stage file, so a crashed install retried into that file does
+  not leave the previous backup's wrapped keys in the file renamed into
+  `keys/`. `Keystore::erase` runs
   `wal_checkpoint(TRUNCATE)` after its commit, before the `Erasure` record
   is written; applying the record checkpoints `state.db` under the apply
   lock (skipped inside an overlay and in a bulk replay, whose journal is

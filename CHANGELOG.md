@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A retried keystore install no longer keeps an erased subject's wrapped key (#1302).**
+  Staging a backup deleted the previous stage file's rows before
+  `secure_delete` was on, so a crashed cluster install retried with an
+  erasure left those wrapped keys in `keys/keystore.db`. The stage
+  connection now sets the same pragmas as a live keystore before that
+  delete.
+
 - **An erasure inside a fork overlay no longer defers later foreign keys (#1283).**
   Erasure deferred foreign-key checks and left them deferred when an outer
   savepoint was still open. A fork turn after that erasure could insert a
