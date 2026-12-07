@@ -28,8 +28,16 @@ use crate::wire::{FRAME_VERSION, Frame, WireMessage};
 
 /// The name every member's certificate carries and every client checks.
 pub const SERVER_NAME: &str = "kronik-cluster";
-/// The largest request or response body.
+/// The largest body on every path except `POST /raft`, and the largest
+/// response.
 const MAX_BODY: usize = 64 << 20;
+/// The largest `POST /raft` body: one [`kronik_log::MAX_RECORD`] entry, its
+/// envelope, and framing. A frame is cut below this. One message still goes
+/// when it alone is over it, so a refusal does not take other groups'
+/// heartbeats (#1173).
+const RAFT_MAX_BODY: usize = kronik_log::MAX_RECORD as usize + kronik_log::ENVELOPE_LEN + (1 << 20);
+/// Messages in one frame, beside the byte cap.
+const MAX_FRAME_MESSAGES: usize = 4096;
 /// Messages queued for one peer before new ones are dropped.
 const QUEUE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -324,7 +332,13 @@ async fn request(
 ) -> (u16, Bytes) {
     let path = req.uri().path().to_owned();
     let post = req.method() == Method::POST;
-    let body = match read_body(req.into_body()).await {
+    // `/raft` holds one record of MAX_RECORD. Other routes stay at MAX_BODY.
+    let limit = if path == "/raft" && post {
+        RAFT_MAX_BODY
+    } else {
+        MAX_BODY
+    };
+    let body = match read_body(req.into_body(), limit).await {
         Ok(b) => b,
         Err(e) => return (400, Bytes::from(e)),
     };
@@ -359,12 +373,12 @@ fn reply(mut respond: h2::server::SendResponse<Bytes>, status: u16, body: Bytes)
     }
 }
 
-async fn read_body(mut body: h2::RecvStream) -> Result<Bytes, String> {
+async fn read_body(mut body: h2::RecvStream, limit: usize) -> Result<Bytes, String> {
     let mut buf = BytesMut::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
         let _ = body.flow_control().release_capacity(chunk.len());
-        if buf.len() + chunk.len() > MAX_BODY {
+        if buf.len() + chunk.len() > limit {
             return Err("body too large".into());
         }
         buf.extend_from_slice(&chunk);
@@ -424,7 +438,7 @@ async fn post(
     let answer = async {
         let res = res.await.map_err(io_err)?;
         let status = res.status().as_u16();
-        let body = read_body(res.into_body()).await.map_err(io_err)?;
+        let body = read_body(res.into_body(), MAX_BODY).await.map_err(io_err)?;
         Ok::<_, TransportError>((status, body))
     };
     let res = match wait {
@@ -537,6 +551,50 @@ impl Links {
     }
 }
 
+/// Encoded length of a frame whose messages have these encoded lengths.
+/// Field numbers 1 and 2 are one-byte tags; a test locks this to prost.
+fn raft_frame_len(message_lens: impl IntoIterator<Item = usize>) -> usize {
+    let mut n = 1 + varint_len(u64::from(FRAME_VERSION));
+    for len in message_lens {
+        n += 1 + varint_len(len as u64) + len;
+    }
+    n
+}
+
+fn varint_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Messages for one frame. `first` always goes, even when it alone is over
+/// `limit`: a refusal of that one message must not drop what was queued
+/// behind it. Further messages stop at [`MAX_FRAME_MESSAGES`] or at `limit`
+/// encoded bytes.
+fn take_frame(
+    first: WireMessage,
+    mut next: impl FnMut() -> Option<WireMessage>,
+    limit: usize,
+) -> (Vec<WireMessage>, Option<WireMessage>) {
+    let mut messages = vec![first];
+    let mut len = raft_frame_len(messages.iter().map(|m| m.encoded_len()));
+    while messages.len() < MAX_FRAME_MESSAGES {
+        let Some(msg) = next() else {
+            break;
+        };
+        let add = 1 + varint_len(msg.encoded_len() as u64) + msg.encoded_len();
+        if len + add > limit {
+            return (messages, Some(msg));
+        }
+        len += add;
+        messages.push(msg);
+    }
+    (messages, None)
+}
+
 async fn run_link(
     id: NodeId,
     addr: Arc<Mutex<String>>,
@@ -545,14 +603,21 @@ async fn run_link(
 ) {
     let mut conn: Option<Sender> = None;
     let mut backoff = Duration::from_millis(50);
-    while let Some(first) = rx.recv().await {
-        let mut messages = vec![first];
-        while messages.len() < 4096 {
-            match rx.try_recv() {
-                Ok(m) => messages.push(m),
-                Err(_) => break,
+    // A message that did not fit in the frame just sent.
+    let mut pending: Option<WireMessage> = None;
+    loop {
+        let first = if let Some(m) = pending.take() {
+            m
+        } else {
+            match rx.recv().await {
+                Some(m) => m,
+                None => return,
             }
-        }
+        };
+        // A count-only batch can exceed what the receiver accepts, and the
+        // refusal drops every group's heartbeats in that frame (#1173).
+        let (messages, rest) = take_frame(first, &mut || rx.try_recv().ok(), RAFT_MAX_BODY);
+        pending = rest;
         if conn.is_none() {
             let to = addr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match connect(&to, cfg.clone()).await {

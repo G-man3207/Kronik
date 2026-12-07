@@ -4,6 +4,9 @@
 use std::sync::Mutex as StdMutex;
 
 use super::*;
+use crate::group::{Group, GroupConfig};
+use crate::raft::{self, Envelope, Membership, Persistent};
+use crate::wire::{self, GroupId};
 
 #[test]
 fn node_of_reads_short_and_long_serials() {
@@ -286,4 +289,398 @@ async fn an_unbounded_call_gives_up_on_a_silent_connection() {
         waited <= 2 * PING_EVERY + Duration::from_secs(1),
         "{waited:?}"
     );
+}
+
+#[test]
+fn raft_frame_len_matches_prost() {
+    let samples = [
+        WireMessage {
+            kind: 8,
+            ..Default::default()
+        },
+        WireMessage {
+            kind: 5,
+            index: 9,
+            term2: 3,
+            commit: 8,
+            terms: vec![5, 5],
+            entries: Bytes::from(vec![7; 1000]),
+            probe: 4,
+            matched: 2,
+            ..Default::default()
+        },
+        WireMessage {
+            kind: 7,
+            commit: u64::MAX,
+            entries: Bytes::from(vec![1; 1 << 20]),
+            ..Default::default()
+        },
+    ];
+    for n in 1..=samples.len() {
+        let messages = samples[..n].to_vec();
+        let got = raft_frame_len(messages.iter().map(|m| m.encoded_len()));
+        let frame = Frame {
+            version: FRAME_VERSION,
+            messages,
+        };
+        assert_eq!(got, frame.encoded_len());
+        assert_eq!(got, frame.encode_to_vec().len());
+    }
+}
+
+#[test]
+fn take_frame_cuts_at_the_limit_and_sends_an_oversize_message_alone() {
+    let beat = WireMessage {
+        kind: 7,
+        commit: 1,
+        ..Default::default()
+    };
+    let over = WireMessage {
+        entries: Bytes::from(vec![9; 80]),
+        ..Default::default()
+    };
+    let limit = raft_frame_len([beat.encoded_len()]);
+    assert!(raft_frame_len([over.encoded_len()]) > limit);
+    let mut incoming = [beat.clone(), beat.clone()].into_iter();
+    let (frame, held) = take_frame(over, &mut || incoming.next(), limit);
+    assert_eq!(frame.len(), 1, "an over-limit message goes alone");
+    assert_eq!(frame[0].entries.len(), 80);
+    let held = held.expect("a heartbeat must not share the refused frame");
+    assert_eq!(held.kind, 7);
+    let (frame, _) = take_frame(held, &mut || incoming.next(), limit);
+    assert!(frame.iter().all(|m| m.kind == 7));
+    assert!(!frame.is_empty());
+}
+
+#[test]
+fn take_frame_stops_at_the_message_cap() {
+    let msg = WireMessage {
+        kind: 8,
+        ..Default::default()
+    };
+    let mut n = 0;
+    let (frame, held) = take_frame(
+        msg.clone(),
+        &mut || {
+            n += 1;
+            (n < 5000).then(|| msg.clone())
+        },
+        usize::MAX,
+    );
+    assert_eq!(frame.len(), MAX_FRAME_MESSAGES);
+    assert!(held.is_none(), "the cap stops before the next pull");
+    assert_eq!(n, MAX_FRAME_MESSAGES - 1);
+}
+
+/// 4096 appends of 8 MiB is the count-only batch a catch-up used to send:
+/// 32 GiB, which the receiver refused whole.
+#[test]
+fn a_multi_gib_backlog_of_append_sized_messages_stays_under_the_limit() {
+    let msg = 8 << 20;
+    let mut left = MAX_FRAME_MESSAGES;
+    let mut frames = 0;
+    while left > 0 {
+        let mut count = 0;
+        let mut lens = Vec::new();
+        let mut len = 0;
+        while left > 0 && count < MAX_FRAME_MESSAGES {
+            lens.push(msg);
+            let n = raft_frame_len(lens.iter().copied());
+            if count > 0 && n > RAFT_MAX_BODY {
+                break;
+            }
+            len = n;
+            count += 1;
+            left -= 1;
+        }
+        assert!(count > 1, "8 MiB appends share a frame");
+        assert!(len <= RAFT_MAX_BODY, "{len}");
+        frames += 1;
+    }
+    assert!(frames > 1);
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn one_max_record_entry_fits_in_a_raft_frame() {
+    let msg = WireMessage {
+        kind: 5,
+        index: 1,
+        term2: 1,
+        commit: 1,
+        terms: vec![1],
+        entries: Bytes::from(vec![
+            0;
+            kronik_log::ENVELOPE_LEN
+                + kronik_log::MAX_RECORD as usize
+        ]),
+        keystore_revision: 1,
+        probe: 1,
+        matched: 1,
+        ..Default::default()
+    };
+    let n = Frame {
+        version: FRAME_VERSION,
+        messages: vec![msg],
+    }
+    .encoded_len();
+    assert!(n > MAX_BODY, "{n} still fits the old 64 MiB cap");
+    assert!(
+        n <= RAFT_MAX_BODY,
+        "a max record encodes to {n}, over the {RAFT_MAX_BODY} raft body limit"
+    );
+}
+
+fn append_of(index: u64, entries: Bytes) -> WireMessage {
+    WireMessage {
+        kind: 5,
+        index,
+        entries,
+        ..Default::default()
+    }
+}
+
+/// Queues more than the receiver accepts for one peer, without awaiting, so
+/// the link batches what is already queued.
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_backlog_over_the_body_limit_is_not_refused() {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let two = member(&cluster, 2);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let recorder = Arc::new(Recorder::default());
+    let serving: Arc<dyn Handler> = recorder.clone();
+    tokio::spawn(async move { serve(listener, &one, serving).await });
+
+    let entries = Bytes::from(vec![0u8; 8 << 20]);
+    let mut queued = Vec::new();
+    loop {
+        queued.push(append_of(queued.len() as u64 + 1, entries.clone()));
+        let n = raft_frame_len(queued.iter().map(|m| m.encoded_len()));
+        if n > RAFT_MAX_BODY {
+            break;
+        }
+    }
+    assert!(queued.len() > 1);
+    queued.push(WireMessage {
+        kind: 7,
+        commit: 42,
+        ..Default::default()
+    });
+
+    // The peer is accepting before the link exists. Sends after this do not
+    // await, so the link batches what is already queued.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let links = Links::new(client_config(&two).unwrap());
+    links.set_address(1, addr);
+    for m in &queued {
+        links.send(1, m.clone());
+    }
+
+    let mut arrived = Vec::new();
+    for _ in 0..1000 {
+        arrived = recorder.frames.lock().unwrap().clone();
+        let n: usize = arrived.iter().map(|(_, ms)| ms.len()).sum();
+        if n == queued.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let got: Vec<&WireMessage> = arrived.iter().flat_map(|(_, ms)| ms).collect();
+    assert_eq!(got.len(), queued.len(), "a refused frame dropped messages");
+    assert!(arrived.len() > 1, "the backlog went in one frame");
+    for (_, messages) in &arrived {
+        let n = Frame {
+            version: FRAME_VERSION,
+            messages: messages.clone(),
+        }
+        .encoded_len();
+        assert!(
+            n <= RAFT_MAX_BODY,
+            "frame of {n} bytes exceeds the {RAFT_MAX_BODY} limit"
+        );
+    }
+    assert!(
+        got.iter().any(|m| m.kind == 7 && m.commit == 42),
+        "a heartbeat queued with the backlog was lost"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_raft_body_over_64_mib_is_still_refused() {
+    let (addr, _, caller) = slow_member().await;
+    let (status, body) = call(
+        &addr,
+        client_config(&caller).unwrap(),
+        "/status",
+        Bytes::from(vec![0u8; MAX_BODY + 1]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 400);
+    assert_eq!(&body[..], b"body too large");
+}
+
+struct Peer {
+    group: StdMutex<Option<Group>>,
+    links: Arc<Links>,
+}
+
+impl crate::group::Outbox for Peer {
+    fn send(&self, group: GroupId, env: Envelope, entries: Bytes) {
+        self.links.send(env.to, wire::encode(group, &env, entries));
+    }
+}
+
+impl Handler for Peer {
+    fn raft(&self, from: NodeId, messages: Vec<WireMessage>) {
+        let Some(g) = self.group.lock().unwrap().clone() else {
+            return;
+        };
+        for m in messages {
+            if let Some((_, env, entries)) = wire::decode(from, m) {
+                g.deliver(env, entries);
+            }
+        }
+    }
+
+    fn call(
+        &self,
+        _from: Option<NodeId>,
+        _path: String,
+        _body: Bytes,
+    ) -> BoxFuture<'static, (u16, Bytes)> {
+        Box::pin(async { (404, Bytes::new()) })
+    }
+}
+
+/// About 100 MiB, between the old 64 MiB body cap and the 128 MiB record limit.
+const ABOUT_100_MIB: usize = 100 << 20;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_about_100_mib_commits_on_three_members() {
+    let cluster = ca();
+    let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+    let mut peers = Vec::new();
+    let mut addrs = Vec::new();
+    let mut dirs = Vec::new();
+    for id in 1..=3 {
+        let ident = member(&cluster, id);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addrs.push(listener.local_addr().unwrap().to_string());
+        let peer = Arc::new(Peer {
+            group: StdMutex::new(None),
+            links: Links::new(client_config(&ident).unwrap()),
+        });
+        let serving: Arc<dyn Handler> = peer.clone();
+        tokio::spawn(async move { serve(listener, &ident, serving).await });
+        peers.push(peer);
+        dirs.push(tempfile::tempdir().unwrap());
+    }
+    for (i, peer) in peers.iter().enumerate() {
+        for (j, addr) in addrs.iter().enumerate() {
+            if i != j {
+                peer.links.set_address((j as u64) + 1, addr.clone());
+            }
+        }
+        let dir = dirs[i].path();
+        let id = (i as u64) + 1;
+        let state = Persistent {
+            configs: vec![(0, Membership::voters(1..=3))],
+            ..Persistent::default()
+        };
+        wire::save_state(&env, &dir.join("raft.state"), &state)
+            .await
+            .unwrap();
+        let mut log = kronik_log::LogConfig::new(dir.join("log"), "main");
+        log.group_commit_window = Duration::ZERO;
+        let mut raft = raft::Config::new(id, 42);
+        raft.election_ticks = 20;
+        let g = Group::open(
+            &env,
+            GroupConfig {
+                id: 0,
+                log,
+                state: dir.join("raft.state"),
+                raft,
+                committed: 0,
+                deliver_from: Some(0),
+                before_write: None,
+                cache_bytes: 200 << 20,
+            },
+            peer.clone(),
+        )
+        .await
+        .unwrap();
+        *peer.group.lock().unwrap() = Some(g);
+    }
+    let groups: Vec<Group> = peers
+        .iter()
+        .map(|p| p.group.lock().unwrap().clone().unwrap())
+        .collect();
+    let ticking = groups.clone();
+    // A 100 MiB append blocks a group's driver. Ticks queued through that
+    // would campaign, so they stop until the record has committed.
+    let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let paused = pause.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if paused.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            for g in &ticking {
+                g.tick();
+            }
+        }
+    });
+
+    let leader = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            for (i, g) in groups.iter().enumerate() {
+                if g.status().ready {
+                    return (i as u64) + 1;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no ready leader");
+
+    let record = kronik_proto::Record::Policy(kronik_proto::log::v1::Policy {
+        rules_toml: "x".repeat(ABOUT_100_MIB),
+        ..Default::default()
+    });
+    pause.store(true, std::sync::atomic::Ordering::Relaxed);
+    let lsn = tokio::time::timeout(
+        Duration::from_secs(60),
+        groups[(leader - 1) as usize].propose(record),
+    )
+    .await
+    .expect("propose timed out")
+    .expect("propose");
+    pause.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    for g in &groups {
+        tokio::time::timeout(Duration::from_secs(30), g.wait_for(|s| s.commit >= lsn))
+            .await
+            .expect("commit");
+    }
+    for dir in &dirs {
+        let mut seen = 0;
+        kronik_log::LogReader::new(env.clone(), dir.path().join("log"), "main")
+            .read(1, kronik_core::ids::Lsn::MAX, |c| {
+                if let kronik_proto::Record::Policy(p) = &c.record {
+                    assert_eq!(p.rules_toml.len(), ABOUT_100_MIB);
+                    seen += 1;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, 1);
+    }
 }

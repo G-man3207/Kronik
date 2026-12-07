@@ -926,6 +926,13 @@ than what is left for the turn is `too-large` for the actor. The per-kind
 limits (`effect_response_bytes`, `message_bytes`, `state_value_bytes`,
 `sql_bytes_per_actor`) apply within it.
 
+On a cluster, a record of that size replicates. Members send Raft frames
+under a body limit of 128 MiB plus 1 MiB of framing, so a follower can
+receive one such record, and a member catching up a backlog of several
+gigabytes is not refused a frame for its size. A message that alone fills
+a frame does not carry other groups' heartbeats. Other traffic on the
+cluster port stays at 64 MiB.
+
 What the host buffers for a turn besides its record is bounded too: its
 guest logs and stdout/stderr, state writes, messages and timers share one
 per-turn budget, the kind's memory limit (64 MiB by default, at most 1 GiB),
@@ -1403,7 +1410,9 @@ an older leader keep their whole log.
 A member that was stopped for less than `history` gets the entries it lacks
 from each shard's leader: from the leader's memory, which holds the shard's
 newest 64 MiB (shard 0) or 64 MiB divided by the number of shards and at
-least 1 MiB (the others), and before those from its log files. While a voter
+least 1 MiB (the others), and before those from its log files. Those frames
+are cut below the [record size](#record-size) limit, so a backlog of several
+gigabytes is not one refused body. While a voter
 of a shard lacks a committed entry or is not heard from, `under_replicated`
 is true for the shard in `kronik cluster status` on its leader. If it stays
 true while every member runs, look in the log of the shard's leader. `dropped
