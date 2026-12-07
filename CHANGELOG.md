@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An empty keystore copy is no longer reported as no such key (#1301).**
+  A shared sealer whose copy was not installed yet answered every blob
+  key lookup as missing. A plaintext blob of an erased subject was then
+  readable, and a call that named it was recorded as a success. The copy's
+  error is now unavailable: the read fails closed, and the call is a
+  missing prerequisite. A sealer with no keystore at all still answers
+  missing.
+
 - **A retried keystore install no longer keeps an erased subject's wrapped key (#1302).**
   Staging a backup deleted the previous stage file's rows before
   `secure_delete` was on, so a crashed cluster install retried with an

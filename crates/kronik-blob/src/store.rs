@@ -89,8 +89,8 @@ pub enum KeyAnswer {
     Erased,
     /// This node has no such key (`KEYSTORE_INCOMPLETE`).
     Missing,
-    /// The keystore could not answer (an I/O or database failure): neither
-    /// erased nor missing.
+    /// The keystore could not answer (not installed, or an I/O or database
+    /// failure): neither erased nor missing.
     Unavailable(String),
 }
 
