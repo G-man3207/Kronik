@@ -285,3 +285,52 @@ async fn a_followers_log_is_trimmed_by_whole_segments_and_reset_behind_a_snapsho
     assert_eq!((opened.first_lsn, opened.next_lsn), (100, 101));
     assert_eq!(replica.first_lsn(), 100);
 }
+
+/// A directory sync that fails after the unlink does not publish a new first
+/// LSN: a crash could bring the name back. The next trim reports the first
+/// segment still listed, even when it deletes nothing (#1261).
+#[tokio::test]
+async fn a_failed_directory_sync_during_trim_is_repaired_by_the_next_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 200);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    for n in 1..=40 {
+        replica.append_record(&policy(n)).await.unwrap();
+    }
+    let starts = crate::segment_starts(&c.dir).unwrap();
+    assert!(starts.len() >= 3, "{starts:?}");
+    let (gone, kept) = (starts[0], starts[1]);
+    assert_eq!(replica.first_lsn(), gone);
+
+    // Same injection as a rewrite whose rename is not made durable.
+    crate::FAIL_DIR_SYNC.with(|f| f.set(true));
+    let failed = replica.trim(kept, 1).await;
+    crate::FAIL_DIR_SYNC.with(|f| f.set(false));
+    let Err(LogError::Io(err)) = failed else {
+        panic!("directory sync should fail, got {failed:?}");
+    };
+    assert!(
+        err.to_string().contains("injected directory fsync failure"),
+        "{err}"
+    );
+    assert_eq!(replica.first_lsn(), gone);
+    assert!(!c.dir.join(crate::segment_name(gone)).exists());
+    assert_eq!(crate::segment_starts(&c.dir).unwrap()[0], kept);
+
+    // Deletes nothing: the next segment starts above what the log now holds.
+    assert_eq!(replica.trim(kept, 1).await.unwrap(), kept);
+    assert_eq!(replica.first_lsn(), kept);
+    assert!(c.dir.join(crate::segment_name(kept)).exists());
+
+    // The missing LSN is before the log, not a hole in one that still starts there.
+    let mut reader = EnvelopeReader::new(env, c.dir.clone());
+    assert!(reader.read(gone, gone, 1024).await.unwrap().is_none());
+    assert!(reader.read(kept, kept, 1024).await.unwrap().is_some());
+
+    // A deletion whose directory sync succeeds still advances one segment.
+    let next = crate::segment_starts(&c.dir).unwrap()[1];
+    assert_eq!(replica.trim(next, 1).await.unwrap(), next);
+    assert_eq!(replica.first_lsn(), next);
+    assert_eq!(crate::segment_starts(&c.dir).unwrap()[0], next);
+}
