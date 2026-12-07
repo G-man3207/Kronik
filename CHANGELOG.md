@@ -9,8 +9,9 @@ until the v1.0 compatibility promise takes effect.
 - **A cluster replicates a record of the log's full size (#1173).**
   A Raft frame is cut below the `/raft` body limit, which holds one record
   of 128 MiB plus its framing. Other cluster routes stay at 64 MiB. A
-  backlog is no longer one refused frame, and that frame does not take
-  other groups' heartbeats with it.
+  backlog is no longer refused as one frame. A message that does not fit is
+  sent alone, so a size refusal cannot take other groups' heartbeats. A
+  refusal for any other reason still drops the frame.
 
 - **A superseded secret version is no longer served as the one in force (#1298).**
   On a cluster of more than one shard, a reserved built-in version that a

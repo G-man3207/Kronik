@@ -1411,8 +1411,9 @@ A member that was stopped for less than `history` gets the entries it lacks
 from each shard's leader: from the leader's memory, which holds the shard's
 newest 64 MiB (shard 0) or 64 MiB divided by the number of shards and at
 least 1 MiB (the others), and before those from its log files. Those frames
-are cut below the [record size](#record-size) limit, so a backlog of several
-gigabytes is not one refused body. While a voter
+are cut below the `/raft` body limit in [record size](#record-size) (128 MiB
+plus 1 MiB of framing), so a backlog of several gigabytes is not one refused
+body. While a voter
 of a shard lacks a committed entry or is not heard from, `under_replicated`
 is true for the shard in `kronik cluster status` on its leader. If it stays
 true while every member runs, look in the log of the shard's leader. `dropped
