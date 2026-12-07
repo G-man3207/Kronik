@@ -243,7 +243,7 @@ impl SqlActor {
         self.conn
             .restore(MAIN_DB, path, None::<fn(rusqlite::backup::Progress)>)
             .map_err(sqlite)?;
-        self.reset_caches();
+        self.reset_caches().map_err(sqlite)?;
         Ok(())
     }
 
@@ -259,7 +259,7 @@ impl SqlActor {
                 .run_to_completion(1024, std::time::Duration::ZERO, None)
                 .map_err(sqlite)?;
         }
-        self.reset_caches();
+        self.reset_caches().map_err(sqlite)?;
         Ok(())
     }
 
@@ -295,7 +295,7 @@ impl SqlActor {
         )
         .map_err(sqlite)?;
         tx.commit().map_err(sqlite)?;
-        self.reset_caches();
+        self.reset_caches().map_err(sqlite)?;
         Ok(())
     }
 

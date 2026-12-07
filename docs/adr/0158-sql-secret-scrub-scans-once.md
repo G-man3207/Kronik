@@ -1,7 +1,7 @@
 # 0158. A SQL secret is scanned once, then only in rows the turn wrote
 
 - **Status:** Accepted
-- **Date:** 2026-11-18
+- **Date:** 2026-11-18, amended 2026-12-07 (a replaced database reloads scan memory)
 
 ## Context
 
@@ -52,3 +52,11 @@ of a row the scan rewrites can still hold the secret, as it did when
 every turn scanned: the changeset has to name the row it replaces.
 Revisit this if a turn that does not reveal a secret must not be able to
 leave that secret in a cell the next revealing turn does not write.
+
+## Amendment (2026-12-07): a replaced database reloads scan memory
+
+A rebase switch or a snapshot restore replaces the actor file under the
+pooled connection. The connection then reloads which secrets were scanned
+from that file's `_kronik_scrubbed` table, and drops a scan whose changeset
+was not applied. The set from the database just discarded is not that
+memory. Issue #1284.

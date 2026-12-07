@@ -1262,6 +1262,218 @@ fn reopening_an_actor_does_not_rescan_a_scrubbed_secret() {
     a.end_turn(false).unwrap();
 }
 
+/// #1284: replacing the database must not keep the discarded connection's
+/// memory of which secrets were scanned.
+#[test]
+fn a_replaced_database_reloads_scrub_memory() {
+    let leaked = b"sk-live-0123456789";
+    let kept = b"sk-kept-0123456789";
+    let schema = ["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"];
+
+    let mut old = actor("old");
+    reveal(&mut old, leaked, "leaked", 2);
+    // A scan whose changeset is not applied yet must not survive the copy.
+    old.begin_turn(&opts(3, 3, false)).unwrap();
+    old.execute("INSERT INTO notes(body) VALUES ('pending')", &[])
+        .unwrap();
+    old.scrub(&[("pending", b"pending-secret-xx")]).unwrap();
+    let _pending = old.end_turn(true).unwrap();
+    assert!(old.scrub_memory().1, "the unapplied scan was not pending");
+
+    let mut src = actor("src");
+    commit_ok(&mut src, &opts(1, 1, true), &schema, 1);
+    src.begin_turn(&opts(2, 2, false)).unwrap();
+    src.execute(
+        "INSERT INTO notes(body) VALUES (?1)",
+        &[Value::Text(std::str::from_utf8(leaked).unwrap().into())],
+    )
+    .unwrap();
+    let planted = src.end_turn(true).unwrap();
+    src.apply(&planted, 2, &BTreeSet::new()).unwrap();
+    reveal(&mut src, kept, "kept", 3);
+    src.begin_turn(&opts(4, 4, false)).unwrap();
+    src.execute(
+        "INSERT INTO notes(body) VALUES (?1)",
+        &[Value::Text(std::str::from_utf8(kept).unwrap().into())],
+    )
+    .unwrap();
+    let later = src.end_turn(true).unwrap();
+    src.apply(&later, 4, &BTreeSet::new()).unwrap();
+
+    old.copy_from(&src).unwrap();
+    assert_scrub_memory(&old);
+    scrub_copied_secret(&mut old, leaked, 5);
+    assert_kept_is_not_scanned_again(&mut old, kept);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("src.db");
+    src.backup_to(&path).unwrap();
+    let mut restored = actor("restored");
+    reveal(&mut restored, leaked, "leaked", 2);
+    restored.begin_turn(&opts(3, 3, false)).unwrap();
+    restored
+        .execute("INSERT INTO notes(body) VALUES ('pending')", &[])
+        .unwrap();
+    restored
+        .scrub(&[("pending", b"pending-secret-xx")])
+        .unwrap();
+    let _pending = restored.end_turn(true).unwrap();
+    restored.restore_from(&path).unwrap();
+    assert_scrub_memory(&restored);
+    scrub_copied_secret(&mut restored, leaked, 4);
+
+    let mut cleared = actor("cleared");
+    reveal(&mut cleared, leaked, "leaked", 2);
+    assert!(!cleared.scrub_memory().0.is_empty());
+    cleared.clear_at(3).unwrap();
+    let (ids, pending) = cleared.scrub_memory();
+    assert!(ids.is_empty(), "clear_at kept the discarded scan: {ids:?}");
+    assert!(!pending);
+}
+
+fn reveal(a: &mut SqlActor, secret: &[u8], name: &str, lsn: u64) {
+    if a.applied_lsn().unwrap() == 0 {
+        commit_ok(
+            a,
+            &opts(1, 1, true),
+            &["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"],
+            1,
+        );
+    }
+    a.begin_turn(&opts(lsn as u8, lsn as i64, false)).unwrap();
+    a.execute("INSERT INTO notes(body) VALUES ('warm')", &[])
+        .unwrap();
+    a.scrub(&[(name, secret)]).unwrap();
+    let t = a.end_turn(true).unwrap();
+    a.apply(&t, lsn, &BTreeSet::new()).unwrap();
+}
+
+fn table_scrubbed(a: &SqlActor) -> Vec<(String, [u8; 32])> {
+    a.set_host();
+    let exists: i64 = a
+        .conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = '_kronik_scrubbed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if exists == 0 {
+        return Vec::new();
+    }
+    let mut st = a
+        .conn
+        .prepare("SELECT name, value_hash FROM _kronik_scrubbed")
+        .unwrap();
+    let mut rows = st
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .map(|(name, hash)| (name, <[u8; 32]>::try_from(hash).unwrap()))
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+fn assert_scrub_memory(a: &SqlActor) {
+    let (ids, pending) = a.scrub_memory();
+    assert!(
+        !pending,
+        "a scan from the discarded database stayed pending"
+    );
+    assert_eq!(
+        ids,
+        table_scrubbed(a),
+        "scan memory is not the copied table"
+    );
+    assert!(
+        ids.iter().all(|(name, _)| name != "leaked"),
+        "the discarded scan was kept: {ids:?}"
+    );
+    assert!(
+        ids.iter().any(|(name, _)| name == "kept"),
+        "the copied scan was dropped: {ids:?}"
+    );
+}
+
+fn note_bodies(a: &mut SqlActor) -> Vec<String> {
+    a.begin_turn(&opts(9, 9, false)).unwrap();
+    let rows = a.query("SELECT body FROM notes ORDER BY id", &[]).unwrap();
+    a.end_turn(false).unwrap();
+    rows.values
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::Text(s) => s.clone(),
+            other => panic!("expected text, got {other:?}"),
+        })
+        .collect()
+}
+
+fn scrub_copied_secret(a: &mut SqlActor, secret: &[u8], lsn: u64) {
+    a.begin_turn(&opts(lsn as u8, lsn as i64, false)).unwrap();
+    a.execute("INSERT INTO notes(body) VALUES ('probe')", &[])
+        .unwrap();
+    let changed = a.scrub(&[("leaked", secret)]).unwrap();
+    assert!(
+        changed >= 1,
+        "the copied cell still held the discarded secret"
+    );
+    assert!(
+        a.last_scrub_fullscan_steps > 0,
+        "the discarded scan was remembered"
+    );
+    let t = a.end_turn(true).unwrap();
+    a.apply(&t, lsn, &BTreeSet::new()).unwrap();
+    let bodies = note_bodies(a);
+    assert!(
+        bodies.iter().all(|b| !holds(b.as_bytes(), secret)),
+        "the copied cell kept the secret: {bodies:?}"
+    );
+
+    a.begin_turn(&opts(8, 8, false)).unwrap();
+    a.execute("INSERT INTO notes(body) VALUES ('again')", &[])
+        .unwrap();
+    a.scrub(&[("leaked", secret)]).unwrap();
+    assert_eq!(
+        a.last_scrub_fullscan_steps, 0,
+        "the scan of the copied file was not remembered"
+    );
+    a.end_turn(false).unwrap();
+}
+
+fn assert_kept_is_not_scanned_again(a: &mut SqlActor, kept: &[u8]) {
+    a.begin_turn(&opts(7, 7, false)).unwrap();
+    a.execute(
+        "INSERT INTO notes(body) VALUES (?1)",
+        &[Value::Text(format!(
+            "pre-{}-post",
+            std::str::from_utf8(kept).unwrap()
+        ))],
+    )
+    .unwrap();
+    a.scrub(&[("kept", kept)]).unwrap();
+    assert_eq!(
+        a.last_scrub_fullscan_steps, 0,
+        "a secret the copied file had scanned was scanned again"
+    );
+    let t = a.end_turn(true).unwrap();
+    for (_, cs) in &t.changesets {
+        assert!(!holds(cs, kept), "the written cell kept the scanned secret");
+    }
+    a.apply(&t, 7, &BTreeSet::new()).unwrap();
+    let bodies = note_bodies(a);
+    assert!(
+        bodies.iter().any(|b| holds(b.as_bytes(), kept)),
+        "the untouched cell was rewritten, so the seen path scanned: {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("[secret:kept]")),
+        "the written cell was not replaced: {bodies:?}"
+    );
+}
+
 fn blob_of(value: &Value) -> Vec<u8> {
     match value {
         Value::Blob(b) => b.clone(),
