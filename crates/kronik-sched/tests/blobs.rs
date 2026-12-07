@@ -583,6 +583,141 @@ fn a_turn_that_fills_the_store_itself_stops_waiting() {
     let record = p.record(&next);
     assert!(record.effects.is_empty());
 }
+/// #1235: a mailbox message that fills the store itself stays queued, and
+/// the message behind it does not commit. The next start runs the first
+/// message first.
+#[allow(clippy::disallowed_methods)]
+#[test]
+fn a_blob_store_give_up_keeps_the_message_ahead_of_later_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path(), Some(BlobsConfig::default()));
+    let put = post(&p, "b", "put", "size=100");
+    assert!(answer(&put).starts_with("blob "), "{put:?}");
+    let store = p.node.blob_store().unwrap().clone();
+    let reserve = 1u64 << 30;
+    store.set_reserve(reserve);
+    let room = reserve + 100;
+    store.set_free(room);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reading = {
+        let (stop, store) = (stop.clone(), store.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                store.set_free(room);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        })
+    };
+    assert_eq!(
+        answer(&post(&p, "b", "send", "to=a&op=write?size=1000000")),
+        "sent"
+    );
+    assert_eq!(answer(&post(&p, "b", "send", "to=a&op=info")), "sent");
+    let names = || {
+        p.node
+            .store()
+            .db()
+            .mailbox()
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row.input.kind {
+                Some(pb::input::Kind::Message(m)) => m.msg.map(|msg| msg.name),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let queued = std::time::Instant::now();
+    while !names().iter().any(|n| n.starts_with("write")) || !names().iter().any(|n| n == "info") {
+        assert!(
+            queued.elapsed() < std::time::Duration::from_secs(10),
+            "mailbox never held both messages: {:?}",
+            names()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Five attempts sleep 3.1 s. Past that, a worker that moved on would
+    // have committed the following message.
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    let names = names();
+    assert!(
+        names.iter().any(|n| n.starts_with("write")) && names.iter().any(|n| n == "info"),
+        "a message committed during the give-up: {names:?}"
+    );
+    assert!(
+        p.node.store().db().actor("media", "a").unwrap().is_none(),
+        "media/a committed during the give-up"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reading.join().unwrap();
+    drop(p);
+
+    let p = start_proc(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let history = loop {
+        let history = p.node.store().db().history("media", "a", None, 10).unwrap();
+        let pending = p.node.store().db().mailbox().unwrap().len();
+        if history.len() >= 2 && pending == 0 {
+            break history;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the next start did not run both messages: {} turns, {pending} queued",
+            history.len()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let name_at = |lsn| {
+        let turn = p.rt.block_on(async {
+            match p.node.read_record(lsn).await.unwrap().unwrap().record {
+                Record::TurnRecord(t) => t,
+                other => panic!("{other:?}"),
+            }
+        });
+        match turn.input.unwrap().kind.unwrap() {
+            pb::input::Kind::Message(m) => m.msg.unwrap().name,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Newest first.
+    assert!(
+        name_at(history[1].lsn).starts_with("write"),
+        "the first message was not the write: {}",
+        name_at(history[1].lsn)
+    );
+    assert_eq!(name_at(history[0].lsn), "info");
+    assert!(history[1].lsn < history[0].lsn);
+}
+
+fn post(p: &Proc, key: &str, op: &str, query: &str) -> TurnResult {
+    p.rt.block_on(async {
+        wait_turn(
+            p.node
+                .ingress(
+                    ActorRef::parse(&format!("media/{key}")).unwrap(),
+                    pb::HttpInput {
+                        method: "POST".into(),
+                        path: format!("/media/{key}/{op}"),
+                        query: query.into(),
+                        body: Some(pb::Body {
+                            value: Some(inline(b"")),
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    })
+}
 
 /// Real files. Renames into `objects/` (naming a blob) fail with an I/O
 /// error while `fail` is set; otherwise they, and the syncs of `objects/`
