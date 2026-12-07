@@ -22,9 +22,10 @@
 //! fails its CRC or LSN check is a torn tail and is truncated durably,
 //! unless that entry is at or below the LSN the caller knows to be
 //! acknowledged ([`LogConfig::acknowledged_through`]): that is
-//! `STORAGE_CORRUPT`, and nothing is truncated. Any such failure in a closed
-//! segment, and any entry that passes its CRC but does not decode or
-//! validate, is `STORAGE_CORRUPT`.
+//! `STORAGE_CORRUPT`, and nothing is truncated. A valid header with no record
+//! is the crash after that header's fsync: the last record is the previous
+//! segment's, not none. Any such failure in a closed segment, and any entry
+//! that passes its CRC but does not decode or validate, is `STORAGE_CORRUPT`.
 //!
 //! Record size: a writer never appends a body larger than [`MAX_RECORD`]
 //! ([`LogError::TooLarge`], nothing written). Readers accept a larger entry
@@ -278,6 +279,13 @@ fn header_bytes(branch: &str, start_lsn: Lsn) -> Vec<u8> {
     let crc = crc32c::crc32c(&h);
     h.extend_from_slice(&crc.to_le_bytes());
     h
+}
+
+/// Header bytes of a segment starting at `start_lsn`. Tests plant one to
+/// stand in for a crash after the header fsync and before the first record.
+#[doc(hidden)]
+pub fn segment_header(branch: &str, start_lsn: Lsn) -> Vec<u8> {
+    header_bytes(branch, start_lsn)
 }
 
 struct Header {
@@ -908,8 +916,10 @@ pub struct Opened {
     /// The first LSN the log holds (the oldest segment's start; later than
     /// 1 after compaction or for a fork's log).
     pub first_lsn: Lsn,
-    /// The last valid record at open, when the log holds one. After replay
-    /// drains to [`Self::next_lsn`] this is the applied head's file position.
+    /// The last valid record at open, when the log holds one. A header-only
+    /// active segment reports the previous segment's last record. After
+    /// replay drains to [`Self::next_lsn`] this is the applied head's file
+    /// position.
     pub last_record: Option<(Lsn, Position)>,
 }
 
@@ -1053,6 +1063,13 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                     // entry so open refuses it and leaves the file alone.
                     let scan = scan_entries(&image, &h, h.start_lsn, Lsn::MAX, no_records)?;
                     last_record = scanned_last(start, &scan);
+                    // Header fsynced, no record yet: the applied head is still
+                    // the previous segment's. A later apply does not publish it.
+                    if last_record.is_none()
+                        && let Some(&prev) = starts.iter().rev().nth(1)
+                    {
+                        last_record = last_record_in(env, &cfg.dir, prev).await?;
+                    }
                     // Kind 255 consumes no LSN, so a CRC-valid one must not
                     // license truncating an acknowledged suffix.
                     if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {

@@ -909,17 +909,68 @@ async fn crc_valid_undecodable_body_is_corrupt_at_open() {
 #[tokio::test(flavor = "multi_thread")]
 async fn torn_header_of_new_segment_is_recreated() {
     let h = harness();
-    let (log, _, _rx) = h.open().await.unwrap();
+    let (log, _, mut rx) = h.open().await.unwrap();
     log.append(samples()[3].clone()).await.unwrap();
+    let committed = rx.recv().await.unwrap();
     drop(log);
     // A crash while rolling left a partial header for lsn 2.
     std::fs::write(h.cfg.dir.join(segment_name(2)), b"KRN").unwrap();
     let (log, opened, _rx) = h.open().await.unwrap();
     assert!(opened.recreated_active);
     assert_eq!(opened.next_lsn, 2);
+    assert_eq!(
+        opened.last_record,
+        Some((committed.lsn, committed.pos)),
+        "a torn header still reports the previous segment's last record"
+    );
     assert_eq!(log.append(samples()[4].clone()).await.unwrap(), 2);
     drop(log);
     assert_eq!(h.read_all().await.unwrap().len(), 2);
+}
+
+/// A roll fsyncs the new segment's header before its first record. That
+/// window must not hide the applied record's position.
+#[tokio::test(flavor = "multi_thread")]
+async fn header_only_active_segment_reports_the_previous_record() {
+    let mut h = harness();
+    let (log, opened, _rx) = h.open().await.unwrap();
+    assert_eq!(opened.last_record, None);
+    drop(log);
+    let (log, opened, mut rx) = h.open().await.unwrap();
+    assert_eq!(
+        opened.last_record, None,
+        "a header-only first segment is an empty log"
+    );
+    log.append(samples()[3].clone()).await.unwrap();
+    let committed = rx.recv().await.unwrap();
+    drop(log);
+
+    let (log, opened, _rx) = h.open().await.unwrap();
+    assert_eq!(opened.last_record, Some((committed.lsn, committed.pos)));
+    drop(log);
+
+    // The production window: footer fsynced, new header fsynced, no record.
+    let path = h.segment_files().pop().unwrap();
+    let mut closed = std::fs::read(&path).unwrap();
+    let payload = footer_payload(&turn_offsets(&closed)).unwrap();
+    encode_raw_entry(0, FOOTER_KIND, &payload, &mut closed);
+    std::fs::write(&path, &closed).unwrap();
+    let next = committed.lsn + 1;
+    let planted = header_bytes(&h.cfg.branch, next);
+    std::fs::write(h.cfg.dir.join(segment_name(next)), &planted).unwrap();
+
+    h.cfg.acknowledged_through = committed.lsn;
+    let (log, opened, _rx) = h.open().await.unwrap();
+    assert!(!opened.recreated_active);
+    assert_eq!(opened.truncated_bytes, 0);
+    assert_eq!(opened.next_lsn, next);
+    assert_eq!(opened.last_record, Some((committed.lsn, committed.pos)));
+    assert_eq!(
+        std::fs::read(h.cfg.dir.join(segment_name(next))).unwrap(),
+        planted,
+        "open rewrote the empty segment"
+    );
+    assert_eq!(log.append(samples()[4].clone()).await.unwrap(), next);
 }
 
 #[tokio::test(flavor = "multi_thread")]

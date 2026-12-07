@@ -116,3 +116,60 @@ async fn stopped_original_native_role_denies_a_capture_waiting_on_actual_deploy_
     assert!(node.capture_system_export_reader().await.is_err());
     drop(deploy);
 }
+
+/// A crash after the new segment's header is fsynced must not hide the
+/// applied head from a native source capture.
+#[test]
+fn native_capture_reads_the_head_after_a_header_only_segment() {
+    let data = tempfile::tempdir().unwrap();
+    let (lsn, log_dir, branch) = {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let node = crate::start_local(
+                Env::real(tokio::runtime::Handle::current()),
+                data.path(),
+                NodeConfig::default(),
+            )
+            .await
+            .unwrap();
+            let lsn = append(&node, "before-the-empty-segment").await;
+            (
+                lsn,
+                node.reader.dir().to_path_buf(),
+                node.branch().to_owned(),
+            )
+        })
+    };
+    let next = lsn + 1;
+    std::fs::write(
+        log_dir.join(kronik_log::segment_name(next)),
+        kronik_log::segment_header(&branch, next),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let node = crate::start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            data.path(),
+            NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        let reader = node.capture_system_export_reader().await.unwrap();
+        let SourcePos::Actor {
+            shard: None,
+            lsn: head,
+        } = reader.point().source
+        else {
+            panic!("actual native source");
+        };
+        assert_eq!(head, lsn);
+        let page = reader.page(0, 256, 4 << 20).await.unwrap();
+        assert_eq!(page.scanned_through, lsn);
+        assert!(
+            page.records
+                .iter()
+                .any(|(_, committed)| committed.lsn == lsn)
+        );
+    });
+}
