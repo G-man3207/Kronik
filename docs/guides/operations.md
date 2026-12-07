@@ -540,7 +540,7 @@ and [0104](../adr/0104-admin-ui-as-a-public-api-client.md).
 | `timeout` | `"30s"` | After this, the client gets `504 GATEWAY_TIMEOUT` while the turn still completes | `--gateway-timeout-ms` |
 | `idempotency_header` | `"Idempotency-Key"` | The header the gateway reads as the idempotency key, compared without regard to case. An empty name is `BAD_REQUEST` at start | |
 | `idempotency_ttl` | `"24h"` | How long the gateway keeps a response for retries with the same `Idempotency-Key` | |
-| `trusted_proxies` | `[]` | Reverse proxies, as addresses or CIDR blocks (`["127.0.0.1", "10.0.0.0/8"]`). One client address may hold a quarter of the gateway's connections; a trusted proxy, which carries many users' traffic, may hold all of them. A connection over its client's share gets `503 UNAVAILABLE` with `connection: close`. Only these peers may set the request's subject (`privacy.subject_from`). An empty list trusts nobody, and `kronik serve` refuses to start when `subject_from` is set and the list is empty: otherwise any client could choose the subject and replay that subject's saved response. A subject header or `jwt:` claim from a peer that is not listed gets `400 BAD_REQUEST`. IPv4-mapped entries (`::ffff:10.0.0.0/104`) mean their IPv4 block | |
+| `trusted_proxies` | `[]` | Reverse proxies, as addresses or CIDR blocks (`["127.0.0.1", "10.0.0.0/8"]`). One client address may hold a quarter of the gateway's connections; a trusted proxy, which carries many users' traffic, may hold all of them. A connection over its client's share gets `503 UNAVAILABLE` with `connection: close`. Only these peers may set the request's subject (`privacy.subject_from`). An empty list trusts nobody, and `kronik serve` refuses to start when `subject_from` is set and the list is empty: otherwise any client could choose the subject and replay that subject's saved response. A subject header or `jwt:` claim from a peer that is not listed gets `400 BAD_REQUEST`. IPv4-mapped entries (`::ffff:10.0.0.0/104`) mean their IPv4 block. Cluster members are not listed here: a follower's forward is a hop of its own (see [A cluster](#a-cluster)) | |
 | `preview_domain` | none | The domain whose subdomains serve preview forks (`<id>.<domain>`), best a separate registrable domain; see [previews](#previews). With it, previews answer only there, not under `/__preview/`. With `[tls] mode = "acme"` it needs `dns01_hook` (the `*.<domain>` certificate); with `mode = "files"` the certificate must cover `*.<domain>`. It must not be, or be a parent of, a `[tls] domains` name. Lowercase, without scheme or port | |
 | `upload_min_rate` | `"8KiB"` | Bytes per second a request body read as it arrives (one a kind whose code reads blobs may turn into a blob) must average over the last `upload_rate_window`, once `upload_rate_grace` has passed; slower is `408 UPLOAD_TOO_SLOW`. Such a body has no whole-body timeout, only the idle timeout between chunks, so without this a client sending a byte now and then holds its connection and its upload indefinitely. `"0B"` turns the check off | |
 | `upload_rate_window` | `"30s"` | The window `upload_min_rate` averages over | |
@@ -1279,6 +1279,20 @@ leader is still leading. When `[tls]` is `off` and the gateway listens on an
 address the other members can reach, the forward is plaintext HTTP and
 carries the request, including its body and headers, in the clear. Turn TLS
 on to protect it. The cluster port stays mutually authenticated TLS either way.
+
+A follower's forward is a hop, not another client
+([ADR 0183](../adr/0183-a-member-forward-is-not-the-client.md)). It appends
+the address it accepted and sets `X-Kronik-Forward`, which the leader checks
+with the cluster key against the TCP source it sees and that appended
+address. On a match, the appended address is the peer: the subject is
+accepted only when that address is in `trusted_proxies`. The hop is exempt
+from the gateway's per-client connection share: it is not counted as the
+follower, and it is not counted as the appended client. Do not add members to
+`trusted_proxies`. The default stays empty. A request that is not a matching
+hop is still the TCP peer's, so a client cannot set the subject or the
+client address by writing the header. A NAT between members changes the
+source the leader sees, the check fails, and the hop is an ordinary client:
+the address a member dials from has to be the one the leader accepts.
 
 `kronik send` to an actor of another shard waits through an election as
 well. If that shard's leader refuses before it queues the turn, the command

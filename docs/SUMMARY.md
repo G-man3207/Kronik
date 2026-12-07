@@ -182,3 +182,4 @@
 - [ADR 0180: Connections and foreign calls in a cluster of several shards](adr/0180-connections-and-foreign-calls-in-a-cluster.md)
 - [ADR 0181: Privacy mode and erasure in a cluster of several shards](adr/0181-privacy-mode-and-erasure-in-a-cluster.md)
 - [ADR 0182: A follower's gateway hop speaks TLS when the gateway does](adr/0182-a-followers-gateway-hop-speaks-tls.md)
+- [ADR 0183: A member forward is not the client](adr/0183-a-member-forward-is-not-the-client.md)

@@ -151,7 +151,12 @@ address, which forwards each request to the leader's gateway and answers
 the gateway speaks TLS, that forward dials with TLS and checks the leader's
 member certificate ([ADR 0182](../adr/0182-a-followers-gateway-hop-speaks-tls.md));
 a handshake failure is `UNAVAILABLE`, not `NOT_LEADER`. With TLS off, the
-forward is plaintext. The API socket and the API's listener are the leader's
+forward is plaintext. The follower appends the client's address and a pin
+the leader checks ([ADR 0183](../adr/0183-a-member-forward-is-not-the-client.md));
+on a match that address is the peer, so the subject follows the client. The
+hop is exempt from the per-client connection share, not counted as the
+follower or as that client. Members are not added to
+`trusted_proxies`. The API socket and the API's listener are the leader's
 alone;
 `kronik cluster status` works on every member over the cluster port. A
 member under the nonroot service (M21) binds its listeners before it gives

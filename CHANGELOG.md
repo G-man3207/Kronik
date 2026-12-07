@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A follower's gateway hop is not the client (#1232).**
+  The leader accepts `X-Kronik-Forward` only when it is a MAC, under the
+  cluster key, of the connection's source and the address the follower
+  appended. That address is the peer: the subject is accepted when it
+  would have been from there. The hop is exempt from the gateway's
+  per-client connection share; it is not counted as the follower or as
+  the appended client. Members are not added to `trusted_proxies`.
+
 - **A timer rescheduled while the node is starting fires at the new due (#1243).**
   The wheel was filled from timer rows read before a recovered turn ran. A
   reschedule that committed in that window was put back at the old due, and

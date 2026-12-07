@@ -972,7 +972,9 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     let mut gateway =
         Gateway::new(node.clone(), gateway_config(&config)).with_preview(proposals.clone());
     if let Some(cluster) = &cluster {
-        gateway = gateway.with_shards(cluster.router());
+        gateway = gateway
+            .with_member_forward(crate::cluster::load_member_forward(&config)?)
+            .with_shards(cluster.router());
     }
     let gateway = Arc::new(gateway);
     if let Some(cluster) = &cluster {

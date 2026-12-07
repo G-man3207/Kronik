@@ -364,6 +364,28 @@ impl SlotHandle {
     fn release(&self) {
         drop(lock(&self.0).take());
     }
+
+    /// Counts a deferred connection against `peer`, unless it is a member
+    /// hop. `false` when that peer is already over its share.
+    fn classify(&self, peer: IpAddr, member: bool) -> bool {
+        let mut guard = lock(&self.0);
+        let Some(slot) = guard.as_mut() else {
+            return true;
+        };
+        if !slot.pending {
+            return true;
+        }
+        slot.pending = false;
+        if member {
+            return true;
+        }
+        if slot.slots.begin_count(peer) {
+            slot.client = Some(peer);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Serves HTTP/1.1 on one connection, with upgrades for WebSockets (M24),
@@ -387,6 +409,11 @@ where
                 .then(|| hyper::upgrade::on(&mut req));
             let (parts, body) = req.into_parts();
             let head = head_of(&parts, peer);
+            // A member hop is exempt. Anyone else deferred at accept is
+            // counted now, and refused here if they are over their share.
+            if !slot.classify(peer, gw.member_client(&head).is_some()) {
+                return Ok(over_share());
+            }
             let resp = match gw.classify(&head) {
                 // The body phase reads the body as it arrives (M25 §6.2).
                 RequestKind::Http => {
@@ -471,7 +498,30 @@ impl Slots {
             _total: total,
             slots: self.clone(),
             client: counted,
+            pending: false,
         })
+    }
+
+    /// A slot whose first request decides the per-client count. A member
+    /// hop stays uncounted, so a follower is not refused at accept.
+    fn take_pending(self: &Arc<Self>, total: OwnedSemaphorePermit) -> Slot {
+        Slot {
+            _total: total,
+            slots: self.clone(),
+            client: None,
+            pending: true,
+        }
+    }
+
+    /// Counts `client` against its share. `false` when that share is full.
+    fn begin_count(&self, client: IpAddr) -> bool {
+        let mut clients = lock(&self.clients);
+        let open = clients.entry(client).or_insert(0);
+        if *open >= self.per_client {
+            return false;
+        }
+        *open += 1;
+        true
     }
 }
 
@@ -479,8 +529,11 @@ impl Slots {
 struct Slot {
     _total: OwnedSemaphorePermit,
     slots: Arc<Slots>,
-    /// The client whose share it counts against; none for a trusted proxy.
+    /// The client whose share it counts against; none for a trusted proxy
+    /// or a verified member hop.
     client: Option<IpAddr>,
+    /// The first request decides the count (member hop, or a client).
+    pending: bool,
 }
 
 impl Drop for Slot {
@@ -505,7 +558,12 @@ enum Accepted {
     Refused(TcpStream, SocketAddr, OwnedSemaphorePermit),
 }
 
-async fn accept(listener: &TcpListener, slots: &Arc<Slots>, trusted: &[IpNet]) -> Accepted {
+async fn accept(
+    listener: &TcpListener,
+    slots: &Arc<Slots>,
+    trusted: &[IpNet],
+    defer_client_cap: bool,
+) -> Accepted {
     let mut failures = 0;
     loop {
         // The semaphore is never closed, so this waits for a free slot.
@@ -515,6 +573,12 @@ async fn accept(listener: &TcpListener, slots: &Arc<Slots>, trusted: &[IpNet]) -
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let proxy = trusted.iter().any(|net| net.contains(peer.ip()));
+                // shortcut: a member pin is checked after the head, so a
+                // non-member holds a total slot until then. Upgrade when the
+                // pin can be checked before the slot is taken.
+                if defer_client_cap && !proxy {
+                    return Accepted::Served(stream, peer, slots.take_pending(total));
+                }
                 if let Some(slot) = slots.take(peer.ip(), proxy, total) {
                     return Accepted::Served(stream, peer, slot);
                 }
@@ -536,12 +600,7 @@ async fn accept(listener: &TcpListener, slots: &Arc<Slots>, trusted: &[IpNet]) -
 /// close`, so that a proxy in front can say so too. What the client sends
 /// meanwhile is read, so that closing is no reset that loses the answer.
 async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
-    let body = kronik_core::error::ApiError::new(
-        kronik_core::error::ErrorCode::Unavailable,
-        "too many connections from this address; try again shortly",
-    )
-    .to_json()
-    .to_string();
+    let body = share_exceeded();
     let response = format!(
         "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
          content-length: {}\r\nconnection: close\r\nretry-after: 1\r\n\r\n{body}",
@@ -559,6 +618,29 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
     }
 }
 
+fn share_exceeded() -> String {
+    kronik_core::error::ApiError::new(
+        kronik_core::error::ErrorCode::Unavailable,
+        "too many connections from this address; try again shortly",
+    )
+    .to_json()
+    .to_string()
+}
+
+/// The same refusal as [`refuse`], once the head has been read.
+fn over_share() -> hyper::Response<ResponseBody> {
+    let body = share_exceeded();
+    with_body(
+        503,
+        &[
+            ("content-type".into(), "application/json".into()),
+            ("connection".into(), "close".into()),
+            ("retry-after".into(), "1".into()),
+        ],
+        ResponseBody::Inline(body.into_bytes()),
+    )
+}
+
 /// Serves until the task is dropped, with at most `max_connections` open,
 /// over TLS with `tls` when given (from [`crate::tls::start`]). Each
 /// connection is a task. A TLS-ALPN-01 validation by an ACME CA ends after
@@ -572,7 +654,14 @@ pub async fn serve(
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let slots = Slots::new(max_connections);
     loop {
-        match accept(&listener, &slots, &gateway.cfg.trusted_proxies).await {
+        match accept(
+            &listener,
+            &slots,
+            &gateway.cfg.trusted_proxies,
+            gateway.defers_client_cap(),
+        )
+        .await
+        {
             Accepted::Served(stream, peer, slot) => {
                 let Some(acceptor) = acceptor.clone() else {
                     tokio::spawn(serve_connection(stream, gateway.clone(), peer.ip(), slot));
