@@ -458,6 +458,12 @@ impl OperationOrigin {
     }
 }
 
+/// Drops a closed segment a privacy reseal rewrote in place, so a follower
+/// is not served the bytes from before the rewrite. `start` and `through`
+/// are that segment's first and last LSN.
+pub type SegmentRewritten =
+    Arc<dyn Fn(Lsn, Lsn) -> kronik_core::env::BoxFuture<'static, ()> + Send + Sync>;
+
 pub struct Node {
     pub(crate) env: Env,
     pub(crate) cfg: NodeConfig,
@@ -551,6 +557,24 @@ pub struct Node {
     /// How often retention compacted the index rows (`db.compact`).
     pub(crate) db_compactions: std::sync::atomic::AtomicU64,
     me: Weak<Node>,
+    /// Set when this node leads a cluster shard: drops that group's cached
+    /// envelopes after a reseal rewrites a closed segment.
+    segment_rewritten: Mutex<Option<SegmentRewritten>>,
+}
+
+impl Node {
+    /// Tells this node which group's caches to drop after a reseal rewrites
+    /// a closed segment. A node that does not lead a shard has none.
+    pub fn on_segment_rewritten(&self, hook: SegmentRewritten) {
+        *lock(&self.segment_rewritten) = Some(hook);
+    }
+
+    pub(crate) async fn note_segment_rewritten(&self, start: Lsn, through: Lsn) {
+        let hook = lock(&self.segment_rewritten).clone();
+        if let Some(hook) = hook {
+            hook(start, through).await;
+        }
+    }
 }
 
 /// Segments in flight: decoding a segment (and preparing its catch-up rows)
@@ -1032,6 +1056,7 @@ impl Node {
             edge: cluster::edge(&config),
             outboxes: cluster::Outboxes::default(),
             me: me.clone(),
+            segment_rewritten: Mutex::new(None),
             foreign: config.foreign.0.clone(),
             cfg: config,
         });

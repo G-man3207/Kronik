@@ -3406,6 +3406,19 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
     })
 }
 
+/// Drops shard `shard`'s cached envelopes after its node reseals a closed
+/// segment. The group is looked up each time: a restart opens a new one.
+fn on_rewritten_segment(member: Arc<Member>, shard: u32) -> kronik_sched::SegmentRewritten {
+    Arc::new(move |start, through| {
+        let member = member.clone();
+        Box::pin(async move {
+            if let Some(group) = member.group(shard) {
+                group.segment_rewritten(start, through).await;
+            }
+        })
+    })
+}
+
 impl Cluster {
     /// Starts the member when the data directory belongs to a cluster, and
     /// the nodes of the shards above 0 it comes to lead: each on
@@ -3705,6 +3718,7 @@ impl Cluster {
     }
 
     pub fn set_node(&self, node: Arc<kronik_sched::Node>) {
+        node.on_segment_rewritten(on_rewritten_segment(self.member.clone(), 0));
         let _ = self.node.set(node.clone());
         self.ctx.running.set(0, node.clone(), None);
         let ctx = self.ctx.clone();
@@ -3836,6 +3850,7 @@ impl Ctx {
                     continue;
                 }
             };
+            node.on_segment_rewritten(on_rewritten_segment(self.member.clone(), s));
             let _ = slot.set(node.clone());
             let gateway = Arc::new(Gateway::new(node.clone(), self.gateway.clone()));
             self.running.set(s, node.clone(), Some(gateway));

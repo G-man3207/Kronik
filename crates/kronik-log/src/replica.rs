@@ -377,7 +377,9 @@ impl Replica {
 pub struct EnvelopeReader {
     env: Env,
     dir: PathBuf,
-    /// The segment read last and its image, if it was a closed one.
+    /// The segment read last and its image, if it was a closed one. A
+    /// privacy reseal rewrites that file in place; [`Self::forget_segment`]
+    /// drops the image, because the reader does not watch the file.
     cached: Option<(Lsn, Arc<Vec<u8>>)>,
 }
 
@@ -393,6 +395,18 @@ impl EnvelopeReader {
     /// Forgets what it read: the log's segments were cut or replaced.
     pub fn forget(&mut self) {
         self.cached = None;
+    }
+
+    /// Drops one cached closed segment, the one a privacy reseal rewrote
+    /// in place. A segment it did not cache is left unread.
+    pub fn forget_segment(&mut self, start: Lsn) {
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == start)
+        {
+            self.cached = None;
+        }
     }
 
     /// Envelopes from `from` through at most `upto`, within one segment and

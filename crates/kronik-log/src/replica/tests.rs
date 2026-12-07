@@ -251,6 +251,61 @@ async fn a_reader_serves_what_a_segment_gained_after_it_read_it_active() {
     assert_eq!((bytes, count), want);
 }
 
+/// A privacy reseal rewrites a closed segment in place. The reader keeps
+/// serving the image from before that rewrite until it is told (#1254).
+#[tokio::test]
+async fn a_rewritten_closed_segment_is_served_only_after_its_cache_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 300);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    let mut n = 0u32;
+    while crate::segment_starts(&c.dir).unwrap().len() < 2 {
+        replica.append_record(&policy(n)).await.unwrap();
+        n += 1;
+        assert!(n < 40, "the segment never closed");
+    }
+    let starts = crate::segment_starts(&c.dir).unwrap();
+    let (start, end) = (starts[0], starts[1] - 1);
+    let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
+    let cached = reader.read(start, end, usize::MAX).await.unwrap().unwrap();
+    let path = c.dir.join(crate::segment_name(start));
+    let rewrite = |suffix: &'static str| {
+        crate::rewrite_segment(&path, move |_lsn, record| {
+            let kronik_proto::Record::Policy(p) = record else {
+                return Ok(false);
+            };
+            p.rules_toml.push_str(suffix);
+            Ok(true)
+        })
+        .unwrap();
+    };
+    rewrite("-b");
+    assert_eq!(
+        reader.read(start, end, usize::MAX).await.unwrap().unwrap(),
+        cached,
+        "the cache keeps the pre-rewrite image until it is told"
+    );
+    reader.forget_segment(start);
+    let fresh = reader.read(start, end, usize::MAX).await.unwrap().unwrap();
+    assert_ne!(fresh, cached);
+    let mut disk = EnvelopeReader::new(env.clone(), c.dir.clone());
+    assert_eq!(
+        fresh,
+        disk.read(start, end, usize::MAX).await.unwrap().unwrap()
+    );
+    // Truncate and snapshot install still drop the reader through forget().
+    rewrite("-c");
+    reader.forget();
+    let after = reader.read(start, end, usize::MAX).await.unwrap().unwrap();
+    disk.forget();
+    assert_eq!(
+        after,
+        disk.read(start, end, usize::MAX).await.unwrap().unwrap()
+    );
+    assert_ne!(after, fresh);
+}
+
 #[tokio::test]
 async fn a_followers_log_is_trimmed_by_whole_segments_and_reset_behind_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();
