@@ -2652,7 +2652,7 @@ Below the reserve:
   `BLOB_STORE_FULL` after five attempts in a row that each began with room
   above the reserve and still met it. Nothing of it is recorded: a message
   stays queued, and an open turn runs again at the next start, ahead of
-  that actor's later inputs, which wait until then.
+  that actor's later inputs, which wait until that input commits.
 
 `kronik_blob_store_below_reserve` is 1 meanwhile, and `/v1/health` and
 `/healthz` say `"blobs_low_disk": true`. Turns without blobs are not affected.
@@ -3379,8 +3379,8 @@ what holds the log:
   execution id) ends when that is back. If the re-run ends `UNAVAILABLE`
   instead, the daemon retries it twelve times (about 36 s) and then logs
   `the re-run of an open turn is still UNAVAILABLE after this start's
-  retries`; the next start tries again. Until that start, that actor's
-  later inputs do not run. It does that on three starts in
+  retries`; the next start tries again. While a start leaves the re-run
+  open, that actor's later inputs do not run. It does that on three starts in
   all. On the third it logs `... after its last allowed start: the turn is
   closed as failed`, and the closing record is in `kronik history` as a
   failed `UNAVAILABLE` turn, with its input and recorded effects. A message
