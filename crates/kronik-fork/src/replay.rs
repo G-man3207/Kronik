@@ -28,7 +28,9 @@ use kronik_runtime::{
     TurnRequest,
 };
 use kronik_sched::body_subject;
-use kronik_sched::effects::{map_call_outcome, outcome_of_fetch, outcome_of_send_now};
+use kronik_sched::effects::{
+    erased_subject_blob, map_call_outcome, outcome_of_fetch, outcome_of_send_now,
+};
 use kronik_sched::host::{SqlHandle, SqlTurn};
 use kronik_store::Store;
 use kronik_store::db::message_input;
@@ -3512,7 +3514,10 @@ impl ReplayGate {
                 state.personal |= turn.personal;
                 state.unverified_callee |= turn.erased;
             }
-            let outcome = match (map_call_outcome(o)?, recorded_erased) {
+            let outcome = match (
+                map_call_outcome(o, |blob| erased_subject_blob(sealer, blob))?,
+                recorded_erased,
+            ) {
                 (CallOutcome::Ok(Some(reply)), Some(error))
                     if reply
                         .body

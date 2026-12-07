@@ -186,6 +186,29 @@ pub fn is_erased(s: &pb::Sealable) -> bool {
     matches!(&s.value, Some(pb::sealable::Value::Sealed(x)) if x.ciphertext.is_empty())
 }
 
+/// Whether an HTTP response holds an erasure (ADR 0123): a tombstoned
+/// header or inline body, or a blob `blob_erased` says belonged to an
+/// erased subject. A tombstone decides on its own; the blob check is not
+/// consulted then, so a keystore miss cannot hide a header that is already
+/// gone.
+pub fn http_answer_erased(
+    response: &pb::HttpResponse,
+    mut blob_erased: impl FnMut(&pb::BlobRef) -> bool,
+) -> bool {
+    if response
+        .headers
+        .iter()
+        .any(|header| header.value.as_ref().is_some_and(is_erased))
+    {
+        return true;
+    }
+    match response.body.as_ref().and_then(|body| body.value.as_ref()) {
+        Some(pb::body::Value::Inline(body)) => is_erased(body),
+        Some(pb::body::Value::Blob(blob)) => blob_erased(blob),
+        None => false,
+    }
+}
+
 fn tombstone(version: u32) -> pb::Sealed {
     pb::Sealed {
         key_version: version,
