@@ -47,6 +47,11 @@ pub enum RunFault {
     LoseAnswer,
     DuplicateAnswer,
     Internal,
+    /// Deliver the batch to the other shard, so its node refuses with
+    /// `NOT_LEADER` before enqueue.
+    NotOnShard,
+    /// A leader's refusal before enqueue, without running the turn.
+    NotQueued,
 }
 
 fn is_frame(job: &RemoteJob) -> bool {
@@ -107,9 +112,23 @@ impl ClusterLink for Link {
             return Box::pin(async move { Ok(vec![failed; jobs.len()]) });
         }
         let fault = self.next_run_fault.lock().unwrap().take();
+        let node = if matches!(fault, Some(RunFault::NotOnShard)) {
+            self.node(shard ^ 1)
+        } else {
+            node
+        };
         Box::pin(async move {
             if matches!(fault, Some(RunFault::NoLeader)) {
                 return Err(ApiError::new(ErrorCode::NotLeader, "no leader"));
+            }
+            if matches!(fault, Some(RunFault::NotQueued)) {
+                let refused = RemoteDone {
+                    error_code: ErrorCode::Internal.as_str().into(),
+                    error_message: "delivery lookup failed".into(),
+                    not_queued: true,
+                    ..RemoteDone::default()
+                };
+                return Ok(vec![refused; jobs.len()]);
             }
             let mut answer = node?.run_remote(jobs).await;
             match fault {

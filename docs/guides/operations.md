@@ -1271,10 +1271,14 @@ of shard 0. A request that fails with `NOT_LEADER` during an election is
 safe to retry with the same `Idempotency-Key`.
 
 `kronik send` to an actor of another shard waits through an election as
-well. If it fails and says the message may have run, that shard's leader
-may have committed the turn although its answer was lost: run
-`kronik history <KIND/KEY>` before sending again, since a new `send` is a
-new message, not a retry of the first.
+well. If that shard's leader refuses before it queues the turn, the command
+returns that error: `NOT_LEADER` is retried until a leader of the actor's
+shard accepts it, and a node that has already stopped answers `UNAVAILABLE`
+with its stop text. Neither says the message may have run. If it fails and
+says the message may have run, that shard's leader may have committed the
+turn although its answer was lost: run `kronik history <KIND/KEY>` before
+sending again, since a new `send` is a new message, not a retry of the
+first.
 
 To take a member out, run `kronik cluster leave` on it while its daemon
 runs; it returns once every shard has removed the member, and then you stop
@@ -1326,10 +1330,13 @@ until its turn has committed, a `kronik send` until its client stops waiting.
 Meanwhile the sender pings the connection every 5 s (HTTP/2). The attempt
 fails when the connection breaks, when a ping has no answer within 5 s, or
 when the sender's member has not heard from the shard's leader for an election
-timeout (about a second) or hears from another one. It is then sent again
-until the shard answers, and the input runs once. So a connection that died
-without a word is given up within 10 s, and an input that waits longer on a
-live one is behind other turns of its shard.
+timeout (about a second) or hears from another one. A message or a call is
+then sent again until the shard answers, and the input runs once. A
+connection that died without a word is given up within 10 s, and an input
+that waits longer on a live one is behind other turns of its shard. A
+`kronik send` whose leader refused before queueing the turn, other than
+`NOT_LEADER`, is returned as that error instead. One that says the message
+may have run is not sent again either.
 
 A call that the caller's timeout ends is recorded as a timeout in both cases.
 To tell them apart, look at the shard in `kronik cluster status` on the

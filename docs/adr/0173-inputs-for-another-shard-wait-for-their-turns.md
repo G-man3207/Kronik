@@ -3,7 +3,7 @@
 - **Status:** Accepted (decided under the [maintainers' delegation of the
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-01)
-- **Date:** 2026-12-01
+- **Date:** 2026-12-01, amended 2026-12-06 (#1170) and 2026-12-07 (#1237)
 
 ## Context
 
@@ -49,13 +49,19 @@ A call or outbox message can be retried after a lost `/run/<s>` answer
 or the leader's own `INTERNAL`: the leader deduplicates it, and answers a
 resend from the call's saved outcome or the message's delivery. An
 operator's root input (`kronik send`) has no recorded outcome indexed by
-message id. Retry it only if the link refused the batch before dispatch
-(`NOT_LEADER`: no leader was known, the endpoint did not run that shard,
-or no connection to the leader could be made). A lost or malformed reply,
-or the turn's own `INTERNAL`, does not establish that the turn did not
-run. In that case return the error, say that the message may have run, and
-point the operator to the actor's history. A new `send` is a new root, not
-a retry of the old one (amended 2026-12-06, #1170).
+message id. Retry it when the turn was not queued and the refusal is
+`NOT_LEADER`: the link refused the batch before dispatch (no leader was
+known, the endpoint did not run that shard, or no connection to the leader
+could be made), or the leader answered that it does not run that actor's
+shard. A refusal before the turn was queued that is not `NOT_LEADER` — the
+node had already stopped (`UNAVAILABLE`), or a lookup failed before enqueue
+(`INTERNAL`) — is returned as that error. The turn did not run, so the
+answer does not say it may have. A lost or malformed reply, or `INTERNAL`
+from a turn that was queued, does not establish that the turn did not run.
+In that case return the error, say that the message may have run, and
+point the operator to the actor's history. A new `send` is a new root,
+not a retry of the old one (amended 2026-12-06, #1170, and 2026-12-07,
+for #1237).
 
 A ping can wait behind a large batch that is still uploading, but only
 behind what the kernel's send buffer holds. The old 10 s bound covered the

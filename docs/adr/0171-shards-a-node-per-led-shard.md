@@ -53,7 +53,8 @@ must hold per shard and across them.
    once. A call is retried until its effect timeout; a call already
    answered returns its recorded outcome. An operator message has no such
    deduplication: if it may have reached the leader, `kronik send` does
-   not send it again (ADR 0173, amended for #1170).
+   not send it again (ADR 0173, amended for #1170 and #1237). A refusal
+   before the turn was queued is not that case.
 6. **Configuration.** Configuration is written on shard 0 as on a node.
    The leader of every other shard copies each configuration record from
    shard 0's committed log into its own, in order, under its turn gate's

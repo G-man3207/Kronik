@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cross-shard send refused before queue is not reported as may have run (#1237).**
+  The leader's `NOT_LEADER` before enqueue is retried, as a link refusal
+  is. A node that has already stopped, or a lookup that fails before
+  enqueue, is returned as that error. A lost answer after the turn was
+  queued still says it may have run and is not sent again.
 - **A `send-now` frame is scrubbed like a buffered send (#1240).**
   A revealed secret in a `connections.send-now` frame is replaced with
   `[secret:<name>]` before the frame is handed to the connection and before
