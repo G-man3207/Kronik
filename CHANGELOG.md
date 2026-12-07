@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An erased subject's HTTP answer is no longer a successful call (#1245).**
+  A tombstoned header, or a blob of the erased subject, is the call error
+  `SUBJECT_ERASED` on a callee that committed, not a reply that keeps the
+  blob reference. A direct HTTP response is the same code, not that blob.
+
 - **A secrets refresh no longer ends `kronik events tail` (#1228).**
   A page that meets the refresh answered `SECRET_UNAVAILABLE`, so `kronik
   events list` failed and `kronik events tail` ended. A page now waits for

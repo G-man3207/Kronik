@@ -35,7 +35,7 @@ use kronik_core::env::{BodySource, BytesSource};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, valid_key};
 use kronik_core::sync::lock;
-use kronik_privacy::sealer::is_erased;
+use kronik_privacy::sealer::{http_answer_erased, is_erased};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::{BodyPolicy, Ingress, IngressExtras, Node, RouteEntry, TurnResult};
 
@@ -751,6 +751,13 @@ fn accept_headers(accept: &pb::ConnectionAccept) -> Vec<(String, String)> {
 
 /// The HTTP response for a finished turn.
 pub fn turn_response(r: &TurnResult) -> HttpResponse {
+    turn_response_with(r, |_| false)
+}
+
+/// [`turn_response`], with `blob_erased` saying whether a blob body belongs
+/// to an erased subject. The public function has no keystore, so it only
+/// sees tombstones.
+fn turn_response_with(r: &TurnResult, blob_erased: impl Fn(&pb::BlobRef) -> bool) -> HttpResponse {
     let id = (TURN_ID_HEADER.to_owned(), r.turn_id.to_string());
     if !r.committed() {
         let code = if r.outcome.error_code == ErrorCode::EffectOutcomeUnknown.as_str() {
@@ -795,13 +802,9 @@ pub fn turn_response(r: &TurnResult) -> HttpResponse {
             // A turn that ran across its subject's erasure answers with the
             // erasure's tombstones, and a saved response of an erased
             // subject has nothing else to give (ADR 0123): the client learns
-            // that the answer is gone, not a body with holes in it.
-            let erased = h
-                .headers
-                .iter()
-                .any(|hd| hd.value.as_ref().is_some_and(is_erased))
-                || matches!(h.body.as_ref().and_then(|b| b.value.as_ref()),
-                    Some(pb::body::Value::Inline(s)) if is_erased(s));
+            // that the answer is gone, not a body with holes in it. A blob
+            // of that subject is the same answer.
+            let erased = http_answer_erased(h, blob_erased);
             if erased {
                 let mut resp = error(&ApiError::new(
                     ErrorCode::SubjectErased,
@@ -1347,24 +1350,37 @@ impl Gateway {
         }
     }
 
+    /// Whether `blob` belongs to a subject erased through its key version.
+    /// A keystore read failure is not this: opening the blob fails closed.
+    fn erased_blob(&self, blob: &pb::BlobRef) -> bool {
+        matches!(
+            kronik_sched::effects::erased_subject_blob(self.node.sealer(), blob),
+            Ok(true)
+        )
+    }
+
     /// The answer for a finished turn: [`turn_response`], with a blob body
     /// streamed from the store (M25 §6.5). An erased blob is 410
     /// SUBJECT_ERASED, a missing one 500 BLOB_MISSING, both with the turn
     /// id. A preview's blobs are in its fork's space (§6.4).
     async fn turn_answer(&self, r: &TurnResult, space: &kronik_blob::Space) -> Answer {
-        let resp = turn_response(r);
-        let blob = match &r.outcome.output {
-            Some(pb::outcome::Output::Http(h)) if r.committed() => {
-                match h.body.as_ref().and_then(|b| b.value.as_ref()) {
-                    Some(pb::body::Value::Blob(blob)) => Some(blob),
-                    _ => None,
-                }
-            }
+        let resp = turn_response_with(r, |blob| self.erased_blob(blob));
+        let http = match &r.outcome.output {
+            Some(pb::outcome::Output::Http(h)) if r.committed() => Some(h),
             _ => None,
         };
+        let blob = http.and_then(|h| match h.body.as_ref().and_then(|b| b.value.as_ref()) {
+            Some(pb::body::Value::Blob(blob)) => Some(blob),
+            _ => None,
+        });
         let Some(blob) = blob.filter(|_| (200..=599).contains(&resp.status)) else {
             return resp.into();
         };
+        // An actor may answer 410, and this erasure answer is 410 too, so
+        // the predicate, not the status, says not to open the blob.
+        if http.is_some_and(|h| http_answer_erased(h, |b| self.erased_blob(b))) {
+            return resp.into();
+        }
         match self.open_blob(blob, space).await {
             Ok(body) => Answer {
                 status: resp.status,
@@ -1582,7 +1598,7 @@ impl Gateway {
             (Some(pb::outcome::Output::Accept(a)), true) => a,
             _ => {
                 return Ok(OpenAnswer {
-                    response: turn_response(&r),
+                    response: turn_response_with(&r, |blob| self.erased_blob(blob)),
                     connection: None,
                     protocol: None,
                 });
@@ -2095,6 +2111,48 @@ mod tests {
             accept_headers(&accept),
             [("x-room".to_owned(), "lobby".to_owned())]
         );
+
+        let blob = pb::BlobRef {
+            hash: format!("b3s:{}", "ab".repeat(32)),
+            size: 4,
+            subject: Some("user:1".into()),
+            key_version: 2,
+        };
+        let with_blob = |headers, erased: bool| {
+            turn_response_with(
+                &TurnResult {
+                    turn_id: kronik_core::ids::TurnId::new("main", 9),
+                    outcome: pb::Outcome {
+                        kind: pb::OutcomeKind::Committed as i32,
+                        output: Some(pb::outcome::Output::Http(pb::HttpResponse {
+                            status: 200,
+                            headers,
+                            body: Some(pb::Body {
+                                value: Some(pb::body::Value::Blob(blob.clone())),
+                            }),
+                        })),
+                        ..Default::default()
+                    },
+                    scrubbed_with: None,
+                },
+                |_| erased,
+            )
+        };
+        let erased_blob = with_blob(vec![], true);
+        let body = String::from_utf8(erased_blob.body).unwrap();
+        assert_eq!(erased_blob.status, 410, "{body}");
+        assert!(
+            body.contains("\"SUBJECT_ERASED\"") && body.contains("turn main:9"),
+            "{body}"
+        );
+        assert!(!body.contains(&blob.hash), "{body}");
+        let living = with_blob(vec![], false);
+        assert_eq!(living.status, 200);
+        assert!(living.body.is_empty());
+        // A tombstoned header is erased even when the blob itself is living,
+        // so the status line does not offer that blob to be streamed.
+        let header_blob = with_blob(vec![header(tombstone())], false);
+        assert_eq!(header_blob.status, 410);
     }
 
     #[test]

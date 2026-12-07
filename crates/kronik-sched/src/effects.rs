@@ -249,32 +249,43 @@ enum Exchanged {
 pub const ERASED_ANSWER: &str = kronik_proto::ERASED_CALL_ERROR;
 
 /// Whether a callee's outcome is a committed answer that belongs to an
-/// erased subject ([`map_call_outcome`]): a reply or an HTTP answer whose
-/// body is the erasure's tombstone (the callee's turn ran across the
-/// erasure, or its saved answer was sealed under a key that is gone), or the
-/// failure a v0.5.0 store saved in place of a committed answer when the
-/// erasure was applied. A failed callee turn is not one, whatever its
-/// message says.
-fn erased_answer(outcome: &pb::Outcome) -> bool {
-    use kronik_privacy::sealer::is_erased;
+/// erased subject ([`map_call_outcome`]): a reply whose body is the
+/// erasure's tombstone, an HTTP answer with a tombstoned header or inline
+/// body, or an HTTP blob `blob_erased` says is gone (ADR 0123). The failure
+/// a v0.5.0 store saved in place of a committed answer is one too. A failed
+/// callee turn is not, whatever its message says.
+fn erased_answer(
+    outcome: &pb::Outcome,
+    blob_erased: &mut dyn FnMut(&pb::BlobRef) -> Result<bool, GateError>,
+) -> Result<bool, GateError> {
+    use kronik_privacy::sealer::{http_answer_erased, is_erased};
     let committed = outcome.kind == pb::OutcomeKind::Committed as i32;
     match &outcome.output {
         Some(pb::outcome::Output::Reply(message)) => {
-            committed && message.body.as_ref().is_some_and(is_erased)
+            Ok(committed && message.body.as_ref().is_some_and(is_erased))
         }
         Some(pb::outcome::Output::Http(response)) => {
-            committed
-                && matches!(
-                    response.body.as_ref().and_then(|body| body.value.as_ref()),
-                    Some(pb::body::Value::Inline(body)) if is_erased(body)
-                )
+            if !committed {
+                return Ok(false);
+            }
+            // Unreadable keystore: not a success that keeps the blob reference.
+            let mut error = None;
+            let erased = http_answer_erased(response, |blob| match blob_erased(blob) {
+                Ok(erased) => erased,
+                Err(e) => {
+                    error = Some(e);
+                    false
+                }
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+            Ok(erased)
         }
-        Some(pb::outcome::Output::Accept(_)) => false,
-        None => {
-            outcome.kind == pb::OutcomeKind::Failed as i32
-                && outcome.error_code == ErrorCode::SubjectErased.as_str()
-                && outcome.message == kronik_store::db::ERASED_CALL_RESPONSE
-        }
+        Some(pb::outcome::Output::Accept(_)) => Ok(false),
+        None => Ok(outcome.kind == pb::OutcomeKind::Failed as i32
+            && outcome.error_code == ErrorCode::SubjectErased.as_str()
+            && outcome.message == kronik_store::db::ERASED_CALL_RESPONSE),
     }
 }
 
@@ -2648,7 +2659,9 @@ impl TurnFx {
                 let mut outcome = done.outcome.unwrap_or_default();
                 self.node.unseal_response(&mut outcome);
                 Ok((
-                    map_call_outcome(outcome)?,
+                    map_call_outcome(outcome, |blob| {
+                        erased_subject_blob(self.node.sealer(), blob)
+                    })?,
                     Some((source, done.turn_id)),
                     None,
                 ))
@@ -2697,7 +2710,12 @@ impl TurnFx {
                         // An erased subject's value is its tombstone, as in
                         // the live answer: a call error, not a prerequisite.
                         node.unseal_response(&mut outcome);
-                        Ok((lsn, map_call_outcome(outcome)?))
+                        Ok((
+                            lsn,
+                            map_call_outcome(outcome, |blob| {
+                                erased_subject_blob(node.sealer(), blob)
+                            })?,
+                        ))
                     })
                     .transpose()
             })
@@ -2735,7 +2753,9 @@ impl TurnFx {
                     TurnId::on(source.branch.clone(), source.shard.unwrap_or(0), source.lsn)
                         .to_string();
                 Ok((
-                    map_call_outcome(result.outcome)?,
+                    map_call_outcome(result.outcome, |blob| {
+                        erased_subject_blob(self.node.sealer(), blob)
+                    })?,
                     Some((source, turn_id)),
                     result.scrubbed_with,
                 ))
@@ -3222,17 +3242,46 @@ pub fn outcome_of_call(rec: &pb::EffectRecord) -> Result<CallOutcome, GateError>
     )
 }
 
+/// Whether `blob` is a subject's blob erased through its key version, the
+/// same answer a read of the blob gives (M26 §9.3). A keystore read failure
+/// is a missing prerequisite: the call must not be recorded as a success
+/// that keeps the reference (ADR 0123).
+pub fn erased_subject_blob(
+    sealer: &kronik_privacy::sealer::Sealer,
+    blob: &pb::BlobRef,
+) -> Result<bool, GateError> {
+    use kronik_blob::KeyAccess as _;
+    let Some(subject) = blob.subject.as_deref() else {
+        return Ok(false);
+    };
+    match sealer
+        .blob_key_access()
+        .identity_key(subject, blob.key_version)
+    {
+        kronik_blob::KeyAnswer::Erased => Ok(true),
+        kronik_blob::KeyAnswer::Unavailable(_) => {
+            Err(GateError::Prerequisite(ErrorCode::Unavailable))
+        }
+        kronik_blob::KeyAnswer::Found(_) | kronik_blob::KeyAnswer::Missing => Ok(false),
+    }
+}
+
 /// The callee's turn outcome as the caller sees it. An answer that belongs
 /// to an erased subject is the call error [`ERASED_ANSWER`] on a callee that
 /// committed ([`CallOutcome::Erased`], ADR 0123/0124): a callee whose turn
 /// ran across the erasure answers with its tombstones, and so does its saved
-/// outcome, which a re-run of the caller gets. As a missing prerequisite it
-/// left the caller's turn open, to fail the same way at every start; as a
-/// failed callee it would have dropped the caller's compensation.
-pub fn map_call_outcome(outcome: pb::Outcome) -> Result<CallOutcome, GateError> {
+/// outcome, which a re-run of the caller gets. An HTTP tombstoned header, or
+/// a blob of the erased subject, is that answer: the caller does not keep
+/// the reference. As a missing prerequisite it left the caller's turn open,
+/// to fail the same way at every start; as a failed callee it would have
+/// dropped the caller's compensation.
+pub fn map_call_outcome(
+    outcome: pb::Outcome,
+    mut blob_erased: impl FnMut(&pb::BlobRef) -> Result<bool, GateError>,
+) -> Result<CallOutcome, GateError> {
     let kind = pb::OutcomeKind::try_from(outcome.kind)
         .map_err(|_| GateError::Host("The committed callee outcome kind is invalid".into()))?;
-    if erased_answer(&outcome) {
+    if erased_answer(&outcome, &mut blob_erased)? {
         return Ok(CallOutcome::Erased(ERASED_ANSWER.into()));
     }
     Ok(match kind {
@@ -3260,7 +3309,9 @@ pub fn map_call_outcome(outcome: pb::Outcome) -> Result<CallOutcome, GateError> 
                     // which may read and retain it, and the callee's saved
                     // outcome pins it. Refusing it as a missing prerequisite
                     // left the caller's turn open, to fail the same way at
-                    // every run.
+                    // every run. An erased subject's blob is
+                    // `CallOutcome::Erased` before this arm, so that
+                    // reference is not retained.
                     Some(pb::body::Value::Blob(blob)) => pb::Message {
                         name,
                         content_type: String::new(),
@@ -3561,7 +3612,7 @@ mod secret_tests {
             output: Some(output),
             ..Default::default()
         };
-        let erased = |outcome| match map_call_outcome(outcome) {
+        let erased = |outcome| match map_call_outcome(outcome, |_| Ok(false)) {
             Ok(CallOutcome::Erased(error)) => error == ERASED_ANSWER,
             _ => false,
         };
@@ -3600,7 +3651,7 @@ mod secret_tests {
             ..stored
         };
         assert!(matches!(
-            map_call_outcome(own),
+            map_call_outcome(own, |_| Ok(false)),
             Ok(CallOutcome::Failed(m)) if m == "the input belongs to an erased subject"
         ));
         // Sealed under a key this keystore lacks, not erased: a restored
@@ -3614,10 +3665,13 @@ mod secret_tests {
             })),
         };
         assert!(matches!(
-            map_call_outcome(committed(pb::outcome::Output::Reply(pb::Message {
-                body: Some(sealed),
-                ..Default::default()
-            }))),
+            map_call_outcome(
+                committed(pb::outcome::Output::Reply(pb::Message {
+                    body: Some(sealed),
+                    ..Default::default()
+                })),
+                |_| Ok(false),
+            ),
             Err(GateError::Prerequisite(ErrorCode::Unavailable))
         ));
         // A recorded result of either wording is one a fork serves.
@@ -3712,6 +3766,154 @@ mod secret_tests {
         assert_eq!(failed.status, pb::EffectStatus::Failed as i32);
         assert!(failed.observed_callee_status.is_none());
         assert!(!failed.successful_call());
+    }
+
+    /// A committed HTTP answer with a tombstoned header, or a blob of an
+    /// erased subject, is [`CallOutcome::Erased`]. The recorded effect is the
+    /// ADR 0124 shape: `FAILED`, no reply, `observed_callee_status = OK`.
+    /// A living subject's blob stays a successful reply (#1245).
+    #[test]
+    fn an_http_answer_with_a_tombstone_or_an_erased_blob_is_not_a_success() {
+        let tombstone = pb::Sealable {
+            subject: Some("user:1".into()),
+            value: Some(pb::sealable::Value::Sealed(
+                kronik_privacy::sealer::erased_value(3),
+            )),
+        };
+        let plain = pb::Sealable::new_plain(Some("user:2".into()), b"ok");
+        let blob = |subject: &str| pb::BlobRef {
+            hash: format!("b3s:{}", "ab".repeat(32)),
+            size: 4,
+            subject: Some(subject.into()),
+            key_version: 3,
+        };
+        let http = |headers, body| pb::Outcome {
+            kind: pb::OutcomeKind::Committed as i32,
+            output: Some(pb::outcome::Output::Http(pb::HttpResponse {
+                status: 200,
+                headers,
+                body: Some(pb::Body { value: Some(body) }),
+            })),
+            ..Default::default()
+        };
+        let header = |value| pb::Header {
+            name: "x-name".into(),
+            value: Some(value),
+        };
+        let secrets = [("none", b"none".as_slice())];
+        let matcher = CompiledScrubber::new(&secrets, 1024).unwrap();
+        let source = pb::ActorSource {
+            shard: None,
+            lsn: 11,
+            branch: "main".into(),
+        };
+        let recorded = |outcome, blob_erased: &dyn Fn(&pb::BlobRef) -> bool| {
+            let mapped = map_call_outcome(outcome, |b| Ok(blob_erased(b))).unwrap();
+            match &mapped {
+                CallOutcome::Erased(message) if message == ERASED_ANSWER => {}
+                other => panic!("expected an erased answer, got {other:?}"),
+            }
+            let mut record = pb::EffectRecord {
+                kind: "actor.call".into(),
+                callee_source: Some(source.clone()),
+                grounding: pb::Grounding::Live as i32,
+                ..Default::default()
+            };
+            let out = prepare_call_outcome(
+                &mut record,
+                mapped,
+                "main:11".into(),
+                &matcher,
+                4096,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(matches!(out, CallOutcome::Erased(m) if m == ERASED_ANSWER));
+            assert_eq!(record.status, pb::EffectStatus::Failed as i32);
+            assert_eq!(record.error, ERASED_ANSWER);
+            assert!(
+                record.response.is_none(),
+                "the erased answer must not be stored as a reply"
+            );
+            assert!(record.blobs.is_empty());
+            assert_eq!(
+                record.observed_callee_status,
+                Some(pb::EffectStatus::Ok as i32)
+            );
+            assert!(record.successful_call());
+            assert!(
+                Record::EffectResult(pb::EffectResult {
+                    execution_id: "0".repeat(32),
+                    effect: Some(record),
+                })
+                .validate()
+                .is_ok()
+            );
+        };
+        let never = |_: &pb::BlobRef| false;
+        recorded(
+            http(
+                vec![header(tombstone.clone())],
+                pb::body::Value::Inline(plain),
+            ),
+            &never,
+        );
+        // A tombstoned header must not fall through to the blob reply arm.
+        recorded(
+            http(
+                vec![header(tombstone)],
+                pb::body::Value::Blob(blob("user:9")),
+            ),
+            &never,
+        );
+        recorded(
+            http(vec![], pb::body::Value::Blob(blob("user:1"))),
+            &|b: &pb::BlobRef| b.subject.as_deref() == Some("user:1"),
+        );
+        let living = map_call_outcome(http(vec![], pb::body::Value::Blob(blob("user:9"))), |_| {
+            Ok(false)
+        })
+        .unwrap();
+        let CallOutcome::Ok(Some(reply)) = living else {
+            panic!("a living blob is a successful reply, got {living:?}");
+        };
+        assert_eq!(reply.blobs, vec![blob("user:9")]);
+
+        let plain_sealer = kronik_privacy::sealer::Sealer::plain();
+        assert!(!erased_subject_blob(&plain_sealer, &blob("user:1")).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let owner = kronik_privacy::key_source::lock_data(dir.path()).unwrap();
+        let (master, _) = kronik_privacy::MasterKey::open(
+            &dir.path().join("master.key"),
+            dir.path(),
+            Some([7; 32]),
+        )
+        .unwrap();
+        let sealer = kronik_privacy::sealer::Sealer::new(
+            kronik_privacy::keystore::Keystore::open_owned(&owner, &master).unwrap(),
+        );
+        sealer.set_on(true);
+        let mut value = pb::Sealable::new_plain(Some("user:1".into()), b"x");
+        sealer
+            .seal_value(&mut value, &|bytes: &mut [u8]| bytes.fill(3), 1)
+            .unwrap();
+        let version = match &value.value {
+            Some(pb::sealable::Value::Sealed(sealed)) => sealed.key_version,
+            _ => panic!("seal did not seal"),
+        };
+        let owned = pb::BlobRef {
+            key_version: version,
+            ..blob("user:1")
+        };
+        assert!(!erased_subject_blob(&sealer, &owned).unwrap());
+        sealer.erase("user:1", 2).unwrap();
+        assert!(erased_subject_blob(&sealer, &owned).unwrap());
+        let mapped = map_call_outcome(http(vec![], pb::body::Value::Blob(owned)), |b| {
+            erased_subject_blob(&sealer, b)
+        })
+        .unwrap();
+        assert!(matches!(mapped, CallOutcome::Erased(m) if m == ERASED_ANSWER));
     }
 
     #[test]
