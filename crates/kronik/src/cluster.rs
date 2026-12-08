@@ -2879,12 +2879,17 @@ async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(
             }
             serde_json::from_slice::<serde_json::Value>(&body)?
         }
-        None => {
-            return Ok((
-                202,
-                Bytes::from_static(b"shard 0 has no leader now; waiting"),
-            ));
-        }
+        // Once shard 0 has taken this member out, its leader sends it
+        // nothing more, and it hears no leader (#1190): ask the others.
+        None => match shard_0_leader_status(member, me, links).await {
+            Some(status) => status,
+            None => {
+                return Ok((
+                    202,
+                    Bytes::from_static(b"shard 0 has no leader now; waiting"),
+                ));
+            }
+        },
     };
     let has_me = |list: &serde_json::Value| {
         list.as_array()
@@ -2908,6 +2913,31 @@ async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(
             Bytes::from(format!("still in {} shard(s)", left.len())),
         ))
     }
+}
+
+/// The status of the member that leads shard 0, asked of the other members
+/// in turn, for a member that no longer hears that leader itself.
+async fn shard_0_leader_status(
+    member: &Member,
+    me: NodeId,
+    links: &Links,
+) -> Option<serde_json::Value> {
+    for m in member.members().values() {
+        if m.node == me || m.removed {
+            continue;
+        }
+        let call = transport::call(&m.address, links.client_config(), "/status", Bytes::new());
+        let Ok((200, body)) = call.await else {
+            continue;
+        };
+        let Ok(status) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            continue;
+        };
+        if status["metadata"]["local"]["role"] == "LEADER" {
+            return Some(status);
+        }
+    }
+    None
 }
 
 /// `/remove` on the leader of shard 0: the calling member leaves.
