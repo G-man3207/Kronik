@@ -746,6 +746,9 @@ fn tools_and_resources_take_the_tokens_scopes() {
     let daemon = Daemon::start(dir.path());
     let agent = token(&daemon, "agent-1", "read,fork,propose");
     let approver = token(&daemon, "approver", "approve");
+    let operator = token(&daemon, "operator", "promote");
+    let deployments = api_get(&daemon.socket(), "/v1/deployments");
+    let epoch = deployments["deployments"][0]["epoch"].as_u64().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -798,6 +801,42 @@ fn tools_and_resources_take_the_tokens_scopes() {
         assert!(read.contains("lacks scope read"), "{read}");
         let actors = call(&client, "list_actors", json!({})).await.unwrap_err();
         assert_eq!(actors["error"]["code"], "SCOPE_MISSING", "{actors}");
+        client.cancel().await.unwrap();
+
+        // #1357: a token with `promote` and not `propose` asks for a
+        // rollback via replay. A boolean reaches the rebase route, which
+        // needs `propose`; a string or a number is refused before any route,
+        // not read as false, which would switch production back.
+        let client = connect_as(&daemon.socket(), Some(&operator)).await.unwrap();
+        let rebase = call(
+            &client,
+            "rollback",
+            json!({"deployment": epoch, "by_replay": true, "reason": "mcp test"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rebase["error"]["code"], "SCOPE_MISSING", "{rebase}");
+        assert!(
+            rebase.to_string().contains("lacks scope propose"),
+            "{rebase}"
+        );
+        for by_replay in [json!("true"), json!(1)] {
+            let refused = call(
+                &client,
+                "rollback",
+                json!({"deployment": epoch, "by_replay": by_replay, "reason": "mcp test"}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("`by_replay` must be a boolean"),
+                "{refused}"
+            );
+        }
+        assert_eq!(api_get(&daemon.socket(), "/v1/deployments"), deployments);
         client.cancel().await.unwrap();
 
         // An unknown token gets no session at all.
