@@ -2576,10 +2576,13 @@ impl Proposals {
                 ..DiffOptions::default()
             };
             let fork_lsn = entry.meta.fork_lsn;
+            // A preview's state built again (after a restart or an erasure)
+            // starts no copies either, as at create (ADR 0025, #1349).
+            let no_copies = entry.meta.preview.is_some().then_some(copies::PREVIEW);
             copies::retire(entry.live.take()).await;
             let live = self
                 .replay(
-                    name, fork_lsn, fork_lsn, &kinds, &options, 1, None, false, false, None,
+                    name, fork_lsn, fork_lsn, &kinds, &options, 1, None, false, false, no_copies,
                     authority,
                 )
                 .await?;

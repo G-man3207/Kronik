@@ -616,3 +616,55 @@ fn a_replay_completes_after_its_caller_is_dropped_and_its_copies_never_leak() {
     assert!(!host.copies.lock().unwrap().is_empty());
     assert_eq!(host.clean_starts.lock().unwrap().len(), 2);
 }
+
+/// Issue #1349: a preview starts no copy (ADR 0025), neither when it is
+/// created nor when its first request after an erasure or a restart
+/// builds its state again; its requests get no copy's answer.
+#[test]
+fn a_rebuilt_preview_starts_no_copies() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    let (p, props, fork_lsn) = pg_node(dir.path(), &host);
+    let prop = propose_at(&p, &props, fork_lsn, "counter-body-v2", false);
+    // The proposal's own replay may start copies (M14); the preview's not.
+    let started = host.copies.lock().unwrap().len();
+    let id =
+        p.rt.block_on(props.create_preview(&prop.id, None, false, audit(), false, p.owner()))
+            .unwrap()
+            .0
+            .id;
+    let request = |props: &Arc<Proposals>, body: &str| {
+        let (actor, http) = Proc::http_input(
+            "c1",
+            "fetch-ok",
+            &format!("POST foreign://pg/sql\n\n{body}"),
+        );
+        let original = p.node.local_operator_authority().unwrap();
+        let r =
+            p.rt.block_on(kronik_gateway::PreviewRouter::send(
+                props.clone(),
+                id.clone(),
+                actor,
+                http,
+                None,
+                original,
+            ))
+            .unwrap();
+        assert!(!http_body(&r).contains(body), "a copy answered: {r:?}");
+        assert_eq!(host.copies.lock().unwrap().len(), started);
+        let d = diff_json(&p, props, &id);
+        assert_eq!(d["options"]["foreign"][0]["mode"], "recorded", "{d}");
+        assert_eq!(
+            d["options"]["foreign"][0]["why"], "a preview starts no copies",
+            "{d}"
+        );
+    };
+    request(&props, "created");
+    // An erasure drops the preview's state (P-F11).
+    props.forget_preview_states();
+    request(&props, "erased");
+    // A restart drops it too.
+    drop(props);
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    request(&props, "restarted");
+}
