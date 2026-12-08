@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The MCP `rollback` tool refuses a `by_replay` that is not a boolean
+  (#1357).** Only a JSON `true` chose the rollback via replay; a string
+  `"true"`, a number or any other value fell through to `POST
+  /v1/deployments/{epoch}/rollback`, which switches production back with
+  only the `promote` scope, for a caller who asked for a rebase proposal
+  (`propose` and `pii:read`). Such a value is now a tool error with
+  `BAD_REQUEST`, as is a `mode` that is not a string or a `threads` that is
+  not a non-negative integer, and no route is called. A boolean `true`
+  still creates the rebase proposal, and `false` or no `by_replay` still
+  rolls back.
 - **A cached model answer is not served to a turn that has seen personal
   data (#1350).** The model simulator declines a turn that has seen a
   subject or a secret, or ran SQL (ADR 0015), but it checked that only

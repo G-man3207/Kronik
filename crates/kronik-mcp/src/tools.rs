@@ -664,19 +664,7 @@ pub(crate) async fn call(
         "promote" => args
             .segment("proposal")
             .map(|id| args.post(format!("/v1/proposals/{id}/promote"), &[])),
-        "rollback" => match args.0.get("deployment").and_then(Value::as_u64) {
-            Some(epoch) if args.0.get("by_replay").and_then(Value::as_bool) == Some(true) => {
-                Ok(args.post(
-                    format!("/v1/deployments/{epoch}/rebase"),
-                    &["mode", "threads"],
-                ))
-            }
-            Some(epoch) => Ok(args.post(format!("/v1/deployments/{epoch}/rollback"), &[])),
-            None => Err(bad_request(
-                "`deployment` must be a deployment epoch (an integer)",
-                "List the deployments with `kronik deployments list` or the kronik://config resource.",
-            )),
-        },
+        "rollback" => args.rollback(),
         "explain" => {
             return Ok(match mcp.refused(context, spec.scope)? {
                 Some(error) => CallToolResult::structured_error(error),
@@ -838,6 +826,44 @@ impl Args {
         })
     }
 
+    /// `rollback`: a switch back, or with `by_replay` a rebase proposal.
+    /// Only a JSON `true` chooses the proposal, and any other non-boolean is
+    /// refused rather than read as false: false switches production back,
+    /// with only the `promote` scope, for a caller who asked for a proposal
+    /// (#1357). The rebase body's arguments are checked the same way.
+    fn rollback(&self) -> Result<Request, Value> {
+        let Some(epoch) = self.0.get("deployment").and_then(Value::as_u64) else {
+            return Err(bad_request(
+                "`deployment` must be a deployment epoch (an integer)",
+                "List the deployments with `kronik deployments list` or the kronik://config resource.",
+            ));
+        };
+        for (key, is, what) in [
+            (
+                "by_replay",
+                Value::is_boolean as fn(&Value) -> bool,
+                "a boolean",
+            ),
+            ("mode", Value::is_string, "a string"),
+            ("threads", Value::is_u64, "a non-negative integer"),
+        ] {
+            if self.0.get(key).is_some_and(|value| !is(value)) {
+                return Err(bad_request(
+                    format!("`{key}` must be {what}"),
+                    "See the tool's input schema.",
+                ));
+            }
+        }
+        Ok(if self.0.get("by_replay") == Some(&Value::Bool(true)) {
+            self.post(
+                format!("/v1/deployments/{epoch}/rebase"),
+                &["mode", "threads"],
+            )
+        } else {
+            self.post(format!("/v1/deployments/{epoch}/rollback"), &[])
+        })
+    }
+
     fn diff(&self) -> Result<Request, Value> {
         let (kind, key) = match (self.0.get("proposal"), self.0.get("fork")) {
             (Some(_), None) => ("proposals", "proposal"),
@@ -963,5 +989,40 @@ mod tests {
                 "reason": "a test"
             })
         );
+    }
+
+    #[test]
+    fn rollback_switches_back_only_without_by_replay_or_with_false() {
+        let path = |value: Value| args(value).rollback().map(|request| request.path);
+        let back = Ok("/v1/deployments/3/rollback".to_owned());
+        assert_eq!(path(json!({"deployment": 3})), back);
+        assert_eq!(path(json!({"deployment": 3, "by_replay": false})), back);
+        let rebase = args(json!({
+            "deployment": 3, "by_replay": true, "mode": "both", "threads": 2, "reason": "r"
+        }))
+        .rollback()
+        .unwrap();
+        assert_eq!(rebase.path, "/v1/deployments/3/rebase");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rebase.body).unwrap(),
+            json!({"mode": "both", "threads": 2, "reason": "r"})
+        );
+        // #1357: a non-boolean by_replay, or a rebase argument of the wrong
+        // type, is a tool error, not a switch of production.
+        for (key, wrong) in [
+            ("by_replay", json!("true")),
+            ("by_replay", json!(1)),
+            ("by_replay", json!(null)),
+            ("mode", json!(1)),
+            ("threads", json!("2")),
+            ("threads", json!(-1)),
+        ] {
+            let mut value = json!({"deployment": 3, "by_replay": true});
+            value[key] = wrong;
+            let error = path(value.clone()).unwrap_err();
+            assert_eq!(error["error"]["code"], "BAD_REQUEST", "{value}");
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&format!("`{key}`")), "{value}: {message}");
+        }
     }
 }
