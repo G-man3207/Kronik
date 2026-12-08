@@ -65,3 +65,14 @@ they differ: a WAL that begins again has new salts, and an emptied one has no
 header. The epoch still says that no record was applied meanwhile. The private
 copy that `kronik upgrade check` reads beside a running daemon is made the same
 way.
+
+## Amendment (2026-12-08): a reseal drops the log hash
+
+A reseal rewrites closed segments in place, so the encoded records behind the
+last hashed LSN change while the log start and the tip do not move. The cached
+hasher then answered with the hash of the bytes before the rewrite, and the
+process disagreed with a fresh mix of the log and with a restarted node
+(#1359). The node counts the segments a reseal has rewritten, and the cache
+keeps the count it was mixed under: a different count drops the cache, as a
+moved log start does, and the next request reads the log from its first
+record. A reseal that rewrites nothing leaves the count, and the cache resumes.
