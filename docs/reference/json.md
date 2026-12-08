@@ -367,7 +367,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "array"
     },
     "next": {
-      "description": "`kind/key` to pass as `after` for the next page.",
+      "description": "`kind/key` to pass as `after` for the next page; null when no actor\nfollows this page.",
       "type": [
         "string",
         "null"
@@ -2145,6 +2145,14 @@ below it was is unknown, and `frames_written` is null.
         "$ref": "#/components/schemas/DeadLetter"
       },
       "type": "array"
+    },
+    "next": {
+      "default": null,
+      "description": "The id to pass as `after` for the next page; null when no dead\nletter follows this page.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [
@@ -5928,7 +5936,7 @@ below it was is unknown, and `frames_written` is null.
 {
   "properties": {
     "next": {
-      "description": "LSN to pass as `before` for the next page.",
+      "description": "LSN to pass as `before` for the next page; null when no older turn\nexists.",
       "format": "uint64",
       "minimum": 0,
       "type": [

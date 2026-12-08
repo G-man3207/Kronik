@@ -161,7 +161,8 @@ const TOOLS: &[Spec] = &[
         },
         output: || {
             result(json!({
-                "dead_letters": {"type": "array", "items": {"type": "object", "description": "{id, actor, input, error_code, message, resent_as}"}}
+                "dead_letters": {"type": "array", "items": {"type": "object", "description": "{id, actor, input, error_code, message, resent_as}"}},
+                "next": {"type": ["string", "null"], "description": "Pass as `after` for the next page; null at the end."}
             }))
         },
     },

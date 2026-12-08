@@ -567,7 +567,7 @@ pub const OPERATIONS: &[Operation] = &[
             Param {
                 name: "after",
                 kind: "string",
-                description: "Start after this dead letter id, the previous page's last. A cluster lists shard 0's dead letters, then each later shard's.",
+                description: "Start after this dead letter id: the previous page's `next`. A cluster lists shard 0's dead letters, then each later shard's.",
             },
             LIMIT,
         ],

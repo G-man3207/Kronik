@@ -373,6 +373,13 @@ async fn lists_and_resends_reach_every_shard() {
     .await;
     assert_eq!(ids(&v["actors"], "actor"), ["counter/d"]);
     assert_eq!(v["next"], Value::Null);
+    // A full last page has no `next` (#1362), and a shard with more than
+    // its page gives one.
+    let (_, v) = call(&api, "GET", "/v1/actors?limit=4", Value::Null).await;
+    assert_eq!(ids(&v["actors"], "actor").len(), 4);
+    assert_eq!(v["next"], Value::Null, "{v}");
+    let (_, v) = call(&api, "GET", "/v1/actors?limit=1", Value::Null).await;
+    assert_eq!(v["next"], "counter/a", "{v}");
 
     // Dead letters: shard 0's, then shard 1's; a page goes on after the
     // last id it showed, on whichever shard that is.
@@ -382,11 +389,22 @@ async fn lists_and_resends_reach_every_shard() {
         ids(&v["dead_letters"], "id"),
         [failed0.as_str(), &failed1, &failed2]
     );
+    assert_eq!(v["next"], Value::Null, "{v}");
     let (_, v) = settled(&api, "GET", "/v1/dead-letters?limit=2", Value::Null).await;
     assert_eq!(ids(&v["dead_letters"], "id"), [failed0.as_str(), &failed1]);
+    assert_eq!(v["next"], failed1.as_str(), "{v}");
     let after = format!("/v1/dead-letters?limit=2&after={failed1}");
     let (_, v) = settled(&api, "GET", &after, Value::Null).await;
     assert_eq!(ids(&v["dead_letters"], "id"), [failed2.as_str()]);
+    assert_eq!(v["next"], Value::Null, "{v}");
+    // `next` follows a page that ends with the last of one shard's while a
+    // later shard has more, and not a full page that ends the list (#1362).
+    let (_, v) = settled(&api, "GET", "/v1/dead-letters?limit=1", Value::Null).await;
+    assert_eq!(ids(&v["dead_letters"], "id"), [failed0.as_str()]);
+    assert_eq!(v["next"], failed0.as_str(), "{v}");
+    let (_, v) = settled(&api, "GET", "/v1/dead-letters?limit=3", Value::Null).await;
+    assert_eq!(ids(&v["dead_letters"], "id").len(), 3);
+    assert_eq!(v["next"], Value::Null, "{v}");
     let after = format!("/v1/dead-letters?after={failed0}");
     let (_, v) = settled(&api, "GET", &after, Value::Null).await;
     assert_eq!(ids(&v["dead_letters"], "id"), [failed1.as_str(), &failed2]);

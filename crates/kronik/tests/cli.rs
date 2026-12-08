@@ -739,6 +739,15 @@ fn every_command_against_a_daemon() {
         ),
         (&json!(failed), &Value::Null)
     );
+    // A full page that ends the list offers no next page (#1362).
+    let all = v["dead_letters"].as_array().unwrap().len().to_string();
+    let o = d.run(&["dead-letters", "list", "--limit", &all]);
+    assert!(!o.stdout.contains("--after"), "{o:?}");
+    assert_eq!(
+        d.run(&["--json", "dead-letters", "list", "--limit", &all])
+            .json()["next"],
+        Value::Null
+    );
     let o = d.run(&[
         "dead-letters",
         "resend",

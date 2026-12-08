@@ -292,7 +292,8 @@ pub struct Actor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActorsResponse {
     pub actors: Vec<Actor>,
-    /// `kind/key` to pass as `after` for the next page.
+    /// `kind/key` to pass as `after` for the next page; null when no actor
+    /// follows this page.
     pub next: Option<String>,
 }
 
@@ -442,7 +443,8 @@ pub struct ConnectionFates {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HistoryResponse {
     pub turns: Vec<TurnSummary>,
-    /// LSN to pass as `before` for the next page.
+    /// LSN to pass as `before` for the next page; null when no older turn
+    /// exists.
     pub next: Option<u64>,
 }
 
@@ -459,6 +461,10 @@ pub struct DeadLetter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeadLettersResponse {
     pub dead_letters: Vec<DeadLetter>,
+    /// The id to pass as `after` for the next page; null when no dead
+    /// letter follows this page.
+    #[serde(default)]
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

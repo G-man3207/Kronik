@@ -1565,9 +1565,7 @@ fn dead_letters(ctx: &Ctx, after: Option<String>, limit: Option<u32>) -> Result<
         query(&[("after", after), ("limit", limit.map(|l| l.to_string())),])
     ))?;
     ctx.show(&body, |r: DeadLettersResponse| {
-        // The API returns at most 100 by default; a full page may have more.
-        let full = r.dead_letters.len() == limit.map_or(100, |l| l as usize);
-        render::dead_letters(&r, full.then_some(limit))
+        render::dead_letters(&r, r.next.is_some().then_some(limit))
     })
 }
 
