@@ -2644,7 +2644,8 @@ replay uses the one in force at its fork point (I5), plus the overrides its
 request carries (`--simulators`; an override can turn the model off for a
 target, never on). Needs `operate`. The
 file holds `[[stub]]` rules (as for `kronik replay --stub`; each
-`url_prefix` must be on the target), `contract = "<file>.json"` (an OpenAPI
+`url_prefix` must be on the target, an IPv6 host in brackets as a fetch
+URL spells it: `http://[::1]/` on `http:::1`), `contract = "<file>.json"` (an OpenAPI
 3 document in JSON, at most 1 MiB, path relative to the rules file),
 `neighbor = true` (reuse the most similar recorded request to the same
 route) and `model = true` (allow the model simulator, see

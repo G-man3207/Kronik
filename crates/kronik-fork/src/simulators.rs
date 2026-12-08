@@ -1641,6 +1641,20 @@ impl ModelAccess {
 mod tests {
     use super::*;
 
+    /// A stub on an IPv6 target uses the bracketed URL a guest sends, and
+    /// matches only that host's requests (#1329).
+    #[test]
+    fn an_ipv6_stub_matches_the_url_a_guest_sends() {
+        let o: SimulatorOverride = serde_json::from_value(serde_json::json!({
+            "target": "http:::1",
+            "stubs": [{"url_prefix": "http://[::1]/v1/", "body": "stubbed"}],
+        }))
+        .unwrap();
+        let rules = stub_rules(&o.record().unwrap().stubs);
+        assert!(crate::stubs::find(&rules, "GET", "http://[::1]/v1/charges").is_some());
+        assert!(crate::stubs::find(&rules, "GET", "http://127.0.0.1/v1/charges").is_none());
+    }
+
     #[test]
     fn replies_parse_and_requests_hide_sensitive_headers() {
         let reply = br#"{"choices":[{"message":{"content":"```json\n{\"status\": 201, \"headers\": {\"X-A\": \"1\"}, \"body\": {\"ok\": true}}\n```"}}]}"#;
