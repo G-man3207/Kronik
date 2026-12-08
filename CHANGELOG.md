@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A corrupt image layer of the right size is fetched again (#1341).** A
+  start checked only the size of an image's layers in the blob store, and
+  the unpack that then found a layer's digest wrong left the file there, so
+  every later start of the actor failed on the same file until it was
+  removed by hand. A start that is going to unpack the image now reads
+  every layer through SHA-256 first and fetches a corrupt one again from
+  the recorded source, and a layer that fails the unpack's own check is
+  deleted. A start that keeps its bundle still reads no layer.
 - **A checkpoint whose `runsc pause` fails resumes the sandbox (#1340).**
   A foreign actor's checkpoint returned at once when `runsc pause` exited
   non-zero or was killed at its 30 s timeout, without the resume that every

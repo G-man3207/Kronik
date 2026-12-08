@@ -181,6 +181,12 @@ never share a cgroup. Shutdown and `kronik foreign cleanup` remove the empty
   manifest digest and the bundle format version) differs; `config.json` is
   written at every start and deleted as soon as the sandbox is running (the
   runtime has read it), so secret values do not stay on disk.
+- A start that rebuilds the bundle first reads every layer through SHA-256.
+  A layer whose bytes no longer match its digest, even at the right size,
+  is deleted and fetched again from the record's source before the unpack;
+  one that fails the unpack's own check is deleted too, so the next start
+  does not fail on the same file. A start that keeps its bundle reads no
+  layer.
 
 ## 5. Lifecycle and supervision
 

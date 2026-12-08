@@ -412,7 +412,8 @@ impl<R: BufRead> Read for ZstdFrames<R> {
 
 /// Unpacks all layers of `image` into `rootfs`, which must not exist yet.
 /// Each layer blob is verified against its digest and size before anything
-/// from it is applied, and its uncompressed digest against the config's
+/// from it is applied (one that fails is removed from the store, so the next
+/// start fetches it again), and its uncompressed digest against the config's
 /// `diff_id` after it was applied.
 pub fn unpack(
     store: &BlobStore,
@@ -428,7 +429,7 @@ pub fn unpack(
     for (i, (layer, diff_id)) in image.layers.iter().zip(&image.diff_ids).enumerate() {
         let what = || format!("layer {i} ({})", layer.digest);
         let codec = layer_codec(&layer.media_type)?;
-        store.verify(layer)?;
+        store.verify_or_remove(layer)?;
         let file = BufReader::new(store.open(layer)?);
         let decoded: Box<dyn Read> = match codec {
             Codec::Tar => Box::new(file),
@@ -2022,6 +2023,32 @@ mod tests {
         assert_eq!(fs::read_to_string(rootfs.join("a/zst")).unwrap(), "z");
         // The rootfs must not exist yet.
         assert!(unpack(&store, &image, &rootfs, &no_owners()).is_err());
+    }
+
+    /// A layer that changed on disk after it was stored, keeping its size,
+    /// fails the unpack and leaves the store, so the next start fetches it
+    /// again instead of failing on the same file (#1341).
+    #[test]
+    fn a_corrupt_layer_fails_the_unpack_and_leaves_the_store() {
+        let tmp = temp_dir();
+        let store = new_store(&tmp);
+        let digest = store_image(
+            &store,
+            &[TestLayer {
+                media_type: MEDIA_LAYER_TAR,
+                tar: layer(&[E::File("f", "x")]),
+            }],
+            None,
+        );
+        let image = Image::open(&store, &digest).unwrap();
+        let path = store.path(&image.layers[0].digest).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(store.has(&image.layers[0]), "the right size");
+        let err = unpack(&store, &image, &tmp.path().join("rootfs"), &no_owners()).unwrap_err();
+        assert!(err.to_string().contains("failed verification"), "{err}");
+        assert!(!path.exists());
     }
 
     #[test]
