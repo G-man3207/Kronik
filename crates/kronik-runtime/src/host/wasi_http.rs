@@ -594,7 +594,7 @@ impl TurnHost {
             FetchOutcome::Ok(r) => r,
             FetchOutcome::Denied(_) => return Ok(Err(HttpErr::HttpRequestDenied)),
             FetchOutcome::Timeout => return Ok(Err(HttpErr::HttpResponseTimeout)),
-            FetchOutcome::TooLarge => return Ok(Err(HttpErr::HttpResponseBodySize(None))),
+            FetchOutcome::TooLarge(limit) => return Ok(Err(HttpErr::HttpResponseBodySize(limit))),
             FetchOutcome::Network(m) => return Ok(Err(HttpErr::InternalError(Some(m)))),
             FetchOutcome::OutcomeUnknown => {
                 return Ok(Err(HttpErr::InternalError(Some("outcome-unknown".into()))));

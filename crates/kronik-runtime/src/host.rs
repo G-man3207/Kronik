@@ -207,7 +207,8 @@ pub enum FetchOutcome {
     Denied(String),
     Network(String),
     Timeout,
-    TooLarge,
+    /// Passed `limit` bytes. `None` only when a recorded error does not name one.
+    TooLarge(Option<u64>),
     OutcomeUnknown,
     /// The gate durably recorded status HOST_REDACTION_FAILURE. Never an SDK network error.
     HostRedactionFailure,
@@ -1152,7 +1153,7 @@ impl http_client::Host for TurnHost {
             FetchOutcome::Denied(m) => Err(http_client::FetchError::Denied(m)),
             FetchOutcome::Network(m) => Err(http_client::FetchError::Network(m)),
             FetchOutcome::Timeout => Err(http_client::FetchError::Timeout),
-            FetchOutcome::TooLarge => Err(http_client::FetchError::TooLarge),
+            FetchOutcome::TooLarge(_) => Err(http_client::FetchError::TooLarge),
             FetchOutcome::OutcomeUnknown => Err(http_client::FetchError::OutcomeUnknown),
             FetchOutcome::HostRedactionFailure => {
                 return Err(self.gate_failure(GateError::HostRedactionFailure));

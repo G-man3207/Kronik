@@ -71,6 +71,7 @@ impl EffectGate for Gate {
                 }
                 "down.example" => FetchOutcome::Network("connection refused".into()),
                 "unknown.example" => FetchOutcome::OutcomeUnknown,
+                "large.example" => FetchOutcome::TooLarge(Some(65_536)),
                 _ => FetchOutcome::Ok(FetchResponse {
                     status: 200,
                     headers: vec![("content-type".into(), "text/plain".into())],
@@ -416,6 +417,18 @@ async fn effect_errors_become_wasi_http_error_codes() {
     assert_eq!(seen["denied"], "error ErrorCode::HttpRequestDenied");
     assert_eq!(seen["down"], "error internal-error(connection refused)");
     assert_eq!(seen["unknown"], "error internal-error(outcome-unknown)");
+}
+
+/// A response the gate refused as too large names the limit it enforced
+/// (ADR 0070 §3), not an empty payload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_over_the_limit_names_that_limit() {
+    let p = program();
+    let r = run(&p, "wfetch", "GET http://large.example/\n\n", seed(4)).await;
+    assert_eq!(
+        r.reply,
+        "error ErrorCode::HttpResponseBodySize(Some(65536))"
+    );
 }
 
 // Blob bodies (M25 §7.6, ADR 0121 §6), with `counter-wasi-http-blobs`,

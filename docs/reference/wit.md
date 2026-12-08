@@ -765,7 +765,8 @@ fork matching and simulators.
 - Errors arrive as `wasi:http` error codes: denied (a missing capability
   or secret) is `HTTP-request-denied`, a timeout
   `HTTP-response-timeout`, an answer over the limit
-  `HTTP-response-body-size`, a network error or an unknown outcome
+  `HTTP-response-body-size` with that limit (`some(limit)`), a network
+  error or an unknown outcome
   `internal-error` with the reason (`outcome-unknown`). In TypeScript every
   one of them is a `TypeError` from `fetch`; use `ctx.http.fetch` when the
   kind of error matters.
