@@ -45,7 +45,9 @@ repository root says how to report a vulnerability.
   response header. A turn that passes it fails with `TURN_TOO_LARGE` before
   the daemon's memory grows further, and commits none of its writes,
   messages or timers (the entries logged up to the budget remain for
-  diagnosis). A response is also limited to 64 headers of 16 KiB together.
+  diagnosis). A response is also limited to 64 headers of 16 KiB together,
+  and one `state.keys` call to 100,000 keys of 16 MiB together, which the
+  host stops reading past.
   A hostile actor therefore cannot make one turn allocate gigabytes of host
   memory through `log.emit`, `state.set`, `messaging.send`,
   `timers.schedule` or a subject copied onto every response header; see

@@ -1283,17 +1283,33 @@ impl StateDb {
             .transpose()
     }
 
-    pub fn kv_keys(&self, kind: &str, key: &str, prefix: &str) -> Result<Vec<String>, StoreError> {
+    /// The keys that start with `prefix`, in order. It stops at the first key
+    /// that takes the list past `max_keys` keys or `max_bytes` bytes of keys,
+    /// and returns that key too: the caller holds at most one key more than
+    /// its cap, and can tell that the prefix matches more (#1315).
+    pub fn kv_keys(
+        &self,
+        kind: &str,
+        key: &str,
+        prefix: &str,
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<String>, StoreError> {
         let mut st = self.conn.prepare_cached(
             "SELECT k FROM kv WHERE kind = ?1 AND key = ?2 AND k >= ?3 ORDER BY k",
         )?;
         let mut out = Vec::new();
+        let mut bytes = 0usize;
         for k in st.query_map([kind, key, prefix], |r| r.get::<_, String>(0))? {
             let k = k?;
             if !k.starts_with(prefix) {
                 break;
             }
+            bytes = bytes.saturating_add(k.len());
             out.push(k);
+            if out.len() > max_keys || bytes > max_bytes {
+                break;
+            }
         }
         Ok(out)
     }
@@ -3560,6 +3576,30 @@ mod tests {
         assert_eq!(std::fs::read(&source_path).unwrap(), original_db);
         assert_eq!(std::fs::read(&source_wal).unwrap(), original_wal);
         assert!(StateDb::read_only(Connection::open_in_memory().unwrap()).is_err());
+    }
+
+    /// #1315: the key list stops one key past either cap, so a caller never
+    /// reads the whole set to learn that it is over.
+    #[test]
+    fn kv_keys_stops_one_key_past_its_caps() {
+        let db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        for k in ["a1", "a2", "a3", "a4", "b1"] {
+            db.conn
+                .execute(
+                    "INSERT INTO kv (kind, key, k, value, lsn) VALUES ('counter', 'a', ?1, x'00', 0)",
+                    [k],
+                )
+                .unwrap();
+        }
+        let keys = |prefix, max_keys, max_bytes| {
+            db.kv_keys("counter", "a", prefix, max_keys, max_bytes)
+                .unwrap()
+        };
+        assert_eq!(keys("a", 4, 8), ["a1", "a2", "a3", "a4"]);
+        assert_eq!(keys("", 9, 99), ["a1", "a2", "a3", "a4", "b1"]);
+        assert_eq!(keys("a", 2, 99), ["a1", "a2", "a3"]);
+        assert_eq!(keys("a", 9, 5), ["a1", "a2", "a3"]);
+        assert!(keys("c", 0, 0).is_empty());
     }
 
     fn actor() -> Option<pb::ActorRef> {

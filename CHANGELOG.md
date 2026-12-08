@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`state.keys` returns at most 100,000 keys of 16 MiB together
+  (#1315).** It read every committed key matching its prefix onto the
+  daemon's heap, with no cap and no yield, so an actor whose keys had
+  accumulated over many turns could make one call allocate its whole key
+  set. The store now stops one key past the cap, and a prefix that matches
+  more fails the turn with `TURN_TOO_LARGE`; it does not return part of the
+  set. A prefix under the cap lists every match in order, as before. The
+  WIT reference, the error catalog and ADR 0149 state the cap.
 - **`kronik cluster leave` returns once the member is out (#1190).** A
   member that leaves stops hearing the leader of shard 0 as soon as shard 0
   has taken it out, which comes before the shards it led have. Its daemon

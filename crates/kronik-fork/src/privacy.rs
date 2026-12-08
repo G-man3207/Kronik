@@ -320,7 +320,13 @@ impl StateView for ForkState {
         self.check(|t, actor, at| t.prefix(actor, prefix, at));
         self.store
             .db()
-            .kv_keys(&self.actor.kind, &self.actor.key, prefix)
+            .kv_keys(
+                &self.actor.kind,
+                &self.actor.key,
+                prefix,
+                kronik_runtime::MAX_STATE_KEYS,
+                kronik_runtime::MAX_STATE_KEY_BYTES,
+            )
             .map_err(|e| e.to_string())
     }
 
