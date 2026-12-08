@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `wasi:http` body written in one blocking call is sent (#1313).**
+  `blocking-write-and-flush` of more than the outgoing channel (two 1 MiB
+  slots) waited for the frames it had just queued, and the turn trapped
+  as if that wait could never finish. Drive takes those frames and the
+  write continues. A drive that leaves the stream unwritable still traps.
+  A body past the blob threshold is spooled, as a write in smaller pieces
+  already was.
 - **A `call` charges its request blobs before it enqueues (#1311).**
   The request was pinned to the sender without the quota check `send`
   and `schedule` make. A timed-out call could park blobs the turn never

@@ -777,6 +777,39 @@ async fn blob_bodies_are_deterministic_under_random_latency() {
     }
 }
 
+/// One `blocking-write-and-flush` of 3 MiB, past the outgoing channel's two
+/// 1 MiB slots. The write completes, the body is spooled, and the turn does
+/// not trap. The reply's transcript has no `w` permit: the guest did not
+/// fall back to `check-write`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_blocking_write_above_the_channel_is_spooled() {
+    const SIZE: u64 = 3 << 20;
+    let p = blob_program();
+    let text = format!("POST http://big.example/echo\nsize={SIZE}\nwrite=block");
+    let r = run_blobs(&p, "wbig", &text, big_limits(), seed(8), true, |_| {}).await;
+    assert!(r.reply.starts_with("200 "), "{:?}: {}", r.outcome, r.reply);
+    assert_eq!(field(&r.reply, "sent="), field(&r.reply, "got="));
+    let transcript = r.reply.split_once('|').map(|(_, t)| t).unwrap_or("");
+    assert!(
+        !transcript.split_whitespace().any(|t| t.starts_with('w')),
+        "guest used check-write, not one blocking write: {transcript}"
+    );
+    assert_eq!(r.effects.len(), 1);
+    assert_eq!(sent(&r.effects[0].1.body), (SIZE, true));
+    assert!(
+        r.store.iter().any(|e| e.starts_with("create 1 ")),
+        "{:?}",
+        r.store
+    );
+    let written: u64 = r
+        .store
+        .iter()
+        .filter_map(|e| e.strip_prefix("write 1 "))
+        .map(|n| n.parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(written, SIZE, "{:?}", r.store);
+}
+
 /// A body of exactly the threshold stays inline; one byte more becomes a
 /// blob. Without a blob host, or for a component that does not import
 /// blobs, a body above the threshold stays inline, up to `message_bytes`.

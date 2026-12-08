@@ -20,8 +20,11 @@
   set that depends only on guest actions and recorded results (§2).
 - A blocking wait that finds nothing ready and nothing left to drive traps
   the turn at once with `TURN_FAILED` instead of hanging until the effect
-  timeout, and a turn may have 32 requests it has not waited for, the 33rd
-  `handle` returning `connection-limit-reached` (§2).
+  timeout. A blocking body write that filled the outgoing channel is not
+  that wait: drive takes the frames it just queued and the write continues,
+  and the turn traps only when a drive leaves the stream unwritable. A turn
+  may have 32 requests it has not waited for, the 33rd `handle` returning
+  `connection-limit-reached` (§2; amendment 2026-12-08).
 - `pollable.ready` asks once, with a no-op waker: it drives nothing, and only
   the effect a turn waits for holds the turn's waker. So a turn needs no tokio
   runtime of its caller's and is deterministic under `kronik-sim`
@@ -212,10 +215,13 @@ or `component-model-async`. `kronik-runtime` keeps no network code.
   only during drive, so write loops (and fuel) are deterministic too.
 - A blocking wait that finds nothing ready and nothing left to drive cannot
   ever finish. An example is a guest that waits for the response to a
-  request whose body it never closed. The turn then traps at once with
-  `TURN_FAILED` ("wasi:http: ... waits for something that can never be
-  ready"), instead of hanging until the effect timeout. The trap depends
-  only on what the guest did.
+  request whose body it never closed. A `blocking-write-and-flush` that
+  filled the outgoing channel is not that wait: the channel is two slots of
+  1 MiB, drive takes the frames the write just queued, and the write
+  continues. The turn traps when a drive leaves the stream unwritable. It
+  traps at once with `TURN_FAILED` ("wasi:http: ... waits for something that
+  can never be ready"), instead of hanging until the effect timeout. The
+  trap depends only on what the guest did.
 - A turn may have 32 requests it has not waited for (each holds up to a
   request body in host memory); the 33rd `handle` returns
   `connection-limit-reached`.
@@ -616,3 +622,20 @@ simulators, and, since the amendment of 2026-12-03, `kronik-sim`'s executor.
 What remains is §5. Its gate has not opened, so M22's third criterion stays
 deferred and is checked by hand as the amendments of 2026-11-07 and
 2026-11-26 say.
+
+## Amendment (2026-12-08): a blocking body write drives the frames it queued
+
+`blocking-write-and-flush` of more than the outgoing channel waited inside
+the call for the frames it had just queued. Drive had already run, so the
+turn trapped as if the wait could never finish, and a body past the blob
+threshold was never spooled. The write now drives again when the stream
+cannot take another chunk, and traps only when that drive leaves
+`check-write` at 0. `pollable.ready` still drives nothing. A sibling whose
+body is already finished still runs at the drive the write starts with, so
+effect order and fuel of the existing waits are unchanged.
+`blocking-write-zeroes-and-flush` stays at most 4096 bytes and
+`blocking-flush` writes nothing, so one drive still finishes them.
+
+`one_blocking_write_above_the_channel_is_spooled` writes 3 MiB in one call
+and checks the spool. `a_wait_that_can_never_finish_fails_the_turn` is the
+wait that still traps.
