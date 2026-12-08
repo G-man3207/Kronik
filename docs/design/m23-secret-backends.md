@@ -629,7 +629,11 @@ The third criterion: "Rotation of a secret shows up as a new version in
   - **`VersionGone`** (destroyed version, changed `env` value): the turn
     fails with `SECRET_VERSION_GONE` before the guest sees anything, and
     goes to dead letters with that code. The guest never takes a path the
-    log does not record.
+    log does not record. A disabled or destroyed GCP version, and a
+    disabled or soft-deleted Azure version, are that version's own error.
+    The catalogue still returns the readable ids and names the unreadable
+    ones, so the denial does not revoke the current value or fail the
+    inventory when a scrub copy exists.
   - An effect *without* a recorded result is a new effect. In a live turn it
     gets an error result as in §6. In a re-run it waits like the recorded
     ones while the backend does not answer (the worker retries with backoff),

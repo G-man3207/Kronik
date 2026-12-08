@@ -503,6 +503,17 @@ fn bearer(token: &str) -> Result<Vec<(String, String)>, String> {
 /// spelling differ between the Azure and GCP backends.
 struct BearerCache(Mutex<Option<(Zeroizing<String>, Duration)>>);
 
+fn decode_secret_json(
+    status: u16,
+    data: &[u8],
+) -> Result<SecretJson, crate::secret_backend::BackendError> {
+    use crate::secret_backend::BackendError;
+    http_status(status)?;
+    serde_json::from_slice(data)
+        .map(SecretJson)
+        .map_err(|_| BackendError::Invalid)
+}
+
 impl BearerCache {
     fn new() -> Self {
         Self(Mutex::new(None))
@@ -555,6 +566,23 @@ impl BearerCache {
         auth: impl FnOnce(Env) -> BoxFuture<'a, Result<SecretJson, crate::secret_backend::BackendError>>,
         expires_in: fn(&Value) -> Option<u64>,
     ) -> Result<SecretJson, crate::secret_backend::BackendError> {
+        let (status, data) = self
+            .exchange(env, ca, url, original, auth, expires_in)
+            .await?;
+        decode_secret_json(status, &data)
+    }
+
+    // A 401 or 403 drops the cached token. A version-state denial is HTTP 400
+    // and must not: the credential is still valid.
+    async fn exchange<'a>(
+        &self,
+        env: &'a Env,
+        ca: Option<&'a Path>,
+        url: String,
+        original: &'a AuthLease,
+        auth: impl FnOnce(Env) -> BoxFuture<'a, Result<SecretJson, crate::secret_backend::BackendError>>,
+        expires_in: fn(&Value) -> Option<u64>,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), crate::secret_backend::BackendError> {
         use crate::secret_backend::BackendError;
         let dispatch = Dispatch::Authorized(original);
         let net = dispatch
@@ -562,19 +590,20 @@ impl BearerCache {
             .await?
             .map_err(|_| BackendError::Invalid)?;
         let token = self.token(&net, original, auth, expires_in).await?;
-        let result = secret_request(
+        let (status, data) = request_raw(
             &net,
             "GET",
             url,
             bearer(&token).map_err(|_| BackendError::Invalid)?,
             vec![],
+            SECRET_RESPONSE_CAP,
             dispatch,
         )
-        .await;
-        if matches!(result, Err(BackendError::Denied)) {
+        .await?;
+        if matches!(status, 401 | 403) {
             *self.0.lock().map_err(|_| BackendError::Invalid)? = None;
         }
-        result
+        Ok((status, data))
     }
 }
 

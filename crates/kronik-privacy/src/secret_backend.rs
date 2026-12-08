@@ -45,11 +45,21 @@ impl std::fmt::Debug for Fetched {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadableVersion {
+    pub id: String,
+    pub error: BackendError,
+}
+
 #[derive(Debug)]
 pub struct VersionPage {
     pub canonical_ref: String,
+    /// Versions that can be read.
     pub ids: Vec<String>,
     pub next: Option<String>,
+    /// Versions this page named that cannot be read. A successful page must
+    /// carry them: omitting one would claim the catalogue had only `ids`.
+    pub unreadable: Vec<UnreadableVersion>,
 }
 
 /// List every retained version by following pages; a truncated catalogue is not
@@ -139,6 +149,7 @@ impl SecretBackend for EnvBackend {
                 canonical_ref: path.to_owned(),
                 ids: vec![self.identity(path, value)],
                 next: None,
+                unreadable: Vec::new(),
             })
         })
     }

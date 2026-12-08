@@ -833,6 +833,8 @@ impl SecretCache {
     /// it is that one version, and says so in the log. The line comes when no
     /// failure for the same key is remembered yet, whoever asked (a turn or the
     /// background cycle): one line for each `NEGATIVE_TTL` of a lasting failure.
+    /// A version-specific error, including `Denied` and `Invalid`, revokes only
+    /// that source version. A failure with no version revokes the scope.
     fn failure_version(&self, scope: &Scope, version: Option<&str>, error: BackendError) {
         // A caller's lease ending says nothing about the backend or the version:
         // never cache it as a negative observation.
@@ -865,9 +867,7 @@ impl SecretCache {
             for (key, held) in values {
                 if registry.get(key).is_some_and(|row| {
                     Scope::row(row) == *scope
-                        && (version.is_none()
-                            || matches!(error, BackendError::Denied | BackendError::Invalid)
-                            || version == Some(row.source_version.as_str()))
+                        && (version.is_none() || version == Some(row.source_version.as_str()))
                 }) {
                     held.operational = false;
                 }
@@ -4129,8 +4129,11 @@ impl Node {
         Ok(scanned)
     }
 
-    /// Lists one linked catalogue page by page and observes every version it
-    /// names into `required`. Any failure leaves the refresh unavailable.
+    /// Lists one linked catalogue page by page and observes every readable
+    /// version it names into `required`. A failure of the list leaves the
+    /// refresh unavailable. Versions the page reports as unreadable are not
+    /// fetched and do not fail the scope: a historical denial must not retire
+    /// the certificate or clear the current value.
     async fn list_catalogue_scope(
         &self,
         runtime: &SecretRuntime,
@@ -4210,6 +4213,24 @@ impl Node {
                     )
                     .await?;
                 required.insert((row.name.clone(), row.version), row);
+            }
+            // Named, but not readable. Validating them is what keeps a
+            // successful page from pretending they were absent. Fetching
+            // would retire the certificate and clear the current value.
+            for unread in page.unreadable {
+                if !matches!(
+                    unread.error,
+                    BackendError::Denied | BackendError::VersionGone
+                ) || unread.id.is_empty()
+                    || unread.id.len() > 4096
+                    || unread.id.chars().any(char::is_control)
+                    || !ids.insert(unread.id)
+                {
+                    return Err(unavailable());
+                }
+                if ids.len() > MAX_INVENTORY_VALUES {
+                    return Err(unavailable());
+                }
             }
             match page.next {
                 None => {

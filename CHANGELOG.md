@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A disabled or deleted historical secret version no longer revokes the current value (#1300).**
+  A GCP or Azure catalogue page that also names an enabled version still
+  yields that version, and reports the disabled, destroyed, or soft-deleted
+  ids instead of failing the page. A fetch of one destroyed GCP version is
+  `VersionGone`; a denial of one version clears only that version.
+
 - **An extra Ed25519 hex digit no longer signs as the first 64 (#1328).**
   `crypto.sign-ed25519` accepts a 32-byte seed, raw or as 64 hex
   characters, and one leading or trailing whitespace byte around that
