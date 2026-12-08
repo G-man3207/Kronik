@@ -1221,11 +1221,15 @@ impl BrowserAuth {
 
     /// The bearer wins only when explicitly supplied; cookie credentials never
     /// gain the Unix socket's local identity. Check again in Api after body I/O.
+    /// A cookie WebSocket handshake is a GET, but no CORS check hides its
+    /// frames from another origin's page, so it needs the exact configured
+    /// Origin as well; a browser cannot send the CSRF header on it (#1366).
     pub fn credential(
         &self,
         bearer: Option<String>,
         cookies: Option<&str>,
         method: &str,
+        websocket: bool,
         origin: Option<&str>,
         csrf: Option<&str>,
     ) -> Result<Option<String>, ApiError> {
@@ -1237,6 +1241,12 @@ impl BrowserAuth {
         };
         let session = self.session(value)?;
         let expected_origin = self.origin().ok_or_else(denied)?;
+        if websocket && origin != Some(expected_origin) {
+            return Err(ApiError::new(
+                ErrorCode::ScopeMissing,
+                "browser WebSocket requires the exact configured Origin",
+            ));
+        }
         if !matches!(method, "GET" | "HEAD" | "OPTIONS")
             && (origin != Some(expected_origin) || csrf != Some(session.csrf.as_str()))
         {
@@ -2723,6 +2733,7 @@ mod tests {
                     None,
                     Some(&format!("{SESSION_COOKIE}={bearer}")),
                     "GET",
+                    false,
                     None,
                     None
                 )
@@ -3470,6 +3481,7 @@ mod tests {
                 None,
                 Some(&format!("{SESSION_COOKIE}={credential}")),
                 "GET",
+                false,
                 None,
                 None
             )
@@ -4309,7 +4321,7 @@ mod tests {
             req.method = "POST".into();
             req.path = "/v1/auth/logout".into();
             req.body = br#"{"reason":"self logout despite caller disconnect","dry_run":false}"#.to_vec();
-            req.bearer = auth.credential(None, Some(&cookies), "POST", Some("https://admin"), Some("csrf")).unwrap();
+            req.bearer = auth.credential(None, Some(&cookies), "POST", false, Some("https://admin"), Some("csrf")).unwrap();
             let api = Arc::new(browser_api(&node, &auth));
             let mut original = api.capture_binding(&req).unwrap();
             let (admitted, observed) = tokio::sync::oneshot::channel();
@@ -4364,11 +4376,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cookie_websocket_needs_the_exact_configured_origin() {
+        let (auth, credential, _, _fixture) = fixture().await;
+        let cookies = format!("{SESSION_COOKIE}={credential}");
+        // A page on another port of the admin host, or none at all (#1366).
+        for origin in [None, Some("https://admin:8443"), Some("https://evil")] {
+            let error = auth
+                .credential(None, Some(&cookies), "GET", true, origin, None)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ScopeMissing, "{origin:?}");
+        }
+        // The configured origin opens it; the browser sends no CSRF header.
+        assert_eq!(
+            auth.credential(
+                None,
+                Some(&cookies),
+                "GET",
+                true,
+                Some("https://admin"),
+                None
+            )
+            .unwrap(),
+            Some(credential.clone())
+        );
+        // A bearer is unchanged, and an ordinary cookie GET still needs no Origin.
+        assert_eq!(
+            auth.credential(
+                Some("ordinary".into()),
+                Some(&cookies),
+                "GET",
+                true,
+                None,
+                None
+            )
+            .unwrap(),
+            Some("ordinary".into())
+        );
+        assert_eq!(
+            auth.credential(None, Some(&cookies), "GET", false, None, None)
+                .unwrap(),
+            Some(credential)
+        );
+    }
+
+    #[tokio::test]
     async fn cookie_csrf_origin_logout_and_expiry_boundaries() {
         let (auth, credential, _, _fixture) = fixture().await;
         let cookies = format!("{SESSION_COOKIE}={credential}");
         assert!(
-            auth.credential(None, Some(&cookies), "POST", None, Some("csrf"))
+            auth.credential(None, Some(&cookies), "POST", false, None, Some("csrf"))
                 .is_err()
         );
         assert!(
@@ -4376,20 +4432,29 @@ mod tests {
                 None,
                 Some(&cookies),
                 "POST",
+                false,
                 Some("https://evil"),
                 Some("csrf")
             )
             .is_err()
         );
         assert!(
-            auth.credential(None, Some(&cookies), "POST", Some("https://admin"), None)
-                .is_err()
+            auth.credential(
+                None,
+                Some(&cookies),
+                "POST",
+                false,
+                Some("https://admin"),
+                None
+            )
+            .is_err()
         );
         assert_eq!(
             auth.credential(
                 None,
                 Some(&cookies),
                 "POST",
+                false,
                 Some("https://admin"),
                 Some("csrf")
             )
@@ -4398,8 +4463,15 @@ mod tests {
         );
         // Explicit bearer clients do not inherit browser CSRF requirements.
         assert_eq!(
-            auth.credential(Some("ordinary".into()), Some(&cookies), "POST", None, None)
-                .unwrap(),
+            auth.credential(
+                Some("ordinary".into()),
+                Some(&cookies),
+                "POST",
+                false,
+                None,
+                None
+            )
+            .unwrap(),
             Some("ordinary".into())
         );
         let req = request(credential.clone());

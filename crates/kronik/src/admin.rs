@@ -180,6 +180,7 @@ async fn browser_request(
         bearer,
         if public_flow { None } else { cookies },
         parts.method.as_str(),
+        path == "/v1/events/ws",
         header(&parts.headers, "origin")?,
         header(&parts.headers, "x-kronik-csrf")?,
     ) {

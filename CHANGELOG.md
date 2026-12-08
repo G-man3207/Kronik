@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin event WebSocket checks Origin (#1366).** A cookie GET skipped
+  the Origin check, and a WebSocket handshake is a GET, so a page on another
+  port of the admin host could open `/v1/events/ws` with the operator's
+  session cookie and read the admin event feed. A handshake authenticated by
+  the session cookie now needs the exact configured Origin, as a cookie write
+  does; another or a missing one is refused with `SCOPE_MISSING`. A bearer
+  caller is unchanged, and so are the SSE stream and the event pages, whose
+  answers CORS already hides from another origin.
 - **An older answer no longer replaces a newer one in the admin UI (#1364).**
   The actor list and the dead-letter list showed whichever answer arrived
   last, so a slow filter could leave the table on another kind than the

@@ -469,7 +469,7 @@ async fn browser_fixture(
         .unwrap()
         .to_owned();
     let credential = auth
-        .credential(None, Some(&cookie), "GET", None, None)
+        .credential(None, Some(&cookie), "GET", false, None, None)
         .unwrap();
     let info = request("/v1/auth/session", String::new(), credential);
     let captured = auth.capture_protocol_request(&info, &api).unwrap();
@@ -506,6 +506,7 @@ async fn mutation_call(
             None,
             Some(&browser.cookie),
             method,
+            false,
             Some("https://localhost:19444"),
             Some(&browser.csrf),
         )?;
@@ -682,7 +683,7 @@ async fn every_mutation_requires_a_reason_and_a_dry_run_writes_nothing() {
             assert!(
                 browser
                     .auth
-                    .credential(None, Some(&browser.cookie), "GET", None, None)
+                    .credential(None, Some(&browser.cookie), "GET", false, None, None)
                     .unwrap()
                     .is_some()
             );
