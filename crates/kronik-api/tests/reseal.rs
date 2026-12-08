@@ -558,3 +558,100 @@ async fn an_erasure_before_any_reseal_stops_a_pending_timer_too() {
         "the erased value reached the guest"
     );
 }
+
+/// Issue #1359: a reseal rewrites closed segments under the tip, so the
+/// records it re-encodes change the log hash of the prefix. The process
+/// that hashed the log before the rewrite answers as a fresh mix of the
+/// bytes on disk and as a restarted node do, and a reseal that rewrites
+/// nothing leaves the hash as it was.
+#[test]
+fn the_log_hash_follows_a_reseal_that_rewrites_a_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (applied, live) = runtime().block_on(async {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let (node, api) = counter_node_with(dir.path(), env).await;
+        for (path, req) in [
+            // Tagged values in `off` mode, in a segment the next turn closes.
+            (
+                "/v1/actors/counter/a/messages",
+                json!({"name": "subject", "reason": "r"}),
+            ),
+            (
+                "/v1/actors/counter/a/messages",
+                json!({"name": "increment", "reason": "r"}),
+            ),
+            (
+                "/v1/privacy/mode",
+                json!({"mode": "on", "reason": "seal history"}),
+            ),
+        ] {
+            let (s, v) = call(&api, "POST", path, req).await;
+            assert_eq!(s, 200, "{v}");
+        }
+        let before = integrity(&api, None).await;
+        let before_lsn = before["applied_lsn"].as_u64().unwrap();
+
+        let reseal = json!({"reason": "seal history"});
+        let (s, done) = call(&api, "POST", "/v1/privacy/reseal", reseal.clone()).await;
+        assert_eq!(s, 200, "{done}");
+        assert!(done["segments"].as_u64().unwrap() >= 1, "{done}");
+        let live = integrity(&api, None).await;
+        let applied = live["applied_lsn"].as_u64().unwrap();
+        let fresh = integrity(&Api::new(node.clone()), Some(applied)).await;
+        assert_eq!(
+            live["log_hash"], fresh["log_hash"],
+            "the hash after a reseal is not a fresh mix of the log"
+        );
+        let prefix = integrity(&api, Some(before_lsn)).await;
+        assert_ne!(
+            prefix["log_hash"], before["log_hash"],
+            "the reseal rewrote no record behind the old tip"
+        );
+
+        let (s, again) = call(&api, "POST", "/v1/privacy/reseal", reseal).await;
+        assert_eq!(s, 200, "{again}");
+        assert_eq!(again["segments"], 0, "{again}");
+        let unchanged = integrity(&api, Some(applied)).await;
+        assert_eq!(
+            unchanged["log_hash"], live["log_hash"],
+            "a reseal that rewrites nothing changed the hash"
+        );
+        (applied, live["log_hash"].clone())
+        // The runtime is dropped here: a crash.
+    });
+
+    let restarted = runtime().block_on(async {
+        let mut storage = kronik_sched::snapshots::StorageConfig::new(dir.path().to_path_buf());
+        storage.history = std::time::Duration::from_millis(u64::MAX);
+        let node = start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            dir.path(),
+            NodeConfig {
+                storage: Some(storage),
+                ..NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        integrity(&Api::new(node), Some(applied)).await
+    });
+    assert_eq!(restarted["log_hash"], live, "a restart hashes another log");
+}
+
+/// `GET /v1/integrity`, through `through` if given.
+async fn integrity(api: &Api, through: Option<u64>) -> Value {
+    let path = match through {
+        Some(lsn) => format!("/v1/integrity?through={lsn}"),
+        None => "/v1/integrity".to_owned(),
+    };
+    let (s, v) = call(api, "GET", &path, Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    v
+}

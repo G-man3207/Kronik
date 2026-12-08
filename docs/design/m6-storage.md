@@ -423,7 +423,11 @@ fields are 0 when the node has no storage config.
   (`applied_lsn` unless `through` is given). The handler keeps that hasher
   and resumes from the last LSN it hashed, instead of reading the log from
   LSN 1 on every request. A `through` behind the tip uses a saved prefix.
-  The bytes are unchanged, so a restored node at the same LSN still matches.
+  A reseal that rewrites a closed segment changes the encoded records under
+  an unchanged tip, so the handler drops the hasher and mixes the log again
+  from `log_first_lsn` (#1359); a reseal that rewrites nothing keeps it.
+  The hash is of the bytes on disk, so a restored node at the same LSN
+  still matches.
 - `demo/vps-restore.sh` compares the state hash, the log hash through the
   source's applied LSN, and the history of sample actors, between the
   source and the restored node; after that LSN the restored node holds

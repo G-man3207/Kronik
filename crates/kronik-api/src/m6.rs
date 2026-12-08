@@ -156,7 +156,7 @@ impl Api {
 
 /// Resumes the log hash from the last LSN this process hashed, not from LSN 1
 /// on every request (ADR 0153). Marks let a `through` behind the tip resume
-/// from a saved prefix.
+/// from a saved prefix. A reseal that rewrote a segment drops it (#1359).
 pub(super) struct IntegrityLog {
     inner: tokio::sync::Mutex<LogHashState>,
 }
@@ -164,6 +164,8 @@ pub(super) struct IntegrityLog {
 struct LogHashState {
     ready: bool,
     origin: Option<u64>,
+    /// The node's count of rewritten segments the hash was mixed under.
+    rewrites: u64,
     tip: u64,
     hasher: blake3::Hasher,
     needed: kronik_store::db::SubjectKeys,
@@ -177,17 +179,18 @@ const LOG_MARKS: usize = 64;
 impl IntegrityLog {
     pub(super) fn new() -> Self {
         Self {
-            inner: tokio::sync::Mutex::new(LogHashState::fresh(None)),
+            inner: tokio::sync::Mutex::new(LogHashState::fresh(None, 0)),
         }
     }
 }
 
 impl LogHashState {
-    fn fresh(origin: Option<u64>) -> Self {
+    fn fresh(origin: Option<u64>, rewrites: u64) -> Self {
         let hasher = blake3::Hasher::new();
         Self {
             ready: false,
             origin,
+            rewrites,
             tip: 0,
             hasher: hasher.clone(),
             needed: kronik_store::db::SubjectKeys::new(),
@@ -251,12 +254,19 @@ impl Api {
         upto: u64,
     ) -> Result<(u64, String, kronik_store::db::SubjectKeys)> {
         reset_log_from();
+        // Read before the log: a rewrite during the read moves the count,
+        // and the next request mixes the log again.
+        let rewrites = self.node.segments_rewritten();
         let starts = self.node.reader().starts().await.map_err(internal)?;
         let origin = starts.first().copied();
         let boundaries: std::collections::BTreeSet<u64> = starts.into_iter().skip(1).collect();
         let mut cache = self.integrity_log.inner.lock().await;
-        if !cache.ready || cache.origin != origin || cache.tip > applied {
-            *cache = LogHashState::fresh(origin);
+        if !cache.ready
+            || cache.origin != origin
+            || cache.rewrites != rewrites
+            || cache.tip > applied
+        {
+            *cache = LogHashState::fresh(origin, rewrites);
         }
         if cache.tip < applied {
             let from = cache.tip.saturating_add(1).max(1);

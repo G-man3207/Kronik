@@ -560,6 +560,8 @@ pub struct Node {
     /// Set when this node leads a cluster shard: drops that group's cached
     /// envelopes after a reseal rewrites a closed segment.
     segment_rewritten: Mutex<Option<SegmentRewritten>>,
+    /// How many closed segments a reseal rewrote in place since start.
+    segments_rewritten: AtomicU64,
 }
 
 impl Node {
@@ -570,6 +572,7 @@ impl Node {
     }
 
     pub(crate) async fn note_segment_rewritten(&self, start: Lsn, through: Lsn) {
+        self.segments_rewritten.fetch_add(1, Ordering::Release);
         let hook = lock(&self.segment_rewritten).clone();
         if let Some(hook) = hook {
             hook(start, through).await;
@@ -1057,6 +1060,7 @@ impl Node {
             outboxes: cluster::Outboxes::default(),
             me: me.clone(),
             segment_rewritten: Mutex::new(None),
+            segments_rewritten: AtomicU64::new(0),
             foreign: config.foreign.0.clone(),
             cfg: config,
         });
@@ -4377,6 +4381,13 @@ impl Node {
     /// disk_reserve` (M25): no new blobs are written.
     pub fn blobs_below_reserve(&self) -> Option<u64> {
         self.blobs.as_ref()?.below_reserve()
+    }
+
+    /// How many closed segments a reseal has rewritten in place since this
+    /// node started. The encoded records behind the tip change with each, so
+    /// what a reader cached of them is stale (#1359).
+    pub fn segments_rewritten(&self) -> u64 {
+        self.segments_rewritten.load(Ordering::Acquire)
     }
 
     /// How often retention compacted the index rows (tests, R2-cost).
