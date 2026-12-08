@@ -196,8 +196,12 @@ every container `runsc list` (and `runc list`) shows under Kronik's roots,
 unmounts every namespace under `<run>/netns/` and runsc's own
 `<run>/runsc/null-netns`, empties `<run>/sock/` and deletes every
 `config.json`: sandboxes never survive the daemon that started them. A
-daemon killed with SIGKILL cannot do that itself, so the systemd unit runs
-`kronik foreign cleanup` as `ExecStopPost=`; it does the same while no
+listing that does not exit 0 is not "nothing to delete": it is tried up to
+three times, and while it still fails every id under that root may still be
+registered, so each of its actors deletes its own container before its
+first start (see Exit). A daemon killed with SIGKILL cannot do that
+itself, so the systemd unit runs `kronik foreign cleanup` as
+`ExecStopPost=`; it does the same while no
 daemon holds `<run>` or the data directory's lock, runs as root or (M21)
 as the nonroot service user, takes the data directory from
 `--data-dir`, `KRONIK_DATA_DIR` or the configuration like `serve`, and
@@ -229,7 +233,11 @@ connection goes into the pool.
 `runsc delete --force`, the supervisor reads `memory.events` of the
 sandbox's cgroup: a higher `oom_kill` count means the sandbox exceeded its
 memory limit, reported as `oom` in the status and the daemon log. Then it
-deletes the container and the namespace and drops pooled connections.
+deletes the container and the namespace and drops pooled connections. The
+id is a function of the name, so a delete that does not exit 0 (or times
+out) leaves it registered for the next `run`: the next start deletes it
+again before anything else and, while that fails, fails with that error
+(status `backoff`) without running the runtime.
 
 **Restart with backoff.** After an exit the actor is in `backoff` and starts
 again after 0.5 s × 2^(n−1), at most 60 s, where n counts consecutive

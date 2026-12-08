@@ -27,6 +27,24 @@ pub(crate) fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// A manager's configuration under `data`, with no runtime installed.
+pub(crate) fn config(data: &Path) -> crate::manager::ForeignConfig {
+    crate::manager::ForeignConfig {
+        data_dir: data.join("data"),
+        run_dir: data.join("run"),
+        runsc_path: "/nonexistent/runsc".into(),
+        platform: crate::manager::Platform::Auto,
+        insecure_registries: Vec::new(),
+        microvm_dir: "/nonexistent/microvm".into(),
+        disk_reserve: 0,
+        privilege: crate::manager::Privilege::Root,
+        layout_dirs: Vec::new(),
+        pull_timeout: std::time::Duration::from_secs(5),
+        start_timeout: std::time::Duration::from_secs(30),
+        checkpoints_kept: 3,
+    }
+}
+
 /// A child process's stdout and stderr as one text.
 pub(crate) fn child_text(out: &std::process::Output) -> String {
     format!(

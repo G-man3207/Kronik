@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A foreign actor restarts after its container could not be deleted
+  (#1339).** When `runsc delete` or `runc delete` failed or timed out after
+  an exit, the supervisor only logged it, and the next start ran the same
+  container id, which was still registered: the actor stayed in backoff
+  until the daemon restarted. The next start now deletes the id again first
+  and, while that fails, fails with the delete's error instead of running.
+  At the daemon's start, a runtime whose leftovers cannot be listed is
+  listed up to three times; if it still fails, each of its actors deletes its
+  own container before its first start.
 - **A microVM actor restarts after its VMM outlived the launcher (#1338).**
   After an exit or a stop, the supervisor removed a microVM's jail at once,
   and the removal refuses a cgroup that still has a process: the VMM runs in
