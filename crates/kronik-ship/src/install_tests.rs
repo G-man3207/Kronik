@@ -183,3 +183,70 @@ fn the_restore_marker_is_durable_before_state_db_is_replaced() {
             .unwrap();
     assert_eq!(marker["through_lsn"], 7);
 }
+
+const PREVIOUS_SEGMENT: &[u8] = b"previous-log-segment";
+const PREVIOUS_ACTOR: &[u8] = b"previous-actor-rows";
+
+/// Issue #1372: a failure between moving a live tree aside and renaming the
+/// staged one into its name, where a kill would stop too, leaves both copies
+/// in the stage; `put_back` returns the previous tree, and leaves a replaced
+/// one's previous copy to go with the stage.
+#[test]
+fn a_failure_between_moving_a_live_tree_aside_and_replacing_it_keeps_both() {
+    for tree in ["log", "sql"] {
+        let (dir, branch, stage) = layout();
+        std::fs::create_dir_all(branch.join("log")).unwrap();
+        std::fs::write(branch.join("log").join(SEGMENT_NAME), PREVIOUS_SEGMENT).unwrap();
+        std::fs::create_dir_all(branch.join("sql/ab")).unwrap();
+        std::fs::write(branch.join("sql/ab/actor.db"), PREVIOUS_ACTOR).unwrap();
+        let at = format!("{tree}-aside");
+        let err = install(dir.path(), &stage, &branch, &|step| {
+            if step == at {
+                Err(std::io::Error::other("injected between the renames"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected"), "{tree}: {err}");
+        assert!(!branch.join(tree).exists(), "{tree}");
+        let previous = stage.join("previous");
+        assert!(previous.join(format!("branches%2Fmain%2F{tree}")).is_dir());
+        let staged = match tree {
+            "log" => stage.join("log").join(SEGMENT_NAME),
+            _ => stage.join("branch/sql/ab/actor.db"),
+        };
+        assert!(staged.exists(), "{tree}: the staged tree was not kept");
+
+        super::put_back(dir.path(), &stage).unwrap();
+        // The log was replaced before `sql-aside`: its previous copy stays
+        // aside, and the new log keeps the name.
+        let log = std::fs::read(branch.join("log").join(SEGMENT_NAME)).unwrap();
+        assert_eq!(
+            log,
+            if tree == "log" {
+                PREVIOUS_SEGMENT
+            } else {
+                SEGMENT
+            }
+        );
+        assert_eq!(
+            previous.join("branches%2Fmain%2Flog").exists(),
+            tree == "sql"
+        );
+        assert_eq!(
+            std::fs::read(branch.join("sql/ab/actor.db")).unwrap(),
+            PREVIOUS_ACTOR
+        );
+        assert_eq!(std::fs::read(branch.join("state.db")).unwrap(), GOOD);
+    }
+}
+
+#[test]
+fn put_back_refuses_a_name_outside_the_data_directory() {
+    let (dir, _branch, stage) = layout();
+    std::fs::create_dir_all(stage.join("previous/..%2Fescaped")).unwrap();
+    let err = super::put_back(dir.path(), &stage).unwrap_err();
+    assert!(err.to_string().contains("escaped"), "{err}");
+    assert!(!dir.path().parent().unwrap().join("escaped").exists());
+}

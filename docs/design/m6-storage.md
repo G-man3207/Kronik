@@ -334,7 +334,11 @@ destination directory is fsynced after. The previous `state.db` is not
 removed until the new file's bytes and its directory entry are durable. A
 failure before those fsyncs leaves that previous file, not a short
 replacement. The restore marker (`branches/<branch>/restored.json`) is
-durable before the new `state.db` is the name a reader opens.
+durable before the new `state.db` is the name a reader opens. A live
+directory (`log/`, `sql/`, a snapshot, `blobs/`) is renamed aside into
+`.restore/previous` before the staged one takes its name, never deleted
+first: a failure renames it back, and so does the next restore after a kill,
+before it deletes `.restore` (#1372).
 
 `kronik restore` needs the master key file in place (or `--master-key-file`)
 only for the secrets to be usable; restore itself does not decrypt.

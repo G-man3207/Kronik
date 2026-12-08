@@ -803,7 +803,15 @@ fn ship_error(e: ShipError) -> ApiError {
              values stay unreadable. (--without-keystore drops every key.) Nothing was written.",
         ),
         ShipError::Io(e) => ApiError::new(ErrorCode::BadRequest, format!("restore I/O: {e}"))
-            .with_hint("Check that the data directory is writable and the bucket is readable."),
+            .with_hint(
+                "Check that the data directory is writable and the bucket is readable. A restore \
+                 that fails while it moves trees into place puts back each live tree it moved \
+                 aside; one it could not put back (the log, the actor databases, a snapshot or \
+                 the blob store) has been removed from its place and is kept in \
+                 <data-dir>/.restore/previous, which the next restore puts back first. Do not \
+                 start the daemon: run the restore again with --force, which needs the bucket \
+                 to finish.",
+            ),
     }
 }
 

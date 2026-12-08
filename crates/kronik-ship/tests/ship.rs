@@ -295,9 +295,9 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
 
     let dst = destination("ship-int-dst-", &key);
     let rt = rt();
-    let run = |force: bool, at: Option<&'static str>| {
+    let run_from = |remote: &Remote, force: bool, at: Option<&'static str>| {
         rt.block_on(kronik_ship::restore(
-            &remote,
+            remote,
             dst.path(),
             "main",
             force,
@@ -311,6 +311,7 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
             },
         ))
     };
+    let run = |force: bool, at: Option<&'static str>| run_from(&remote, force, at);
     let report = run(false, None).unwrap();
     let state = dst.path().join("branches/main/state.db");
     let marker = dst.path().join("branches/main").join(RESTORE_MARKER);
@@ -322,12 +323,18 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
     let want = through("restore");
     assert!(want >= report.snapshot_lsn, "{want}");
     let good = vec![0xABu8; 64];
+    let gone = tempdir("ship-int-gone-");
+    let unreachable =
+        Remote::open(&format!("file://{}/gone", gone.path().display()), None).unwrap();
     for step in [
         "sync",
         "state",
         "log",
+        "log-aside",
         "sql",
+        "sql-aside",
         "snapshot",
+        "snapshot-aside",
         "code",
         "keys",
         "commit",
@@ -336,8 +343,16 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
         // As `kronik serve` leaves it after recording the restore.
         std::fs::remove_file(&marker).unwrap();
         std::fs::write(&state, &good).unwrap();
+        let trees = live_trees(dst.path());
         let err = run(true, Some(step)).unwrap_err();
         assert!(err.to_string().contains("injected"), "{step}: {err}");
+        // A tree moved aside and not replaced is put back (#1372), and a
+        // retry that cannot reach the bucket does not lose it.
+        if step.ends_with("-aside") {
+            assert_eq!(live_trees(dst.path()), trees, "{step}");
+            assert!(run_from(&unreachable, true, None).is_err(), "{step}");
+            assert_eq!(live_trees(dst.path()), trees, "{step}");
+        }
         // Before the rename, the previous file is still the one readers open.
         // "committed" is after the install, so the restored file is in place.
         if step == "committed" {
@@ -354,9 +369,44 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
         assert!(state.exists(), "{step}");
         through(step);
     }
+    // A kill between moving the log aside and replacing it leaves the only
+    // copy in the stage: the next restore puts it back before it deletes the
+    // stage.
+    let trees = live_trees(dst.path());
+    let aside = dst.path().join(".restore/previous");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::rename(
+        dst.path().join("branches/main/log"),
+        aside.join("branches%2Fmain%2Flog"),
+    )
+    .unwrap();
+    assert!(run(true, Some("sync")).is_err());
+    assert_eq!(live_trees(dst.path()), trees);
+    assert!(!dst.path().join(".restore").exists());
     let q = start(dst.path(), None);
     assert_eq!(q.node.store().state_hash().unwrap(), hash);
     assert_eq!(q.send("counter/a", "increment", ""), "2");
+}
+
+/// Every file of the restored log, actor databases and snapshots, by path.
+fn live_trees(data: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    fn walk(dir: &Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for tree in ["branches/main/log", "branches/main/sql", "snapshots/main"] {
+        walk(&data.join(tree), &mut out);
+    }
+    out.sort();
+    assert!(!out.is_empty());
+    out
 }
 
 #[test]
