@@ -260,6 +260,16 @@ without it.
      written (a rebase's until main applies it): an erasure that begins
      meanwhile waits, so the key version the seal creates is already
      tombstoned or is one the erasure deletes.
+   - A fork's replay applies production's erasures at their place in its
+     window (ADR 0109 point 8). Applying one also tombstones the subject's
+     values in what the replay holds queued from before it: the timers,
+     messages, calls and compensations its turns sent, and those the store
+     held at the fork point. A queued input that holds a tombstone fails
+     its fork turn with `SUBJECT_ERASED` before the guest runs, and the
+     turn's record holds the tombstone, as production's does. The fork's
+     guest never gets the plaintext that production's erasure kept from its
+     own guest, in mode `off` too and when an earlier fork turn produced the
+     value (#1348).
    A subject can come back after its erasure: a value that arrives after the
    erasure began is new data, sealed under a new key version (§2).
 

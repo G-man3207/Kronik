@@ -577,7 +577,10 @@ impl Runner {
     /// and the diff would attribute their writes to this tree. Tree turns are
     /// skipped: the fork runs those. Records are renumbered onto the cursor
     /// so the applier's consecutive-LSN rule holds inside the overlay.
-    fn catch_up(&self, p: &Pending) -> Result<(), ReplayError> {
+    /// Production's erasures among those records are applied with them, and
+    /// tombstone what `p` and the queue hold from before them
+    /// ([`Runner::tombstone_queued`]).
+    fn catch_up(&self, p: &mut Pending) -> Result<(), ReplayError> {
         if !self.isolated || p.key.path.is_empty() {
             return Ok(());
         }
@@ -599,6 +602,7 @@ impl Runner {
         }
         let skip = self.setup.index.tree_lsns(&p.key.root);
         let mut batch = Vec::new();
+        let mut erasures = Vec::new();
         let mut taint = lock(&self.taint);
         for lsn in from..prod_lsn {
             if skip.is_some_and(|s| s.binary_search(&lsn).is_ok()) {
@@ -616,7 +620,10 @@ impl Runner {
             // wrote, and its erasure deletes on both sides.
             match &c.record {
                 Record::TurnRecord(t) => taint.verified_turn(t, lsn),
-                Record::Erasure(e) => taint.erasure(&e.subject, lsn),
+                Record::Erasure(e) => {
+                    taint.erasure(&e.subject, lsn);
+                    erasures.push((e.subject.clone(), e.key_version));
+                }
                 _ => {}
             }
             let next = self.store.applied.get() + 1 + batch.len() as u64;
@@ -631,7 +638,29 @@ impl Runner {
             self.store.apply(chunk)?;
         }
         *caught = prod_lsn - 1;
+        for (subject, key_version) in &erasures {
+            tombstone_input(&mut p.input, subject, *key_version);
+            self.tombstone_queued(subject, *key_version);
+        }
         Ok(())
+    }
+
+    /// Production's `Erasure` of `subject` through `key_version` is applied
+    /// to the replay's store: what the queue holds from before it - a
+    /// message, call, compensation or timer that a turn sent or the store
+    /// held at the fork point - loses its values of the subject to the
+    /// erasure's tombstone, as production's queued inputs do (ADR 0123
+    /// point 4), and [`Runner::run`] fails its turn with `SUBJECT_ERASED`.
+    /// A root input is production's own, recorded at its place after the
+    /// erasure: it stays as recorded.
+    fn tombstone_queued(&self, subject: &str, key_version: u32) {
+        for queued in lock(&self.queue).values_mut() {
+            if let Queued::Turn(p) = queued
+                && !p.key.path.is_empty()
+            {
+                tombstone_input(&mut p.input, subject, key_version);
+            }
+        }
     }
 
     /// Runs queued turns in order until the queue is empty.
@@ -641,7 +670,7 @@ impl Runner {
             let Some((order, queued)) = next else {
                 return Ok(());
             };
-            let p = match queued {
+            let mut p = match queued {
                 Queued::Turn(p) => *p,
                 Queued::Erasure(subject, key_version) => {
                     self.erase(&subject, key_version, order.first().copied().unwrap_or(0))?;
@@ -649,7 +678,7 @@ impl Runner {
                 }
             };
             self.flush_leaves()?;
-            self.catch_up(&p)?;
+            self.catch_up(&mut p)?;
             let root = p.key.path.is_empty();
             // A timer fire runs only while the stored due time is still the
             // one that was queued. Cancel, or a later schedule of the same
@@ -686,11 +715,13 @@ impl Runner {
 
     /// Production's `Erasure` of `subject` at `at`, followed by the
     /// continuous store: it deletes and tombstones what production's did
-    /// there, so later turns read what production's read (ADR 0109).
+    /// there, so later turns read what production's read (ADR 0109), and
+    /// what the queue holds from before it ([`Runner::tombstone_queued`]).
     fn erase(&self, subject: &str, key_version: u32, at: Lsn) -> Result<(), ReplayError> {
         self.flush_leaves()?;
         self.store.erase_again(subject, key_version)?;
         lock(&self.taint).erasure(subject, at);
+        self.tombstone_queued(subject, key_version);
         Ok(())
     }
 
@@ -1064,7 +1095,7 @@ impl Runner {
     /// it, and queues its children.
     fn run(
         self: Arc<Self>,
-        p: Pending,
+        mut p: Pending,
         order: Vec<u64>,
         dispatch: ReplayDispatch,
     ) -> BoxFuture<'static, Result<ForkTurn, ReplayError>> {
@@ -1095,6 +1126,24 @@ impl Runner {
                     format!("no deployed kind {:?}", p.actor.kind),
                 );
             };
+            // An input that holds an erasure's tombstone: queued before
+            // production's erasure ([`Runner::tombstone_queued`]), or read
+            // back from a row the erasure left. Production fails its turn
+            // with SUBJECT_ERASED before guest code runs and records the
+            // tombstone (ADR 0123 point 2), and so does the fork.
+            let mut erased = false;
+            kronik_proto::sealables::input_mut(Some(&mut p.input), &mut |s| {
+                erased |= kronik_privacy::sealer::is_erased(s);
+            });
+            if erased {
+                return self.record_unrun(
+                    &p,
+                    &order,
+                    Some(kind.hash),
+                    ErrorCode::SubjectErased.as_str(),
+                    "the input belongs to an erased subject".into(),
+                );
+            }
             let migrate_input = matches!(p.input.kind, Some(pb::input::Kind::Migrate(_)));
             let actor_version = self
                 .store
@@ -3985,6 +4034,18 @@ impl EffectGate for GateHandle {
         let g = self.0.clone();
         Box::pin(async move { g.send_now(ordinal, req) })
     }
+}
+
+/// Replaces the values of `subject` in `input` with the tombstone of its
+/// erasure through `key_version`, which opens as erased whatever the
+/// keystore holds.
+fn tombstone_input(input: &mut pb::Input, subject: &str, key_version: u32) {
+    let tomb = pb::sealable::Value::Sealed(kronik_privacy::sealer::erased_value(key_version));
+    kronik_proto::sealables::input_mut(Some(input), &mut |s| {
+        if s.subject.as_deref() == Some(subject) {
+            s.value = Some(tomb.clone());
+        }
+    });
 }
 
 fn root_pending(r: &RootInput) -> Pending {
