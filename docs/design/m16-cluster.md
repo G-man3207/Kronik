@@ -462,6 +462,10 @@ ADR 0171 records the decisions; this is how they run.
 
 ## 9. Not covered yet
 
+- `cluster init`, `join` and `leave` take no `--reason` and have no
+  `--dry-run`, which I12 asks of every mutation (#1196). They are to have
+  both, and membership changes are to be lines of the audit export (ADR
+  0171, amendment of 2026-12-08). This blocks the acceptance of M16.
 - `cluster init --shards N` with N above 1 refuses a node whose retention
   has deleted the start of its log: the other shards' configuration and the
   actors to keep on shard 0 are read from it (ADR 0179).
