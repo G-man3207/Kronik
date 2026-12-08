@@ -483,6 +483,10 @@ pub fn combine(parts: &[&[u8]]) -> Result<Vec<u8>, String> {
 
 struct ApplyCtx {
     conflicts: Vec<String>,
+    /// A foreign-key violation is left in place. The caller checks it.
+    /// Other conflicts still abort: the omitted changeset of an erased
+    /// subject cannot be applied (ADR 0160).
+    keep_foreign_key: bool,
 }
 
 unsafe extern "C" fn on_conflict(
@@ -494,6 +498,9 @@ unsafe extern "C" fn on_conflict(
     // row iterator except for FOREIGN_KEY, which only reports a count.
     unsafe {
         let ctx = &mut *ctx.cast::<ApplyCtx>();
+        if ctx.keep_foreign_key && kind == ffi::SQLITE_CHANGESET_FOREIGN_KEY {
+            return ffi::SQLITE_CHANGESET_OMIT;
+        }
         let what = match kind {
             ffi::SQLITE_CHANGESET_DATA => "DATA",
             ffi::SQLITE_CHANGESET_NOTFOUND => "NOTFOUND",
@@ -523,8 +530,21 @@ unsafe extern "C" fn on_conflict(
 /// are suppressed (their effects are already in the changeset). Any
 /// conflict aborts the apply and is returned as an error.
 pub fn apply(conn: &Connection, cs: &[u8]) -> Result<(), String> {
+    apply_in(conn, cs, false)
+}
+
+/// [`apply`], but a foreign-key violation is left in the database. Any
+/// other conflict still aborts. `sqlite3changeset_apply` turns
+/// `defer_foreign_keys` off before it returns, which clears the counters
+/// the caller's commit would otherwise reject.
+pub fn apply_keeping_foreign_keys(conn: &Connection, cs: &[u8]) -> Result<(), String> {
+    apply_in(conn, cs, true)
+}
+
+fn apply_in(conn: &Connection, cs: &[u8], keep_foreign_key: bool) -> Result<(), String> {
     let mut ctx = ApplyCtx {
         conflicts: Vec::new(),
+        keep_foreign_key,
     };
     // SAFETY: `conn` is valid; `cs` and `ctx` outlive the call.
     let rc = unsafe {

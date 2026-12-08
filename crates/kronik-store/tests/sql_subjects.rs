@@ -570,3 +570,292 @@ fn a_combined_changeset_conflict_fails_closed() {
         );
     }
 }
+
+const PARENT_SECRET: &str = "SECRET-user-1-7f3a";
+
+const NOTE_SCHEMA: &[&str] = &[
+    "CREATE TABLE account (id INTEGER PRIMARY KEY, note TEXT NOT NULL, _subject TEXT)",
+    "CREATE TABLE line (id INTEGER PRIMARY KEY, \
+     account_id INTEGER NOT NULL REFERENCES account(id), _subject TEXT)",
+];
+
+fn file_store(dir: &std::path::Path) -> Arc<Store> {
+    std::fs::create_dir_all(dir).unwrap();
+    Store::open(
+        rusqlite::Connection::open(dir.join("state.db")).unwrap(),
+        kronik_store::sql::SqlPool::new(
+            Arc::new(kronik_store::sql::FileOpener {
+                root: dir.join("sql"),
+            }),
+            4,
+        ),
+    )
+    .unwrap()
+}
+
+fn actor_hash(store: &Store) -> String {
+    let db = store.sql.get("notes/n").unwrap();
+    db.lock().unwrap().canonical_hash().unwrap()
+}
+
+fn db_holds_secret(dir: &std::path::Path) -> bool {
+    let path = kronik_store::sql::actor_file(&dir.join("sql"), "notes/n");
+    let mut bytes = std::fs::read(&path).unwrap_or_default();
+    if let Ok(wal) = std::fs::read(format!("{}-wal", path.display())) {
+        bytes.extend(wal);
+    }
+    holds(&bytes, PARENT_SECRET)
+}
+
+fn account_notes(store: &Store) -> Vec<(String, String)> {
+    select(store, "SELECT note, _subject FROM account ORDER BY id")
+}
+
+fn erasure_of(lsn: u64, subject: &str, key_version: u32) -> Committed {
+    committed(
+        lsn,
+        Record::Erasure(pb::Erasure {
+            subject: subject.into(),
+            key_version,
+            ..Default::default()
+        }),
+    )
+}
+
+fn sealed_log(sealer: &Sealer, turns: &[TurnSql]) -> Vec<Committed> {
+    turns
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let lsn = (i + 1) as u64;
+            let changes = if t.changesets.is_empty() {
+                Vec::new()
+            } else {
+                seal_changes(sealer, &t.changesets, lsn)
+            };
+            turn(lsn, &t.ddl, changes)
+        })
+        .collect()
+}
+
+/// Issue #1278: a parent for `user:1` and a child for `user:2`, then the
+/// child is deleted and `user:1` is erased. A rebuild cannot open the
+/// parent's changeset. It used to fail the foreign-key check on the child
+/// insert and never reach the delete.
+#[test]
+fn an_erased_parent_insert_rebuilds_after_the_child_is_deleted() {
+    let account =
+        format!("INSERT INTO account(id, note, _subject) VALUES (1, '{PARENT_SECRET}', 'user:1')");
+    let line = "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:2')";
+    let delete = "DELETE FROM line WHERE id = 1";
+    let turns = guest_turns(&[NOTE_SCHEMA, &[account.as_str(), line], &[delete]]);
+    let sealer = sealer_on(9);
+    let mut log = sealed_log(&sealer, &turns);
+    let live_dir = tempfile::tempdir().unwrap();
+    let live = file_store(live_dir.path());
+    live.set_sealer(sealer.clone());
+    live.apply(&log).unwrap();
+    assert_eq!(
+        account_notes(&live),
+        [(PARENT_SECRET.into(), "user:1".into())]
+    );
+    assert!(store_fk(&live).1.is_empty(), "the child is deleted");
+
+    let key_version = sealer.erase("user:1", 4).unwrap();
+    log.push(erasure_of(4, "user:1", key_version));
+    live.apply(&log[3..]).unwrap();
+    assert!(account_notes(&live).is_empty(), "live: user:1 is gone");
+    assert!(store_fk(&live).1.is_empty(), "live: the line is gone");
+    let hash = actor_hash(&live);
+
+    let rebuilt_dir = tempfile::tempdir().unwrap();
+    let rebuilt = file_store(rebuilt_dir.path());
+    rebuilt.set_sealer(sealer.clone());
+    rebuilt.apply(&from_log(&log)).unwrap();
+    assert_eq!(actor_hash(&rebuilt), hash, "rebuild");
+    assert!(account_notes(&rebuilt).is_empty());
+    assert!(
+        !db_holds_secret(rebuilt_dir.path()),
+        "erased plaintext written"
+    );
+
+    // The delete is a later batch, after the process that applied the insert
+    // is gone. The omission has to survive in the actor file.
+    let split_dir = tempfile::tempdir().unwrap();
+    {
+        let split = file_store(split_dir.path());
+        split.set_sealer(sealer.clone());
+        split.apply(&from_log(&log[..2])).unwrap();
+        assert!(
+            account_notes(&split).is_empty(),
+            "the omitted parent was written"
+        );
+        assert!(!db_holds_secret(split_dir.path()));
+        assert_eq!(
+            store_fk(&split).1.len(),
+            1,
+            "the child is kept until its delete"
+        );
+    }
+    let split = file_store(split_dir.path());
+    split.set_sealer(sealer.clone());
+    split.apply(&from_log(&log[2..])).unwrap();
+    assert_eq!(actor_hash(&split), hash, "rebuild across a restart");
+    assert!(!db_holds_secret(split_dir.path()));
+}
+
+/// The child is inserted and deleted in the turn that inserts the parent,
+/// and the parent is erased afterwards.
+#[test]
+fn an_erased_parent_rebuilds_when_the_child_is_deleted_in_the_same_turn() {
+    let account =
+        format!("INSERT INTO account(id, note, _subject) VALUES (1, '{PARENT_SECRET}', 'user:1')");
+    let line = "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:2')";
+    let delete = "DELETE FROM line WHERE id = 1";
+    let turns = guest_turns(&[NOTE_SCHEMA, &[account.as_str(), line, delete]]);
+    let sealer = sealer_on(8);
+    let mut log = sealed_log(&sealer, &turns);
+    let live = Store::memory().unwrap();
+    live.set_sealer(sealer.clone());
+    live.apply(&log).unwrap();
+    let key_version = sealer.erase("user:1", 3).unwrap();
+    log.push(erasure_of(3, "user:1", key_version));
+    live.apply(&log[2..]).unwrap();
+    assert!(account_notes(&live).is_empty());
+    assert!(store_fk(&live).1.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let rebuilt = file_store(dir.path());
+    rebuilt.set_sealer(sealer.clone());
+    rebuilt.apply(&from_log(&log)).unwrap();
+    assert_eq!(actor_hash(&rebuilt), actor_hash(&live));
+    assert!(!db_holds_secret(dir.path()));
+}
+
+/// The parent is its own turn. The child's insert is the one that fails the
+/// foreign key, because the omitted changeset is not in that record.
+#[test]
+fn an_earlier_erased_parent_insert_rebuilds_after_the_child_is_deleted() {
+    let account =
+        format!("INSERT INTO account(id, note, _subject) VALUES (1, '{PARENT_SECRET}', 'user:1')");
+    let line = "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:2')";
+    let delete = "DELETE FROM line WHERE id = 1";
+    let turns = guest_turns(&[NOTE_SCHEMA, &[account.as_str()], &[line], &[delete]]);
+    let sealer = sealer_on(7);
+    let mut log = sealed_log(&sealer, &turns);
+    let live = Store::memory().unwrap();
+    live.set_sealer(sealer.clone());
+    live.apply(&log).unwrap();
+    let key_version = sealer.erase("user:1", 5).unwrap();
+    log.push(erasure_of(5, "user:1", key_version));
+    live.apply(&log[4..]).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let rebuilt = file_store(dir.path());
+    rebuilt.set_sealer(sealer.clone());
+    for record in from_log(&log) {
+        rebuilt.apply(std::slice::from_ref(&record)).unwrap();
+    }
+    assert_eq!(actor_hash(&rebuilt), actor_hash(&live));
+    assert!(account_notes(&rebuilt).is_empty());
+    assert!(!db_holds_secret(dir.path()));
+}
+
+/// The child is never deleted. The erasure is in the log anyway. Rebuild
+/// stays `STORAGE_CORRUPT`, and the erasure is not applied.
+#[test]
+fn a_forced_erasure_of_a_referenced_parent_stays_corrupt() {
+    let account =
+        format!("INSERT INTO account(id, note, _subject) VALUES (1, '{PARENT_SECRET}', 'user:1')");
+    let line = "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:2')";
+    let turns = guest_turns(&[NOTE_SCHEMA, &[account.as_str(), line]]);
+    let sealer = sealer_on(6);
+    let mut log = sealed_log(&sealer, &turns);
+    let key_version = sealer.erase("user:1", 3).unwrap();
+    log.push(erasure_of(3, "user:1", key_version));
+    let records = from_log(&log);
+
+    let dir = tempfile::tempdir().unwrap();
+    let rebuilt = file_store(dir.path());
+    rebuilt.set_sealer(sealer.clone());
+    for _ in 0..2 {
+        let err = rebuilt.apply(&records).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::Corrupt(msg) if msg.contains("foreign key still fails")),
+            "{err}"
+        );
+        assert_eq!(actor_applied(&rebuilt), 2, "the erasure was applied");
+        assert!(account_notes(&rebuilt).is_empty(), "erased parent written");
+        assert!(!db_holds_secret(dir.path()));
+        let db = rebuilt.sql.get("notes/n").unwrap();
+        assert!(db.lock().unwrap().conn.is_autocommit());
+    }
+}
+
+/// A foreign key the omitted subject could not have satisfied is not applied.
+#[test]
+fn an_omitted_subject_does_not_apply_an_unexplained_foreign_key() {
+    let schema = [
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, \
+         parent_id INTEGER NOT NULL REFERENCES parent(id), _subject TEXT)",
+        "INSERT INTO parent(id) VALUES (1)",
+    ];
+    let turns = guest_turns(&[
+        &schema,
+        &["INSERT INTO child(id, parent_id, _subject) VALUES (1, 1, 'user:2')"],
+    ]);
+    let mut dst = SqlActor::open(&MemOpener, "notes/unexplained").unwrap();
+    dst.apply(
+        &TurnSql {
+            ddl: turns[0].ddl.clone(),
+            ..TurnSql::default()
+        },
+        1,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let err = dst
+        .apply(
+            &TurnSql {
+                changesets: turns[1].changesets.clone(),
+                ..TurnSql::default()
+            },
+            2,
+            &BTreeSet::from(["user:1".to_string()]),
+        )
+        .unwrap_err();
+    assert!(err.contains("not an omitted erased subject's row"), "{err}");
+    assert_eq!(dst.applied_lsn().unwrap(), 1);
+    dst.set_host();
+    let n: i64 = dst
+        .conn
+        .query_row("SELECT count(*) FROM child", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "the unexplained insert was applied");
+    assert!(dst.conn.is_autocommit());
+}
+
+/// A non-foreign-key conflict is not kept just because some subject was omitted.
+#[test]
+fn an_omitted_subject_does_not_apply_a_non_foreign_key_conflict() {
+    let schema = ["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, _subject TEXT)"];
+    let turns = guest_turns(&[
+        &schema,
+        &["INSERT INTO notes(id, body, _subject) VALUES (1, 'x', 'user:2')"],
+        &["UPDATE notes SET body = 'y' WHERE id = 1"],
+    ]);
+    let mut dst = SqlActor::open(&MemOpener, "notes/notfound").unwrap();
+    dst.apply(&turns[0], 1, &BTreeSet::new()).unwrap();
+    let err = dst
+        .apply(&turns[2], 2, &BTreeSet::from(["user:1".to_string()]))
+        .unwrap_err();
+    assert!(err.contains("NOTFOUND"), "{err}");
+    assert_eq!(dst.applied_lsn().unwrap(), 1);
+    dst.set_host();
+    let n: i64 = dst
+        .conn
+        .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}

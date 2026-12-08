@@ -173,8 +173,12 @@ without it.
    rows stay, so their turns still run and fail with `SUBJECT_ERASED`
    instead of handing the value to a guest, which would seal it again under
    a new key version. On rebuild the subject's
-   changesets can't be unsealed and are skipped; the operation is then
-   replayed, and the result equals the live database.
+   changesets can't be unsealed and are skipped; a foreign key that fails
+   only because the skipped changeset held the parent is left until this
+   erasure, and is `STORAGE_CORRUPT` if it is still there
+   ([ADR 0160](../adr/0160-cross-subject-foreign-key-apply.md)). The erased
+   bytes are not written back. The operation is then replayed, and the
+   result equals the live database.
 4. **Other subjects are unaffected:** their values in the same turns are
    separate `Sealable`s under other keys, their SQL changesets are separate,
    and `DELETE … WHERE _subject = ?` touches only the erased subject's rows.

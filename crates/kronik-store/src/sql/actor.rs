@@ -1439,7 +1439,9 @@ impl SqlActor {
     /// `applied_lsn`, atomically. Subjects in `erased` are skipped: their
     /// changesets are unreadable after erasure. The rest are combined into
     /// one apply, so a foreign key that crosses subjects is checked after
-    /// every change (ADR 0160).
+    /// every change (ADR 0160). A foreign-key failure that is only that
+    /// omission is kept until the subject's erasure; any other conflict
+    /// rolls this savepoint back.
     pub fn apply(
         &mut self,
         t: &TurnSql,
@@ -1503,46 +1505,17 @@ impl SqlActor {
         } else {
             None
         };
-        let r = (|| {
-            for ddl in &t.ddl {
-                self.conn
-                    .execute_batch(ddl)
-                    .map_err(|e| format!("DDL replay: {e}"))?;
-            }
-            if !t.ddl.is_empty() {
-                lock(&self.shared).host = true;
-                ensure_subject_indexes(&self.conn)?;
-                // The lookup below must see columns this DDL added.
-                self.subject_cols.clear();
-            }
-            let rewritten = match rewrite {
-                Some(rewrite) => Some(self.rewrite_subject_changesets(&t.changesets, rewrite)?),
-                None => None,
+        let mut r = self.replay_logged(t, lsn, erased, rewrite, pending.as_deref(), false);
+        // An earlier turn may have omitted the parent. Checked only after a
+        // foreign-key failure, so a clean apply does not touch the table.
+        if r.as_ref().is_err_and(|e| foreign_key_conflict_only(e))
+            && (!erased.is_empty() || matches!(self.has_omitted(), Ok(true)))
+        {
+            r = match self.host_batch("ROLLBACK TO kronik_apply") {
+                Ok(()) => self.replay_logged(t, lsn, erased, rewrite, pending.as_deref(), true),
+                Err(e) => Err(e.to_string()),
             };
-            let changesets = rewritten.as_deref().unwrap_or(t.changesets.as_slice());
-            // One apply: the foreign-key check runs after every subject.
-            // The log still holds the per-subject bytes (ADR 0160).
-            let parts: Vec<&[u8]> = changesets
-                .iter()
-                .filter(|(subject, cs)| {
-                    !cs.is_empty() && !subject.as_ref().is_some_and(|s| erased.contains(s))
-                })
-                .map(|(_, cs)| cs.as_slice())
-                .collect();
-            match parts.as_slice() {
-                [] => {}
-                [one] => ffi::apply(&self.conn, one)?,
-                many => ffi::apply(&self.conn, &ffi::combine(many)?)?,
-            }
-            self.conn
-                .prepare_cached("UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn'")
-                .and_then(|mut st| st.execute([lsn as i64]))
-                .map_err(|e| e.to_string())?;
-            if let Some(secrets) = &pending {
-                self.write_scrubbed(secrets)?;
-            }
-            Ok(())
-        })();
+        }
         if toggle
             && let Err(e) = self
                 .conn
@@ -1569,6 +1542,151 @@ impl SqlActor {
             self.pending_scrub = None;
         }
         r
+    }
+
+    /// DDL, then one combined apply of the changesets `erased` does not name.
+    /// `keep_fk` leaves a foreign-key violation in place when every missing
+    /// parent is a table an omitted erased changeset could have written.
+    fn replay_logged(
+        &mut self,
+        t: &TurnSql,
+        lsn: u64,
+        erased: &BTreeSet<String>,
+        rewrite: Option<CellRewrite<'_>>,
+        pending: Option<&[(String, [u8; 32])]>,
+        keep_fk: bool,
+    ) -> Result<(), String> {
+        for ddl in &t.ddl {
+            self.conn
+                .execute_batch(ddl)
+                .map_err(|e| format!("DDL replay: {e}"))?;
+        }
+        if !t.ddl.is_empty() {
+            lock(&self.shared).host = true;
+            ensure_subject_indexes(&self.conn)?;
+            // The lookup below must see columns this DDL added.
+            self.subject_cols.clear();
+        }
+        let rewritten = match rewrite {
+            Some(rewrite) => Some(self.rewrite_subject_changesets(&t.changesets, rewrite)?),
+            None => None,
+        };
+        let changesets = rewritten.as_deref().unwrap_or(t.changesets.as_slice());
+        // One apply: the foreign-key check runs after every subject.
+        // The log still holds the per-subject bytes (ADR 0160).
+        let parts: Vec<&[u8]> = changesets
+            .iter()
+            .filter(|(subject, cs)| {
+                !cs.is_empty() && !subject.as_ref().is_some_and(|s| erased.contains(s))
+            })
+            .map(|(_, cs)| cs.as_slice())
+            .collect();
+        let apply = if keep_fk {
+            ffi::apply_keeping_foreign_keys
+        } else {
+            ffi::apply
+        };
+        match parts.as_slice() {
+            [] => {}
+            [one] => apply(&self.conn, one)?,
+            many => apply(&self.conn, &ffi::combine(many)?)?,
+        }
+        if keep_fk {
+            self.accept_omitted_fk()?;
+        }
+        if !erased.is_empty() {
+            self.remember_omitted(erased)?;
+        }
+        self.conn
+            .prepare_cached("UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn'")
+            .and_then(|mut st| st.execute([lsn as i64]))
+            .map_err(|e| e.to_string())?;
+        if let Some(secrets) = pending {
+            self.write_scrubbed(secrets)?;
+        }
+        Ok(())
+    }
+
+    fn has_omitted(&self) -> Result<bool, String> {
+        if !self.omitted_table()? {
+            return Ok(false);
+        }
+        self.conn
+            .query_row("SELECT count(*) > 0 FROM _kronik_omitted", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    fn omitted_has(&self, subject: &str) -> Result<bool, String> {
+        if !self.omitted_table()? {
+            return Ok(false);
+        }
+        match self.conn.query_row(
+            "SELECT 1 FROM _kronik_omitted WHERE subject = ?1",
+            [subject],
+            |_| Ok(()),
+        ) {
+            Ok(()) => Ok(true),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn omitted_table(&self) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_schema WHERE name = '_kronik_omitted'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Subjects whose changesets this rebuild skipped. Cleared when that
+    /// subject's erasure is applied. Not part of the canonical hash.
+    fn remember_omitted(&self, subjects: &BTreeSet<String>) -> Result<(), String> {
+        if subjects.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch("CREATE TABLE IF NOT EXISTS _kronik_omitted (subject TEXT PRIMARY KEY)")
+            .map_err(|e| e.to_string())?;
+        let mut st = self
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO _kronik_omitted (subject) VALUES (?1)")
+            .map_err(|e| e.to_string())?;
+        for subject in subjects {
+            st.execute([subject]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn forget_omitted(&self, subject: &str) -> Result<(), String> {
+        if !self.omitted_table()? {
+            return Ok(());
+        }
+        self.conn
+            .execute("DELETE FROM _kronik_omitted WHERE subject = ?1", [subject])
+            .map(|_n| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The omitted changeset cannot be opened, so a missing parent in a
+    /// `_subject` table is the row it could have inserted. Any other
+    /// violation is a conflict the omission does not explain.
+    fn accept_omitted_fk(&self) -> Result<(), String> {
+        let violations = foreign_key_violations(&self.conn)?;
+        if violations.is_empty() {
+            return Ok(());
+        }
+        let parents = tables_with_subject_column(&self.conn)?;
+        for (_, _, parent, _) in &violations {
+            if !parents.iter().any(|t| t.eq_ignore_ascii_case(parent)) {
+                return Err(format!(
+                    "changeset apply failed: foreign key to {parent} is not an omitted erased subject's row"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Erasure turn for privacy mode: physically deletes the subject's rows
@@ -1655,6 +1773,14 @@ impl SqlActor {
                 {
                     return Err(erasure_constraint("FOREIGN KEY constraint failed"));
                 }
+                // A parent this rebuild never wrote, because its changeset
+                // was erased. The child has to be gone by now.
+                if self.omitted_has(subject)? && !foreign_key_violations(&self.conn)?.is_empty() {
+                    return Err(format!(
+                        "foreign key still fails after omitting the erased changeset of {subject}"
+                    ));
+                }
+                self.forget_omitted(subject)?;
                 Ok(n)
             })();
             let closed = self.finish_erasure_savepoint(deleted.is_ok());
@@ -2397,6 +2523,19 @@ pub(crate) fn erasure_constraint(why: &str) -> String {
 }
 
 type FkViolation = (String, Option<i64>, String, i64);
+/// `sqlite3changeset_apply` reports every conflict in one list. A retry is
+/// only for a list that is foreign keys and nothing else.
+fn foreign_key_conflict_only(err: &str) -> bool {
+    let Some(list) = err.split("): ").nth(1) else {
+        return false;
+    };
+    list.contains("FOREIGN_KEY")
+        && !list.contains("NOTFOUND")
+        && !list.contains("DATA")
+        && !list.contains("CONFLICT")
+        && !list.contains("CONSTRAINT")
+        && !list.contains("OTHER")
+}
 
 fn foreign_key_violations(conn: &Connection) -> Result<BTreeSet<FkViolation>, String> {
     let mut st = conn
