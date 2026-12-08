@@ -352,7 +352,12 @@ turn.
   full and waits one new pace before its first send. Arrivals at the target
   are not bounded: network delay can bunch two windows' worth of sends into
   one period. Waiting uses `Env::clock`; logical time and forks are
-  unaffected.
+  unaffected. N is at most 10000, as a window keeps its last N send times;
+  a larger N recorded before that cap is paced as 10000. A window idle for
+  longer than its period is dropped (a revoked grant's, or a host paced
+  once under a wildcard grant), so its key's next send is a new key's, and
+  the limiter keeps at most 65536 windows: a new key while all of them are
+  in use waits until one goes idle.
 - **Limits** per kind: fuel, memory, message and state value size, SQL size
   per actor, effect timeout, effect response size. A turn uses the limits
   of its epoch.

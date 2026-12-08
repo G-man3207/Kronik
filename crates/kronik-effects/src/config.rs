@@ -68,10 +68,18 @@ pub struct Rate {
 }
 
 impl Rate {
-    /// `N/s`, `N/m` or `N/h`.
+    /// The largest `count` a grant may ask for: the limiter keeps the last
+    /// `count` send times of a window, so this bounds one window's memory.
+    pub const MAX_COUNT: u32 = 10_000;
+
+    /// `N/s`, `N/m` or `N/h`, with `N` from 1 to [`Rate::MAX_COUNT`].
     pub fn parse(s: &str) -> Option<Rate> {
         let (n, unit) = s.trim().split_once('/')?;
-        let count: u32 = n.trim().parse().ok().filter(|c| *c > 0)?;
+        let count: u32 = n
+            .trim()
+            .parse()
+            .ok()
+            .filter(|c| (1..=Rate::MAX_COUNT).contains(c))?;
         let per = match unit.trim() {
             "s" => Duration::from_secs(1),
             "m" => Duration::from_secs(60),
@@ -888,6 +896,12 @@ mod tests {
         assert_eq!(Rate::parse("2/s").unwrap().render(), "2/s");
         assert!(Rate::parse("0/s").is_none());
         assert!(Rate::parse("2/d").is_none());
+        assert_eq!(
+            Rate::parse("10000/h").map(|r| r.count),
+            Some(Rate::MAX_COUNT)
+        );
+        assert!(Rate::parse("10001/s").is_none());
+        assert!(Rate::parse("4294967295/s").is_none());
         assert_eq!(
             Capability::parse("http:*.Example.com"),
             Some(Capability::Http("*.example.com".into()))

@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The rate limiter's memory is bounded (#1331).** The limiter kept a
+  window for every (kind, grant, host) it had paced until the process
+  exited, so a guest under a wildcard grant could grow it with each new
+  host, and a window kept the last N send times for any N up to
+  4294967295. A window idle for longer than its period is now dropped, the
+  limiter keeps at most 65536 windows (a new key while all of them are in
+  use waits until one goes idle), and `kronik grant --rate` refuses N
+  above 10000 with `BAD_REQUEST`. A larger N already in the log is paced
+  as 10000, slower than recorded, never faster. `1/s`, `60/s` and a grant
+  that changes its rate pace as before.
 - **A contract fake strips its server's path only at a segment boundary
   (#1330).** A `ContractFake` removed the path of `servers[0].url` as a
   text prefix, so with `https://payments.internal/v1` a fork's request for

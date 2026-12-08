@@ -244,6 +244,23 @@ async fn m2_endpoints() {
     )
     .await;
     assert_eq!((s, v["error"]["code"].as_str()), (400, Some("BAD_REQUEST")));
+    // A window keeps the last N send times, so N is bounded (#1331).
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/grants",
+        json!({"kind": "counter", "capability": "http:*.example.com",
+        "rate": "4294967295/s", "reason": "r"}),
+    )
+    .await;
+    assert_eq!((s, v["error"]["code"].as_str()), (400, Some("BAD_REQUEST")));
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("N from 1 to 10000"),
+        "{v}"
+    );
     let (s, _) = call(
         &api,
         "POST",

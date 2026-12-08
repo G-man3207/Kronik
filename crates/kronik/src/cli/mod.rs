@@ -448,7 +448,7 @@ pub struct GrantArgs {
     #[arg(long, value_enum)]
     delivery: Option<Delivery>,
     /// At most this many requests per second, minute or hour, for http:
-    /// capabilities, e.g. 2/s.
+    /// capabilities, e.g. 2/s. N is at most 10000.
     #[arg(long, value_name = "N/s|N/m|N/h")]
     rate: Option<String>,
     /// Unmatched crypto.hmac-sha256 and crypto.sign-ed25519 in a fork:
