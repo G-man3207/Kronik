@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A rebuilt preview starts no copies of foreign actors (#1349).** Creating
+  a preview replayed with copies skipped, but the first request after a
+  daemon restart, or after an erasure dropped the preview's state, built it
+  again with the skip left out. That replay started sandbox copies of
+  `fork_mode = "sandbox"` foreign actors and sent production's recorded
+  calls into them, and the copies' answers went back to whoever had the
+  preview's URL, which ADR 0025 rules out. Every replay of a preview's state
+  now starts no copies: the actor is `recorded`, and `options.foreign[].why`
+  says "a preview starts no copies". Proposals, `kronik replay`, catch-up
+  and messages into a fork still start copies.
 - **A later usable subordinate range is used when an earlier one overlaps
   (#1342).** The `kronik` user's subordinate range was the first line of
   `/etc/subuid` or `/etc/subgid` for it that was large enough; when that line

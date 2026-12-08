@@ -117,7 +117,9 @@ that call it, from the continuous view.
 why): a fork without personal data (`--no-pii`, every caller without
 `pii:read`) gets none, since a copy holds production's raw data; a dry run
 (`--dry-run`) starts none (I12); a rollback via replay starts none, as it
-answers from production's recordings only (m13-rebase §8).
+answers from production's recordings only (m13-rebase §8); a preview starts
+none (ADR 0025), neither when it is created nor when a request after a
+restart or an erasure builds its state again.
 
 **Start** (when a fork's continuous replay begins, for every actor of the
 fork's configuration with `fork_mode = "sandbox"`):
