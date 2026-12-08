@@ -109,7 +109,9 @@ response, and an open refusal (the same response), is limited to 64 headers
 of 16 KiB together, the bound an open accept already has. Past that the turn
 fails with `TURN_FAILED` and the headers are not copied.
 `privacy.set-subject` and `state.set-for` accept only none or a subject the
-log format already accepts, so a copy cannot be larger than 256 bytes.
+log format already accepts. A subject the turn started with is not rejected
+there, so a copy of it can be larger than 256 bytes; the host-budget charge
+and the connection payload cap bound those copies.
 Connection frames and closes count the subject they copy in their own
 payload cap, including one the turn started with, and do not also charge
 the host budget.
