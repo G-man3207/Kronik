@@ -1328,9 +1328,10 @@ pub const RESTORE_MARKER: &str = "restored.json";
 
 /// Restores a branch from `remote` into `data`. `allow_missing_blobs` is
 /// `--allow-missing-blobs` ([`RootPhase::allow_missing_blobs`]). `fault`
-/// runs before each step of moving the staged restore into place, and once
-/// after (`committed`), so tests can interrupt it there; production passes
-/// a no-op.
+/// runs before each step of moving the staged restore into place, between
+/// moving a live directory aside and replacing it (`log-aside`, `sql-aside`,
+/// `snapshot-aside`, `blobs-aside`), and once after (`committed`), so tests
+/// can interrupt it there; production passes a no-op.
 // The normal restore parameters plus one deterministic fault-injection seam.
 #[allow(clippy::too_many_arguments)]
 pub async fn restore(
@@ -1707,6 +1708,9 @@ async fn restore_staged(
     let keystore_restore = ownership.begin_keystore_restore().map_err(ShipError::Key)?;
     let stage = data.join(".restore");
     if stage.exists() {
+        // An earlier restore killed between moving a live tree aside and
+        // replacing it left the only copy of that tree here.
+        put_back(data, &stage)?;
         std::fs::remove_dir_all(&stage)?;
     }
     let staged =
@@ -1730,8 +1734,76 @@ async fn restore_staged(
             Err(e)
         }
     };
+    if let Err(e) = &result
+        && let Err(back) = put_back(data, &stage)
+    {
+        // The stage holds the only copy of a live tree: it stays, and the
+        // next restore puts that tree back before it deletes anything.
+        return Err(ShipError::Io(std::io::Error::new(
+            back.kind(),
+            format!(
+                "{e}; {back}: the previous tree is kept in {}",
+                stage.join(PREVIOUS).display()
+            ),
+        )));
+    }
     let _ = std::fs::remove_dir_all(&stage);
     result
+}
+
+/// Where in the stage an install moves a live directory before the staged
+/// one takes its name (#1372).
+const PREVIOUS: &str = "previous";
+
+/// The name in `<stage>/previous` of the live directory `to`: its path
+/// below `data`, with `%` and `/` escaped so that it is one component.
+fn aside_name(data: &Path, to: &Path) -> std::io::Result<String> {
+    to.strip_prefix(data)
+        .ok()
+        .and_then(Path::to_str)
+        .map(|r| r.replace('%', "%25").replace('/', "%2F"))
+        .ok_or_else(|| {
+            std::io::Error::other(format!("{} is not in the data directory", to.display()))
+        })
+}
+
+/// Moves each live directory that an install moved aside into
+/// `<stage>/previous` back to its name, when the staged tree did not take
+/// that name (a failure or a kill between the two renames). One whose name
+/// is taken was replaced, and goes with the stage. A link at `stage` or
+/// `<stage>/previous` is not followed.
+fn put_back(data: &Path, stage: &Path) -> std::io::Result<()> {
+    let previous = stage.join(PREVIOUS);
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !is_dir(stage) || !is_dir(&previous) {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&previous)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let rel = name
+            .to_str()
+            .map(|n| PathBuf::from(n.replace("%2F", "/").replace("%25", "%")))
+            .filter(|r| {
+                r.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+            .ok_or_else(|| std::io::Error::other(format!("{name:?} in {}", previous.display())))?;
+        let live = data.join(rel);
+        let back = || -> std::io::Result<()> {
+            if live.try_exists()? {
+                return Ok(());
+            }
+            let parent = live.parent().unwrap_or(data);
+            std::fs::create_dir_all(parent)?;
+            std::fs::rename(entry.path(), &live)?;
+            sync_path(parent)
+        };
+        back().map_err(|e| {
+            std::io::Error::new(e.kind(), format!("putting back {}: {e}", live.display()))
+        })?;
+    }
+    Ok(())
 }
 
 /// What [`stage_after_keys`] downloaded and checked.
@@ -2362,12 +2434,19 @@ fn install_staged(
         INSTALL_SYNCS.with(|syncs| syncs.borrow_mut().clear());
         DIR_STATE.with(|seen| seen.borrow_mut().clear());
     }
-    let replace_dir = |from: &Path, to: &Path| -> std::io::Result<()> {
-        if to.exists() {
-            std::fs::remove_dir_all(to)?;
-        }
+    // The previous tree is moved aside into the stage, not deleted, until the
+    // staged one has its name: a failure or a kill between the two renames
+    // leaves both, and [`put_back`] returns the previous one. What was moved
+    // aside goes with the stage once the install is done.
+    let replace_dir = |step: &str, from: &Path, to: &Path| -> std::io::Result<()> {
         if let Some(p) = to.parent() {
             std::fs::create_dir_all(p)?;
+        }
+        if to.exists() {
+            let previous = stage.join(PREVIOUS);
+            std::fs::create_dir_all(&previous)?;
+            std::fs::rename(to, previous.join(aside_name(data, to)?))?;
+            fault(&format!("{step}-aside"))?;
         }
         std::fs::rename(from, to)
     };
@@ -2388,19 +2467,19 @@ fn install_staged(
     fault("state")?;
     fault("log")?;
     let log_dir = branch_dir.join("log");
-    replace_dir(&stage.join("log"), &log_dir)?;
+    replace_dir("log", &stage.join("log"), &log_dir)?;
     sync_path(&log_dir)?;
     fault("sql")?;
     let sql_dir = branch_dir.join("sql");
-    replace_dir(&stage.join("branch").join("sql"), &sql_dir)?;
+    replace_dir("sql", &stage.join("branch").join("sql"), &sql_dir)?;
     sync_path(&sql_dir)?;
     fault("snapshot")?;
     let snap_root = snapshots::snapshots_dir(data, branch);
     let snap_dir = snap_root.join(format!("{:020}", s.m.lsn));
-    replace_dir(&stage.join("snapshot"), &snap_dir)?;
+    replace_dir("snapshot", &stage.join("snapshot"), &snap_dir)?;
     if let Some(o) = &s.older {
         let dir = snap_root.join(format!("{:020}", o.lsn));
-        replace_dir(&stage.join("older-snapshot"), &dir)?;
+        replace_dir("snapshot", &stage.join("older-snapshot"), &dir)?;
     }
     sync_path(&snap_root)?;
     fault("code")?;
@@ -2416,7 +2495,7 @@ fn install_staged(
     sync_path(&code)?;
     fault("blobs")?;
     if stage.join("blobs").exists() {
-        replace_dir(&stage.join("blobs"), &data.join("blobs"))?;
+        replace_dir("blobs", &stage.join("blobs"), &data.join("blobs"))?;
         sync_path(&data.join("blobs"))?;
     }
     fault("keys")?;
