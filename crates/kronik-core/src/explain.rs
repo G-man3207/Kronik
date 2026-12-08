@@ -296,9 +296,9 @@ mod tests {
         }
     }
 
-    /// Open checks the active segment only (#1262). A bad entry above the
-    /// applied LSN is truncated from the first bad byte; a closed segment's
-    /// damage is reported when it is read.
+    /// Open checks the active segment only (#1262). Truncation is an
+    /// incomplete entry, a bad checksum, or a broken LSN above the applied
+    /// LSN. A checksum-valid body that does not decode is left alone.
     #[test]
     fn storage_corrupt_matches_recovery() {
         let text = lookup("STORAGE_CORRUPT").unwrap().text;
@@ -307,21 +307,24 @@ mod tests {
             "truncates nothing",
             "truncated from the first bad byte",
             "when that segment is read, not at open",
+            "does not decode",
+            "left as it is",
         ] {
             assert!(text.contains(says), "{says}");
         }
         assert!(
-            !text.contains("stops the startup"),
-            "a corrupt closed segment must not be described as stopping startup"
+            !text.contains("a corrupt record in the middle of a segment stops"),
+            "a closed segment is not checked at open"
         );
         assert!(
             !text.contains("A torn last record after a crash is not corruption"),
             "truncation is not limited to a torn last record"
         );
         let segment = lookup("segment").unwrap().text;
+        assert!(segment.contains("does not decode"), "{segment}");
         assert!(segment.contains("not at open"), "{segment}");
         assert!(
-            !segment.contains("a corrupt record in the middle of a segment gives"),
+            !segment.contains("a bad entry above the applied LSN is truncated"),
             "{segment}"
         );
     }
