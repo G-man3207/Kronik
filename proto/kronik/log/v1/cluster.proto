@@ -39,6 +39,11 @@ message ClusterMember {
   // speaks TLS, the follower dials this port with TLS and checks the member
   // certificate (ADR 0182); the string stays host:port.
   string gateway = 5;
+  // The audit of the command this record is for: `kronik cluster init` or
+  // `join` when it adds the member, `leave` when it marks it removed. The
+  // token id is `unix:uid=<n>` of the user who ran the command (ADR 0171,
+  // amendment of 2026-12-08). A record written before has none.
+  Audit audit = 6;
 }
 
 // A change to the metadata group's state. The metadata group is shard 0's

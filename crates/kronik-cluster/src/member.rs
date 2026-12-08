@@ -605,9 +605,14 @@ impl Member {
     /// a learner; the leaders of the shards add it to theirs and promote it
     /// once it has caught up. Returns the member's id: the one the book has
     /// for a member at `address` that has not left, so that a node that joins
-    /// again gets its id back, else the next one. Only on the leader of
-    /// shard 0.
-    pub async fn add(&self, address: String, gateway: String) -> Result<NodeId, String> {
+    /// again gets its id back, else the next one. `audit` is the joining
+    /// command's, which the record keeps. Only on the leader of shard 0.
+    pub async fn add(
+        &self,
+        address: String,
+        gateway: String,
+        audit: Option<pb::Audit>,
+    ) -> Result<NodeId, String> {
         // One at a time, from the choice of the id to its record and the
         // learner: joins that overlap do not choose the same id (#1172).
         let _one = self.changes.lock().await;
@@ -639,6 +644,7 @@ impl Member {
             node,
             address,
             gateway,
+            audit,
             ..Default::default()
         }))
         .await?;
@@ -679,15 +685,25 @@ impl Member {
         }
     }
 
-    /// Marks `node` removed; the leaders take it out of their shards.
-    pub async fn remove(&self, node: NodeId) -> Result<(), String> {
+    /// Marks `node` removed; the leaders take it out of their shards. The
+    /// record keeps `audit`, the leaving command's, in place of the one that
+    /// added the member. A member already removed is not recorded again:
+    /// `kronik cluster leave` asks until its own book has read the removal,
+    /// and each record would be a `cluster.leave` line of the audit (#1196).
+    pub async fn remove(&self, node: NodeId, audit: Option<pb::Audit>) -> Result<(), String> {
+        let _one = self.changes.lock().await;
+        // The book has read every member recorded so far, as for `add`.
+        self.read_through(self.meta().commit()).await;
         let mut member = current_book(&self.book)
             .members
             .get(&node)
             .cloned()
             .ok_or_else(|| format!("member {node} is unknown"))?;
+        if member.removed {
+            return Ok(());
+        }
         member.removed = true;
-        let _one = self.changes.lock().await;
+        member.audit = audit;
         self.meta()
             .propose(Record::ClusterMeta(pb::ClusterMeta {
                 change: Some(pb::cluster_meta::Change::Member(member)),
@@ -1333,6 +1349,7 @@ mod tests {
             labels: [("zone".into(), "west".into())].into(),
             removed: true,
             gateway: "192.0.2.7:7600".into(),
+            audit: None,
         };
         assert_eq!(book.members, [(7, member)].into());
         assert_eq!(
@@ -1552,7 +1569,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let leader = alone(dir.path(), &[1]).await;
         leader.meta().wait_for(|s| s.ready).await;
-        let join = |address: &str| leader.add(address.to_owned(), String::new());
+        let join = |address: &str| leader.add(address.to_owned(), String::new(), None);
         let ids = tokio::join!(join("two:7480"), join("three:7480"), join("four:7480"));
         assert_eq!(ids, (Ok(2), Ok(3), Ok(4)));
         assert_eq!(leader.status().membership.learners, [2, 3, 4].into());
@@ -1564,7 +1581,9 @@ mod tests {
     async fn a_member_that_does_not_lead_shard_0_adds_none() {
         let dir = tempfile::tempdir().unwrap();
         let follower = alone(dir.path(), &[2, 3]).await;
-        let refused = follower.add("two:7480".to_owned(), String::new()).await;
+        let refused = follower
+            .add("two:7480".to_owned(), String::new(), None)
+            .await;
         assert_eq!(refused.unwrap_err(), "this member does not lead shard 0");
         assert_eq!(follower.status().last, 0);
     }
@@ -1613,13 +1632,53 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (leader, behind) = with_its_book_behind(dir.path()).await;
         // A join commits, and the book has not read it.
-        let join = || leader.add("two:7480".to_owned(), String::new());
+        let join = || leader.add("two:7480".to_owned(), String::new(), None);
         assert_eq!(join().await, Ok(2));
         assert_eq!(leader.members().len(), 0);
         let (again, ()) = tokio::join!(join(), async { drop(behind) });
         assert_eq!(again, Ok(2), "the book names the member at this address");
         assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
         settled(&leader, dir.path()).await;
+    }
+
+    /// #1196: a removal reads the book through what has committed, however
+    /// far its task is behind, and a member asked to leave again, as `leave`
+    /// asks every second, is recorded removed once, with the first audit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_asked_to_leave_twice_is_removed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (leader, behind) = with_its_book_behind(dir.path()).await;
+        let audit = |reason: &str| {
+            Some(pb::Audit {
+                reason: reason.into(),
+                ..Default::default()
+            })
+        };
+        let joined = leader.add("two:7480".to_owned(), String::new(), audit("join"));
+        assert_eq!(joined.await, Ok(2));
+        let (removed, ()) = tokio::join!(leader.remove(2, audit("leave")), async { drop(behind) });
+        removed.unwrap();
+        leader.remove(2, audit("again")).await.unwrap();
+        settled(&leader, dir.path()).await;
+        let env = Env::real(tokio::runtime::Handle::current());
+        let mut records = Vec::new();
+        kronik_log::LogReader::new(env, dir.path().join("log"), "main")
+            .read(1, u64::MAX, |c| {
+                if let Record::ClusterMeta(pb::ClusterMeta {
+                    change: Some(pb::cluster_meta::Change::Member(m)),
+                }) = &c.record
+                {
+                    records.push((m.removed, m.audit.clone()));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            records,
+            [(false, audit("join")), (true, audit("leave"))],
+            "one record adds the member and one removes it"
+        );
     }
 
     /// #1172: a join that waits for the book into another term of shard 0
@@ -1630,7 +1689,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (leader, behind) = with_its_book_behind(dir.path()).await;
         // A join commits, so the next one waits for the book.
-        let join = |address: &str| leader.add(address.to_owned(), String::new());
+        let join = |address: &str| leader.add(address.to_owned(), String::new(), None);
         assert_eq!(join("two:7480").await, Ok(2));
         let term = leader.status().term;
         let (late, ()) = tokio::join!(join("three:7480"), async {
@@ -1685,7 +1744,7 @@ mod tests {
         // A node's record commits: no record of the cluster's wakes the task.
         let marker = Record::SnapshotMarker(pb::SnapshotMarker::default());
         leader.meta().propose(marker).await.unwrap();
-        let join = leader.add("two:7480".to_owned(), String::new());
+        let join = leader.add("two:7480".to_owned(), String::new(), None);
         let joined = real.timeout(Duration::from_secs(5), join).await;
         assert_eq!(
             joined.ok(),

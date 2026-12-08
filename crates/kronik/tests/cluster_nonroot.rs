@@ -239,6 +239,8 @@ impl Member {
             address,
             "--listen",
             address,
+            "--reason",
+            "a nonroot member",
         ]
     }
 }

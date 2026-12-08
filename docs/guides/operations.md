@@ -1252,17 +1252,23 @@ Each member needs:
 ```sh
 # On the first member, with the daemon stopped. Its log and history stay,
 # and its actors stay on shard 0.
-kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480 --shards 256
+# --dry-run first prints the plan and writes nothing.
+kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480 --shards 256 --reason "first member"
 systemctl start kronik
 kronik cluster token --config /etc/kronik/kronik.toml > token   # a secret
-# On each other member, with an empty data directory and the daemon stopped:
-kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 "$(cat token)"
+# On each other member, with an empty data directory and the daemon stopped
+# (--dry-run checks the token against its member without using it):
+kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 --reason "second member" "$(cat token)"
 systemctl start kronik
 kronik cluster status --config /etc/kronik/kronik.toml
 ```
 
-`join` refuses a `master_key_file` that holds another key, after the leader
-has added the member (running `join` again gets the same member id back). A
+`init`, `join` and `leave` require `--reason`: the record that adds or
+removes the member keeps it, with `unix:uid=<n>` of the user who ran the
+command, and `kronik audit` shows it as a `cluster.init`, `cluster.join` or
+`cluster.leave` line. Each supports `--dry-run`, which writes nothing and
+asks nothing to change. `join` refuses a `master_key_file` that holds another
+key, after the leader has added the member (running `join` again gets the same member id back). A
 member that `serve --init` set up has a key of its own, and a data
 directory with a log: stop its daemon, empty the data directory and remove
 the key before `join`. Members can join at the same time, with one token:
@@ -1325,9 +1331,10 @@ turn although its answer was lost: run `kronik history <KIND/KEY>` before
 sending again, since a new `send` is a new message, not a retry of the
 first.
 
-To take a member out, run `kronik cluster leave` on it while its daemon
-runs; it returns once every shard has removed the member, and then you stop
-the daemon. If that daemon has not answered once, the command fails within
+To take a member out, run `kronik cluster leave --reason <REASON>` on it
+while its daemon runs; it returns once every shard has removed the member,
+and then you stop the daemon. With `--dry-run` it prints the shards that
+have the member and the ones it leads, which it would hand over first. If that daemon has not answered once, the command fails within
 a few seconds with `UNAVAILABLE` and names the address, instead of waiting
 the three minutes. After a first answer it waits through the restart that
 handing over shard 0 causes, and prints what it is waiting for. API tokens made or revoked through the leader of shard 0, and
@@ -1541,7 +1548,7 @@ kronik serve --init --rootless     # the user, the unit, a data directory and a 
 systemctl stop kronik
 find /var/lib/kronik -mindepth 1 -delete    # keep the directory, which belongs to kronik
 rm /etc/kronik/master.key                   # join writes the cluster's
-kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 "$(cat token)"
+kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 --reason "second member" "$(cat token)"
 systemctl start kronik
 ```
 
@@ -1762,7 +1769,9 @@ token and reason (`kronik history` and the diff read them). With
 once, from the `audit` cursor in `<data_dir>/export.json`: configuration
 changes, operator sends and resends, each `secret.reveal`, guards that
 fired (`watch.guard`), the switch of a rollback via replay
-(`rollback.rebase`), and the mutations recorded as `AuditEvent`s
+(`rollback.rebase`), the membership commands of a cluster (`cluster.init`,
+`cluster.join` and `cluster.leave`), and the mutations recorded as
+`AuditEvent`s
 (secrets, tokens, forks, proposals, a rollback via replay's proposal
 (`rebase.create`), watch start and stop, preview create and delete,
 snapshots, reseal, export rewinds, and the node's own `restore`,

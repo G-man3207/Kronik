@@ -171,7 +171,8 @@ def form(binary, proxy):
     first, *others = MEMBERS
     at = f"{address[first]}:7480"
     on(first, f"systemctl stop kronik && kronik cluster init --config {CONFIG} "
-              f"--advertise {at} --listen {at} --shards 16 && systemctl start kronik")
+              f"--advertise {at} --listen {at} --shards 16 --reason 'cluster check' && "
+              "systemctl start kronik")
     token = on(first, f"kronik cluster token --config {CONFIG}").strip()
     for m in others:
         at = f"{address[m]}:7480"
@@ -182,7 +183,8 @@ def form(binary, proxy):
         while True:
             r = subprocess.run(cluster_member.argv(
                 f"docker:{m}", f'kronik cluster join --config {CONFIG} --advertise {at} '
-                               f'--listen {at} "$(cat)"'), input=token, capture_output=True, text=True)
+                               f'--listen {at} --reason "cluster check" "$(cat)"'),
+                input=token, capture_output=True, text=True)
             if r.returncode == 0:
                 break
             if time.time() > deadline:

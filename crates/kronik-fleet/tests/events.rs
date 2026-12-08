@@ -464,6 +464,20 @@ fn fixtures() -> Vec<(Record, &'static str, &'static str, Option<u64>)> {
             None,
         ),
         (Record::TurnRecord(operator_turn()), "turn", "resend", None),
+        (
+            Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+                    node: 2,
+                    address: "192.0.2.2:7480".into(),
+                    gateway: "192.0.2.2:80".into(),
+                    audit: audit(),
+                    ..Default::default()
+                })),
+            }),
+            "cluster_member",
+            "cluster.join",
+            None,
+        ),
     ]
 }
 

@@ -36,6 +36,7 @@ use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
 
+use crate::cli::Mutation;
 use crate::config::Config;
 
 mod blobs;
@@ -63,20 +64,23 @@ const LEAVE_ATTEMPTS: u32 = 180;
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
     /// Makes this node the first member of a new cluster. The daemon must be
-    /// stopped; its log becomes the cluster's.
+    /// stopped; its log becomes the cluster's. Needs --reason; --dry-run
+    /// prints the plan.
     Init(InitArgs),
     /// Prints a token another node joins with.
     Token(TokenArgs),
     /// Joins a cluster with a token. The daemon must be stopped, and its
-    /// data directory empty.
+    /// data directory empty. Needs --reason; --dry-run checks the token and
+    /// the member it names without using the token.
     Join(JoinArgs),
     /// This member's view of the cluster.
     Status(ConfigArg),
     /// Takes this member out of the cluster: it hands its leaderships to
     /// other members, which remove it from every shard. Its daemon must
     /// run; stop it afterwards. If the daemon has not answered once, the
-    /// command fails at once and names the address.
-    Leave(ConfigArg),
+    /// command fails at once and names the address. Needs --reason;
+    /// --dry-run prints the shards it would leave.
+    Leave(LeaveArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -105,6 +109,8 @@ pub struct InitArgs {
     /// shard 0. 1 keeps the whole node on one replicated log.
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=4096))]
     shards: u32,
+    #[command(flatten)]
+    mutation: Mutation,
 }
 
 #[derive(Debug, clap::Args)]
@@ -131,6 +137,16 @@ pub struct JoinArgs {
     /// The token from `kronik cluster token`.
     #[arg(value_name = "TOKEN")]
     join_token: String,
+    #[command(flatten)]
+    mutation: Mutation,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct LeaveArgs {
+    #[command(flatten)]
+    config: ConfigArg,
+    #[command(flatten)]
+    mutation: Mutation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +425,43 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The audit a membership record keeps: the reason, as the token id the
+/// user who ran the command (`unix:uid=<n>`, as for a caller of the API
+/// socket), and the time. A missing or blank reason is `REASON_REQUIRED`
+/// before anything is written or sent (I12). Call it before giving up root.
+fn audit_of(m: &Mutation) -> anyhow::Result<pb::Audit> {
+    let reason = crate::cli::nonblank_reason(m.reason.as_deref()).map_err(coded)?;
+    Ok(pb::Audit {
+        token_id: format!("unix:uid={}", rustix::process::getuid().as_raw()),
+        reason: reason.to_owned(),
+        wall_time_ms: unix_ms(),
+    })
+}
+
+/// Shards as ranges: `0-3, 7`.
+fn ranges(shards: &[u64]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(&first) = shards.get(i) {
+        let mut last = first;
+        while shards.get(i + 1) == Some(&(last + 1)) {
+            i += 1;
+            last += 1;
+        }
+        out.push(if first == last {
+            first.to_string()
+        } else {
+            format!("{first}-{last}")
+        });
+        i += 1;
+    }
+    if out.is_empty() {
+        "none".to_owned()
+    } else {
+        out.join(", ")
+    }
+}
+
 // ---- PKI --------------------------------------------------------------
 
 fn ca_params(cluster_id: &str) -> anyhow::Result<rcgen::CertificateParams> {
@@ -612,14 +665,42 @@ fn lock(config: &Config) -> anyhow::Result<kronik_privacy::key_source::DataOwner
 }
 
 fn init(args: InitArgs) -> anyhow::Result<()> {
+    let audit = audit_of(&args.mutation)?;
     let config = load_config(&args.config.config)?;
+    let dry_run = args.mutation.dry_run;
     // Nothing here needs root: as root over the nonroot service's directory,
-    // everything is written as its owner.
-    become_owner(data_owner(&config)?)?;
-    let _lock = lock(&config)?;
+    // everything is written as its owner. A dry run checks the owner and
+    // writes nothing.
+    let owner = data_owner(&config)?;
+    if !dry_run {
+        become_owner(owner)?;
+    }
+    // No daemon runs on a data directory that does not exist, and a dry run
+    // does not make it.
+    let _lock = if dry_run && !config.server.data_dir.exists() {
+        None
+    } else {
+        Some(lock(&config)?)
+    };
     let dir = cluster_dir(&config);
     if dir.join("member.json").exists() {
         return Err(already_member(&config.server.data_dir));
+    }
+    let gateway = gateway_of(&config, &args.advertise, args.gateway)?;
+    // The actors the node has so far, which stay on shard 0 with their
+    // history: committed records of the log's term 0.
+    let pinned = runtime()?.block_on(pinned_actors(&config, args.shards))?;
+    if dry_run {
+        print!(
+            "{}",
+            init_plan(
+                &config.server.data_dir,
+                args.shards,
+                [&args.advertise, &args.listen, &gateway],
+                pinned.len(),
+            )
+        );
+        return Ok(());
     }
     std::fs::create_dir_all(&dir)?;
     let cluster_id = hex(&random32()?[..8]);
@@ -629,17 +710,15 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
         cluster_id: cluster_id.clone(),
         node: 1,
         listen: args.listen,
-        gateway: gateway_of(&config, &args.advertise, args.gateway)?,
+        gateway,
         advertise: args.advertise,
         shards: args.shards,
     };
-    // The shard map, and the actors the node has so far, which stay on
-    // shard 0 with their history: committed records of the log's term 0.
-    let pinned = if args.shards > 1 {
-        runtime()?.block_on(mark_shards(&config, args.shards))?
-    } else {
-        0
+    let first = pb::ClusterMember {
+        audit: Some(audit),
+        ..record_of(&member)
     };
+    runtime()?.block_on(append_records(&config, args.shards, &pinned, first))?;
     write_private(&dir.join("ca.pem"), ca.as_bytes())?;
     write_private(&dir.join("ca.key"), ca_key.as_bytes())?;
     write_private(&dir.join("node.pem"), cert.as_bytes())?;
@@ -668,23 +747,66 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
         "cluster {cluster_id} initialised with {} shard{}; this node is member 1{}",
         args.shards,
         if args.shards == 1 { "" } else { "s" },
-        if pinned > 0 {
-            format!("; its {pinned} actors stay on shard 0")
-        } else {
+        if pinned.is_empty() {
             String::new()
+        } else {
+            format!("; its {} actors stay on shard 0", pinned.len())
         }
     );
     Ok(())
 }
 
-/// Appends the cluster's shard count and the actors the node's log names
-/// (`ClusterShards`, `ClusterPinned`) to the log, which no daemon writes
-/// now. Returns how many actors stay on shard 0.
-async fn mark_shards(config: &Config, shards: u32) -> anyhow::Result<usize> {
-    let env = Env::real(tokio::runtime::Handle::current());
+/// What `init --dry-run` prints: the shards, member 1's addresses
+/// (advertise, listen, gateway), the actors that stay on shard 0, and the
+/// files and records `init` would write.
+fn init_plan(
+    data: &Path,
+    shards: u32,
+    [advertise, listen, gateway]: [&str; 3],
+    pinned: usize,
+) -> String {
+    let dir = data.join(DIR);
+    let states = if shards == 1 {
+        "shard-0.state".to_owned()
+    } else {
+        format!("shard-0.state to shard-{}.state", shards - 1)
+    };
+    let mut records = Vec::new();
+    if shards > 1 {
+        records.push(format!("ClusterShards ({shards} shards)"));
+        if pinned > 0 {
+            records.push(format!(
+                "ClusterPinned ({pinned} actors in {} record{})",
+                pinned.div_ceil(PINNED_PER_RECORD),
+                if pinned > PINNED_PER_RECORD { "s" } else { "" }
+            ));
+        }
+    }
+    records.push("ClusterMember (member 1, with this reason)".to_owned());
+    format!(
+        "Dry run: would make {data} the first member of a new cluster of {shards} shard{s}\n\
+         member 1  advertise {advertise}, listen {listen}, gateway {gateway}\n\
+         actors    {pinned} stay on shard 0\n\
+         files     {dir}/: ca.pem, ca.key, node.pem, node.key, cluster.key, {states}, members, member.json\n\
+         records   {records}, appended to {log}\n\
+         Nothing was written.\n",
+        data = data.display(),
+        s = if shards == 1 { "" } else { "s" },
+        dir = dir.display(),
+        records = records.join(", "),
+        log = data.join("branches/main/log").display(),
+    )
+}
+
+/// How many actors one `ClusterPinned` record lists.
+const PINNED_PER_RECORD: usize = 10_000;
+
+/// The actors the node's log names, which stay on shard 0 in a cluster of
+/// several shards; none for one shard, which holds every actor. Reads only.
+async fn pinned_actors(config: &Config, shards: u32) -> anyhow::Result<Vec<pb::ActorRef>> {
     let dir = config.server.data_dir.join("branches/main/log");
     let mut actors = BTreeSet::new();
-    if dir.exists() {
+    if shards > 1 && dir.exists() {
         // The other shards copy the node's configuration from its log, too.
         let first = kronik_log::segment_starts(&dir)?.first().copied();
         if let Some(first) = first.filter(|first| *first > 1) {
@@ -695,7 +817,8 @@ async fn mark_shards(config: &Config, shards: u32) -> anyhow::Result<usize> {
                 actors.insert((a.kind.clone(), a.key.clone()));
             }
         };
-        kronik_log::LogReader::new(env.clone(), dir.clone(), "main")
+        let env = Env::real(tokio::runtime::Handle::current());
+        kronik_log::LogReader::new(env, dir, "main")
             .read(1, u64::MAX, |c| {
                 match &c.record {
                     Record::TurnBegin(b) => add(b.actor.as_ref()),
@@ -712,7 +835,27 @@ async fn mark_shards(config: &Config, shards: u32) -> anyhow::Result<usize> {
             .await
             .map_err(|e| anyhow!("reading the log: {e}"))?;
     }
-    let mut log = kronik_log::LogConfig::new(dir, "main".to_owned());
+    Ok(actors
+        .into_iter()
+        .map(|(kind, key)| pb::ActorRef { kind, key })
+        .collect())
+}
+
+/// Appends the cluster's records to the node's log, which no daemon writes
+/// now: with several shards, the shard count and the actors that stay on
+/// shard 0 (`ClusterShards`, `ClusterPinned`); and member 1 with the
+/// command's audit (`ClusterMember`).
+async fn append_records(
+    config: &Config,
+    shards: u32,
+    pinned: &[pb::ActorRef],
+    first: pb::ClusterMember,
+) -> anyhow::Result<()> {
+    let env = Env::real(tokio::runtime::Handle::current());
+    let mut log = kronik_log::LogConfig::new(
+        config.server.data_dir.join("branches/main/log"),
+        "main".to_owned(),
+    );
     log.segment_max_bytes = config.log.segment_max_mb * 1024 * 1024;
     let (mut replica, _) = kronik_log::Replica::open(&env, log)
         .await
@@ -722,26 +865,27 @@ async fn mark_shards(config: &Config, shards: u32) -> anyhow::Result<usize> {
             change: Some(change),
         })
     };
-    replica
-        .append_record(&meta(pb::cluster_meta::Change::Shards(pb::ClusterShards {
-            count: shards,
-        })))
-        .await
-        .map_err(|e| anyhow!("writing the shard map: {e}"))?;
-    let count = actors.len();
-    let list: Vec<pb::ActorRef> = actors
-        .into_iter()
-        .map(|(kind, key)| pb::ActorRef { kind, key })
-        .collect();
-    for chunk in list.chunks(10_000) {
+    if shards > 1 {
         replica
-            .append_record(&meta(pb::cluster_meta::Change::Pinned(pb::ClusterPinned {
-                actors: chunk.to_vec(),
+            .append_record(&meta(pb::cluster_meta::Change::Shards(pb::ClusterShards {
+                count: shards,
             })))
             .await
-            .map_err(|e| anyhow!("writing the pinned actors: {e}"))?;
+            .map_err(|e| anyhow!("writing the shard map: {e}"))?;
+        for chunk in pinned.chunks(PINNED_PER_RECORD) {
+            replica
+                .append_record(&meta(pb::cluster_meta::Change::Pinned(pb::ClusterPinned {
+                    actors: chunk.to_vec(),
+                })))
+                .await
+                .map_err(|e| anyhow!("writing the pinned actors: {e}"))?;
+        }
     }
-    Ok(count)
+    replica
+        .append_record(&meta(pb::cluster_meta::Change::Member(first)))
+        .await
+        .map_err(|e| anyhow!("writing member 1: {e}"))?;
+    Ok(())
 }
 
 fn record_of(m: &MemberFile) -> pb::ClusterMember {
@@ -782,6 +926,38 @@ struct JoinRequest {
     token: String,
     advertise: String,
     gateway: String,
+    /// The joining command's audit, which the member's record keeps; a node
+    /// of an earlier version sends none.
+    #[serde(default)]
+    audit: Option<JoinAudit>,
+}
+
+/// [`pb::Audit`] in a [`JoinRequest`].
+#[derive(Serialize, Deserialize)]
+struct JoinAudit {
+    token_id: String,
+    reason: String,
+    wall_time_ms: u64,
+}
+
+impl From<pb::Audit> for JoinAudit {
+    fn from(a: pb::Audit) -> JoinAudit {
+        JoinAudit {
+            token_id: a.token_id,
+            reason: a.reason,
+            wall_time_ms: a.wall_time_ms,
+        }
+    }
+}
+
+impl From<JoinAudit> for pb::Audit {
+    fn from(a: JoinAudit) -> pb::Audit {
+        pb::Audit {
+            token_id: a.token_id,
+            reason: a.reason,
+            wall_time_ms: a.wall_time_ms,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -805,6 +981,7 @@ struct NotLeader {
 }
 
 fn join(args: JoinArgs) -> anyhow::Result<()> {
+    let audit = audit_of(&args.mutation)?;
     let config = load_config(&args.config.config)?;
     let owner = data_owner(&config)?;
     if owner.is_some() {
@@ -814,7 +991,12 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
         crate::init::reject_key_in_data_directory(&config)?;
         crate::init::reject_key_in_writable_place(&config)?;
     }
-    let _lock = lock(&config)?;
+    let dry_run = args.mutation.dry_run;
+    let _lock = if dry_run && !config.server.data_dir.exists() {
+        None
+    } else {
+        Some(lock(&config)?)
+    };
     let dir = cluster_dir(&config);
     if dir.join("member.json").exists() {
         return Err(already_member(&config.server.data_dir));
@@ -846,10 +1028,33 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
         .map_err(|_| anyhow!("a malformed join token"))?;
     let tls = transport::pinned_config(pin)?;
     let gateway = gateway_of(&config, &args.advertise, args.gateway)?;
+    if dry_run {
+        let key = config
+            .keys
+            .master_key_file
+            .as_deref()
+            .ok_or_else(no_master_key_file)?;
+        // The member in the token answers with a certificate of the token's
+        // CA. The token is not presented, so it stays unused.
+        runtime()?
+            .block_on(transport::handshake(&t.address, tls))
+            .map_err(|e| coded(daemon_unreachable(&t.address, &e)))?;
+        print!(
+            "{}",
+            join_plan(
+                &t,
+                &config.server.data_dir,
+                key,
+                [&args.advertise, &args.listen, &gateway]
+            )
+        );
+        return Ok(());
+    }
     let body = Bytes::from(serde_json::to_vec(&JoinRequest {
         token: args.join_token.trim().to_owned(),
         advertise: args.advertise.clone(),
         gateway: gateway.clone(),
+        audit: Some(audit.into()),
     })?);
     // The runtime, and every thread it had, is gone before root is given up.
     let res = runtime()?.block_on(ask_to_join(t.address.clone(), tls, body))?;
@@ -926,6 +1131,57 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A joiner without `[keys] master_key_file`, found by a dry run: `join`
+/// would be refused after the leader added the member.
+fn no_master_key_file() -> anyhow::Error {
+    coded(
+        ApiError::new(
+            ErrorCode::BadRequest,
+            "the cluster uses a master key file: set [keys] master_key_file",
+        )
+        .with_hint(
+            "Set [keys] master_key_file to a path that does not exist yet and run the command \
+             again. Nothing was written.",
+        ),
+    )
+}
+
+/// What `join --dry-run` prints once its checks passed: the token's
+/// cluster, member and expiry, this member's addresses (advertise, listen,
+/// gateway) and where the master key would go.
+fn join_plan(
+    t: &TokenBody,
+    data: &Path,
+    key: &Path,
+    [advertise, listen, gateway]: [&str; 3],
+) -> String {
+    let left = t.expires_ms.saturating_sub(unix_ms()) / 60_000;
+    let key_line = if key.exists() {
+        format!(
+            "{} exists: join accepts it only if it holds the cluster's key",
+            key.display()
+        )
+    } else {
+        format!(
+            "the cluster's master key would be written to {}",
+            key.display()
+        )
+    };
+    format!(
+        "Dry run: would join cluster {cluster} through {address}, which answered with the \
+         token's CA\n\
+         token     valid for {left} more minute{s}; not used\n\
+         member    advertise {advertise}, listen {listen}, gateway {gateway}\n\
+         data      {data} holds no log\n\
+         key       {key_line}\n\
+         Nothing was written.\n",
+        cluster = t.cluster,
+        address = t.address,
+        s = if left == 1 { "" } else { "s" },
+        data = data.display(),
+    )
+}
+
 /// Asks the member in the token, and then the leader it names, to add this
 /// one.
 async fn ask_to_join(
@@ -979,10 +1235,25 @@ async fn status(args: ConfigArg, json: bool) -> anyhow::Result<()> {
     let dir = cluster_dir(&config);
     let member = require_member(&dir)?;
     let tls = transport::client_config(&identity(&dir)?)?;
-    let local = loopback(&member.listen);
-    let (code, body) = transport::call(&local, tls, "/status", Bytes::new())
+    let v = member_status(&loopback(&member.listen), tls).await?;
+    let text = if json {
+        serde_json::to_string(&v)?
+    } else {
+        serde_json::to_string_pretty(&v)?
+    };
+    println!("{text}");
+    Ok(())
+}
+
+/// The status of the member's daemon at `local`, asked over the cluster
+/// port with the member's certificate.
+async fn member_status(
+    local: &str,
+    tls: Arc<rustls::ClientConfig>,
+) -> anyhow::Result<serde_json::Value> {
+    let (code, body) = transport::call(local, tls, "/status", Bytes::new())
         .await
-        .map_err(|e| coded(daemon_unreachable(&local, &e)))?;
+        .map_err(|e| coded(daemon_unreachable(local, &e)))?;
     if code != 200 {
         return Err(coded(
             ApiError::new(
@@ -997,14 +1268,7 @@ async fn status(args: ConfigArg, json: bool) -> anyhow::Result<()> {
             ),
         ));
     }
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    let text = if json {
-        serde_json::to_string(&v)?
-    } else {
-        serde_json::to_string_pretty(&v)?
-    };
-    println!("{text}");
-    Ok(())
+    Ok(serde_json::from_slice(&body)?)
 }
 
 /// What one answer of `/leave` means for the command.
@@ -1097,18 +1361,27 @@ fn leave_turn(
 }
 
 /// Asks this member's daemon to leave until every shard has taken it out.
-async fn leave(args: ConfigArg) -> anyhow::Result<()> {
-    let config = load_config(&args.config)?;
+async fn leave(args: LeaveArgs) -> anyhow::Result<()> {
+    use prost::Message as _;
+    let audit = audit_of(&args.mutation)?;
+    let config = load_config(&args.config.config)?;
     let dir = cluster_dir(&config);
     let member = require_member(&dir)?;
     let tls = transport::client_config(&identity(&dir)?)?;
     let local = loopback(&member.listen);
+    if args.mutation.dry_run {
+        let status = member_status(&local, tls).await?;
+        print!("{}", leave_plan(&status, &member));
+        return Ok(());
+    }
+    // The record that marks the member removed keeps this audit.
+    let body = Bytes::from(audit.encode_to_vec());
     let mut wait = LeaveWait::default();
     for _ in 0..LEAVE_ATTEMPTS {
         let turn = leave_turn(
             &mut wait,
             &local,
-            transport::call(&local, tls.clone(), "/leave", Bytes::new()).await,
+            transport::call(&local, tls.clone(), "/leave", body.clone()).await,
         );
         match turn {
             LeaveTurn::Left => {
@@ -1129,6 +1402,54 @@ async fn leave(args: ConfigArg) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Err(coded(leave_gave_up(member.node)))
+}
+
+/// The shards whose group has member `me`, and those of them it leads, as
+/// a member's status (`/status`) shows them.
+fn shards_of(status: &serde_json::Value, me: NodeId) -> (Vec<u64>, Vec<u64>) {
+    let has_me = |list: &serde_json::Value| {
+        list.as_array()
+            .is_some_and(|l| l.iter().any(|v| v.as_u64() == Some(me)))
+    };
+    let shards = status["shards"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut has = Vec::new();
+    let mut leads = Vec::new();
+    for s in shards {
+        let Some(id) = s["shard_id"].as_u64() else {
+            continue;
+        };
+        if has_me(&s["local"]["voters"]) || has_me(&s["local"]["learners"]) {
+            has.push(id);
+        }
+        if s["leader_member_id"].as_u64() == Some(me) {
+            leads.push(id);
+        }
+    }
+    (has, leads)
+}
+
+/// What `leave --dry-run` prints: the shards that have the member and the
+/// ones it leads, which it would hand over first, as its daemon reports them.
+fn leave_plan(status: &serde_json::Value, member: &MemberFile) -> String {
+    let (has, leads) = shards_of(status, member.node);
+    format!(
+        "Dry run: member {node} would leave cluster {cluster}: the leader of shard 0 would mark \
+         it removed, then it hands over the shards it leads and every shard takes it out\n\
+         in        {in_count} shard{in_s}: {has}\n\
+         leads     {lead_count} shard{lead_s}, handed over first: {leads}\n\
+         Nothing was written.\n",
+        node = member.node,
+        cluster = member.cluster_id,
+        in_count = has.len(),
+        in_s = if has.len() == 1 { "" } else { "s" },
+        has = ranges(&has),
+        lead_count = leads.len(),
+        lead_s = if leads.len() == 1 { "" } else { "s" },
+        leads = ranges(&leads),
+    )
 }
 
 fn identity(dir: &Path) -> anyhow::Result<Identity> {
@@ -2576,8 +2897,8 @@ impl Handler for MemberHandler {
                 }
                 ("/barrier", Some(_)) => take_report(&member, &reports, body),
                 ("/pace", Some(_)) => pace(&pacer, || led_term(&member), body).await,
-                ("/leave", Some(from)) if from == me => leaving(&member, me, &links).await,
-                ("/remove", Some(from)) => remove(&member, from).await,
+                ("/leave", Some(from)) if from == me => leaving(&member, me, &links, body).await,
+                ("/remove", Some(from)) => remove(&member, from, body).await,
                 _ => Ok((404, Bytes::new())),
             };
             result.unwrap_or_else(|e| (500, Bytes::from(format!("{e:#}"))))
@@ -2614,7 +2935,11 @@ async fn handle_join(
     }
     // The id is chosen where it is recorded, one join at a time (#1172).
     let node = member
-        .add(req.advertise.clone(), req.gateway.clone())
+        .add(
+            req.advertise.clone(),
+            req.gateway.clone(),
+            req.audit.map(pb::Audit::from),
+        )
         .await
         .map_err(|e| anyhow!("adding the member at {}: {e}", req.advertise))?;
     let (cert, key) = issue(cluster_id, &read(dir, "ca.key")?, node)?;
@@ -2845,16 +3170,24 @@ async fn pace(
 
 /// `/leave` from this member's own CLI: marks it removed through the leader
 /// of shard 0, then answers 200 once no shard has it any more (in the
-/// leader of shard 0's view), 202 with the progress before that.
-async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(u16, Bytes)> {
+/// leader of shard 0's view), 202 with the progress before that. The body
+/// is the `kronik cluster leave`'s audit, which the removal records.
+async fn leaving(
+    member: &Member,
+    me: NodeId,
+    links: &Links,
+    body: Bytes,
+) -> anyhow::Result<(u16, Bytes)> {
     let leader = member.leader();
     if !member.is_removed() {
         match &leader {
-            Some(l) if l.node == me => member.remove(me).await.map_err(|e| anyhow!(e))?,
+            Some(l) if l.node == me => member
+                .remove(me, leaving_audit(&body)?)
+                .await
+                .map_err(|e| anyhow!(e))?,
             Some(l) => {
                 let (code, why) =
-                    transport::call(&l.address, links.client_config(), "/remove", Bytes::new())
-                        .await?;
+                    transport::call(&l.address, links.client_config(), "/remove", body).await?;
                 if code != 200 {
                     return Ok((
                         202,
@@ -2904,20 +3237,7 @@ async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(
             }
         },
     };
-    let has_me = |list: &serde_json::Value| {
-        list.as_array()
-            .is_some_and(|l| l.iter().any(|v| v.as_u64() == Some(me)))
-    };
-    let left: Vec<u64> = status["shards"]
-        .as_array()
-        .map(|shards| {
-            shards
-                .iter()
-                .filter(|s| has_me(&s["local"]["voters"]) || has_me(&s["local"]["learners"]))
-                .filter_map(|s| s["shard_id"].as_u64())
-                .collect()
-        })
-        .unwrap_or_default();
+    let (left, _) = shards_of(&status, me);
     if left.is_empty() {
         Ok((200, Bytes::new()))
     } else {
@@ -2926,6 +3246,18 @@ async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(
             Bytes::from(format!("still in {} shard(s)", left.len())),
         ))
     }
+}
+
+/// The audit in a `/leave` or `/remove` body. A member of an earlier version
+/// sends an empty body, and its record has none.
+fn leaving_audit(body: &Bytes) -> anyhow::Result<Option<pb::Audit>> {
+    use prost::Message as _;
+    if body.is_empty() {
+        return Ok(None);
+    }
+    pb::Audit::decode(body.clone())
+        .map(Some)
+        .context("the leaving command's audit")
 }
 
 /// The status of the member that leads shard 0, asked of the other members
@@ -2953,12 +3285,16 @@ async fn shard_0_leader_status(
     None
 }
 
-/// `/remove` on the leader of shard 0: the calling member leaves.
-async fn remove(member: &Member, from: NodeId) -> anyhow::Result<(u16, Bytes)> {
+/// `/remove` on the leader of shard 0: the calling member leaves. The body
+/// is its `kronik cluster leave`'s audit.
+async fn remove(member: &Member, from: NodeId, body: Bytes) -> anyhow::Result<(u16, Bytes)> {
     if member.status().role != Some(Role::Leader) {
         return Ok((503, Bytes::from_static(b"not the leader of shard 0")));
     }
-    member.remove(from).await.map_err(|e| anyhow!(e))?;
+    member
+        .remove(from, leaving_audit(&body)?)
+        .await
+        .map_err(|e| anyhow!(e))?;
     tracing::info!(member = from, "a member leaves the cluster");
     Ok((200, Bytes::new()))
 }
@@ -5156,7 +5492,7 @@ mod tests {
         let dir = data.path().join("branches/main/log");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(kronik_log::segment_name(41)), b"").unwrap();
-        let err = mark_shards(&config, 4).await.unwrap_err();
+        let err = pinned_actors(&config, 4).await.unwrap_err();
         assert!(err.to_string().contains("starts at lsn 41"), "{err}");
         assert_eq!(cluster_error(err).code, ErrorCode::BadRequest);
     }
@@ -5215,10 +5551,11 @@ mod tests {
         let config = || ConfigArg {
             config: PathBuf::from("unused.toml"),
         };
-        assert_eq!(
-            json_refused(&ClusterCommand::Leave(config())),
-            Some("leave")
-        );
+        let leave = || LeaveArgs {
+            config: config(),
+            mutation: reasoned(),
+        };
+        assert_eq!(json_refused(&ClusterCommand::Leave(leave())), Some("leave"));
         assert_eq!(
             json_refused(&ClusterCommand::Init(InitArgs {
                 config: config(),
@@ -5226,6 +5563,7 @@ mod tests {
                 listen: "127.0.0.1:1".into(),
                 gateway: None,
                 shards: 1,
+                mutation: reasoned(),
             })),
             Some("init")
         );
@@ -5243,12 +5581,13 @@ mod tests {
                 listen: "127.0.0.1:1".into(),
                 gateway: None,
                 join_token: "token".into(),
+                mutation: reasoned(),
             })),
             Some("join")
         );
         assert_eq!(json_refused(&ClusterCommand::Status(config())), None);
         // Refused before any file is read, with the usage exit code.
-        let code = run(ClusterCommand::Leave(config()), true);
+        let code = run(ClusterCommand::Leave(leave()), true);
         assert_eq!(code, std::process::ExitCode::from(2));
     }
 
@@ -5382,8 +5721,11 @@ mod tests {
         )
         .unwrap();
         let started = std::time::Instant::now();
-        let err = leave(ConfigArg {
-            config: config_path,
+        let err = leave(LeaveArgs {
+            config: ConfigArg {
+                config: config_path,
+            },
+            mutation: reasoned(),
         })
         .await
         .unwrap_err();
@@ -5465,6 +5807,11 @@ mod tests {
             token: make_token(dir, file, Duration::from_secs(60)).unwrap(),
             advertise: advertise.to_owned(),
             gateway: advertise.replace(":7480", ":80"),
+            audit: Some(JoinAudit {
+                token_id: "unix:uid=0".into(),
+                reason: format!("join {advertise}"),
+                wall_time_ms: 1,
+            }),
         })
         .unwrap();
         let (status, answer) =
@@ -5505,6 +5852,357 @@ mod tests {
             addresses,
             ["one.test:7480", "two.test:7480", "three.test:7480"]
         );
+    }
+
+    /// Member `node` once the book has read a record of it that `done`
+    /// accepts: the book reads committed records in a task of its own.
+    async fn recorded(
+        member: &Member,
+        node: NodeId,
+        done: impl Fn(&pb::ClusterMember) -> bool,
+    ) -> pb::ClusterMember {
+        for _ in 0..500 {
+            if let Some(m) = member.members().get(&node).filter(|m| done(m)) {
+                return m.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("member {node}: {:?}", member.members().get(&node));
+    }
+
+    /// #1196: the record that adds a member keeps its `join`'s audit, and
+    /// the one that marks it removed keeps its `leave`'s. An empty `/remove`
+    /// body, from a member of an earlier version, carries none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn membership_records_keep_their_commands_audit() {
+        use prost::Message as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(dir.path()).await;
+        let two = ask(&member, dir.path(), &file, "two.test:7480").await;
+        let joined = recorded(&member, two.node, |m| m.audit.is_some()).await;
+        assert_eq!(
+            joined.audit,
+            Some(pb::Audit {
+                token_id: "unix:uid=0".into(),
+                reason: "join two.test:7480".into(),
+                wall_time_ms: 1,
+            })
+        );
+        let audit = pb::Audit {
+            token_id: "unix:uid=0".into(),
+            reason: "decommission".into(),
+            wall_time_ms: 7,
+        };
+        let body = Bytes::from(audit.encode_to_vec());
+        let (status, _) = remove(&member, two.node, body).await.unwrap();
+        assert_eq!(status, 200);
+        let removed = recorded(&member, two.node, |m| m.removed).await;
+        assert_eq!(removed.audit, Some(audit));
+        assert_eq!(removed.address, "two.test:7480");
+        assert_eq!(leaving_audit(&Bytes::new()).unwrap(), None);
+    }
+
+    /// `--reason`, as a membership command takes it.
+    fn reasoned() -> Mutation {
+        Mutation {
+            reason: Some("test".into()),
+            dry_run: false,
+        }
+    }
+
+    /// A configuration with its data directory at `data`, and `extra` lines.
+    fn config_at(root: &Path, data: &Path, extra: &str) -> PathBuf {
+        let path = root.join("kronik.toml");
+        let text = format!("[server]\ndata_dir = \"{}\"\n{extra}", data.display());
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn init_args(config: &Path, shards: u32, mutation: Mutation) -> InitArgs {
+        InitArgs {
+            config: ConfigArg {
+                config: config.to_owned(),
+            },
+            advertise: "192.0.2.1:7480".into(),
+            listen: "127.0.0.1:7480".into(),
+            gateway: None,
+            shards,
+            mutation,
+        }
+    }
+
+    fn join_args(config: &Path, token: &str, mutation: Mutation) -> JoinArgs {
+        JoinArgs {
+            config: ConfigArg {
+                config: config.to_owned(),
+            },
+            advertise: "192.0.2.2:7480".into(),
+            listen: "127.0.0.1:7480".into(),
+            gateway: None,
+            join_token: token.to_owned(),
+            mutation,
+        }
+    }
+
+    /// #1196: `init`, `join` and `leave` refuse a missing or blank reason
+    /// with `REASON_REQUIRED` before they write or send anything, with
+    /// `--dry-run` too.
+    #[test]
+    fn membership_commands_require_a_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let config = config_at(root.path(), &data, "");
+        for reason in [None, Some("  ".to_owned())] {
+            for dry_run in [false, true] {
+                let m = || Mutation {
+                    reason: reason.clone(),
+                    dry_run,
+                };
+                let leave = leave(LeaveArgs {
+                    config: ConfigArg {
+                        config: config.clone(),
+                    },
+                    mutation: m(),
+                });
+                for err in [
+                    init(init_args(&config, 1, m())).unwrap_err(),
+                    join(join_args(&config, "KRONIK-JOIN-1.x.y", m())).unwrap_err(),
+                    runtime().unwrap().block_on(leave).unwrap_err(),
+                ] {
+                    let api = cluster_error(err);
+                    assert_eq!(api.code, ErrorCode::ReasonRequired, "{api:?}");
+                    assert!(api.hint.unwrap().contains("--reason"));
+                }
+            }
+        }
+        assert!(!data.exists(), "a command without a reason wrote");
+    }
+
+    /// The records of the node's log at `data`.
+    fn log_records(data: &Path) -> Vec<Record> {
+        runtime().unwrap().block_on(async {
+            let env = Env::real(tokio::runtime::Handle::current());
+            let mut out = Vec::new();
+            kronik_log::LogReader::new(env, data.join("branches/main/log"), "main")
+                .read(1, u64::MAX, |c| {
+                    out.push(c.record.clone());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            out
+        })
+    }
+
+    /// #1196: `init` appends member 1's record, with the command's audit,
+    /// to the node's log next to the shard map; with one shard as well,
+    /// where it appended nothing before.
+    #[test]
+    fn init_records_member_1_with_its_audit() {
+        for shards in [1, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path().join("data");
+            let config = config_at(root.path(), &data, "");
+            let mutation = Mutation {
+                reason: Some("first member".into()),
+                dry_run: false,
+            };
+            init(init_args(&config, shards, mutation)).unwrap();
+            let changes: Vec<pb::cluster_meta::Change> = log_records(&data)
+                .into_iter()
+                .map(|r| match r {
+                    Record::ClusterMeta(pb::ClusterMeta { change: Some(c) }) => c,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(changes.len(), if shards == 1 { 1 } else { 2 });
+            let Some(pb::cluster_meta::Change::Member(first)) = changes.last() else {
+                panic!("{changes:?}");
+            };
+            assert_eq!(
+                (first.node, first.address.as_str(), first.removed),
+                (1, "192.0.2.1:7480", false)
+            );
+            let audit = first.audit.clone().unwrap();
+            assert_eq!(audit.reason, "first member");
+            let uid = rustix::process::getuid().as_raw();
+            assert_eq!(audit.token_id, format!("unix:uid={uid}"));
+            assert!(audit.wall_time_ms > 0);
+        }
+    }
+
+    /// #1196: `init --dry-run` checks what `init` checks and writes
+    /// nothing, not even the data directory.
+    #[test]
+    fn init_dry_run_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let config = config_at(root.path(), &data, "");
+        let dry = || Mutation {
+            reason: Some("plan".into()),
+            dry_run: true,
+        };
+        init(init_args(&config, 4, dry())).unwrap();
+        assert!(!data.exists());
+        std::fs::create_dir_all(&data).unwrap();
+        init(init_args(&config, 4, dry())).unwrap();
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        init(init_args(&config, 1, reasoned())).unwrap();
+        let err = init(init_args(&config, 1, dry())).unwrap_err();
+        assert!(
+            cluster_error(err)
+                .message
+                .contains("already a cluster member")
+        );
+    }
+
+    /// #1196: the plan names the shards, member 1's addresses, the actors
+    /// that stay on shard 0, the files and the records.
+    #[test]
+    fn init_plan_names_what_init_would_write() {
+        let addresses = ["192.0.2.1:7480", "0.0.0.0:7480", "192.0.2.1:80"];
+        let plan = init_plan(Path::new("/var/lib/kronik"), 256, addresses, 10_001);
+        for part in [
+            "Dry run: would make /var/lib/kronik the first member of a new cluster of 256 shards\n",
+            "member 1  advertise 192.0.2.1:7480, listen 0.0.0.0:7480, gateway 192.0.2.1:80\n",
+            "actors    10001 stay on shard 0\n",
+            "files     /var/lib/kronik/cluster/: ca.pem, ca.key, node.pem, node.key, cluster.key, \
+             shard-0.state to shard-255.state, members, member.json\n",
+            "records   ClusterShards (256 shards), ClusterPinned (10001 actors in 2 records), \
+             ClusterMember (member 1, with this reason), appended to \
+             /var/lib/kronik/branches/main/log\n",
+            "Nothing was written.\n",
+        ] {
+            assert!(plan.contains(part), "{part:?} not in:\n{plan}");
+        }
+        let one = init_plan(Path::new("/d"), 1, ["a:1", "b:2", "a:3"], 0);
+        assert!(one.contains("cluster of 1 shard\n"), "{one}");
+        assert!(one.contains(", shard-0.state, "), "{one}");
+        assert!(
+            one.contains("records   ClusterMember (member 1, with this reason)"),
+            "{one}"
+        );
+    }
+
+    /// #1196: `leave --dry-run` names the shards that have the member and
+    /// the ones it leads, from its daemon's status.
+    #[test]
+    fn leave_plan_names_the_shards_it_is_in_and_leads() {
+        let shard = |id: u64, leader: u64, voters: &[u64], learners: &[u64]| {
+            serde_json::json!({
+                "shard_id": id,
+                "leader_member_id": leader,
+                "local": {"voters": voters, "learners": learners},
+            })
+        };
+        let status = serde_json::json!({"shards": [
+            shard(0, 2, &[1, 2], &[]),
+            shard(1, 2, &[1, 2], &[]),
+            shard(2, 1, &[1, 2], &[]),
+            shard(3, 1, &[1], &[2]),
+            shard(4, 1, &[1], &[]),
+            shard(5, 2, &[2], &[]),
+        ]});
+        assert_eq!(shards_of(&status, 2), (vec![0, 1, 2, 3, 5], vec![0, 1, 5]));
+        let file = MemberFile {
+            cluster_id: "c1a57e25".into(),
+            node: 2,
+            listen: "127.0.0.1:7480".into(),
+            advertise: "two.test:7480".into(),
+            gateway: "two.test:80".into(),
+            shards: 6,
+        };
+        let plan = leave_plan(&status, &file);
+        assert!(
+            plan.starts_with("Dry run: member 2 would leave cluster c1a57e25"),
+            "{plan}"
+        );
+        assert!(plan.contains("\nin        5 shards: 0-3, 5\n"), "{plan}");
+        assert!(
+            plan.contains("\nleads     3 shards, handed over first: 0-1, 5\n"),
+            "{plan}"
+        );
+        assert!(plan.ends_with("Nothing was written.\n"), "{plan}");
+        assert_eq!(ranges(&[]), "none");
+        assert_eq!(ranges(&[4]), "4");
+    }
+
+    /// Counts the requests it is asked; answers none.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+    impl Handler for Counting {
+        fn raft(&self, _from: NodeId, _messages: Vec<WireMessage>) {}
+        fn call(
+            &self,
+            _from: Option<NodeId>,
+            _path: String,
+            _body: Bytes,
+        ) -> BoxFuture<'static, (u16, Bytes)> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { (500, Bytes::new()) })
+        }
+    }
+
+    /// #1196: `join --dry-run` checks the token, the data directory and the
+    /// master key's path, and shakes hands with the token's member against
+    /// the token's CA. It asks the member nothing, so the token stays
+    /// unused, and writes nothing. A member it cannot reach is
+    /// `UNAVAILABLE`.
+    #[test]
+    fn join_dry_run_shakes_hands_and_asks_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("member");
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tokio::runtime::Runtime::new().unwrap();
+        let listener = server
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let file = MemberFile {
+            cluster_id: "c1a57e25".into(),
+            node: 1,
+            listen: addr.clone(),
+            advertise: addr.clone(),
+            gateway: "127.0.0.1:80".into(),
+            shards: 1,
+        };
+        let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
+        let (cert, key) = issue(&file.cluster_id, &ca_key, 1).unwrap();
+        write_private(&dir.join("ca.pem"), ca.as_bytes()).unwrap();
+        write_private(&dir.join("cluster.key"), hex(&[7; 32]).as_bytes()).unwrap();
+        let token = make_token(&dir, &file, Duration::from_secs(600)).unwrap();
+        let handler = Arc::new(Counting::default());
+        let serving: Arc<dyn Handler> = handler.clone();
+        let identity = Identity { ca, cert, key };
+        server.spawn(async move { transport::serve(listener, &identity, serving).await });
+
+        let data = root.path().join("data");
+        let master = root.path().join("master.key");
+        let key_line = format!("[keys]\nmaster_key_file = \"{}\"\n", master.display());
+        let config = config_at(root.path(), &data, &key_line);
+        let dry = || Mutation {
+            reason: Some("plan".into()),
+            dry_run: true,
+        };
+        join(join_args(&config, &token, dry())).unwrap();
+        assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!data.exists() && !master.exists(), "a dry run wrote");
+
+        // Without a master key file, `join` would fail after the leader
+        // added the member; the dry run fails first.
+        let config = config_at(root.path(), &data, "");
+        let err = cluster_error(join(join_args(&config, &token, dry())).unwrap_err());
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(err.message.contains("master_key_file"), "{err:?}");
+
+        // The token's member is gone.
+        drop(server);
+        let config = config_at(root.path(), &data, &key_line);
+        let err = cluster_error(join(join_args(&config, &token, dry())).unwrap_err());
+        assert_eq!(err.code, ErrorCode::Unavailable, "{err:?}");
+        assert!(err.message.contains(&addr), "{err:?}");
+        assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!data.exists() && !master.exists(), "a dry run wrote");
     }
 
     /// #1170: a request to a shard's leader that could not connect was not

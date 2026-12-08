@@ -40,7 +40,7 @@ fn a_member_that_ships_several_shards_says_that_only_shard_0_is_shipped() {
         .args(["cluster", "init", "--config"])
         .arg(&config)
         .args(["--advertise", &address, "--listen", &address])
-        .args(["--shards", "2"])
+        .args(["--shards", "2", "--reason", "a cluster to ship"])
         .output()
         .unwrap();
     let init = common::Out::from(init);

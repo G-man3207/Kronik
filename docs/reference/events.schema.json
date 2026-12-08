@@ -40,7 +40,8 @@
     {"if": {"properties": {"record_kind": {"const": 25}}}, "then": {"properties": {"data": {"properties": {"kind": {"const": "shard_origin"}, "action": {"const": "shard.origin"}, "at_wall_ms": {"const": 0}}}}}},
     {"if": {"properties": {"record_kind": {"const": 40}}}, "then": {"properties": {"data": {"properties": {"kind": {"const": "audit_event"}}}}}},
     {"if": {"properties": {"record_kind": {"const": 45}}}, "then": {"properties": {"data": {"properties": {"kind": {"const": "secret_version"}, "action": {"enum": ["secret.version.reserved", "secret.version", "secret.version.failed", "secret.range"]}}}}}},
-    {"if": {"properties": {"record_kind": {"const": 46}}}, "then": {"properties": {"data": {"properties": {"kind": {"const": "secret_link"}, "action": {"enum": ["secret.link", "secret.unlink"]}}}}}}
+    {"if": {"properties": {"record_kind": {"const": 46}}}, "then": {"properties": {"data": {"properties": {"kind": {"const": "secret_link"}, "action": {"enum": ["secret.link", "secret.unlink"]}}}}}},
+    {"if": {"properties": {"record_kind": {"const": 52}}}, "then": {"properties": {"data": {"properties": {"kind": {"const": "cluster_member"}, "action": {"enum": ["cluster.init", "cluster.join", "cluster.leave"]}}}}}}
   ],
   "$defs": {
     "label": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_.:-]+$"},
@@ -84,7 +85,8 @@
         {"if": {"properties": {"kind": {"const": "engine_upgrade"}}}, "then": {"properties": {"action": {"const": "engine.upgrade"}}}},
         {"if": {"properties": {"kind": {"const": "simulator_config"}}}, "then": {"properties": {"action": {"const": "simulators.set"}}}},
         {"if": {"properties": {"kind": {"const": "state_rebase"}}}, "then": {"properties": {"action": {"const": "rollback.rebase"}}}},
-        {"if": {"properties": {"kind": {"const": "guard_triggered"}}}, "then": {"properties": {"action": {"const": "watch.guard"}}}}
+        {"if": {"properties": {"kind": {"const": "guard_triggered"}}}, "then": {"properties": {"action": {"const": "watch.guard"}}}},
+        {"if": {"properties": {"kind": {"const": "cluster_member"}}}, "then": {"properties": {"action": {"enum": ["cluster.init", "cluster.join", "cluster.leave"]}}}}
       ]
     },
     "position": {"type": "object", "additionalProperties": false, "required": ["source", "subindex"], "properties": {"source": {"$ref": "#/$defs/source"}, "subindex": {"type": "integer", "minimum": 0, "maximum": 4294967295}}},

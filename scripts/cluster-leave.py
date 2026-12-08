@@ -171,7 +171,8 @@ def main():
         t0 = time.time()
         try:
             # The command gives up by itself after three minutes.
-            r = ssh(host, "kronik cluster leave", check=False, timeout=300)
+            r = ssh(host, "kronik cluster leave --reason 'cluster-leave.py'", check=False,
+                    timeout=300)
             leave.update(code=r.returncode, output=(r.stdout + r.stderr).strip()[-2000:])
         except subprocess.TimeoutExpired:
             leave.update(code=None, output="no answer within 300 s")

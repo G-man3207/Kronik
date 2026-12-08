@@ -57,7 +57,7 @@ impl Member {
 
     fn enter(&self, command: &str, arguments: &[&str]) -> common::Out {
         let mut args = vec![command, "--advertise", &self.address];
-        args.extend(["--listen", &self.address]);
+        args.extend(["--listen", &self.address, "--reason", "a test member"]);
         args.extend(arguments);
         let out = common::Out::from(self.cluster(&args).output().unwrap());
         assert_eq!(out.code, 0, "cluster {command}: {out:?}");
@@ -221,8 +221,23 @@ fn a_member_that_leaves_is_told_once_every_shard_took_it_out() {
                 .ok_or_else(|| status.to_string())
         },
     );
+    // #1196: the dry run names the shards that have member 3 and the one it
+    // leads, and changes nothing.
+    let mut plan = members[2].cluster(&["leave", "--reason", "plan", "--dry-run"]);
+    let plan = common::Out::from(plan.output().unwrap());
+    assert_eq!(plan.code, 0, "cluster leave --dry-run: {plan:?}");
+    assert!(
+        plan.stdout.contains("\nin        4 shards: 0-3\n"),
+        "{plan:?}"
+    );
+    assert!(
+        plan.stdout
+            .contains("\nleads     1 shard, handed over first: 2\n"),
+        "{plan:?}"
+    );
     let started = Instant::now();
-    let out = common::Out::from(members[2].cluster(&["leave"]).output().unwrap());
+    let mut leave = members[2].cluster(&["leave", "--reason", "a test member leaves"]);
+    let out = common::Out::from(leave.output().unwrap());
     assert_eq!(out.code, 0, "cluster leave: {out:?}");
     assert!(out.stdout.contains("member 3 left cluster"), "{out:?}");
     assert!(
@@ -249,6 +264,31 @@ fn a_member_that_leaves_is_told_once_every_shard_took_it_out() {
                 .then_some(())
                 .ok_or_else(|| status.to_string())
         },
+    );
+    // #1196: each membership command is a line of the audit, with its reason.
+    let socket = members[0].dir.join("api.sock");
+    let (code, page) =
+        common::try_api(&socket, "GET", "/v1/audit?limit=1000", &Value::Null, None).unwrap();
+    assert_eq!(code, 200, "{page}");
+    let lines = page["lines"].as_array().unwrap();
+    let membership: Vec<(&str, &str, u64)> = lines
+        .iter()
+        .filter(|l| l["kind"] == "cluster_member")
+        .map(|l| {
+            let action = l["action"].as_str().unwrap();
+            let reason = l["reason"].as_str().unwrap();
+            (action, reason, l["details"]["node"].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        membership,
+        [
+            ("cluster.init", "a test member", 1),
+            ("cluster.join", "a test member", 2),
+            ("cluster.join", "a test member", 3),
+            ("cluster.leave", "a test member leaves", 3),
+        ],
+        "{page}"
     );
 }
 

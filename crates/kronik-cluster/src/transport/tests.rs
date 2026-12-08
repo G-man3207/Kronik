@@ -152,6 +152,8 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
         .await
         .unwrap();
     assert_eq!(status, 401);
+    // `cluster join --dry-run` shakes hands and asks nothing (#1196).
+    handshake(&addr, joiner.clone()).await.unwrap();
     let (status, _) = call(&addr, joiner, "/raft", Bytes::new()).await.unwrap();
     assert_eq!(status, 401);
 
@@ -159,6 +161,11 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
     let other = sha256(&ca_der(&ca().0));
     assert!(
         call(&addr, pinned_config(other).unwrap(), "/join", Bytes::new())
+            .await
+            .is_err()
+    );
+    assert!(
+        handshake(&addr, pinned_config(other).unwrap())
             .await
             .is_err()
     );

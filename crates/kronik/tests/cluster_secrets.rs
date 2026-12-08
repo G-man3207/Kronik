@@ -65,7 +65,7 @@ impl Member {
     /// Runs `cluster init` or `cluster join`.
     fn enter(&self, command: &str, arguments: &[&str]) {
         let mut args = vec![command, "--advertise", &self.address];
-        args.extend(["--listen", &self.address]);
+        args.extend(["--listen", &self.address, "--reason", "a test member"]);
         args.extend(arguments);
         let out = common::Out::from(self.cluster(&args).output().unwrap());
         assert_eq!(out.code, 0, "cluster {command}: {out:?}");
