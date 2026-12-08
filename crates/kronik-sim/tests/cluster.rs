@@ -14,28 +14,37 @@
 //! trim after it, and a member that was away too long installs the leader's
 //! base (a snapshot's LSN): the logs are then identical from where the
 //! shortest starts.
+//!
+//! A follower fetches before it writes an append (ADR 0170): the fetch is
+//! mostly ready at once, else it fails or takes a while and then may fail,
+//! and a failed fetch drops the append for the leader to send again.
+//!
+//! `KRONIK_SIM_SEEDS=A..B` runs a range of seeds and `KRONIK_SIM_SEED=N`
+//! one; `scripts/cluster-sim.sh` splits a range across processes. A replica
+//! that answers an append before its fsync, a planted bug, must fail some
+//! seed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use kronik_cluster::group::{Group, GroupConfig, Outbox};
+use kronik_cluster::group::{BeforeWrite, Group, GroupConfig, Outbox};
 use kronik_cluster::raft::{self, Envelope, Membership, NodeId as Member, Persistent, Role};
 use kronik_cluster::wire::{self, GroupId};
 use kronik_core::env::{Clock, Env};
 use kronik_core::ids::Lsn;
-use kronik_log::{LogConfig, LogReader};
+use kronik_log::{LogConfig, LogReader, Mutation};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_sim::bao::SimNet;
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
-use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
+use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, sim_seeds};
 
 const SEEDS: u64 = 16;
 const MEMBERS: Member = 3;
@@ -45,6 +54,11 @@ const CLIENT: Pid = 1;
 const LOSS: f64 = 0.02;
 const DUPLICATE: f64 = 0.01;
 const FSYNC_ERROR: f64 = 0.0005;
+// The chances that a fetch fails at once, that it is slow, and that a slow
+// fetch then fails.
+const FETCH_ERROR: f64 = 0.05;
+const SLOW_FETCH: f64 = 0.1;
+const SLOW_FETCH_ERROR: f64 = 0.3;
 
 /// One member: its disk and wall clock survive its processes.
 struct Seat {
@@ -57,6 +71,8 @@ struct Seat {
 
 struct World {
     seed: u64,
+    /// The planted bug the replicas' logs run with, if any.
+    mutation: Option<Mutation>,
     handle: Handle,
     rng: SimRng,
     seats: Mutex<BTreeMap<Member, Seat>>,
@@ -72,6 +88,8 @@ struct World {
     client_idle: AtomicBool,
     done: AtomicBool,
     events: Mutex<Vec<String>>,
+    /// Fetches that failed, so that their appends were dropped.
+    failed_fetches: AtomicU64,
 }
 
 struct Port {
@@ -212,6 +230,7 @@ impl World {
                 }
                 let mut log = LogConfig::new(PathBuf::from("/member/log"), "main");
                 log.group_commit_window = Duration::ZERO;
+                log.mutation = world.mutation;
                 log.segment_max_bytes = if world.retains() { 1024 } else { 64 * 1024 };
                 let mut rc = raft::Config::new(m, world.rng.u64());
                 rc.election_ticks = 10;
@@ -224,7 +243,7 @@ impl World {
                         raft: rc,
                         committed: 0,
                         deliver_from: None,
-                        before_write: None,
+                        before_write: Some(world.fetch()),
                         cache_bytes: kronik_cluster::group::CACHE_BYTES,
                     },
                     Arc::new(Port {
@@ -303,6 +322,34 @@ impl World {
 
     fn retains(&self) -> bool {
         self.seed % 2 == 1
+    }
+
+    /// A follower's fetch before it writes an append with entries.
+    fn fetch(self: &Arc<Self>) -> BeforeWrite {
+        let w = self.clone();
+        Arc::new(move |_from, _entries| {
+            let fail = |w: &World| {
+                w.failed_fetches.fetch_add(1, Ordering::Relaxed);
+                Err("the fetch failed".to_owned())
+            };
+            if w.rng.chance(FETCH_ERROR) {
+                let r = fail(&w);
+                return Box::pin(async move { r });
+            }
+            if !w.rng.chance(SLOW_FETCH) {
+                return Box::pin(async { Ok(()) });
+            }
+            let sleep = w.handle.sleep(
+                w.rng
+                    .duration(Duration::from_millis(1), Duration::from_millis(400)),
+            );
+            let fails = w.rng.chance(SLOW_FETCH_ERROR);
+            let w = w.clone();
+            Box::pin(async move {
+                sleep.await;
+                if fails { fail(&w) } else { Ok(()) }
+            })
+        })
     }
 
     fn leader(&self) -> Option<(Member, Group)> {
@@ -493,11 +540,13 @@ async fn chaos(w: Arc<World>) {
     w.done.store(true, Ordering::Relaxed);
 }
 
-fn run_seed(seed: u64) -> usize {
+/// Runs one seed; returns its installs and failed fetches.
+fn run_seed(seed: u64, mutation: Option<Mutation>) -> (usize, u64) {
     let exec = Executor::new(seed);
     let handle = exec.handle();
     let world = Arc::new(World {
         seed,
+        mutation,
         handle: handle.clone(),
         rng: SimRng::new(seed, b"cluster"),
         seats: Mutex::new(
@@ -524,6 +573,7 @@ fn run_seed(seed: u64) -> usize {
         client_idle: AtomicBool::new(false),
         done: AtomicBool::new(false),
         events: Mutex::new(Vec::new()),
+        failed_fetches: AtomicU64::new(0),
     });
     for m in 1..=MEMBERS {
         world.start(m, true);
@@ -626,22 +676,45 @@ fn run_seed(seed: u64) -> usize {
     }
     let crashes = story().matches("dies").count();
     let installs = story().matches("installed the base").count();
+    let failed = world.failed_fetches.load(Ordering::Relaxed);
     println!(
-        "seed {seed}: {} acknowledged, {} entries, {} terms, {crashes} deaths, {installs} installs",
+        "seed {seed}: {} acknowledged, {} entries, {} terms, {crashes} deaths, {installs} installs, \
+         {failed} failed fetches",
         acked.len(),
         first.len(),
         world.leaders.lock().unwrap().len(),
     );
-    installs
+    (installs, failed)
 }
 
 #[test]
 fn replicas_agree_and_keep_what_they_acknowledged_under_faults() {
-    let seeds: Vec<u64> = match std::env::var("KRONIK_SIM_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..SEEDS).collect(),
-    };
-    let some = seeds.len() > 1;
-    let installs: usize = seeds.into_iter().map(run_seed).sum();
+    let seeds = sim_seeds(SEEDS);
+    let some = seeds.end - seeds.start > 1;
+    let (installs, failed) = seeds
+        .map(|seed| run_seed(seed, None))
+        .fold((0, 0), |(i, f), (si, sf)| (i + si, f + sf));
     assert!(installs > 0 || !some, "no member installed a snapshot");
+    assert!(failed > 0 || !some, "no fetch failed");
+}
+
+/// The planted bug: every replica answers an append before its fsync, so a
+/// power loss can take an entry that a majority acknowledged. The check of
+/// acknowledged entries must report it for some seed.
+#[test]
+fn planted_a_replica_that_answers_before_its_fsync_loses_an_acknowledged_entry() {
+    let caught = (0..SEEDS).find(|seed| {
+        let run = std::panic::catch_unwind(|| run_seed(*seed, Some(Mutation::AckBeforeFsync)));
+        let why = match run {
+            Ok(_) => return false,
+            Err(e) => e.downcast_ref::<String>().cloned().unwrap_or_default(),
+        };
+        let why = why.lines().next().unwrap_or_default();
+        println!("seed {seed} with the planted bug: {why}");
+        why.contains("acknowledged")
+    });
+    assert!(
+        caught.is_some(),
+        "no seed of 0..{SEEDS} caught the planted bug"
+    );
 }

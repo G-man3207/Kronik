@@ -410,6 +410,8 @@ step_dst() {
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario allocator --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario secret-outage --twice
     cargo test --locked --release -p kronik-sim --test dst -- --mutants --seeds 0..100
+    # The cluster simulations (#1195), which the harness above does not run.
+    scripts/cluster-sim.sh 0..200
 }
 
 step_deny() {

@@ -15,6 +15,7 @@ file starts with a comment that gives its usage and requirements.
 | `check-book-links.py` | Internal links and anchors in the built book resolve |
 | `unsafe-allowlist.txt` | The files that may contain `unsafe` code, each with a reason (`ci.sh hygiene`) |
 | `dst.sh` | Deterministic simulation at the Definition of done's scale |
+| `cluster-sim.sh` | kronik-sim's cluster simulations over a range of seeds |
 | `tests/` | Unit tests for these scripts (`ci.sh action`) |
 
 ## Building

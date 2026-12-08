@@ -457,6 +457,77 @@ async fn fetch_from_a_silent_leader() {
     }
 }
 
+/// While `failing` is set, every follower's fetch for a marked append fails:
+/// odd tries when first polled, even tries after a yield, from the held
+/// fetch's task.
+fn failing_fetch(
+    failing: &Arc<std::sync::atomic::AtomicBool>,
+    tries: &Arc<StdMutex<BTreeMap<NodeId, u32>>>,
+    me: NodeId,
+) -> BeforeWrite {
+    let (failing, tries) = (failing.clone(), tries.clone());
+    Arc::new(move |_from, entries: Bytes| {
+        if !entries.windows(MARK.len()).any(|w| w == MARK.as_bytes())
+            || !failing.load(Ordering::SeqCst)
+        {
+            return Box::pin(async { Ok(()) });
+        }
+        let mut tries = tries.lock().unwrap();
+        let n = tries.entry(me).or_default();
+        *n += 1;
+        let held = *n % 2 == 0;
+        Box::pin(async move {
+            if held {
+                tokio::task::yield_now().await;
+            }
+            Err("the fetch failed".to_owned())
+        })
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_whose_fetch_fails_writes_nothing_until_a_resend_succeeds() {
+    within(failed_fetch()).await.expect("in time");
+}
+
+async fn failed_fetch() {
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tries = Arc::new(StdMutex::new(BTreeMap::new()));
+    let c = Cluster::start_with(3, |id| Some(failing_fetch(&failing, &tries, id))).await;
+    let leader = c.leader().await;
+    let followers: Vec<NodeId> = (1..=3).filter(|id| *id != leader).collect();
+    let g = c.group(leader);
+    let proposal = tokio::spawn(async move { g.propose(marked()).await });
+    // Both followers' fetches fail at once and from a held fetch: the
+    // leader sent the append again.
+    while !proposal.is_finished()
+        && followers
+            .iter()
+            .any(|id| tries.lock().unwrap().get(id).copied().unwrap_or(0) < 2)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let status = c.group(leader).status();
+    assert!(!proposal.is_finished(), "answered without a follower");
+    assert!(status.commit < status.last, "{status:?}");
+    for id in &followers {
+        let s = c.group(*id).status();
+        assert!(s.last < status.last, "follower {id}: {s:?}");
+        let records = c.records(*id).await;
+        assert!(
+            !records.iter().any(|(_, r)| *r == marked()),
+            "follower {id} wrote the append: {records:?}"
+        );
+    }
+    // The fetches succeed: a resend is written and commits.
+    failing.store(false, Ordering::SeqCst);
+    let lsn = proposal.await.unwrap().unwrap();
+    for id in 1..=3 {
+        committed_until(&c.group(id), lsn).await;
+        assert_eq!(c.records(id).await.last(), Some(&(lsn, marked())), "{id}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_away_past_retention_catches_up_from_a_snapshot() {
     within(past_retention()).await.expect("in time");

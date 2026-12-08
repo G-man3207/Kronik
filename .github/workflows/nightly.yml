@@ -7,7 +7,8 @@ name: nightly
 # (scripts/chaos-retention.py), the runbook drills
 # (scripts/runbook-drills.py), DST with 10,000 seeds over every scenario and
 # a second webhook run with webhook-relay-ts
-# (scripts/dst.sh), and a DST run of 1,000,000 steps. Also the release
+# (scripts/dst.sh), a DST run of 1,000,000 steps, and kronik-sim's cluster
+# simulations over 1,000 seeds each (scripts/cluster-sim.sh). Also the release
 # build (scripts/release.sh, static musl binaries for x86_64 and aarch64),
 # which no ordinary CI job compiles. And acceptance scripts that need no
 # credentials and nothing outside the runner but pinned, checked downloads:
@@ -485,6 +486,30 @@ jobs:
         with:
           name: dst-relay-ts
           path: ${{ runner.temp }}/kronik-dst.*
+          retention-days: 14
+
+  cluster-sim:
+    name: Cluster simulations, 1,000 seeds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Raft groups on simulated disks, the shards' nodes, and the
+      # connections of every shard (#1195); the harness of dst-seeds has no
+      # cluster workload.
+      - name: Cluster simulations
+        run: TMPDIR="$RUNNER_TEMP" scripts/cluster-sim.sh 0..1000 "$(nproc)"
+      - name: Keep the slices' output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-sim
+          path: ${{ runner.temp }}/kronik-cluster-sim.*
           retention-days: 14
 
   dst-long:

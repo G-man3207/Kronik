@@ -240,8 +240,16 @@ impl Replica {
             }
         }
         let len = envelopes.len() as u64;
+        // The planted bug returns before this fsync, which the next append
+        // then does (`kronik-sim`'s `tests/cluster.rs` must catch it).
+        let late = self.cfg.mutation == Some(crate::Mutation::AckBeforeFsync);
+        if late {
+            self.seg.file.sync_data().await?;
+        }
         self.seg.file.write_at(self.seg.offset, envelopes).await?;
-        self.seg.file.sync_data().await?;
+        if !late {
+            self.seg.file.sync_data().await?;
+        }
         self.seg.offset += len;
         self.next_lsn += parts.len() as u64;
         Ok(self.next_lsn - 1)
