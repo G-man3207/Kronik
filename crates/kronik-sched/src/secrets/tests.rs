@@ -3520,3 +3520,100 @@ async fn a_certificate_that_no_rebuild_replaces_expires_refresh_after_its_captur
     idle(&node, &clock).await;
     assert!(node.secret_values().is_ok());
 }
+
+async fn two_builtin_secrets() -> (tempfile::TempDir, Arc<Node>) {
+    let (data, node) = patient_node().await;
+    for (name, value) in [
+        ("alpha", b"alpha-secret-value".as_slice()),
+        ("beta", b"beta-secret-value".as_slice()),
+    ] {
+        node.secret_set(name, value.to_vec(), &audit(), false, revocable::lease())
+            .await
+            .unwrap();
+    }
+    node.refresh_secret_inventory(revocable::lease())
+        .await
+        .unwrap();
+    // A pass that began during that refresh retires the certificate when it
+    // ends. Wait until the cycle is quiet before the next mutation.
+    node.env
+        .timeout(Duration::from_secs(30), node.secret_cycle_settled())
+        .await
+        .expect("the inventory was not certified");
+    (data, node)
+}
+
+fn scrubs(node: &Node, name: &str, value: &[u8]) -> bool {
+    node.secret_values()
+        .unwrap()
+        .iter()
+        .any(|(got, bytes)| got == name && bytes.as_slice() == value)
+}
+
+/// Issue #1299: a deletion-floor refusal runs after `begin_mutation`. The
+/// certificate comes back without another write of that name and without a restart.
+#[tokio::test]
+async fn an_aborted_builtin_write_does_not_leave_the_inventory_uncertified() {
+    let (_data, node) = two_builtin_secrets().await;
+    let runtime = node.secret_runtime.clone().unwrap();
+    let physical = runtime.file.current_meta("alpha").unwrap().unwrap().version;
+    node.secret_delete("alpha", &audit(), false, revocable::lease())
+        .await
+        .unwrap();
+    let error = runtime
+        .file
+        .set_at(
+            "alpha",
+            physical,
+            b"again",
+            [7; 24],
+            20,
+            "operator",
+            "retry under the floor",
+        )
+        .unwrap_err();
+    assert!(matches!(error, kronik_privacy::PrivacyError::SecretDeleted));
+    let stuck = lock(&runtime.cache.state)
+        .names
+        .get("alpha")
+        .and_then(|slot| slot.file_mutation.as_ref())
+        .is_some_and(|pending| !pending.sql_committed && pending.current_unknown);
+    assert!(!stuck, "an aborted write left current_unknown set");
+    node.refresh_secret_inventory(revocable::lease())
+        .await
+        .unwrap();
+    assert!(scrubs(&node, "beta", b"beta-secret-value"));
+}
+
+/// Issue #1299: `secret delete` commits, then a failed directory sync returns
+/// before `finish_owned_file_change`. The next certification settles that.
+#[tokio::test]
+#[cfg(debug_assertions)]
+async fn a_committed_delete_whose_directory_sync_fails_is_reconciled() {
+    let (_data, node) = two_builtin_secrets().await;
+    let runtime = node.secret_runtime.clone().unwrap();
+    runtime.file.fail_next_directory_sync();
+    let error = node
+        .secret_delete("alpha", &audit(), false, revocable::lease())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::SecretUnavailable);
+    assert!(
+        runtime
+            .file
+            .stored_deletion_floor("alpha")
+            .unwrap()
+            .is_some(),
+        "the delete committed before the sync failed"
+    );
+    node.refresh_secret_inventory(revocable::lease())
+        .await
+        .unwrap();
+    assert!(scrubs(&node, "beta", b"beta-secret-value"));
+    let unknown = lock(&runtime.cache.state)
+        .names
+        .get("alpha")
+        .and_then(|slot| slot.file_mutation.as_ref())
+        .is_some_and(|pending| pending.current_unknown);
+    assert!(!unknown);
+}

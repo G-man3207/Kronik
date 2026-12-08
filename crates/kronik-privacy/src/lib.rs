@@ -614,8 +614,9 @@ pub trait SecretStoreData: std::any::Any + Send + Sync {
         physical_version: u64,
         ticket: u64,
     ) -> Result<(), PrivacyError>;
-    /// End only the running interval on error/drop; keep source/current DATA unknown.
-    /// This is not rollback evidence, pending settlement or readiness.
+    /// The SQL transaction did not commit. Drop that pending mutation: the
+    /// store is unchanged, and a `current_unknown` flag left set has no
+    /// later transition that clears it. This is not a committed settlement.
     fn sql_aborted(&self, name: &str, physical_version: u64, ticket: u64);
 }
 
@@ -686,6 +687,9 @@ pub struct SecretStore {
     // ... and the table of external scrub copies (ADR 0142).
     has_copy_table: bool,
     custody: SecretStoreCustody,
+    /// Debug builds only: the next directory sync fails once.
+    #[cfg(debug_assertions)]
+    sync_fail: std::sync::atomic::AtomicBool,
 }
 
 impl SecretStore {
@@ -784,6 +788,8 @@ impl SecretStore {
             has_floor_table: self.has_floor_table,
             has_copy_table: self.has_copy_table,
             custody: SecretStoreCustody::Owned(owned.clone()),
+            #[cfg(debug_assertions)]
+            sync_fail: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -880,9 +886,27 @@ impl SecretStore {
         Ok(high)
     }
 
+    /// The next [`Self::sync_parent_directory`] fails once. Debug builds
+    /// only, so a test can leave a committed write unfinished.
+    #[cfg(debug_assertions)]
+    pub fn fail_next_directory_sync(&self) {
+        self.sync_fail
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Performs the actual directory fsync; an in-memory SQLite database cannot pass.
     /// This does not replace SQLite's FULL transaction acknowledgement.
     pub fn sync_parent_directory(&self) -> Result<(), PrivacyError> {
+        #[cfg(debug_assertions)]
+        if self
+            .sync_fail
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(PrivacyError::CustodyIo {
+                path: "secrets.db".into(),
+                source: std::io::Error::other("directory sync failed"),
+            });
+        }
         let conn = self.conn();
         let path = conn
             .path()
@@ -993,6 +1017,8 @@ impl SecretStore {
             has_floor_table,
             has_copy_table,
             custody: SecretStoreCustody::ReadOnly,
+            #[cfg(debug_assertions)]
+            sync_fail: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1027,6 +1053,8 @@ impl SecretStore {
             has_floor_table: true,
             has_copy_table: true,
             custody,
+            #[cfg(debug_assertions)]
+            sync_fail: std::sync::atomic::AtomicBool::new(false),
         };
         {
             let conn = store.conn();
