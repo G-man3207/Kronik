@@ -399,7 +399,10 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
   (`kronik limits set <kind> --upload-size`). That body has no whole-body
   deadline: a chunk must arrive within an idle timeout of 30 s, and once a
   30 s grace has passed it must average `[gateway] upload_min_rate` (8 KiB/s).
-  At that rate a full upload holds the connection for hours. How many
+  At that rate a full upload holds the connection for hours. On a cluster
+  of more than one shard, the leader of shard 0 holds an upload for an
+  actor whose shard another member leads in memory before it forwards it:
+  up to the upload size, at most 63 MiB per request. How many
   connections may be open at once
   follows from the limit on open files (below). One client address may
   hold a quarter of them; a connection over that share gets

@@ -6,4 +6,6 @@ For an actor type whose code imports `kronik:actor/blobs` (M25, the SDKs' blob A
 
 To fix it, send less data, or raise the actor type's limits with `kronik limits set` (M2) if larger messages are expected.
 
+On a cluster of more than one shard, a request for an actor whose shard another member leads crosses the cluster port with its body read whole, and that port carries at most 63 MiB of body. A larger body gets this code even below the type's upload size, and the message says the request was for another member's shard. Send less data in one request.
+
 A follower forwarding a request to the leader's gateway refuses a response larger than 64 MiB with this code and does not keep reading it. The leader may already have answered. Send that request to the member that leads shard 0 to receive it.

@@ -1275,6 +1275,15 @@ actor's shard. The API socket and `admin_listen` answer only on the leader
 of shard 0. A request that fails with `NOT_LEADER` during an election is
 safe to retry with the same `Idempotency-Key`.
 
+A request's body gets its actor type's limits on every shard:
+`[gateway] max_body`, or for a type whose code imports `kronik:actor/blobs`
+its upload size, under `body_idle_timeout` and `upload_min_rate`. For a
+shard that the leader of shard 0 also leads, the body streams to that
+shard's node, as on one node. For a shard another member leads, the leader
+of shard 0 reads the body into memory and sends it over the cluster port,
+which carries at most 63 MiB: a larger body is `PAYLOAD_TOO_LARGE`, even
+below the type's upload size.
+
 A follower forwards plain HTTP only. A WebSocket upgrade, or a GET of an SSE
 route, is `NOT_LEADER`: connect those clients to the member that leads shard
 0. A forwarded response larger than 64 MiB is `PAYLOAD_TOO_LARGE`. If the

@@ -3,7 +3,8 @@
 //! on a node with a blob store. Uploads above the kind's threshold become
 //! blobs as they arrive; larger than `upload_bytes`, slow or interrupted
 //! ones are refused and leave no part file; a retry of an answered request
-//! is only hashed; a blob response streams with its length. The last test
+//! is only hashed; a blob response streams with its length; a request for
+//! another shard's actor gets the same body phase (#1327). The server test
 //! runs through the hyper server (the `server` feature).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
@@ -16,6 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::{audit, code};
 use kronik_core::env::{BodySource, BoxFuture, Env};
+use kronik_core::ids::ActorRef;
 use kronik_gateway::{
     Gateway, GatewayConfig, HttpRequest, HttpResponse, RequestBody, ResponseBody,
 };
@@ -546,4 +548,144 @@ async fn an_upload_below_the_minimum_rate_is_refused_after_the_grace() {
     );
     let r = send(&unpaced, request("info", &[]), drip()).await;
     assert!(text(&r).starts_with("blob "), "{}", text(&r));
+}
+
+/// A router that puts `media/far` on shard 1 (#1327). With `local`, this
+/// member runs shard 1 and `owner` is that shard's gateway; without it,
+/// `forward` carries the request to `owner` as to another member, with at
+/// most `limit` bytes of body.
+struct OtherShard {
+    owner: Arc<Gateway>,
+    local: bool,
+    limit: u64,
+}
+
+impl kronik_gateway::ShardRouter for OtherShard {
+    fn remote(&self, actor: &ActorRef) -> Option<u32> {
+        (actor.key == "far").then_some(1)
+    }
+
+    fn gateway(&self, _shard: u32) -> Option<Arc<Gateway>> {
+        self.local.then(|| self.owner.clone())
+    }
+
+    fn forward_limit(&self) -> u64 {
+        self.limit
+    }
+
+    fn forward(&self, _shard: u32, req: HttpRequest) -> BoxFuture<'static, HttpResponse> {
+        let owner = self.owner.clone();
+        Box::pin(async move { owner.handle(req).await })
+    }
+}
+
+fn far(op: &str, headers: &[(&str, &str)]) -> HttpRequest {
+    HttpRequest {
+        path: format!("/media/far/{op}"),
+        ..request(op, headers)
+    }
+}
+
+/// #1327: a request for an actor of another shard gets its kind's body
+/// phase (M25 §6.2), not `[gateway] max_body` and the 30 s whole-body
+/// timeout: from this member's node of that shard, or before it goes to
+/// another member. A body between `max_body` and the upload size becomes a
+/// blob, a larger one is 413 with the hint, one that stops arriving meets
+/// the idle timeout and one that drips meets the upload pace. Another member
+/// takes no more than the forward carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_for_another_shard_gets_the_kinds_body_phase() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = media_node(dir.path()).await;
+    set_limits(
+        &node,
+        pb::Limits {
+            upload_bytes: Some(4 * MIB as u64),
+            ..Default::default()
+        },
+    )
+    .await;
+    let cfg = GatewayConfig {
+        body_idle_timeout: Duration::from_millis(300),
+        ..GatewayConfig::default()
+    };
+    let owner = Arc::new(Gateway::new(node.clone(), cfg.clone()));
+    let ingress = |cfg: &GatewayConfig, local: bool| {
+        Gateway::new(node.clone(), cfg.clone()).with_shards(Arc::new(OtherShard {
+            owner: owner.clone(),
+            local,
+            limit: 3 * MIB as u64,
+        }))
+    };
+    for local in [true, false] {
+        let gw = ingress(&cfg, local);
+        let body = data(2 * MIB);
+        let r = send(&gw, far("info", &[]), chunks(body.clone(), 64 << 10)).await;
+        assert_eq!(
+            text(&r),
+            format!("blob b3:{} {}", blake3::hash(&body).to_hex(), body.len()),
+            "local: {local}"
+        );
+        let declared = (5 * MIB).to_string();
+        let r = send(
+            &gw,
+            far("info", &[("content-length", declared.as_str())]),
+            chunks(data(5 * MIB), 64 << 10),
+        )
+        .await;
+        assert_eq!((r.status, code(&r)), (413, "PAYLOAD_TOO_LARGE".into()));
+        assert!(text(&r).contains("--upload-size"), "{}", text(&r));
+        let stalled = RequestBody::Stream(Box::new(Chunks {
+            data: data(2 * MIB),
+            at: 0,
+            chunk: 64 << 10,
+            stall_after: Some(MIB + (256 << 10)),
+        }));
+        let started = std::time::Instant::now();
+        let r = send(&gw, far("info", &[]), stalled).await;
+        assert_eq!((r.status, code(&r)), (400, "BAD_REQUEST".into()));
+        assert!(text(&r).contains("stopped arriving"), "{}", text(&r));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    // To another member: the kind takes 4 MiB, the forward 3.
+    let gw = ingress(&cfg, false);
+    let over = (7 * MIB / 2).to_string();
+    let r = send(
+        &gw,
+        far("info", &[("content-length", over.as_str())]),
+        chunks(data(7 * MIB / 2), 64 << 10),
+    )
+    .await;
+    assert_eq!((r.status, code(&r)), (413, "PAYLOAD_TOO_LARGE".into()));
+    assert!(text(&r).contains("another member"), "{}", text(&r));
+    assert!(
+        text(&r).contains("Send at most 3145728 bytes"),
+        "{}",
+        text(&r)
+    );
+    let r = send(&gw, far("info", &[]), chunks(data(7 * MIB / 2), 64 << 10)).await;
+    assert_eq!((r.status, code(&r)), (413, "PAYLOAD_TOO_LARGE".into()));
+    assert!(text(&r).contains("another member"), "{}", text(&r));
+    // The upload pace applies before the request goes there.
+    let paced = GatewayConfig {
+        body_idle_timeout: Duration::from_secs(5),
+        upload_min_rate: 512 << 10,
+        upload_rate_window: Duration::from_millis(600),
+        upload_rate_grace: Duration::from_millis(600),
+        ..GatewayConfig::default()
+    };
+    let drip = RequestBody::Stream(Box::new(Drip {
+        data: data(2 * MIB),
+        at: 0,
+        chunk: 64 << 10,
+        pause: Duration::from_millis(200),
+    }));
+    let r = send(&ingress(&paced, false), far("info", &[]), drip).await;
+    assert_eq!(
+        (r.status, code(&r)),
+        (408, "UPLOAD_TOO_SLOW".into()),
+        "{}",
+        text(&r)
+    );
+    no_part_files(dir.path()).await;
 }

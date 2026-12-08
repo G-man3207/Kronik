@@ -895,9 +895,35 @@ impl kronik_gateway::ShardRouter for Silent {
         (actor.key == "far").then_some(1)
     }
 
+    fn gateway(&self, _shard: u32) -> Option<Arc<Gateway>> {
+        None
+    }
+
+    fn forward_limit(&self) -> u64 {
+        u64::MAX
+    }
+
     fn forward(&self, _shard: u32, _req: HttpRequest) -> BoxFuture<'static, HttpResponse> {
         Box::pin(std::future::pending())
     }
+}
+
+/// #1327: a kind whose code does not read blobs keeps `[gateway] max_body`
+/// for a request bound for another shard, refused before it is forwarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_body_for_another_shard_keeps_max_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path()).await;
+    let cfg = GatewayConfig {
+        max_body: 16,
+        ..GatewayConfig::default()
+    };
+    let gw = Gateway::new(node, cfg).with_shards(Arc::new(Silent));
+    let r = gw.handle(post("/counter/far/increment", Some("k1"), &[b'x'; 17]));
+    let r = tokio::time::timeout(Duration::from_secs(5), r)
+        .await
+        .expect("refused, not forwarded");
+    assert_eq!((r.status, code(&r)), (413, "PAYLOAD_TOO_LARGE".to_string()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
