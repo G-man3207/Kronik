@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use kronik_core::env::{Env, ProcessSpec, Stdio};
+use kronik_core::env::{Env, Process, ProcessSpec, Stdio};
 
 /// Which runtime runs an actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +195,16 @@ pub(crate) async fn run_quick(
         .cloned()
         .unwrap_or_default();
     let child = env.procs.spawn(spec).await?;
+    wait_quick(env, child.as_ref(), &what, timeout).await
+}
+
+/// Waits for the spawned command `what` to end; kills it after `timeout`.
+pub(crate) async fn wait_quick(
+    env: &Env,
+    child: &dyn Process,
+    what: &str,
+    timeout: Duration,
+) -> io::Result<Option<i32>> {
     match env.timeout(timeout, child.wait()).await {
         Ok(r) => r,
         Err(_) => {
