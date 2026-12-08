@@ -237,6 +237,8 @@ enum Exchanged {
     /// The inline response would pass what is left of the turn's effect
     /// bytes (ADR 0145).
     OverEffectBytes,
+    /// The inline body passed what is left of the turn's record (`limit`).
+    OverRecord(u64),
 }
 
 /// The call error of a call whose callee's answer belongs to an erased
@@ -1581,7 +1583,9 @@ impl TurnFx {
                 rec.fingerprint.clone(),
                 pb::EffectStatus::TooLarge,
             )?;
-            return Ok(FetchOutcome::TooLarge);
+            return Ok(FetchOutcome::TooLarge(Some(
+                self.spec.limits.effect_bytes_per_turn,
+            )));
         }
         rec.blobs = blob_body.iter().cloned().collect();
         // The record must not precede its blob (ADR 0117 §4): a body the
@@ -1694,7 +1698,7 @@ impl TurnFx {
                             Ok(Some(chunk)) => first.extend_from_slice(&chunk),
                             Ok(None) => {
                                 if first.len() as u64 > record_room {
-                                    return Err(NetError::TooLarge);
+                                    return Ok(Exchanged::OverRecord(record_room));
                                 }
                                 if first.len() as u64 > effect_bytes_room {
                                     return Ok(Exchanged::OverEffectBytes);
@@ -1799,22 +1803,27 @@ impl TurnFx {
                 FetchOutcome::Timeout
             }
             Ok(Err(NetError::TooLarge)) if blob_limit => {
+                let limit = self.spec.limits.effect_response_bytes;
                 rec.status = pb::EffectStatus::TooLarge as i32;
-                rec.error = format!(
-                    "the response exceeds {} bytes",
-                    self.spec.limits.effect_response_bytes
-                );
-                FetchOutcome::TooLarge
+                rec.error = format!("the response exceeds {limit} bytes");
+                FetchOutcome::TooLarge(Some(limit))
             }
             Ok(Err(NetError::TooLarge)) if effect_bytes_room < record_room => {
                 rec.status = pb::EffectStatus::TooLarge as i32;
                 rec.error = effect_room.exceeded(true);
-                FetchOutcome::TooLarge
+                FetchOutcome::TooLarge(Some(self.spec.limits.effect_bytes_per_turn))
             }
             Ok(Ok(Exchanged::OverEffectBytes)) => {
                 rec.status = pb::EffectStatus::TooLarge as i32;
                 rec.error = effect_room.exceeded(true);
-                FetchOutcome::TooLarge
+                FetchOutcome::TooLarge(Some(self.spec.limits.effect_bytes_per_turn))
+            }
+            Ok(Ok(Exchanged::OverRecord(limit))) => {
+                rec.status = pb::EffectStatus::TooLarge as i32;
+                rec.error = format!(
+                    "the response exceeds {limit} bytes, what is left of the turn's record"
+                );
+                FetchOutcome::TooLarge(Some(limit))
             }
             Ok(Err(NetError::TooLarge)) => {
                 rec.status = pb::EffectStatus::TooLarge as i32;
@@ -1826,7 +1835,7 @@ impl TurnFx {
                 } else {
                     format!("the response exceeds {max_response_bytes} bytes")
                 };
-                FetchOutcome::TooLarge
+                FetchOutcome::TooLarge(Some(max_response_bytes))
             }
             Ok(Err(NetError::Connect(mut error) | NetError::Io(mut error))) => {
                 match crate::scrub::text(&mut error, &matcher, kronik_log::MAX_RECORD as usize) {
@@ -1893,8 +1902,9 @@ impl TurnFx {
             {
                 rec.response = None;
                 rec.status = pb::EffectStatus::TooLarge as i32;
-                rec.error = "the response does not fit in what is left of the turn's record".into();
-                FetchOutcome::TooLarge
+                let left = self.room().remaining() as u64;
+                rec.error = record_fit_error(left);
+                FetchOutcome::TooLarge(Some(left))
             }
             // With its headers the response may still pass what is left of
             // the turn's effect bytes (ADR 0145): it is not recorded, and the
@@ -1903,7 +1913,7 @@ impl TurnFx {
                 rec.response = None;
                 rec.status = pb::EffectStatus::TooLarge as i32;
                 rec.error = effect_room.exceeded(true);
-                FetchOutcome::TooLarge
+                FetchOutcome::TooLarge(Some(self.spec.limits.effect_bytes_per_turn))
             }
             outcome => outcome,
         };
@@ -3209,6 +3219,27 @@ impl TurnFx {
     }
 }
 
+/// The byte limit a too-large fetch error names, so a re-run reports the
+/// same payload. Absent when the error is from before the number was written.
+fn too_large_limit(error: &str) -> Option<u64> {
+    for marker in ["exceeds ", "more than "] {
+        let Some(rest) = error.split(marker).nth(1) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// A fetch result that does not fit in the turn's remaining record budget.
+/// `left` is that remainder, named so a re-run reports the same limit.
+pub fn record_fit_error(left: u64) -> String {
+    format!("the response does not fit in what is left of the turn's record (exceeds {left} bytes)")
+}
+
 /// The guest-visible result of a recorded fetch.
 /// Decode a recorded outcome without turning corrupt/unopenable data into
 /// an empty success. Status 11 never reaches any guest HTTP error variant.
@@ -3248,7 +3279,7 @@ pub fn outcome_of_fetch(rec: &pb::EffectRecord) -> Result<FetchOutcome, GateErro
             }
             pb::EffectStatus::HostRedactionFailure => FetchOutcome::HostRedactionFailure,
             pb::EffectStatus::Timeout => FetchOutcome::Timeout,
-            pb::EffectStatus::TooLarge => FetchOutcome::TooLarge,
+            pb::EffectStatus::TooLarge => FetchOutcome::TooLarge(too_large_limit(&rec.error)),
             pb::EffectStatus::OutcomeUnknown => FetchOutcome::OutcomeUnknown,
             pb::EffectStatus::Network => FetchOutcome::Network(rec.error.clone()),
             _ => FetchOutcome::Denied(rec.error.clone()),
@@ -4486,6 +4517,50 @@ mod secret_tests {
                     String::new()
                 )
                 .is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod too_large_limit_tests {
+    use super::{outcome_of_fetch, record_fit_error};
+    use kronik_proto::log::v1 as pb;
+    use kronik_runtime::FetchOutcome;
+
+    fn recorded(error: &str) -> pb::EffectRecord {
+        pb::EffectRecord {
+            status: pb::EffectStatus::TooLarge as i32,
+            error: error.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_recorded_too_large_keeps_the_limit_the_error_names() {
+        let bytes = crate::record_budget::EffectBytes::new(33_554_432);
+        let sent = bytes.exceeded(true);
+        let unsent = bytes.exceeded(false);
+        let fit = record_fit_error(4096);
+        let cases = [
+            ("the response exceeds 32 bytes", Some(32u64)),
+            (
+                "the response exceeds 100 bytes, what is left of the turn's record",
+                Some(100),
+            ),
+            (sent.as_str(), Some(33_554_432)),
+            (unsent.as_str(), Some(33_554_432)),
+            (fit.as_str(), Some(4096)),
+            (
+                "the response does not fit in what is left of the turn's record",
+                None,
+            ),
+        ];
+        for (error, limit) in cases {
+            assert_eq!(
+                outcome_of_fetch(&recorded(error)).unwrap(),
+                FetchOutcome::TooLarge(limit),
+                "{error}"
             );
         }
     }

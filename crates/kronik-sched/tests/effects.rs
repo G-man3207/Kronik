@@ -135,6 +135,7 @@ fn serve(req: http::Request, w: &mut TcpStream, st: &(Mutex<ServerState>, Condva
         p if p.starts_with("/echo") => {
             format!("{headers:?} {}", String::from_utf8_lossy(&body))
         }
+        "/fat" => "x".repeat(64),
         _ => format!("ok {count}"),
     };
     // An echo server answers with the request's x-api-key as a header too.
@@ -1106,6 +1107,42 @@ fn standard_fetch_secret_headers_never_reach_the_guest_or_the_log() {
     let mut leaks = Vec::new();
     scan(dir.path(), SECRET.as_bytes(), &mut leaks);
     assert!(leaks.is_empty(), "the secret value is in {leaks:?}");
+}
+
+/// A `wasi:http` response over `effect_response_bytes` names that limit
+/// (ADR 0070 §3). A re-run reads the same number from the recorded error.
+#[test]
+fn a_wasi_http_response_over_the_limit_names_that_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let p = start(dir.path());
+    let wasm = std::fs::read(COUNTER_WASI_HTTP).unwrap();
+    p.rt.block_on(p.node.deploy(&wasm, audit(), false, p.owner()))
+        .unwrap();
+    p.grant("http:127.0.0.1", None, None);
+    let limit = 32;
+    p.rt.block_on(p.node.set_limits(
+        pb::Limits {
+            kind: "counter".into(),
+            effect_response_bytes: Some(limit),
+            ..Default::default()
+        },
+        audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    let r = p.send(
+        "counter/a",
+        msg("wfetch", format!("GET {}\n\n", server.url("/fat"))),
+    );
+    assert_eq!(
+        reply(&r),
+        format!("error ErrorCode::HttpResponseBodySize(Some({limit}))")
+    );
+    let effect = &turn_records(&p.records()).pop().unwrap().effects[0];
+    assert_eq!(effect.error, format!("the response exceeds {limit} bytes"));
+    assert_eq!(effect.status, pb::EffectStatus::TooLarge as i32);
 }
 
 fn scan(dir: &Path, needle: &[u8], hits: &mut Vec<String>) {

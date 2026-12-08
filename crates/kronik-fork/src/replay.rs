@@ -2493,8 +2493,9 @@ impl ReplayGate {
         if !room.fits(kronik_sched::record_budget::effect_cost(rec)) {
             rec.response = None;
             rec.status = pb::EffectStatus::TooLarge as i32;
-            rec.error = "the response does not fit in what is left of the turn's record".into();
-            return Ok(FetchOutcome::TooLarge);
+            let left = room.remaining() as u64;
+            rec.error = kronik_sched::effects::record_fit_error(left);
+            return Ok(FetchOutcome::TooLarge(Some(left)));
         }
         // With its headers the answer may still pass what is left of the
         // turn's effect bytes, as in production (ADR 0145).
@@ -2502,7 +2503,8 @@ impl ReplayGate {
             rec.response = None;
             rec.status = pb::EffectStatus::TooLarge as i32;
             rec.error = effect_room.exceeded(true);
-            return Ok(FetchOutcome::TooLarge);
+            let limit = self.config().limits(&self.actor.kind).effect_bytes_per_turn;
+            return Ok(FetchOutcome::TooLarge(Some(limit)));
         }
         out
     }
@@ -2783,7 +2785,9 @@ impl ReplayGate {
         // turn's effect bytes is not sent, as in production (ADR 0145).
         if self.request_over_effect_bytes(encoded.as_ref()) {
             self.refuse_effect_bytes(ordinal, kind, cap, fp, pb::EffectStatus::TooLarge)?;
-            return Ok(FetchOutcome::TooLarge);
+            return Ok(FetchOutcome::TooLarge(Some(
+                self.config().limits(&self.actor.kind).effect_bytes_per_turn,
+            )));
         }
         let setup = &self.runner.setup;
         let sims = setup.simulators.target(&original_cap);
@@ -3209,7 +3213,9 @@ impl ReplayGate {
         // same; a new one that does not fit is not sent (ADR 0145).
         if !exact && self.request_over_effect_bytes(encoded.as_ref()) {
             self.refuse_effect_bytes(ordinal, "foreign.http", cap, fp, pb::EffectStatus::TooLarge)?;
-            return Ok(FetchOutcome::TooLarge);
+            return Ok(FetchOutcome::TooLarge(Some(
+                self.config().limits(&self.actor.kind).effect_bytes_per_turn,
+            )));
         }
         let headers = text_headers(&req.headers);
         let call = copy.http(kronik_core::env::HttpRequest {
