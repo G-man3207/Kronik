@@ -1,5 +1,6 @@
 //! Rejected OIDC ID tokens mint no browser session, and an accepted one's
-//! session ends at its `exp`, at most an hour after login.
+//! session ends at its `exp`, at most an hour after login. A session cookie
+//! opens the event WebSocket only from the configured Origin (#1366).
 //!
 //! `verify` turns off the JWT library's expiry and `nbf` checks and enforces
 //! issuer, audience, `azp`, `nbf`, skew, expiry, nonce, algorithm and a header
@@ -13,8 +14,11 @@ mod common;
 #[path = "../../kronik-api/tests/common/oidc_provider.rs"]
 mod oidc_provider;
 
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{Daemon, command};
@@ -123,8 +127,9 @@ fn count(stats: &Value, name: &str) -> u64 {
         .unwrap_or_else(|| panic!("{name} missing from {stats}"))
 }
 
-/// A daemon whose admitted OIDC configuration maps the fixture's reviewer.
-fn admitted() -> (oidc_provider::OwnedOidc, tempfile::TempDir, Daemon) {
+/// A daemon whose admitted OIDC configuration maps the fixture's reviewer
+/// to a token with `scopes`.
+fn admitted(scopes: &[&str]) -> (oidc_provider::OwnedOidc, tempfile::TempDir, Daemon) {
     let port = common::free_port();
     let provider = oidc_provider::OwnedOidc::start(format!("https://localhost:{port}"));
     let dir = tempfile::tempdir().unwrap();
@@ -132,7 +137,7 @@ fn admitted() -> (oidc_provider::OwnedOidc, tempfile::TempDir, Daemon) {
     daemon.api(
         "POST",
         "/v1/tokens",
-        json!({"name": "ui-reviewer", "scopes": ["read"], "reason": "map the fixture subject"}),
+        json!({"name": "ui-reviewer", "scopes": scopes, "reason": "map the fixture subject"}),
     );
     let admitted = daemon.api(
         "PUT",
@@ -150,7 +155,7 @@ fn admitted() -> (oidc_provider::OwnedOidc, tempfile::TempDir, Daemon) {
 
 #[test]
 fn rejected_id_tokens_complete_the_exchange_and_mint_no_session() {
-    let (mut provider, _dir, daemon) = admitted();
+    let (mut provider, _dir, daemon) = admitted(&["read"]);
     let origin = provider.origin.clone();
 
     // No login cookie and no pending state: the callback is not a live login.
@@ -257,7 +262,7 @@ fn inactive_login_returns_the_reviewer_to_the_ui() {
 
 #[test]
 fn browser_session_ends_at_the_id_token_expiry_and_within_an_hour() {
-    let (mut provider, _dir, _daemon) = admitted();
+    let (mut provider, _dir, _daemon) = admitted(&["read"]);
     let origin = provider.origin.clone();
     let wall_ms = || {
         u64::try_from(
@@ -301,4 +306,84 @@ fn browser_session_ends_at_the_id_token_expiry_and_within_an_hour() {
     assert_eq!(expired["status"], 401, "{expired}");
     assert_eq!(json_body(&expired)["error"]["code"], "UNAUTHENTICATED");
     assert!(!minted_session(&expired), "re-minted a session: {expired}");
+}
+
+/// A WebSocket handshake for `/v1/events/ws` over TLS to the admin listener
+/// that `provider`'s origin names, with the extra request `headers`.
+fn event_handshake(provider: &oidc_provider::OwnedOidc, headers: &str) -> common::Answer {
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(provider.ca()).unwrap())
+        .unwrap();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut connection = rustls::ClientConnection::new(Arc::new(tls), name).unwrap();
+    // The listener answers only the configured redirect_uri's authority.
+    let host = provider.origin.strip_prefix("https://").unwrap();
+    let port = host.rsplit(':').next().unwrap();
+    let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut stream = rustls::Stream::new(&mut connection, &mut socket);
+    write!(
+        stream,
+        "GET /v1/events/ws HTTP/1.1\r\nhost: {host}\r\n{headers}connection: Upgrade\r\n\
+         upgrade: websocket\r\nsec-websocket-version: 13\r\n\
+         sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+    .unwrap();
+    stream.flush().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status).unwrap();
+    // An accepted socket stays open: its status line is the whole answer.
+    if status.split_whitespace().nth(1) == Some("101") {
+        return common::Answer {
+            status: 101,
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+    }
+    common::read_answer(status.as_bytes().chain(reader))
+}
+
+#[test]
+fn a_cookie_event_websocket_needs_the_configured_origin() {
+    let (mut provider, _dir, daemon) = admitted(&["read", "admin"]);
+    let login = provider.login();
+    let cookie = format!("cookie: {}\r\n", login.cookie);
+    // A page on another port of the admin host, another host, or no Origin.
+    for origin in [
+        "origin: https://localhost:1\r\n",
+        "origin: https://evil\r\n",
+        "",
+    ] {
+        let refused = event_handshake(&provider, &format!("{cookie}{origin}"));
+        let text = String::from_utf8_lossy(&refused.body);
+        assert_eq!(refused.status, 403, "{origin}: {text}");
+        let body: Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(body["error"]["code"], "SCOPE_MISSING", "{origin}: {body}");
+    }
+    let allowed = format!("{cookie}origin: {}\r\n", provider.origin);
+    assert_eq!(event_handshake(&provider, &allowed).status, 101);
+
+    // A bearer still needs no Origin.
+    let bearer = daemon.api(
+        "POST",
+        "/v1/tokens",
+        json!({"name": "events", "scopes": ["admin"], "reason": "read the event feed"}),
+    )["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bearer = format!("authorization: Bearer {bearer}\r\n");
+    assert_eq!(event_handshake(&provider, &bearer).status, 101);
 }

@@ -433,6 +433,7 @@ Cookies are host-only, Secure, HttpOnly and SameSite=Lax. Login state is
 single-use and browser-bound. Sessions expire by the verified ID token or one
 hour and disappear on restart/logout. Cookie-authenticated writes require
 exact Origin and `X-Kronik-CSRF` from `GET /v1/auth/session`; the UI sends both.
+A cookie-authenticated `/v1/events/ws` handshake requires the exact Origin too.
 Do not copy raw tokens or authorization codes into logs; proxies must not log
 the callback query. A refused login or callback redirects the browser to
 `/ui/?sign_in=refused`. The page says that sign-in failed and links to sign-in

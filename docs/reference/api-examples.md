@@ -222,7 +222,9 @@ should treat the stream as disconnected, not caught up.
 Use a real WebSocket client after a successful authenticated upgrade. This
 request head uses the RFC example client nonce, not a bearer credential.
 The stream carries explicit cursor/gap information and per-source ordering,
-not a global total order.
+not a global total order. On the admin listener, a handshake authenticated by
+the session cookie needs the exact configured `Origin`; another or a missing
+one is `SCOPE_MISSING`, not `101`. A bearer needs none.
 
 ```http
 GET /v1/events/ws HTTP/1.1
@@ -386,7 +388,8 @@ embedded UI is an ordinary API client
 answers `/metrics` and `/healthz`. The browser flows are driven
 by a browser, not scripted: the examples document the request heads the daemon
 must receive, not an invitation to automate a login. Cookie mutations require
-the session's exact CSRF token and the configured Origin; a bearer supplied
+the session's exact CSRF token and the configured Origin, and a cookie
+`/v1/events/ws` handshake requires the configured Origin; a bearer supplied
 explicitly wins, and cookie credentials never gain the Unix socket's local
 identity. Never put a real bearer, session cookie, CSRF token or provider
 credential in argv, history or committed documentation.

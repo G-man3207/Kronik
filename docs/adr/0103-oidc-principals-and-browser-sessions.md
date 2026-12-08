@@ -102,11 +102,16 @@ session matching that whole shape is denied, never retried as an ordinary
 token. A bearer placed in a session cookie does not acquire session authority.
 
 Cookie-authenticated writes require both an exact configured Origin and the
-session-specific `X-Kronik-CSRF` token. Explicit bearer callers keep existing
-CLI behavior and do not inherit browser CSRF checks. Credentials and live
-scopes are checked again after body I/O. Queued operations use the common
-ordinary operation/job authority lease: logout/session expiry and token revoke
-fence final admission; they do not retroactively undo admitted effects.
+session-specific `X-Kronik-CSRF` token. A cookie-authenticated WebSocket
+handshake (`/v1/events/ws`) is a GET, but no CORS check hides its frames from
+another origin's page, so it requires the exact configured Origin as well; a
+browser cannot send the CSRF header on it. Other cookie reads stay exempt:
+CORS hides their answers, and a same-origin `EventSource` sends no Origin.
+Explicit bearer callers keep existing CLI behavior and do not inherit browser
+CSRF checks. Credentials and live scopes are checked again after body I/O.
+Queued operations use the common ordinary operation/job authority lease:
+logout/session expiry and token revoke fence final admission; they do not
+retroactively undo admitted effects.
 
 Native startup binds the ordinary TokenStore to the Node's exact physical
 publication domain and original Log-issued execution capability before creating
