@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An older answer no longer replaces a newer one in the admin UI (#1364).**
+  The actor list and the dead-letter list showed whichever answer arrived
+  last, so a slow filter could leave the table on another kind than the
+  field named, and a Next in flight during a resend could replace the
+  reload with a page from before the resend, which then offered Resend
+  again. Only the latest load fills either list now, as actor history
+  already did. An authentication failure (a 401, `SCOPE_MISSING`, or an
+  unreadable 401 or 403) to a request sent with a previous bearer, such as a
+  real approve, promote or resend, which runs to completion, cleared the
+  bearer connected since. It now clears only the sign-in its request was
+  sent with.
 - **The page after a full list no longer says the list is empty (#1362).**
   `GET /v1/actors` and `GET /v1/actors/{kind}/{key}/history` set `next`
   whenever a page was full, so a list whose length was a multiple of the

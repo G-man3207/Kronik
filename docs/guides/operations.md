@@ -464,6 +464,9 @@ be retried without a reload. HTTP 401, an unreadable 401 or 403, and
 `SCOPE_MISSING` clear the session, the bearer and the displayed data.
 `APPROVAL_REQUIRED`, `POLICY_DENIED` and any other non-authentication 403 leave
 them in place, show the code, hint and docs line, and move focus to that error.
+Such a failure clears only the sign-in its request was sent with: a 401 to a
+request started before a new bearer was connected is shown as that request's
+failure and leaves the new bearer signed in.
 Logout also clears the session. No credential is stored in localStorage,
 sessionStorage or offline caches.
 Mutations retain reason/dry-run, proposal hashes, catch-up and required approvals.
@@ -482,7 +485,10 @@ form is gone when it settles, the loaded page says the action completed,
 failed, or was not sent, and a failure moves focus to the error. A dry run
 is still cancelled with the view.
 
-Paging the actor list or the dead-letter list replaces that section. When
+Paging the actor list or the dead-letter list replaces that section. Only
+the latest filter, page or reload fills it: an answer to an earlier one that
+arrives later is ignored, so the list matches the kind field, and a page
+requested before a resend does not undo the reload that shows it. When
 keyboard focus was inside it, focus moves to the section, as older turns
 already do. Choosing a row still moves focus to that row's detail, and
 opening a view still moves focus to the view heading.
