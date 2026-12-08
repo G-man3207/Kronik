@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cached model answer is not served to a turn that has seen personal
+  data (#1350).** The model simulator declines a turn that has seen a
+  subject or a secret, or ran SQL (ADR 0015), but it checked that only
+  before asking the model. When the proposal's cache already held the
+  answer to the request, filled by an earlier clean turn or by the same
+  turn before it read tagged state or used a secret, the turn got the
+  cached answer and the effect was graded `model`. The check now runs
+  before a cached answer too: such a turn fails closed with `replay: no
+  recording`, and the model is not called. The cache entry stays, so a
+  clean turn with the same request still gets it. A recorded-only replay,
+  such as `promote --dry-run`, declines the same way.
 - **A replay does not hand a body from before an erasure to the fork's
   guest (#1348).** Continuous and isolated replay copy a timer's or a
   message's body into their queue when the turn that sends it runs, or
