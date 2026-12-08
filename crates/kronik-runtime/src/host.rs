@@ -989,8 +989,11 @@ impl messaging::Host for TurnHost {
             Some(c) => self.complete_message_blobs(c)?,
             None => Vec::new(),
         };
-        // A compensation waits in the callee's mailbox if this turn fails.
-        self.charge_edge(&compensate_blobs)?;
+        // A timeout pins the request to the sender (ADR 0119). Charge it
+        // with the compensation before enqueue; one hash counts once.
+        let mut on_edge = msg_blobs.clone();
+        on_edge.extend_from_slice(&compensate_blobs);
+        self.charge_edge(&on_edge)?;
         let gate = self.gate("messaging.call")?;
         let ordinal = self.ordinal();
         let subject = self.subject.clone();

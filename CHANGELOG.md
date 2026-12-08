@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `call` charges its request blobs before it enqueues (#1311).**
+  The request was pinned to the sender without the quota check `send`
+  and `schedule` make. A timed-out call could park blobs the turn never
+  checked. The request and the compensation are charged together, each
+  hash once, and a set past `blob_bytes_per_actor` traps with
+  `BLOB_QUOTA_EXCEEDED` before the call is enqueued.
+
 - **A disabled or deleted historical secret version no longer revokes the current value (#1300).**
   A GCP or Azure catalogue page that also names an enabled version still
   yields that version, and reports the disabled, destroyed, or soft-deleted
