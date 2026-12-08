@@ -464,6 +464,9 @@ be retried without a reload. HTTP 401, an unreadable 401 or 403, and
 `SCOPE_MISSING` clear the session, the bearer and the displayed data.
 `APPROVAL_REQUIRED`, `POLICY_DENIED` and any other non-authentication 403 leave
 them in place, show the code, hint and docs line, and move focus to that error.
+Such a failure clears only the sign-in its request was sent with: a 401 to a
+request started before a new bearer was connected is shown as that request's
+failure and leaves the new bearer signed in.
 Logout also clears the session. No credential is stored in localStorage,
 sessionStorage or offline caches.
 Mutations retain reason/dry-run, proposal hashes, catch-up and required approvals.

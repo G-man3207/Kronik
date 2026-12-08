@@ -7,7 +7,9 @@
  * - an actor filter's answer after the next filter's does not replace the
  *   list the field names;
  * - a dead-letter Next that was in flight when a resend reloaded the list
- *   does not replace that reload, so "Resent as" stays as the server has it.
+ *   does not replace that reload, so "Resent as" stays as the server has it;
+ * - a 401 (with a JSON body or without one) to a real resend sent with the
+ *   previous bearer does not clear the bearer submitted since.
  * Run: node scripts/test-ui-stale-response.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -32,6 +34,8 @@ Response.prototype.json = function () {
 const LETTERS = 51;
 const pad = (n) => String(n).padStart(3, '0');
 const resent = new Map();
+// The Authorization header of each dead-letter list request, in order.
+const listAuth = [];
 
 // Held requests by "METHOD /path?query": the answer is read when the request
 // arrives, as the daemon would, and sent when the script releases it.
@@ -64,6 +68,7 @@ function answer(req, url, body) {
     return { status: 200, body: { actors: [{ kind, key: 'a1', schema_version: 1, turns: 1, last_turn_id: 'main:1', sql: false }], next: null } };
   }
   if (url.pathname === '/v1/dead-letters') {
+    listAuth.push(req.headers.authorization || null);
     return { status: 200, body: letters(url.searchParams.get('after')) };
   }
   const resend = url.pathname.match(/^\/v1\/dead-letters\/(dl\d+)\/resend$/);
@@ -137,6 +142,7 @@ async function main() {
     await until(`window.__settled.filter((url) => url.includes(${JSON.stringify(fragment)})).length`, (n) => n > before, `read ${fragment}`);
   }
   const filter = (kind) => evaluate(`document.getElementById('actor-kind').value = ${JSON.stringify(kind)}; document.getElementById('actor-filter').requestSubmit()`);
+  const signIn = (bearer) => evaluate(`document.getElementById('bearer-token').value = ${JSON.stringify(bearer)}; document.getElementById('token-form').requestSubmit()`);
   async function openLetter(id) {
     await evaluate(`[...document.querySelectorAll('[data-testid="deadletter-open"]')].find((b) => b.textContent === ${JSON.stringify(id)}).click()`);
     await until(`document.getElementById('resend-form') !== null && document.querySelector('#deadletter-detail h2').textContent`, (h) => h === `Dead letter ${id}`, `open ${id}`);
@@ -176,6 +182,33 @@ async function main() {
     assert.equal(v.rows[0][4], letters().dead_letters[0].resent_as, 'Resent as differs from GET /v1/dead-letters');
     assert.deepEqual(v.buttons, ['deadletters-next']);
     assert.equal(v.error, '');
+
+    // A real resend sent with one bearer is refused after the next bearer is in.
+    let bearer = 'first';
+    await signIn(bearer);
+    await shown('deadletter-list', (x) => loaded(x) && x.session.startsWith('Bearer token.'), 'signed in');
+    for (const [letter, refusal, shows] of [
+      ['dl001', { status: 401, body: { error: { code: 'UNAUTHENTICATED', message: 'Synthetic auth failure.' } } }, 'UNAUTHENTICATED'],
+      ['dl002', { status: 401, raw: 'not-json' }, 'invalid JSON response (HTTP 401)'],
+    ]) {
+      await openLetter(letter);
+      const post = hold(`POST /v1/dead-letters/${letter}/resend`, refusal);
+      await resendNow();
+      await post.arrived;
+      bearer = `${bearer}-next`;
+      const lists = listAuth.length;
+      await signIn(bearer);
+      await shown('deadletter-list', (x) => loaded(x) && listAuth.length > lists, `signed in as ${bearer}`);
+      await release(post, `/${letter}/resend`);
+      v = await evaluate(READ('deadletter-list'));
+      assert.ok(v.session.startsWith('Bearer token.'), `the older request's 401 cleared the sign-in: ${v.session}`);
+      assert.ok(v.rows && v.rows.length > 0, 'the older request\'s 401 cleared the view');
+      assert.ok(v.error.includes(shows), `the refused resend is not reported: ${v.error}`);
+      const lists2 = listAuth.length;
+      await evaluate(`document.getElementById('refresh-button').click()`);
+      await shown('deadletter-list', (x) => loaded(x) && listAuth.length > lists2, 'refresh');
+      assert.equal(listAuth[listAuth.length - 1], `Bearer ${bearer}`, 'the bearer in memory is not the one submitted last');
+    }
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }

@@ -232,6 +232,8 @@
   }
 
   async function request(path, { method = "GET", body, signal = controller?.signal } = {}) {
+    // An auth failure clears only the sign-in this request was sent with (#1364).
+    const version = authVersion;
     const headers = { Accept: "application/json" };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) {
@@ -251,8 +253,9 @@
     let data = null;
     if (response.status !== 204) {
       try { data = await response.json(); } catch {
+        if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
         // No code to read: a 401 or 403 here is an auth failure.
-        if (response.status === 401 || response.status === 403) clearAuth();
+        if ((response.status === 401 || response.status === 403) && version === authVersion) clearAuth();
         throw new Error(`The API returned an invalid JSON response (HTTP ${response.status}).`);
       }
     }
@@ -261,7 +264,7 @@
       const failure = data?.error;
       const lines = [failure?.code || `HTTP ${response.status}`, failure?.message || "The API rejected the request.", failure?.hint];
       if (failure?.docs) lines.push(`docs: ${failure.docs}`);
-      if (sessionFailure(response.status, failure?.code)) clearAuth();
+      if (sessionFailure(response.status, failure?.code) && version === authVersion) clearAuth();
       // The stable code too, for a view that acts on one answer (#1187).
       const error = new Error(lines.filter(Boolean).join("\n"));
       error.code = failure?.code;
