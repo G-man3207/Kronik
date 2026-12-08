@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A spooled `wasi:http` request body and its effect have one subject
+  (#1316).** A body past the blob threshold was spooled into a blob of the
+  turn's subject when it passed the threshold, while the `http.fetch`
+  effect took the subject the turn had when the body was finished. A
+  `set-subject` in between sealed the blob under one subject and recorded
+  the request under another, so erasing either subject left part of the
+  request behind. The effect now takes the blob's subject; a body that
+  stays inline still takes the subject the turn has when the effect runs.
 - **`state.keys` returns at most 100,000 keys of 16 MiB together
   (#1315).** It read every committed key matching its prefix onto the
   daemon's heap, with no cap and no yield, so an actor whose keys had

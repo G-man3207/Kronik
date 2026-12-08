@@ -26,7 +26,9 @@
 //!   what an earlier wait read, so what it returns depends only on the
 //!   guest's calls, and the host holds at most one frame of a body.
 //! - A request body that passes the threshold is spooled into a blob of the
-//!   turn's subject instead of host memory, and the effect sends the blob.
+//!   turn's subject at that point instead of host memory, and the effect
+//!   sends the blob under that same subject: a `set-subject` later in the
+//!   body retags neither.
 //!
 //! [`EffectGate::fetch`]: super::EffectGate::fetch
 
@@ -104,6 +106,9 @@ struct Pending {
     bytes: Vec<u8>,
     /// The blob writer the body went to once it passed the threshold.
     writer: Option<u64>,
+    /// The turn's subject when the body passed the threshold: its blob's,
+    /// and so its effect's.
+    subject: Option<String>,
     done: bool,
 }
 
@@ -325,6 +330,7 @@ impl TurnHost {
             body,
             bytes: Vec::new(),
             writer: None,
+            subject: None,
             done: false,
         });
         Ok(future)
@@ -458,12 +464,14 @@ impl TurnHost {
                     }
                     return Ok(None);
                 }
-                let writer = match self.open_spool().await? {
+                let subject = self.subject.clone();
+                let writer = match self.open_spool(subject.clone()).await? {
                     Ok(writer) => writer,
                     Err(refused) => return Ok(Some(refused)),
                 };
                 let p = &mut self.http.pending[i];
                 p.writer = Some(writer);
+                p.subject = subject;
                 let held = Bytes::from(std::mem::take(&mut p.bytes));
                 if let Some(refused) = self.spool(writer, held).await? {
                     return Ok(Some(refused));
@@ -480,9 +488,12 @@ impl TurnHost {
             .ok_or_else(|| format_err!("wasi:http: a blob body in a turn without a blob host"))
     }
 
-    /// A blob writer of the turn's subject for a request body that passed
-    /// the threshold: one of the turn's open writers.
-    async fn open_spool(&mut self) -> wasmtime::Result<Result<u64, Refused>> {
+    /// A blob writer of `subject` for a request body that passed the
+    /// threshold: one of the turn's open writers.
+    async fn open_spool(
+        &mut self,
+        subject: Option<String>,
+    ) -> wasmtime::Result<Result<u64, Refused>> {
         let host = self.blob_reader()?;
         if self.blob_state.open.len() >= MAX_OPEN_WRITERS {
             return Ok(Err((
@@ -493,7 +504,7 @@ impl TurnHost {
                 ),
             )));
         }
-        match host.create(self.subject.clone()).await {
+        match host.create(subject).await {
             Ok(writer) => {
                 self.blob_state.open.push(writer);
                 Ok(Ok(writer))
@@ -543,7 +554,8 @@ impl TurnHost {
     }
 
     /// The effect's request for a complete body: its headers, and its bytes
-    /// or the blob they were spooled into, finished.
+    /// or the blob they were spooled into, finished. A spooled body keeps
+    /// its blob's subject; an inline one takes the turn's subject now.
     async fn complete_request(
         &mut self,
         p: Pending,
@@ -558,8 +570,8 @@ impl TurnHost {
                 return Ok(Err((HttpErr::HttpRequestDenied, why)));
             }
         };
-        let body = match p.writer {
-            None => FetchBody::Inline(p.bytes),
+        let (body, subject) = match p.writer {
+            None => (FetchBody::Inline(p.bytes), self.subject.clone()),
             Some(writer) => {
                 let host = self.blob_reader()?;
                 self.blob_state.open.retain(|open| *open != writer);
@@ -574,7 +586,7 @@ impl TurnHost {
                                  {{{{secret:NAME}}}} headers"
                             ));
                         }
-                        FetchBody::Blob(blob)
+                        (FetchBody::Blob(blob), p.subject)
                     }
                     Err(BlobHostError::Erased) => return Ok(Err(erased())),
                     Err(BlobHostError::TooLarge) => return Ok(Err(too_large_for_a_blob())),
@@ -587,7 +599,7 @@ impl TurnHost {
             url: p.parts.uri.to_string(),
             headers,
             body,
-            subject: self.subject.clone(),
+            subject,
         }))
     }
 
@@ -1173,5 +1185,122 @@ mod tests {
         .unwrap()
         .unwrap();
         HostWriter::drop(&mut host, writer).await.unwrap();
+    }
+
+    /// Issue #1316: a `set-subject` after a request body passed the blob
+    /// threshold retags neither its blob nor its effect: both keep the
+    /// subject the body had at the threshold. A body that stays inline takes
+    /// the subject the turn has when its effect runs.
+    #[tokio::test]
+    async fn a_spooled_body_and_its_effect_keep_one_subject() {
+        use crate::host::bindings::kronik::actor::privacy::Host as _;
+        use crate::host::{HostInit, TurnHost};
+
+        /// Names each blob with the subject its writer was created with.
+        #[derive(Default)]
+        struct Created(Mutex<Vec<Option<String>>>);
+
+        impl BlobHost for Created {
+            fn read(
+                &self,
+                _: &pb::BlobRef,
+                _: u64,
+                _: u32,
+            ) -> BoxFuture<'static, Result<Vec<u8>, BlobHostError>> {
+                Box::pin(async { Err(BlobHostError::Host("not in this test".into())) })
+            }
+            fn create(
+                &self,
+                subject: Option<String>,
+            ) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+                let mut created = self.0.lock().unwrap();
+                created.push(subject);
+                let id = created.len() as u64;
+                Box::pin(async move { Ok(id) })
+            }
+            fn write(&self, _: u64, _: Vec<u8>) -> BoxFuture<'static, Result<(), BlobHostError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn finish(
+                &self,
+                writer: u64,
+            ) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+                let subject = self.0.lock().unwrap()[writer as usize - 1].clone();
+                Box::pin(async move {
+                    Ok(pb::BlobRef {
+                        hash: format!("b3s:{}", "ab".repeat(32)),
+                        size: 16,
+                        subject,
+                        key_version: 1,
+                    })
+                })
+            }
+            fn discard(&self, _: u64) {}
+        }
+
+        let user = |s: &str| Some(s.to_owned());
+        // (subject before, subject after the first write, bytes per write)
+        for (before, after, chunk) in [
+            (None, user("user:123"), 8),
+            (user("user:1"), user("user:2"), 8),
+            (user("user:1"), None, 8),
+            (None, user("user:123"), 2),
+        ] {
+            let blobs = Arc::new(Created::default());
+            let mut host = TurnHost::new(HostInit {
+                actor: kronik_core::ids::ActorRef {
+                    kind: "media".into(),
+                    key: "a".into(),
+                },
+                causal_key: kronik_core::causal::root("spool".into()),
+                now_ms: 0,
+                seed: [3; 32],
+                limits: crate::host::TurnLimits::default(),
+                subject: None,
+                state: None,
+                sql: None,
+                gate: None,
+                blobs: Some(blobs.clone()),
+                describe_only: false,
+            });
+            host.spool_request_bodies_above(4);
+            host.set_subject(before.clone()).await.unwrap();
+            let (parts, ()) = http::Request::post("http://big.example/echo")
+                .body(())
+                .unwrap()
+                .into_parts();
+            host.http.pending.push(Pending {
+                rep: 1,
+                parts,
+                body: Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+                bytes: Vec::new(),
+                writer: None,
+                subject: None,
+                done: true,
+            });
+            let data = Bytes::from(vec![7u8; chunk]);
+            assert!(host.take_data(0, data.clone()).await.unwrap().is_none());
+            host.set_subject(after.clone()).await.unwrap();
+            assert!(host.take_data(0, data).await.unwrap().is_none());
+            let p = host.http.pending.remove(0);
+            let req = host.complete_request(p, "POST").await.unwrap().unwrap();
+            let created = blobs.0.lock().unwrap().clone();
+            match &req.body {
+                FetchBody::Blob(blob) => {
+                    assert_eq!(created, std::slice::from_ref(&before));
+                    assert_eq!(blob.subject, before);
+                    assert_eq!(req.subject, before, "{before:?} then {after:?}");
+                }
+                FetchBody::Inline(bytes) => {
+                    assert_eq!(bytes.len(), 2 * chunk);
+                    assert!(created.is_empty());
+                    assert_eq!(req.subject, after, "{before:?} then {after:?}");
+                }
+                FetchBody::NotHeld { .. } => panic!("not held"),
+            }
+            assert_eq!(matches!(req.body, FetchBody::Blob(_)), chunk > 4);
+        }
     }
 }

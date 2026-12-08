@@ -616,7 +616,11 @@ component reads blobs:
 - `drive` spools a request body that passes the threshold
   (`TurnLimits::blob_threshold`, the kind's `KindLimits::blob_threshold`)
   into a writer of the turn's subject instead of growing `Pending.bytes`; a
-  body of exactly the threshold stays inline. The spooled bytes the store
+  body of exactly the threshold stays inline. The subject is the one the
+  turn has when the body passes the threshold, and it is also the effect's
+  `FetchRequest.subject`: a `set-subject` later in the body changes neither.
+  An inline body's effect has the subject the turn has when the effect
+  runs. The spooled bytes the store
   accepts are the turn's created bytes, against `TurnLimits::blob_bytes`
   (past it the request is not sent and the guest gets
   `HTTP-request-body-size` with the quota), and count against its blob

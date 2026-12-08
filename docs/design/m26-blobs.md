@@ -528,7 +528,7 @@ vanished during it.
 | Blob | Subject |
 | --- | --- |
 | an upload | the request's subject (`privacy.subject_from`) |
-| a `fetch` response, a spooled `fetch` request body | the guest's default subject at the call (`FetchRequest.subject`) |
+| a `fetch` response, a spooled `fetch` request body | the guest's default subject at the call (`FetchRequest.subject`); for `wasi:http`, at the wait that sends the request, or when a spooled request body passed the threshold |
 | `put`, a `writer` | the default subject at the call or construction |
 
 A blob has at most one subject, like every value.
