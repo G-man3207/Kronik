@@ -529,6 +529,9 @@ step_foreign() {
     # writes. With require, a host that cannot run them fails here instead of
     # leaving them absent from every run.
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib sys::tests
+    # A microVM's busy cgroup is killed before its jail is removed (#1338): the
+    # test makes a cgroup of its own, which needs root.
+    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib microvm::tests::a_busy_cgroup_is_killed_before_its_jail_is_removed
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --bin kronik data_directory_tests
     # A root client's refusal of a swapped API socket in a directory that
     # another user owns: it needs root and a second uid.

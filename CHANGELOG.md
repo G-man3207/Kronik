@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A microVM actor restarts after its VMM outlived the launcher (#1338).**
+  After an exit or a stop, the supervisor removed a microVM's jail at once,
+  and the removal refuses a cgroup that still has a process: the VMM runs in
+  a PID namespace of its own and can still be exiting when its launcher has
+  been reaped. The jail's directory stayed, and every later start of the
+  actor failed with `creating a new private microVM launcher directory`
+  until the daemon restarted. Cleanup now kills the VM's whole cgroup and
+  waits until it is empty before it removes the jail, as a fork's copy
+  already did, and the next start removes what is left first; while the old
+  cgroup keeps a process, the start fails and backs off, and no second VMM
+  starts.
 - **The rate limiter's memory is bounded (#1331).** The limiter kept a
   window for every (kind, grant, host) it had paced until the process
   exited, so a guest under a wildcard grant could grow it with each new
