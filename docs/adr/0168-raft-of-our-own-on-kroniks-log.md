@@ -187,3 +187,14 @@ first seed is 325, so the test
 `a_leader_changes_the_membership_once_ready_and_one_change_at_a_time`
 checks both guards directly: deleting either one fails it. Deleting the
 first also fails both simulations.
+
+`kronik cluster leave` (ADR 0171 point 8) is checked on real members by
+`scripts/cluster-leave.py`, which the nightly `cluster` job runs: the member
+that leads shard 0, and with it shards above 0, leaves under load on every
+shard, no acknowledged increment is lost or applied twice, and the members
+that stay replicate every shard. Its first runs found that the command did
+not return, for that member as for one that led only shards above 0: a
+member that shard 0 has taken out hears no leader of it, and its daemon
+waited for one until the command gave up. It now asks the other members,
+and `a_member_that_leaves_is_told_once_every_shard_took_it_out` leaves a
+member of four shards in the crate tests.

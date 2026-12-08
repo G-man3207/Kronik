@@ -30,7 +30,7 @@ name: nightly
 # - scripts/e2e-ui-oidc-sandbox.sh (M27: the admin UI in Chrome with the
 #   synthetic OIDC provider, in a transient systemd service, up to the
 #   cluster gate, which needs M16).
-# - scripts/cluster-docker.py (M16: the checks of the eight
+# - scripts/cluster-docker.py (M16: the checks of the nine
 #   scripts/cluster-*.py, each against a cluster of three members in
 #   containers on the runner).
 # Each also runs locally with the same command. Start this workflow by hand;
@@ -396,7 +396,7 @@ jobs:
       # digest in the script, on a bridge network of their own. As root: the
       # containers are privileged (systemd, iptables), and
       # cluster-slow-call.py serves on port 80 of the bridge.
-      - name: Partition, slow call, failover, lists, secrets, connections, retention and privacy
+      - name: Partition, slow call, failover, lists, secrets, connections, retention, privacy and leave
         run: >-
           sudo python3 scripts/cluster-docker.py
           --bin target/release/kronik --out "$RUNNER_TEMP/cluster"
