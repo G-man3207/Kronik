@@ -15,6 +15,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -1169,6 +1170,61 @@ fn supervise(
     }
 }
 
+/// Makes the directories of the application's working directory that are
+/// missing, one at a time from `root` and without following a symbolic link
+/// (#1318). A working directory under `/data` can be missing on the drive,
+/// where the mount hides the image's copy; the directories made there belong
+/// to the image user, who writes the drive. A link on the way fails the boot
+/// instead of making the rest at its target: the image user can plant one on
+/// `/data`. A working directory that already resolves to a directory is left
+/// as it is, and the application enters it as its own user.
+fn working_directory(root: &Path, cwd: &str, uid: u32, gid: u32) -> io::Result<()> {
+    let names: Vec<&str> = cwd
+        .split('/')
+        .filter(|name| !name.is_empty() && *name != ".")
+        .collect();
+    if names.contains(&"..") {
+        return Err(invalid("guest working directory must not contain .."));
+    }
+    if fs::metadata(root.join(names.join("/"))).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    let on_data = names.first() == Some(&"data");
+    let mut parent = OwnedFd::from(fs::File::open(root)?);
+    for name in names {
+        let name = cstring(name)?;
+        // SAFETY: live directory descriptor and C string.
+        let made = match check(
+            unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) },
+            "making guest working directory",
+        ) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error),
+        };
+        // SAFETY: live directory descriptor and C string; the result is owned.
+        let next = owned(
+            unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            },
+            "opening guest working directory without following links",
+        )?;
+        if made && on_data {
+            // SAFETY: the directory just made and a validated identity.
+            check(
+                unsafe { libc::fchown(next.as_raw_fd(), uid, gid) },
+                "setting guest working directory owner",
+            )?;
+        }
+        parent = next;
+    }
+    Ok(())
+}
+
 pub(super) fn run_guest(config: GuestConfig) -> io::Result<()> {
     if std::process::id() != 1 {
         return Err(io::Error::new(
@@ -1194,7 +1250,7 @@ pub(super) fn run_guest(config: GuestConfig) -> io::Result<()> {
         unsafe { libc::sethostname(config.hostname.as_ptr().cast(), config.hostname.len()) },
         "setting guest hostname",
     )?;
-    fs::create_dir_all(&config.cwd)?;
+    working_directory(Path::new("/"), &config.cwd, config.uid, config.gid)?;
     let exec = Exec::new(&config)?;
     let signals = signal_fd()?;
     let vsock = listener(VSOCK_PORT)?;
@@ -1312,6 +1368,56 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert_eq!(fs::metadata(&path).unwrap().len(), written);
         fs::remove_file(&path).unwrap();
+    }
+
+    /// The working directory's missing directories are made one at a time:
+    /// under `/data` they belong to the image user, a symbolic link on the
+    /// way fails instead of making the rest at its target, and a working
+    /// directory that exists is left as it is (#1318).
+    #[test]
+    fn the_working_directory_is_made_for_the_image_user_and_never_through_a_link() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let root =
+            std::env::temp_dir().join(format!("kronik-guest-init-cwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir(root.join("image")).unwrap();
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        // SAFETY: neither call takes an argument.
+        let me = unsafe { (libc::geteuid(), libc::getegid()) };
+        // Root can give the directories away; anyone else can test the walk.
+        let (uid, gid) = if me.0 == 0 { (4242, 4343) } else { me };
+        let owner = |path: &str| {
+            let m = fs::symlink_metadata(root.join(path)).unwrap();
+            (m.uid(), m.gid())
+        };
+
+        working_directory(&root, "/data/app/run", uid, gid).unwrap();
+        assert_eq!(owner("data/app"), (uid, gid));
+        assert_eq!(owner("data/app/run"), (uid, gid));
+        assert_eq!(owner("data"), me, "the mount point is not the walk's");
+
+        // An existing directory keeps its owner; outside /data, root makes them.
+        fs::create_dir(root.join("data/kept")).unwrap();
+        working_directory(&root, "/data/kept", uid, gid).unwrap();
+        assert_eq!(owner("data/kept"), me);
+        working_directory(&root, "/image/new", uid, gid).unwrap();
+        assert_eq!(owner("image/new"), me);
+
+        // A link planted on /data: nothing is made at its target.
+        symlink(root.join("elsewhere"), root.join("data/link")).unwrap();
+        assert!(working_directory(&root, "/data/link/run", uid, gid).is_err());
+        assert!(!root.join("elsewhere/run").exists());
+        // Unchanged: a working directory that resolves through a link exists.
+        fs::create_dir(root.join("elsewhere/there")).unwrap();
+        working_directory(&root, "/data/link/there", uid, gid).unwrap();
+
+        fs::write(root.join("data/file"), b"").unwrap();
+        assert!(working_directory(&root, "/data/file/run", uid, gid).is_err());
+        assert!(working_directory(&root, "/data/../image/up", uid, gid).is_err());
+        assert!(!root.join("image/up").exists());
+        working_directory(&root, "/", uid, gid).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// An application that `SIGKILL` has not ended, as one stuck in the

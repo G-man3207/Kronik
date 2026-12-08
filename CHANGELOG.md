@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A microVM's working directory on `/data` belongs to the image user
+  (#1318).** When the image's working directory was under `/data` and not
+  on the drive yet, guest PID1 made it as root with mode `0755`, so an
+  image user other than root could not write its own working directory.
+  PID1 also followed symbolic links while making it, so a link the actor
+  left on `/data` made the missing directories at the link's target, off
+  the persistent drive. PID1 now makes the missing directories one at a
+  time without following a link, owned by the image user under `/data`,
+  and fails the boot when a link is on the way. A working directory that
+  exists is left as it is, and only the `/data` mount point is reowned.
 - **A microVM's guest syncs only after the processes it killed are gone
   (#1317).** On a graceful stop, guest PID1 sent `SIGKILL` to the processes
   that outlived `SIGTERM`, looked once for any that had ended, and synced
