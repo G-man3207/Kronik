@@ -891,7 +891,10 @@ A live effect leaves only as a GET without secret headers to a host in
 `[fork] live_allowlist` whose grant's effective delivery class is
 `replay-safe`. The output lists the turn's effects, with the version of
 each secret they used in a `SECRETS` column when there is one (as in
-`kronik history`). A message into a fork has no dry run.
+`kronik history`). A message into a fork has no dry run. The reply shows
+secret values as `[secret:NAME]`, and while the node cannot load its secret
+values the message is refused with `SECRET_UNAVAILABLE` before its turn runs:
+send it again once they load.
 
 ```text
 $ kronik send counter/a increment --fork try --reason "try it"
@@ -2577,7 +2580,10 @@ To change the mode, remove and add the actor again. Errors:
 `SECRET_NOT_FOUND`, `SECRET_UNAVAILABLE`, `SCOPE_MISSING`, `UNAVAILABLE` when the image's new
 layers do not fit above `[log] disk_reserve`, and `FOREIGN_UNAVAILABLE`
 when another daemon holds `[foreign] run_dir` or the registry (or layout
-directory) did not answer within `[foreign] pull_timeout`. See
+directory) did not answer within `[foreign] pull_timeout`.
+`SECRET_UNAVAILABLE` also comes while the node cannot load its secret values,
+which the answer is scrubbed with: the add is then refused before the image
+is fetched and declares nothing, so run it again once they load. See
 [the M7 design](../design/m7-foreign.md) and
 [the M14 design](../design/m14-foreign-forks.md).
 

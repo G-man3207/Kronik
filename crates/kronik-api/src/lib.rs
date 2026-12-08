@@ -1410,6 +1410,34 @@ impl Api {
         ok(&value)
     }
 
+    /// The inventory that will scrub the answer of a change whose answer has
+    /// free text the withheld marker cannot replace (a fork turn's reply, a
+    /// foreign add's warnings), taken before the change. It waits like a
+    /// mutation's reason ([`Self::audit`]); without it the change is refused
+    /// with 503 and nothing is committed, so a retry is the first attempt
+    /// (#1360). Pass it to [`Self::ok_scrubbed_after`].
+    async fn inventory_before_change(&self) -> Result<SecretInventory> {
+        match self.node.secret_values() {
+            Ok(values) => Ok(values),
+            Err(error) => self.node.certified_secret_values().await.ok_or(error),
+        }
+    }
+
+    /// The answer of a committed change, scrubbed with the inventory now,
+    /// or with `before` ([`Self::inventory_before_change`]) when the
+    /// inventory is not certified now: the change has happened, so it does
+    /// not answer 503.
+    fn ok_scrubbed_after<T: ScrubbedOutput>(
+        &self,
+        mut value: T,
+        before: SecretInventory,
+    ) -> Result<ApiResponse> {
+        let values = self.node.secret_values().unwrap_or(before);
+        let patterns = kronik_sched::effects::secret_patterns(&values);
+        value.scrub_free(&patterns)?;
+        ok(&value)
+    }
+
     /// A send's or resend's answer. Its reply and outcome message are
     /// scrubbed as `GET /v1/turns/{id}` scrubs them, because a turn can
     /// echo a secret value that it read from its state (#1358).
