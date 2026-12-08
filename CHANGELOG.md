@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A later usable subordinate range is used when an earlier one overlaps
+  (#1342).** The `kronik` user's subordinate range was the first line of
+  `/etc/subuid` or `/etc/subgid` for it that was large enough; when that line
+  overlapped another allocation, a later line for the user that overlapped
+  nothing was never considered, so `kronik serve --init --rootless` refused
+  the file as an insufficient range and `kronik userns pin` found no safe
+  range. The range is now the first line for the user, of 65,536 ids at or
+  above 100000, that overlaps no other line. A file whose every such line
+  overlaps is still refused, and init still appends no range to it.
 - **The cluster membership commands take a reason and a dry run (#1196).**
   `kronik cluster init`, `join` and `leave` changed membership with no
   `--reason` and no `--dry-run`, which I12 asks of every mutation. They now

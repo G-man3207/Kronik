@@ -48,25 +48,31 @@ pub fn parse(text: &str) -> impl Iterator<Item = (&str, Range)> {
     })
 }
 
-/// The first qualifying authorized range above `FLOOR`, by name or numeric
-/// uid; overlap with another allocation makes it unusable.
+/// The first authorized range of `COUNT` ids at or above `FLOOR`, by name or
+/// numeric uid, that overlaps no other line: a line that overlaps another
+/// allocation is unusable, and a later line for the user may still qualify.
 pub fn find(text: &str, user: &str, uid: u32) -> Option<Range> {
-    let (index, (_, range)) = parse(text).enumerate().find(|(_, (owner, r))| {
-        (*owner == user || owner.parse::<u32>() == Ok(uid)) && r.start >= FLOOR && r.count >= COUNT
-    })?;
-    let selected = Range {
-        start: range.start,
-        count: COUNT,
-    };
-    let end = selected.end()?;
-    parse(text)
-        .enumerate()
-        .all(|(other, (_, r))| {
-            index == other
-                || r.end()
-                    .is_some_and(|last| end <= r.start || last <= selected.start)
-        })
-        .then_some(selected)
+    parse(text).enumerate().find_map(|(index, (owner, range))| {
+        if !((owner == user || owner.parse::<u32>() == Ok(uid))
+            && range.start >= FLOOR
+            && range.count >= COUNT)
+        {
+            return None;
+        }
+        let selected = Range {
+            start: range.start,
+            count: COUNT,
+        };
+        let end = selected.end()?;
+        parse(text)
+            .enumerate()
+            .all(|(other, (_, r))| {
+                index == other
+                    || r.end()
+                        .is_some_and(|last| end <= r.start || last <= selected.start)
+            })
+            .then_some(selected)
+    })
 }
 
 /// A free range of `COUNT` ids: above `FLOOR`, above every range in the
@@ -98,6 +104,25 @@ mod tests {
         );
         assert_eq!(
             find("kronik:200000:65536\nkronik:200000:65536\n", "kronik", 1001),
+            None
+        );
+        assert_eq!(
+            find(
+                "kronik:200000:65536\nother:200000:65536\nkronik:400000:65536\n",
+                "kronik",
+                1001
+            ),
+            Some(Range {
+                start: 400000,
+                count: COUNT
+            })
+        );
+        assert_eq!(
+            find(
+                "kronik:200000:65536\nother:200000:65536\nkronik:400000:65536\nother:450000:65536\n",
+                "kronik",
+                1001
+            ),
             None
         );
         assert_eq!(

@@ -2646,7 +2646,9 @@ kronik foreign remove echo --reason "retire the owned echo fixture" --dry-run
 Host setup for the nonroot daemon (M21, ADR 0060). As root, creates the Kronik
 user namespace, owned by the `kronik` user, with id 0 mapped to that user and
 ids 1-65535 to its range in `/etc/subuid` and `/etc/subgid`, and pins it at
-`/run/kronik-userns/user`. The namespace denies `setgroups(2)`, so that its
+`/run/kronik-userns/user`. Its range is the first line for the user, by name
+or uid, of at least 65,536 ids starting at or above 100000 that overlaps no
+other line of the file. The namespace denies `setgroups(2)`, so that its
 uid 0 cannot drop the supplementary groups the service runs with. A namespace
 already pinned there with the same owner and maps that denies `setgroups`, and
 a matching root-only creation record, is kept; any other namespace or file at
