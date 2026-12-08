@@ -782,19 +782,24 @@ impl Store {
         if db.applied_lsn()? >= lsn {
             return Ok(());
         }
-        let turn = self.open_sql(&format!("turn at lsn {lsn}"), t)?;
+        let (turn, omitted) = self.open_sql(&format!("turn at lsn {lsn}"), t)?;
         let applied = if let Some(rewrite) = self.sql_rewrite() {
-            db.apply_rewriting(&turn, lsn, &BTreeSet::new(), rewrite.as_ref())
+            db.apply_rewriting(&turn, lsn, &omitted, rewrite.as_ref())
         } else {
-            db.apply(&turn, lsn, &BTreeSet::new())
+            db.apply(&turn, lsn, &omitted)
         };
         applied.map_err(|e| StoreError::Corrupt(format!("SQL apply of {name} at lsn {lsn}: {e}")))
     }
 
-    /// A turn's SQL as it is applied: without the changesets of erased
-    /// subjects.
-    fn open_sql(&self, what: &str, t: &pb::TurnRecord) -> Result<sql::TurnSql, StoreError> {
+    /// A turn's SQL as it is applied, and the subjects whose changesets were
+    /// omitted because they are erased. Those bytes are not returned.
+    fn open_sql(
+        &self,
+        what: &str,
+        t: &pb::TurnRecord,
+    ) -> Result<(sql::TurnSql, BTreeSet<String>), StoreError> {
         let mut changesets = Vec::with_capacity(t.sql_changes.len());
+        let mut omitted = BTreeSet::new();
         let mut sealer = None;
         for c in &t.sql_changes {
             let s = match c.changeset.as_ref() {
@@ -816,7 +821,11 @@ impl Store {
                 Opened::Value(b) => changesets.push((s.subject.clone(), b.into_owned())),
                 // An erased subject's changes are gone; its Erasure record,
                 // later in the log, deletes whatever rows remain (§6.3).
-                Opened::Erased { .. } => {}
+                // The name is kept so a foreign key that needed the missing
+                // parent can be told from any other conflict (ADR 0160).
+                Opened::Erased { subject } => {
+                    omitted.insert(subject);
+                }
                 Opened::Unreadable { subject, why } => {
                     return Err(StoreError::Corrupt(format!(
                         "{what}: the SQL changeset of {subject} cannot be unsealed: {why}"
@@ -824,11 +833,14 @@ impl Store {
                 }
             }
         }
-        Ok(sql::TurnSql {
-            ddl: t.sql_schema.iter().map(|s| s.statement.clone()).collect(),
-            changesets,
-            vm_steps: 0,
-        })
+        Ok((
+            sql::TurnSql {
+                ddl: t.sql_schema.iter().map(|s| s.statement.clone()).collect(),
+                changesets,
+                vm_steps: 0,
+            },
+            omitted,
+        ))
     }
 
     /// Why the SQL of a turn's record, sealed and not appended yet, cannot
@@ -840,7 +852,7 @@ impl Store {
         let Some(name) = sql_name(t)? else {
             return Ok(None);
         };
-        let turn = self.open_sql("a turn", t)?;
+        let (turn, _) = self.open_sql("a turn", t)?;
         let db = self.sql.get(&name)?;
         lock(&db)
             .apply_error(&turn)

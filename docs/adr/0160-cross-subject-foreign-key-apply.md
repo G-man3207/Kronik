@@ -1,7 +1,7 @@
 # 0160. Apply a turn's SQL changesets together
 
 - **Status:** Accepted
-- **Date:** 2026-11-19
+- **Date:** 2026-11-19, amended 2026-12-08 (an omitted erased changeset)
 
 ## Context
 
@@ -46,3 +46,21 @@ A billing schema that tags the account and the line with different subjects
 commits and restarts. A changeset that still conflicts fails closed, as
 before. Revisit if a turn's subjects ever share a primary key: changegroup
 would merge those rows, and the split does not produce that today.
+
+## Amendment (2026-12-08): an omitted erased changeset
+
+A rebuild cannot open an erased subject's changeset, so it omits those
+bytes. A child of another subject that was inserted in the same history
+then fails the foreign-key check, and the later delete of that child never
+runs. The node does not start. Issue #1278.
+
+Apply still combines the changesets it can open. When that fails a foreign
+key, and this turn or an earlier one omitted an erased subject's changeset,
+the apply is tried again and a foreign-key violation is left in place only
+if every missing parent is a table with a `_subject` column. The omitted
+changeset is not applied. Any other conflict still aborts the savepoint.
+
+Those subjects are remembered in the actor database until their erasure is
+applied. If a foreign-key violation is still there then, the erasure is not
+applied and the apply is `STORAGE_CORRUPT`. A violation the later turns
+have already removed is not.

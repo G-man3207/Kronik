@@ -1338,6 +1338,8 @@ The message "state is at lsn N, but the log starts at M (compacted)" is a differ
 
 The message "state.db has applied lsn N, but the log ends at M" means the log lost records that were acknowledged. Releases up to v0.4.1 could cause it themselves: a turn could write a record over 128 MiB, which their start then cut off as if it were a torn write. Do not delete segments; restore from a shipped copy taken before the crash into a new data directory. The message "the open turn ... began ... in log segment ..., which is gone" means retention of a release before v0.5 deleted the log of a turn that was still open, so the turn cannot run again; restore a snapshot taken after the turn ended, or a copy of that segment.
 
+A rebuild omits an erased subject's SQL changeset, because its key is gone. A foreign key that fails only because that parent row is missing is applied without the erased row, and checked again when that subject's erasure is applied. If the violation is still there, the start stops with this code and does not apply the erasure. The erased subject's plaintext is not written into the rebuilt database.
+
 See also: [`segment`](concepts/glossary.md#segment), [`snapshot`](concepts/glossary.md#snapshot), [`TURN_TOO_LARGE`](#turn_too_large).
 
 ## SUBJECT_ERASED
