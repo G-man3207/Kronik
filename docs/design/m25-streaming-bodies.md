@@ -287,10 +287,14 @@ and new components.
   before its record is appended (§4.3). A writer that is dropped or still
   open when the turn ends is discarded.
 - Every function is denied in `describe` (it traps, like `state`).
-- Bytes moved by `get` and `write` count against the turn's blob budget,
-  `fuel × 64` bytes; exceeding it traps with `FUEL_EXHAUSTED`. A `get` is
-  charged for every 64 KiB frame it touches, whole, since the store reads and
-  checks whole frames (`kronik_runtime::read_charge`).
+- Bytes the store accepted for `get` and `write` count against the turn's
+  blob budget, `fuel × 64` bytes; exceeding it traps with `FUEL_EXHAUSTED`.
+  A guest-visible refusal (`erased`, `quota-exceeded`, including a
+  `wasi:http` body the store will not take) does not count, and a chunk the
+  remaining create quota or I/O budget cannot hold is refused before the
+  store is called. A `get` is charged for every 64 KiB frame it touches,
+  whole, since the store reads and checks whole frames
+  (`kronik_runtime::read_charge`).
 - A turn holds at most 64 writers open at once (`MAX_OPEN_WRITERS`); the
   constructor cannot return an error, so another traps. A writer creates its
   part file with its first full frame and writes every frame when it is
@@ -612,10 +616,11 @@ component reads blobs:
 - `drive` spools a request body that passes the threshold
   (`TurnLimits::blob_threshold`, the kind's `KindLimits::blob_threshold`)
   into a writer of the turn's subject instead of growing `Pending.bytes`; a
-  body of exactly the threshold stays inline. The spooled bytes are the
-  turn's created bytes, against `TurnLimits::blob_bytes` (past it the
-  request is not sent and the guest gets `HTTP-request-body-size` with the
-  quota), and count against its blob budget; the writer is one of the
+  body of exactly the threshold stays inline. The spooled bytes the store
+  accepts are the turn's created bytes, against `TurnLimits::blob_bytes`
+  (past it the request is not sent and the guest gets
+  `HTTP-request-body-size` with the quota), and count against its blob
+  budget; a refusal does not. The writer is one of the
   turn's open writers and is discarded when the request is not sent. The
   effect's request is then `FetchBody::Blob`, whose reference is not added
   to `T`: the guest never received it. The blob is scrubbed like any

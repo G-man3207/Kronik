@@ -684,7 +684,7 @@ host either records it or derives it from what it recorded (I1, I2):
 | Effect response (M2) | 10 MiB | `too-large` |
 | Everything one turn records: its input, effects and their results, state writes, messages, timers, SQL changes and output | 128 MiB, one log record; not a setting | A new effect that no longer fits does not happen and the turn fails with `TURN_TOO_LARGE`; a response larger than what is left is `too-large`; a turn whose writes, messages, SQL changes or output do not fit fails with `TURN_TOO_LARGE` |
 | Table elements | 1,000,000 | `table.grow` returns -1 |
-| Blob bytes a turn reads and writes (M25), reads counted in whole 64 KiB frames | 64 per unit of the fuel limit | The turn fails with `FUEL_EXHAUSTED` |
+| Blob bytes a turn reads and writes (M25), reads counted in whole 64 KiB frames; a refusal does not count | 64 per unit of the fuel limit | The turn fails with `FUEL_EXHAUSTED` |
 | Blob writers open at once in one turn (M25) | 64 | Constructing another traps |
 
 Fuel, memory (which also sets the host-buffer budget), message and state
@@ -764,9 +764,10 @@ fork matching and simulators.
   a blob store, bodies above the kind's blob threshold
   (`blob_threshold_bytes`, 1 MiB by default) are blobs. A request body that
   passes it is stored as a blob of the turn's subject while the guest writes
-  it and sent from the store; it counts against the bytes a turn may write
-  into blobs (`blob_bytes_per_actor`), past which the request is not sent
-  and the guest gets `HTTP-request-body-size`. A response above it, up to
+  it and sent from the store; bytes the store accepts count against the
+  bytes a turn may write into blobs (`blob_bytes_per_actor`), past which the
+  request is not sent and the guest gets `HTTP-request-body-size`. A
+  refusal does not count. A response above it, up to
   `effect_response_bytes`, is a blob that the guest reads through the
   body's stream: the host reads it one 64 KiB frame at a time, only when the
   guest waits after the stream ran out, so what a read returns never

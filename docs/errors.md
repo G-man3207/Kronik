@@ -310,7 +310,8 @@ resent). A blob several actors keep counts for each.
 
 `blobs.put`, `blobs.retain` and a writer's `write` answer `quota-exceeded`
 to the guest; nothing was held or written by that call, and the turn goes
-on. The SDKs turn the answer into an error with this code; a turn that does
+on. The call does not count against the bytes the turn may create or move.
+The SDKs turn the answer into an error with this code; a turn that does
 not handle it fails with it. A `send`, `schedule` or `call` that would pass
 the quota with its blobs fails the turn with this code, because those calls
 have no error to answer with; nothing of the turn is kept.
@@ -1348,7 +1349,7 @@ HTTP status 410, milestone M8. The subject's data was erased.
 
 Default hint: The subject was erased; its data cannot be read.
 
-The data belongs to a subject that was erased with `kronik privacy erase`. Erasure deletes the subject's key, so its sealed values are unreadable everywhere: in the log, state, snapshots and shipped copies. Diffs and history show such values as `[erased]`. The subject's blobs go the same way (M26): their files are deleted at once, `kronik blobs get` answers this code, and in a turn the blob functions answer `erased`, which the SDKs raise as this code.
+The data belongs to a subject that was erased with `kronik privacy erase`. Erasure deletes the subject's key, so its sealed values are unreadable everywhere: in the log, state, snapshots and shipped copies. Diffs and history show such values as `[erased]`. The subject's blobs go the same way (M26): their files are deleted at once, `kronik blobs get` answers this code, and in a turn the blob functions answer `erased`, which the SDKs raise as this code. That answer does not count against the bytes the turn may create or move.
 
 A turn fails with this code when its input, or a result it recorded, belongs to an erased subject. So does one that ran while the subject was erased and whose SQL depends on a row that went: what it wrote, sent and scheduled is dropped, and its effects and compensations stay.
 

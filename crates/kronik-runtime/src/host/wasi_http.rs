@@ -503,8 +503,9 @@ impl TurnHost {
         }
     }
 
-    /// Appends `chunk` to a request body's blob: bytes the turn created,
-    /// counted against its quota and its blob budget as a guest's `write`.
+    /// Appends `chunk` to a request body's blob. Bytes the store accepts
+    /// count against the turn's create quota and blob budget, as a guest's
+    /// `write`; a refusal leaves both as they were.
     async fn spool(&mut self, writer: u64, chunk: Bytes) -> wasmtime::Result<Option<Refused>> {
         let host = self.blob_reader()?;
         for piece in chunk.chunks(MAX_BLOB_CALL_BYTES) {
@@ -518,10 +519,13 @@ impl TurnHost {
                     ),
                 )));
             }
-            self.charge_blob_bytes(piece.len() as u64)?;
-            self.blob_state.created = created;
+            let moved = piece.len() as u64;
+            self.ensure_blob_io(moved)?;
             match host.write(writer, piece.to_vec()).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.blob_state.created = created;
+                    self.charge_blob_bytes(moved)?;
+                }
                 Err(BlobHostError::Erased) => return Ok(Some(erased())),
                 Err(BlobHostError::TooLarge) => return Ok(Some(too_large_for_a_blob())),
                 Err(error) => return Err(self.blob_failure(error)),
@@ -657,8 +661,12 @@ impl TurnHost {
                 (f.blob.clone(), f.next, len as u32)
             };
             let host = self.blob_reader()?;
-            self.charge_blob_bytes(read_charge(blob.size, offset, len))?;
+            let charge = read_charge(blob.size, offset, len);
+            self.ensure_blob_io(charge)?;
             let read = host.read(&blob, offset, len).await;
+            if read.is_ok() {
+                self.charge_blob_bytes(charge)?;
+            }
             let failure = {
                 let mut f = lock(&body);
                 match read {
@@ -991,5 +999,179 @@ mod tests {
         ] {
             assert!(header_value(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Issue #1314: a `wasi:http` body the store refuses does not reduce what
+    /// a later `writer.write` in that turn may store. A body past the create
+    /// quota is refused before the store is called.
+    #[tokio::test]
+    async fn a_refused_spool_does_not_spend_the_turn_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use bytes::Bytes;
+        use kronik_core::env::BoxFuture;
+        use kronik_proto::log::v1 as pb;
+        use wasmtime_wasi_http::Error as HttpErr;
+
+        use crate::host::bindings::kronik::actor::blobs::HostWriter;
+        use crate::host::blobs::{BLOB_BYTES_PER_FUEL, BLOB_FRAME_BYTES, BlobHost, BlobHostError};
+        use crate::host::{HostInit, TurnHost};
+
+        struct Answers {
+            writes: Mutex<Vec<Result<(), BlobHostError>>>,
+            reads: Mutex<Vec<Result<Vec<u8>, BlobHostError>>>,
+            write_calls: AtomicU64,
+            next: AtomicU64,
+        }
+
+        impl BlobHost for Answers {
+            fn read(
+                &self,
+                _: &pb::BlobRef,
+                _: u64,
+                _: u32,
+            ) -> BoxFuture<'static, Result<Vec<u8>, BlobHostError>> {
+                let answer = {
+                    let mut queued = self.reads.lock().unwrap();
+                    if queued.is_empty() {
+                        Ok(vec![1])
+                    } else {
+                        queued.remove(0)
+                    }
+                };
+                Box::pin(async move { answer })
+            }
+            fn create(&self, _: Option<String>) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move { Ok(id) })
+            }
+            fn write(&self, _: u64, _: Vec<u8>) -> BoxFuture<'static, Result<(), BlobHostError>> {
+                self.write_calls.fetch_add(1, Ordering::Relaxed);
+                let answer = {
+                    let mut queued = self.writes.lock().unwrap();
+                    if queued.is_empty() {
+                        Ok(())
+                    } else {
+                        queued.remove(0)
+                    }
+                };
+                Box::pin(async move { answer })
+            }
+            fn finish(&self, _: u64) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+                Box::pin(async { Err(BlobHostError::Host("unfinished".into())) })
+            }
+            fn discard(&self, _: u64) {}
+        }
+
+        fn turn(blob_bytes: u64, fuel: u64, blobs: Arc<Answers>) -> TurnHost {
+            TurnHost::new(HostInit {
+                actor: kronik_core::ids::ActorRef {
+                    kind: "media".into(),
+                    key: "a".into(),
+                },
+                causal_key: kronik_core::causal::root("spool".into()),
+                now_ms: 0,
+                seed: [3; 32],
+                limits: crate::host::TurnLimits {
+                    blob_bytes,
+                    fuel,
+                    ..crate::host::TurnLimits::default()
+                },
+                subject: None,
+                state: None,
+                sql: None,
+                gate: None,
+                blobs: Some(blobs),
+                describe_only: false,
+            })
+        }
+
+        fn answers(fail: Option<BlobHostError>) -> Arc<Answers> {
+            Arc::new(Answers {
+                writes: Mutex::new(fail.into_iter().map(Err).collect()),
+                reads: Mutex::new(Vec::new()),
+                write_calls: AtomicU64::new(0),
+                next: AtomicU64::new(1),
+            })
+        }
+
+        let chunk = vec![9u8; 64];
+        for fail in [BlobHostError::TooLarge, BlobHostError::Erased] {
+            let blobs = answers(Some(fail.clone()));
+            let mut host = turn(64, 1, blobs);
+            let refused = host
+                .spool(1, Bytes::from(chunk.clone()))
+                .await
+                .unwrap()
+                .expect("refused");
+            let expect = if fail == BlobHostError::Erased {
+                super::erased().1
+            } else {
+                super::too_large_for_a_blob().1
+            };
+            assert_eq!(refused.1, expect);
+            assert_eq!(host.blob_state.created, 0);
+            let writer = HostWriter::new(&mut host).await.unwrap();
+            let rep = writer.rep();
+            HostWriter::write(
+                &mut host,
+                wasmtime::component::Resource::new_borrow(rep),
+                chunk.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(host.blob_state.created, 64);
+            HostWriter::drop(&mut host, writer).await.unwrap();
+        }
+
+        let blobs = answers(None);
+        let mut host = turn(4, 10, blobs.clone());
+        let refused = host
+            .spool(1, Bytes::from(vec![1; 8]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(refused.0, HttpErr::HttpRequestBodySize(Some(4))));
+        assert_eq!(blobs.write_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(host.blob_state.created, 0);
+
+        // A refused response frame is a read. One frame is the whole budget.
+        let blobs = Arc::new(Answers {
+            writes: Mutex::new(Vec::new()),
+            reads: Mutex::new(vec![Err(BlobHostError::Erased)]),
+            write_calls: AtomicU64::new(0),
+            next: AtomicU64::new(1),
+        });
+        let fuel = BLOB_FRAME_BYTES / BLOB_BYTES_PER_FUEL;
+        let mut host = turn(1, fuel, blobs);
+        let frames = Arc::new(Mutex::new(super::BlobFrames {
+            blob: pb::BlobRef {
+                hash: format!("b3:{}", "cd".repeat(32)),
+                size: BLOB_FRAME_BYTES,
+                subject: None,
+                key_version: 0,
+            },
+            next: 0,
+            frame: None,
+            wanted: true,
+            failed: None,
+        }));
+        host.http.bodies.push(Arc::downgrade(&frames));
+        assert!(host.fill_bodies().await.unwrap());
+        assert!(frames.lock().unwrap().failed.is_some());
+        assert_eq!(host.blob_state.created, 0);
+        let writer = HostWriter::new(&mut host).await.unwrap();
+        let rep = writer.rep();
+        HostWriter::write(
+            &mut host,
+            wasmtime::component::Resource::new_borrow(rep),
+            vec![1],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        HostWriter::drop(&mut host, writer).await.unwrap();
     }
 }

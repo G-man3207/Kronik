@@ -10,7 +10,8 @@ resent). A blob several actors keep counts for each.
 
 `blobs.put`, `blobs.retain` and a writer's `write` answer `quota-exceeded`
 to the guest; nothing was held or written by that call, and the turn goes
-on. The SDKs turn the answer into an error with this code; a turn that does
+on. The call does not count against the bytes the turn may create or move.
+The SDKs turn the answer into an error with this code; a turn that does
 not handle it fails with it. A `send`, `schedule` or `call` that would pass
 the quota with its blobs fails the turn with this code, because those calls
 have no error to answer with; nothing of the turn is kept.

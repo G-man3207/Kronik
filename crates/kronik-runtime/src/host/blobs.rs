@@ -143,9 +143,10 @@ pub(crate) struct TurnBlobs {
     /// Ids of writers not yet finished or dropped, a `wasi:http` request
     /// body's spool writer included.
     pub(super) open: Vec<u64>,
-    /// Bytes `get` and `write` moved, against fuel × 64.
+    /// Bytes the store accepted for `get` and `write`, against fuel × 64.
+    /// A guest-visible refusal does not add to this.
     moved: u64,
-    /// Bytes the turn wrote into blobs, against `TurnLimits::blob_bytes`.
+    /// Bytes the store accepted into blobs, against `TurnLimits::blob_bytes`.
     pub(super) created: u64,
     /// Whether the actor held a blob when the turn started, by hash, as
     /// the blob host answered (looked up when first needed).
@@ -249,12 +250,27 @@ impl TurnHost {
         }
     }
 
-    /// Counts `bytes` against the turn's blob I/O budget; past it the turn
-    /// runs out of fuel.
+    /// The turn's blob I/O budget (ADR 0121 §4): fuel × 64.
+    fn blob_io_budget(&self) -> u64 {
+        self.limits.fuel.saturating_mul(BLOB_BYTES_PER_FUEL)
+    }
+
+    /// Refuses `bytes` of blob I/O before the store is called, without
+    /// counting them. [`charge_blob_bytes`] counts them once the store
+    /// accepts the call, so a guest-visible refusal leaves the counter as
+    /// it was and a chunk the budget cannot hold is not read or written.
+    pub(super) fn ensure_blob_io(&self, bytes: u64) -> wasmtime::Result<()> {
+        if self.blob_state.moved.saturating_add(bytes) > self.blob_io_budget() {
+            return Err(wasmtime::Error::from(Trap::OutOfFuel));
+        }
+        Ok(())
+    }
+
+    /// Counts `bytes` the store accepted against the turn's blob I/O budget;
+    /// past it the turn runs out of fuel.
     pub(super) fn charge_blob_bytes(&mut self, bytes: u64) -> wasmtime::Result<()> {
-        let budget = self.limits.fuel.saturating_mul(BLOB_BYTES_PER_FUEL);
         self.blob_state.moved = self.blob_state.moved.saturating_add(bytes);
-        if self.blob_state.moved > budget {
+        if self.blob_state.moved > self.blob_io_budget() {
             return Err(wasmtime::Error::from(Trap::OutOfFuel));
         }
         Ok(())
@@ -502,12 +518,16 @@ impl wit::Host for TurnHost {
         if len == 0 {
             return Ok(Ok(Vec::new()));
         }
-        self.charge_blob_bytes(read_charge(full.size, offset, len))?;
         if offset >= full.size {
             return Ok(Ok(Vec::new()));
         }
+        let charge = read_charge(full.size, offset, len);
+        self.ensure_blob_io(charge)?;
         match host.read(&full, offset, len).await {
-            Ok(bytes) => Ok(Ok(bytes)),
+            Ok(bytes) => {
+                self.charge_blob_bytes(charge)?;
+                Ok(Ok(bytes))
+            }
             Err(BlobHostError::Erased) => Ok(Err(wit::BlobError::Erased)),
             Err(error) => Err(self.blob_failure(error)),
         }
@@ -533,8 +553,8 @@ impl wit::Host for TurnHost {
                  (finish or drop one first)"
             );
         }
-        self.charge_blob_bytes(bytes.len() as u64)?;
-        self.blob_state.created = created;
+        let moved = bytes.len() as u64;
+        self.ensure_blob_io(moved)?;
         let id = match host.create(self.subject.clone()).await {
             Ok(id) => id,
             Err(error) => return Err(self.blob_failure(error)),
@@ -558,6 +578,8 @@ impl wit::Host for TurnHost {
             Err(BlobHostError::TooLarge) => return Ok(Err(wit::BlobError::QuotaExceeded)),
             Err(error) => return Err(self.blob_failure(error)),
         };
+        self.blob_state.created = created;
+        self.charge_blob_bytes(moved)?;
         // `put` holds what it stored (M26 §3). Over the quota, the blob is
         // neither held nor in `T`: the collector takes it.
         let wit_ref = to_wit(&blob);
@@ -638,10 +660,14 @@ impl wit::HostWriter for TurnHost {
         if created > self.limits.blob_bytes {
             return Ok(Err(wit::BlobError::QuotaExceeded));
         }
-        self.charge_blob_bytes(chunk.len() as u64)?;
-        self.blob_state.created = created;
+        let moved = chunk.len() as u64;
+        self.ensure_blob_io(moved)?;
         match host.write(id, chunk).await {
-            Ok(()) => Ok(Ok(())),
+            Ok(()) => {
+                self.blob_state.created = created;
+                self.charge_blob_bytes(moved)?;
+                Ok(Ok(()))
+            }
             Err(BlobHostError::Erased) => Ok(Err(wit::BlobError::Erased)),
             Err(BlobHostError::TooLarge) => Ok(Err(wit::BlobError::QuotaExceeded)),
             Err(error) => Err(self.blob_failure(error)),
@@ -838,7 +864,16 @@ mod tests {
 
     fn host_with(
         quota: u64,
-        blobs: Arc<QuotaBlobs>,
+        blobs: Arc<dyn BlobHost>,
+        gate: Option<Arc<dyn crate::host::EffectGate>>,
+    ) -> crate::host::TurnHost {
+        host_budget(quota, crate::engine::DEFAULT_FUEL, blobs, gate)
+    }
+
+    fn host_budget(
+        quota: u64,
+        fuel: u64,
+        blobs: Arc<dyn BlobHost>,
         gate: Option<Arc<dyn crate::host::EffectGate>>,
     ) -> crate::host::TurnHost {
         crate::host::TurnHost::new(crate::host::HostInit {
@@ -851,6 +886,7 @@ mod tests {
             seed: [2; 32],
             limits: crate::host::TurnLimits {
                 blob_bytes: quota,
+                fuel,
                 ..crate::host::TurnLimits::default()
             },
             subject: None,
@@ -1182,5 +1218,260 @@ mod tests {
         let compensate = finish_writer(&mut host, &[2; 3]).await;
         reached_the_gate(call_blobs(&mut host, &[request], Some(&[compensate])).await);
         assert_eq!(gate.calls(), 1);
+    }
+
+    /// A store whose next answers are scripted, then succeed.
+    struct Scripted {
+        writes: Mutex<Vec<Result<(), BlobHostError>>>,
+        reads: Mutex<Vec<Result<Vec<u8>, BlobHostError>>>,
+        finishes: Mutex<Vec<Result<(), BlobHostError>>>,
+        write_calls: AtomicU64,
+        create_calls: AtomicU64,
+        read_calls: AtomicU64,
+        parts: Mutex<BTreeMap<u64, Vec<u8>>>,
+        next: AtomicU64,
+    }
+
+    impl Scripted {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                writes: Mutex::new(Vec::new()),
+                reads: Mutex::new(Vec::new()),
+                finishes: Mutex::new(Vec::new()),
+                write_calls: AtomicU64::new(0),
+                create_calls: AtomicU64::new(0),
+                read_calls: AtomicU64::new(0),
+                parts: Mutex::new(BTreeMap::new()),
+                next: AtomicU64::new(1),
+            })
+        }
+
+        fn fail_write(&self, error: BlobHostError) {
+            self.writes.lock().unwrap().push(Err(error));
+        }
+
+        fn fail_finish(&self, error: BlobHostError) {
+            self.finishes.lock().unwrap().push(Err(error));
+        }
+    }
+
+    impl BlobHost for Scripted {
+        fn read(
+            &self,
+            _: &pb::BlobRef,
+            _: u64,
+            _: u32,
+        ) -> BoxFuture<'static, Result<Vec<u8>, BlobHostError>> {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            let answer = {
+                let mut queued = self.reads.lock().unwrap();
+                if queued.is_empty() {
+                    Ok(vec![0])
+                } else {
+                    queued.remove(0)
+                }
+            };
+            Box::pin(async move { answer })
+        }
+        fn create(&self, _: Option<String>) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+            self.create_calls.fetch_add(1, Ordering::Relaxed);
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            self.parts.lock().unwrap().insert(id, Vec::new());
+            Box::pin(async move { Ok(id) })
+        }
+        fn write(
+            &self,
+            writer: u64,
+            chunk: Vec<u8>,
+        ) -> BoxFuture<'static, Result<(), BlobHostError>> {
+            self.write_calls.fetch_add(1, Ordering::Relaxed);
+            let refused = {
+                let mut queued = self.writes.lock().unwrap();
+                if queued.is_empty() {
+                    None
+                } else {
+                    Some(queued.remove(0))
+                }
+            };
+            if refused.is_none() {
+                self.parts
+                    .lock()
+                    .unwrap()
+                    .entry(writer)
+                    .or_default()
+                    .extend_from_slice(&chunk);
+            }
+            let answer = refused.unwrap_or(Ok(()));
+            Box::pin(async move { answer })
+        }
+        fn finish(&self, writer: u64) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+            let refused = {
+                let mut queued = self.finishes.lock().unwrap();
+                if queued.is_empty() {
+                    None
+                } else {
+                    Some(queued.remove(0))
+                }
+            };
+            if let Some(Err(error)) = refused {
+                return Box::pin(async move { Err(error) });
+            }
+            let bytes = self
+                .parts
+                .lock()
+                .unwrap()
+                .remove(&writer)
+                .unwrap_or_default();
+            let blob = pb::BlobRef {
+                hash: format!("b3:{}", blake3::hash(&bytes).to_hex()),
+                size: bytes.len() as u64,
+                subject: None,
+                key_version: 0,
+            };
+            Box::pin(async move { Ok(blob) })
+        }
+        fn discard(&self, writer: u64) {
+            self.parts.lock().unwrap().remove(&writer);
+        }
+    }
+
+    fn spent(host: &crate::host::TurnHost) -> (u64, u64) {
+        (host.blob_state.created, host.blob_state.moved)
+    }
+
+    fn assert_refusal(err: &wit::BlobError, fail: &BlobHostError) {
+        match fail {
+            BlobHostError::TooLarge => {
+                assert!(matches!(err, wit::BlobError::QuotaExceeded), "{err:?}")
+            }
+            BlobHostError::Erased => assert!(matches!(err, wit::BlobError::Erased), "{err:?}"),
+            other => panic!("not a guest refusal: {other:?}"),
+        }
+    }
+
+    async fn open_writer(host: &mut crate::host::TurnHost) -> Resource<GuestWriter> {
+        wit::HostWriter::new(host).await.unwrap()
+    }
+
+    async fn write_to(
+        host: &mut crate::host::TurnHost,
+        writer: &Resource<GuestWriter>,
+        bytes: Vec<u8>,
+    ) -> Result<(), wit::BlobError> {
+        wit::HostWriter::write(
+            host,
+            wasmtime::component::Resource::new_borrow(writer.rep()),
+            bytes,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Issue #1314: a store refusal does not spend the create quota or the
+    /// I/O budget, so a later write that fits the original budget succeeds.
+    /// A chunk the remaining create quota cannot hold is refused before the
+    /// store is called.
+    #[tokio::test]
+    async fn a_refused_blob_does_not_spend_the_turn_budget() {
+        // One 64-byte chunk fills both budgets. A refusal that counted would
+        // make the following chunk quota-exceeded or out of fuel.
+        let chunk = vec![1u8; 64];
+        for fail in [BlobHostError::TooLarge, BlobHostError::Erased] {
+            let blobs = Scripted::new();
+            blobs.fail_write(fail.clone());
+            let mut host = host_budget(64, 1, blobs.clone(), None);
+            let writer = open_writer(&mut host).await;
+            let refused = write_to(&mut host, &writer, chunk.clone())
+                .await
+                .unwrap_err();
+            assert_refusal(&refused, &fail);
+            assert_eq!(spent(&host), (0, 0));
+            assert_eq!(blobs.write_calls.load(Ordering::Relaxed), 1);
+            write_to(&mut host, &writer, chunk.clone()).await.unwrap();
+            assert_eq!(spent(&host), (64, 64));
+            wit::HostWriter::drop(&mut host, writer).await.unwrap();
+
+            let blobs = Scripted::new();
+            blobs.fail_write(fail.clone());
+            let mut host = host_budget(64, 1, blobs.clone(), None);
+            let refused = wit::Host::put(&mut host, chunk.clone())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_refusal(&refused, &fail);
+            assert_eq!(spent(&host), (0, 0));
+            wit::Host::put(&mut host, chunk.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(spent(&host), (64, 64));
+        }
+
+        // `put` can also refuse at finish, after the write was accepted.
+        let blobs = Scripted::new();
+        blobs.fail_finish(BlobHostError::TooLarge);
+        let mut host = host_budget(64, 1, blobs, None);
+        let refused = wit::Host::put(&mut host, chunk.clone())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+        assert_eq!(spent(&host), (0, 0));
+        wit::Host::put(&mut host, chunk).await.unwrap().unwrap();
+        assert_eq!(spent(&host), (64, 64));
+
+        // One refused read of a frame must not exhaust a budget of one frame.
+        let blobs = Scripted::new();
+        blobs.reads.lock().unwrap().push(Err(BlobHostError::Erased));
+        let fuel = BLOB_FRAME_BYTES / BLOB_BYTES_PER_FUEL;
+        let mut host = host_budget(1, fuel, blobs.clone(), None);
+        let blob = sized(9, BLOB_FRAME_BYTES);
+        host.blob_state.admit(blob.clone());
+        let refused = wit::Host::get(&mut host, to_wit(&blob), 0, 1)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(refused, wit::BlobError::Erased));
+        assert_eq!(spent(&host), (0, 0));
+        assert_eq!(blobs.read_calls.load(Ordering::Relaxed), 1);
+        let writer = open_writer(&mut host).await;
+        write_to(&mut host, &writer, vec![1]).await.unwrap();
+        assert_eq!(spent(&host), (1, 1));
+        wit::HostWriter::drop(&mut host, writer).await.unwrap();
+
+        // Over the create quota: the store is not asked, and nothing is counted.
+        let blobs = Scripted::new();
+        let mut host = host_budget(64, 10, blobs.clone(), None);
+        let writer = open_writer(&mut host).await;
+        let refused = write_to(&mut host, &writer, vec![0; 65]).await.unwrap_err();
+        assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+        assert_eq!(blobs.write_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(spent(&host), (0, 0));
+        wit::HostWriter::drop(&mut host, writer).await.unwrap();
+        let creates = blobs.create_calls.load(Ordering::Relaxed);
+        let refused = wit::Host::put(&mut host, vec![0; 65])
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+        assert_eq!(blobs.create_calls.load(Ordering::Relaxed), creates);
+        assert_eq!(blobs.write_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(spent(&host), (0, 0));
+
+        // Over the I/O budget: the store is not asked either.
+        let blobs = Scripted::new();
+        let mut host = host_budget(1 << 20, 1, blobs.clone(), None);
+        let writer = open_writer(&mut host).await;
+        let over = wit::HostWriter::write(
+            &mut host,
+            wasmtime::component::Resource::new_borrow(writer.rep()),
+            vec![0; 65],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(over.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert_eq!(blobs.write_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(spent(&host), (0, 0));
+        wit::HostWriter::drop(&mut host, writer).await.unwrap();
     }
 }
