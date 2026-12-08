@@ -110,15 +110,17 @@
     return id ? element("a", id, { href: `#turn/${encodeURIComponent(id)}`, "data-testid": "turn-open" }) : element("span", "—");
   }
 
-  function turnPair(item) {
+  // `link` is the diff's turnLink, which leaves a fork turn the session
+  // cannot read as text (renderDiff).
+  function turnPair(item, link) {
     const node = element("div");
-    node.append(element("span", "Production: "), turnLink(item.turn_prod), element("br"), element("span", "Fork: "), turnLink(item.turn_fork));
+    node.append(element("span", "Production: "), link(item.turn_prod), element("br"), element("span", "Fork: "), link(item.turn_fork));
     return node;
   }
 
-  function turnArrow(item) {
+  function turnArrow(item, link) {
     const node = element("span");
-    node.append(turnLink(item.turn_prod), " → ", turnLink(item.turn_fork));
+    node.append(link(item.turn_prod), " → ", link(item.turn_fork));
     return node;
   }
 
@@ -551,6 +553,11 @@
   }
 
   function renderDiff(parent, diff) {
+    // A turn of a fork with personal data needs pii:read, and its refusal,
+    // SCOPE_MISSING, clears the session: without the scope, the fork's turn
+    // ids are text, not links (#1361).
+    const fork = `${diff.fork}:`;
+    const link = has("pii:read") || diff.options?.no_pii ? turnLink : (id) => (id?.startsWith(fork) ? element("span", id) : turnLink(id));
     const summary = section(parent, "Diff summary", "diff-summary");
     summary.append(fields(diff.summary));
     raw(summary, "Replay base, code and options", { base: diff.base, code: diff.code, options: diff.options });
@@ -562,10 +569,10 @@
     const responses = section(parent, "Responses", "diff-responses");
     responses.append(fields({ changed: diff.responses.changed, unchanged: diff.responses.unchanged }));
     changeGroups(responses, diff.responses.items, diff.responses.changed, {
-      one: "response", many: "responses", change: responseChange, firstLabel: "First turns", first: turnArrow,
+      one: "response", many: "responses", change: responseChange, firstLabel: "First turns", first: (item) => turnArrow(item, link),
       card: (response) => {
         const article = element("article");
-        article.append(element("h4", `${response.route} · root ${response.root_lsn}`), turnPair(response), fields({ production_status: response.status.prod, fork_status: response.status.fork }));
+        article.append(element("h4", `${response.route} · root ${response.root_lsn}`), turnPair(response, link), fields({ production_status: response.status.prod, fork_status: response.status.fork }));
         comparisons(article, "Changed response headers", response.headers, (row) => row.name);
         comparisons(article, "Response body operations", response.body, (row) => `${row.op} ${row.path || "(whole body)"}`);
         return article;
@@ -579,10 +586,10 @@
       frames.append(fields({ changed: diff.frames.changed, unchanged: diff.frames.unchanged, skipped: diff.frames.skipped, open_inputs: inputs.open, frame_inputs: inputs.frame, close_inputs: inputs.close,
         sent_in_production: sent.prod, sent_in_the_fork: sent.fork, "send-now_answers_recorded": now.recorded, "send-now_answers_modeled": now.modeled }));
       changeGroups(frames, diff.frames.items, diff.frames.changed, {
-        one: "input", many: "inputs", change: frameChange, firstLabel: "First turns", first: turnArrow,
+        one: "input", many: "inputs", change: frameChange, firstLabel: "First turns", first: (item) => turnArrow(item, link),
         card: (item) => {
           const article = element("article");
-          article.append(element("h4", `${item.input} · root ${item.root_lsn}`), turnPair(item));
+          article.append(element("h4", `${item.input} · root ${item.root_lsn}`), turnPair(item, link));
           if (item.open) article.append(fields({ production_open: item.open.prod, fork_open: item.open.fork }));
           table(article, "Changed operations", [["Operation", (frame) => frame.index], ["Change", (frame) => frame.change], ["Production", (frame) => frameSide(frame, "prod")], ["Fork", (frame) => frameSide(frame, "fork")], ["Targets", (frame) => frame.targets], ["First connections", (frame) => connectionList(frame.connections)]], item.frames);
           comparisons(article, "Changed frame contents", item.frames.flatMap((frame) => [
@@ -597,13 +604,13 @@
     const effects = section(parent, "Effects", "diff-effects");
     effects.append(fields({ added: diff.effects.added, removed: diff.effects.removed, changed: diff.effects.changed }));
     changeGroups(effects, diff.effects.items, diff.effects.added + diff.effects.removed + diff.effects.changed, {
-      one: "effect", many: "effects", firstLabel: "First turns", first: turnArrow,
+      one: "effect", many: "effects", firstLabel: "First turns", first: (item) => turnArrow(item, link),
       // An added or removed effect lists every field it has, so only a
       // changed one's fields say what changed.
       change: (effect) => [`${effect.change}: ${effect.kind} ${effect.method} ${effect.host}${effect.route}`, `grounding ${effect.grounding}${effect.simulator ? ` (${effect.simulator})` : ""}`, ...(effect.change === "changed" ? effect.fields.map((row) => `field ${row.field}`) : [])],
       card: (effect) => {
         const article = element("article");
-        article.append(element("h4", `${effect.change}: ${effect.kind} ${effect.method} ${effect.host}${effect.route}`), turnPair(effect), fields({ grounding: effect.grounding, simulator: effect.simulator }));
+        article.append(element("h4", `${effect.change}: ${effect.kind} ${effect.method} ${effect.host}${effect.route}`), turnPair(effect, link), fields({ grounding: effect.grounding, simulator: effect.simulator }));
         comparisons(article, "Changed effect fields", effect.fields, (row) => row.field);
         return article;
       },
@@ -616,16 +623,16 @@
     cumulative.append(fields({ actors_changed: diff.cumulative.actors_changed }));
     stateChanges(cumulative, "Cumulative actor changes", diff.cumulative.items, ["actor", "actors"], diff.cumulative.actors_changed);
     const causes = section(parent, "Causes", "diff-causes");
-    table(causes, "Origins and consequences by input", [["Kind", (row) => row.kind], ["Input", (row) => row.input], ["Origins", (row) => row.origins], ["Consequences", (row) => row.consequences], ["Root inputs", (row) => row.root_inputs], ["Sample turns", (row) => sampleLinks(row.samples)]], diff.causes);
+    table(causes, "Origins and consequences by input", [["Kind", (row) => row.kind], ["Input", (row) => row.input], ["Origins", (row) => row.origins], ["Consequences", (row) => row.consequences], ["Root inputs", (row) => row.root_inputs], ["Sample turns", (row) => sampleLinks(row.samples, link)]], diff.causes);
     const errors = section(parent, "Errors", "diff-errors");
     errors.append(fields({ introduced: diff.errors.introduced, fixed: diff.errors.fixed, new_orphans: diff.errors.new_orphans, outcome_unknown: diff.errors.outcome_unknown }));
-    table(errors, "Error details", [["Change", (row) => row.kind], ["Error code", (row) => row.error_code], ["Message", (row) => row.message], ["Input", (row) => row.input], ["Turns", turnPair]], diff.errors.items);
+    table(errors, "Error details", [["Change", (row) => row.kind], ["Error code", (row) => row.error_code], ["Message", (row) => row.message], ["Input", (row) => row.input], ["Turns", (row) => turnPair(row, link)]], diff.errors.items);
     const resources = section(parent, "Resources", "diff-resources");
     table(resources, "Matched-turn resource percentiles", [["Resource", (row) => row.name], ["Production p50 / p95 / p99", (row) => `${row.value.prod.p50} / ${row.value.prod.p95} / ${row.value.prod.p99}`], ["Fork p50 / p95 / p99", (row) => `${row.value.fork.p50} / ${row.value.fork.p95} / ${row.value.fork.p99}`], ["p99 relative change", (row) => row.change]], [ { name: "Fuel", value: diff.resources.fuel, change: diff.resources.fuel_p99_change }, { name: "Memory (bytes)", value: diff.resources.memory, change: diff.resources.memory_p99_change } ]);
     // One row per category; the turn ids wrap, a category lists up to 20
     // and the groups above already link each change's first turns (#1066).
     const samples = section(parent, "Sample turns", "diff-samples");
-    samples.append(fields(Object.fromEntries(Object.entries(diff.samples).map(([category, entries]) => [category, sampleLinks(entries)]))));
+    samples.append(fields(Object.fromEntries(Object.entries(diff.samples).map(([category, entries]) => [category, sampleLinks(entries, link)]))));
     if (diff.irreversible) {
       const irreversible = section(parent, "Irreversible effects", "diff-irreversible");
       notice(irreversible, "These external effects cannot be undone by restoring actor state.");
@@ -637,12 +644,12 @@
 
   // Bare turn ids flow on wrapping lines; a preview request, with its route
   // and outcome, keeps a line of its own.
-  function sampleLinks(entries) {
+  function sampleLinks(entries, link) {
     const list = element("ul", null, (entries || []).every((entry) => typeof entry === "string") ? { class: "turn-links" } : {});
     for (const entry of entries || []) {
       const item = element("li");
-      if (typeof entry === "string") item.append(turnLink(entry));
-      else item.append(turnLink(entry.turn), document.createTextNode(` · ${entry.method} ${entry.route} · ${entry.status} · ${entry.outcome}`));
+      if (typeof entry === "string") item.append(link(entry));
+      else item.append(link(entry.turn), document.createTextNode(` · ${entry.method} ${entry.route} · ${entry.status} · ${entry.outcome}`));
       list.append(item);
     }
     if (!list.children.length) return element("span", "No samples.");
