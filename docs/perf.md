@@ -1030,7 +1030,8 @@ acceptance scripts at the end of the list with the commands below. It does not r
   groups on simulated disks), `tests/shards.rs` and
   `tests/shard_connections.rs` over a range of seeds, split across
   processes. `KRONIK_SIM_SEEDS=A..B` gives one of them a range and
-  `KRONIK_SIM_SEED=N` one seed.
+  `KRONIK_SIM_SEED=N` one seed. A replica that answers an append before its
+  fsync, a planted bug, must fail `tests/cluster.rs` in its first 16 seeds.
 - **DST long run:** the `dst-long` job runs
   `cargo test --release -p kronik-sim --test dst -- --long 1000000 --twice`.
   This runs the counter workload as one run of at least 1 000 000 executor

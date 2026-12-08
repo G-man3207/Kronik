@@ -496,7 +496,7 @@ ADR 0171 records the decisions; this is how they run.
   connections of every shard (`tests/shard_connections.rs`) separately: 16,
   8 and 8 seeds in `cargo test`, 200 of each in `scripts/ci.sh dst` and
   1,000 in the `nightly` workflow's `cluster-sim` job
-  (`scripts/cluster-sim.sh`, #1195); the
+  (`scripts/cluster-sim.sh`; ADR 0168, amendment 2026-12-08, #1195); the
   whole member runtime is tested on real machines, and its copy of the secret
   store also by `kronik/tests/cluster_secrets.rs`, with three members on one.
   The checks of `scripts/cluster-*.py` repeat in the `cluster` job of the

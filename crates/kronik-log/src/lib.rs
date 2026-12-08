@@ -96,7 +96,8 @@ pub type FooterIndex = BTreeMap<(String, String), Vec<u64>>;
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mutation {
-    /// The writer acknowledges a batch before its fsync.
+    /// The writer acknowledges a batch before its fsync; a [`Replica`]'s
+    /// append returns before its fsync, which its next append does.
     AckBeforeFsync,
     /// Recovery does not truncate a torn tail and appends after it.
     NoTruncateTail,

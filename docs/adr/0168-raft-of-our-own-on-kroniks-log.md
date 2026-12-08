@@ -6,7 +6,8 @@
 - **Date:** 2026-11-30, amended 2026-12-03 (the seeds and the planted bugs of
   the verification), 2026-12-05 (when a follower saves its state),
   2026-12-07 (a reseal's new envelopes) and 2026-12-08 (membership changes in
-  the simulation)
+  the simulation; the group simulation's seeds, a planted bug and failing
+  fetches)
 
 ## Context
 
@@ -198,3 +199,38 @@ member that shard 0 has taken out hears no leader of it, and its daemon
 waited for one until the command gave up. It now asks the other members,
 and `a_member_that_leaves_is_told_once_every_shard_took_it_out` leaves a
 member of four shards in the crate tests.
+
+## Amendment 2026-12-08: the group simulation's seeds, a planted bug and failing fetches
+
+The simulation of Raft groups on simulated disks (`kronik-sim`'s
+`tests/cluster.rs`, the group driver with its log, `raft.state` and torn
+tails), like those of the shards' nodes (`tests/shards.rs`) and of their
+connections (`tests/shard_connections.rs`), ran the same 16, 8 and 8 seeds
+on every run, and nothing ran more (#1195). `KRONIK_SIM_SEEDS=A..B` now
+gives each a range, and `scripts/cluster-sim.sh` splits one across
+processes: `scripts/ci.sh dst` runs seeds 0..200 of each, and the
+`nightly` workflow's `cluster-sim` job 0..1000. `cargo test` still runs the
+16, 8 and 8. The first run of 1,000 seeds each found one failure, which
+fails without this change too: in seed 715 of `tests/shard_connections.rs`
+a connection's client sent 13 frames and 10 ran (#1408). The job fails on it
+until that is fixed.
+
+The group simulation has a planted bug as the core's has: with
+`kronik_log::Mutation::AckBeforeFsync`, a replica's append returns before
+its fsync, which its next append does. A majority's answers then do not
+mean that a majority has the entry on disk, and
+`planted_a_replica_that_answers_before_its_fsync_loses_an_acknowledged_entry` fails
+unless one of the first 16 seeds reports an acknowledged entry that the
+logs do not hold. The first is seed 2; 143 of the first 1,000 do.
+
+Its followers also fetch before they write (ADR 0170): 5 % of fetches fail
+at once, and 10 % take 1 to 400 ms, of which 30 % then fail; a seed fails
+about a hundred. A failed fetch drops the append, the leader sends it
+again, and the checks are unchanged. The group driver's
+`a_follower_whose_fetch_fails_writes_nothing_until_a_resend_succeeds`
+checks the rule directly, through both of the driver's paths for a failed
+fetch: the followers write nothing and the entry does not commit until a
+resend's fetch succeeds.
+
+The cluster simulations hash no trace, so a seed is not run twice to check
+determinism as the DST harness's are.

@@ -11,6 +11,8 @@
 # Builds the simulations in release first and exits non-zero if any slice
 # failed, printing the failed slices' output; a failure names its seed, which
 # KRONIK_SIM_SEED=N cargo test --release -p kronik-sim --test <name> re-runs.
+# The planted bug's test (`planted` in its name) runs in `cargo test`, not
+# once per slice.
 # The slices' output is kept in a directory under $TMPDIR (default /var/tmp).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -55,7 +57,7 @@ for bin in "${bins[@]}"; do
     done
 done | LOGS="$logs" xargs -P "$jobs" -L 1 sh -c '
     name="$(basename "$1" | sed "s/-[0-9a-f]*$//")"
-    KRONIK_SIM_SEEDS="$2" "$1" --test-threads 1 --nocapture >"$LOGS/$name.$2.log" 2>&1 ||
+    KRONIK_SIM_SEEDS="$2" "$1" --skip planted --test-threads 1 --nocapture >"$LOGS/$name.$2.log" 2>&1 ||
         { echo "cluster-sim.sh: $name seeds $2 failed"; exit 1; }
 ' _ || status=1
 if [ "$status" -ne 0 ]; then
