@@ -205,17 +205,21 @@ impl BlobStore {
     /// whole. A present but corrupt blob is removed so it can be fetched
     /// again.
     pub fn has_verified(&self, desc: &Descriptor) -> bool {
-        if !self.has(desc) {
-            return false;
+        self.has(desc) && self.verify_or_remove(desc).is_ok()
+    }
+
+    /// [`BlobStore::verify`], removing a blob whose content does not match
+    /// so it can be fetched again: no reader keeps a corrupt blob under its
+    /// digest. An error opening or reading it keeps the file.
+    pub fn verify_or_remove(&self, desc: &Descriptor) -> Result<(), ImageError> {
+        let result = self.verify(desc);
+        if let Err(ImageError::Invalid(_)) = result
+            && let Ok(path) = self.path(&desc.digest)
+            && fs::remove_file(path).is_ok()
+        {
+            tracing::warn!(digest = %desc.digest, "removed a corrupt blob from the store");
         }
-        if self.verify(desc).is_ok() {
-            return true;
-        }
-        if let Ok(path) = self.path(&desc.digest) {
-            tracing::warn!(digest = %desc.digest, "removing a corrupt blob from the store");
-            let _ = fs::remove_file(path);
-        }
-        false
+        result
     }
 
     /// Streams a blob into the store and keeps it only if its size and
@@ -436,6 +440,15 @@ mod tests {
         assert!(store.read_digest(&d.digest, 100).is_err());
         assert!(store.verify(&d).is_err());
         assert!(store.read_small(&d, 1).is_err());
+        // The right size and the wrong bytes: the check removes the blob
+        // (#1341), and keeps an intact one.
+        fs::write(&path, b"[]").unwrap();
+        assert!(store.has(&d));
+        assert!(store.verify_or_remove(&d).is_err());
+        assert!(!store.has(&d));
+        store.put(&d, &b"{}"[..]).unwrap();
+        store.verify_or_remove(&d).unwrap();
+        assert!(store.has(&d));
     }
 
     #[test]

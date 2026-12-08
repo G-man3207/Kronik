@@ -1026,7 +1026,10 @@ pub(crate) fn describe_exit(status: std::io::Result<Option<i32>>) -> String {
 }
 
 /// Makes sure every blob of the image is in the blob store (fetching again
-/// from the recorded source if the store lost it).
+/// from the recorded source if the store lost it). When `prepare` is going
+/// to unpack the image, the layers are read through SHA-256 first: one that
+/// changed on disk but kept its size is removed and fetched again, instead of
+/// failing every start (#1341). A start that keeps its bundle reads none.
 async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<(), String> {
     let image = ImageRef::parse(&decl.image).map_err(|e| e.to_string())?;
     let digest = match &image {
@@ -1038,11 +1041,21 @@ async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<(), Str
     let present = {
         let ctx = ctx.clone();
         let digest = digest.clone();
+        let name = decl.name.clone();
         ctx.env
             .clone()
             .blocking("foreign-image", move || {
+                let unpack = !bundle_current(&ctx.paths, &name, &digest);
                 oci::Image::open(&ctx.blobs, &digest)
-                    .map(|img| img.layers.iter().all(|l| ctx.blobs.has(l)))
+                    .map(|img| {
+                        img.layers.iter().all(|l| {
+                            if unpack {
+                                ctx.blobs.has_verified(l)
+                            } else {
+                                ctx.blobs.has(l)
+                            }
+                        })
+                    })
                     .unwrap_or(false)
             })
             .await
@@ -1099,6 +1112,18 @@ fn sandbox_overrides(
     }
 }
 
+/// What `bundle/.kronik-bundle` holds for a bundle of the image `digest`.
+fn bundle_marker(digest: &str) -> String {
+    format!("format {BUNDLE_FORMAT}\nimage {digest}\n")
+}
+
+/// Whether the actor's bundle is the image `digest` unpacked in the current
+/// format, so a start keeps it and reads no layer.
+fn bundle_current(p: &Paths, name: &str, digest: &str) -> bool {
+    std::fs::read_to_string(p.bundle(name).join(".kronik-bundle")).ok()
+        == Some(bundle_marker(digest))
+}
+
 /// Blocking: bundle (rebuilt if its marker differs), data directory, network
 /// namespace and `config.json`.
 fn prepare(
@@ -1126,9 +1151,8 @@ fn prepare(
     let bundle = p.bundle(name);
     let rootfs = bundle.join("rootfs");
     let marker_path = bundle.join(".kronik-bundle");
-    let marker = format!("format {BUNDLE_FORMAT}\nimage {digest}\n");
     let img = oci::Image::open(&ctx.blobs, &digest).map_err(|e| e.to_string())?;
-    if std::fs::read_to_string(&marker_path).ok().as_deref() != Some(marker.as_str()) {
+    if !bundle_current(p, name, &digest) {
         if bundle.exists() {
             std::fs::remove_dir_all(&bundle).map_err(|e| io("removing", &bundle, e))?;
         }
@@ -1139,7 +1163,8 @@ fn prepare(
         };
         let stats = oci::unpack(&ctx.blobs, &img, &rootfs, &limits).map_err(|e| e.to_string())?;
         tracing::info!(foreign = %name, ?stats, "unpacked the image");
-        std::fs::write(&marker_path, &marker).map_err(|e| io("writing", &marker_path, e))?;
+        std::fs::write(&marker_path, bundle_marker(&digest))
+            .map_err(|e| io("writing", &marker_path, e))?;
     }
     set_mode(&bundle, 0o700)?;
 
@@ -1313,6 +1338,78 @@ mod tests {
         std::fs::write(&status, "1").unwrap();
         assert!(error(&b).await.contains("is still registered"));
         assert_eq!(calls(), deletes(5));
+    }
+
+    /// A layer that changed on disk and kept its size: a start that is going
+    /// to unpack the image removes it and fetches it again from the recorded
+    /// source, or fails without keeping it when the source is gone. A start
+    /// that keeps its bundle does not read the layers (#1341).
+    #[tokio::test]
+    async fn a_start_that_unpacks_fetches_a_corrupt_layer_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("file"), "content").unwrap();
+        let layout = tmp.path().join("layout");
+        let digest = oci::pack(
+            &layout,
+            &[oci::LayerSource {
+                dir: src,
+                gzip: true,
+            }],
+            &oci::ImageSpec::default(),
+        )
+        .unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = crate::manager::Foreign::new(env, crate::test_support::config(tmp.path()));
+        let ctx = &f.ctx;
+        let decl = pb::ForeignActor {
+            name: "echo".into(),
+            image: format!("oci-layout:{}@{digest}", layout.display()),
+            ..pb::ForeignActor::default()
+        };
+        ensure_image(ctx, &decl).await.unwrap();
+        let image = oci::Image::open(&ctx.blobs, &digest).unwrap();
+        let layer = &image.layers[0];
+        let path = ctx.blobs.path(&layer.digest).unwrap();
+        let corrupt = || {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(ctx.blobs.has(layer) && ctx.blobs.verify(layer).is_err());
+        };
+
+        corrupt();
+        let bundle = ctx.paths.bundle("echo");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join(".kronik-bundle"), bundle_marker(&digest)).unwrap();
+        ensure_image(ctx, &decl).await.unwrap();
+        assert!(
+            ctx.blobs.verify(layer).is_err(),
+            "a kept bundle reads no layer"
+        );
+
+        std::fs::remove_dir_all(&bundle).unwrap();
+        for _ in 0..2 {
+            ensure_image(ctx, &decl).await.unwrap();
+            ctx.blobs.verify(layer).unwrap();
+        }
+        oci::unpack(
+            &ctx.blobs,
+            &image,
+            &tmp.path().join("rootfs"),
+            &oci::UnpackLimits {
+                preserve_owners: false,
+                ..oci::UnpackLimits::default()
+            },
+        )
+        .unwrap();
+
+        corrupt();
+        std::fs::remove_dir_all(&layout).unwrap();
+        let e = ensure_image(ctx, &decl).await.unwrap_err();
+        assert!(e.contains("not an OCI image layout"), "{e}");
+        assert!(!path.exists());
     }
 
     /// `memory.events` counts for the cgroup's life, which a failed delete
