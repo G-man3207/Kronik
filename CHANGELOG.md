@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik cluster leave` returns once the member is out (#1190).** A
+  member that leaves stops hearing the leader of shard 0 as soon as shard 0
+  has taken it out, which comes before the shards it led have. Its daemon
+  then answered `shard 0 has no leader now; waiting` until the command gave
+  up after three minutes with `UNAVAILABLE`, saying that the member was
+  still in some shard when no shard had it. It now asks the other members
+  which shards still have it, and the command returns within seconds.
+  `scripts/cluster-leave.py`, which the nightly `cluster` job runs, leaves
+  the member that leads shard 0 under load and checks that no acknowledged
+  write is lost.
 - **A cluster member says that `[ship]` uploads shard 0 only (#1185).**
   On a cluster of more than one shard, the shipper uploads shard 0's log,
   snapshots and blobs, and `kronik restore` brings back shard 0's actors

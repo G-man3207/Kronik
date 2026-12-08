@@ -4,8 +4,9 @@
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-11-30)
 - **Date:** 2026-11-30, amended 2026-12-03 (the seeds and the planted bugs of
-  the verification), 2026-12-05 (when a follower saves its state) and
-  2026-12-07 (a reseal's new envelopes)
+  the verification), 2026-12-05 (when a follower saves its state),
+  2026-12-07 (a reseal's new envelopes) and 2026-12-08 (membership changes in
+  the simulation)
 
 ## Context
 
@@ -144,3 +145,56 @@ LSN does not move, but the envelopes are the ones in the file after that
 rewrite. The group's reader and entry cache drop that segment before the
 reseal returns, so a follower that does not already have it is sent the
 file. One that stored the old envelopes does not ask again.
+
+## Amendment 2026-12-08: membership changes in the simulation
+
+The verification promised a simulation of groups of three and five
+replicas, and its groups never changed their membership (#1190). Their
+leaders now also change it at random steps among the faults: a learner
+added, a learner promoted, a voter removed or a learner removed, one at a
+time, among the voters and spare replicas that start empty. A removed
+replica keeps its log and can be added again. The same three checks run
+after every step, and once the faults stop every member of the leader's
+configuration commits everything. The tests run 243 seeds of three voters
+and two spares, and 243 of four voters and a spare; every kind of change
+commits in some seed of each.
+
+The simulation's leaders do not remove themselves, as the member's planner
+never does (`next_membership` skips the leader; a member that leaves hands
+its shards over first, ADR 0171). When they could, seed 8 of three voters
+and two spares had no leader after the faults: a leader that removes
+itself and loses its leadership before the change commits holds the
+longest log, does not campaign, since it is no voter of its own latest
+configuration, and refuses its vote to the voters it left, whose logs are
+shorter. While they need its vote, as two voters always do, the group has
+no leader. The core still accepts such a change, and
+`membership_changes_one_voter_at_a_time` makes one without faults.
+
+The two guards of a change (none while one is uncommitted, none before an
+entry of the leader's term has committed) are planted bugs too. Ongaro's
+counterexample to single-server changes without the second guard starts
+from four voters, and none of 3,400 seeds of three voters and two spares
+loses a committed entry to it, so the runs of both bugs start with four
+voters and a spare.
+
+| Planted bug | Broken property | First seed | Of the first 1,000 |
+| --- | --- | --- | --- |
+| A change while another is uncommitted | a committed entry changes | 8 | 25 |
+| A change before the leader's first entry has committed | a committed entry changes | 325 | 1 |
+
+Deleting the second guard fails neither simulation's 243 seeds, since its
+first seed is 325, so the test
+`a_leader_changes_the_membership_once_ready_and_one_change_at_a_time`
+checks both guards directly: deleting either one fails it. Deleting the
+first also fails both simulations.
+
+`kronik cluster leave` (ADR 0171 point 8) is checked on real members by
+`scripts/cluster-leave.py`, which the nightly `cluster` job runs: the member
+that leads shard 0, and with it shards above 0, leaves under load on every
+shard, no acknowledged increment is lost or applied twice, and the members
+that stay replicate every shard. Its first runs found that the command did
+not return, for that member as for one that led only shards above 0: a
+member that shard 0 has taken out hears no leader of it, and its daemon
+waited for one until the command gave up. It now asks the other members,
+and `a_member_that_leaves_is_told_once_every_shard_took_it_out` leaves a
+member of four shards in the crate tests.

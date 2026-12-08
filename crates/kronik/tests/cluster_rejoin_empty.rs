@@ -1,7 +1,8 @@
-//! A member whose data directory was emptied joins again from the same
+//! Members of the real binary on this machine that leave and join again. A
+//! member whose data directory was emptied joins again from the same
 //! address, gets its member id back, and receives the log from the leader
-//! that had matched the old one (#1184). Three members of the real binary
-//! on this machine.
+//! that had matched the old one (#1184). A member that leaves is told so
+//! once every shard has taken it out (#1190).
 
 // Test harness code: unwraps, std threads and std time are fine here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -150,19 +151,16 @@ fn lag_of(status: &Value, id: u64) -> Result<u64, String> {
         .ok_or_else(|| status.to_string())
 }
 
-#[test]
-fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
-    let root = tempfile::Builder::new()
-        .prefix("kronik-cluster-rejoin-")
-        .tempdir_in("/var/tmp")
-        .unwrap();
-    let mut members = ["one", "two", "three"].map(|name| Member::new(root.path(), name));
+/// Three members of `shards` shards, formed as the operations guide says:
+/// member 1 initializes the cluster and the others join.
+fn three_members(root: &Path, shards: &str) -> [Member; 3] {
+    let mut members = ["one", "two", "three"].map(|name| Member::new(root, name));
     std::fs::write(
         members[0].dir.join("keys/master.key"),
         format!("{KEY_HEX}\n"),
     )
     .unwrap();
-    members[0].enter("init", &["--shards", "1"]);
+    members[0].enter("init", &["--shards", shards]);
     members[0].run();
     let socket = members[0].dir.join("api.sock");
     until(&mut members, "member 1 serves", |_| {
@@ -186,6 +184,78 @@ fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
                 .ok_or_else(|| status.to_string())
         });
     }
+    members
+}
+
+fn root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("kronik-cluster-rejoin-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
+}
+
+/// A member that leaves no longer hears shard 0's leader once shard 0 has
+/// taken it out, which comes before the shards it led have: `leave` asks the
+/// others which shards still have it, returns, and does not give up after
+/// three minutes saying that the member is still in some shard (#1190).
+#[test]
+fn a_member_that_leaves_is_told_once_every_shard_took_it_out() {
+    let root = root();
+    let mut members = three_members(root.path(), "4");
+    // Member 1 keeps shard 0, and shard `s` moves to its `s mod 3`-th voter:
+    // member 3 leads shard 2.
+    until(
+        &mut members,
+        "the shards have their preferred leaders",
+        |members| {
+            let status = members[0].status()?;
+            let shards = status["shards"]
+                .as_array()
+                .ok_or_else(|| status.to_string())?;
+            let led = |s: usize| shards.get(s).map(|g| g["leader_member_id"].clone());
+            let voters = shards
+                .iter()
+                .all(|g| g["local"]["voters"] == serde_json::json!([1, 2, 3]));
+            (voters && led(0) == Some(1.into()) && led(2) == Some(3.into()))
+                .then_some(())
+                .ok_or_else(|| status.to_string())
+        },
+    );
+    let started = Instant::now();
+    let out = common::Out::from(members[2].cluster(&["leave"]).output().unwrap());
+    assert_eq!(out.code, 0, "cluster leave: {out:?}");
+    assert!(out.stdout.contains("member 3 left cluster"), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "leave took {:?}",
+        started.elapsed()
+    );
+    members[2].kill();
+    until(
+        &mut members,
+        "members 1 and 2 hold every shard",
+        |members| {
+            let status = members[0].status()?;
+            let removed = status["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|m| m["member_id"] == 3 && m["persisted_phase"] == "REMOVED");
+            let shards = status["shards"].as_array().into_iter().flatten();
+            let mut voters = shards.map(|g| &g["local"]["voters"]);
+            (removed
+                && voters.all(|v| *v == serde_json::json!([1, 2]))
+                && status["metadata"]["under_replicated"] == false)
+                .then_some(())
+                .ok_or_else(|| status.to_string())
+        },
+    );
+}
+
+#[test]
+fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
+    let root = root();
+    let mut members = three_members(root.path(), "1");
     let (before, term) = until(&mut members, "member 3 has the log", |members| {
         let (leader, third) = (members[0].status()?, members[2].status()?);
         let (held_l, held_3) = (held(&leader)?, held(&third)?);

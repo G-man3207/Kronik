@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Three members of a cluster in containers on this machine, and the checks of
-the eight cluster scripts against them (#1108).
+the nine cluster scripts against them (#1108).
 
 Usage: sudo python3 scripts/cluster-docker.py --bin KRONIK --out DIR [--only NAME...]
 
@@ -57,7 +57,7 @@ CMD ["/sbin/init"]
 # The scripts, in the order they run.
 CHECKS = ["cluster-partition.py", "cluster-slow-call.py", "cluster-failover.py",
           "cluster-lists.py", "cluster-secrets.py", "cluster-connections.py",
-          "cluster-retention.py", "cluster-privacy.py"]
+          "cluster-retention.py", "cluster-privacy.py", "cluster-leave.py"]
 
 
 def run(cmd, stdin=None, check=True, timeout=300):

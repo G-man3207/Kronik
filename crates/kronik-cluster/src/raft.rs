@@ -302,6 +302,10 @@ enum Planted {
     VotesForAnyLog,
     /// A voter does not record its vote: it votes again in the same term.
     ForgetsItsVote,
+    /// A leader changes the membership while a change is uncommitted.
+    ChangesWhilePending,
+    /// A leader changes the membership before an entry of its term commits.
+    ChangesBeforeReady,
 }
 
 impl Raft {
@@ -706,10 +710,16 @@ impl Raft {
         if self.transfer.is_some() {
             return Err(RaftError::Transferring);
         }
-        if !self.leader_ready() {
+        let ready = self.leader_ready();
+        #[cfg(test)]
+        let ready = ready || self.planted == Some(Planted::ChangesBeforeReady);
+        if !ready {
             return Err(RaftError::NotReady);
         }
-        if self.p.configs.last().is_some_and(|(i, _)| *i > self.commit) {
+        let pending = self.p.configs.last().is_some_and(|(i, _)| *i > self.commit);
+        #[cfg(test)]
+        let pending = pending && self.planted != Some(Planted::ChangesWhilePending);
+        if pending {
             return Err(RaftError::ConfigPending);
         }
         if self.voters().symmetric_difference(&next.voters).count() > 1

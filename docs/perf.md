@@ -1109,9 +1109,9 @@ acceptance scripts at the end of the list with the commands below. It does not r
   cluster member in the cluster view, which needs M16, and
   `KRONIK_M27_SINGLE_NODE=1` accepts that failure only (M27, ADR 0104).
 - **Cluster:** the `cluster` job runs `scripts/cluster-docker.py` as root with
-  the release build. For each of the eight `scripts/cluster-*.py` (partition,
+  the release build. For each of the nine `scripts/cluster-*.py` (partition,
   slow call, failover, lists, secrets, connections without a foreign actor,
-  retention and privacy) it forms a 16-shard cluster of three members, each a
+  retention, privacy and leave) it forms a 16-shard cluster of three members, each a
   Debian 13 container with systemd and the root service, as the operations
   guide's [A cluster](guides/operations.md#a-cluster) says, and runs the
   script against it through `docker exec`. A cluster of its own per script
