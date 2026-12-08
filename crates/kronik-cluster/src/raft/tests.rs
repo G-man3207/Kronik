@@ -61,6 +61,8 @@ struct Sim {
     /// How many snapshots were installed, when replicas install them.
     installs: Option<u64>,
     planted: Option<Planted>,
+    /// Leaders change the membership now and then ([`changed`]).
+    changes: bool,
 }
 
 fn cfg(id: NodeId, seed: u64) -> Config {
@@ -112,6 +114,25 @@ impl Sim {
             compact_per_mille: 0,
             installs: None,
             planted: None,
+            changes: false,
+        }
+    }
+
+    /// Adds replicas that start empty and without a configuration: they
+    /// never campaign until a configuration that names them reaches them.
+    fn spares(&mut self, seed: u64, ids: &[NodeId]) {
+        for &id in ids {
+            self.nodes.insert(
+                id,
+                Replica {
+                    raft: Some(Raft::new(cfg(id, seed), Persistent::default(), 0, 0)),
+                    seed,
+                    saved: Persistent::default(),
+                    log: Vec::new(),
+                    durable: 0,
+                    commit_seen: 0,
+                },
+            );
         }
     }
 
@@ -328,7 +349,8 @@ impl Sim {
         let Some((base, log)) = self.nodes.iter().find_map(|(l, r)| {
             let raft = r.raft.as_ref()?;
             let reachable = !self.cut.contains(&(*l, id)) && !self.cut.contains(&(id, *l));
-            (*l != id && reachable && raft.role() == Role::Leader)
+            let member = raft.membership().members().contains(&id);
+            (*l != id && reachable && member && raft.role() == Role::Leader)
                 .then(|| (raft.base(), r.log.clone()))
         }) else {
             return;
@@ -347,11 +369,17 @@ impl Sim {
         }
     }
 
-    /// A leader proposes now and then; its own fsync lags.
+    /// A leader proposes now and then, and changes the membership now and
+    /// then when changes are on; its own fsync lags.
     fn leader_work(&mut self, id: NodeId) {
         let propose = self.rng.chance(300) && self.proposing;
         let n = 1 + self.rng.below(3);
         let fsync = self.rng.chance(500);
+        let change = self.changes && self.proposing && self.rng.chance(30);
+        let ids: Vec<NodeId> = match change {
+            true => self.nodes.keys().copied().collect(),
+            false => Vec::new(),
+        };
         let Some(rep) = self.nodes.get_mut(&id) else {
             return;
         };
@@ -370,6 +398,18 @@ impl Sim {
                 rep.log.push((raft.term(), self.next_payload));
                 self.next_payload += 1;
             }
+        }
+        // Refusals (not ready, a change pending) are the core's to make.
+        if change
+            && let Some(next) = changed(&mut self.rng, id, &raft.membership(), &ids)
+            && let Ok(at) = raft.propose_config(next)
+        {
+            if let Some(p) = raft.take_persistent() {
+                rep.saved = p;
+            }
+            assert_eq!(rep.log.len() as u64 + 1, at);
+            rep.log.push((raft.term(), self.next_payload));
+            self.next_payload += 1;
         }
         if fsync {
             rep.durable = rep.log.len() as u64;
@@ -448,7 +488,8 @@ impl Sim {
             .map(|(id, _)| *id)
     }
 
-    /// After healing, a leader appears and every replica commits all of it.
+    /// After healing, a leader appears and every member of its configuration
+    /// commits all of it.
     fn converge(&mut self, seed: u64) {
         self.heal();
         for _ in 0..2000 {
@@ -457,11 +498,13 @@ impl Sim {
                 let rl = &self.nodes[&l];
                 let raft = rl.raft.as_ref().expect("leader is up");
                 let target = raft.last_index();
+                let members = raft.membership().members();
                 if raft.commit() == target
                     && self
                         .nodes
-                        .values()
-                        .all(|r| r.raft.as_ref().is_some_and(|x| x.commit() == target))
+                        .iter()
+                        .filter(|(id, _)| members.contains(id))
+                        .all(|(_, r)| r.raft.as_ref().is_some_and(|x| x.commit() == target))
                 {
                     return;
                 }
@@ -470,7 +513,7 @@ impl Sim {
         for (id, r) in &self.nodes {
             let x = r.raft.as_ref().expect("up");
             eprintln!(
-                "{id}: {:?} term {} last {} commit {} leader {:?} persisted {} durable {} peers {:?}",
+                "{id}: {:?} term {} last {} commit {} leader {:?} persisted {} durable {} peers {:?} configs {:?}",
                 x.role(),
                 x.term(),
                 x.last_index(),
@@ -478,7 +521,8 @@ impl Sim {
                 x.leader(),
                 x.persisted,
                 r.durable,
-                x.peers()
+                x.peers(),
+                x.persistent().configs
             );
         }
         panic!("seed {seed}: no convergence after healing");
@@ -494,7 +538,19 @@ fn seeds() -> Vec<u64> {
 
 /// One seed's faults over `ids`, then their end, with `bug` planted.
 fn run(seed: u64, ids: &[NodeId], bug: Option<Planted>) -> Sim {
+    faults_then_converge(Sim::new(seed, ids), seed, bug)
+}
+
+/// As [`run`], with `spares` beside the voters `ids`, and leaders that
+/// change the membership among them all.
+fn run_changing(seed: u64, ids: &[NodeId], spares: &[NodeId], bug: Option<Planted>) -> Sim {
     let mut sim = Sim::new(seed, ids);
+    sim.spares(seed, spares);
+    sim.changes = true;
+    faults_then_converge(sim, seed, bug)
+}
+
+fn faults_then_converge(mut sim: Sim, seed: u64, bug: Option<Planted>) -> Sim {
     if let Some(bug) = bug {
         sim.plant(bug);
     }
@@ -506,6 +562,61 @@ fn run(seed: u64, ids: &[NodeId], bug: Option<Planted>) -> Sim {
     }
     sim.converge(seed);
     sim
+}
+
+/// One change of `m` among `ids` that the leader `me` makes, one voter at
+/// most: a learner added, a learner promoted, a voter removed or a learner
+/// removed. A removed replica keeps its log and can be added again. As with
+/// a member's planner (`next_membership`), a leader does not remove itself:
+/// one that did and lost its leadership before the change committed holds
+/// the longest log, does not campaign, and refuses its vote to the voters it
+/// left, and while they need it the group has no leader (ADR 0168).
+fn changed(rng: &mut Rng, me: NodeId, m: &Membership, ids: &[NodeId]) -> Option<Membership> {
+    let outside: BTreeSet<NodeId> = ids
+        .iter()
+        .copied()
+        .filter(|id| !m.members().contains(id))
+        .collect();
+    let mut next = m.clone();
+    match rng.below(4) {
+        0 => {
+            next.learners.insert(pick(rng, &outside)?);
+        }
+        1 => {
+            let l = pick(rng, &m.learners)?;
+            next.learners.remove(&l);
+            next.voters.insert(l);
+        }
+        2 => {
+            let others = m.voters.iter().copied().filter(|v| *v != me).collect();
+            next.voters.remove(&pick(rng, &others)?);
+        }
+        3 => {
+            next.learners.remove(&pick(rng, &m.learners)?);
+        }
+        _ => return None,
+    }
+    Some(next)
+}
+
+fn pick(rng: &mut Rng, from: &BTreeSet<NodeId>) -> Option<NodeId> {
+    let k = rng.below(from.len() as u64) as usize;
+    from.iter().nth(k).copied()
+}
+
+/// What changed from `a` to `b`, as [`changed`] names it.
+fn change_of(a: &Membership, b: &Membership) -> &'static str {
+    if b.learners.difference(&a.members()).next().is_some() {
+        "learner added"
+    } else if b.voters.difference(&a.voters).next().is_some() {
+        "learner promoted"
+    } else if a.voters.difference(&b.voters).next().is_some() {
+        "voter removed"
+    } else if a.learners.difference(&b.learners).next().is_some() {
+        "learner removed"
+    } else {
+        "none"
+    }
 }
 
 #[test]
@@ -529,6 +640,45 @@ fn five_replicas_stay_safe_under_faults_and_converge() {
     }
 }
 
+/// Leaders change the membership at random steps among the crashes, losses
+/// and partitions, with the checks of the fixed groups (#1190): three voters
+/// and two spares, and four voters and a spare, where a change before the
+/// leader's first entry has committed can lose a committed entry (the planted
+/// bugs). Every kind of change commits in some seed of each.
+#[test]
+fn membership_changes_stay_safe_under_faults_and_converge() {
+    changes_stay_safe(&[1, 2, 3], &[4, 5]);
+}
+
+#[test]
+fn membership_changes_of_four_voters_stay_safe_under_faults_and_converge() {
+    changes_stay_safe(&[1, 2, 3, 4], &[5]);
+}
+
+fn changes_stay_safe(ids: &[NodeId], spares: &[NodeId]) {
+    let mut changes = BTreeMap::<&str, u64>::new();
+    for seed in seeds().into_iter().take(243) {
+        let sim = run_changing(seed, ids, spares, None);
+        let leader = sim.leader().expect("a leader after converging");
+        let raft = sim.nodes[&leader].raft.as_ref().expect("up");
+        for w in raft.persistent().configs.windows(2) {
+            *changes.entry(change_of(&w[0].1, &w[1].1)).or_default() += 1;
+        }
+    }
+    eprintln!("committed changes: {changes:?}");
+    for kind in [
+        "learner added",
+        "learner promoted",
+        "voter removed",
+        "learner removed",
+    ] {
+        assert!(
+            changes.contains_key(kind) || std::env::var("KRONIK_RAFT_SEED").is_ok(),
+            "no seed committed a {kind}: {changes:?}"
+        );
+    }
+}
+
 /// A simulation that a known bug passes checks nothing: for each safety
 /// property it checks, some seed of a planted bug must break it (ADR 0168).
 /// The scan ends at the first one; Figure 8's is the 454th.
@@ -539,9 +689,20 @@ fn the_simulation_catches_planted_bugs() {
         (Planted::VotesForAnyLog, "committed another entry"),
         (Planted::VotesForAnyLog, "diverge before"),
         (Planted::ForgetsItsVote, "two leaders in term"),
+        (Planted::ChangesWhilePending, "committed another entry"),
+        (Planted::ChangesBeforeReady, "committed another entry"),
     ] {
+        // Ongaro's counterexample to a change before the leader's first
+        // entry has committed starts from four voters: none of 3,400 seeds
+        // of three voters and two spares loses a committed entry to it.
+        let sim = |seed| match bug {
+            Planted::ChangesWhilePending | Planted::ChangesBeforeReady => {
+                run_changing(seed, &[1, 2, 3, 4], &[5], Some(bug))
+            }
+            _ => run(seed, &[1, 2, 3], Some(bug)),
+        };
         let caught = (1..=3_400).any(|seed| {
-            let Err(panic) = std::panic::catch_unwind(|| run(seed, &[1, 2, 3], Some(bug))) else {
+            let Err(panic) = std::panic::catch_unwind(|| sim(seed)) else {
                 return false;
             };
             let what = panic
@@ -554,6 +715,44 @@ fn the_simulation_catches_planted_bugs() {
         });
         assert!(caught, "no seed of {bug:?}: {broken}");
     }
+}
+
+/// A leader changes the membership only once an entry of its term has
+/// committed, and not while a change is uncommitted: the core's checks at the
+/// moment of the proposal, which hold when the leadership or the pending
+/// change moved after the member's planner looked (#1190).
+#[test]
+fn a_leader_changes_the_membership_once_ready_and_one_change_at_a_time() {
+    let saved = Persistent {
+        configs: vec![(0, Membership::voters([1]))],
+        ..Persistent::default()
+    };
+    let mut raft = Raft::new(cfg(1, 43), saved, 0, 0);
+    while raft.role() != Role::Leader {
+        raft.tick();
+    }
+    let learner = Membership {
+        voters: [1].into(),
+        learners: [2].into(),
+    };
+    // Its first entry is reserved and not yet fsynced.
+    assert_eq!(
+        raft.propose_config(learner.clone()),
+        Err(RaftError::NotReady)
+    );
+    raft.local_persisted(1);
+    assert_eq!(raft.propose_config(learner), Ok(2));
+    let promoted = Membership::voters([1, 2]);
+    assert_eq!(raft.check_config(&promoted), Err(RaftError::ConfigPending));
+    raft.local_persisted(2);
+    assert_eq!(raft.propose_config(promoted), Ok(3));
+    // Two voters now: its own fsync does not commit the promotion.
+    raft.local_persisted(3);
+    assert_eq!(raft.commit(), 2);
+    assert_eq!(
+        raft.propose_config(Membership::voters([1])),
+        Err(RaftError::ConfigPending)
+    );
 }
 
 /// A vote is persisted before its answer goes out and holds after a restart.
