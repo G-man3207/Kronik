@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (2026-11-13). The scripts and drivers passed on 2026-11-14 through the manual `isolation` workflow (Evidence boundary; amendment 2026-12-04).
 - **Date:** 2026-11-07
-- **Updated:** 2026-12-04 (the runs and the run bounds)
+- **Updated:** 2026-12-04 (the runs and the run bounds), 2026-12-08 (the run bound in the body and its commands)
 
 ## Decision
 
@@ -85,7 +85,7 @@ The fixture's containment is bounded, but it is not a sandbox for the proof itse
 Build the product, the explicit helper targets and probe/PG/payments OCI layouts beforehand. Select free numeric UID/GID/operator IDs and subordinate ranges; the helper validates them rather than mutating host identity databases. Then run (for the bounds, see the amendment of 2026-12-04):
 
 ```sh
-timeout --signal=TERM --kill-after=10s 1800s bash scripts/proof-rootless.sh \
+timeout --signal=TERM --kill-after=10s 3900s bash scripts/proof-rootless.sh \
   HELPER PRODUCT PROBE_LAYOUT PG_LAYOUT PAYMENTS_LAYOUT OUTPUT_PARENT \
   UID GID SUBID OPERATOR_UID
 ```
@@ -95,14 +95,14 @@ Appending `--microvm TOOLS_DIR` selects the required real-KVM boundary and Postg
 Before any VM actor boot, that same service's owned user/mount namespace runs the produced `mke2fs -d DIRECTORY`, `debugfs` and `e2fsck` tools. The mandatory oracle checks logical UID12345/GID23456 against real mapped host owners, file capability and binary user-xattr bytes, hardlink inode identity, file content/mode, source-root mode/owner/xattr/mtime, future mtimes beyond2038, byte-identical images despite different host construction times, and the explicit data-root owner override. It never mounts an ext4 image, changes host IDs/policy, or substitutes tar/libarchive population. Tool hashes and inode observations are retained.
 
 
-The owned containment parent is bounded to 2 CPUs, 2 GiB, 1,024 tasks and 1,800 seconds (amendment 2026-12-04); the generated product unit retains its own limits. Every required prerequisite/error/FAIL is nonzero. Missing KVM does not become a skipped or negative-only successful microVM job.
+The owned containment parent is bounded to 2 CPUs, 2 GiB and 1,024 tasks, and its runtime to `--max-runtime` (3,600 seconds by default; amendment 2026-12-04); the generated product unit retains its own limits. Every required prerequisite/error/FAIL is nonzero. Missing KVM does not become a skipped or negative-only successful microVM job.
 
 `scripts/proof-rootless.sh` is written for an Ubuntu 24.04 host with systemd 255 and the kernel's AppArmor restriction on unprivileged user namespaces active, because that is the brief's install target. Kronik does not handle that restriction. It had not been tested there when this was written, so the wrapper was a test of whether it works, not a claim that it does; the proofs have since passed there (amendment 2026-12-04). It is not a CI step; the manual `isolation` workflow runs it, and the microVM job, on GitHub-hosted runners ([ADR 0133](0133-isolation-proofs-on-hosted-runners.md)), and CI's `foreign` step runs a bounded hostile-actor test under the root daemon.
 
 On another host, use the same prebuilt artifacts and allocated IDs but invoke the non-shipped helper and conformance entry point explicitly (for the bounds, see the amendment of 2026-12-04). The result then says nothing about Ubuntu 24.04:
 
 ```sh
-timeout --signal=TERM --kill-after=120s 1800s \
+timeout --signal=TERM --kill-after=120s 3900s \
   bash -s -- "$HELPER" "$OUTPUT_PARENT" "$PRODUCT" "$PROBE_LAYOUT" \
   "$PG_LAYOUT" "$PAYMENTS_LAYOUT" "$UID_NUMBER" "$GID_NUMBER" \
   "$SUBID" "$OPERATOR_UID" <<'SH'
@@ -155,4 +155,4 @@ A started sandbox has thirty seconds to answer on its port, and a microVM's firs
 Two things above described the tree of 2026-11-07:
 
 - **Runs.** The status line, the microVM paragraph of "Required runner contract", the disk estimate and the AppArmor paragraph said that nothing had run. The boundary driver, the installed fixture with the program proof and the microVM oracle passed on 2026-11-14 through the manual `isolation` workflow ([ADR 0133](0133-isolation-proofs-on-hosted-runners.md)) on GitHub-hosted Ubuntu 24.04 runners with systemd 255: the gVisor level once with Ubuntu's AppArmor restriction on unprivileged user namespaces active and once with it lifted, the microVM level with it active ("Evidence boundary"; [ADR 0095](0095-pinned-firecracker-guest.md) lists the M20 runs and their hosts). Kronik still does nothing about the restriction ([ADR 0060](0060-non-root-daemon-user-namespace.md)). The 12 GiB stays an estimate: a run records the free disk at its start (`disk_free_bytes` in `host-facts.json`), not what the proof used.
-- **Run bounds.** The containment parent's runtime is not bounded to 1,800 seconds. It is `--max-runtime`, the transient manager's `RuntimeMaxSec`, 3,600 seconds by default (`DEFAULT_MAX_RUNTIME_SECS` in `crates/kronik/tests/support/proof_guard.rs`, used by `crates/kronik/tests/isolation_fixture.rs`), as "Where the proof may run" says. The outer `timeout` must exceed it: the header of `scripts/proof-rootless.sh` gives 3,900 seconds, and the two commands above, with their 1,800 seconds, would end a proof that runs to the default bound. The CPU, memory and task bounds (2 CPUs, 2 GiB, 1,024 tasks) are unchanged. The `isolation` workflow passes `--max-runtime 7200` to the M21 fixture and `--max-runtime 9000` to the M20 one (`.github/workflows/isolation.yml`).
+- **Run bounds.** The body gave the containment parent's runtime as 1,800 s, and its two commands the same outer `timeout`. The runtime is `--max-runtime`, the transient manager's `RuntimeMaxSec`, 3,600 seconds by default (`DEFAULT_MAX_RUNTIME_SECS` in `crates/kronik/tests/support/proof_guard.rs`, used by `crates/kronik/tests/isolation_fixture.rs`), as "Where the proof may run" says. The outer `timeout` must exceed it, or it ends a proof that runs to the default bound: the header of `scripts/proof-rootless.sh` gives 3,900 seconds. Since 2026-12-08 the two commands give it too, and the body names `--max-runtime` as the bound. The CPU, memory and task bounds (2 CPUs, 2 GiB, 1,024 tasks) are unchanged. The `isolation` workflow passes `--max-runtime 7200` to the M21 fixture and `--max-runtime 9000` to the M20 one (`.github/workflows/isolation.yml`).
