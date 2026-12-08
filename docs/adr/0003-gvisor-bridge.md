@@ -1,8 +1,9 @@
 # 0003. Foreign actors in gVisor: runsc without KVM, bridged with `runsc port-forward --stream`
 
 - **Status:** Accepted
-- **Date:** 2026-10-25, amended 2026-12-03 (sandbox metrics, installation)
-  and 2026-12-04 (sandbox id, overlay medium, the doctor's sandbox check)
+- **Date:** 2026-10-25, amended 2026-12-03 (sandbox metrics, installation),
+  2026-12-04 (sandbox id, overlay medium, the doctor's sandbox check) and
+  2026-12-08 (zstd layers, the nonroot service)
 
 ## Context
 
@@ -106,7 +107,7 @@ Kronik builds bundles as `oci-tool bundle` does:
   rootfs, `..` never leaves it, entries containing `..` are rejected, and
   files are created with `O_CREAT|O_EXCL`. Device nodes and FIFOs are
   skipped. Layer media types in the spike: OCI and Docker tar and tar+gzip;
-  zstd layers still need a decoder in M7.
+  M7 added OCI tar+zstd (amendment 2026-12-08).
 - `config.json` comes from the image config (`Entrypoint` + `Cmd`, `Env`,
   `WorkingDir`, `User` resolved through the image's own `/etc/passwd` and
   `/etc/group`) plus operator overrides. `noNewPrivileges` is set,
@@ -260,8 +261,10 @@ quota the numbers are similar except for the tails.
   memory limit. Thread pools sized from the CPU count get 2 threads.
 - The spike's test image, a static echo server packed into a local OCI layout
   by `oci-tool pack`, is a starting point for `examples/foreign-echo`.
-- The daemon and runsc run as root in v0.1, as the brief says. Rootless
-  runsc (M21) must recheck the namespace setup and port-forward.
+- The daemon and runsc ran as host root in v0.1, as the brief said. Since
+  M21 the default service runs the daemon as an ordinary host user and
+  runsc as uid 0 of the pinned Kronik user namespace, and `kronik serve
+  --init --root` installs the root service (amendment 2026-12-08).
 - **Known limitations to document** for foreign actors:
   - gVisor implements most, not all, of the Linux syscall ABI; some syscalls,
     ioctls and `/proc` and `/sys` files are missing or partial, and some
@@ -290,7 +293,8 @@ quota the numbers are similar except for the tails.
     available; `platform = "kvm"` without it is `KVM_UNAVAILABLE`.
   - cgroup v2 is mounted and the `cpu`, `memory` and `pids` controllers are
     available to Kronik's subtree.
-  - The daemon runs as root (v0.1) and can create network namespaces.
+  - The daemon runs as root (v0.1) and can create network namespaces. (For
+    the nonroot service, `kronik doctor --rootless`: amendment 2026-12-08.)
   - A smoke test starts a minimal sandbox with the chosen flags, connects
     through `port-forward --stream` and deletes it. It takes about 0.15 s and
     catches seccomp, AppArmor and systrap problems on unusual hosts. (The
@@ -352,3 +356,26 @@ Three statements above describe the spike, and the code has moved on:
   of 30 s. It does not connect through `port-forward --stream`. A failure
   is `FOREIGN_UNAVAILABLE`, and only a warning unless the configuration
   asks for KVM.
+
+## Amendment (2026-12-08): zstd layers and the nonroot service
+
+Two statements above describe v0.1, and the code has moved on:
+
+- **zstd layers (§4).** M7 decodes OCI `tar+zstd` layers, the
+  distributable and the nondistributable media type, with the pure-Rust
+  `ruzstd` (`crates/kronik-foreign/src/oci.rs`; [the M7
+  design](../design/m7-foreign.md), §4). No decoder is missing.
+- **Who runs as root (Consequences).** The daemon and runsc no longer run
+  as host root in the default installation. From 0.7.0, `kronik serve
+  --init` installs the nonroot service ([ADR 0062](0062-non-root-systemd-units.md),
+  amendment of 2026-12-05): the daemon runs as the `kronik` user in its
+  delegated cgroup, and runsc runs as uid 0 inside the pinned Kronik user
+  namespace, with namespace-local authority only and no `--rootless` flag
+  ([ADR 0060](0060-non-root-daemon-user-namespace.md),
+  [ADR 0061](0061-runsc-in-the-kronik-user-namespace.md)); the M21 proofs
+  ran the bridge and the loopback-only network namespace there
+  ([ADR 0064](0064-foreign-isolation-conformance.md)). `kronik serve --init --root`
+  installs the root service, which runs the daemon and runsc as host root
+  as v0.1 did. `kronik doctor` checks that it runs as root as before;
+  `kronik doctor --rootless` checks what the nonroot service needs instead
+  ([ADR 0062](0062-non-root-systemd-units.md), "Doctor and proof").
