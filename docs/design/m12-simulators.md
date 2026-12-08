@@ -34,7 +34,7 @@ next configuration epoch, with an `Audit` (token, reason, wall time):
 | Field | Meaning |
 | --- | --- |
 | `target` | `http:<host>` or `foreign:<name>`: the capability target, exact host (no wildcards). |
-| `stubs` | Stub rules for the target, in order: `method` (optional), `url_prefix` (must start with `http://<host>` or `https://<host>` of the target, or `foreign://<name>`), `status`, `headers`, `body`, or `error` (`network`, `timeout`, `too-large`, `denied`). |
+| `stubs` | Stub rules for the target, in order: `method` (optional), `url_prefix` (must start with `http://<host>` or `https://<host>` of the target, an IPv6 literal in brackets as a fetch URL spells it, `http://[::1]/` on `http:::1`, or `foreign://<name>`), `status`, `headers`, `body`, or `error` (`network`, `timeout`, `too-large`, `denied`). |
 | `contract` | An OpenAPI 3 document as JSON, or empty: the JSON value the API received, serialized compactly (not the file's bytes; at most 1 MiB). Its digest (`b3:` + hex) is BLAKE3 of those bytes, so it differs from a hash of the file. |
 | `neighbor` | `RecordedNeighbor` on for the target. |
 | `model` | `ModelSimulator` allowed for the target. |

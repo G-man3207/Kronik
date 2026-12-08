@@ -9,6 +9,7 @@
 use kronik_proto::log::v1 as pb;
 use prost::Message as _;
 
+use crate::config::http_capability_host;
 use crate::contract::Contract;
 use crate::http::{parse_url, target_of};
 
@@ -147,7 +148,8 @@ pub fn check_config(m: &pb::SimulatorConfig) -> Result<(), String> {
             })?;
         let on_host = rest
             .strip_prefix(host)
-            .is_some_and(|after| after.is_empty() || after.starts_with(['/', ':', '?']));
+            .is_some_and(|after| after.is_empty() || after.starts_with(['/', ':', '?']))
+            || prefix_host(rest).is_some_and(|h| h == http_capability_host(host));
         if !on_host {
             return Err(format!(
                 "stub url_prefix {:?} is not on the target's host {host}",
@@ -179,6 +181,15 @@ pub fn check_config(m: &pb::SimulatorConfig) -> Result<(), String> {
         Contract::parse(&m.contract)?;
     }
     Ok(())
+}
+
+/// The host of a stub's URL prefix, `rest` after its scheme, spelled as an
+/// `http:` grant spells it: an IPv6 literal without its brackets, so
+/// `http://[::1]/` is on `http:::1` (#1329). `None` without one host.
+fn prefix_host(rest: &str) -> Option<String> {
+    let authority = rest.split(['/', '?']).next()?;
+    let parsed: http::uri::Authority = authority.parse().ok()?;
+    (!authority.contains('@')).then(|| http_capability_host(parsed.host()))
 }
 
 /// A synthetic OK answer with an HTTP response, labeled `simulator`.
@@ -593,5 +604,54 @@ mod tests {
         assert_eq!(answer.record.grounding, pb::Grounding::Synthetic as i32);
         assert_eq!(answer.record.fingerprint, req.fingerprint);
         assert_eq!(answer.record.ordinal, req.ordinal);
+    }
+
+    /// A stub is on its target by host, IPv6 brackets or not (#1329).
+    #[test]
+    fn a_stub_is_on_the_target_by_its_host() {
+        let config = |target: &str, prefix: &str| pb::SimulatorConfig {
+            target: target.into(),
+            stubs: vec![pb::StubRuleSpec {
+                url_prefix: prefix.into(),
+                status: 200,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (target, prefix) in [
+            ("http:::1", "http://[::1]/v1/"),
+            ("http:::1", "http://[::1]:8080/x"),
+            ("http:::1", "http://[::1]"),
+            ("http:2001:db8::1", "https://[2001:db8::1]/v1/"),
+            // The form the check accepted before stays accepted.
+            ("http:::1", "http://::1/"),
+            ("http:api.example.com", "https://api.example.com/v1/"),
+            ("http:api.example.com", "https://api.example.com:8443/v1/"),
+            ("http:api.example.com", "https://api.example.com?q"),
+            ("foreign:billing", "foreign://billing/charges"),
+        ] {
+            let r = check_config(&config(target, prefix));
+            assert!(r.is_ok(), "{target} {prefix}: {r:?}");
+        }
+        for (target, prefix) in [
+            ("http:::1", "http://127.0.0.1/"),
+            ("http:::1", "http://[::2]/"),
+            ("http:2001:db8::1", "https://[2001:db8::2]/"),
+            ("http:2001:db8::1", "https://[2001:db8::1:2]/"),
+            ("http:api.example.com", "https://api.example.com.evil/"),
+            ("http:api.example.com", "https://api.example.community/"),
+            ("http:api.example.com", "https://elsewhere.example.com/"),
+            ("http:api.example.com", "https://[api.example.com]/"),
+            ("http:api.example.com", "https://user@api.example.com/"),
+            ("http:api.example.com", "https://api.example.com.evil/"),
+            ("foreign:billing", "foreign://billing2/"),
+        ] {
+            let r = check_config(&config(target, prefix));
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("is not on the target's host")),
+                "{target} {prefix}: {r:?}"
+            );
+        }
     }
 }

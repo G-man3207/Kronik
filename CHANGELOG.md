@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A stub on an IPv6 target takes the URL a guest sends (#1329).** An
+  `http:` target stores an IPv6 literal without brackets (`http:::1`), and
+  the check that a stub's `url_prefix` is on its target compared the two as
+  text, so `kronik stubs set` refused `http://[::1]/v1/` and accepted only
+  `http://::1/`, a URL no guest can fetch. The check now compares the
+  prefix's host as a grant does, brackets or not: `http://[::1]/v1/` and
+  `https://[2001:db8::1]:8443/` are on their targets, and a prefix on any
+  other host is still refused.
 - **A table holds 100,000 elements, and the reference says so (#1319).**
   The limits reference and ADR 0001 said a guest could grow a table to
   1,000,000 elements, and the runtime's limiter allowed that, but the
