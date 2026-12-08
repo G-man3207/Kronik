@@ -342,7 +342,65 @@ fn samples() -> Vec<Record> {
                 record: Some(operator_turn(pb::MessageSource::Operator, true)),
             })),
         }),
+        cluster_member(1, false, audit("first member")),
+        cluster_member(2, false, audit("second member")),
+        cluster_member(2, true, audit("decommission")),
     ]
+}
+
+/// A member's record of shard 0's log (#1196).
+fn cluster_member(node: u64, removed: bool, audit: Option<pb::Audit>) -> Record {
+    Record::ClusterMeta(pb::ClusterMeta {
+        change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+            node,
+            address: format!("192.0.2.{node}:7480"),
+            gateway: format!("192.0.2.{node}:80"),
+            removed,
+            audit,
+            ..Default::default()
+        })),
+    })
+}
+
+/// #1196: `cluster init`, `join` and `leave` each have a line, with the
+/// member and its addresses. A member's record without an audit, written
+/// before there was one, has no line, and nor do the cluster's other
+/// records.
+#[test]
+fn membership_records_have_a_line_each() {
+    for (record, action) in [
+        (cluster_member(1, false, audit("first")), "cluster.init"),
+        (cluster_member(3, false, audit("third")), "cluster.join"),
+        (cluster_member(3, true, audit("gone")), "cluster.leave"),
+        (cluster_member(1, true, audit("gone")), "cluster.leave"),
+    ] {
+        let lines = export(9, &record);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            (lines[0].kind.as_str(), lines[0].action.as_str()),
+            ("cluster_member", action)
+        );
+        assert_eq!(lines[0].token_id, "token:ci");
+        assert_eq!(lines[0].at_wall_ms, WALL);
+        assert!(
+            lines[0].details["address"]
+                .as_str()
+                .unwrap()
+                .starts_with("192.0.2.")
+        );
+    }
+    let shards = Record::ClusterMeta(pb::ClusterMeta {
+        change: Some(pb::cluster_meta::Change::Shards(pb::ClusterShards {
+            count: 4,
+        })),
+    });
+    for record in [
+        cluster_member(2, false, None),
+        cluster_member(2, true, None),
+        shards,
+    ] {
+        assert!(export(9, &record).is_empty(), "{record:?}");
+    }
 }
 
 fn all_lines() -> Vec<Line> {
@@ -490,7 +548,12 @@ fn simulator_guard_and_rebase_project_actual_records() {
         rebase.details["kinds"][0]["code_hash"],
         format!("b3:{}", "ab".repeat(32))
     );
-    let rebased = records.last().unwrap();
+    let rebased = records
+        .iter()
+        .find(|r| {
+            matches!(r, Record::StateRebase(r) if matches!(r.part, Some(pb::state_rebase::Part::Turn(_))))
+        })
+        .unwrap();
     assert!(export(1, rebased).is_empty());
     let Record::StateRebase(mut changed) = records.iter().find(|r| {
         matches!(r, Record::StateRebase(r) if matches!(r.part, Some(pb::state_rebase::Part::Switch(_))))
@@ -764,13 +827,15 @@ fn class(record: &Record) -> Class {
             Some(pb::state_rebase::Part::Switch(_)) => Class::Record,
             _ => Class::Copy,
         },
+        // A member's record with the audit of `cluster init`, `join` or
+        // `leave` (#1196); the cluster's other records have no line.
+        Record::ClusterMeta(_) => Class::Record,
         Record::TurnRecord(_) => Class::Turn,
         Record::TurnBegin(_) | Record::BranchCreated(_) => Class::Copy,
         Record::EffectResult(_)
         | Record::SnapshotMarker(_)
         | Record::ClusterTerm(_)
         | Record::ClusterConfig(_)
-        | Record::ClusterMeta(_)
         | Record::OutboxDelivered(_) => Class::None,
     }
 }
@@ -781,8 +846,10 @@ fn class(record: &Record) -> Class {
 #[test]
 fn every_record_with_an_audit_is_classified() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");
-    let files = ["common", "input", "turn", "config", "branch", "effects"]
-        .map(|n| root.join(format!("kronik/log/v1/{n}.proto")));
+    let files = [
+        "common", "input", "turn", "config", "branch", "effects", "cluster",
+    ]
+    .map(|n| root.join(format!("kronik/log/v1/{n}.proto")));
     let fds = protox::compile(&files, [&root]).unwrap();
     let fields: HashMap<String, Vec<String>> = fds
         .file

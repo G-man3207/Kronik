@@ -407,8 +407,11 @@ The audit log is the log. The exporter writes one JSON line per **audited
 record** of main's log, in LSN order. An audited record is:
 - a record of kind 4–10, 12, 13, 15 (`SimulatorConfig`, M12), 17
   (`GuardTriggered`, M11), 16 when it is a rebase's switch (`StateRebase`,
-  M13; its rebased turns are the fork's, not operator actions), or 40 (the
-  new `AuditEvent`, §4.2);
+  M13; its rebased turns are the fork's, not operator actions), 40 (the
+  new `AuditEvent`, §4.2), or 52 when it is a member's record with the
+  audit of `kronik cluster init`, `join` or `leave` (`ClusterMeta`, M16,
+  #1196; a member's record written before it had one has no line, and the
+  cluster's other records are bookkeeping);
 - a `TurnRecord` whose input is a message with source `OPERATOR` or
   `DEAD_LETTER_RESEND`, which carries `MessageInput.audit`;
 - each `secret.reveal` effect of any `TurnRecord` (the brief says
@@ -604,6 +607,7 @@ One object per line, UTF-8, `\n`-terminated, keys in this order:
 | SimulatorConfig | `simulators.set` | `target`, `stubs` (a count), `contract` (a flag: whether one is set), `neighbor`, `model` |
 | GuardTriggered | `watch.guard` | `watch_id`, `guard`, `action`, `outcome`, `deployment_epoch`, `rollback_epoch` |
 | StateRebase (switch) | `rollback.rebase` | `rebase_id`, `rolled_back_epoch`, `base_lsn`, `turns`, `diff_hash`, `irreversible_effects` |
+| ClusterMeta (member, kind `cluster_member`) | `cluster.leave` when it marks the member removed, otherwise `cluster.init` for member 1 (the member `init` makes) and `cluster.join` for any other | `node`, `address`, `gateway` |
 | AuditEvent | its `action` | `target` and `details` |
 | operator send / resend | `send` or `resend` | `actor` (per §3.5), `message` (the name; never the body), `resend_of` |
 | `secret.reveal` effect | `secret.reveal` | `effect` (ordinal), `actor` (per §3.5), `secret` (the name), `version`, `status` |

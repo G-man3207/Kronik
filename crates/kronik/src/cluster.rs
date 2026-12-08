@@ -2614,7 +2614,7 @@ async fn handle_join(
     }
     // The id is chosen where it is recorded, one join at a time (#1172).
     let node = member
-        .add(req.advertise.clone(), req.gateway.clone())
+        .add(req.advertise.clone(), req.gateway.clone(), None)
         .await
         .map_err(|e| anyhow!("adding the member at {}: {e}", req.advertise))?;
     let (cert, key) = issue(cluster_id, &read(dir, "ca.key")?, node)?;
@@ -2850,7 +2850,7 @@ async fn leaving(member: &Member, me: NodeId, links: &Links) -> anyhow::Result<(
     let leader = member.leader();
     if !member.is_removed() {
         match &leader {
-            Some(l) if l.node == me => member.remove(me).await.map_err(|e| anyhow!(e))?,
+            Some(l) if l.node == me => member.remove(me, None).await.map_err(|e| anyhow!(e))?,
             Some(l) => {
                 let (code, why) =
                     transport::call(&l.address, links.client_config(), "/remove", Bytes::new())
@@ -2958,7 +2958,7 @@ async fn remove(member: &Member, from: NodeId) -> anyhow::Result<(u16, Bytes)> {
     if member.status().role != Some(Role::Leader) {
         return Ok((503, Bytes::from_static(b"not the leader of shard 0")));
     }
-    member.remove(from).await.map_err(|e| anyhow!(e))?;
+    member.remove(from, None).await.map_err(|e| anyhow!(e))?;
     tracing::info!(member = from, "a member leaves the cluster");
     Ok((200, Bytes::new()))
 }

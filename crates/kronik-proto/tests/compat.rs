@@ -1296,6 +1296,27 @@ fn cluster_records_v1() {
                 labels: [("zone".to_owned(), "east".to_owned())].into(),
                 removed: false,
                 gateway: "192.0.2.2:80".into(),
+                audit: None,
+            })),
+        }),
+    );
+    // `ClusterMember.audit` (field 6, #1196): the command that added the
+    // member or marked it removed. The record above, written without it,
+    // still decodes.
+    decoded(
+        "cluster-meta-member-audit-v1",
+        &Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+                node: 2,
+                address: "192.0.2.2:7480".into(),
+                removed: true,
+                gateway: "192.0.2.2:80".into(),
+                audit: Some(pb::Audit {
+                    token_id: "unix:uid=0".into(),
+                    reason: "decommission".into(),
+                    wall_time_ms: 1_793_000_000_000,
+                }),
+                ..Default::default()
             })),
         }),
     );

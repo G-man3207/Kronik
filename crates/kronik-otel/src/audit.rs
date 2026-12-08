@@ -835,13 +835,37 @@ fn projected_lines(
                 ));
             }
         }
+        // A membership command (#1196): `init` records member 1, `join` the
+        // others, `leave` marks one removed. A record without the command's
+        // audit, written before there was one, has no line.
+        Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Member(m)),
+        }) if m.audit.is_some() => {
+            let action = if m.removed {
+                "cluster.leave"
+            } else if m.node == 1 {
+                "cluster.init"
+            } else {
+                "cluster.join"
+            };
+            let details =
+                obj(json!({"node": m.node, "address": m.address, "gateway": m.gateway}));
+            out.push(line(
+                "cluster_member",
+                action,
+                m.audit.as_ref(),
+                None,
+                details,
+            ));
+        }
         Record::AuditEvent(a) => audit_event_lines(a, positions, ctx, &line, &mut out)?,
         Record::TurnRecord(t) => turn_lines(t, ctx, &line, &mut out)?,
         Record::TurnBegin(_)
         | Record::EffectResult(_)
         | Record::BranchCreated(_)
         | Record::SnapshotMarker(_)
-        // Consensus bookkeeping (M16): no operator action of its own.
+        // Consensus bookkeeping (M16): no operator action of its own. The
+        // cluster's other records are bookkeeping too.
         | Record::ClusterTerm(_)
         | Record::ClusterConfig(_)
         | Record::ClusterMeta(_)
