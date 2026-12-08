@@ -172,14 +172,17 @@ impl SecretStoreData for SecretCacheData {
     }
     fn sql_aborted(&self, name: &str, physical: u64, ticket: u64) {
         let mut state = lock(&self.state);
-        if let Some(pending) = state
+        let drop_pending = state
             .names
-            .get_mut(name)
-            .and_then(|slot| slot.file_mutation.as_mut())
-            && pending.ticket == ticket
-            && pending.physical == physical
-        {
-            pending.running = false;
+            .get(name)
+            .and_then(|slot| slot.file_mutation.as_ref())
+            .is_some_and(|pending| {
+                pending.ticket == ticket && pending.physical == physical && !pending.sql_committed
+            });
+        if drop_pending && let Some(slot) = state.names.get_mut(name) {
+            // Nothing was committed, so a later certification reads the store
+            // as it stands. Leaving current_unknown set cannot be cleared.
+            slot.file_mutation = None;
         }
         drop(state);
         self.changed.notify_waiters();
@@ -494,31 +497,95 @@ impl SecretRuntime {
         required: &BTreeMap<(String, u64), pb::SecretVersion>,
     ) -> Result<(), ApiError> {
         for (name, ticket) in captured {
-            let file = self.file.clone();
-            let physical_name = name.clone();
-            let current = self
-                .env
-                .blocking("native-file-current-source", move || {
-                    file.current_meta(&physical_name)
-                })
-                .await
-                .ok_or_else(unavailable)?
-                .map_err(|_| unavailable())?;
-            let Some(current) = current else {
+            let pending = {
+                let state = lock(&self.cache.state);
+                state
+                    .names
+                    .get(name)
+                    .and_then(|slot| slot.file_mutation.as_ref())
+                    .filter(|pending| pending.ticket == *ticket)
+                    .map(|pending| {
+                        (
+                            pending.physical,
+                            pending.running,
+                            pending.sql_committed,
+                            pending.current_unknown,
+                        )
+                    })
+            };
+            let Some((physical, running, sql_committed, current_unknown)) = pending else {
                 continue;
             };
-            let row = required
-                .values()
-                .find(|row| {
+            if !current_unknown {
+                continue;
+            }
+            if running || !sql_committed {
+                return Err(unavailable());
+            }
+            let file = self.file.clone();
+            let physical_name = name.clone();
+            let (current, floor, present) = self
+                .env
+                .blocking("native-file-current-source", move || {
+                    let current = file
+                        .current_meta(&physical_name)
+                        .map_err(|_| unavailable())?;
+                    let floor = file
+                        .stored_deletion_floor(&physical_name)
+                        .map_err(|_| unavailable())?;
+                    let present = file
+                        .has_version(&physical_name, physical)
+                        .map_err(|_| unavailable())?;
+                    Ok::<_, ApiError>((current, floor, present))
+                })
+                .await
+                .ok_or_else(unavailable)??;
+            if let Some(current) = current.as_ref()
+                && let Some(row) = required.values().find(|row| {
                     active(row)
                         && !row.deleted
                         && row.backend == "file"
                         && row.canonical_ref == *name
                         && row.source_version.parse::<u64>().ok() == Some(current.version)
                 })
+            {
+                self.finish_current_file_change(row, *ticket).await?;
+                continue;
+            }
+            // Committed, but the command never published an active row (the
+            // directory sync failed). Settle from the store; do not sync.
+            if !committed_write_landed(physical, current.as_ref(), floor.as_ref(), present) {
+                return Err(unavailable());
+            }
+            let mut state = lock(&self.cache.state);
+            let pending = state
+                .names
+                .get_mut(name)
+                .and_then(|slot| slot.file_mutation.as_mut())
+                .filter(|pending| {
+                    pending.ticket == *ticket && !pending.running && pending.sql_committed
+                })
                 .ok_or_else(unavailable)?;
-            self.finish_current_file_change(row, *ticket).await?;
+            pending.current_unknown = false;
         }
         Ok(())
+    }
+}
+
+/// A committed built-in write is visible: it is the current row, a newer row
+/// is current and this version is stored, or a deletion floor covers it.
+fn committed_write_landed(
+    physical: u64,
+    current: Option<&kronik_privacy::SecretMeta>,
+    floor: Option<&kronik_privacy::SecretDeletionFloor>,
+    present: bool,
+) -> bool {
+    if floor.is_some_and(|floor| floor.through_version >= physical) {
+        return current.is_none_or(|meta| meta.version > physical);
+    }
+    match current {
+        Some(meta) if meta.version == physical => true,
+        Some(meta) if meta.version > physical && present => true,
+        _ => false,
     }
 }
