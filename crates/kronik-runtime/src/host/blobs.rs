@@ -460,10 +460,13 @@ impl TurnHost {
         if self.holds_now(&blob.hash)? {
             return Ok(Ok(()));
         }
-        let was = self.held_at_start(&blob.hash)?.is_some();
-        if !was && self.would_charge(std::slice::from_ref(&blob))? > self.limits.blob_bytes {
+        // A release frees its bytes at once, including one held at the
+        // start: another hold may already have taken them.
+        if self.would_charge(std::slice::from_ref(&blob))? > self.limits.blob_bytes {
             return Ok(Err(wit::BlobError::QuotaExceeded));
         }
+        let was = self.held_at_start(&blob.hash)?.is_some();
+        // Re-holding undoes this turn's release, so it is not another change.
         if !was && self.blob_state.changes() >= MAX_HOLD_CHANGES {
             return Ok(Err(invalid(format!(
                 "a turn changes at most {MAX_HOLD_CHANGES} holds"
@@ -681,6 +684,11 @@ impl wit::HostWriter for TurnHost {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use pb::blob_ref_op::Kind;
+
     use super::*;
 
     fn blob(n: u8) -> pb::BlobRef {
@@ -724,5 +732,242 @@ mod tests {
                 (pb::blob_ref_op::Kind::Retain as i32, blob(3).hash),
             ]
         );
+    }
+
+    /// Holds named at the start of the turn, and the writers `put` uses.
+    struct QuotaBlobs {
+        held: Mutex<BTreeMap<String, pb::BlobRef>>,
+        writers: Mutex<BTreeMap<u64, Vec<u8>>>,
+        next: AtomicU64,
+    }
+
+    impl QuotaBlobs {
+        fn new(held: impl IntoIterator<Item = pb::BlobRef>) -> Self {
+            Self {
+                held: Mutex::new(held.into_iter().map(|b| (b.hash.clone(), b)).collect()),
+                writers: Mutex::new(BTreeMap::new()),
+                next: AtomicU64::new(1),
+            }
+        }
+
+        fn charged(&self) -> u64 {
+            self.held.lock().unwrap().values().map(|b| b.size).sum()
+        }
+
+        /// Applies the turn's net hold ops, as the scheduler does at commit.
+        fn commit(&self, host: &crate::host::TurnHost) {
+            let mut held = self.held.lock().unwrap();
+            for op in host.blob_state.ops() {
+                let blob = op.blob.unwrap();
+                if op.kind == Kind::Release as i32 {
+                    held.remove(&blob.hash);
+                } else {
+                    assert_eq!(op.kind, Kind::Retain as i32);
+                    held.insert(blob.hash.clone(), blob);
+                }
+            }
+        }
+    }
+
+    impl BlobHost for QuotaBlobs {
+        fn read(
+            &self,
+            _: &pb::BlobRef,
+            _: u64,
+            _: u32,
+        ) -> BoxFuture<'static, Result<Vec<u8>, BlobHostError>> {
+            Box::pin(async { Err(BlobHostError::Host("unread".into())) })
+        }
+        fn create(&self, _: Option<String>) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            self.writers.lock().unwrap().insert(id, Vec::new());
+            Box::pin(async move { Ok(id) })
+        }
+        fn write(
+            &self,
+            writer: u64,
+            chunk: Vec<u8>,
+        ) -> BoxFuture<'static, Result<(), BlobHostError>> {
+            self.writers
+                .lock()
+                .unwrap()
+                .get_mut(&writer)
+                .unwrap()
+                .extend_from_slice(&chunk);
+            Box::pin(async { Ok(()) })
+        }
+        fn finish(&self, writer: u64) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+            let bytes = self.writers.lock().unwrap().remove(&writer).unwrap();
+            let blob = pb::BlobRef {
+                hash: format!("b3:{}", blake3::hash(&bytes).to_hex()),
+                size: bytes.len() as u64,
+                subject: None,
+                key_version: 0,
+            };
+            Box::pin(async move { Ok(blob) })
+        }
+        fn discard(&self, writer: u64) {
+            self.writers.lock().unwrap().remove(&writer);
+        }
+        fn held(&self, hash: &str) -> Result<Option<pb::BlobRef>, BlobHostError> {
+            Ok(self.held.lock().unwrap().get(hash).cloned())
+        }
+        fn charged_bytes(&self) -> Result<u64, BlobHostError> {
+            Ok(self.charged())
+        }
+    }
+
+    fn sized(tag: u8, size: u64) -> pb::BlobRef {
+        pb::BlobRef {
+            hash: format!("b3:{}", format!("{tag:02x}").repeat(32)),
+            size,
+            subject: None,
+            key_version: 0,
+        }
+    }
+
+    fn turn(quota: u64, blobs: Arc<QuotaBlobs>) -> crate::host::TurnHost {
+        crate::host::TurnHost::new(crate::host::HostInit {
+            actor: kronik_core::ids::ActorRef {
+                kind: "media".into(),
+                key: "a".into(),
+            },
+            causal_key: kronik_core::causal::root("rehold".into()),
+            now_ms: 0,
+            seed: [2; 32],
+            limits: crate::host::TurnLimits {
+                blob_bytes: quota,
+                ..crate::host::TurnLimits::default()
+            },
+            subject: None,
+            state: None,
+            sql: None,
+            gate: None,
+            blobs: Some(blobs),
+            describe_only: false,
+        })
+    }
+
+    async fn release(host: &mut crate::host::TurnHost, blob: &pb::BlobRef) {
+        wit::Host::release(host, to_wit(blob))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn retain(
+        host: &mut crate::host::TurnHost,
+        blob: &pb::BlobRef,
+    ) -> Result<(), wit::BlobError> {
+        wit::Host::retain(host, to_wit(blob)).await.unwrap()
+    }
+
+    /// The next turn is charged what the committed ops leave held.
+    fn assert_next_charge(blobs: &QuotaBlobs, quota: u64) {
+        let charged = blobs.charged();
+        assert!(charged <= quota, "kept {charged}, quota {quota}");
+        assert_eq!(charged, quota);
+    }
+
+    /// Issue #1309: a blob held at the turn's start is not free to take
+    /// back once its bytes were given to another hold. A release and a
+    /// re-hold with nothing else in between still charges it once.
+    #[tokio::test]
+    async fn a_rehold_after_its_bytes_were_used_is_over_the_quota() {
+        let quota = 8u64;
+        let old = sized(1, quota);
+        let blobs = Arc::new(QuotaBlobs::new([old.clone()]));
+        let mut host = turn(quota, blobs.clone());
+        release(&mut host, &old).await;
+        let put = wit::Host::put(&mut host, vec![9; quota as usize])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                retain(&mut host, &old).await,
+                Err(wit::BlobError::QuotaExceeded)
+            ),
+            "re-hold after the freed bytes were used"
+        );
+        let ops: Vec<(i32, String)> = host
+            .blob_state
+            .ops()
+            .into_iter()
+            .map(|op| (op.kind, op.blob.unwrap().hash))
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                (Kind::Release as i32, old.hash.clone()),
+                (Kind::Retain as i32, put.hash),
+            ]
+        );
+        blobs.commit(&host);
+        assert!(!blobs.held.lock().unwrap().contains_key(&old.hash));
+        assert_next_charge(&blobs, quota);
+        // The following turn sees that charge and cannot grow past it.
+        let mut next = turn(quota, blobs);
+        assert!(matches!(
+            wit::Host::put(&mut next, vec![1]).await.unwrap(),
+            Err(wit::BlobError::QuotaExceeded)
+        ));
+
+        // Several smaller blobs that fill the quota, same sequence.
+        let parts = [sized(2, 3), sized(3, 3), sized(4, 2)];
+        let blobs = Arc::new(QuotaBlobs::new(parts.clone()));
+        let mut host = turn(quota, blobs.clone());
+        for part in &parts {
+            release(&mut host, part).await;
+        }
+        wit::Host::put(&mut host, vec![7; quota as usize])
+            .await
+            .unwrap()
+            .unwrap();
+        for part in &parts {
+            assert!(matches!(
+                retain(&mut host, part).await,
+                Err(wit::BlobError::QuotaExceeded)
+            ));
+        }
+        blobs.commit(&host);
+        for part in &parts {
+            assert!(!blobs.held.lock().unwrap().contains_key(&part.hash));
+        }
+        assert_next_charge(&blobs, quota);
+
+        // A release and a re-hold, with no other hold, charges the blob once
+        // and records no net change.
+        let blobs = Arc::new(QuotaBlobs::new([old.clone()]));
+        let mut host = turn(quota, blobs.clone());
+        release(&mut host, &old).await;
+        assert!(retain(&mut host, &old).await.is_ok());
+        assert!(host.blob_state.ops().is_empty());
+        blobs.commit(&host);
+        assert!(blobs.held.lock().unwrap().contains_key(&old.hash));
+        assert_next_charge(&blobs, quota);
+
+        // The re-hold does not spend a change when the turn is already at
+        // the cap: it undoes the release.
+        let blobs = Arc::new(QuotaBlobs::new([old.clone()]));
+        let mut host = turn(1 << 30, blobs);
+        release(&mut host, &old).await;
+        for i in 0..MAX_HOLD_CHANGES - 1 {
+            let hash = format!("b3:{i:064x}");
+            host.blob_state.holds.insert(
+                hash.clone(),
+                (
+                    pb::BlobRef {
+                        hash,
+                        size: 1,
+                        subject: None,
+                        key_version: 0,
+                    },
+                    true,
+                ),
+            );
+        }
+        assert_eq!(host.blob_state.changes(), MAX_HOLD_CHANGES);
+        assert!(retain(&mut host, &old).await.is_ok());
     }
 }

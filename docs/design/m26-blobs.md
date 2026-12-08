@@ -109,9 +109,12 @@ The interface is the one [ADR 0121](../adr/0121-blob-interface-and-wasi-0-3.md)
 - **Quota** (ADR 0117 §8): the sizes of the distinct blobs the actor would
   hold after the call, from `blob_refs` and `blobs` at turn start plus the
   turn's buffered operations, may not exceed `blob_bytes_per_actor`; nor may
-  the bytes the turn created. Over it: `quota-exceeded`. The answer depends
-  only on the actor's state at turn start and the turn's calls, so a re-run
-  and a replay give the same.
+  the bytes the turn created. Over it: `quota-exceeded`. A retain of a blob
+  released in this turn is that check too, including when the actor held it
+  at the turn's start: the release made room at once, and another hold may
+  already have taken those bytes. The answer depends only on the actor's
+  state at turn start and the turn's calls, so a re-run and a replay give
+  the same.
 - **Net operations.** The host keeps `held_at_start` (looked up per blob in
   `blob_refs` when first needed) and `held_now`; at commit
   `TurnRecord.blob_refs` gets `RETAIN` for `held_now \ held_at_start` and
