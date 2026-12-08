@@ -690,6 +690,12 @@ mod tests {
     use pb::blob_ref_op::Kind;
 
     use super::*;
+    use crate::host::bindings::kronik::actor::{messaging, types};
+    use crate::host::{
+        CallOutcome, CryptoAlgorithm, CryptoOutcome, EffectGate, FetchOutcome, FetchRequest,
+        GateError,
+    };
+    use messaging::Host as Messaging;
 
     fn blob(n: u8) -> pb::BlobRef {
         pb::BlobRef {
@@ -827,6 +833,14 @@ mod tests {
     }
 
     fn turn(quota: u64, blobs: Arc<QuotaBlobs>) -> crate::host::TurnHost {
+        host_with(quota, blobs, None)
+    }
+
+    fn host_with(
+        quota: u64,
+        blobs: Arc<QuotaBlobs>,
+        gate: Option<Arc<dyn crate::host::EffectGate>>,
+    ) -> crate::host::TurnHost {
         crate::host::TurnHost::new(crate::host::HostInit {
             actor: kronik_core::ids::ActorRef {
                 kind: "media".into(),
@@ -842,7 +856,7 @@ mod tests {
             subject: None,
             state: None,
             sql: None,
-            gate: None,
+            gate,
             blobs: Some(blobs),
             describe_only: false,
         })
@@ -969,5 +983,204 @@ mod tests {
         }
         assert_eq!(host.blob_state.changes(), MAX_HOLD_CHANGES);
         assert!(retain(&mut host, &old).await.is_ok());
+    }
+
+    /// Counts `call`s and answers `not-found`, so a trap before the gate
+    /// is an enqueue that did not happen.
+    #[derive(Default)]
+    struct CallGate {
+        calls: Mutex<u32>,
+    }
+
+    impl CallGate {
+        fn calls(&self) -> u32 {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl EffectGate for CallGate {
+        fn fetch(
+            &self,
+            _: u32,
+            _: FetchRequest,
+        ) -> BoxFuture<'static, Result<FetchOutcome, GateError>> {
+            Box::pin(async { Ok(FetchOutcome::Network("none".into())) })
+        }
+        fn call(
+            &self,
+            _: u32,
+            _: kronik_core::ids::ActorRef,
+            _: pb::Message,
+            _: Option<pb::Message>,
+        ) -> BoxFuture<'static, Result<CallOutcome, GateError>> {
+            *self.calls.lock().unwrap() += 1;
+            Box::pin(async { Ok(CallOutcome::NotFound) })
+        }
+        fn crypto(
+            &self,
+            _: u32,
+            _: CryptoAlgorithm,
+            _: String,
+            _: Vec<u8>,
+        ) -> BoxFuture<'static, Result<CryptoOutcome, GateError>> {
+            Box::pin(async { Ok(CryptoOutcome::Unsupported("none".into())) })
+        }
+        fn reveal(
+            &self,
+            _: u32,
+            _: String,
+        ) -> BoxFuture<'static, Result<Result<String, String>, GateError>> {
+            Box::pin(async { Ok(Err("none".into())) })
+        }
+    }
+
+    fn calling(
+        quota: u64,
+        held: impl IntoIterator<Item = pb::BlobRef>,
+    ) -> (crate::host::TurnHost, Arc<CallGate>) {
+        let gate = Arc::new(CallGate::default());
+        let host = host_with(quota, Arc::new(QuotaBlobs::new(held)), Some(gate.clone()));
+        (host, gate)
+    }
+
+    fn guest_msg(blobs: &[BlobRef]) -> types::Message {
+        types::Message {
+            name: "ping".into(),
+            content_type: String::new(),
+            body: Vec::new(),
+            blobs: blobs.to_vec(),
+        }
+    }
+
+    fn assert_quota(err: wasmtime::Error) {
+        let msg = err.root_cause().to_string();
+        assert!(msg.starts_with("BLOB_QUOTA_EXCEEDED"), "{msg}");
+    }
+
+    async fn finish_writer(host: &mut crate::host::TurnHost, bytes: &[u8]) -> BlobRef {
+        let writer = wit::HostWriter::new(host).await.unwrap();
+        let rep = writer.rep();
+        wit::HostWriter::write(
+            host,
+            wasmtime::component::Resource::new_borrow(rep),
+            bytes.to_vec(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let blob = wit::HostWriter::finish(host, wasmtime::component::Resource::new_borrow(rep))
+            .await
+            .unwrap()
+            .unwrap();
+        wit::HostWriter::drop(host, writer).await.unwrap();
+        blob
+    }
+
+    async fn call_blobs(
+        host: &mut crate::host::TurnHost,
+        msg: &[BlobRef],
+        compensate: Option<&[BlobRef]>,
+    ) -> wasmtime::Result<Result<Option<types::Message>, messaging::CallError>> {
+        Messaging::call(
+            host,
+            types::ActorRef {
+                kind: "media".into(),
+                key: "b".into(),
+            },
+            guest_msg(msg),
+            compensate.map(guest_msg),
+        )
+        .await
+    }
+
+    fn reached_the_gate(
+        res: wasmtime::Result<Result<Option<types::Message>, messaging::CallError>>,
+    ) {
+        assert!(matches!(res.unwrap(), Err(messaging::CallError::NotFound)));
+    }
+
+    /// Issue #1311: a call charges its request and its compensation as one
+    /// set before the gate runs. A finished writer is in `T` and not held.
+    /// A hash already held, or named twice, counts once.
+    #[tokio::test]
+    async fn a_call_charges_its_request_before_it_enqueues() {
+        let quota = 8u64;
+
+        // Holding the quota, a blob this turn only finished still traps,
+        // and the gate is not asked to enqueue.
+        let (mut host, gate) = calling(quota, [sized(1, quota)]);
+        let fresh = finish_writer(&mut host, &vec![7; quota as usize]).await;
+        assert_quota(call_blobs(&mut host, &[fresh], None).await.unwrap_err());
+        assert_eq!(gate.calls(), 0);
+        assert!(host.blob_state.sent.is_empty());
+
+        // The request alone fits; together with the held compensation it
+        // does not. Charging only the compensation would let this through.
+        let held = sized(2, 3);
+        let (mut host, gate) = calling(quota, [held.clone()]);
+        let fresh = finish_writer(&mut host, &[9; 6]).await;
+        assert_quota(
+            call_blobs(&mut host, &[fresh], Some(&[to_wit(&held)]))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(gate.calls(), 0);
+        assert!(host.blob_state.sent.is_empty());
+
+        // Already held, plus a compensation that would pass the quota.
+        let held = sized(3, quota);
+        let (mut host, gate) = calling(quota, [held.clone()]);
+        let extra = finish_writer(&mut host, &[4]).await;
+        assert_quota(
+            call_blobs(&mut host, &[to_wit(&held)], Some(&[extra]))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(gate.calls(), 0);
+        assert!(host.blob_state.sent.is_empty());
+
+        // The same hash in the request and the compensation counts once.
+        let (mut host, gate) = calling(quota, []);
+        let blob = finish_writer(&mut host, &vec![5; quota as usize]).await;
+        reached_the_gate(
+            call_blobs(
+                &mut host,
+                std::slice::from_ref(&blob),
+                Some(std::slice::from_ref(&blob)),
+            )
+            .await,
+        );
+        assert_eq!(gate.calls(), 1);
+        assert_eq!(host.blob_state.sent.len(), 1);
+
+        // Already held: the call adds nothing.
+        let held = sized(4, quota);
+        let (mut host, gate) = calling(quota, [held.clone()]);
+        reached_the_gate(call_blobs(&mut host, &[to_wit(&held)], None).await);
+        assert_eq!(gate.calls(), 1);
+
+        // Already on an edge of this turn: the send charged it.
+        let (mut host, gate) = calling(quota, []);
+        let blob = finish_writer(&mut host, &vec![6; quota as usize]).await;
+        Messaging::send(
+            &mut host,
+            types::ActorRef {
+                kind: "media".into(),
+                key: "c".into(),
+            },
+            guest_msg(std::slice::from_ref(&blob)),
+        )
+        .await
+        .unwrap();
+        reached_the_gate(call_blobs(&mut host, &[blob], None).await);
+        assert_eq!(gate.calls(), 1);
+        assert_eq!(host.blob_state.sent.len(), 1);
+
+        // A request and a compensation that fit still run.
+        let (mut host, gate) = calling(quota, []);
+        let request = finish_writer(&mut host, &[1; 3]).await;
+        let compensate = finish_writer(&mut host, &[2; 3]).await;
+        reached_the_gate(call_blobs(&mut host, &[request], Some(&[compensate])).await);
+        assert_eq!(gate.calls(), 1);
     }
 }
