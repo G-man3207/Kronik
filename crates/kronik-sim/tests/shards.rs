@@ -68,7 +68,7 @@ use kronik_sim::bao::{self, SimBao, SimNet};
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
 use kronik_sim::scenario::COUNTER;
-use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
+use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, sim_seeds};
 use kronik_store::Store;
 use kronik_store::sql::{MemOpener, SqlPool};
 use prost::Message as _;
@@ -1621,11 +1621,7 @@ fn run_seed(seed: u64) {
 
 #[test]
 fn messages_between_shards_arrive_once_and_epochs_switch_together() {
-    let seeds: Vec<u64> = match std::env::var("KRONIK_SIM_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..SEEDS).collect(),
-    };
-    for seed in seeds {
+    for seed in sim_seeds(SEEDS) {
         run_seed(seed);
     }
 }

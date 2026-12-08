@@ -225,6 +225,31 @@ fn sensitive_exchange(
     })
 }
 
+/// The seeds a cluster simulation (`tests/cluster.rs`, `tests/shards.rs`,
+/// `tests/shard_connections.rs`) runs: `KRONIK_SIM_SEED=N` re-runs one,
+/// `KRONIK_SIM_SEEDS=A..B` runs a range (`scripts/cluster-sim.sh` splits one
+/// across processes), and otherwise `0..default`. A malformed or empty range
+/// panics rather than pass with no seed run.
+pub fn sim_seeds(default: u64) -> std::ops::Range<u64> {
+    let seed = |var: &str, s: &str| -> u64 {
+        s.parse()
+            .unwrap_or_else(|_| panic!("{var}: {s:?} is not a seed"))
+    };
+    let seeds = if let Ok(s) = std::env::var("KRONIK_SIM_SEED") {
+        let n = seed("KRONIK_SIM_SEED", &s);
+        n..n + 1
+    } else if let Ok(r) = std::env::var("KRONIK_SIM_SEEDS") {
+        let (a, b) = r
+            .split_once("..")
+            .unwrap_or_else(|| panic!("KRONIK_SIM_SEEDS: {r:?} is not A..B"));
+        seed("KRONIK_SIM_SEEDS", a)..seed("KRONIK_SIM_SEEDS", b)
+    } else {
+        0..default
+    };
+    assert!(!seeds.is_empty(), "no seeds to run: {seeds:?}");
+    seeds
+}
+
 /// Ordered, hashed event trace: the determinism fingerprint of a run.
 #[derive(Default)]
 pub struct Trace {

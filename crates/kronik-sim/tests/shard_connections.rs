@@ -46,7 +46,7 @@ use kronik_sim::bao::SimNet;
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
 use kronik_sim::scenario::ROOM;
-use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
+use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, sim_seeds};
 use kronik_store::Store;
 use kronik_store::sql::{MemOpener, SqlPool};
 use prost::Message as _;
@@ -999,13 +999,11 @@ fn run_seed(seed: u64) -> usize {
 
 #[test]
 fn connections_to_every_shard_keep_their_order_across_leader_changes() {
-    let seeds: Vec<u64> = match std::env::var("KRONIK_SIM_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..SEEDS).collect(),
-    };
-    let survived: usize = seeds.iter().map(|seed| run_seed(*seed)).sum();
+    let seeds = sim_seeds(SEEDS);
+    let one = seeds.end - seeds.start == 1;
+    let survived: usize = seeds.map(run_seed).sum();
     assert!(
-        survived > 0 || seeds.len() == 1,
+        survived > 0 || one,
         "no connection survived a change of its shard's leader"
     );
 }

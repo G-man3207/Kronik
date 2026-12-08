@@ -1024,6 +1024,13 @@ acceptance scripts at the end of the list with the commands below. It does not r
   deliberate bug in turn and fails when no seed reports the violation that
   must catch it. `--mutation NAME --expect-violation TEXT` runs one of them;
   `--mutation` without a name lists them.
+- **Cluster simulations:** the `cluster-sim` job runs
+  `scripts/cluster-sim.sh 0..1000`, and the `dst` step of `scripts/ci.sh`
+  runs it over seeds 0..200. It runs kronik-sim's `tests/cluster.rs` (Raft
+  groups on simulated disks), `tests/shards.rs` and
+  `tests/shard_connections.rs` over a range of seeds, split across
+  processes. `KRONIK_SIM_SEEDS=A..B` gives one of them a range and
+  `KRONIK_SIM_SEED=N` one seed.
 - **DST long run:** the `dst-long` job runs
   `cargo test --release -p kronik-sim --test dst -- --long 1000000 --twice`.
   This runs the counter workload as one run of at least 1 000 000 executor

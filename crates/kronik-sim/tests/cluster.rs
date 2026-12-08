@@ -14,6 +14,9 @@
 //! trim after it, and a member that was away too long installs the leader's
 //! base (a snapshot's LSN): the logs are then identical from where the
 //! shortest starts.
+//!
+//! `KRONIK_SIM_SEEDS=A..B` runs a range of seeds and `KRONIK_SIM_SEED=N`
+//! one; `scripts/cluster-sim.sh` splits a range across processes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -35,7 +38,7 @@ use kronik_proto::log::v1 as pb;
 use kronik_sim::bao::SimNet;
 use kronik_sim::exec::{Executor, Handle, NodeId as Pid, RunEnd};
 use kronik_sim::fs::{CrashModel, Disk, DiskFaults, SimFs};
-use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner};
+use kronik_sim::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, sim_seeds};
 
 const SEEDS: u64 = 16;
 const MEMBERS: Member = 3;
@@ -637,11 +640,8 @@ fn run_seed(seed: u64) -> usize {
 
 #[test]
 fn replicas_agree_and_keep_what_they_acknowledged_under_faults() {
-    let seeds: Vec<u64> = match std::env::var("KRONIK_SIM_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..SEEDS).collect(),
-    };
-    let some = seeds.len() > 1;
-    let installs: usize = seeds.into_iter().map(run_seed).sum();
+    let seeds = sim_seeds(SEEDS);
+    let some = seeds.end - seeds.start > 1;
+    let installs: usize = seeds.map(run_seed).sum();
     assert!(installs > 0 || !some, "no member installed a snapshot");
 }
