@@ -2935,10 +2935,12 @@ impl ReplayGate {
                     self.original()?
                         .check()
                         .map_err(|error| GateError::Prerequisite(error.code))?;
-                    if self.tainted(&req) {
-                        self.push(self.synthetic(ordinal, kind, cap, fp, encoded))?;
-                        return Ok(FetchOutcome::Denied(NO_RECORDING.into()));
-                    }
+                }
+                // A cached answer is no exception (#1350): another turn, or
+                // this one before it saw personal data, may have filled it.
+                if self.tainted(&req) {
+                    self.push(self.synthetic(ordinal, kind, cap, fp, encoded))?;
+                    return Ok(FetchOutcome::Denied(NO_RECORDING.into()));
                 }
                 let max = model.config.max_examples;
                 let examples = |matcher: &CompiledScrubber<'_>, scope: Option<&[pb::SecretRef]>| {

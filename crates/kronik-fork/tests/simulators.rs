@@ -990,6 +990,48 @@ fn the_model_declines_after_a_denied_signature_or_a_reveal() {
     assert_eq!(seen, 1);
 }
 
+/// #1350, ADR 0015: a cached answer is no exception to the decline. The
+/// turn asks the model its extra GET while clean (`T extra`), signs with a
+/// secret, then asks the same request again: the cache holds the answer,
+/// and the turn still gets none of it.
+#[test]
+fn a_cached_model_answer_is_declined_after_the_turn_used_a_secret() {
+    let (by_route, synthetic_by, seen) =
+        model_taint(InForks::Compute, &[("one", "\nT extra\nT hmac api-key")]);
+    assert_eq!(
+        by_route,
+        routes(&[("one", "fail-closed"), ("one", "model")])
+    );
+    assert_eq!(
+        synthetic_by,
+        json!({"fail-closed": 1, "model": 1}),
+        "{by_route:?}"
+    );
+    assert_eq!(seen, 1);
+}
+
+/// #1350: three turns of one actor ask the model the same extra GET. The
+/// first is clean and fills the cache; the second used a secret and is
+/// declined although the answer is cached; the third is clean again and
+/// gets the cached answer without a second call.
+#[test]
+fn a_cached_model_answer_is_declined_to_a_later_turn_that_used_a_secret() {
+    let (by_route, synthetic_by, seen) = model_taint(
+        InForks::Compute,
+        &[("x", ""), ("x", "\nT hmac api-key"), ("x", "")],
+    );
+    assert_eq!(
+        by_route,
+        routes(&[("x", "fail-closed"), ("x", "model"), ("x", "model")])
+    );
+    assert_eq!(
+        synthetic_by,
+        json!({"fail-closed": 1, "model": 2}),
+        "{by_route:?}"
+    );
+    assert_eq!(seen, 1);
+}
+
 /// Review N12-7: privacy mode in force at the fork point counts, also when
 /// the base snapshot's configuration predates the window: no recorded
 /// exchange is an example for a replay up to a point before privacy was

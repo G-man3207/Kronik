@@ -43,7 +43,9 @@
 //! request head lines `T read <key>`, `T hmac <secret>`, `T reveal
 //! <secret>` and `T call <kind/key> <name>` (which other builds ignore) read
 //! state, use or reveal a secret, or call before the extra GET, and the op `read` reads key "s": the
-//! model simulator's taint paths (review M5, N12-3).
+//! model simulator's taint paths (review M5, N12-3). `T extra` makes the
+//! extra GET at that point as well, so a turn can ask the model the same
+//! request before and after a taint (#1350).
 //! For system proposals (M9): feature `calls-tally` (every `increment`
 //! also calls `tally` on notes/tally and fails when that call does).
 //!
@@ -213,6 +215,9 @@ fn run(op: &str, body: &[u8]) -> Result<String, HandlerError> {
             for line in head.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 match parts.as_slice() {
+                    ["T", "extra"] => {
+                        let _ = fetch_text(&format!("GET {url}/extra"));
+                    }
                     ["T", "read", key] => {
                         let _ = state::get(key);
                     }
