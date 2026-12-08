@@ -3543,7 +3543,13 @@ async fn two_builtin_secrets() -> (tempfile::TempDir, Arc<Node>) {
     (data, node)
 }
 
-fn scrubs(node: &Node, name: &str, value: &[u8]) -> bool {
+async fn scrubs(node: &Node, name: &str, value: &[u8]) -> bool {
+    // The refresh above can overlap a cycle pass. That pass rebuilds when it
+    // ends and retires the certificate this refresh just installed.
+    node.env
+        .timeout(Duration::from_secs(30), node.secret_cycle_settled())
+        .await
+        .expect("the inventory was not certified");
     node.secret_values()
         .unwrap()
         .iter()
@@ -3582,7 +3588,7 @@ async fn an_aborted_builtin_write_does_not_leave_the_inventory_uncertified() {
     node.refresh_secret_inventory(revocable::lease())
         .await
         .unwrap();
-    assert!(scrubs(&node, "beta", b"beta-secret-value"));
+    assert!(scrubs(&node, "beta", b"beta-secret-value").await);
 }
 
 /// Issue #1299: `secret delete` commits, then a failed directory sync returns
@@ -3609,7 +3615,7 @@ async fn a_committed_delete_whose_directory_sync_fails_is_reconciled() {
     node.refresh_secret_inventory(revocable::lease())
         .await
         .unwrap();
-    assert!(scrubs(&node, "beta", b"beta-secret-value"));
+    assert!(scrubs(&node, "beta", b"beta-secret-value").await);
     let unknown = lock(&runtime.cache.state)
         .names
         .get("alpha")
