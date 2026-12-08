@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A replay does not hand a body from before an erasure to the fork's
+  guest (#1348).** Continuous and isolated replay copy a timer's or a
+  message's body into their queue when the turn that sends it runs, or
+  when the store holds it at the fork point. When an erasure in the window
+  came between that copy and the turn that receives it, the fork's guest
+  still got the body from before the erasure: in mode `off`, or for a
+  value an earlier fork turn produced, the plaintext. Production fails such
+  a turn with `SUBJECT_ERASED` before its guest runs (ADR 0123). Applying
+  an erasure in a replay now tombstones the subject's values in what the
+  queue holds from before it. A fork turn whose input holds a tombstone
+  fails with `SUBJECT_ERASED` before the guest runs, and its record holds
+  the tombstone, as production's does. A `kronik upgrade check` or a
+  proposal whose window holds an erasure no longer runs the new code on
+  the erased subject's data. The turn is still reported as unverifiable.
 - **A rebuilt preview starts no copies of foreign actors (#1349).** Creating
   a preview replayed with copies skipped, but the first request after a
   daemon restart, or after an erasure dropped the preview's state, built it

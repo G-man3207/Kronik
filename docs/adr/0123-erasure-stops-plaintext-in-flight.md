@@ -166,5 +166,7 @@ is new data: it is sealed under a new key version, as before.
   turn's recorded value in `off` mode across a restart), the store tests of
   `open_effects` and of an erasure during a turn's SQL, the sealer tests of
   a fork's record and of a saved answer after an erasure, the gateway's and
-  the API's tests of an answer that holds a tombstone, and the erasure test
-  of a turn's connection operations.
+  the API's tests of an answer that holds a tombstone, the erasure test
+  of a turn's connection operations, and `crates/kronik-fork/tests/erasure.rs`
+  (a timer and a message that a fork's replay queued before an erasure in
+  its window fail with `SUBJECT_ERASED` before the fork's guest runs, #1348).
