@@ -296,6 +296,36 @@ mod tests {
         }
     }
 
+    /// Open checks the active segment only (#1262). A bad entry above the
+    /// applied LSN is truncated from the first bad byte; a closed segment's
+    /// damage is reported when it is read.
+    #[test]
+    fn storage_corrupt_matches_recovery() {
+        let text = lookup("STORAGE_CORRUPT").unwrap().text;
+        for says in [
+            "Open checks the active segment only",
+            "truncates nothing",
+            "truncated from the first bad byte",
+            "when that segment is read, not at open",
+        ] {
+            assert!(text.contains(says), "{says}");
+        }
+        assert!(
+            !text.contains("stops the startup"),
+            "a corrupt closed segment must not be described as stopping startup"
+        );
+        assert!(
+            !text.contains("A torn last record after a crash is not corruption"),
+            "truncation is not limited to a torn last record"
+        );
+        let segment = lookup("segment").unwrap().text;
+        assert!(segment.contains("not at open"), "{segment}");
+        assert!(
+            !segment.contains("a corrupt record in the middle of a segment gives"),
+            "{segment}"
+        );
+    }
+
     #[test]
     fn renders_and_serializes() {
         let code = lookup("TURN_FAILED").unwrap();

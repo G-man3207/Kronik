@@ -11,7 +11,7 @@ formulas, the JSON API, and the guest SDK contract. The ADRs it relies on:
 | --- | --- |
 | `kronik-core` | `env` (`Clock`, `Spawner`, `EntropySource`, `Fs`/`File`, `Net`, `ProcessRunner`, `Env`, `JoinHandle`, `Env::{spawn, blocking, timeout, random_bytes}`); `env::real` behind feature `real` (tokio/std implementations, ADR 0004); `ids` (`ActorRef`, `Lsn`, `TurnId`, `ExecutionId`, `CodeHash`, `RootId`); `causal` (`CausalKey`, `causal_id()`, `message_id()`, `idempotency_key()`); `time` (`LogicalClock`, I15); `error` (`ErrorCode`, `ApiError`; content defined by the error catalog). |
 | `kronik-proto` | Generated prost types `kronik_proto::log::v1::*` from `proto/kronik/log/v1/*.proto` (built with `prost-build` + `protox`, no `protoc` needed); `Record` (enum over all record types) with `kind()`, `encode()`, `decode(kind, bytes)`; `validate()` that turns enum 0, unknown enum values and missing required oneofs into `Corrupt`. |
-| `kronik-log` | Segment format and envelope; `Log` (group-commit writer: `append(Record) -> Lsn` resolves after fsync, and refuses a body over the record limit; committed records are streamed in LSN order to the applier); `scan_dir()`/`LogReader` (read from an LSN); recovery (torn-tail truncation of the active segment, never of an applied record; `STORAGE_CORRUPT` otherwise); segment rolling at 64 MiB or 60 s. |
+| `kronik-log` | Segment format and envelope; `Log` (group-commit writer: `append(Record) -> Lsn` resolves after fsync, and refuses a body over the record limit; committed records are streamed in LSN order to the applier); `LogReader` (`read`, `read_while`) and `segment_starts` (read from an LSN, list segment starts); recovery (open scans the active segment: truncate from the first bad entry above the applied LSN, never an applied record; `STORAGE_CORRUPT` at or below it); the writer rolls a segment at 64 MiB or 60 s inside `write_batch`. |
 | `kronik-store` | `StateDb` (`state.db`, SQLite WAL) and the `Applier` (`apply(lsn, &Record)`, single writer, LSN order, `applied_lsn` + logical-time high-water mark in the same transaction); read queries for the API (actors, kv, history, dead letters, deployments, ingress keys); `sql::SqlActor` + `SqliteOpener` (`FileOpener`, `MemOpener`) + an LRU pool (ADR 0005). |
 | `kronik-runtime` | Engine configuration (ADR 0001), `CodeStore` (`code/<hex>.wasm` + `code/<hex>.<engine>.cwasm`), `check_imports()` (`IMPORT_NOT_ALLOWED`), `Program` (pre-linked component per hash), `describe()`, `run_turn(TurnRequest, &dyn TurnHostEnv) -> TurnOutput`, deterministic WASI, fuel and memory limits. |
 | `kronik-sched` | `Node`: actor activation and per-actor serialization, mailboxes, logical time, the turn pipeline (run → `TurnRecord` → durable → applied → deliver → respond), migrate turns, dead letters, startup recovery, `submit(RootInput) -> TurnResult`; `Probe` for DST observations. |
@@ -47,24 +47,28 @@ enforcement in CI.
 - Entries: `[u32 len][u32 crc32c][u64 lsn][u8 kind][protobuf]`. `len` is
   the protobuf length, and the crc covers `lsn`, `kind` and the protobuf.
   LSNs are strictly increasing by 1 across all record kinds and segments.
-- Rolling: a new segment starts at 64 MiB or 60 s; a segment is closed
-  (immutable) once the next one is fsynced. The reserved kind 255 is now
-  written then: a footer index from actor to offset (ADR 0011). Readers
-  skip it, and a segment with no footer still reads.
-- Recovery: in the active (last) segment, everything from the first entry
-  that is incomplete (its length runs past the end of the file) or fails its
-  CRC or LSN-continuity check is a torn tail and is truncated (and fsynced).
-  The start passes the state database's applied LSN to the log: an invalid
-  entry at or below it was fsynced and acknowledged before it was applied,
-  so it is `STORAGE_CORRUPT`, with nothing truncated. A CRC-valid kind 255
-  does not change that: bytes after it at or below the applied LSN are not
-  truncated. A failure in a closed segment, or an entry that passes its CRC
-  but does not decode or validate, is `STORAGE_CORRUPT`. Its length alone
-  never makes an entry torn: a complete entry whose CRC holds is read,
-  whatever its length (below). A header whose magic, version or CRC does
-  not check, on a file longer than the header (24 bytes plus the branch
-  name), is `STORAGE_CORRUPT` and the file is not replaced. A file shorter
-  than the header is a torn create and is rewritten.
+- Rolling: a new segment starts at 64 MiB or 60 s. The segment is closed
+  (immutable) when its footer is fsynced, which is before the next file
+  is created. The reserved kind 255 is that footer: an index from actor
+  to offset (ADR 0011). Readers skip it, and a segment with no footer
+  still reads.
+- Recovery: open checks the active (last) segment only. Everything from
+  the first entry that is incomplete (its length runs past the end of the
+  file) or fails its CRC or LSN-continuity check is truncated from that
+  first bad byte, and fsynced, when the entry's LSN is above the applied
+  LSN. The start passes the state database's applied LSN to the log: an
+  invalid entry at or below it was fsynced and acknowledged before it was
+  applied, so it is `STORAGE_CORRUPT`, with nothing truncated. A CRC-valid
+  kind 255 does not change that: bytes after it at or below the applied
+  LSN are not truncated. A bad closed segment is reported when that
+  segment is read, not at open. An entry that passes its CRC but does not
+  decode or validate is `STORAGE_CORRUPT`, and the file is left as it is.
+  Its length alone never makes an entry torn: a complete entry whose CRC
+  holds is read, whatever its length (below). A header whose magic,
+  version or CRC does not check, on a file longer than the header (24
+  bytes plus the branch name), is `STORAGE_CORRUPT` and the file is not
+  replaced. A file shorter than the header is a torn create and is
+  rewritten.
 
 ### Record size
 
@@ -148,9 +152,11 @@ its plaintext form.
   it makes up (a stub rule's, a contract fake's, a neighbor's or the
   model's) as a live response is fitted: one larger than what is left of
   the record is `too-large` for the guest.
-- One turn thus writes at most about twice the record limit to the log: its
-  `EffectResult` records and its `TurnRecord`. Effects are not charged fuel;
-  a per-turn limit on effect bytes below that is not built.
+- One turn writes at most about `effect_bytes_per_turn` plus one record
+  limit to the log: its `EffectResult` records are capped by
+  `Limits.effect_bytes_per_turn` (field 18, default 32 MiB,
+  [ADR 0145](../adr/0145-effect-bytes-per-turn.md)), and its `TurnRecord`
+  by the record budget. Effects are not charged fuel.
 - Effects re-run from an earlier release's `EffectResult` records are
   charged but never refused (they happened). Only they can make even the
   failed record too large: then its effects keep their status and errors
@@ -188,12 +194,19 @@ its plaintext form.
 | 40 | `AuditEvent` | mutations outside the log, after they succeeded; changes no state (M28) |
 | 45 | `SecretVersion` | every secret version before its first use: `secret set` and `secret delete` of the built-in store, and the versions of a linked backend that the refresher, `secret refresh` or an effect sees (M23, ADR 0090) |
 | 46 | `SecretLink` | `secret link`, `secret unlink` (M23, ADR 0090) |
+| 50 | `ClusterTerm` | the first entry of a leader's term (M16, ADR 0168) |
+| 51 | `ClusterConfig` | a membership change: voters and learners (M16) |
+| 52 | `ClusterMeta` | a change to the metadata group, on shard 0's log (M16) |
+| 53 | `OutboxDelivered` | another shard's leader has taken this shard's outbox (M16) |
 
 Kind 0 and every value not in the table are `STORAGE_CORRUPT`, except kind
-255, the footer readers skip. The messages are in `proto/kronik/log/v1/`:
-`common`, `input`, `turn`, `config` and `branch`; `effects` holds the
-requests and responses an effect record carries, and `control` the
-control-plane operations an `AuditEvent` carries.
+255, the footer readers skip. Kind 19 stays absent (ADR 0118): it is
+reserved, not a record, so a reader rejects it as an unknown kind. The
+messages are in `proto/kronik/log/v1/`: `common`, `input`, `turn`,
+`config`, `branch` and `cluster`; `effects` holds the requests and
+responses an effect record carries, and `control` the control-plane
+operations an `AuditEvent` carries. `cluster.proto` holds kinds 50 to 53;
+an engine that does not know them refuses the log.
 Decisions beyond the brief:
 
 - `TurnRecord` adds `config_epoch` (20), `memory_peak_bytes` (21) and
@@ -396,13 +409,15 @@ draft still link). The WIT is frozen for v0.1 from here.
   combined into one `apply_v2` so a foreign key across subjects is checked
   after every subject's changes ([ADR 0160](../adr/0160-cross-subject-foreign-key-apply.md)).
   A rebuild uses that same path. The unsplit changeset is not in the log.
-- **Torn tail.** In the active segment everything from the first invalid
-  entry is truncated (ADR 0004): a torn batch can leave valid but
-  unacknowledged entries after an invalid one. The brief's "a broken entry in
-  the middle of a segment is `STORAGE_CORRUPT`" applies to closed segments,
-  and, since 0.5, to an entry at or below the applied LSN of the active
-  segment: a torn write can only hit the batch being written when the
-  process died, never a record that was fsynced and applied. Before 0.5 a
+- **Torn tail.** Open checks the active segment only. Everything from the
+  first invalid entry is truncated (ADR 0004) when that entry is above the
+  applied LSN: a torn batch can leave valid but unacknowledged entries
+  after an invalid one, and the cut starts at the first bad byte, not only
+  at a torn last record. The brief's "a broken entry in the middle of a
+  segment is `STORAGE_CORRUPT`" applies when a closed segment is read, not
+  at open, and, since 0.5, to an entry at or below the applied LSN of the
+  active segment: a torn write can only hit the batch being written when
+  the process died, never a record that was fsynced and applied. Before 0.5 a
   length over 128 MiB also counted as invalid, so the start truncated a
   complete record an earlier append had written past that limit (#26). A
   finite range read reports a hole in that range as `STORAGE_CORRUPT`, not
