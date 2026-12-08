@@ -4,7 +4,8 @@
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-11-30)
 - **Date:** 2026-11-30, amended 2026-12-04 (what is still refused; snapshot
-  install)
+  install) and 2026-12-08 (reason and dry run of the membership commands,
+  accepted by the maintainers)
 
 ## Context
 
@@ -144,3 +145,50 @@ snapshots and installs one when the leader's log starts after what it
 needs ([ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md),
 #1072). Placement on fewer members is M17's (the design's §9); every member
 still holds every shard's data.
+
+## Amendment (2026-12-08): reason and dry run of the membership commands
+
+Decided by the maintainers on 2026-12-08
+([#1196](https://github.com/G-man3207/Kronik/issues/1196)).
+
+I12 asks every mutation for a required reason and a dry run. `kronik cluster
+init`, `join` and `leave` had neither, and nothing exempted them. The
+exemption of `restore` and `upgrade check` (offline, no log record) does not
+fit them: each ends in records of the cluster's log. They are also among the
+least reversible commands: `init` fixes the shard count for the cluster's
+life, and a member that leaves does not come back under its id.
+
+Now:
+
+1. `init`, `join` and `leave` require `--reason`. A missing or blank one
+   fails with `REASON_REQUIRED` before anything is written or sent. They
+   support `--dry-run`, which checks what the command would check, prints
+   the plan and writes nothing:
+   - `init`: the shard count, member 1's addresses, how many actors stay on
+     shard 0, the files it would write and the records it would append.
+   - `join`: the token's form and expiry, an empty data directory, the
+     master key's path, and a TLS handshake with the token's address against
+     the token's CA. It does not ask the leader to add the member, and the
+     token stays unused.
+   - `leave`: the shards that have the member and the ones it leads, which
+     it would hand over first, as its daemon reports them.
+2. `ClusterMember` gets `Audit audit = 6`: the reason, the wall time, and
+   as the token id `unix:uid=<n>` of the user who ran the command, as for a
+   caller of the local API socket. The record that adds a member and the
+   one that marks it removed carry their own command's audit. `init` writes
+   member 1's record, with its audit, to the node's log next to the shard
+   map; until now member 1 was only in the `members` file, and `--shards 1`
+   appended nothing. Adding a field is the compatible change (I16); a
+   compatibility fixture shows that a record without it still decodes.
+3. The audit export gives each such record a line, with the actions
+   `cluster.init`, `cluster.join` and `cluster.leave`, so membership changes
+   appear in `kronik audit` and the audit sinks. The other cluster records
+   stay bookkeeping with no line of their own. `events.schema.json` and the
+   table of M28's design get the new kind.
+4. The CLI reference lists the three commands among the mutations.
+
+This blocks the acceptance of M16. The alternatives were an ADR that
+exempts the commands, rejected because the exemption would cover the
+commands that need the guards most and break I12's promise to agents that
+every mutation has both, and a dry run with no reason, rejected because
+the history would still not say why a member was added or removed.

@@ -87,7 +87,11 @@ fork, and `send --fork` only in the fork; both require `--reason` and have
 no dry run. A missing or blank reason fails with `REASON_REQUIRED` before
 anything is sent. `restore` and `upgrade check` are offline: they write no
 log record, so they take no `--reason`. Both support `--dry-run`, which
-prints the plan or the result and writes nothing.
+prints the plan or the result and writes nothing. `cluster init`, `cluster
+join` and `cluster leave` take neither yet. They are not exempt: they are to
+require `--reason` and support `--dry-run`
+([ADR 0171](../adr/0171-shards-a-node-per-led-shard.md#amendment-2026-12-08-reason-and-dry-run-of-the-membership-commands),
+#1196).
 
 ## Exit codes and errors
 
