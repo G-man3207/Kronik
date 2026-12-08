@@ -29,6 +29,10 @@ pub const LINEAR_MEMORY_KEEP_RESIDENT_BYTES: usize = 2 << 20;
 /// Fuel between cooperative yields of a running turn, so one CPU-heavy turn
 /// cannot starve an executor thread. Deterministic because fuel is.
 pub const FUEL_YIELD_INTERVAL: u64 = 1_000_000;
+/// Elements of one table: the pooling allocator's table slot, and the cap
+/// the limiter applies to `table.grow` (ADR 0001 §6). A grow past it returns
+/// -1, and a component that declares a larger minimum does not compile.
+pub const TABLE_ELEMENTS: usize = 100_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodeError {
@@ -92,7 +96,7 @@ pub fn build_engine(pool: PoolSize) -> Result<Engine, CodeError> {
     p.max_tables_per_component(32);
     p.max_memories_per_module(2);
     p.max_tables_per_module(8);
-    p.table_elements(100_000);
+    p.table_elements(TABLE_ELEMENTS);
     p.max_memory_size(POOL_MAX_MEMORY_BYTES);
     p.max_core_instance_size(4 << 20);
     p.max_component_instance_size(4 << 20);

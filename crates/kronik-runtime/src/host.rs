@@ -560,7 +560,7 @@ impl ResourceLimiter for MemoryLimiter {
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= 1_000_000)
+        Ok(desired <= crate::engine::TABLE_ELEMENTS)
     }
 }
 
@@ -1588,6 +1588,76 @@ mod memory_limiter_tests {
         assert_eq!(lim.peak_bytes, 10 * MIB);
         assert!(lim.memory_growing(10 * MIB, 20 * MIB, None).unwrap());
         assert_eq!(lim.total_bytes, 20 * MIB);
+    }
+
+    /// A core module with one funcref table of `min` elements and an export
+    /// `grow(n)` that runs `table.grow` by `n` and returns its result.
+    fn table_module(min: usize) -> Vec<u8> {
+        fn leb(mut n: usize, out: &mut Vec<u8>) {
+            loop {
+                let low = u8::try_from(n & 0x7f).unwrap();
+                n >>= 7;
+                if n == 0 {
+                    out.push(low);
+                    return;
+                }
+                out.push(low | 0x80);
+            }
+        }
+        fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+            out.push(id);
+            leb(body.len(), out);
+            out.extend_from_slice(body);
+        }
+        let mut table = vec![1, 0x70, 0];
+        leb(min, &mut table);
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f], &mut m);
+        section(3, &[1, 0], &mut m);
+        section(4, &table, &mut m);
+        section(7, &[1, 4, b'g', b'r', b'o', b'w', 0, 0], &mut m);
+        // ref.null func, local.get 0, table.grow 0, end
+        let code = [1, 9, 0, 0xd0, 0x70, 0x20, 0, 0xfc, 0x0f, 0, 0x0b];
+        section(10, &code, &mut m);
+        m
+    }
+
+    /// #1319: the pool's table slot and the limiter name one cap. A table
+    /// grows to it, `table.grow` past it returns -1, and a larger minimum
+    /// does not compile, with an error that names the cap.
+    #[test]
+    fn a_table_grows_to_the_cap_and_not_past_it() {
+        use crate::engine::{PoolSize, TABLE_ELEMENTS, build_engine};
+
+        let mut lim = limiter();
+        assert!(lim.table_growing(0, TABLE_ELEMENTS, None).unwrap());
+        assert!(
+            !lim.table_growing(TABLE_ELEMENTS, TABLE_ELEMENTS + 1, None)
+                .unwrap()
+        );
+
+        let engine = build_engine(PoolSize::instances(1)).unwrap();
+        let module = wasmtime::Module::new(&engine, table_module(0)).unwrap();
+        let mut store = wasmtime::Store::new(&engine, limiter());
+        store.limiter(|l| l);
+        store.set_fuel(u64::MAX).unwrap();
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let grow = instance
+            .get_typed_func::<i32, i32>(&mut store, "grow")
+            .unwrap();
+        let cap = i32::try_from(TABLE_ELEMENTS).unwrap();
+        assert_eq!(grow.call(&mut store, cap - 1).unwrap(), 0);
+        assert_eq!(grow.call(&mut store, 1).unwrap(), cap - 1);
+        assert_eq!(grow.call(&mut store, 1).unwrap(), -1);
+        assert_eq!(grow.call(&mut store, 1_000_001 - cap).unwrap(), -1);
+        assert_eq!(grow.call(&mut store, 0).unwrap(), cap);
+
+        wasmtime::Module::new(&engine, table_module(TABLE_ELEMENTS)).unwrap();
+        let err = wasmtime::Module::new(&engine, table_module(TABLE_ELEMENTS + 1)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("exceeds the limit of {TABLE_ELEMENTS}")),
+            "{err:#}"
+        );
     }
 }
 

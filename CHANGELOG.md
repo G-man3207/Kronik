@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A table holds 100,000 elements, and the reference says so (#1319).**
+  The limits reference and ADR 0001 said a guest could grow a table to
+  1,000,000 elements, and the runtime's limiter allowed that, but the
+  instance pool's table slot holds 100,000, so `table.grow` past 100,000
+  returned -1. One constant now sizes the pool's slot and bounds the
+  limiter, and the reference and the ADR say 100,000. Guests see no change.
 - **A microVM's working directory on `/data` belongs to the image user
   (#1318).** When the image's working directory was under `/data` and not
   on the drive yet, guest PID1 made it as root with mode `0755`, so an

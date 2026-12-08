@@ -6,7 +6,8 @@
   (engine version literal), 2026-11-27 (security patch to 50.0.3), 2026-11-30
   (the import allowlist since M22 and M24), 2026-12-04 (the upgrade check
   from 50.0.1 to 50.0.3 on a real binary's data), 2026-12-06 (security patch
-  to 50.0.4 and upgrade check on v0.6.5 data)
+  to 50.0.4 and upgrade check on v0.6.5 data), 2026-12-08 (one table-element
+  cap)
 
 ## Current decision
 
@@ -45,7 +46,8 @@
 - Fuel is 50M per turn by default, `Trap::OutOfFuel` maps to
   `FUEL_EXHAUSTED` and `fuel_used` is part of the canonical outcome, and a
   `ResourceLimiter` caps the *sum* of all linear memories of the instance at
-  64 MiB by default and refuses growth with `Ok(false)` (§6).
+  64 MiB by default and refuses growth with `Ok(false)`, and a table holds
+  at most 100,000 elements (§6; amendment 2026-12-08).
 - WASI's clocks and randomness are Kronik host code: the wall clock is the
   turn's logical time, the monotonic clock is constant within the turn and
   its pollables are always ready, the `wasi:random` interfaces draw from
@@ -208,7 +210,8 @@ through the host's buffered writes.
   `Ok(false)`, so `memory.grow` returns -1 as the spec requires and a guest
   allocator may recover. The limiter records the refusal, and a trap that
   follows is classified as a memory-limit failure (`TURN_FAILED` with that
-  detail). Tables are capped at 1M elements.
+  detail). Tables are capped at 100,000 elements each, the pool's table
+  slot (§2; amendment 2026-12-08).
 - **Values:** state values and message bodies over 1 MiB, and random requests
   over 1 MiB, trap in the host.
 - **Canonical outcome:** a trap is recorded by its Wasmtime trap code, and a
@@ -558,3 +561,19 @@ published `kronik-0.6.5+wasmtime-50.0.3`, `kronik upgrade check --window 6h
 33 root inputs, 37 turns, none unverifiable. This checks released data
 against the development binary; a release candidate still needs its own
 upgrade drill under the release procedure.
+
+## Amendment (2026-12-08): one table-element cap
+
+§6 capped tables at 1M elements, and the limiter allowed a grow to
+1,000,000, but the pool's table slot (§2) holds 100,000. Wasmtime reports a
+pooled table's maximum as the length of its slot, so `table.grow` past
+100,000 already returned -1, and a module whose table starts larger already
+failed to compile, with an error that names the limit
+([#1319](https://github.com/G-man3207/Kronik/issues/1319)).
+
+The cap is 100,000 elements per table. `TABLE_ELEMENTS` sizes the pool's
+table slot and bounds the limiter, so the two cannot differ again. The
+engine configuration is unchanged and a guest sees what it saw before, so
+recorded turns replay as recorded. A cap of 1M would make every pooled
+table slot ten times larger and let a grow succeed that a recorded turn saw
+refused.
