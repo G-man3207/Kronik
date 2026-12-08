@@ -1098,7 +1098,8 @@ impl Api {
 
     /// A resend shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::resend`]), authorized and audited there: the node
-    /// runs it as the local operator would.
+    /// runs it as the local operator would. The answer is not scrubbed:
+    /// shard 0's API scrubs it before the caller sees it.
     pub async fn resend_shard(
         node: Arc<Node>,
         id: &str,
@@ -1407,6 +1408,50 @@ impl Api {
         let patterns = kronik_sched::effects::secret_patterns(&values);
         value.scrub_free(&patterns)?;
         ok(&value)
+    }
+
+    /// A send's or resend's answer. Its reply and outcome message are
+    /// scrubbed as `GET /v1/turns/{id}` scrubs them, because a turn can
+    /// echo a secret value that it read from its state (#1358).
+    ///
+    /// The scrub uses the inventory now. If the turn retired it, as its own
+    /// first fetch of a secret version does, the scrub uses `before`, the
+    /// inventory from just before the turn; the record has already scrubbed
+    /// the turn's own secrets. If neither is available, it waits like a
+    /// mutation's reason ([`Self::audit`]). Without the inventory it answers
+    /// 503 after the turn has run, never the reply in the clear, and says
+    /// so: a retry would send it again. A dry run has neither field to scrub.
+    async fn turn_answer(
+        &self,
+        mut response: TurnResponse,
+        before: Option<SecretInventory>,
+    ) -> Result<ApiResponse> {
+        let Some(turn) = response.turn_id.clone().filter(|_| !response.dry_run) else {
+            return ok(&response);
+        };
+        let has_run = || {
+            ApiError::new(
+                ErrorCode::SecretUnavailable,
+                format!("turn {turn} has run, but its answer cannot be scrubbed of secret values now"),
+            )
+            .with_hint(format!(
+                "Do not send it again. `kronik history` shows the turn, and `GET /v1/turns/{turn}` its reply once the secret values load."
+            ))
+        };
+        let values = match (self.node.secret_values(), before) {
+            (Ok(values), _) | (Err(_), Some(values)) => values,
+            (Err(_), None) => self
+                .node
+                .certified_secret_values()
+                .await
+                .ok_or_else(has_run)?,
+        };
+        let patterns = kronik_sched::effects::secret_patterns(&values);
+        response.scrub_free(&patterns).map_err(|e| match e.code {
+            ErrorCode::SecretUnavailable => has_run(),
+            _ => e,
+        })?;
+        ok(&response)
     }
 
     /// The caller's `Audit`, its reason scrubbed of every stored secret
@@ -1849,17 +1894,13 @@ impl Api {
         }
         let body = r.body.to_bytes().map_err(bad)?;
         let msg = send_message(r.name, r.content_type, r.subject, body);
+        let audit = self.audit(req, r.reason).await;
+        let before = self.node.secret_values().ok();
         let t = self
             .node
-            .send(
-                actor,
-                msg,
-                self.audit(req, r.reason).await,
-                r.dry_run,
-                req.authority.clone(),
-            )
+            .send(actor, msg, audit, r.dry_run, req.authority.clone())
             .await?;
-        ok(&turn_response(t)?)
+        self.turn_answer(turn_response(t)?, before).await
     }
 
     fn actor_view(&self, a: &kronik_store::db::ActorRow) -> Actor {
@@ -2914,21 +2955,30 @@ impl Api {
             reason(&r.reason)?;
             let audit = self.audit(req, r.reason).await;
             req.authority.check()?;
-            return Ok(shards.resend(shard, id.to_owned(), audit, r.dry_run).await);
+            let before = self.node.secret_values().ok();
+            let answer = shards.resend(shard, id.to_owned(), audit, r.dry_run).await;
+            if answer.status != 200 {
+                return Ok(answer);
+            }
+            // Shard 0 holds the cluster's only secret store: the shard's
+            // node answers unscrubbed, and this scrubs it.
+            return self
+                .turn_answer(
+                    serde_json::from_slice(&answer.body).map_err(internal)?,
+                    before,
+                )
+                .await;
         }
         let lsn = self.turn_id(id)?;
         let r: ResendRequest = json(&req.body)?;
         reason(&r.reason)?;
+        let audit = self.audit(req, r.reason).await;
+        let before = self.node.secret_values().ok();
         let t = self
             .node
-            .resend(
-                lsn,
-                self.audit(req, r.reason).await,
-                r.dry_run,
-                req.authority.clone(),
-            )
+            .resend(lsn, audit, r.dry_run, req.authority.clone())
             .await?;
-        ok(&turn_response(t)?)
+        self.turn_answer(turn_response(t)?, before).await
     }
 }
 

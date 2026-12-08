@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An operator send or resend answers with its reply scrubbed as the turn
+  view shows it (#1358).** `POST /v1/actors/{kind}/{key}/messages` and `POST
+  /v1/dead-letters/{id}/resend` (`kronik send`, `kronik dead-letters
+  resend`) returned the turn's reply and outcome message as recorded. A
+  turn's own scrub covers only the secrets it fetched or revealed, so a
+  turn that echoed a secret value from its state showed it in the clear,
+  where `GET /v1/turns/{id}` shows `[secret:NAME]`. Both answers now go
+  through the same scrub, also for a dead letter of another shard, which
+  shard 0 scrubs. While the secret inventory is not certified they answer
+  503 `SECRET_UNAVAILABLE` after the turn has run, rather than the reply,
+  and the message names the turn: do not send it again. A dry run and a
+  reply without a secret value are unchanged.
 - **An isolated sample no longer counts the roots it skipped as verified
   (#1351).** A replay or proposal in `--mode isolated` with `--sample` below
   100% reported the window's end as `verified_through_lsn`, and promote

@@ -1176,6 +1176,9 @@ async fn incomplete_secret_inventory_blocks_disclosure_not_unrelated_turns() {
     }
     let (status, response) = call(&api, "GET", "/v1/health", Value::Null).await;
     assert_eq!(status, 200, "{response}");
+    // The turn runs; only its reply, which is disclosure, waits for the
+    // inventory: the answer says the turn has run (#1358).
+    let before = node.applied_lsn();
     let (status, response) = call(
         &api,
         "POST",
@@ -1183,8 +1186,18 @@ async fn incomplete_secret_inventory_blocks_disclosure_not_unrelated_turns() {
         json!({"name": "increment", "reason": "during inventory failure"}),
     )
     .await;
-    assert_eq!(status, 200, "{response}");
-    assert_eq!(response["reply"]["text"], "2");
+    assert_eq!(status, 503, "{response}");
+    assert_eq!(response["error"]["code"], "SECRET_UNAVAILABLE");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("has run"),
+        "{response}"
+    );
+    assert!(node.applied_lsn() > before);
+    let counter = node.store().db().kv_get("counter", "a", "n").unwrap();
+    assert_eq!(counter.as_deref(), Some(b"2".as_slice()));
 }
 
 /// Re-review #6 (v0.1): with privacy mode on, a subject's failed turn after

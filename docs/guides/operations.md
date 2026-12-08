@@ -3557,9 +3557,11 @@ and that the provider no longer serves:
 Then, from the first start on, every read that scrubs (`kronik history`,
 `actors inspect`, `trace`, `dead-letters list`, `grants list`, `audit show`,
 `proposals list`, `foreign list`, `secret history`, a turn by id) answers 503
-`SECRET_UNAVAILABLE`; sending messages and running turns still work; `kronik
-secret refresh` and `kronik secret unlink` commit and then answer 503
-"already committed" (do not repeat them); `kronik secret backends` shows
+`SECRET_UNAVAILABLE`; sending messages and running turns still work, but
+`kronik send` and `kronik dead-letters resend` run the turn and then answer
+503 rather than show its reply (`kronik history` shows it; do not send it
+again); `kronik secret refresh` and `kronik secret unlink` commit and then
+answer 503 "already committed" (do not repeat them); `kronik secret backends` shows
 `false` in INVENTORY COMPLETE; and the daemon log repeats `secret rebuild
 failed code=SECRET_UNAVAILABLE` with `failed_version` naming the first such
 version, as `NAME@vN on BACKEND: reason`. If the provider serves the version

@@ -258,3 +258,105 @@ async fn persisted_audit_reasons_withhold_ambiguous_markers_and_later_secret_mat
     assert_eq!(node.applied_lsn(), before_read);
     assert_eq!(node.secret_history("seed").await.unwrap(), original);
 }
+
+/// An operator message to `notes/n`.
+async fn send(api: &Api, name: &str, text: &str) -> (u16, Value) {
+    let body = json!({"name": name, "text": text, "reason": "test"});
+    common::call(api, "POST", "/v1/actors/notes/n/messages", body).await
+}
+
+async fn resend(api: &Api, id: &str, dry_run: bool) -> (u16, Value) {
+    let body = json!({"reason": "retry", "dry_run": dry_run});
+    common::call(api, "POST", &format!("/v1/dead-letters/{id}/resend"), body).await
+}
+
+/// An operator send or resend answers with the turn's reply and outcome
+/// message scrubbed as `GET /v1/turns/{id}` scrubs them: a turn can echo a
+/// secret value that it read from its state without revealing it (#1358).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_or_resend_answer_is_scrubbed_like_the_turn_view() {
+    const SECRET: &str = "sesame-1358-value";
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(dir.path()).await;
+    let api = Api::new(node.clone());
+    call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("notes"), "reason": "install fixture"}),
+    )
+    .await;
+    // Stored before it is a secret, so the state keeps it as it is.
+    let (s, v) = send(&api, "add", SECRET).await;
+    assert_eq!((s, v["reply"]["text"].as_str()), (200, Some("1")), "{v}");
+    call(
+        &api,
+        "PUT",
+        "/v1/secrets/word",
+        json!({"text": SECRET, "reason": "register scrub value"}),
+    )
+    .await;
+
+    // The reply echoes the stored value; the turn never revealed it.
+    let (s, v) = send(&api, "list", "").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["reply"]["text"], "[secret:word] [-]\n", "{v}");
+    assert!(!v.to_string().contains(SECRET), "{v}");
+    let id = v["turn_id"].as_str().unwrap();
+    let turn = call(&api, "GET", &format!("/v1/turns/{id}"), Value::Null).await;
+    assert!(!turn.to_string().contains(SECRET), "{turn}");
+    // A reply without a secret value is unchanged.
+    let (s, v) = send(&api, "count", "").await;
+    assert_eq!((s, v["reply"]["text"].as_str()), (200, Some("1")), "{v}");
+
+    // The outcome message, on the send and on a resend of its dead letter.
+    let mut dead = Vec::new();
+    for _ in 0..2 {
+        let (s, v) = send(&api, SECRET, "").await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["outcome"]["kind"], "rejected", "{v}");
+        assert_eq!(
+            v["outcome"]["message"], "unknown operation [secret:word]",
+            "{v}"
+        );
+        assert!(!v.to_string().contains(SECRET), "{v}");
+        dead.push(v["turn_id"].as_str().unwrap().to_owned());
+    }
+    let (s, v) = resend(&api, &dead[0], false).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["outcome"]["message"], "unknown operation [secret:word]",
+        "{v}"
+    );
+    assert!(!v.to_string().contains(SECRET), "{v}");
+
+    // An uncertified inventory answers 503, never the reply in the clear
+    // (the recipe of api.rs: the store's bytes and identity destroyed).
+    rusqlite::Connection::open(dir.path().join("keys/secrets.db"))
+        .unwrap()
+        .execute(
+            "UPDATE secrets SET ciphertext = x'00', version_hash = x'00'",
+            [],
+        )
+        .unwrap();
+    node.refresh_secret_inventory(node.local_operator_authority().unwrap())
+        .await
+        .unwrap_err();
+    // A dry run has no reply to scrub, and still answers.
+    let (s, v) = resend(&api, &dead[1], true).await;
+    assert_eq!((s, &v["dry_run"]), (200, &json!(true)), "{v}");
+    for (s, v) in [
+        send(&api, "list", "").await,
+        resend(&api, &dead[1], false).await,
+    ] {
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (503, Some("SECRET_UNAVAILABLE")),
+            "{v}"
+        );
+        // The turn has run: the answer says so, and not to send it again.
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("has run"), "{v}");
+        assert!(!v.to_string().contains(SECRET), "{v}");
+    }
+}
