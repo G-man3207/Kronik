@@ -361,7 +361,7 @@ See also: [`behavior-diff`](#behavior-diff), [`effect`](#effect), [`proposal`](#
 
 Each root input replayed on production's state at its own LSN. Milestone M3.
 
-Isolated replay runs each root input against production's state at its own LSN, in an overlay that is discarded afterwards, so that a difference cannot contaminate the next root input. It is the default for the main part of the diff. Root inputs run in parallel, and the results are merged in LSN order. For large windows it can run on a deterministic sample, for example `--sample 10%`, and the coverage shows in the diff.
+Isolated replay runs each root input against production's state at its own LSN, in an overlay that is discarded afterwards, so that a difference cannot contaminate the next root input. It is the default for the main part of the diff. Root inputs run in parallel, and the results are merged in LSN order. For large windows it can run on a deterministic sample, for example `--sample 10%`, and the coverage shows in the diff. A sample is not a prefix of the window: isolated replay alone of a sample verifies none of it, and `kronik promote` refuses such a proposal. `both`, the default, also runs every root input in continuous replay.
 
 See also: [`continuous-replay`](#continuous-replay), [`behavior-diff`](#behavior-diff).
 

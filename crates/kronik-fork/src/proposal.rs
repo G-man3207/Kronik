@@ -1922,7 +1922,7 @@ impl Proposals {
         let policy = self.evaluate(&bytes)?;
         let outcome = policy["outcome"].as_str().unwrap_or("deny").to_owned();
         let sampled = live.sampled();
-        meta.verified_through_lsn = live.index.to_lsn;
+        meta.verified_through_lsn = d.summary.verified_through_lsn;
         meta.diff_hash = hash.clone();
         meta.policy = policy.clone();
         meta.summary = serde_json::to_value(&d.summary).map_err(internal)?;
@@ -1987,6 +1987,25 @@ impl Proposals {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
                 format!("proposal {id} is already promoted"),
+            ));
+        }
+        // The roots an isolated sample skipped never ran through the new
+        // code, and catch-up samples the grown window with the same share
+        // (m3-fork §6, ADR 0184). Continuous replay runs every root.
+        let o = &entry.meta.options;
+        if !o.mode.continuous() && o.sample < 1.0 {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "proposal {id} replayed a {}% sample of its root inputs in isolated mode \
+                     only: the ones it skipped never ran through the new code, so it cannot \
+                     be promoted",
+                    diff::r6(o.sample * 100.0)
+                ),
+            )
+            .with_hint(
+                "propose again with --mode both (or continuous), or with --sample 100%: \
+                 kronik propose <wasm> --mode both --reason \"...\"",
             ));
         }
         let fork_lsn = entry.meta.fork_lsn;
@@ -2136,7 +2155,7 @@ impl Proposals {
         // 3. The switch. The node counts the root inputs in
         // `(verified, lsn]` under its gate: the ones that commit while the
         // switch waits are unverified too, and no earlier count sees them.
-        let verified = live.index.to_lsn;
+        let verified = d.summary.verified_through_lsn;
         let switched = self
             .node
             .switch_code(
