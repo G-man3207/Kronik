@@ -132,8 +132,12 @@ impl Contract {
     /// request (target and fingerprint).
     pub fn answer(&self, method: &str, url: &str, seed: &[u8]) -> Option<ContractAnswer> {
         let t = parse_url(url).ok()?;
-        let path = t.path.strip_prefix(&self.base).unwrap_or(&t.path);
-        let path = if path.is_empty() { "/" } else { path };
+        // The base ends at a segment boundary: `/v1charges` keeps its `/v1`.
+        let path = match t.path.strip_prefix(&self.base) {
+            Some("") => "/",
+            Some(rest) if rest.starts_with('/') => rest,
+            _ => &t.path,
+        };
         let item = self.path_item(path)?;
         let op = item.get(method.to_ascii_lowercase())?;
         let (status, schema) = response_schema(op)?;
@@ -683,6 +687,19 @@ mod tests {
             c.answer("GET", "https://payments.internal/v1/other", b"x")
                 .is_none()
         );
+        // The server base (/v1) is stripped at a segment boundary only: a
+        // path that merely continues it is not an operation (#1330).
+        for (method, url) in [
+            ("GET", "https://payments.internal/v1charges/search"),
+            ("GET", "https://payments.internal/v1charges/ch_1"),
+            ("POST", "https://payments.internal/v1refunds"),
+        ] {
+            assert!(c.answer(method, url, b"x").is_none(), "{method} {url}");
+        }
+        let a = c
+            .answer("GET", "https://payments.internal/v1/charges/ch_1", b"x")
+            .unwrap();
+        assert_eq!(a.status, 200);
         assert!(Contract::parse(b"{}").is_err());
         assert!(Contract::parse(br#"{"openapi": "2.0", "paths": {}}"#).is_err());
         assert!(Contract::parse(b"not json").is_err());
