@@ -686,6 +686,15 @@ fn start_shipping(
             .context("[ship] enabled needs url = \"s3://bucket/prefix\"")?;
         let remote = kronik_ship::Remote::open(url, config.ship.endpoint.as_deref())?;
         tracing::info!(url, "shipping to object storage");
+        // One shipper, over shard 0's log (#1185, m16-cluster §9).
+        if let Some(shards) = node.cluster_shards() {
+            tracing::warn!(
+                shards,
+                "shipping covers only shard 0 of the cluster's {shards} shards: the bucket \
+                 gets none of the other shards' logs, snapshots or blobs, and kronik restore \
+                 brings back shard 0's actors only; --shards 1 ships the whole cluster"
+            );
+        }
         node.ship_hold().configure(
             config.ship.hold_release_bytes(config.log.disk_reserve.0),
             Duration::ZERO,
