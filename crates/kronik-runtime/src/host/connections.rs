@@ -171,7 +171,9 @@ impl TurnHost {
     }
 
     /// The log form of a guest frame for connections of `protocols`, tagged
-    /// with the turn's default subject, and its payload size.
+    /// with the turn's default subject, and its payload size. The size
+    /// includes the subject copied onto the frame: a turn may start with a
+    /// subject `set-subject` did not check.
     pub(crate) fn frame_to_pb(
         &self,
         frame: wit::Frame,
@@ -199,7 +201,8 @@ impl TurnHost {
                 (pb::frame::Kind::Event, e.data.into_bytes(), e.event, e.id)
             }
         };
-        let bytes = data.len() + event.len() + id.len();
+        let bytes =
+            data.len() + event.len() + id.len() + self.subject.as_ref().map_or(0, String::len);
         if bytes > self.limits.message_bytes {
             bail!(
                 "connections: a frame of {bytes} bytes is over the kind's message limit of {}",
@@ -297,7 +300,10 @@ impl wit::Host for TurnHost {
                 reason.len()
             );
         }
-        self.charge_operation(1, reason.len())?;
+        self.charge_operation(
+            1,
+            reason.len() + self.subject.as_ref().map_or(0, String::len),
+        )?;
         let (connections, dropped) = match target {
             Target::Held(_) => (vec![conn], Vec::new()),
             Target::Dropped => (Vec::new(), vec![conn]),
@@ -474,5 +480,42 @@ mod tests {
         let ops = c.take_ops();
         let seqs: Vec<Vec<u64>> = ops.iter().map(|o| o.seqs.clone()).collect();
         assert_eq!(seqs, [vec![0], vec![9, 1], vec![], vec![10]]);
+    }
+
+    /// A turn can start with a subject `set-subject` never checked. That
+    /// copy counts toward the payload cap, and a frame that does not fit is
+    /// not stored.
+    #[tokio::test]
+    async fn a_frame_and_a_close_count_the_subject_they_copy() {
+        let id = "c-0123456789abcdef0123456789abcdef";
+        let mut host = crate::host::TurnHost::new(crate::host::HostInit {
+            actor: kronik_core::ids::ActorRef {
+                kind: "room".into(),
+                key: "lobby".into(),
+            },
+            causal_key: kronik_core::causal::root("subject".into()),
+            now_ms: 0,
+            seed: [0; 32],
+            limits: crate::host::TurnLimits::default(),
+            subject: Some("s".repeat(MAX_PAYLOAD_BYTES + 1)),
+            state: None,
+            sql: None,
+            gate: None,
+            blobs: None,
+            describe_only: false,
+        });
+        host.conns.opening = Some((id.to_owned(), pb::ConnectionProtocol::Websocket));
+
+        let err = wit::Host::send(&mut host, id.to_owned(), wit::Frame::Text("x".into()))
+            .await
+            .expect_err("a subject of the payload cap plus a frame does not fit");
+        assert!(err.to_string().contains("message limit"), "{err}");
+        assert!(host.conns.ops.is_empty());
+
+        let err = wit::Host::close(&mut host, id.to_owned(), 1000, String::new())
+            .await
+            .expect_err("a close copies the same subject");
+        assert!(err.to_string().contains("bytes of frames"), "{err}");
+        assert!(host.conns.ops.is_empty());
     }
 }

@@ -572,8 +572,8 @@ traps:
 | --- | --- |
 | Connection operations (`send`, `broadcast`, `close` calls) per turn | 10,000 |
 | Frame targets per turn (the sum of every `broadcast`'s connections) | 100,000 |
-| Buffered frame payload bytes per turn (counted once per operation) | 16 MiB |
-| One frame's payload | the kind's `message_bytes` (1 MiB by default) |
+| Buffered frame payload bytes per turn (counted once per operation, including the subject copied onto the frame or close reason) | 16 MiB |
+| One frame's payload, including that subject | the kind's `message_bytes` (1 MiB by default) |
 
 With connection ids, a full turn records about 20 MiB. That is well below
 `MAX_RECORD` (128 MiB). The per-record budget that the fix of issue #26

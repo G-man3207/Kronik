@@ -413,8 +413,9 @@ const HOST_ENTRY_BYTES: usize = 128;
 const MAX_HOST_BYTES: usize = 1 << 30;
 
 /// The bytes one turn has copied into host-side buffers (logs, state writes,
-/// messages and timers). Refused growth traps the turn with `TURN_TOO_LARGE`
-/// before it can grow the daemon's RSS without bound.
+/// messages, timers and the subject on each response header). Refused growth
+/// traps the turn with `TURN_TOO_LARGE` before it can grow the daemon's RSS
+/// without bound.
 #[derive(Clone)]
 pub(crate) struct HostBudget {
     used: Arc<AtomicUsize>,
@@ -422,14 +423,14 @@ pub(crate) struct HostBudget {
 }
 
 impl HostBudget {
-    fn new(limit: usize) -> HostBudget {
+    pub(crate) fn new(limit: usize) -> HostBudget {
         HostBudget {
             used: Arc::new(AtomicUsize::new(0)),
             limit: limit.min(MAX_HOST_BYTES),
         }
     }
 
-    fn charge(&self, bytes: usize, what: &str) -> wasmtime::Result<()> {
+    pub(crate) fn charge(&self, bytes: usize, what: &str) -> wasmtime::Result<()> {
         let mut used = self.used.load(Ordering::Relaxed);
         loop {
             let next = used.saturating_add(bytes);
@@ -551,7 +552,7 @@ pub struct TurnHost {
     table: ResourceTable,
     pub(crate) limiter: MemoryLimiter,
     pub(crate) logs: Logs,
-    host_bytes: HostBudget,
+    pub(crate) host_bytes: HostBudget,
     describe_only: bool,
     actor: ActorRef,
     causal_key: pb::CausalKey,
@@ -684,6 +685,16 @@ impl TurnHost {
         }
     }
 
+    /// Rejects a subject erasure cannot name. `None` is no subject.
+    fn require_subject(&self, what: &str, subject: Option<&str>) -> wasmtime::Result<()> {
+        if let Some(s) = subject
+            && !kronik_proto::blobs::valid_subject(s)
+        {
+            bail!("{}", kronik_proto::blobs::invalid_subject(what, s));
+        }
+        Ok(())
+    }
+
     fn set_value(
         &mut self,
         subject: Option<String>,
@@ -768,6 +779,7 @@ impl TurnHost {
             .saturating_add(msg.name.len())
             .saturating_add(msg.content_type.len())
             .saturating_add(msg.body.len())
+            .saturating_add(self.subject.as_ref().map_or(0, String::len))
             .saturating_add(msg.blobs.len().saturating_mul(HOST_ENTRY_BYTES));
         for blob in &msg.blobs {
             bytes = bytes.saturating_add(blob.hash.len());
@@ -831,6 +843,7 @@ impl state::Host for TurnHost {
         key: String,
         value: Vec<u8>,
     ) -> wasmtime::Result<()> {
+        self.require_subject("state.set-for", subject.as_deref())?;
         self.set_value(subject, key, value)
     }
 
@@ -1238,6 +1251,7 @@ impl log::Host for TurnHost {
 impl privacy::Host for TurnHost {
     async fn set_subject(&mut self, subject: Option<String>) -> wasmtime::Result<()> {
         self.deny_in_describe("privacy")?;
+        self.require_subject("privacy.set-subject", subject.as_deref())?;
         self.subject = subject;
         Ok(())
     }
@@ -1548,5 +1562,140 @@ mod memory_limiter_tests {
         assert_eq!(lim.peak_bytes, 10 * MIB);
         assert!(lim.memory_growing(10 * MIB, 20 * MIB, None).unwrap());
         assert_eq!(lim.total_bytes, 20 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::bindings::kronik::actor::{messaging, privacy, state, types};
+    use super::{ActorRef, HOST_ENTRY_BYTES, HostInit, TurnHost, TurnLimits, TurnTooLarge};
+
+    fn new_host(host_bytes: usize) -> TurnHost {
+        TurnHost::new(HostInit {
+            actor: ActorRef {
+                kind: "counter".into(),
+                key: "a".into(),
+            },
+            causal_key: kronik_core::causal::root("subject".into()),
+            now_ms: 0,
+            seed: [0; 32],
+            limits: TurnLimits {
+                host_bytes,
+                ..TurnLimits::default()
+            },
+            subject: None,
+            state: None,
+            sql: None,
+            gate: None,
+            blobs: None,
+            describe_only: false,
+        })
+    }
+
+    fn sink() -> types::ActorRef {
+        types::ActorRef {
+            kind: "counter".into(),
+            key: "sink".into(),
+        }
+    }
+
+    fn note() -> types::Message {
+        types::Message {
+            name: "n".into(),
+            content_type: "t".into(),
+            body: Vec::new(),
+            blobs: Vec::new(),
+        }
+    }
+
+    /// #1312: the host rejects a subject erasure cannot name, before it is
+    /// stored, in either privacy mode. The turn traps, so nothing is recorded.
+    #[tokio::test]
+    async fn set_subject_and_set_for_accept_only_a_subject_erasure_can_name() {
+        let limit = kronik_proto::blobs::MAX_SUBJECT_BYTES;
+        let over = "a".repeat(limit + 1);
+        let bad = ["user:123 ", "user:123\n", "", over.as_str()];
+        for subject in bad {
+            let mut host = new_host(1 << 20);
+            let err = privacy::Host::set_subject(&mut host, Some(subject.into()))
+                .await
+                .expect_err(subject);
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("1 to {limit} printable")),
+                "{subject:?} {msg}"
+            );
+            assert!(msg.contains(&format!("{subject:?}")), "{msg}");
+            assert!(host.subject.is_none(), "{subject:?} was stored");
+            assert!(host.writes.is_empty());
+
+            let err =
+                state::Host::set_for(&mut host, Some(subject.into()), "k".into(), b"v".into())
+                    .await
+                    .expect_err(subject);
+            assert!(err.to_string().contains(&format!("{subject:?}")));
+            assert!(host.writes.is_empty(), "{subject:?} was written");
+            assert!(host.messages.is_empty());
+        }
+
+        let mut host = new_host(1 << 20);
+        privacy::Host::set_subject(&mut host, Some("user:123".into()))
+            .await
+            .unwrap();
+        assert_eq!(host.subject.as_deref(), Some("user:123"));
+        privacy::Host::set_subject(&mut host, None).await.unwrap();
+        assert!(host.subject.is_none());
+        state::Host::set_for(&mut host, Some("user:123".into()), "k".into(), b"v".into())
+            .await
+            .unwrap();
+        state::Host::set_for(&mut host, None, "plain".into(), b"v".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            host.writes
+                .get("k")
+                .and_then(|w| w.as_ref())
+                .map(|(_, s)| s.as_deref()),
+            Some(Some("user:123"))
+        );
+        assert_eq!(
+            host.writes
+                .get("plain")
+                .and_then(|w| w.as_ref())
+                .map(|(_, s)| s.as_deref()),
+            Some(None)
+        );
+    }
+
+    /// A 256-byte subject is copied onto every send. The charge stops the
+    /// loop at the host budget; the refused send is not stored.
+    #[tokio::test]
+    async fn a_send_loop_charges_the_subject_and_traps_at_the_budget() {
+        let subject = "a".repeat(kronik_proto::blobs::MAX_SUBJECT_BYTES);
+        let per = HOST_ENTRY_BYTES + "n".len() + "t".len() + subject.len();
+        let mut host = new_host(per * 2);
+        privacy::Host::set_subject(&mut host, Some(subject))
+            .await
+            .unwrap();
+        messaging::Host::send(&mut host, sink(), note())
+            .await
+            .unwrap();
+        messaging::Host::send(&mut host, sink(), note())
+            .await
+            .unwrap();
+        let err = messaging::Host::send(&mut host, sink(), note())
+            .await
+            .expect_err("the third send is over the budget");
+        assert!(err.downcast_ref::<TurnTooLarge>().is_some(), "{err}");
+        assert_eq!(host.messages.len(), 2);
+
+        // Without the subject, the same budget still holds three sends.
+        let mut bare = new_host(per * 2);
+        for _ in 0..3 {
+            messaging::Host::send(&mut bare, sink(), note())
+                .await
+                .unwrap();
+        }
+        assert_eq!(bare.messages.len(), 3);
     }
 }

@@ -33,6 +33,16 @@ pub fn valid_subject(subject: &str) -> bool {
         && subject.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// The trap text when `what` is given `subject` and [`valid_subject`] rejects
+/// it. Callers share this wording so the limit in the message cannot drift
+/// from [`MAX_SUBJECT_BYTES`].
+pub fn invalid_subject(what: &str, subject: &str) -> String {
+    format!(
+        "{what} sets the subject {subject:?}, which is not one: 1 to {MAX_SUBJECT_BYTES} \
+         printable ASCII characters without spaces, such as user:123"
+    )
+}
+
 /// The 32-byte digest an identity names and whether it is keyed, or why the
 /// text is not an identity.
 pub fn parse_hash(hash: &str) -> Result<(bool, [u8; 32]), String> {

@@ -342,11 +342,22 @@ impl Program {
             matches!(&result, Err(e) if e.is::<wasmtime::PoolConcurrencyLimitError>());
         let subject = host.subject.clone();
         let refs = with_blobs.then_some(&host.blob_state);
+        let budget = &host.host_bytes;
         let mut outcome = match result {
-            Ok(Ok(Answer::Output(output))) => committed(output, subject, message_bytes, refs),
+            Ok(Ok(Answer::Output(output))) => {
+                committed(output, subject, message_bytes, refs, budget)
+            }
             Ok(Ok(Answer::Open(reply))) => {
                 let (offered, protocol) = offered.unwrap_or((Vec::new(), conn_wit::Protocol::Sse));
-                open_outcome(reply, &offered, protocol, subject, message_bytes, refs)
+                open_outcome(
+                    reply,
+                    &offered,
+                    protocol,
+                    subject,
+                    message_bytes,
+                    refs,
+                    budget,
+                )
             }
             Ok(Err(types::HandlerError::Rejected(m))) => {
                 failed(pb::OutcomeKind::Rejected, "TURN_FAILED", m)
@@ -442,6 +453,7 @@ fn open_outcome(
     subject: Option<String>,
     limit: usize,
     refs: Option<&TurnBlobs>,
+    budget: &crate::host::HostBudget,
 ) -> pb::Outcome {
     let bad = |m: String| failed(pb::OutcomeKind::Trap, "TURN_FAILED", m);
     match reply {
@@ -454,7 +466,7 @@ fn open_outcome(
             }
             // A refusal's body may be a blob: the turn must hold it, as for
             // any response (M25 §5.4).
-            committed(types::Output::Http(response), subject, limit, refs)
+            committed(types::Output::Http(response), subject, limit, refs, budget)
         }
         conn_wit::OpenReply::Accept(accept) => {
             // Recorded as its first position among the offered values, never
@@ -501,11 +513,7 @@ fn open_outcome(
             if let Some(s) = &accept.subject
                 && !kronik_proto::blobs::valid_subject(s)
             {
-                return bad(format!(
-                    "the open's accept sets the subject {s:?}, which is not one: 1 to {} \
-                     printable ASCII characters without spaces, such as user:123",
-                    kronik_proto::blobs::MAX_SUBJECT_BYTES
-                ));
+                return bad(kronik_proto::blobs::invalid_subject("the open's accept", s));
             }
             pb::Outcome {
                 kind: pb::OutcomeKind::Committed as i32,
@@ -541,12 +549,15 @@ fn failed(kind: pb::OutcomeKind, code: &str, message: String) -> pb::Outcome {
 }
 
 /// The outcome of a turn that returned `output`. A blob body must be one of
-/// the turn's references (`refs`; None: blobs are off).
+/// the turn's references (`refs`; None: blobs are off). A response's headers
+/// are capped like an open accept, and each is charged for the subject
+/// copied onto it.
 fn committed(
     output: types::Output,
     subject: Option<String>,
     limit: usize,
     refs: Option<&TurnBlobs>,
+    budget: &crate::host::HostBudget,
 ) -> pb::Outcome {
     let output = match output {
         types::Output::None => None,
@@ -593,6 +604,18 @@ fn committed(
             Some(pb::outcome::Output::Reply(message_to_pb(m, subject, blobs)))
         }
         types::Output::Http(r) => {
+            let header_bytes: usize = r.headers.iter().map(|h| h.name.len() + h.value.len()).sum();
+            if r.headers.len() > MAX_ACCEPT_HEADERS || header_bytes > MAX_ACCEPT_HEADER_BYTES {
+                return failed(
+                    pb::OutcomeKind::Trap,
+                    "TURN_FAILED",
+                    format!(
+                        "the response has {} headers of {header_bytes} bytes; the limit is \
+                         {MAX_ACCEPT_HEADERS} headers of {MAX_ACCEPT_HEADER_BYTES} bytes",
+                        r.headers.len()
+                    ),
+                );
+            }
             let body = match r.body {
                 types::HttpBody::Inline(b) => {
                     if b.len() > limit {
@@ -622,6 +645,13 @@ fn committed(
                     Some(Some(full)) => pb::body::Value::Blob(full),
                 },
             };
+            let copies = subject
+                .as_ref()
+                .map_or(0, String::len)
+                .saturating_mul(r.headers.len());
+            if let Err(e) = budget.charge(copies, "response headers") {
+                return classify_error(&e, false);
+            }
             Some(pb::outcome::Output::Http(pb::HttpResponse {
                 status: u32::from(r.status),
                 headers: r
@@ -929,9 +959,17 @@ fn input_to_wit(input: &pb::Input) -> Result<types::Input, RunError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{conn_wit, open_outcome, pb};
+    use super::{
+        MAX_ACCEPT_HEADER_BYTES, MAX_ACCEPT_HEADERS, committed, conn_wit, open_outcome, pb, types,
+    };
+    use crate::host::HostBudget;
+
+    fn budget() -> HostBudget {
+        HostBudget::new(1 << 20)
+    }
 
     fn accept(subject: Option<&str>) -> pb::Outcome {
+        let budget = budget();
         open_outcome(
             conn_wit::OpenReply::Accept(conn_wit::Accept {
                 subprotocol: None,
@@ -943,6 +981,7 @@ mod tests {
             None,
             0,
             None,
+            &budget,
         )
     }
 
@@ -1011,5 +1050,80 @@ mod tests {
             &outcome.output,
             Some(pb::outcome::Output::Accept(got)) if got.subject.is_none()
         ));
+    }
+
+    fn hdr(name: &str, value: &str) -> types::Header {
+        types::Header {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    fn response(headers: Vec<types::Header>, subject: Option<String>, bytes: usize) -> pb::Outcome {
+        let budget = HostBudget::new(bytes);
+        committed(
+            types::Output::Http(types::HttpResponse {
+                status: 200,
+                headers,
+                body: types::HttpBody::Inline(Vec::new()),
+            }),
+            subject,
+            1 << 20,
+            None,
+            &budget,
+        )
+    }
+
+    /// #1312: a handle response is capped like an open accept, and each
+    /// header is charged for the subject copied onto it.
+    #[test]
+    fn a_response_is_capped_like_an_accept_and_charges_its_subject() {
+        let many = (0..MAX_ACCEPT_HEADERS + 1)
+            .map(|i| hdr(&format!("h{i}"), "v"))
+            .collect();
+        let over_count = response(many, None, 1 << 20);
+        assert_eq!(over_count.error_code, "TURN_FAILED");
+        assert!(
+            over_count.message.contains(&MAX_ACCEPT_HEADERS.to_string()),
+            "{}",
+            over_count.message
+        );
+
+        let huge = "x".repeat(MAX_ACCEPT_HEADER_BYTES);
+        let over_bytes = response(vec![hdr("n", &huge)], None, 1 << 20);
+        assert_eq!(over_bytes.error_code, "TURN_FAILED");
+        assert!(
+            over_bytes
+                .message
+                .contains(&MAX_ACCEPT_HEADER_BYTES.to_string()),
+            "{}",
+            over_bytes.message
+        );
+
+        let subject = "a".repeat(kronik_proto::blobs::MAX_SUBJECT_BYTES);
+        let over_budget = response(
+            vec![hdr("a", "b"), hdr("c", "d")],
+            Some(subject),
+            kronik_proto::blobs::MAX_SUBJECT_BYTES,
+        );
+        assert_eq!(over_budget.kind, pb::OutcomeKind::Trap as i32);
+        assert_eq!(over_budget.error_code, "TURN_TOO_LARGE");
+
+        let ok = response(vec![hdr("a", "b")], Some("user:123".into()), 1 << 20);
+        assert_eq!(ok.kind, pb::OutcomeKind::Committed as i32);
+        let Some(pb::outcome::Output::Http(http)) = &ok.output else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(
+            http.headers[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.subject.as_deref()),
+            Some("user:123")
+        );
+
+        // No subject: the header copies cost nothing, even on an empty budget.
+        let plain = response(vec![hdr("a", "b")], None, 0);
+        assert_eq!(plain.kind, pb::OutcomeKind::Committed as i32, "{plain:?}");
     }
 }

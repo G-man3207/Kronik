@@ -18,8 +18,9 @@ for later writes, changeable mid-turn), `set_for(subject, ..)` per write, the
 root input's default subject, and the SQL `_subject` column.
 
 A subject is 1 to 256 bytes of printable ASCII without spaces, such as
-`user:123` (`kronik_privacy::keystore::valid_subject`). A value has at most
-one subject.
+`user:123` (`kronik_privacy::keystore::valid_subject`). `privacy.set-subject`
+and `state.set-for` reject anything else, so a value the host stores can be
+named by erasure. A value has at most one subject.
 
 ## 2. Keystore
 

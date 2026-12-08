@@ -1,7 +1,7 @@
 # 0149. Host-side turn buffers share the memory limit
 
 - **Status:** Accepted (2026-11-16)
-- **Date:** 2026-11-16
+- **Date:** 2026-11-16, amended 2026-12-08 (subject copies and response headers)
 
 ## Context
 
@@ -100,3 +100,16 @@ on the host's remaining memory.
   and traps at a small budget while committing below it, and a scheduler
   unit test that the per-kind memory limit is the limit mapped into
   `TurnLimits`.
+
+## Amendment (2026-12-08): a copied subject counts, and response headers are capped
+
+A message or timer is charged for the subject copied onto it, and each HTTP
+response header is charged for the subject copied onto its value. A handle
+response, and an open refusal (the same response), is limited to 64 headers
+of 16 KiB together, the bound an open accept already has. Past that the turn
+fails with `TURN_FAILED` and the headers are not copied.
+`privacy.set-subject` and `state.set-for` accept only none or a subject the
+log format already accepts, so a copy cannot be larger than 256 bytes.
+Connection frames and closes count the subject they copy in their own
+payload cap, including one the turn started with, and do not also charge
+the host budget.
