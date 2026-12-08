@@ -674,6 +674,7 @@ step_ui() {
     node scripts/test-ui-approve-diff.cjs
     node scripts/test-ui-oidc-refusal.cjs
     node scripts/test-ui-fork-turn-link.cjs
+    node scripts/test-ui-cluster-null.cjs
 }
 
 # The GitHub Action and pure-Python boundary tests. Install the pinned,
