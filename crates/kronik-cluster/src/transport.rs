@@ -30,7 +30,7 @@ use crate::wire::{FRAME_VERSION, Frame, WireMessage};
 pub const SERVER_NAME: &str = "kronik-cluster";
 /// The largest body on every path except `POST /raft`, and the largest
 /// response.
-const MAX_BODY: usize = 64 << 20;
+pub const MAX_BODY: usize = 64 << 20;
 /// The largest `POST /raft` body: one [`kronik_log::MAX_RECORD`] entry, its
 /// envelope, and framing. A frame is cut below this. One message still goes
 /// when it alone is over it, so a refusal does not take other groups'

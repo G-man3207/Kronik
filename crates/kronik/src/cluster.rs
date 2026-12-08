@@ -2268,6 +2268,11 @@ impl kronik_api::ApiShards for Router {
     }
 }
 
+/// The largest body a request for another member's shard carries over the
+/// cluster port (#1327): the port's limit, less a mebibyte for the rest of
+/// the request, whose head the gateway's HTTP/1 server keeps far smaller.
+const FORWARD_BODY: u64 = (transport::MAX_BODY - (1 << 20)) as u64;
+
 /// Where shard 0's gateway sends requests for the actors of other shards.
 struct Router {
     member: Arc<Member>,
@@ -2282,6 +2287,14 @@ impl kronik_gateway::ShardRouter for Router {
     fn remote(&self, actor: &kronik_core::ids::ActorRef) -> Option<u32> {
         let shard = self.member.shard_of(actor);
         (shard != 0).then_some(shard)
+    }
+
+    fn gateway(&self, shard: u32) -> Option<Arc<Gateway>> {
+        self.running.gateway(shard)
+    }
+
+    fn forward_limit(&self) -> u64 {
+        FORWARD_BODY
     }
 
     fn forward(

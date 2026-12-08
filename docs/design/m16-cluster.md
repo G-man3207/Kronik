@@ -338,7 +338,11 @@ ADR 0171 records the decisions; this is how they run.
 4. **Routing.** Shard 0's gateway matches the route and computes the
    actor's shard; a request for another shard's actor goes to the local
    node of that shard, or over the cluster port (`/gateway/<s>`) to the
-   member that leads it. Followers of shard 0 forward their gateway to its
+   member that leads it. Either way its body gets the kind's body phase
+   (M25 §6.2, #1327): the local node's gateway reads it as it arrives; for
+   another member, shard 0's gateway reads it whole first, up to the kind's
+   upload size and at most 63 MiB (the cluster port's 64 MiB less the
+   request's head), under the upload's idle timeout and pace. Followers of shard 0 forward their gateway to its
    leader (§5). WebSocket and SSE connections are shard 0's gateway's
    (item 10). The API is the leader of shard 0's: reads of another
    shard's actor (state, history, timers) or turn go to that shard's leader
@@ -472,6 +476,10 @@ ADR 0171 records the decisions; this is how they run.
   waits, and a shard above 0 that changed leaders does not start (ADR 0181).
 - With more than one shard, refused with `NOT_IMPLEMENTED`:
   `rollback --by-replay` (#1071).
+- A request for an actor whose shard another member leads carries its body
+  whole over the cluster port: the leader of shard 0 holds it in memory,
+  and a body over 63 MiB is `PAYLOAD_TOO_LARGE` whatever the kind's upload
+  size (#1327). Streaming it to that member is not built.
 - With more than one shard, `kronik propose` replays shard 0's history only
   (#1076, M18), and says so: `warnings` of the proposal and the promote,
   `base.shards` in the diff. Its fork runs no turn of another shard as

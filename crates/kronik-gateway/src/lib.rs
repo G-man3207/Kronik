@@ -141,6 +141,17 @@ fn unreadable(e: std::io::Error) -> ApiError {
     )
 }
 
+/// 413 for a body of `size` over the upload size of `kind` (M25 §6.2).
+fn upload_too_large(kind: &str, upload_bytes: u64, size: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::PayloadTooLarge,
+        format!("the request body is {size}, the limit of {kind} is {upload_bytes} bytes"),
+    )
+    .with_hint(format!(
+        "kronik limits set {kind} --upload-size <size> --reason '...'"
+    ))
+}
+
 /// The request's `Content-Length`, when it has a valid one.
 fn content_length(req: &HttpRequest) -> Option<u64> {
     header_values(req, "content-length")
@@ -268,6 +279,12 @@ fn parse_pattern(pattern: &str) -> Vec<Seg> {
 pub trait ShardRouter: Send + Sync + 'static {
     /// The shard of `actor` when it is not this node's.
     fn remote(&self, actor: &ActorRef) -> Option<u32>;
+    /// The gateway of `shard` when this member runs its node: a request for
+    /// it is that gateway's to serve, its body read from the stream as the
+    /// kind's body phase says (#1327).
+    fn gateway(&self, shard: u32) -> Option<Arc<Gateway>>;
+    /// The largest body [`ShardRouter::forward`] carries to another member.
+    fn forward_limit(&self) -> u64;
     /// Serves `req`, its body read whole, on the node of `shard`.
     fn forward(&self, shard: u32, req: HttpRequest) -> BoxFuture<'static, HttpResponse>;
 }
@@ -1091,8 +1108,14 @@ impl Gateway {
                 "an SSE route needs the gateway's connection path (open_connection)",
             ));
         }
+        // Another shard's actor gets its kind's body phase too (#1327).
         if let (Some(shard), Some(router)) = (self.remote_shard(&m), self.shards.clone()) {
-            req.body = self.read_inline(body).await?;
+            if let Some(gw) = router.gateway(shard) {
+                return Ok(Box::pin(gw.respond(req, body)).await);
+            }
+            req.body = self
+                .read_forwarded(&req, &m.kind, body, router.forward_limit())
+                .await?;
             return Ok(router.forward(shard, req).await.into());
         }
         strip_admin_cookies(&mut req.headers);
@@ -1195,6 +1218,53 @@ impl Gateway {
         }
     }
 
+    /// The body of a request for another member's shard, read whole to
+    /// cross with it (#1327): for a kind whose code reads blobs, up to its
+    /// upload size and the `limit` the forward carries, under the upload's
+    /// idle timeout and pace (M25 §6.2); for another kind, as inline.
+    async fn read_forwarded(
+        &self,
+        req: &HttpRequest,
+        kind: &str,
+        body: RequestBody,
+        limit: u64,
+    ) -> Result<Vec<u8>, ApiError> {
+        let BodyPolicy::Blobs { upload_bytes, .. } = self.node.body_policy(kind) else {
+            return self.read_inline(body).await;
+        };
+        let max = upload_bytes.min(limit);
+        let too_large = |size: String, over_upload: bool| {
+            if over_upload {
+                return upload_too_large(kind, upload_bytes, &size);
+            }
+            ApiError::new(
+                ErrorCode::PayloadTooLarge,
+                format!(
+                    "the request body is {size}; a request for an actor whose shard another \
+                     member leads carries at most {limit} bytes"
+                ),
+            )
+        };
+        if let Some(len) = content_length(req)
+            && len > max
+        {
+            return Err(too_large(format!("{len} bytes"), len > upload_bytes));
+        }
+        let mut source: Box<dyn BodySource> = match body {
+            RequestBody::Inline(b) => Box::new(BytesSource::new(bytes::Bytes::from(b))),
+            RequestBody::Stream(source) => source,
+        };
+        let mut pace = self.pace();
+        let mut out = Vec::new();
+        while let Some(chunk) = self.next_chunk(&mut source, &mut pace).await? {
+            if (out.len() + chunk.len()) as u64 > max {
+                return Err(too_large(format!("over {max} bytes"), max == upload_bytes));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     /// The next chunk of an upload, which must come within
     /// `[gateway] body_idle_timeout` and keep the body's pace
     /// (`[gateway] upload_min_rate`).
@@ -1265,15 +1335,7 @@ impl Gateway {
     ) -> Result<ReadBody, ApiError> {
         let kind = who.actor.kind.as_str();
         let mut pace = self.pace();
-        let too_large = |size: String| {
-            ApiError::new(
-                ErrorCode::PayloadTooLarge,
-                format!("the request body is {size}, the limit of {kind} is {upload_bytes} bytes"),
-            )
-            .with_hint(format!(
-                "kronik limits set {kind} --upload-size <size> --reason '...'"
-            ))
-        };
+        let too_large = |size: String| upload_too_large(kind, upload_bytes, &size);
         if let Some(len) = content_length(req)
             && len > upload_bytes
         {

@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An upload for an actor of another shard gets its kind's limits (#1327).**
+  On a cluster of more than one shard, the leader of shard 0 read every
+  request for another shard's actor with `[gateway] max_body` (1 MiB) and
+  the 30 s whole-body timeout before it forwarded it, so a kind whose code
+  reads blobs refused a body above 1 MiB, or one slower than 30 s, unless
+  its actor was on shard 0. Such a request now gets the kind's body phase:
+  a shard that the leader of shard 0 also leads reads the body as it
+  arrives, as on one node; for a shard another member leads, the body is
+  read into memory up to the kind's upload size, under
+  `body_idle_timeout` and `upload_min_rate`, and the cluster port carries
+  at most 63 MiB of it. A kind that does not read blobs keeps `max_body`.
 - **A stub on an IPv6 target takes the URL a guest sends (#1329).** An
   `http:` target stores an IPv6 literal without brackets (`http:::1`), and
   the check that a stub's `url_prefix` is on its target compared the two as
