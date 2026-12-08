@@ -3326,6 +3326,15 @@ The daemon decides whether recovery matches its existing durable request;
 omission cannot create a new grant, consume another credential or fall back to
 permissive enrollment.
 
+A failed enrollment's message says which retry fits. "Retry with the same
+one-time token" means the daemon failed before it recorded the request, for
+example on an unreadable `ca_file`: the token was not sent, so keep it and run
+the command again with it once the cause is fixed. "Retry the durable request
+without its one-time token" means the request is recorded and the token may
+have reached the controller: run the command again with no credential flag. A
+lost or late controller reply answers `UNAVAILABLE`, and a refusal by the
+controller `BAD_REQUEST`.
+
 Within `fleet enroll`, `--token` is the **one-time enrollment credential**, not
 the ordinary API bearer. Supply the API bearer in `$KRONIK_TOKEN`, in
 `kronik --token <API_BEARER> fleet ...` before `fleet`, or as

@@ -109,8 +109,24 @@ fn fleet_error(error: FleetError) -> ApiError {
             ErrorCode::Unauthenticated,
             "fleet enrollment was revoked or superseded",
         ),
-        _ => bad("fleet enrollment failed; retry the durable request without its one-time token"),
+        _ => bad(format!("fleet enrollment failed: {error}")),
     }
+}
+/// `spent`: a durable request may have taken the one-time token to the
+/// controller, so a retry resumes it without the token (ADR 0105). Otherwise
+/// the token was never sent and the retry needs it again.
+fn enrollment_error(error: FleetError, spent: bool) -> ApiError {
+    let code = match error {
+        FleetError::Revoked => return fleet_error(error),
+        FleetError::Unavailable => ErrorCode::Unavailable,
+        _ => ErrorCode::BadRequest,
+    };
+    let retry = if spent {
+        "retry the durable request without its one-time token"
+    } else {
+        "retry with the same one-time token"
+    };
+    ApiError::new(code, format!("fleet enrollment failed: {error}; {retry}"))
 }
 fn next_epoch(record: Option<&EnrollmentRecord>) -> Result<u64, ApiError> {
     record
@@ -342,6 +358,17 @@ impl Fleet {
 
     pub fn status(&self) -> Result<FleetStatus, ApiError> {
         Ok(self.status_for_record(self.record()?))
+    }
+
+    /// Whether the durable record is a `Requested` one, or `attempt`'s past
+    /// `Pending`: the one-time token may have been sent. An unreadable record
+    /// says no, since a token kept for a `Requested` retry is only refused.
+    fn token_spent(&self, attempt: Option<(u64, &str)>) -> bool {
+        self.record().ok().flatten().is_some_and(|current| {
+            current.phase == EnrollmentPhase::Requested
+                || (attempt == Some((current.epoch, current.request_id.as_str()))
+                    && current.phase != EnrollmentPhase::Pending)
+        })
     }
 
     fn status_for_record(&self, state: Option<EnrollmentRecord>) -> FleetStatus {
@@ -664,14 +691,14 @@ impl Fleet {
         let _operation = self.lock_operation(&authority).await?;
         let client = enrollment::load_controller(self.node.env(), &self.config.controller)
             .await
-            .map_err(fleet_error)?;
+            .map_err(|e| enrollment_error(e, self.token_spent(None)))?;
         let scopes = tokens::parse_scopes(&self.config.scopes)?;
         let plan = client
             .plan(
                 self.config.identity.clone(),
                 scopes.iter().map(|s| s.as_str().to_owned()).collect(),
             )
-            .map_err(fleet_error)?;
+            .map_err(|e| enrollment_error(e, self.token_spent(None)))?;
         validate_plan(&plan)?;
         let previous = self.record()?;
         let resume = previous
@@ -727,7 +754,7 @@ impl Fleet {
                 next_epoch(previous.as_ref())?,
             )
             .await
-            .map_err(fleet_error)?;
+            .map_err(|e| enrollment_error(e, false))?;
             self.persist(&record, token_id, &request.reason, authority.clone())
                 .await?;
             let continuation: kronik_core::authority::AuthLease = Arc::new(RequestAuthority {
@@ -778,6 +805,7 @@ impl Fleet {
         });
         let completed = Arc::new(std::sync::Mutex::new(None));
         let callback_completed = completed.clone();
+        let attempt = (record.epoch, record.request_id.clone());
         let enrollment = enrollment::enroll(
             self.node.env(),
             &client,
@@ -824,7 +852,9 @@ impl Fleet {
                 })
             },
         );
-        let accepted = enrollment.await.map_err(fleet_error)?;
+        let accepted = enrollment
+            .await
+            .map_err(|e| enrollment_error(e, self.token_spent(Some((attempt.0, &attempt.1)))))?;
         let admitting = lock(&completed)
             .take()
             .ok_or_else(|| internal("fleet completion missing"))?;
@@ -2344,6 +2374,129 @@ mod tests {
         std::fs::remove_file(&custody).unwrap();
         std::os::unix::fs::symlink(&fleet.config.controller.ca_file, &custody).unwrap();
         assert!(reopened.bearer(&requested).await.is_err());
+    }
+
+    /// The fleet of `fleet`'s node with its controller CA file missing.
+    async fn without_ca(fleet: &Arc<Fleet>, dir: &std::path::Path) -> Arc<Fleet> {
+        let mut config = fleet.config.clone();
+        config.controller.ca_file = dir.join("missing-ca.pem");
+        Fleet::open(
+            fleet.node.clone(),
+            fleet.tokens.clone(),
+            config,
+            fleet.custody.clone(),
+            fleet.startup_original.clone(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failure_before_requested_keeps_the_one_time_token_for_the_retry() {
+        let (dir, fleet, network, _entropy) = setup().await;
+        let broken = without_ca(&fleet, dir.path()).await;
+        let error = broken
+            .enroll(
+                "unix:uid=0",
+                request(Some("once"), false),
+                authority(&broken),
+            )
+            .await
+            .err()
+            .unwrap();
+        drop(broken);
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains("protected controller CA file")
+                && error
+                    .message
+                    .ends_with("; retry with the same one-time token"),
+            "{}",
+            error.message
+        );
+        assert_eq!(fleet.status().unwrap().state, None);
+        assert!(network.requests.lock().unwrap().is_empty());
+
+        network.reply.store(true, Ordering::SeqCst);
+        let enrolled = fleet
+            .enroll(
+                "unix:uid=0",
+                request(Some("once"), false),
+                authority(&fleet),
+            )
+            .await
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(
+            (enrolled.epoch, enrolled.phase),
+            (1, EnrollmentPhase::Active)
+        );
+        let requests = network.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .headers
+                .contains(&("authorization".to_owned(), "Bearer once".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_outcome_after_requested_is_retryable_without_the_token() {
+        let (dir, fleet, network, _entropy) = setup().await;
+        // The fixture controller loses its reply.
+        let error = fleet
+            .enroll(
+                "unix:uid=0",
+                request(Some("once"), false),
+                authority(&fleet),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(
+            error
+                .message
+                .ends_with("; retry the durable request without its one-time token"),
+            "{}",
+            error.message
+        );
+        let requested = fleet.record().unwrap().unwrap();
+        assert_eq!(requested.phase, EnrollmentPhase::Requested);
+
+        // Before the plan is known, the durable Requested record still decides.
+        let broken = without_ca(&fleet, dir.path()).await;
+        let error = broken
+            .enroll("unix:uid=0", request(None, false), authority(&broken))
+            .await
+            .err()
+            .unwrap();
+        drop(broken);
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error
+                .message
+                .ends_with("; retry the durable request without its one-time token"),
+            "{}",
+            error.message
+        );
+
+        network.reply.store(true, Ordering::SeqCst);
+        let enrolled = fleet
+            .enroll("unix:uid=0", request(None, false), authority(&fleet))
+            .await
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(enrolled.phase, EnrollmentPhase::Active);
+        assert_eq!(
+            (enrolled.epoch, &enrolled.request_id, &enrolled.csr_der),
+            (requested.epoch, &requested.request_id, &requested.csr_der)
+        );
+        let bodies = network.request_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
     }
 
     #[tokio::test]
