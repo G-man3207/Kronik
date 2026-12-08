@@ -103,11 +103,17 @@ resolves an id by prefix: with `kronik-foreign-<name>`, actor `pay`'s id was a
 prefix of `payments`', so runsc refused it while both ran and acted on
 `payments` once `pay`'s was gone. At start the daemon deletes every leftover
 `kronik-foreign-*` sandbox, longest id first, so ids named the old way go too.
-Its cgroup is
-`/kronik/<instance>/<name>` under the cgroup v2 root, where `<instance>` is 8
-hex characters of BLAKE3 of the runsc root path, so two daemons on one host
-never share a cgroup. Shutdown and `kronik foreign cleanup` remove the empty
-`/kronik/<instance>`.
+Its cgroup is `<parent>/<id>`, named after the sandbox id, not the actor
+(`cgroup_path` in `crates/kronik-foreign/src/supervisor.rs`). The parent is
+the daemon's delegated cgroup when it has one: the nonroot service's
+(`kronik serve --init` from 0.7.0, ADR 0062), or the root service's with the
+drop-in that gives it the `daemon` leaf (ADR 0061). The daemon itself runs in
+`<parent>/daemon`. Without a delegated cgroup, which is the root service as
+installed, the parent is `/kronik/<instance>` under the cgroup v2 root, where
+`<instance>` is 8 hex characters of BLAKE3 of the runsc root path, so two
+daemons on one host never share a cgroup. Shutdown and `kronik foreign
+cleanup` remove the empty `/kronik/<instance>`; a delegated cgroup belongs to
+systemd and stays.
 
 ## 4. Image to bundle
 
@@ -532,9 +538,15 @@ ADR 0003's list, with what M7 fixes:
 - Kernel 5.6 or newer; `/dev/kvm` openable or not (`platform = "kvm"`
   without it: `KVM_UNAVAILABLE`).
 - cgroup v2 with `cpu`, `memory` and `pids` in `cgroup.controllers` of the
-  root and writable `/sys/fs/cgroup` (sandboxes go under `/kronik/`).
-- Running as root and able to create a network namespace (`unshare -n
-  true` or Kronik's own `kronik_foreign::sys` check).
+  root. Where the sandboxes' cgroups go is §3.
+- `root`: whether the doctor runs as root, as the root service
+  (`kronik serve --init --root`) does. The nonroot service, the default from
+  0.7.0, never runs as host root: `kronik doctor --rootless` checks what it
+  needs instead (`userns`, `uid_view`, `subid`, `pin` and `delegate`, the
+  last being its delegated cgroup; ADR 0062), and run as root it becomes the
+  service user for the namespace and sandbox checks.
+- `netns`: a network namespace with only `lo` can be created (Kronik's own
+  `kronik_foreign::sys` check).
 - `[foreign] run_dir` (default `/run/kronik`) exists or can be created.
 - Smoke test: `runsc --root <tmp> --platform=<platform> --network=none do
   /bin/true` exits 0 (about 0.3 s on dev); it catches seccomp, AppArmor and
