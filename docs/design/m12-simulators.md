@@ -107,7 +107,9 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
   (`/v1/charges/{id}`); a request path matches a template when the segment
   counts are equal and every literal segment is equal; among several, the
   one with the most literal segments wins, then the lexicographically
-  smallest template. A `servers[0].url` path prefix is stripped first.
+  smallest template. A `servers[0].url` path prefix is stripped first,
+  only where a segment ends: with `/v1`, `/v1/charges` becomes `/charges`
+  and `/v1charges` stays as it is.
 - The operation is the path item's lower-case method. Its response is the
   lowest 2xx code with an `application/json` schema (else `default`); the
   status is that code (200 for `default` or `2XX`).

@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A contract fake strips its server's path only at a segment boundary
+  (#1330).** A `ContractFake` removed the path of `servers[0].url` as a
+  text prefix, so with `https://payments.internal/v1` a fork's request for
+  `/v1charges/search` or `/v1refunds` got a synthetic answer of
+  `/charges/search` or `/refunds`, paths the contract does not have at
+  that URL. The base is now removed only when the path equals it or goes on
+  with `/`: `/v1/charges/search` is answered as before, and `/v1charges/...`
+  is left unmatched.
 - **An upload for an actor of another shard gets its kind's limits (#1327).**
   On a cluster of more than one shard, the leader of shard 0 read every
   request for another shard's actor with `[gateway] max_body` (1 MiB) and
