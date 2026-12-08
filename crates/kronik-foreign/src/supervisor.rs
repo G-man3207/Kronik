@@ -669,15 +669,10 @@ async fn cleanup(ctx: &Ctx, a: &Actor, child: Option<Arc<dyn Process>>) -> bool 
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
-    if let Some(vm) = vm {
-        let _ = ctx
-            .env
-            .blocking("foreign-vm-cleanup", move || {
-                if let Err(e) = vm.remove_files() {
-                    tracing::warn!(error = %e, "deleting the microVM jail failed");
-                }
-            })
-            .await;
+    if let Some(vm) = vm
+        && let Err(e) = crate::microvm::reclaim(&ctx.env, &vm.root, &vm.output, &vm.cgroup).await
+    {
+        tracing::warn!(foreign = %name, error = %e, "deleting the microVM jail failed; the next start retries");
     }
     a.pool.clear();
     let netns = ctx.paths.netns(&name);
@@ -840,6 +835,19 @@ async fn start(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, Strin
 
 async fn start_microvm(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, String> {
     let env = &ctx.env;
+    let root = a.runtime.root.join("jail");
+    let instance = a
+        .runtime
+        .root
+        .file_name()
+        .ok_or("microVM runtime has no instance identity")?;
+    let output = ctx.paths.actor(a.name()).join(".microvm").join(instance);
+    // The jail, output and cgroup are this actor's for its life: what an
+    // earlier run left (its cgroup was still busy at `cleanup`) goes before
+    // anything is rebuilt, and no second VMM starts beside the first.
+    crate::microvm::reclaim(env, &root, &output, &a.cgroup)
+        .await
+        .map_err(|e| format!("removing the actor's previous microVM: {e}"))?;
     let directory = ctx.microvm_dir.clone();
     let assets = env
         .blocking("foreign-vm-assets", move || {
@@ -878,13 +886,6 @@ async fn start_microvm(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process
         ctx.disk_reserve,
     )
     .await?;
-    let root = a.runtime.root.join("jail");
-    let instance = a
-        .runtime
-        .root
-        .file_name()
-        .ok_or("microVM runtime has no instance identity")?;
-    let output = ctx.paths.actor(a.name()).join(".microvm").join(instance);
     let vm = crate::microvm::Vm::spawn(
         env,
         crate::microvm::Start {

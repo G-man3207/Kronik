@@ -834,40 +834,7 @@ impl Vm {
     /// Signaling the owned cgroup does not contend with the supervisor's
     /// pending Process::wait mutex. A missing group has already been reaped.
     pub async fn kill(&self, env: &Env) -> Result<(), String> {
-        let group = crate::sys::cgroup_dir(&self.cgroup);
-        let target = group.clone();
-        env.blocking("foreign-vm-kill", move || {
-            match fs::write(target.join("cgroup.kill"), "1") {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            }
-        })
-        .await
-        .ok_or("microVM kill task dropped")?
-        .map_err(|e| e.to_string())?;
-        let deadline = env.clock.monotonic() + CONTROL_TIMEOUT;
-        loop {
-            let target = group.clone();
-            let exited = env
-                .blocking("foreign-vm-reap-group", move || {
-                    match fs::read_to_string(target.join("cgroup.procs")) {
-                        Ok(pids) => Ok(pids.trim().is_empty()),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-                        Err(e) => Err(e),
-                    }
-                })
-                .await
-                .ok_or("microVM group wait task dropped")?
-                .map_err(|e| e.to_string())?;
-            if exited {
-                return Ok(());
-            }
-            if env.clock.monotonic() >= deadline {
-                return Err("microVM cgroup did not exit; backing files retained".into());
-            }
-            env.clock.sleep(Duration::from_millis(20)).await;
-        }
+        kill_group(env, &self.cgroup).await
     }
 
     /// Empties the snapshot files: they stay, as the VMM's jail binds them.
@@ -877,34 +844,106 @@ impl Vm {
 
     /// Called only after reap: namespace mounts and guest writes have ended.
     pub fn remove_files(&self) -> io::Result<()> {
-        let group = crate::sys::cgroup_dir(&self.cgroup);
-        match fs::read_to_string(group.join("cgroup.procs")) {
-            Ok(pids) if !pids.trim().is_empty() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "microVM still has live processes",
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        remove_jail(&self.root, &self.output, &self.cgroup)
+    }
+}
+
+/// Kills every process of a VM's cgroup and waits until it is empty.
+async fn kill_group(env: &Env, cgroup: &str) -> Result<(), String> {
+    let group = crate::sys::cgroup_dir(cgroup);
+    let target = group.clone();
+    env.blocking("foreign-vm-kill", move || {
+        // An empty group has nothing to kill, and a kernel before 5.14 has
+        // no `cgroup.kill` to write.
+        match fs::read_to_string(target.join("cgroup.procs")) {
+            Ok(pids) if pids.trim().is_empty() => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => {}
         }
-        if let Some(parent) = self.root.parent()
-            && parent.exists()
-        {
-            crate::sys::detach_jail_root(&self.root);
-            fs::remove_dir_all(parent)?;
-        }
-        if self.output.exists() {
-            fs::remove_dir_all(&self.output)?;
-        }
-        let group = crate::sys::cgroup_dir(&self.cgroup);
-        match fs::remove_dir(group) {
+        match fs::write(target.join("cgroup.kill"), "1") {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    })
+    .await
+    .ok_or("microVM kill task dropped")?
+    .map_err(|e| e.to_string())?;
+    let deadline = env.clock.monotonic() + CONTROL_TIMEOUT;
+    loop {
+        let target = group.clone();
+        let exited = env
+            .blocking("foreign-vm-reap-group", move || {
+                match fs::read_to_string(target.join("cgroup.procs")) {
+                    Ok(pids) => Ok(pids.trim().is_empty()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+                    Err(e) => Err(e),
+                }
+            })
+            .await
+            .ok_or("microVM group wait task dropped")?
+            .map_err(|e| e.to_string())?;
+        if exited {
+            return Ok(());
+        }
+        if env.clock.monotonic() >= deadline {
+            return Err("microVM cgroup did not exit; backing files retained".into());
+        }
+        env.clock.sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Removes a VM's jail directory, output and cgroup; refuses a busy group.
+fn remove_jail(root: &Path, output: &Path, cgroup: &str) -> io::Result<()> {
+    let group = crate::sys::cgroup_dir(cgroup);
+    match fs::read_to_string(group.join("cgroup.procs")) {
+        Ok(pids) if !pids.trim().is_empty() => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "microVM still has live processes",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = root.parent()
+        && parent.exists()
+    {
+        crate::sys::detach_jail_root(root);
+        fs::remove_dir_all(parent)?;
+    }
+    if output.exists() {
+        fs::remove_dir_all(output)?;
+    }
+    let group = crate::sys::cgroup_dir(cgroup);
+    match fs::remove_dir(group) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes what a VM left at `root`, `output` and `cgroup`, after it has
+/// killed the whole cgroup and waited until it was empty: the VMM is not the
+/// launcher process the daemon waits for, and can still be running or
+/// exiting when the launcher has been reaped. An actor's cleanup and its
+/// next start both call it, so a start removes what an earlier cleanup could
+/// not, and never starts a second VMM beside the first.
+pub(crate) async fn reclaim(
+    env: &Env,
+    root: &Path,
+    output: &Path,
+    cgroup: &str,
+) -> Result<(), String> {
+    kill_group(env, cgroup).await?;
+    let (root, output, cgroup) = (root.to_path_buf(), output.to_path_buf(), cgroup.to_owned());
+    env.blocking("foreign-vm-cleanup", move || {
+        remove_jail(&root, &output, &cgroup)
+    })
+    .await
+    .ok_or("microVM cleanup task dropped")?
+    .map_err(|e| e.to_string())
 }
 
 /// Recover only this daemon's fixed VMM roots after its run-directory lock is
@@ -1506,6 +1545,57 @@ mod tests {
         let error = cleanup_stale(&env, directory.path(), "").await.unwrap_err();
         assert!(error.contains("another sandbox"));
         assert!(root.join("state.json").is_file());
+    }
+
+    /// The VMM can outlive its launcher, and `remove_files` refuses its busy
+    /// cgroup: the jail's directory that stays made every later `Vm::spawn`
+    /// fail at `create_dir` (#1338). `reclaim` kills the group first. The
+    /// busy group needs root and a writable cgroup2 tree; elsewhere it says
+    /// so, or fails under `KRONIK_FOREIGN_TESTS=require`.
+    #[tokio::test]
+    async fn a_busy_cgroup_is_killed_before_its_jail_is_removed() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let env = Env::real(tokio::runtime::Handle::current());
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory
+            .path()
+            .join(format!("kronik-foreign-{}", "a".repeat(32)));
+        let (root, output) = (parent.join("jail"), directory.path().join("out"));
+        let cgroup = format!("/kronik-test-{}", std::process::id());
+        // Nothing left: every start finds nothing to do.
+        reclaim(&env, &root, &output, &cgroup).await.unwrap();
+        let group = crate::sys::cgroup_dir(&cgroup);
+        if let Err(error) = fs::create_dir(&group) {
+            assert!(
+                std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                "KRONIK_FOREIGN_TESTS=require, but the test cannot make a cgroup: {error}"
+            );
+            eprintln!("skipped: a cgroup of the test's own needs root ({error})");
+            return;
+        }
+        // The VMM, still running after its launcher was reaped.
+        let mut vmm = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        fs::write(group.join("cgroup.procs"), vmm.id().to_string()).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&output).unwrap();
+        let busy = remove_jail(&root, &output, &cgroup).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        let exists = fs::create_dir(&parent).unwrap_err();
+        assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+        let reclaimed = reclaim(&env, &root, &output, &cgroup).await;
+        // A process leaves `cgroup.procs` just before it can be reaped.
+        if reclaimed.is_err() {
+            let _ = vmm.kill();
+        }
+        let status = vmm.wait().unwrap();
+        let _ = fs::remove_dir(&group);
+        reclaimed.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(!parent.exists() && !output.exists() && !group.exists());
+        fs::create_dir(&parent).unwrap();
     }
 
     #[test]
