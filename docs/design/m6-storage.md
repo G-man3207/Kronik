@@ -13,7 +13,7 @@ logs, install) is covered by the operations guide. Builds on ADR 0005
 
 | Crate | M6 adds |
 | --- | --- |
-| `kronik-log` | segment listing with ranges, `Log::roll` (close the active segment), deleting closed segments |
+| `kronik-log` | segment listing with ranges, the roll inside the writer (the footer is fsynced before the next file is created), deleting closed segments |
 | `kronik-store` | the apply lock, `Store::snapshot`, snapshot install, the `segments` table, compaction of `turn_index`/`trees` |
 | `kronik-sched` | the snapshot schedule and the controlled-shutdown snapshot, startup from a snapshot, retention, `EngineUpgrade` at startup |
 | `kronik-ship` (new) | `object_store` (S3) + zstd: the shipper and `restore` |
