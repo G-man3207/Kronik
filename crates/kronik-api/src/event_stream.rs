@@ -62,10 +62,6 @@ fn admitted_frame((bytes, disclosure): QueuedFrame) -> Result<Frame<Bytes>, ApiE
     published.ok_or_else(|| ApiError::new(ErrorCode::Internal, "event body frame was not admitted"))
 }
 
-fn body_frame(frame: QueuedFrame) -> Option<Result<Frame<Bytes>, Infallible>> {
-    admitted_frame(frame).ok().map(Ok)
-}
-
 /// One SSE body over the pump's bounded queue. A frame that cannot be admitted
 /// is never published; the body reports that stable failure instead of closing
 /// as if the daemon had finished the catch-up. A silent pump exit likewise
@@ -231,8 +227,13 @@ pub(crate) async fn serve_page_captured(
         bytes: value.body,
         _disclosure: original.clone(),
     });
-    let frames = futures_util::stream::once(async move { body_frame((retained, original)) })
-        .filter_map(futures_util::future::ready);
+    // Admitted before the status is chosen: a refused page answers its
+    // refusal, not 200 with an empty body (#1365).
+    let frame = match admitted_frame((retained, original)) {
+        Ok(frame) => frame,
+        Err(error) => return error_response(&error),
+    };
+    let frames = futures_util::stream::iter([Ok::<_, Infallible>(frame)]);
     let mut result = hyper::Response::new(BodyExt::boxed(StreamBody::new(frames)));
     *result.status_mut() = hyper::StatusCode::from_u16(value.status)
         .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
@@ -832,8 +833,7 @@ mod tests {
         let following = authenticator.capture(&request, Scope::Read).unwrap();
         assert!(super::send(&env, following.authority(), &output, b"following".to_vec()).await);
         assert_eq!(
-            super::body_frame(input.recv().await.unwrap())
-                .unwrap()
+            super::admitted_frame(input.recv().await.unwrap())
                 .unwrap()
                 .into_data()
                 .unwrap(),
@@ -937,7 +937,7 @@ mod tests {
             node.native_secret_snapshot().unwrap().fingerprint
         );
         assert!(
-            super::body_frame(input.recv().await.unwrap()).is_none(),
+            super::admitted_frame(input.recv().await.unwrap()).is_err(),
             "an already-buffered page still needs the same live DATA publication at the HTTP body boundary"
         );
 
@@ -947,8 +947,7 @@ mod tests {
                 .unwrap();
         let expected = serde_json::to_vec(&page).unwrap();
         assert!(super::send(&env, &disclosure, &output, expected.clone()).await);
-        let delivered = super::body_frame(input.recv().await.unwrap())
-            .unwrap()
+        let delivered = super::admitted_frame(input.recv().await.unwrap())
             .unwrap()
             .into_data()
             .unwrap();
@@ -1361,5 +1360,137 @@ mod tests {
             let error: serde_json::Value = serde_json::from_slice(&wire[body..]).unwrap();
             assert_eq!(error["error"]["code"], code);
         }
+    }
+
+    /// The caller is revoked after its page is built and before the page's
+    /// frame is admitted: the answer is that refusal, not 200 with an empty
+    /// body (#1365).
+    #[tokio::test]
+    async fn a_page_refused_at_admission_answers_the_refusal_instead_of_an_empty_200() {
+        use crate::auth::Scope;
+        use crate::tokens::{Change, TokenStore};
+        use kronik_core::authority::{AuthLease, Authority};
+        use kronik_core::error::ApiError;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        struct RevokedAtAdmission {
+            inner: AuthLease,
+            store: Arc<TokenStore>,
+        }
+        impl Authority for RevokedAtAdmission {
+            fn check(&self) -> Result<(), ApiError> {
+                self.inner.check()
+            }
+            fn cancelled(&self) -> kronik_core::env::BoxFuture<'static, ()> {
+                self.inner.cancelled()
+            }
+            fn admit(
+                &self,
+                effect: &mut dyn FnMut() -> Result<(), ApiError>,
+            ) -> Result<(), ApiError> {
+                let change = Change {
+                    wall_ms: 2,
+                    by: "fixture",
+                    reason: "revoke the page's caller before admission",
+                };
+                self.store.revoke("admin", &change, false).unwrap();
+                self.inner.admit(effect)
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let node = kronik_sched::start_local(env.clone(), data.path(), Default::default())
+            .await
+            .unwrap();
+        let mut store = TokenStore::open_file(&data.path().join("tokens.db")).unwrap();
+        store
+            .bind_before_any_issuer(node.publication_domain())
+            .unwrap();
+        let store = Arc::new(store);
+        let feed = Arc::new(
+            crate::events::Events::native(
+                Identity {
+                    installation: "11".repeat(32),
+                    branch: node.branch().to_owned(),
+                },
+                node.clone(),
+            )
+            .unwrap(),
+        );
+        let api = Arc::new(
+            crate::Api::new(node.clone())
+                .with_tokens(store.clone())
+                .unwrap()
+                .with_event_feed(feed),
+        );
+        let change = Change {
+            wall_ms: 1,
+            by: "fixture",
+            reason: "test a refused event page",
+        };
+        let (_, secret) = store
+            .create("admin", [Scope::Admin].into(), [9; 32], &change, false)
+            .unwrap();
+        let request = crate::ApiRequest {
+            method: "GET".into(),
+            path: "/v1/events".into(),
+            query: String::new(),
+            body: Vec::new(),
+            token_id: "tcp:fixture".into(),
+            bearer: secret,
+        };
+        let live = api.capture(&request).unwrap();
+        published_inventory(&node).await;
+        let exchange = |captured: crate::CapturedRequest| {
+            let (api, request, env) = (api.clone(), request.clone(), env.clone());
+            async move {
+                let (mut client, server) = tokio::io::duplex(1 << 16);
+                let service = hyper::service::service_fn(move |raw| {
+                    let (api, request, captured) = (api.clone(), request.clone(), captured.clone());
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            super::serve_page_captured(api, request, captured, raw).await,
+                        )
+                    }
+                });
+                let worker = env.spawn("events-page-admission-test", async move {
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(server), service)
+                        .await
+                });
+                client
+                    .write_all(
+                        b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).await.unwrap();
+                worker.await.unwrap().unwrap();
+                String::from_utf8(wire).unwrap()
+            }
+        };
+
+        let wire = tokio::time::timeout(std::time::Duration::from_secs(10), exchange(live.clone()))
+            .await
+            .unwrap();
+        assert!(wire.starts_with("HTTP/1.1 200 "), "{wire}");
+        assert!(wire.contains("\"events\":"), "{wire}");
+
+        let mut revoked = live.clone();
+        revoked.authority = Arc::new(RevokedAtAdmission {
+            inner: live.authority.clone(),
+            store: store.clone(),
+        });
+        let wire = tokio::time::timeout(std::time::Duration::from_secs(10), exchange(revoked))
+            .await
+            .unwrap();
+        assert!(wire.starts_with("HTTP/1.1 401 "), "{wire}");
+        let body = wire.split_once("\r\n\r\n").unwrap().1;
+        let error: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(error["error"]["code"], "UNAUTHENTICATED", "{wire}");
+        assert!(live.authority.check().is_err(), "the caller was revoked");
     }
 }

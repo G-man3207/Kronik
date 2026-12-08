@@ -190,6 +190,8 @@ Host: kronik
 ```
 
 An inventory/readiness failure is a failure, not an empty successful page.
+So is a caller revoked while its page is prepared: the answer is the refusal,
+such as `401 UNAUTHENTICATED` with the error JSON, never 200 with an empty body.
 Honor an explicit retention gap instead of claiming all earlier events remain.
 
 ## GET /v1/events/stream
