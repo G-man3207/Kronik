@@ -409,15 +409,17 @@ draft still link). The WIT is frozen for v0.1 from here.
   combined into one `apply_v2` so a foreign key across subjects is checked
   after every subject's changes ([ADR 0160](../adr/0160-cross-subject-foreign-key-apply.md)).
   A rebuild uses that same path. The unsplit changeset is not in the log.
-- **Torn tail.** Open checks the active segment only. Everything from the
-  first invalid entry is truncated (ADR 0004) when that entry is above the
-  applied LSN: a torn batch can leave valid but unacknowledged entries
-  after an invalid one, and the cut starts at the first bad byte, not only
-  at a torn last record. The brief's "a broken entry in the middle of a
-  segment is `STORAGE_CORRUPT`" applies when a closed segment is read, not
-  at open, and, since 0.5, to an entry at or below the applied LSN of the
-  active segment: a torn write can only hit the batch being written when
-  the process died, never a record that was fsynced and applied. Before 0.5 a
+- **Torn tail.** Open checks the active segment only. An incomplete entry,
+  a failed CRC, or a broken LSN is truncated from the first bad byte
+  (ADR 0004) when that entry is above the applied LSN: a torn batch can
+  leave valid but unacknowledged entries after it, so the cut is not only
+  a torn last record. A CRC-valid body that does not decode is
+  `STORAGE_CORRUPT` and is left as it is, above the applied LSN as well.
+  The brief's "a broken entry in the middle of a segment is
+  `STORAGE_CORRUPT`" applies when a closed segment is read, not at open,
+  and, since 0.5, to an entry at or below the applied LSN of the active
+  segment: a torn write can only hit the batch being written when the
+  process died, never a record that was fsynced and applied. Before 0.5 a
   length over 128 MiB also counted as invalid, so the start truncated a
   complete record an earlier append had written past that limit (#26). A
   finite range read reports a hole in that range as `STORAGE_CORRUPT`, not
