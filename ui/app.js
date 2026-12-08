@@ -94,6 +94,16 @@
     parent.append(wrapper);
   }
 
+  // A page after the last one, which a list that changed between pages can
+  // still give (#1362): the rows on screen stay, without the control that
+  // asked for more, and a note says that nothing follows them.
+  function noFurther(node, control, caption) {
+    const restore = keepSectionFocus(node);
+    $(control)?.remove();
+    node.append(element("p", `${caption}: no further entries.`));
+    restore();
+  }
+
   function button(label, action, attrs = {}) {
     const control = element("button", label, { type: "button", ...attrs });
     control.addEventListener("click", () => perform(action));
@@ -398,20 +408,26 @@
     let selection = 0;
     async function loadActor(actor, before) {
       const current = ++selection;
+      const shown = [...selected.childNodes];
       selected.replaceChildren(element("h2", `Actor history: ${actor.kind}/${actor.key}`));
       selected.append(element("p", "Loading turns…"));
       const query = new URLSearchParams({ limit: "50" });
       if (before !== undefined) query.set("before", before);
       const data = await request(`/v1/actors/${encodeURIComponent(actor.kind)}/${encodeURIComponent(actor.key)}/history?${query}`, { signal });
       if (current !== selection) return;
-      selected.replaceChildren(element("h2", `Actor history: ${actor.kind}/${actor.key}`), fields({ schema_version: actor.schema_version, turns: actor.turns, sql: actor.sql }));
-      table(selected, "Turns (newest first)", [
-        ["Turn", (turn) => turnLink(turn.turn_id)], ["LSN / logical time (ms)", (turn) => `${turn.lsn} / ${turn.logical_time_ms}`],
-        ["Input", (turn) => `${turn.input.type}: ${turn.input.summary}`], ["Outcome", (turn) => turn.outcome],
-        ["Writes / SQL changes / fuel", (turn) => `${turn.writes.length} / ${turn.sql_changes} / ${turn.fuel_used}`], ["Effects", (turn) => turn.effects],
-      ], data.turns);
-      if (before !== undefined) selected.append(button("Newest turns", () => loadActor(actor), { id: "history-newest" }));
-      if (data.next !== null && data.next !== undefined) selected.append(button("Older turns", () => loadActor(actor, data.next), { id: "history-next" }));
+      if (before !== undefined && !data.turns.length) {
+        selected.replaceChildren(...shown);
+        noFurther(selected, "history-next", "Turns (newest first)");
+      } else {
+        selected.replaceChildren(element("h2", `Actor history: ${actor.kind}/${actor.key}`), fields({ schema_version: actor.schema_version, turns: actor.turns, sql: actor.sql }));
+        table(selected, "Turns (newest first)", [
+          ["Turn", (turn) => turnLink(turn.turn_id)], ["LSN / logical time (ms)", (turn) => `${turn.lsn} / ${turn.logical_time_ms}`],
+          ["Input", (turn) => `${turn.input.type}: ${turn.input.summary}`], ["Outcome", (turn) => turn.outcome],
+          ["Writes / SQL changes / fuel", (turn) => `${turn.writes.length} / ${turn.sql_changes} / ${turn.fuel_used}`], ["Effects", (turn) => turn.effects],
+        ], data.turns);
+        if (before !== undefined) selected.append(button("Newest turns", () => loadActor(actor), { id: "history-newest" }));
+        if (data.next !== null && data.next !== undefined) selected.append(button("Older turns", () => loadActor(actor, data.next), { id: "history-next" }));
+      }
       selected.setAttribute("tabindex", "-1");
       selected.focus();
       $("status").textContent = `Loaded ${data.turns.length} turns.`;
@@ -421,6 +437,7 @@
       if (kind.value) query.set("kind", kind.value);
       if (after) query.set("after", after);
       const data = await request(`/v1/actors?${query}`, { signal });
+      if (after && !data.actors.length) return noFurther(actors, "actors-next", "Actors in kind/key order");
       const restore = keepSectionFocus(actors);
       actors.replaceChildren(element("h2", "Actors"));
       table(actors, "Actors in kind/key order", [
@@ -717,11 +734,12 @@
       const query = new URLSearchParams({ limit: "50" });
       if (after) query.set("after", after);
       const data = await request(`/v1/dead-letters?${query}`, { signal });
+      if (after && !data.dead_letters.length) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
       const restore = keepSectionFocus(listing);
       listing.replaceChildren(element("h2", "Dead letters"));
       table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => select(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", (letter) => turnLink(letter.resent_as)]], data.dead_letters);
       if (after) listing.append(button("First dead letters", () => load(), { id: "deadletters-first" }));
-      if (data.dead_letters.length === 50) listing.append(button("Next dead letters", () => load(data.dead_letters[data.dead_letters.length - 1].id), { id: "deadletters-next" }));
+      if (data.next) listing.append(button("Next dead letters", () => load(data.next), { id: "deadletters-next" }));
       restore();
       if (id && !selectedLetter) {
         const match = data.dead_letters.find((letter) => letter.id === id);

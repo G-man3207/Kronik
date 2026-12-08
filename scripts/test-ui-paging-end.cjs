@@ -1,0 +1,202 @@
+#!/usr/bin/env node
+'use strict';
+/*
+ * Admin UI paging at the end of a list (issue 1362). The fixture pages as
+ * the daemon does: `next` only when another row follows the page. A list of
+ * exactly one or two pages of 50 offers no further page; 51 dead letters
+ * page to the last one. A continuation that comes back empty anyway (the
+ * list changed between pages) keeps the rows on screen, drops the control
+ * and says no further entries, never that the list has none.
+ * Run: node scripts/test-ui-paging-end.cjs
+ * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+
+const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
+
+const PAGE = 50;
+const counts = { dead: 50, actors: 50, turns: 50 };
+// Set: every continuation page is empty, as if its rows went away.
+let vanish = false;
+const pad = (n) => String(n).padStart(3, '0');
+
+// Rows from index start, at most limit, and the cursor of the last row
+// when another follows.
+function page(total, start, limit, row, cursor) {
+  const rows = [];
+  for (let i = start; i < Math.min(total, start + limit); i += 1) rows.push(row(i));
+  const more = start + rows.length < total;
+  return { rows, next: more && rows.length ? cursor(start + rows.length - 1) : null };
+}
+
+function answer(url) {
+  const limit = Number(url.searchParams.get('limit') || 100);
+  const after = url.searchParams.get('after');
+  const before = url.searchParams.get('before');
+  if (url.pathname === '/v1/dead-letters') {
+    const start = after ? Number(after.slice(2)) + 1 : 0;
+    const p = vanish && after ? { rows: [], next: null } : page(counts.dead, start, limit, (i) => ({
+      id: `dl${pad(i)}`, actor: `counter/a${pad(i)}`, input: { type: 'message', summary: `n${i}` },
+      error_code: 'TURN_FAILED', message: 'failed', resent_as: null,
+    }), (i) => `dl${pad(i)}`);
+    return { dead_letters: p.rows, next: p.next };
+  }
+  if (url.pathname === '/v1/actors') {
+    const start = after ? Number(after.split('/a')[1]) + 1 : 0;
+    const p = vanish && after ? { rows: [], next: null } : page(counts.actors, start, limit, (i) => ({
+      kind: 'counter', key: `a${pad(i)}`, schema_version: 1, turns: counts.turns, last_turn_id: `main:${i}`, sql: false,
+    }), (i) => `counter/a${pad(i)}`);
+    return { actors: p.rows, next: p.next };
+  }
+  if (url.pathname.endsWith('/history')) {
+    // Newest first: row i is LSN turns - i.
+    const lsn = (i) => counts.turns - i;
+    const start = before ? counts.turns - Number(before) + 1 : 0;
+    const p = vanish && before ? { rows: [], next: null } : page(counts.turns, start, limit, (i) => ({
+      turn_id: `main:${lsn(i)}`, lsn: lsn(i), logical_time_ms: lsn(i), input: { type: 'message', summary: 'hi' },
+      outcome: 'committed', writes: [], sql_changes: 0, fuel_used: 1, effects: [],
+    }), lsn);
+    return { turns: p.rows, next: p.next };
+  }
+  return null;
+}
+
+// A section's rows, controls and text.
+const READ = (section) => `(() => {
+  const node = document.getElementById(${JSON.stringify(section)});
+  if (!node) return null;
+  return {
+    rows: [...node.querySelectorAll('tbody tr')].map((tr) => tr.firstChild.textContent),
+    buttons: [...node.querySelectorAll('button[id]')].map((b) => b.id),
+    text: node.textContent,
+    status: document.getElementById('status').textContent,
+    error: document.getElementById('error').textContent,
+  };
+})()`;
+
+async function main() {
+  if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
+  const server = http.createServer((req, res) => {
+    if (serveUi(req, res, '')) return;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const reply = (code, body) => {
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === '/v1/auth/session') {
+      return reply(200, { authenticated: true, oidc_enabled: false, scopes: ['read'], principal: 'fixture-reader', csrf_token: null, expires_at_ms: null });
+    }
+    const body = answer(url);
+    if (body) return reply(200, body);
+    reply(404, { error: { code: 'NOT_FOUND', message: url.pathname } });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'kronik-ui-'));
+  const child = spawn(chromeBin, chromeArgs(profile, `${origin}/ui/#deadletters`), { stdio: 'ignore', detached: true });
+  const page = await connect(profile);
+  const evaluate = async (expression) => {
+    const reply = await page.send('Runtime.evaluate', { expression, returnByValue: true });
+    if (reply.exceptionDetails) throw new Error(`${expression.slice(0, 60)}: ${JSON.stringify(reply.exceptionDetails)}`);
+    return reply.result.value;
+  };
+  // The section once ready holds for it.
+  async function shown(section, ready, detail) {
+    let last = null;
+    for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
+      last = await evaluate(READ(section));
+      if (last && ready(last)) return last;
+    }
+    throw new Error(`timeout: ${detail}: ${JSON.stringify(last && { ...last, text: last.text.slice(0, 200) })}`);
+  }
+  // Focuses a control and activates it, as a keyboard user would.
+  const click = (id) => evaluate(`(() => { const b = document.getElementById(${JSON.stringify(id)}); b.focus(); b.click(); })()`);
+  // Opens a view afresh, with the counts as they are now.
+  async function open(view, section, title) {
+    await evaluate(`location.hash === '#${view}' ? document.getElementById('refresh-button').click() : (location.hash = '#${view}')`);
+    return shown(section, (v) => v.status === `${title} loaded.` && v.rows.length > 0, `open ${view}`);
+  }
+  const emptyList = (v) => /: no entries\./.test(v.text);
+  try {
+    // Dead letters: exactly one page has no Next.
+    let v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows.length > 0, 'dead letters');
+    assert.equal(v.rows.length, 50);
+    assert.deepEqual(v.buttons, [], 'a full last page offers another');
+
+    // 51: the second page is the last letter, with no Next.
+    counts.dead = 51;
+    v = await open('deadletters', 'deadletter-list', 'Dead letters');
+    assert.deepEqual(v.buttons, ['deadletters-next']);
+    await click('deadletters-next');
+    v = await shown('deadletter-list', (x) => x.buttons.includes('deadletters-first'), 'dead letters page 2');
+    assert.deepEqual(v.rows, ['dl050']);
+    assert.deepEqual(v.buttons, ['deadletters-first']);
+
+    // 100: two pages, and the second has no Next.
+    counts.dead = 100;
+    v = await open('deadletters', 'deadletter-list', 'Dead letters');
+    await click('deadletters-next');
+    v = await shown('deadletter-list', (x) => x.buttons.includes('deadletters-first'), 'dead letters page 2 of 2');
+    assert.equal(v.rows.length, 50);
+    assert.equal(v.rows[0], 'dl050');
+    assert.deepEqual(v.buttons, ['deadletters-first']);
+
+    // An empty continuation keeps the rows and does not read as an empty queue.
+    vanish = true;
+    v = await open('deadletters', 'deadletter-list', 'Dead letters');
+    await click('deadletters-next');
+    v = await shown('deadletter-list', (x) => x.text.includes('no further entries'), 'dead letters empty continuation');
+    assert.equal(v.rows.length, 50);
+    assert.equal(v.rows[0], 'dl000');
+    assert.deepEqual(v.buttons, []);
+    assert.equal(emptyList(v), false, v.text);
+    assert.equal(await evaluate(`document.activeElement.id`), 'deadletter-list', 'focus left the list');
+    vanish = false;
+
+    // Actors and one actor's turns: exactly 50 offer no further page.
+    v = await open('history', 'actors', 'History');
+    assert.equal(v.rows.length, 50);
+    assert.deepEqual(v.buttons, [], 'a full last actor page offers another');
+    await evaluate(`document.querySelector('[data-testid="actor-open"]').click()`);
+    v = await shown('actor-history', (x) => x.status === 'Loaded 50 turns.', 'actor history');
+    assert.equal(v.rows.length, 50);
+    assert.deepEqual(v.buttons, [], 'a full last history page offers another');
+
+    // Empty continuations of both keep their rows.
+    counts.actors = 51;
+    counts.turns = 51;
+    vanish = true;
+    v = await open('history', 'actors', 'History');
+    await click('actors-next');
+    v = await shown('actors', (x) => x.text.includes('no further entries'), 'actors empty continuation');
+    assert.equal(v.rows.length, 50);
+    assert.deepEqual(v.buttons, []);
+    assert.equal(emptyList(v), false, v.text);
+    await evaluate(`document.querySelector('[data-testid="actor-open"]').click()`);
+    v = await shown('actor-history', (x) => x.buttons.includes('history-next'), 'actor history page 1');
+    await click('history-next');
+    v = await shown('actor-history', (x) => x.text.includes('no further entries'), 'history empty continuation');
+    assert.equal(v.rows.length, 50);
+    assert.equal(v.rows[0], 'main:51');
+    assert.deepEqual(v.buttons, []);
+    assert.equal(emptyList(v), false, v.text);
+    assert.equal(await evaluate(`document.activeElement.id`), 'actor-history', 'focus left the history');
+    assert.equal(v.error, '');
+  } finally {
+    page.close();
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    fs.rmSync(profile, { recursive: true, force: true });
+    server.close();
+  }
+  console.log('ok paging-end');
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

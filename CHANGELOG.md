@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The page after a full list no longer says the list is empty (#1362).**
+  `GET /v1/actors` and `GET /v1/actors/{kind}/{key}/history` set `next`
+  whenever a page was full, so a list whose length was a multiple of the
+  page ended with an empty page, and the admin UI showed it as "no entries".
+  The dead-letter list had no `next`; the UI and `kronik dead-letters list`
+  took a full page as proof of another. `next` is now set only when another
+  entry follows the page, on a node and across a cluster's shards, and
+  `GET /v1/dead-letters` (and the MCP `list_dead_letters` tool) returns one,
+  which the UI and the CLI follow. A further page that comes back empty all
+  the same, because the list changed in between, keeps the rows on screen
+  and says no further entries follow.
 - **A fork turn in the admin UI's proposal diff no longer signs the operator
   out (#1361).** The diff linked every fork turn id to its turn view. A turn
   of a fork built with personal data needs `pii:read`, so a session without

@@ -48,8 +48,9 @@ function actors(after) {
   return { status: 200, body: { actors: page2 ? [actor(2)] : [actor(0), actor(1)], next: page2 ? null : 'page-2' } };
 }
 function letters(after) {
-  const rows = after === 'dl49' ? [letter(50)] : Array.from({ length: 50 }, (_, n) => letter(n));
-  return { status: 200, body: { dead_letters: rows } };
+  const page2 = after === 'dl49';
+  const rows = page2 ? [letter(50)] : Array.from({ length: 50 }, (_, n) => letter(n));
+  return { status: 200, body: { dead_letters: rows, next: page2 ? null : 'dl49' } };
 }
 const proposal = {
   id: 'p-1', status: 'evaluated', fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1, diff_hash: 'abc',
