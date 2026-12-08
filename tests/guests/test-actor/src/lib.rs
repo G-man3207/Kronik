@@ -86,7 +86,8 @@
 //! 65536), `reads` (comma-separated read lengths used in turn, default
 //! `1,4096,70000,65536,777,100000`), `stop` (after that many body bytes,
 //! drop the stream) and `trailers=no` (do not wait for the trailers once the
-//! stream is dropped). It writes the body
+//! stream is dropped). `write=block` sends the whole body in one
+//! `blocking-write-and-flush`; otherwise it writes the body
 //! through `check-write`, `write` and `poll`, then reads the response with
 //! non-blocking reads (every fifth a blocking one) and a `poll` whenever a
 //! read returns nothing. It replies the status, the byte counts and FNV-1a
@@ -1007,6 +1008,7 @@ mod wasi_http_ops {
         let request = lines.next().unwrap_or("GET http://invalid/");
         let (mut size, mut chunk, mut stop) = (0u64, 65536u64, None::<u64>);
         let mut wait_trailers = true;
+        let mut block = false;
         let mut reads: Vec<u64> = vec![1, 4096, 70000, 65536, 777, 100000];
         for line in lines {
             let Some((key, value)) = line.split_once('=') else {
@@ -1018,6 +1020,7 @@ mod wasi_http_ops {
                 "reads" => reads = value.split(',').filter_map(|n| n.parse().ok()).collect(),
                 "stop" => stop = value.parse().ok(),
                 "trailers" => wait_trailers = value != "no",
+                "write" => block = value == "block",
                 _ => {}
             }
         }
@@ -1030,38 +1033,46 @@ mod wasi_http_ops {
             Ok(s) => s,
             Err(e) => return format!("guest error {e}"),
         };
-        // The body: as much as each write permit allows, a poll when none.
+        // The body: one blocking write, or as much as each permit allows.
         {
             let Ok(stream) = s.body.write() else {
                 return "guest error body stream".into();
             };
-            let (mut at, mut buf) = (0u64, Vec::new());
-            // A body the host refused closes the stream: the response says
-            // why.
-            while at < size {
-                let permit = match stream.check_write() {
-                    Ok(permit) => permit,
-                    Err(e) => {
+            if block {
+                let buf: Vec<u8> = (0..size).map(pattern).collect();
+                sent.add(&buf);
+                if let Err(e) = stream.blocking_write_and_flush(&buf) {
+                    let _ = write!(transcript, "x{e:?} ");
+                }
+            } else {
+                let (mut at, mut buf) = (0u64, Vec::new());
+                // A body the host refused closes the stream: the response says
+                // why.
+                while at < size {
+                    let permit = match stream.check_write() {
+                        Ok(permit) => permit,
+                        Err(e) => {
+                            let _ = write!(transcript, "x{e:?} ");
+                            break;
+                        }
+                    };
+                    let _ = write!(transcript, "w{permit} ");
+                    if permit == 0 {
+                        let p = stream.subscribe();
+                        let ready = poll::poll(&[&p]);
+                        let _ = write!(transcript, "p{ready:?} ");
+                        continue;
+                    }
+                    let n = permit.min(size - at).min(chunk);
+                    buf.clear();
+                    buf.extend((at..at + n).map(pattern));
+                    sent.add(&buf);
+                    if let Err(e) = stream.write(&buf) {
                         let _ = write!(transcript, "x{e:?} ");
                         break;
                     }
-                };
-                let _ = write!(transcript, "w{permit} ");
-                if permit == 0 {
-                    let p = stream.subscribe();
-                    let ready = poll::poll(&[&p]);
-                    let _ = write!(transcript, "p{ready:?} ");
-                    continue;
+                    at += n;
                 }
-                let n = permit.min(size - at).min(chunk);
-                buf.clear();
-                buf.extend((at..at + n).map(pattern));
-                sent.add(&buf);
-                if let Err(e) = stream.write(&buf) {
-                    let _ = write!(transcript, "x{e:?} ");
-                    break;
-                }
-                at += n;
             }
         }
         if let Err(e) = OutgoingBody::finish(s.body, None) {

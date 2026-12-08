@@ -9,10 +9,11 @@
 //! body frames already written; once the body is complete it takes the next
 //! operation ordinal, runs the effect through [`EffectGate::fetch`] (one at a
 //! time, as `http-client.fetch`) and writes the response into the future's
-//! table entry. The wait itself must then finish at once: nothing outside the
-//! guest makes progress, so a wait that would block can never end and traps.
-//! What a wait returns therefore depends only on what the guest did and on
-//! the effects' results, never on timing.
+//! table entry. A blocking body write that filled the outgoing channel waits
+//! on the frames it just queued: drive takes those and the write continues.
+//! A wait still pending after a drive that took nothing can never end and
+//! traps. What a wait returns therefore depends only on what the guest did
+//! and on the effects' results, never on timing.
 //!
 //! Bodies above the kind's blob threshold (M25 §7.6, ADR 0121 §6), in a turn
 //! with a blob host whose component reads blobs:
@@ -689,6 +690,10 @@ impl TurnHost {
     }
 
     /// Drives, then runs `op`, which must finish at once (module docs).
+    /// A body write that fills the outgoing channel waits on frames this
+    /// call just queued; that is `blocking_write_and_flush`, not this.
+    /// `blocking-write-zeroes-and-flush` is at most 4096 bytes and
+    /// `blocking-flush` writes nothing, so one drive still finishes them.
     async fn now<T>(
         &mut self,
         what: &str,
@@ -845,13 +850,53 @@ impl streams::HostOutputStream for TurnHost {
         s: Resource<DynOutputStream>,
         bytes: Vec<u8>,
     ) -> StreamResult<()> {
-        self.now("blocking-write-and-flush", |t| {
-            Box::pin(streams::HostOutputStream::blocking_write_and_flush(
-                t, s, bytes,
-            ))
-        })
-        .await
-        .map_err(StreamError::Trap)?
+        // Two 1 MiB slots. One call larger than that fills both and waits
+        // for the frames it just queued; `now` has already driven and would
+        // trap. Drive takes those frames. A drive that leaves the stream
+        // unwritable has nothing left to take.
+        let rep = s.rep();
+        self.drive().await.map_err(StreamError::Trap)?;
+        let mut bytes = Bytes::from(bytes);
+        loop {
+            let stream: Resource<DynOutputStream> = Resource::new_borrow(rep);
+            let permit = match self.table.get_mut(&stream)?.check_write()? {
+                0 => {
+                    self.drive().await.map_err(StreamError::Trap)?;
+                    match self.table.get_mut(&stream)?.check_write()? {
+                        0 => {
+                            return Err(StreamError::Trap(never_ready("blocking-write-and-flush")));
+                        }
+                        n => n,
+                    }
+                }
+                n => n,
+            };
+            let n = permit.min(bytes.len());
+            self.table.get_mut(&stream)?.write(bytes.split_to(n))?;
+            if bytes.is_empty() {
+                break;
+            }
+        }
+        let stream: Resource<DynOutputStream> = Resource::new_borrow(rep);
+        match self.table.get_mut(&stream)?.flush() {
+            Ok(()) | Err(StreamError::Closed) => {}
+            Err(e) => return Err(e),
+        }
+        // The trait method does not return until the stream takes another
+        // write. A call that ended with the channel full is still waiting
+        // on the frames it queued.
+        match self.table.get_mut(&stream)?.check_write() {
+            Ok(0) => {
+                self.drive().await.map_err(StreamError::Trap)?;
+                match self.table.get_mut(&stream)?.check_write() {
+                    Ok(0) => Err(StreamError::Trap(never_ready("blocking-write-and-flush"))),
+                    Ok(_) | Err(StreamError::Closed) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+            Ok(_) | Err(StreamError::Closed) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
     async fn blocking_write_zeroes_and_flush(
         &mut self,
