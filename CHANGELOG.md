@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A checkpoint whose `runsc pause` fails resumes the sandbox (#1340).**
+  A foreign actor's checkpoint returned at once when `runsc pause` exited
+  non-zero or was killed at its 30 s timeout, without the resume that every
+  other failed step gets, so a sandbox that the pause had stopped could stay
+  paused while the actor was still `running` and its calls waited until
+  they timed out. Every failure after the pause has been spawned now goes
+  through the resume, which is retried twice and kills a sandbox that still
+  does not resume, so its supervisor restarts it.
 - **A foreign actor restarts after its container could not be deleted
   (#1339).** When `runsc delete` or `runc delete` failed or timed out after
   an exit, the supervisor only logged it, and the next start ran the same

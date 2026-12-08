@@ -24,7 +24,7 @@ use tokio::sync::{RwLock, RwLockWriteGuard};
 use crate::bridge::{Dialer, Pool};
 use crate::layout::private_dir;
 use crate::manager::Foreign;
-use crate::runtime::{Engine, Runtime, container_id, run_quick};
+use crate::runtime::{Engine, Runtime, container_id, run_quick, wait_quick};
 use crate::supervisor::State;
 
 const QUICK: Duration = Duration::from_secs(30);
@@ -299,16 +299,26 @@ impl Foreign {
         };
         let version = tmp.join("runsc-version");
         let _ = run_quick(env, rt.version(&version), QUICK).await;
-        ok(
-            run_quick(env, rt.pause(&id, false, &log), QUICK).await,
+        let pause = env
+            .procs
+            .spawn(rt.pause(&id, false, &log))
+            .await
+            .map_err(|e| err("runsc pause", e))?;
+        // From here every return goes through the resume: a pause that exits
+        // non-zero or is killed at its timeout may have paused the sandbox.
+        let paused = ok(
+            wait_quick(env, pause.as_ref(), "pause", QUICK).await,
             "pause",
-        )?;
-        let copied = {
-            let (data, to) = (data.clone(), tmp.join("data"));
-            env.blocking("foreign-checkpoint-copy", move || copy_tree(&data, &to))
-                .await
-                .ok_or_else(|| "copy task dropped".to_owned())
-                .and_then(|r| r.map_err(|e| err("copying the data directory", e)))
+        );
+        let copied = match paused {
+            Ok(()) => {
+                let (data, to) = (data.clone(), tmp.join("data"));
+                env.blocking("foreign-checkpoint-copy", move || copy_tree(&data, &to))
+                    .await
+                    .ok_or_else(|| "copy task dropped".to_owned())
+                    .and_then(|r| r.map_err(|e| err("copying the data directory", e)))
+            }
+            Err(e) => Err(e),
         };
         let saved = match &copied {
             Ok(_) => ok(
@@ -799,6 +809,63 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
             "resume x\nresume x\nresume x\nkill x\n"
+        );
+    }
+
+    /// A pause that fails may have paused the sandbox before it exited or
+    /// was killed at its timeout: it is resumed too, and a sandbox that does
+    /// not resume is killed (#1340).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_pause_is_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (calls, resumed) = (dir.path().join("calls"), dir.path().join("resumed"));
+        let program = dir.path().join("runsc");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nshift 2\necho \"$*\" >> {}\n[ \"$1\" = pause ] && exit 1\n\
+                 [ \"$1\" = resume ] && exit \"$(cat {})\"\nexit 0\n",
+                calls.display(),
+                resumed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = Foreign::new(env, crate::test_support::config(dir.path()));
+        let runtime = Runtime {
+            engine: Engine::Runsc {
+                platform: "systrap".into(),
+            },
+            program,
+            root: dir.path().join("root"),
+        };
+        let decl = kronik_proto::log::v1::ForeignActor {
+            name: "echo".into(),
+            ..Default::default()
+        };
+        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None);
+        let tmp = f.checkpoints_dir("echo").join(".tmp-x");
+        let id = container_id("echo");
+
+        std::fs::write(&resumed, "0").unwrap();
+        let e = f.checkpoint_into(&a, "echo", 5, &tmp).await.unwrap_err();
+        assert!(e.contains("runsc pause exited with Some(1)"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            format!("--version\npause {id}\nresume {id}\n")
+        );
+
+        std::fs::remove_file(&calls).unwrap();
+        std::fs::write(&resumed, "1").unwrap();
+        let e = f.checkpoint_into(&a, "echo", 5, &tmp).await.unwrap_err();
+        assert!(e.contains("the sandbox was killed"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            format!(
+                "--version\npause {id}\n{}kill {id} KILL\n",
+                format!("resume {id}\n").repeat(3)
+            )
         );
     }
 

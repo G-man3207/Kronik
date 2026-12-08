@@ -82,7 +82,9 @@ at its own LSN:
    bytes, time) and the sandbox's `config.json` are written. A failure is
    logged and leaves no partial checkpoint (written to `.tmp-<lsn>`, renamed
    at the end; leftover `.tmp-*` directories of failed or interrupted
-   checkpoints are deleted before the next one). A resume that fails is
+   checkpoints are deleted before the next one). The resume follows every
+   step that failed, a `runsc pause` that exits non-zero or times out
+   included, since it may have paused the sandbox. A resume that fails is
    retried twice; a sandbox that still does not resume is killed, so its
    supervisor restarts it: production never stays paused.
 5. The call gate opens. Checkpoints beyond `checkpoints_kept` are deleted,
