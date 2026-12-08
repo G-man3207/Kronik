@@ -451,6 +451,15 @@ async fn post(
     Ok(res)
 }
 
+/// A connection to the member at `addr`, and no request: its TLS and HTTP/2
+/// handshakes succeed (`kronik cluster join --dry-run`).
+pub async fn handshake(addr: &str, cfg: Arc<rustls::ClientConfig>) -> Result<(), TransportError> {
+    connect(addr, cfg)
+        .await
+        .map(drop)
+        .map_err(|e| TransportError::Connect(e.to_string()))
+}
+
 /// One request to the member at `addr`, on a connection of its own.
 pub async fn call(
     addr: &str,

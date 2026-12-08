@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The cluster membership commands take a reason and a dry run (#1196).**
+  `kronik cluster init`, `join` and `leave` changed membership with no
+  `--reason` and no `--dry-run`, which I12 asks of every mutation. They now
+  require `--reason`: a missing or blank one fails with `REASON_REQUIRED`
+  before anything is written or sent, so a script that runs them needs the
+  flag. The record that adds a member or marks it removed keeps the reason,
+  the time and `unix:uid=<n>` of the user who ran the command
+  (`ClusterMember.audit`, a new field; a record without it still decodes),
+  and `init` appends member 1's record to the log, with one shard too. Each
+  such record is a `cluster_member` line of the audit export, `kronik audit`
+  and the events feed, with the action `cluster.init`, `cluster.join` or
+  `cluster.leave`. `--dry-run` writes nothing: `init` prints the shards,
+  member 1's addresses, the actors that stay on shard 0 and the files and
+  records it would write; `join` checks the token, the data directory and
+  the master key's path, and makes a TLS handshake with the token's member
+  without using the token; `leave` prints the shards that have the member
+  and the ones it leads (ADR 0171, amendment of 2026-12-08).
 - **A corrupt image layer of the right size is fetched again (#1341).** A
   start checked only the size of an image's layers in the blob store, and
   the unpack that then found a layer's digest wrong left the file there, so

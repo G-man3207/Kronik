@@ -280,6 +280,16 @@ asks for `/snapshots/<s>`, per shard
   master key, which is outside it, first.
 - `kronik cluster leave` marks the member removed, hands over every shard it
   leads and takes it out of every shard's group (§8, item 13).
+- `init`, `join` and `leave` require `--reason` and support `--dry-run` (I12;
+  ADR 0171, amendment of 2026-12-08). The member's record keeps the
+  command's `Audit` (`ClusterMember.audit`): `init` appends member 1's to
+  the node's log next to the shard map, the leader of shard 0 writes a
+  joiner's with the audit in its `/join` request, and the record that marks
+  a member removed takes the one that `/leave` and `/remove` carry. Each is
+  a line of the audit export (`cluster.init`, `cluster.join`,
+  `cluster.leave`). A dry run writes and asks nothing: `init` prints the
+  plan, `join` checks the token and makes a TLS handshake with its member
+  without presenting it, and `leave` prints the shards its daemon reports.
 
 ## 7. Transport
 
@@ -462,10 +472,6 @@ ADR 0171 records the decisions; this is how they run.
 
 ## 9. Not covered yet
 
-- `cluster init`, `join` and `leave` take no `--reason` and have no
-  `--dry-run`, which I12 asks of every mutation (#1196). They are to have
-  both, and membership changes are to be lines of the audit export (ADR
-  0171, amendment of 2026-12-08). This blocks the acceptance of M16.
 - `cluster init --shards N` with N above 1 refuses a node whose retention
   has deleted the start of its log: the other shards' configuration and the
   actors to keep on shard 0 are read from it (ADR 0179).

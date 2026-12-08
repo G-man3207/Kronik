@@ -80,7 +80,7 @@ Every mutation (`deploy`, `send`, `dead-letters resend`, `grant`, `revoke`,
 `keys rewrap`, `token create`, `token revoke`, `snapshot create`,
 `export rewind`, `fleet enroll`, `fleet revoke`,
 `events webhooks replay`, `connections close`,
-`blobs gc`) requires `--reason`,
+`blobs gc`, `cluster init`, `cluster join`, `cluster leave`) requires `--reason`,
 which the history records with the change, and supports `--dry-run`, which
 checks the request and writes nothing (I12). `replay` writes only in its
 fork, and `send --fork` only in the fork; both require `--reason` and have
@@ -88,10 +88,11 @@ no dry run. A missing or blank reason fails with `REASON_REQUIRED` before
 anything is sent. `restore` and `upgrade check` are offline: they write no
 log record, so they take no `--reason`. Both support `--dry-run`, which
 prints the plan or the result and writes nothing. `cluster init`, `cluster
-join` and `cluster leave` take neither yet. They are not exempt: they are to
-require `--reason` and support `--dry-run`
-([ADR 0171](../adr/0171-shards-a-node-per-led-shard.md#amendment-2026-12-08-reason-and-dry-run-of-the-membership-commands),
-#1196).
+join` and `cluster leave` check the reason before they write or send
+anything; the record that adds or removes the member keeps it, with
+`unix:uid=<n>` of the user who ran the command, and their dry runs print the
+plan
+([ADR 0171](../adr/0171-shards-a-node-per-led-shard.md#amendment-2026-12-08-reason-and-dry-run-of-the-membership-commands)).
 
 ## Exit codes and errors
 
@@ -549,7 +550,7 @@ Next     kronik serve --data-dir /var/lib/kronik
 
 ## kronik cluster init
 
-`kronik cluster init --advertise <HOST:PORT> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--shards <N>] [--config <PATH>]`
+`kronik cluster init --advertise <HOST:PORT> --reason <REASON> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--shards <N>] [--config <PATH>] [--dry-run]`
 
 Makes this node the first member of a new cluster (M16:
 [docs/design/m16-cluster.md](../design/m16-cluster.md)). The daemon must be
@@ -567,6 +568,25 @@ history (ADR 0171). A cluster of more than one shard refuses state rebases
 with `NOT_IMPLEMENTED`; `--shards 1` keeps the whole node on one replicated
 log with them.
 
+It appends member 1's record to the node's log, with the reason and
+`unix:uid=<n>` of the user who ran the command (with more than one shard,
+after the shard count and the actors that stay on shard 0), so `kronik audit`
+shows a `cluster.init` line. `--dry-run` checks what the command checks (the
+daemon is stopped, the node is not a member yet, the addresses, and with
+more than one shard the start of the log) and prints the plan: the shards,
+member 1's addresses, how many actors stay on shard 0, the files it would
+write and the records it would append. It writes nothing, not even the data
+directory:
+
+```text
+Dry run: would make /var/lib/kronik the first member of a new cluster of 256 shards
+member 1  advertise 192.0.2.1:7480, listen 192.0.2.1:7480, gateway 192.0.2.1:80
+actors    3 stay on shard 0
+files     /var/lib/kronik/cluster/: ca.pem, ca.key, node.pem, node.key, cluster.key, shard-0.state to shard-255.state, members, member.json
+records   ClusterShards (256 shards), ClusterPinned (3 actors in 1 record), ClusterMember (member 1, with this reason), appended to /var/lib/kronik/branches/main/log
+Nothing was written.
+```
+
 With `--shards` above 1, and so by default, the command refuses a node whose
 retention has deleted the start of its log (ADR 0179): the actors that stay on
 shard 0 and the configuration that the other shards copy are read from it. It
@@ -583,7 +603,8 @@ Start the daemon afterwards; it leads shard 0, and the shards spread over
 the members as they join.
 
 ```sh
-kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480
+kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480 --reason "first member" --dry-run
+kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 --listen 192.0.2.1:7480 --reason "first member"
 ```
 
 ## kronik cluster token
@@ -601,7 +622,7 @@ kronik cluster token --config /etc/kronik/kronik.toml
 
 ## kronik cluster join
 
-`kronik cluster join --advertise <HOST:PORT> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--config <PATH>] <TOKEN>`
+`kronik cluster join --advertise <HOST:PORT> --reason <REASON> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--config <PATH>] [--dry-run] <TOKEN>`
 
 Joins a cluster with a token. The daemon must be stopped and the data
 directory must hold no log. The command checks the cluster's CA against the
@@ -611,10 +632,27 @@ when that file does not exist yet (a different key there is refused). Start
 the daemon afterwards: the member catches up as a learner and becomes a
 voter once it has. Nodes can join at the same time, with one token or with
 several: the leader takes one join at a time, and each address gets a member
-id of its own.
+id of its own. The record that adds the member keeps the reason and
+`unix:uid=<n>` of the user who ran the command (`cluster.join` in `kronik
+audit`).
+
+`--dry-run` checks the token's form and expiry, that the data directory holds
+no log, and that `[keys] master_key_file` is set, then makes a TLS handshake
+with the member in the token against the token's CA. It does not ask the
+leader to add the member, so the token stays unused, and it writes nothing. A
+member it cannot reach is `UNAVAILABLE`:
+
+```text
+Dry run: would join cluster 5a1c0e7d93b2f4a8 through 192.0.2.1:7480, which answered with the token's CA
+token     valid for 59 more minutes; not used
+member    advertise 192.0.2.2:7480, listen 192.0.2.2:7480, gateway 192.0.2.2:80
+data      /var/lib/kronik holds no log
+key       the cluster's master key would be written to /etc/kronik/master.key
+Nothing was written.
+```
 
 ```sh
-kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 "$TOKEN"
+kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 --listen 192.0.2.2:7480 --reason "second member" "$TOKEN"
 ```
 
 ## kronik cluster status
@@ -638,7 +676,7 @@ kronik cluster status --config /etc/kronik/kronik.toml
 
 ## kronik cluster leave
 
-`kronik cluster leave [--config <PATH>]`
+`kronik cluster leave --reason <REASON> [--config <PATH>] [--dry-run]`
 
 Takes this member out of the cluster. Its daemon must run: the command asks
 it to have the leader of shard 0 mark it removed, then it hands over every
@@ -652,10 +690,24 @@ seconds with `UNAVAILABLE` and names the address it could not reach, instead
 of waiting out the three minutes. The data directory keeps the cluster's data
 up to then; it does not run as a node of its own. The command takes no
 `--json` (exit 2). A failure is the error text: a code, the message and a
-hint.
+hint. The record that marks the member removed keeps the reason and
+`unix:uid=<n>` of the user who ran the command (`cluster.leave` in `kronik
+audit`).
+
+`--dry-run` asks the daemon for its status, as `kronik cluster status` does,
+and prints the shards that have the member and the ones it leads, which it
+would hand over first. It asks nothing to change:
+
+```text
+Dry run: member 3 would leave cluster 5a1c0e7d93b2f4a8: the leader of shard 0 would mark it removed, then it hands over the shards it leads and every shard takes it out
+in        16 shards: 0-15
+leads     5 shards, handed over first: 2, 5, 8, 11, 14
+Nothing was written.
+```
 
 ```sh
-kronik cluster leave --config /etc/kronik/kronik.toml
+kronik cluster leave --config /etc/kronik/kronik.toml --reason "decommission" --dry-run
+kronik cluster leave --config /etc/kronik/kronik.toml --reason "decommission"
 ```
 
 ## kronik init

@@ -234,10 +234,10 @@ pub enum Command {
 pub struct Mutation {
     /// Why: recorded in the history with the change. Required.
     #[arg(long)]
-    reason: Option<String>,
+    pub(crate) reason: Option<String>,
     /// Check the request and show what would happen; write nothing.
     #[arg(long)]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1186,14 +1186,19 @@ fn reason(m: &Mutation) -> Result<&str, Error> {
 
 /// A required `--reason`, also for commands without `--dry-run`.
 fn required_reason(reason: Option<&str>) -> Result<&str, Error> {
+    Ok(nonblank_reason(reason)?)
+}
+
+/// `--reason`, or `REASON_REQUIRED` when it is missing or blank. The
+/// `kronik cluster` commands, which report errors of their own, use it too.
+pub(crate) fn nonblank_reason(reason: Option<&str>) -> Result<&str, ApiError> {
     match reason {
         Some(r) if !r.trim().is_empty() => Ok(r),
         _ => Err(ApiError::new(
             ErrorCode::ReasonRequired,
             "every mutation needs a reason, which the history records with it",
         )
-        .with_hint("Add --reason with a short explanation, e.g. --reason \"first deploy\".")
-        .into()),
+        .with_hint("Add --reason with a short explanation, e.g. --reason \"first deploy\".")),
     }
 }
 
