@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::*;
 use kronik_core::error::ErrorCode;
-use kronik_fork::diff::DiffOptions;
+use kronik_fork::diff::{DiffOptions, Mode};
 use kronik_fork::proposal::{Proposal, Proposals, ProposeRequest};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -566,6 +566,58 @@ fn payments_full_coverage_stops_promote_under_a_sample() {
     // Full coverage passes that rule.
     let full = propose(&p, &props, "counter-step2", DiffOptions::default());
     assert_eq!(full.policy["outcome"], "allow", "{}", full.policy);
+}
+
+/// Issue #1351: a sample is not a prefix of the window, so an isolated
+/// replay of one verifies no root input of it, and its proposal is not
+/// promoted: the roots it skipped never ran through the new code. Continuous
+/// replay runs every root, so `both` with the same sample verifies the
+/// window and promotes.
+#[test]
+fn an_isolated_sample_verifies_no_root_and_is_not_promoted() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    for _ in 0..10 {
+        p.http("a", "increment", "");
+    }
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let sampled = |mode| DiffOptions {
+        mode,
+        sample: 0.1,
+        ..DiffOptions::default()
+    };
+    let prop = propose(&p, &props, "counter-step2", sampled(Mode::Isolated));
+    assert_eq!(prop.status, "evaluated", "{:?}", prop.error);
+    assert_eq!(prop.summary["root_inputs"], 10, "{}", prop.summary);
+    assert_eq!(prop.summary["replayed"], 1, "{}", prop.summary);
+    assert_eq!(prop.summary["verified_through_lsn"], prop.fork_lsn);
+    assert_eq!(prop.verified_through_lsn, prop.fork_lsn);
+    let deployments = p.node.store().db().deployments().unwrap().len();
+    for dry_run in [true, false] {
+        let err =
+            p.rt.block_on(props.promote(&prop.id, audit(), dry_run, p.owner()))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest, "{}", err.message);
+        assert!(err.message.contains("a 10% sample"), "{}", err.message);
+    }
+    assert_eq!(
+        p.node.store().db().deployments().unwrap().len(),
+        deployments
+    );
+    assert_eq!(props_get(&p, &props, &prop.id).status, "evaluated");
+
+    let both = propose(&p, &props, "counter-step2", sampled(Mode::Both));
+    assert_eq!(both.summary["replayed"], 1, "{}", both.summary);
+    let window_end = both.summary["verified_through_lsn"].as_u64().unwrap();
+    assert!(window_end > both.fork_lsn, "{}", both.summary);
+    assert_eq!(both.verified_through_lsn, window_end);
+    let r =
+        p.rt.block_on(props.promote(&both.id, audit(), false, p.owner()))
+            .unwrap();
+    assert!(r.verified_through_lsn >= window_end);
+    let (_, d) = last_deployment(&p);
+    assert_eq!(d.verified_through_lsn, r.verified_through_lsn);
+    assert_eq!(d.unverified_inputs, 0);
 }
 
 #[test]

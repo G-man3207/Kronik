@@ -136,6 +136,30 @@ fn identity_step2_isolation_drift_workers_and_sampling() {
     // Strata: POST /counter/{key}/{op} (31 -> 8), message increment (10 -> 3).
     assert_eq!(s1.diff.summary.replayed, 11);
     assert_eq!(s1.diff.summary.sample, kronik_fork::diff::r6(11.0 / 41.0));
+    // Issue #1351: a sample is not a prefix of the window, so an isolated
+    // replay of one verifies no root input of it. Continuous replay runs
+    // every root, sample or not: `both` verifies the whole window.
+    assert_eq!(s1.diff.summary.verified_through_lsn, fork_lsn);
+    assert_eq!(
+        both.diff.summary.verified_through_lsn,
+        both.diff.base.to_lsn
+    );
+    let both_sampled = replay(
+        &p,
+        Some("counter-step2"),
+        fork_lsn,
+        &DiffOptions {
+            mode: Mode::Both,
+            ..sampled.clone()
+        },
+        2,
+    );
+    assert_eq!(both_sampled.diff.summary.replayed, 11);
+    assert_eq!(
+        both_sampled.diff.summary.verified_through_lsn,
+        both_sampled.diff.base.to_lsn
+    );
+    assert!(both_sampled.diff.base.to_lsn > fork_lsn);
 
     // Markdown renders deterministically.
     let md = kronik_fork::markdown::render(&both.diff, None);

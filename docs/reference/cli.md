@@ -2223,7 +2223,13 @@ proposal, skipped or changed, must still run on main the code main ran
 for it when the proposal was made (or still not exist), else promote refuses with
 `PROPOSAL_STALE` naming the deployment that changed it: another promote
 or a rollback came first, and promoting would overwrite it. This is
-checked before catch-up and again at the switch.
+checked before catch-up and again at the switch. A proposal replayed in
+isolated mode alone (`--mode isolated`) with a sample below 100% is
+refused with `BAD_REQUEST`: the root inputs its sample skipped never ran
+through the new code, and its `verified_through_lsn` is the fork point.
+Propose again with `--mode both` (the default), `--mode continuous` or
+`--sample 100%`
+([ADR 0184](../adr/0184-an-isolated-sample-is-not-promoted.md)).
 
 Turns already running when the switch lands finish with the old code, and
 such a turn can still call a kind the switch changed: old caller, new

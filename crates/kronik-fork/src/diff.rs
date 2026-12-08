@@ -3702,7 +3702,14 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         } else {
             r6(exact as f64 / total as f64)
         },
-        verified_through_lsn: index.to_lsn,
+        // A sample is not a prefix of the window: isolated replay alone of
+        // one that skipped a root verifies none of it (§6, ADR 0184).
+        // Continuous replay runs every root.
+        verified_through_lsn: if input.continuous.is_none() && replayed < root_inputs {
+            index.fork_lsn
+        } else {
+            index.to_lsn
+        },
         changed,
     };
     Ok(Diff {

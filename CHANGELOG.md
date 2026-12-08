@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An isolated sample no longer counts the roots it skipped as verified
+  (#1351).** A replay or proposal in `--mode isolated` with `--sample` below
+  100% reported the window's end as `verified_through_lsn`, and promote
+  recorded it on the deployment, so the switch counted the root inputs the
+  sample never ran as verified. Such a diff now reports the fork point, and
+  `kronik promote` refuses its proposal with `BAD_REQUEST` before catch-up,
+  a dry run too; propose again with `--mode both` (the default), `--mode
+  continuous` or `--sample 100%` (ADR 0184). `both` and `continuous` still
+  verify the whole window, sample or not.
 - **The MCP `rollback` tool refuses a `by_replay` that is not a boolean
   (#1357).** Only a JSON `true` chose the rollback via replay; a string
   `"true"`, a number or any other value fell through to `POST

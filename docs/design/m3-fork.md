@@ -339,7 +339,7 @@ history the replay covered, shard 0's until replays are distributed (M18).
 | `origins`, `consequences` | int | §4 |
 | `exact`, `approximate`, `synthetic`, `live` | int | effect groundings over all fork effects (`live`: §11) |
 | `confidence` | number | `exact / (exact + approximate + synthetic + live)`; 1.0 without effects |
-| `verified_through_lsn` | int | the last main LSN whose root inputs ran through the fork's code |
+| `verified_through_lsn` | int | the last main LSN whose root inputs ran through the fork's code: the window's end when continuous replay ran or isolated replay ran every root input, the fork point when isolated replay alone ran a sample (§6) |
 | `changed` | bool | any difference the replay verified: not one of a turn that read pseudonyms or met erased data, nor of a production turn missing below one (S-16, ADR 0109); a policy's approval floor reads `pii_masked + pii_unverified` instead (ADR 0031) |
 | `pii_masked` | int | differing turns that read pseudonyms (a `--no-pii` fork, M8) or met erased data, and production turns missing below them; not counted as divergent; always written |
 | `pii_unverified` | int | turns of a kind whose code changed that read pseudonyms and came out identical (ADR 0031); always written |
@@ -447,6 +447,14 @@ samples the same inputs; `summary.sample` shows the coverage. Continuous
 replay always covers all root inputs. Sampling selects within the window
 §8 defines; it does not move the window's anchor (the newest root input, or
 HEAD when there is none) or either end.
+
+A sample is not a prefix of the window, so isolated replay alone of a
+sample that skipped a root input verifies none of the window:
+`summary.verified_through_lsn` is the fork point. `promote` refuses a
+proposal replayed in isolated mode alone with a sample below 100%
+(`BAD_REQUEST`, before catch-up): the roots it skipped never ran through
+the new code ([ADR 0184](../adr/0184-an-isolated-sample-is-not-promoted.md),
+#1351). `both` and `continuous` verify the whole window, sample or not.
 
 ## 7. Policy interface (self-contained)
 
@@ -560,7 +568,8 @@ This section is the contract for `kronik-policy`.
   with `APPROVAL_DIFF_MISMATCH` and records nothing, a dry run too (#1187).
   A request without it, as a released client sends, approves the current
   diff.
-- **`promote`**:
+- **`promote`** (refused with `BAD_REQUEST` for a proposal replayed in
+  isolated mode alone with a sample below 100%, §6):
   1. Catch-up: continuous replay continues from `verified_through_lsn` to
      HEAD in rounds until the gap is at most `promote.max_gap` (2 s of
      logical time between HEAD's last root input and
