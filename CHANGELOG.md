@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A microVM's guest syncs only after the processes it killed are gone
+  (#1317).** On a graceful stop, guest PID1 sent `SIGKILL` to the processes
+  that outlived `SIGTERM`, looked once for any that had ended, and synced
+  and restarted the VM. `SIGKILL` takes effect when a process next runs, so
+  a killed process could still write to `/data` during the sync or after
+  it, and that write was lost. PID1 also waited without end for an
+  application stuck in uninterruptible I/O, until the host killed the VMM
+  without any sync. PID1 now waits up to a second after `SIGKILL` until no
+  process is left, and goes on to the sync when an application that
+  `SIGKILL` has not ended is still there a second later.
 - **A spooled `wasi:http` request body and its effect have one subject
   (#1316).** A body past the blob threshold was spooled into a blob of the
   turn's subject when it passed the threshold, while the `http.fetch`

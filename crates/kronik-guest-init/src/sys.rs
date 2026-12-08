@@ -999,10 +999,22 @@ fn wait_until_gone(
     }
 }
 
-fn stop_children(application: libc::pid_t) -> io::Result<()> {
+/// How long PID1 waits for the processes it sent `SIGKILL` to. `SIGKILL` is
+/// delivered when a process next runs, so until it has been reaped it may
+/// still write; one that outlives this wait is stuck in the kernel and cannot
+/// return to user space to write again. The longest stop, an application
+/// that outlives every deadline, reaches `sync` after 5 + 1 + 2 + 1 = 9
+/// seconds, within the host's 10 seconds after the acknowledged `STOP`.
+const KILL_WAIT: Duration = Duration::from_secs(1);
+
+/// Stops every process `kill(everyone, ..)` reaches: `SIGTERM`, up to two
+/// seconds, `SIGKILL`, then up to [`KILL_WAIT`] until no child is left, so
+/// that `power_off` syncs only what no process can still change. `everyone`
+/// is -1 in the guest; a test passes a process group of its own.
+fn stop_children(everyone: libc::pid_t, application: libc::pid_t) -> io::Result<()> {
     // SAFETY: run_guest verified PID1, so -1 reaches guest children only and
     // Linux explicitly excludes PID1/the caller from broadcast delivery.
-    let rc = unsafe { libc::kill(-1, libc::SIGTERM) };
+    let rc = unsafe { libc::kill(everyone, libc::SIGTERM) };
     if rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
         return Err(io::Error::last_os_error());
     }
@@ -1013,11 +1025,17 @@ fn stop_children(application: libc::pid_t) -> io::Result<()> {
         return Ok(());
     }
     // SAFETY: same guest-only broadcast, after a bounded graceful shutdown.
-    let rc = unsafe { libc::kill(-1, libc::SIGKILL) };
+    let rc = unsafe { libc::kill(everyone, libc::SIGKILL) };
     if rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
         return Err(io::Error::last_os_error());
     }
-    reap(application)?;
+    if wait_until_gone(
+        Instant::now() + KILL_WAIT,
+        Duration::from_millis(10),
+        || children_left(application),
+    )? {
+        eprintln!("kronik-guest-init: a process outlived SIGKILL; syncing without it");
+    }
     Ok(())
 }
 
@@ -1037,6 +1055,18 @@ fn supervise(
         }
         if shutdown.is_some_and(|deadline| Instant::now() >= deadline) {
             forward(application, libc::SIGKILL)?;
+            // An application stuck in the kernel is not reaped: the stop goes
+            // on without it, or the host kills the VMM before any sync.
+            if wait_until_gone(
+                Instant::now() + KILL_WAIT,
+                Duration::from_millis(10),
+                || Ok(!reap(application)?),
+            )? {
+                eprintln!(
+                    "kronik-guest-init: the application outlived SIGKILL; stopping without it"
+                );
+            }
+            return Ok(());
         }
         let mut poll = [
             libc::pollfd {
@@ -1171,7 +1201,7 @@ pub(super) fn run_guest(config: GuestConfig) -> io::Result<()> {
     let control = listener(CONTROL_PORT)?;
     let application = spawn(&config, &exec)?;
     let result = supervise(&config, application, signals, vsock, control);
-    let stopped = stop_children(application);
+    let stopped = stop_children(-1, application);
     result.and(stopped)
 }
 
@@ -1254,6 +1284,87 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    /// A process that ignores `SIGTERM` and keeps writing is killed, and the
+    /// stop returns only once it is gone (#1317): nothing is left to reap,
+    /// and the file it wrote no longer changes, so the `sync` that follows
+    /// is the last word.
+    #[test]
+    fn the_stop_returns_only_once_a_killed_process_is_gone() {
+        use std::os::unix::process::CommandExt;
+        let path =
+            std::env::temp_dir().join(format!("kronik-guest-init-stop-{}", std::process::id()));
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do echo x >> \"$0\"; done"])
+            .arg(&path)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        while fs::metadata(&path).map_or(true, |m| m.len() == 0) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        stop_children(-pid, pid).unwrap();
+        // The stop has reaped it: there is nothing left to wait for.
+        assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        let written = fs::metadata(&path).unwrap().len();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(fs::metadata(&path).unwrap().len(), written);
+        fs::remove_file(&path).unwrap();
+    }
+
+    /// An application that `SIGKILL` has not ended, as one stuck in the
+    /// kernel, does not keep the supervisor from returning until the host
+    /// kills the VMM (#1317): it returns one [`KILL_WAIT`] after the stop's
+    /// deadline, so `stop_children` and `power_off` still run.
+    #[test]
+    fn an_application_that_is_not_reaped_does_not_hold_the_stop_back() {
+        // No process group has this id (pid_max is at most 2^22): the signals
+        // reach nothing and no wait reports the application.
+        let application = libc::pid_t::MAX;
+        let (mut host, signals) = UnixStream::pair().unwrap();
+        let (_vsock, vsock) = UnixStream::pair().unwrap();
+        let (_control, control) = UnixStream::pair().unwrap();
+        // SAFETY: zero is a valid signalfd_siginfo.
+        let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+        info.ssi_signo = libc::SIGTERM as u32;
+        // SAFETY: the record is plain data, read as its own bytes while live.
+        let record = unsafe {
+            std::slice::from_raw_parts(
+                (&info as *const libc::signalfd_siginfo).cast::<u8>(),
+                std::mem::size_of_val(&info),
+            )
+        };
+        host.write_all(record).unwrap();
+        let config = GuestConfig {
+            schema: crate::SCHEMA.into(),
+            args: vec!["/app".into()],
+            env: Vec::new(),
+            cwd: "/".into(),
+            uid: 0,
+            gid: 0,
+            port: 8080,
+            hostname: "guest".into(),
+            capabilities: Vec::new(),
+        };
+        let start = Instant::now();
+        let (done, finished) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = supervise(
+                &config,
+                application,
+                signals.into(),
+                vsock.into(),
+                control.into(),
+            );
+            let _ = done.send(result);
+        });
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the supervisor waits for an application that is never reaped")
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(5) + KILL_WAIT);
     }
 
     /// The command is pinned so that nobody turns it back into a power-off,
