@@ -2,7 +2,7 @@
 //! backoff and stop (docs/design/m7-foreign.md §5).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -303,6 +303,10 @@ pub(crate) struct Actor {
     /// delete failed, or its root could not be listed at start. The next
     /// start deletes it again and does not `run` while that fails.
     registered: AtomicBool,
+    /// `oom_kill` of the sandbox's cgroup once it was running: the count is
+    /// for the cgroup's life, which a failed delete can make longer than a
+    /// run.
+    oom_kills: AtomicU64,
 }
 
 impl Actor {
@@ -366,6 +370,7 @@ impl Actor {
             secrets: Mutex::new(secrets),
             calls: tokio::sync::RwLock::new(()),
             registered: AtomicBool::new(lock(&ctx.unlisted).contains(&runtime.root)),
+            oom_kills: AtomicU64::new(0),
             runtime,
         })
     }
@@ -652,15 +657,7 @@ async fn cleanup(ctx: &Ctx, a: &Actor, child: Option<Arc<dyn Process>>) -> bool 
     let name = a.name().to_owned();
     let id = container_id(&name);
     let log = ctx.paths.log(&name);
-    let events = crate::sys::cgroup_dir(&a.cgroup).join("memory.events");
-    let oom = std::fs::read_to_string(&events)
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("oom_kill ").map(|v| v.trim().parse::<u64>()))
-        })
-        .and_then(Result::ok)
-        .is_some_and(|n| n > 0);
+    let oom = oom_kills(&crate::sys::cgroup_dir(&a.cgroup)) > a.oom_kills.load(Ordering::Acquire);
     let vm = lock(&a.vm).take();
     if vm.is_none() && a.runtime.engine != crate::runtime::Engine::Firecracker {
         let deleted = run_quick(&ctx.env, a.runtime.delete(&id, &log), COMMAND_TIMEOUT).await;
@@ -697,6 +694,17 @@ async fn cleanup(ctx: &Ctx, a: &Actor, child: Option<Arc<dyn Process>>) -> bool 
         })
         .await;
     oom
+}
+
+/// `oom_kill` in the `memory.events` of the cgroup at `dir`; 0 without one.
+fn oom_kills(dir: &Path) -> u64 {
+    std::fs::read_to_string(dir.join("memory.events"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 /// How a short runtime command that did not exit 0 ended, for a message.
@@ -861,6 +869,9 @@ async fn start(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, Strin
     };
     match ready(ctx, a, &child).await {
         Ok(()) => {
+            // The cgroup exists now; an exit counts only its own OOM kills.
+            let kills = oom_kills(&crate::sys::cgroup_dir(&a.cgroup));
+            a.oom_kills.store(kills, Ordering::Release);
             // The runtime read config.json when it created the container;
             // the copy with the secret values goes now, not at the stop
             // (runsc keeps its own in its state file under run_dir, §9).
@@ -1302,6 +1313,29 @@ mod tests {
         std::fs::write(&status, "1").unwrap();
         assert!(error(&b).await.contains("is still registered"));
         assert_eq!(calls(), deletes(5));
+    }
+
+    /// `memory.events` counts for the cgroup's life, which a failed delete
+    /// makes longer than a run: an exit is an OOM only when `oom_kill` rose
+    /// after the sandbox was running (#1339).
+    #[test]
+    fn an_oom_is_a_count_that_rose_during_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let events = |kills: u64| {
+            std::fs::write(
+                tmp.path().join("memory.events"),
+                format!("low 0\nhigh 0\nmax 4\noom 1\noom_kill {kills}\noom_group_kill 0\n"),
+            )
+            .unwrap();
+        };
+        assert_eq!(oom_kills(tmp.path()), 0, "no memory.events is no OOM");
+        events(1);
+        let running = oom_kills(tmp.path());
+        assert!(oom_kills(tmp.path()) <= running, "an earlier run's count");
+        events(0);
+        let running = oom_kills(tmp.path());
+        events(1);
+        assert!(oom_kills(tmp.path()) > running);
     }
 
     #[test]

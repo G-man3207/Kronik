@@ -231,13 +231,15 @@ connection goes into the pool.
 
 **Exit.** The child's exit status is the container's (ADR 0003 §6). Before
 `runsc delete --force`, the supervisor reads `memory.events` of the
-sandbox's cgroup: a higher `oom_kill` count means the sandbox exceeded its
-memory limit, reported as `oom` in the status and the daemon log. Then it
-deletes the container and the namespace and drops pooled connections. The
-id is a function of the name, so a delete that does not exit 0 (or times
-out) leaves it registered for the next `run`: the next start deletes it
-again before anything else and, while that fails, fails with that error
-(status `backoff`) without running the runtime.
+sandbox's cgroup: an `oom_kill` count higher than when the sandbox became
+`running` means the sandbox exceeded its memory limit, reported as `oom` in
+the status and the daemon log. The count is for the cgroup's life, which a
+failed delete can make longer than one run, and a missing file is no OOM.
+Then it deletes the container and the namespace and drops pooled
+connections. The id is a function of the name, so a delete that does not
+exit 0 (or times out) leaves it registered for the next `run`: the next
+start deletes it again before anything else and, while that fails, fails
+with that error (status `backoff`) without running the runtime.
 
 **Restart with backoff.** After an exit the actor is in `backoff` and starts
 again after 0.5 s × 2^(n−1), at most 60 s, where n counts consecutive

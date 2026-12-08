@@ -14,7 +14,10 @@ until the v1.0 compatibility promise takes effect.
   and, while that fails, fails with the delete's error instead of running.
   At the daemon's start, a runtime whose leftovers cannot be listed is
   listed up to three times; if it still fails, each of its actors deletes its
-  own container before its first start.
+  own container before its first start. An exit is reported as out of
+  memory only when the cgroup's `oom_kill` count rose during that run: a
+  cgroup a failed delete kept no longer turns a later clean exit into
+  `oom: true`.
 - **A microVM actor restarts after its VMM outlived the launcher (#1338).**
   After an exit or a stop, the supervisor removed a microVM's jail at once,
   and the removal refuses a cgroup that still has a process: the VMM runs in
