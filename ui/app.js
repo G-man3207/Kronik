@@ -764,11 +764,14 @@
   async function clusterView(signal) {
     const data = await request("/v1/cluster/status", { signal });
     const area = section(content, "Cluster status", "cluster-status");
+    // The schema's null is unsupported, stale or unobserved: show it as null,
+    // not as the em dash `text` gives an absent value (#1363).
+    const shown = (value) => (value === null ? "null" : value);
     for (const [key, value] of Object.entries(data)) {
       if (Array.isArray(value) && value.length && value.every((row) => row !== null && typeof row === "object" && !Array.isArray(row))) {
         const keys = [...new Set(value.flatMap((row) => Object.keys(row)))];
-        table(area, key.replaceAll("_", " "), keys.map((name) => [name.replaceAll("_", " "), (row) => row[name]]), value);
-      } else area.append(fields({ [key]: value }));
+        table(area, key.replaceAll("_", " "), keys.map((name) => [name.replaceAll("_", " "), (row) => shown(row[name])]), value);
+      } else area.append(fields({ [key]: shown(value) }));
     }
   }
 
