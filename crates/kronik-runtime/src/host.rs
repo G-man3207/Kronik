@@ -143,6 +143,9 @@ pub struct ConnectionView {
 /// failure: the turn is abandoned without a record.
 pub trait StateView: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    /// The keys that start with `prefix`, in order. It may stop one key past
+    /// [`MAX_STATE_KEYS`] or [`MAX_STATE_KEY_BYTES`]: the host traps on any
+    /// list over them.
     fn keys(&self, prefix: &str) -> Result<Vec<String>, String>;
     /// Whether the actor has a committed, pending timer with this id.
     fn timer_pending(&self, id: u64) -> Result<bool, String>;
@@ -411,6 +414,24 @@ const HOST_ENTRY_BYTES: usize = 128;
 /// The most host memory one turn may buffer, however high its kind's memory
 /// limit is set.
 const MAX_HOST_BYTES: usize = 1 << 30;
+/// The most keys one `state.keys` call returns, and the most bytes they
+/// have together (#1315). A prefix that matches more traps the turn with
+/// `TURN_TOO_LARGE`; it is not cut short.
+pub const MAX_STATE_KEYS: usize = 100_000;
+pub const MAX_STATE_KEY_BYTES: usize = 16 << 20;
+
+/// Traps with `TURN_TOO_LARGE` when `keys` is more than one `state.keys`
+/// call may return.
+fn within_key_caps(keys: &[String]) -> wasmtime::Result<()> {
+    let bytes = keys.iter().fold(0usize, |n, k| n.saturating_add(k.len()));
+    if keys.len() > MAX_STATE_KEYS || bytes > MAX_STATE_KEY_BYTES {
+        return Err(wasmtime::Error::new(TurnTooLarge(format!(
+            "state.keys matches more than {MAX_STATE_KEYS} keys or {MAX_STATE_KEY_BYTES} bytes \
+             of keys; list a narrower prefix"
+        ))));
+    }
+    Ok(())
+}
 
 /// The bytes one turn has copied into host-side buffers (logs, state writes,
 /// messages, timers and the subject on each response header). Refused growth
@@ -859,6 +880,9 @@ impl state::Host for TurnHost {
         self.deny_in_describe("state")?;
         let base = self.state_view()?.keys(&prefix);
         let base = base.map_err(|e| self.host_failure(e))?;
+        // The committed keys are held to the caps before they are merged,
+        // and the result after the turn's own writes join them.
+        within_key_caps(&base)?;
         let mut merged: BTreeMap<String, bool> = base.into_iter().map(|k| (k, true)).collect();
         for (k, v) in self.writes.range(prefix.clone()..) {
             if !k.starts_with(&prefix) {
@@ -866,10 +890,12 @@ impl state::Host for TurnHost {
             }
             merged.insert(k.clone(), v.is_some());
         }
-        Ok(merged
+        let keys: Vec<String> = merged
             .into_iter()
             .filter_map(|(k, live)| live.then_some(k))
-            .collect())
+            .collect();
+        within_key_caps(&keys)?;
+        Ok(keys)
     }
 }
 
@@ -1697,5 +1723,114 @@ mod subject_tests {
                 .unwrap();
         }
         assert_eq!(bare.messages.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod keys_tests {
+    use std::sync::Arc;
+
+    use super::bindings::kronik::actor::state;
+    use super::{
+        ActorRef, ConnectionView, HostInit, MAX_STATE_KEY_BYTES, MAX_STATE_KEYS, StateView,
+        TurnHost, TurnLimits, TurnTooLarge,
+    };
+
+    /// Committed keys, all of them on every call: the host has to hold the
+    /// caps itself, whatever its state view returns.
+    struct Keys(Vec<String>);
+
+    impl StateView for Keys {
+        fn get(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect())
+        }
+        fn timer_pending(&self, _: u64) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn connection(&self, _: &str) -> Result<Option<ConnectionView>, String> {
+            Ok(None)
+        }
+    }
+
+    fn host(keys: Vec<String>) -> TurnHost {
+        TurnHost::new(HostInit {
+            actor: ActorRef {
+                kind: "counter".into(),
+                key: "a".into(),
+            },
+            causal_key: kronik_core::causal::root("keys".into()),
+            now_ms: 0,
+            seed: [0; 32],
+            limits: TurnLimits::default(),
+            subject: None,
+            state: Some(Arc::new(Keys(keys))),
+            sql: None,
+            gate: None,
+            blobs: None,
+            describe_only: false,
+        })
+    }
+
+    async fn over(host: &mut TurnHost, prefix: &str) {
+        let err = state::Host::keys(host, prefix.into())
+            .await
+            .expect_err("over the caps");
+        assert!(err.downcast_ref::<TurnTooLarge>().is_some(), "{err}");
+        assert!(err.to_string().contains("state.keys"), "{err}");
+    }
+
+    /// #1315: a prefix that matches more keys than the cap traps, and one
+    /// under it lists every match in order, with the turn's own writes.
+    #[tokio::test]
+    async fn keys_traps_past_the_count_and_lists_a_prefix_under_it() {
+        let many = (0..=MAX_STATE_KEYS).map(|i| format!("k{i:06}")).collect();
+        let mut host = host(many);
+        over(&mut host, "").await;
+
+        state::Host::set(&mut host, "k00000a".into(), b"v".into())
+            .await
+            .unwrap();
+        state::Host::delete(&mut host, "k000003".into())
+            .await
+            .unwrap();
+        let keys = state::Host::keys(&mut host, "k00000".into()).await.unwrap();
+        assert_eq!(
+            keys,
+            [
+                "k000000", "k000001", "k000002", "k000004", "k000005", "k000006", "k000007",
+                "k000008", "k000009", "k00000a"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_traps_past_the_bytes() {
+        let mib = 1 << 20;
+        let big = (0..=MAX_STATE_KEY_BYTES / mib)
+            .map(|i| format!("{i:02}{}", "x".repeat(mib - 2)))
+            .collect();
+        over(&mut host(big), "").await;
+    }
+
+    /// The committed keys are at the cap; a key the turn writes takes the
+    /// result past it.
+    #[tokio::test]
+    async fn the_turns_own_writes_count_toward_the_cap() {
+        let full: Vec<String> = (0..MAX_STATE_KEYS).map(|i| format!("k{i:06}")).collect();
+        let mut host = host(full);
+        let keys = state::Host::keys(&mut host, String::new()).await.unwrap();
+        assert_eq!(keys.len(), MAX_STATE_KEYS);
+        state::Host::set(&mut host, "new".into(), b"v".into())
+            .await
+            .unwrap();
+        over(&mut host, "").await;
     }
 }

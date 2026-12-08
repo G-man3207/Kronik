@@ -1,7 +1,8 @@
 # 0149. Host-side turn buffers share the memory limit
 
 - **Status:** Accepted (2026-11-16)
-- **Date:** 2026-11-16, amended 2026-12-08 (subject copies and response headers)
+- **Date:** 2026-11-16, amended 2026-12-08 (subject copies and response headers;
+  the `state.keys` list)
 
 ## Context
 
@@ -115,3 +116,21 @@ and the connection payload cap bound those copies.
 Connection frames and closes count the subject they copy in their own
 payload cap, including one the turn started with, and do not also charge
 the host budget.
+
+## Amendment (2026-12-08): the list `state.keys` returns is capped
+
+`state.keys` copied every committed key that matches its prefix onto the
+host, and then into a map with the turn's writes, before it returned
+(#1315). Each turn's writes are within the budget, but keys accumulate over
+turns, so one call could allocate an actor's whole key set. That list is
+not a buffer the turn keeps, so it is not charged to the budget; it has a
+fixed cap of its own instead: 100,000 keys of 16 MiB together. The store
+stops reading one key past either cap, and the host traps with
+`TURN_TOO_LARGE` before it merges the committed keys with the turn's
+writes, and again when the merged result passes the cap. A prefix that
+matches more fails the turn; it does not return part of the set, which a
+guest could not tell from the whole. The committed keys are counted before
+the turn's own deletions, so the outcome depends only on the state at turn
+start and the turn's calls, as in a replay. The cap is not a setting: it
+is the same for every kind and every replay. A per-actor limit on the keys
+stored, and SQL results (ADR 0005), are outside it.

@@ -179,7 +179,12 @@ meantime, because an actor runs one turn at a time.
   accepts, or the call traps and the write is not stored.
 - `delete` buffers a deletion.
 - `keys` returns the keys that start with `prefix` in ascending order,
-  including the turn's own writes and without its deletions.
+  including the turn's own writes and without its deletions. It returns at
+  most 100,000 keys of 16 MiB together; a prefix that matches more traps
+  and fails the turn with `TURN_TOO_LARGE`, and does not return part of the
+  set. The committed keys are counted before the turn's deletions, and the
+  result again with its writes. List a narrower prefix, or keep a large set
+  in `sql`.
 
 ## sql
 
@@ -676,6 +681,7 @@ host either records it or derives it from what it recorded (I1, I2):
 | Message body | 1 MiB | Traps in a turn; `PAYLOAD_TOO_LARGE` at the API |
 | Gateway request body | 1 MiB, or the kind's upload size (64 MiB) when its code imports `blobs` | `PAYLOAD_TOO_LARGE` |
 | State value | 1 MiB | Traps |
+| Keys one `state.keys` returns | 100,000 keys, 16 MiB together; not a setting | Traps; the turn fails with `TURN_TOO_LARGE` |
 | `random-bytes` request | 1 MiB | Traps |
 | SQL value | 1 MiB | `too-large` |
 | SQL database per actor | 1 GiB | `too-large`, and the turn changes nothing |

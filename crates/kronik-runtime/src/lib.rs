@@ -18,8 +18,8 @@ pub use host::blobs::{
 pub use host::{
     CallOutcome, ConnectionView, CryptoAlgorithm, CryptoOutcome, EffectGate, FetchBody,
     FetchHeader, FetchOutcome, FetchRequest, FetchResponse, FetchResponseBody, GateError, LogEvent,
-    SendNowOutcome, SendNowRequest, SqlError, SqlHost, SqlHostError, SqlRows, SqlValue, StateView,
-    TurnLimits, timer_id,
+    MAX_STATE_KEY_BYTES, MAX_STATE_KEYS, SendNowOutcome, SendNowRequest, SqlError, SqlHost,
+    SqlHostError, SqlRows, SqlValue, StateView, TurnLimits, timer_id,
 };
 pub use turn::{Program, RunError, TurnOutput, TurnRequest};
 
