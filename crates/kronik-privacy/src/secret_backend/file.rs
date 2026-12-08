@@ -147,6 +147,7 @@ impl SecretBackend for FileBackend {
                         canonical_ref: path,
                         ids,
                         next,
+                        unreadable: Vec::new(),
                     })
                 })
                 .await

@@ -3495,10 +3495,13 @@ others) need the value of every recorded version, also after a restart. The
 node keeps an encrypted, scrub-only copy of each version it records in
 `keys/secrets.db` ([ADR 0142](../adr/0142-scrub-only-copies-of-external-secret-versions.md)),
 and a restart takes the values from these copies. So a version that the
-provider has since destroyed, removed by a version limit, or no longer
-serves because an `env` variable was changed is still scrubbed, and the reads
-answer as usual. A copy never answers an effect: the crash re-run of a turn
-that needs such a version still fails with `SECRET_VERSION_GONE`.
+provider has since destroyed, disabled, soft-deleted, removed by a version
+limit, or no longer serves because an `env` variable was changed is still
+scrubbed when the node has its copy, and the reads answer as usual. A
+disabled, destroyed, or soft-deleted version on an otherwise readable
+catalogue does not revoke the current value. A copy never answers an effect:
+the crash re-run of a turn that needs such a version still fails with
+`SECRET_VERSION_GONE`.
 
 **When the reads still fail closed.** A recorded version that has no copy
 and that the provider no longer serves:

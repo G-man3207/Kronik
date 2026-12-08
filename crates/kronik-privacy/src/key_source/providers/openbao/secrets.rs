@@ -310,6 +310,7 @@ fn catalogue(path: &str, r: &Value) -> Result<VersionPage, BackendError> {
         canonical_ref: path.to_owned(),
         ids,
         next: None,
+        unreadable: Vec::new(),
     })
 }
 

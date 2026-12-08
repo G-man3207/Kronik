@@ -358,6 +358,7 @@ fn catalogue(
         canonical_ref,
         ids,
         next,
+        unreadable: Vec::new(),
     })
 }
 

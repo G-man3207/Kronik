@@ -1,5 +1,5 @@
 use super::*;
-use crate::secret_backend::{BackendError, Fetched, SecretBackend, VersionPage};
+use crate::secret_backend::{BackendError, Fetched, SecretBackend, UnreadableVersion, VersionPage};
 use kronik_core::env::BoxFuture;
 
 const API_VERSION: &str = "7.4";
@@ -80,22 +80,30 @@ fn source_version<'a>(path: &str, returned: &'a str) -> Result<&'a str, BackendE
         .ok_or(BackendError::Invalid)
 }
 
-fn enabled(response: &Value) -> Result<(), BackendError> {
-    if response.get("recoveryId").is_some() || response.get("deletedDate").is_some() {
-        return Err(BackendError::VersionGone);
+/// `None`: the version can be read. `Some`: it is named but not readable, and
+/// a successful page must still report it. `Err`: the entry cannot be classified.
+fn catalogue_entry(version: &Value) -> Result<Option<BackendError>, BackendError> {
+    if version.get("recoveryId").is_some() || version.get("deletedDate").is_some() {
+        return Ok(Some(BackendError::VersionGone));
     }
     // `attributes` is required, `enabled` optional in the Key Vault API (the
     // emulator omits it): a version that is not disabled is readable. Key
     // Vault refuses to read a disabled one (403); a listed one says false.
-    let attributes = response
+    let attributes = version
         .get("attributes")
         .and_then(Value::as_object)
         .ok_or(BackendError::Invalid)?;
     match attributes.get("enabled") {
-        None => Ok(()),
-        Some(Value::Bool(true)) => Ok(()),
-        Some(Value::Bool(false)) => Err(BackendError::Denied),
+        None | Some(Value::Bool(true)) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(BackendError::Denied)),
         Some(_) => Err(BackendError::Invalid),
+    }
+}
+
+fn enabled(response: &Value) -> Result<(), BackendError> {
+    match catalogue_entry(response)? {
+        None => Ok(()),
+        Some(error) => Err(error),
     }
 }
 
@@ -187,17 +195,23 @@ fn version_page(
         .and_then(Value::as_array)
         .ok_or(BackendError::Invalid)?;
     let mut ids = Vec::with_capacity(versions.len());
+    let mut unreadable = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for version in versions {
         let id = source_version(
             path,
             field(version, "id").map_err(|_| BackendError::Invalid)?,
         )?;
-        enabled(version)?;
         if !seen.insert(id) {
             return Err(BackendError::Invalid);
         }
-        ids.push(id.into());
+        match catalogue_entry(version)? {
+            None => ids.push(id.into()),
+            Some(error) => unreadable.push(UnreadableVersion {
+                id: id.into(),
+                error,
+            }),
+        }
     }
     let next = match response.get("nextLink") {
         None | Some(Value::Null) => None,
@@ -215,6 +229,7 @@ fn version_page(
         canonical_ref: path.into(),
         ids,
         next,
+        unreadable,
     })
 }
 
@@ -449,19 +464,23 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_cannot_hide_unreadable_versions_or_repeat_cursor() {
+    fn catalogue_reports_unreadable_versions_and_rejects_a_repeated_cursor() {
         let mut response =
             json!({"value":[{"id":format!("{PATH}/{ID}"),"attributes":{"enabled":false}}]});
+        let page = version_page(PATH, None, &response).unwrap();
+        assert!(page.ids.is_empty());
         assert_eq!(
-            version_page(PATH, None, &response).unwrap_err(),
-            BackendError::Denied
+            page.unreadable,
+            [UnreadableVersion {
+                id: ID.into(),
+                error: BackendError::Denied,
+            }]
         );
         response["value"][0]["attributes"]["enabled"] = json!(true);
         response["value"][0]["deletedDate"] = json!(1);
-        assert_eq!(
-            version_page(PATH, None, &response).unwrap_err(),
-            BackendError::VersionGone
-        );
+        let page = version_page(PATH, None, &response).unwrap();
+        assert!(page.ids.is_empty());
+        assert_eq!(page.unreadable[0].error, BackendError::VersionGone);
         assert!(version_page(PATH, None, &json!({})).is_err());
         assert!(version_page(PATH, Some("x"), &json!({"value":[],"nextLink":format!("{PATH}/versions?api-version=7.4&$skiptoken=x")})).is_err());
         assert!(
@@ -469,6 +488,29 @@ mod tests {
                 .unwrap()
                 .ids
                 .is_empty()
+        );
+        let enabled = format!("{PATH}/0123456789abcdef0123456789abcdee");
+        let mixed = json!({
+            "value": [
+                {"id": format!("{PATH}/{ID}"), "attributes": {"enabled": false}},
+                {"id": enabled, "deletedDate": 1, "attributes": {"enabled": true}},
+                {"id": format!("{PATH}/0123456789abcdef0123456789abcdff"), "attributes": {"enabled": true}}
+            ]
+        });
+        let page = version_page(PATH, None, &mixed).unwrap();
+        assert_eq!(page.ids, ["0123456789abcdef0123456789abcdff"]);
+        assert_eq!(
+            page.unreadable,
+            [
+                UnreadableVersion {
+                    id: ID.into(),
+                    error: BackendError::Denied,
+                },
+                UnreadableVersion {
+                    id: "0123456789abcdef0123456789abcdee".into(),
+                    error: BackendError::VersionGone,
+                },
+            ]
         );
     }
 }

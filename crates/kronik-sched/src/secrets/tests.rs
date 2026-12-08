@@ -2431,6 +2431,36 @@ async fn negative_immutable_identity_does_not_poison_a_different_retained_versio
 }
 
 #[tokio::test]
+async fn a_version_denial_does_not_revoke_another_version_of_the_scope() {
+    let (cache, _) = cache();
+    let first = external_row(1, 1, "secret/first#token");
+    let mut second = external_row(2, 1, "secret/first#token");
+    second.source_version = "2".into();
+    let mut config = Config::default();
+    config.apply(&Record::SecretLink(link("token", 1, "secret/first#token")));
+    for error in [BackendError::Denied, BackendError::Invalid] {
+        hold(&cache, &first, true);
+        hold(&cache, &second, true);
+        cache.failure_version(&Scope::row(&first), Some("1"), error);
+        assert!(cache.cached("token", Some(1), &config).is_err());
+        assert_eq!(
+            cache
+                .cached("token", Some(2), &config)
+                .unwrap()
+                .unwrap()
+                .meta
+                .version,
+            2
+        );
+        assert_eq!(cache.fork_value("token", &config).unwrap().meta.version, 2);
+    }
+    cache.failure(&Scope::row(&first), BackendError::Denied);
+    assert!(cache.cached("token", Some(1), &config).is_err());
+    assert!(cache.cached("token", Some(2), &config).is_err());
+    assert!(cache.fork_value("token", &config).is_none());
+}
+
+#[tokio::test]
 async fn failed_orphan_file_rows_are_scrub_only_and_never_operational_current() {
     let (_data, node) = node().await;
     node.secret_set(
