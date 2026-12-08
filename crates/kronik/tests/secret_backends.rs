@@ -1470,7 +1470,10 @@ fn a_backend_that_hangs_stops_only_the_turns_that_need_its_secrets() {
     assert!(started.elapsed() < Duration::from_secs(10));
     let text = answer.to_string();
     assert!(text.contains("SECRET_UNAVAILABLE"), "{answer}");
-    assert_eq!(answer["outcome"]["kind"], "failed", "{answer}");
+    assert_failed_or_withheld(status, &answer);
+    let sent = message_turns(dir.path(), "counter/h", "hmac");
+    let outcome = sent.last().and_then(|t| t.outcome.as_ref()).unwrap();
+    assert_eq!(outcome.kind, pb::OutcomeKind::Failed as i32, "{outcome:?}");
     assert_eq!(open_turns(dir.path()), 0, "the aborted turn was left open");
     // The rebuild that cannot hold version 1 says which version it is.
     d.wait_until("the rebuild warning to name the version", |d| {
@@ -1478,13 +1481,23 @@ fn a_backend_that_hangs_stops_only_the_turns_that_need_its_secrets() {
             .contains("failed_version=stripe@v1 on bao: the secret backend is unavailable")
     });
 
-    // Turns without a secret still commit.
-    let (status, _) = d.call(
+    // Turns without a secret still commit. Once the inventory in use has
+    // expired, the answer is 503 saying the turn has run: its reply is not
+    // shown unscrubbed (#1358).
+    let before = committed_messages(dir.path(), "counter/a", "increment");
+    let (status, answer) = d.call(
         "POST",
         "/v1/actors/counter/a/messages",
         json!({"name": "increment", "reason": "after the failed secret"}),
     );
-    assert_eq!(status, 200);
+    let withheld = answer["error"]["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("has run"));
+    assert!(status == 200 || (status == 503 && withheld), "{answer}");
+    assert_eq!(
+        committed_messages(dir.path(), "counter/a", "increment"),
+        before + 1
+    );
 
     // The backend is back; so is the secret, once the five seconds that a
     // failure is remembered have passed.
@@ -1972,8 +1985,25 @@ fn ask_for_the_secret_twice(d: &Daemon, target: &Target) {
         "/v1/actors/counter/h/messages",
         json!({"name": "hmac", "text": "stripe\npayload", "reason": "a refusal"}),
     );
-    assert_eq!(status, 200, "{answer}");
-    assert_eq!(answer["outcome"]["kind"], "failed", "{answer}");
+    assert_failed_or_withheld(status, &answer);
+}
+
+/// The answer to a send whose turn failed while a backend is out: the
+/// failed outcome while the secret inventory in use still serves, and once
+/// it has expired 503 saying that the turn has run, because the reply is
+/// not shown unscrubbed (#1358). The log shows how the turn ended.
+fn assert_failed_or_withheld(status: u16, answer: &Value) {
+    if status == 200 {
+        assert_eq!(answer["outcome"]["kind"], "failed", "{answer}");
+        return;
+    }
+    assert_eq!(
+        (status, answer["error"]["code"].as_str()),
+        (503, Some("SECRET_UNAVAILABLE")),
+        "{answer}"
+    );
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("has run"), "{answer}");
 }
 
 #[test]

@@ -853,6 +853,13 @@ Sends an operator message to an actor and waits for its turn. The body is
 `text/plain` with `--text`, else the daemon's `application/octet-stream`. A
 turn that fails exits with 1; its message is then a dead letter.
 
+The reply and the error message show each secret value as `[secret:NAME]`,
+as `kronik history` and a turn by id show them: a turn can echo a value from
+its state that it never revealed. While the node cannot load its secret
+values (`kronik secret backends` shows `false` in INVENTORY COMPLETE), the
+command fails with `SECRET_UNAVAILABLE` after the turn has run, rather than
+show the reply. `kronik history` shows the turn; do not send the message again.
+
 If the actor is on another shard, the daemon waits while the message has
 not reached that shard's leader: the shard has no leader, the endpoint
 does not lead it, or the leader cannot be connected to. A leader that
@@ -1175,7 +1182,10 @@ turn. A dead letter can be resent once (`DEAD_LETTER_ALREADY_RESENT`); if the
 new turn fails too, it is a dead letter of its own, and the command exits
 with 1. On a cluster, the dead letter's shard runs the resend; if the
 command fails with `NOT_LEADER`, `RESENT AS` in `kronik dead-letters list`
-shows whether it ran.
+shows whether it ran. The reply and the error message show secret values as
+`kronik send` shows them, and the command fails with `SECRET_UNAVAILABLE`
+after the turn has run when the node cannot load its secret values; `RESENT
+AS` then shows the turn.
 
 ```text
 $ kronik dead-letters resend main:6 --reason "retry after the fix"

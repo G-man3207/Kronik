@@ -440,6 +440,26 @@ impl ScrubbedOutput for ForkTurnResponse {
     }
 }
 
+/// A send's or resend's answer, scrubbed as the turn view scrubs the same
+/// reply and outcome (#1358).
+impl ScrubbedOutput for TurnResponse {
+    fn scrub_fields(&mut self, secrets: &mut Context<'_>) -> Result<()> {
+        let TurnResponse {
+            dry_run: _,
+            turn_id: _,
+            outcome: turn_outcome,
+            reply: turn_reply,
+        } = self;
+        if let Some(value) = turn_outcome {
+            outcome(value, secrets);
+        }
+        if let Some(value) = turn_reply {
+            reply(value, secrets)?;
+        }
+        Ok(())
+    }
+}
+
 impl ScrubbedOutput for TraceResponse {
     fn scrub_fields(&mut self, secrets: &mut Context<'_>) -> Result<()> {
         let TraceResponse {

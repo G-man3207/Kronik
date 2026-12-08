@@ -494,6 +494,61 @@ async fn lists_and_resends_reach_every_shard() {
     assert!(events.iter().all(|e| e["source"]["shard"] == 1), "{v}");
 }
 
+/// A resend of another shard's dead letter answers with its outcome
+/// message scrubbed of shard 0's secrets, the cluster's only secret store,
+/// as a local resend does (#1358).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_on_another_shard_answers_scrubbed() {
+    const SECRET: &str = "sesame-1358-shard";
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node0 = start_node(dir0.path()).await;
+    let node1 = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        dir1.path(),
+        NodeConfig {
+            shard: 1,
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let local1 = Api::new(node1.clone());
+    let (s, v) = call(
+        &local1,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("counter"), "reason": "deploy"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    // Rejected with "unknown operation <name>" before the name is a secret.
+    let dead = send(&local1, "counter/b", SECRET).await;
+    let dead = dead["turn_id"].as_str().unwrap();
+    let api = Api::new(node0.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![node0.clone(), node1.clone()],
+        records: AtomicUsize::new(0),
+    }));
+    let (s, v) = call(
+        &api,
+        "PUT",
+        "/v1/secrets/word",
+        json!({"text": SECRET, "reason": "register scrub value"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = settled(&api, "GET", "/v1/dead-letters", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let resend = format!("/v1/dead-letters/{dead}/resend");
+    let (s, v) = call(&api, "POST", &resend, json!({"reason": "retry"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["turn_id"].as_str().unwrap().starts_with("main:1:"), "{v}");
+    assert_eq!(
+        v["outcome"]["message"], "unknown operation [secret:word]",
+        "{v}"
+    );
+    assert!(!v.to_string().contains(SECRET), "{v}");
+}
+
 /// Opens a connection to `room/<key>` and attaches a client to it.
 async fn open(two: &two::Two, key: &str) -> (String, Arc<RecordingTransport>) {
     let actor = ActorRef {
