@@ -160,7 +160,9 @@ log::emit(log::Level::Info, "fixture event handled",
 
 Changing the default subject affects subsequent writes, not already-written
 values. An explicit `state.set-for` overrides that default for its own write.
-Correct subject tagging is an application responsibility.
+Correct subject tagging is an application responsibility. `set-subject` and
+`set-for` accept only none or a subject of 1 to 256 printable ASCII
+characters without spaces; anything else traps.
 
 ```rust
 privacy::set_subject(Some("fixture-user"));

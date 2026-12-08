@@ -116,6 +116,10 @@ The output:
   it as `http(http-response)`. For a `call`, the two become
   `call-error::rejected` and `call-error::failed`.
 
+A response's headers are limited like an open accept: at most 64, of 16 KiB
+together. More than that fails the turn with `TURN_FAILED` and the headers
+are not copied.
+
 A failed turn writes a failed turn record and discards its writes, SQL
 changes, messages and timers; there is no automatic retry. A failed message
 or timer input becomes a dead letter.
@@ -171,7 +175,8 @@ meantime, because an actor runs one turn at a time.
   [`privacy`](#privacy)). A value over the kind's state value limit (1 MiB by
   default) traps.
 - `set-for` buffers a write tagged with an explicit subject, whatever the
-  default is; none means no subject.
+  default is; none means no subject. The subject must be one `set-subject`
+  accepts, or the call traps and the write is not stored.
 - `delete` buffers a deletion.
 - `keys` returns the keys that start with `prefix` in ascending order,
   including the turn's own writes and without its deletions.
@@ -446,6 +451,9 @@ A subject is the person that a value belongs to, such as `user:123`.
 - `set-subject` sets the default subject for the values that the turn
   writes from then on: state values written with `set`, the bodies of
   messages and timers, and SQL rows of tables without a `_subject` column.
+  It accepts only none, or 1 to 256 bytes of printable ASCII without spaces
+  (`user:123`). Anything else traps, and the value is not stored.
+  `state.set-for` uses the same rule.
 - `current-subject` returns the current default subject. A turn starts with
   the subject of the message or timer that started it (for an operator
   message, the subject given in the API request), else none. From M8 the
@@ -537,7 +545,9 @@ every incoming frame and the close are inputs of the owner, delivered to
   messages.
 - **Limits** per turn: 10,000 `send`, `broadcast` and `close` calls, 100,000
   frame targets, 16 MiB of buffered frame payload; one frame's payload is
-  at most the kind's message limit (1 MiB by default). Breaking one traps.
+  at most the kind's message limit (1 MiB by default). Those byte counts
+  include the subject copied onto the frame or the close reason. Breaking
+  one traps.
 - **Subjects.** Frame data and close reasons are tagged with the turn's
   default subject at the call, like message bodies.
 
@@ -661,7 +671,8 @@ host either records it or derives it from what it recorded (I1, I2):
 | --- | --- | --- |
 | Fuel per turn | 50,000,000 | The turn fails with `FUEL_EXHAUSTED` |
 | Memory per instance (all linear memories together) | 64 MiB, at most 1 GiB | `memory.grow` returns -1; a trap that follows fails the turn with `TURN_FAILED` |
-| Host buffers per turn (guest logs and stdout/stderr, state writes, messages, timers), 128 bytes of bookkeeping per entry | the memory limit, 64 MiB by default, at most 1 GiB | Traps; the turn fails with `TURN_TOO_LARGE` and commits none of its writes, messages or timers (ADR 0149) |
+| Host buffers per turn (guest logs and stdout/stderr, state writes, messages, timers), 128 bytes of bookkeeping per entry, plus the subject copied onto each message, timer and response header | the memory limit, 64 MiB by default, at most 1 GiB | Traps; the turn fails with `TURN_TOO_LARGE` and commits none of its writes, messages or timers (ADR 0149) |
+| HTTP response headers | 64 headers, 16 KiB together | The turn fails with `TURN_FAILED` |
 | Message body | 1 MiB | Traps in a turn; `PAYLOAD_TOO_LARGE` at the API |
 | Gateway request body | 1 MiB, or the kind's upload size (64 MiB) when its code imports `blobs` | `PAYLOAD_TOO_LARGE` |
 | State value | 1 MiB | Traps |
