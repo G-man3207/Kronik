@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cluster member says that `[ship]` uploads shard 0 only (#1185).**
+  On a cluster of more than one shard, the shipper uploads shard 0's log,
+  snapshots and blobs, and `kronik restore` brings back shard 0's actors
+  only; the health field and the metric stayed green while the other
+  shards reached no bucket. The member now logs `shipping covers only
+  shard 0 of the cluster's N shards` when it starts to ship, and the
+  operations guide and the design's §9 say what is shipped. `--shards 1`
+  ships the whole cluster.
 - **A `wasi:http` body written in one blocking call is sent (#1313).**
   `blocking-write-and-flush` of more than the outgoing channel (two 1 MiB
   slots) waited for the frames it had just queued, and the turn trapped

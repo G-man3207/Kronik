@@ -1356,6 +1356,20 @@ when = "has(diff.base.shards)"
 action = "require_approval"
 ```
 
+[Shipping](#shipping-to-object-storage) and `kronik restore` have shard 0
+only as well (#1185). The member that leads shard 0 uploads shard 0's log,
+snapshots and blobs, with the deployed code; the logs, snapshots, actor
+databases and blobs of the shards above 0 (`<data_dir>/shards/<s>/`) reach
+no bucket. A restore brings back the actors the node had before `cluster
+init` and those placed on shard 0, and none of the others. `ship` in `GET
+/v1/health` and `kronik_ship_behind_seconds` describe shard 0's shipping:
+they stay green while the other shards have no copy off the members. The
+member says so when it starts to ship, with the warning `shipping covers
+only shard 0 of the cluster's 256 shards ...` in its log. `--shards 1` is the
+one cluster whose whole history reaches the bucket. With more shards, the
+other shards' only copies are the members' own disks, so do not let the
+members fail together.
+
 A message, a call or a `kronik send` for an actor of another shard goes to
 that shard's leader, which answers once its turn has committed (ADR 0173).
 The wait has no timeout of its own, so a busy shard is waited for as the
@@ -2326,7 +2340,8 @@ lists subjects whose sealed values have no key, and exits 1.
 ## Shipping to object storage
 
 With shipping on, the daemon copies the log, its snapshots and the deployed
-code to an S3 bucket every 10 seconds:
+code to an S3 bucket every 10 seconds (on a cluster of more than one shard,
+shard 0's only: see [a cluster](#a-cluster)):
 
 ```toml
 [ship]
@@ -2409,7 +2424,8 @@ of `GET /v1/health` (`behind_ms`, and `through_lsn`: the bucket has the closed
 segments through it) and in `kronik doctor`, whose `ship_lag` check warns after
 10 minutes. It is normally below 20 seconds, and more while a round uploads
 large snapshots or blobs; a restart of the daemon starts it at 0. Alert on it:
-what the bucket lacks is lost with the machine.
+what the bucket lacks is lost with the machine. On a cluster of more than one
+shard, all three describe shard 0 only.
 
 Restoring onto a new machine (the daemon must not be running on the
 directory):

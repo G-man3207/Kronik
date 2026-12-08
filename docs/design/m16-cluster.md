@@ -479,6 +479,12 @@ ADR 0171 records the decisions; this is how they run.
   actor in the fork without its state, and a turn whose input came from
   another shard does not run, so the diff can show differences at those
   places with the same code.
+- With more than one shard, `[ship]` uploads shard 0 only and `kronik
+  restore` brings back shard 0's actors only (#1185): one shipper runs, on
+  the member that leads shard 0, over `branches/main`, and nothing uploads
+  `shards/<s>/`. `ship` in `GET /v1/health` and `kronik_ship_behind_seconds`
+  describe shard 0. The member logs a warning when it starts to ship.
+  `--shards 1` ships the whole cluster.
 - Clients of WebSocket and SSE connections connect to the member that leads
   shard 0: a follower's gateway forwards neither upgrades nor streams, and a
   change of that leader closes every connection. A foreign actor's `/data`
