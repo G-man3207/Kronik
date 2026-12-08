@@ -519,6 +519,11 @@ The sample turns, up to 20 for each of the diff's categories, take one row
 per category, with the turn ids on wrapping lines. A preview request's turn
 keeps a line of its own, with its route, status and outcome.
 
+A turn of a fork built with personal data opens only with `pii:read`, and
+the refusal, `SCOPE_MISSING`, would clear the session. Without that scope,
+the diff shows the fork's turn ids as text and links its production turns
+only; a `--no-pii` fork's turns stay links.
+
 The proposals list shows a policy evaluation as its outcome and the rules
 that fired. The proposal also shows each rule's action, the reason of the
 `pii-masked-needs-approval` floor and the rules that could not be evaluated.

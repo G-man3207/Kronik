@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A fork turn in the admin UI's proposal diff no longer signs the operator
+  out (#1361).** The diff linked every fork turn id to its turn view. A turn
+  of a fork built with personal data needs `pii:read`, so a session without
+  it got `SCOPE_MISSING`, which clears the session and the bearer. Without
+  `pii:read` the diff now shows that fork's turn ids as text and sends no
+  request for them; its production turns stay links. With `pii:read`, or for
+  a `--no-pii` fork, the fork turns open from the diff as before.
 - **A fork send or foreign add that cannot scrub its answer changes nothing
   (#1360).** `POST /v1/forks/{name}/actors/{kind}/{key}/messages` (`kronik
   send --fork`) and `POST /v1/foreign` (`kronik foreign add`) ran the turn or
