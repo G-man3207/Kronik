@@ -2,7 +2,7 @@
 //! backoff and stop (docs/design/m7-foreign.md §5).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -117,6 +117,10 @@ pub(crate) struct Ctx {
     /// Manifest digests of adds that fetched their image and have not
     /// finished yet (written or abandoned): garbage collection keeps them.
     pub adding: Mutex<std::collections::BTreeMap<String, usize>>,
+    /// Runtime roots whose leftovers could not be listed at start: any id
+    /// under them may still be registered, so each actor of theirs deletes
+    /// its container before its first `run`.
+    pub unlisted: Mutex<Vec<PathBuf>>,
 }
 
 /// Actor name -> (secret name, value) pairs it was given.
@@ -295,6 +299,14 @@ pub(crate) struct Actor {
     /// the injected secret values).
     pub spec: Mutex<Vec<u8>>,
     pub vm: Mutex<Option<Arc<crate::microvm::Vm>>>,
+    /// The container id may still be registered with the runtime: its last
+    /// delete failed, or its root could not be listed at start. The next
+    /// start deletes it again and does not `run` while that fails.
+    registered: AtomicBool,
+    /// `oom_kill` of the sandbox's cgroup once it was running: the count is
+    /// for the cgroup's life, which a failed delete can make longer than a
+    /// run.
+    oom_kills: AtomicU64,
 }
 
 impl Actor {
@@ -336,7 +348,6 @@ impl Actor {
         };
         Arc::new(Actor {
             decl,
-            runtime,
             cgroup,
             dialer,
             pool: Pool::default(),
@@ -358,6 +369,9 @@ impl Actor {
             vm: Mutex::new(None),
             secrets: Mutex::new(secrets),
             calls: tokio::sync::RwLock::new(()),
+            registered: AtomicBool::new(lock(&ctx.unlisted).contains(&runtime.root)),
+            oom_kills: AtomicU64::new(0),
+            runtime,
         })
     }
 
@@ -643,21 +657,14 @@ async fn cleanup(ctx: &Ctx, a: &Actor, child: Option<Arc<dyn Process>>) -> bool 
     let name = a.name().to_owned();
     let id = container_id(&name);
     let log = ctx.paths.log(&name);
-    let events = crate::sys::cgroup_dir(&a.cgroup).join("memory.events");
-    let oom = std::fs::read_to_string(&events)
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("oom_kill ").map(|v| v.trim().parse::<u64>()))
-        })
-        .and_then(Result::ok)
-        .is_some_and(|n| n > 0);
+    let oom = oom_kills(&crate::sys::cgroup_dir(&a.cgroup)) > a.oom_kills.load(Ordering::Acquire);
     let vm = lock(&a.vm).take();
-    if vm.is_none()
-        && a.runtime.engine != crate::runtime::Engine::Firecracker
-        && let Err(e) = run_quick(&ctx.env, a.runtime.delete(&id, &log), COMMAND_TIMEOUT).await
-    {
-        tracing::warn!(foreign = %name, error = %e, "deleting the container failed");
+    if vm.is_none() && a.runtime.engine != crate::runtime::Engine::Firecracker {
+        let deleted = run_quick(&ctx.env, a.runtime.delete(&id, &log), COMMAND_TIMEOUT).await;
+        if deleted.as_ref().ok() != Some(&Some(0)) {
+            a.registered.store(true, Ordering::Release);
+            tracing::warn!(foreign = %name, error = %quick_failure(deleted), "deleting the container failed; the next start retries");
+        }
     }
     if let Some(child) = child
         && ctx
@@ -687,6 +694,49 @@ async fn cleanup(ctx: &Ctx, a: &Actor, child: Option<Arc<dyn Process>>) -> bool 
         })
         .await;
     oom
+}
+
+/// `oom_kill` in the `memory.events` of the cgroup at `dir`; 0 without one.
+fn oom_kills(dir: &Path) -> u64 {
+    std::fs::read_to_string(dir.join("memory.events"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// How a short runtime command that did not exit 0 ended, for a message.
+fn quick_failure(r: std::io::Result<Option<i32>>) -> String {
+    r.map_or_else(|e| e.to_string(), |code| describe_exit(Ok(code)))
+}
+
+/// Deletes the actor's container id again when it may still be registered:
+/// `run` must not meet the old container. While the delete fails, the
+/// start fails with it.
+async fn delete_registered(ctx: &Ctx, a: &Actor) -> Result<(), String> {
+    if !a.registered.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let (paths, name) = (ctx.paths.clone(), a.name().to_owned());
+    // The delete's output goes to the actor's log, as at the exit.
+    ctx.env
+        .blocking("foreign-dirs", move || create_dirs(&paths, &name))
+        .await
+        .ok_or("the directory task was dropped")??;
+    let id = container_id(a.name());
+    let log = ctx.paths.log(a.name());
+    match run_quick(&ctx.env, a.runtime.delete(&id, &log), COMMAND_TIMEOUT).await {
+        Ok(Some(0)) => {
+            a.registered.store(false, Ordering::Release);
+            Ok(())
+        }
+        other => Err(format!(
+            "the previous container {id} is still registered: deleting it failed ({})",
+            quick_failure(other)
+        )),
+    }
 }
 
 /// The environment variable and the secret of one `--secret` entry.
@@ -764,6 +814,8 @@ async fn start(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, Strin
         ));
     }
     let name = a.name().to_owned();
+    // Before anything is written for this start.
+    delete_registered(ctx, a).await?;
     // Secrets at their current version (§9), through the node's resolver.
     let source = lock(&a.secrets).clone();
     let (env_vars, injected) = injected_secrets(&a.decl.secrets, source.as_deref()).await?;
@@ -817,6 +869,9 @@ async fn start(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, Strin
     };
     match ready(ctx, a, &child).await {
         Ok(()) => {
+            // The cgroup exists now; an exit counts only its own OOM kills.
+            let kills = oom_kills(&crate::sys::cgroup_dir(&a.cgroup));
+            a.oom_kills.store(kills, Ordering::Release);
             // The runtime read config.json when it created the container;
             // the copy with the secret values goes now, not at the stop
             // (runsc keeps its own in its state file under run_dir, §9).
@@ -1190,6 +1245,97 @@ mod tests {
         write("cpu.stat", "usage_usec 7\n");
         write("pids.current", "max\n");
         assert_eq!(cgroup_usage(tmp.path()), None, "not a number");
+    }
+
+    /// A delete that does not exit 0 leaves the id registered with the
+    /// runtime, and the next `run` of the same id would meet it (#1339): the
+    /// next start deletes it again first and fails, without `run`, while
+    /// that fails. An actor under a root whose leftovers could not be listed
+    /// deletes its id before its first start the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registered_id_is_deleted_again_before_the_next_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (calls, status) = (tmp.path().join("calls"), tmp.path().join("status"));
+        let program = tmp.path().join("runsc");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nshift 2\necho \"$*\" >> {}\n[ \"$1\" = delete ] && exit \"$(cat {})\"\nexit 0\n",
+                calls.display(),
+                status.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&status, "1").unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = crate::manager::Foreign::new(env, crate::test_support::config(tmp.path()));
+        let runtime = Runtime {
+            engine: crate::runtime::Engine::Runsc {
+                platform: "systrap".into(),
+            },
+            program,
+            root: tmp.path().join("root"),
+        };
+        let decl = pb::ForeignActor {
+            name: "echo".into(),
+            ..pb::ForeignActor::default()
+        };
+        let delete = format!("delete --force {}", container_id("echo"));
+        let calls = || std::fs::read_to_string(&calls).unwrap_or_default();
+        let deletes = |n: usize| format!("{delete}\n").repeat(n);
+        let a = Actor::new(&f.ctx, decl.clone(), runtime.clone(), None);
+        let error = async |a: &Arc<Actor>| start(&f.ctx, a).await.err().unwrap();
+
+        // The exit of a run, whose start made the actor's directories.
+        create_dirs(&f.ctx.paths, "echo").unwrap();
+        assert!(!cleanup(&f.ctx, &a, None).await);
+        assert_eq!(calls(), deletes(1));
+        for _ in 0..2 {
+            let e = error(&a).await;
+            assert!(
+                e.contains("is still registered") && e.contains("exit status 1"),
+                "{e}"
+            );
+        }
+        assert_eq!(calls(), deletes(3), "no run while the delete fails");
+        // Once the delete succeeds, the start goes on (to the missing image
+        // here), and the next start deletes nothing.
+        std::fs::write(&status, "0").unwrap();
+        let e = error(&a).await;
+        assert!(!e.contains("still registered"), "{e}");
+        error(&a).await;
+        assert_eq!(calls(), deletes(4));
+
+        lock(&f.ctx.unlisted).push(runtime.root.clone());
+        let b = Actor::new(&f.ctx, decl, runtime, None);
+        std::fs::write(&status, "1").unwrap();
+        assert!(error(&b).await.contains("is still registered"));
+        assert_eq!(calls(), deletes(5));
+    }
+
+    /// `memory.events` counts for the cgroup's life, which a failed delete
+    /// makes longer than a run: an exit is an OOM only when `oom_kill` rose
+    /// after the sandbox was running (#1339).
+    #[test]
+    fn an_oom_is_a_count_that_rose_during_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let events = |kills: u64| {
+            std::fs::write(
+                tmp.path().join("memory.events"),
+                format!("low 0\nhigh 0\nmax 4\noom 1\noom_kill {kills}\noom_group_kill 0\n"),
+            )
+            .unwrap();
+        };
+        assert_eq!(oom_kills(tmp.path()), 0, "no memory.events is no OOM");
+        events(1);
+        let running = oom_kills(tmp.path());
+        assert!(oom_kills(tmp.path()) <= running, "an earlier run's count");
+        events(0);
+        let running = oom_kills(tmp.path());
+        events(1);
+        assert!(oom_kills(tmp.path()) > running);
     }
 
     #[test]

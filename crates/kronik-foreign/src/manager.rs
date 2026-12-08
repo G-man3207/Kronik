@@ -253,6 +253,10 @@ pub struct Foreign {
     layout: Result<(), String>,
 }
 
+/// How often a runtime's leftovers are listed before the listing counts as
+/// failed.
+const LIST_ATTEMPTS: usize = 3;
+
 /// `<run_dir>/foreign.lock`: one daemon per run directory, because start
 /// deletes every sandbox and namespace under it.
 pub const RUN_LOCK: &str = "foreign.lock";
@@ -374,6 +378,7 @@ impl Foreign {
             gc_pending: std::sync::atomic::AtomicBool::new(false),
             gc_wake: Arc::new(tokio::sync::Notify::new()),
             adding: Mutex::new(BTreeMap::new()),
+            unlisted: Mutex::new(Vec::new()),
         };
         let run_lock = if cleanup && !ctx.paths.run.exists() {
             Ok(None)
@@ -985,11 +990,21 @@ impl Foreign {
                 .paths
                 .run
                 .join(format!("list-{}.out", std::process::id()));
-            let _ = std::fs::remove_file(&out);
-            let listed = run_quick(env, rt.list(&out), Duration::from_secs(10)).await;
+            // A listing that failed is not "nothing to delete": it is tried
+            // again, and while it fails every id under the root may still be
+            // registered, so its actors delete theirs before they start.
+            let mut listed = Ok(None);
+            for _ in 0..LIST_ATTEMPTS {
+                let _ = std::fs::remove_file(&out);
+                listed = run_quick(env, rt.list(&out), Duration::from_secs(10)).await;
+                if matches!(listed, Ok(Some(0))) {
+                    break;
+                }
+            }
             if !matches!(listed, Ok(Some(0))) {
-                tracing::warn!(runtime = %rt.program.display(), result = ?listed, "listing leftover containers failed");
+                tracing::warn!(runtime = %rt.program.display(), result = ?listed, "listing leftover containers failed; each actor deletes its own before it starts");
                 cleaned.failed += 1;
+                lock(&self.ctx.unlisted).push(rt.root.clone());
                 continue;
             }
             let ids = std::fs::read_to_string(&out).unwrap_or_default();
@@ -1304,6 +1319,7 @@ impl ForeignHost for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::config;
 
     #[test]
     fn layout_dirs_are_checked_by_path_and_after_links() {
@@ -1419,23 +1435,6 @@ mod tests {
         assert_eq!(outside.metadata().unwrap().ino(), inode);
     }
 
-    fn config(data: &std::path::Path) -> ForeignConfig {
-        ForeignConfig {
-            data_dir: data.join("data"),
-            run_dir: data.join("run"),
-            runsc_path: "/nonexistent/runsc".into(),
-            platform: Platform::Auto,
-            insecure_registries: Vec::new(),
-            microvm_dir: "/nonexistent/microvm".into(),
-            disk_reserve: 0,
-            privilege: Privilege::Root,
-            layout_dirs: Vec::new(),
-            pull_timeout: Duration::from_secs(5),
-            start_timeout: Duration::from_secs(30),
-            checkpoints_kept: 3,
-        }
-    }
-
     #[tokio::test]
     async fn logs_redact_short_literals_and_propagate_limit_failure() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1479,6 +1478,56 @@ mod tests {
         let manager = Foreign::create(Env::real(tokio::runtime::Handle::current()), cfg, true);
         assert_eq!(manager.cleanup_leftovers().await.failed, 0);
         assert_eq!(std::fs::read(marker).unwrap(), b"retained layout marker");
+    }
+
+    /// A listing of leftovers that fails is not "nothing to delete" (#1339):
+    /// it is tried again, and a root that still cannot be listed is marked,
+    /// so each actor of it deletes its own id before it starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_listing_is_retried_and_its_root_marked() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (calls, failures) = (tmp.path().join("calls"), tmp.path().join("failures"));
+        let program = tmp.path().join("runsc");
+        // `list` fails while `failures` counts down, then shows one leftover.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nshift 2\necho \"$*\" >> {calls}\n[ \"$1\" = list ] || exit 0\n\
+                 n=$(cat {failures})\nif [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {failures}; exit 1; fi\n\
+                 echo kronik-foreign-0123456789abcdef\n",
+                calls = calls.display(),
+                failures = failures.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = config(tmp.path());
+        cfg.runsc_path = program;
+        let root = cfg.run_dir.join("runsc");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = Foreign::create(Env::real(tokio::runtime::Handle::current()), cfg, true);
+        let calls = || std::fs::read_to_string(&calls).unwrap_or_default();
+
+        std::fs::write(&failures, (LIST_ATTEMPTS - 1).to_string()).unwrap();
+        let cleaned = manager.cleanup_leftovers().await;
+        assert_eq!((cleaned.sandboxes, cleaned.failed), (1, 0), "{cleaned:?}");
+        let id = "kronik-foreign-0123456789abcdef";
+        assert_eq!(
+            calls(),
+            format!(
+                "{}kill {id} KILL\ndelete --force {id}\n",
+                "list -quiet\n".repeat(LIST_ATTEMPTS)
+            )
+        );
+        assert!(lock(&manager.ctx.unlisted).is_empty());
+
+        std::fs::remove_file(tmp.path().join("calls")).unwrap();
+        std::fs::write(&failures, LIST_ATTEMPTS.to_string()).unwrap();
+        let cleaned = manager.cleanup_leftovers().await;
+        assert_eq!((cleaned.sandboxes, cleaned.failed), (0, 1), "{cleaned:?}");
+        assert_eq!(calls(), "list -quiet\n".repeat(LIST_ATTEMPTS));
+        assert_eq!(*lock(&manager.ctx.unlisted), [root]);
     }
 
     /// A runtime's state file holds the spec with resolved secret values,
