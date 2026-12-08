@@ -1,0 +1,191 @@
+#!/usr/bin/env node
+'use strict';
+/*
+ * Admin UI answers that arrive out of order (issue 1364). The fixture holds
+ * chosen answers until the script releases them, so an older answer arrives
+ * after a newer one:
+ * - an actor filter's answer after the next filter's does not replace the
+ *   list the field names;
+ * - a dead-letter Next that was in flight when a resend reloaded the list
+ *   does not replace that reload, so "Resent as" stays as the server has it.
+ * Run: node scripts/test-ui-stale-response.cjs
+ * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+
+const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
+
+// Records each response body the app has read, once read: everything the
+// app does with it runs in the same task, before the next CDP evaluate.
+const DRIVER = `window.__settled = [];
+const json = Response.prototype.json;
+Response.prototype.json = function () {
+  const url = this.url;
+  return json.call(this).finally(() => window.__settled.push(url));
+};`;
+
+const LETTERS = 51;
+const pad = (n) => String(n).padStart(3, '0');
+const resent = new Map();
+
+// Held requests by "METHOD /path?query": the answer is read when the request
+// arrives, as the daemon would, and sent when the script releases it.
+const held = new Map();
+function hold(name, reply) {
+  const entry = { reply };
+  entry.arrived = new Promise((resolve) => { entry.arrive = resolve; });
+  held.set(name, entry);
+  return entry;
+}
+
+function letters(after) {
+  const start = after ? Number(after.slice(2)) + 1 : 0;
+  const rows = [];
+  for (let i = start; i < Math.min(LETTERS, start + 50); i += 1) {
+    const id = `dl${pad(i)}`;
+    rows.push({ id, actor: `counter/a${pad(i)}`, input: { type: 'message', summary: `n${i}` }, error_code: 'TURN_FAILED', message: 'failed', resent_as: resent.get(id) ?? null });
+  }
+  const more = start + rows.length < LETTERS;
+  return { dead_letters: rows, next: more ? rows[rows.length - 1].id : null };
+}
+
+function answer(req, url, body) {
+  const bearer = (req.headers.authorization || '').replace(/^Bearer /, '');
+  if (url.pathname === '/v1/auth/session') {
+    return { status: 200, body: { authenticated: true, oidc_enabled: false, scopes: ['read', 'operate'], principal: bearer || 'fixture-cookie', csrf_token: 'fixture-csrf', expires_at_ms: null } };
+  }
+  if (url.pathname === '/v1/actors') {
+    const kind = url.searchParams.get('kind') || 'counter';
+    return { status: 200, body: { actors: [{ kind, key: 'a1', schema_version: 1, turns: 1, last_turn_id: 'main:1', sql: false }], next: null } };
+  }
+  if (url.pathname === '/v1/dead-letters') {
+    return { status: 200, body: letters(url.searchParams.get('after')) };
+  }
+  const resend = url.pathname.match(/^\/v1\/dead-letters\/(dl\d+)\/resend$/);
+  if (resend && req.method === 'POST') {
+    if (JSON.parse(body).dry_run) return { status: 200, body: { dry_run: true } };
+    const turn = `main:${900 + resent.size}`;
+    resent.set(resend[1], turn);
+    return { status: 200, body: { dry_run: false, turn_id: turn } };
+  }
+  return { status: 404, body: { error: { code: 'NOT_FOUND', message: url.pathname } } };
+}
+
+// A list section's rows as cell texts, its controls, and the page's state.
+const READ = (section) => `(() => {
+  const node = document.getElementById(${JSON.stringify(section)});
+  return {
+    rows: node ? [...node.querySelectorAll('tbody tr')].map((tr) => [...tr.children].map((td) => td.textContent)) : null,
+    buttons: node ? [...node.querySelectorAll('button[id]')].map((b) => b.id) : null,
+    status: document.getElementById('status')?.textContent,
+    session: document.getElementById('session-status')?.textContent,
+    error: document.getElementById('error')?.textContent,
+  };
+})()`;
+
+async function main() {
+  if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
+  const server = http.createServer((req, res) => {
+    if (serveUi(req, res, DRIVER)) return;
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const send = (reply) => {
+        res.writeHead(reply.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(reply.raw ?? JSON.stringify(reply.body));
+      };
+      const entry = held.get(`${req.method} ${url.pathname}${url.search}`);
+      if (entry && !entry.release) {
+        const reply = entry.reply ?? answer(req, url, body);
+        entry.release = () => send(reply);
+        entry.arrive();
+        return;
+      }
+      send(answer(req, url, body));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'kronik-ui-'));
+  const child = spawn(chromeBin, chromeArgs(profile, `${origin}/ui/#history`), { stdio: 'ignore', detached: true });
+  const page = await connect(profile);
+  const evaluate = async (expression) => {
+    const reply = await page.send('Runtime.evaluate', { expression, returnByValue: true });
+    if (reply.exceptionDetails) throw new Error(`${expression.slice(0, 60)}: ${JSON.stringify(reply.exceptionDetails)}`);
+    return reply.result.value;
+  };
+  async function until(what, check, detail) {
+    let last = null;
+    for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
+      last = await evaluate(what);
+      if (last && check(last)) return last;
+    }
+    throw new Error(`timeout: ${detail}: ${JSON.stringify(last)}`);
+  }
+  const shown = (section, ready, detail) => until(READ(section), ready, detail);
+  const settled = (fragment) => evaluate(`window.__settled.filter((url) => url.includes(${JSON.stringify(fragment)})).length`);
+  // Sends a held answer and waits until the app has read it.
+  async function release(entry, fragment) {
+    const before = await settled(fragment);
+    entry.release();
+    await until(`window.__settled.filter((url) => url.includes(${JSON.stringify(fragment)})).length`, (n) => n > before, `read ${fragment}`);
+  }
+  const filter = (kind) => evaluate(`document.getElementById('actor-kind').value = ${JSON.stringify(kind)}; document.getElementById('actor-filter').requestSubmit()`);
+  async function openLetter(id) {
+    await evaluate(`[...document.querySelectorAll('[data-testid="deadletter-open"]')].find((b) => b.textContent === ${JSON.stringify(id)}).click()`);
+    await until(`document.getElementById('resend-form') !== null && document.querySelector('#deadletter-detail h2').textContent`, (h) => h === `Dead letter ${id}`, `open ${id}`);
+  }
+  const resendNow = () => evaluate(`(() => {
+    document.getElementById('resend-reason').value = 'retry';
+    document.getElementById('resend-dry-run').checked = false;
+    document.getElementById('resend-form').requestSubmit();
+  })()`);
+  const loaded = (x) => x.status === 'Dead letters loaded.' && x.rows && x.rows.length > 0;
+  try {
+    // An older actor filter's answer arrives after the newer one's.
+    let v = await shown('actors', (x) => x.status === 'History loaded.' && x.rows && x.rows.length > 0, 'history');
+    const slow = hold('GET /v1/actors?limit=50&kind=slow');
+    await filter('slow');
+    await slow.arrived;
+    await filter('fast');
+    v = await shown('actors', (x) => x.rows[0]?.[0] === 'fast/a1', 'fast filter');
+    await release(slow, 'kind=slow');
+    v = await evaluate(READ('actors'));
+    assert.deepEqual(v.rows.map((row) => row[0]), ['fast/a1'], 'the older filter replaced the newer one');
+    assert.equal(await evaluate(`document.getElementById('actor-kind').value`), 'fast');
+
+    // A Next in flight while a resend reloads the first page.
+    await evaluate(`location.hash = '#deadletters'`);
+    v = await shown('deadletter-list', loaded, 'dead letters');
+    assert.deepEqual(v.buttons, ['deadletters-next']);
+    await openLetter('dl000');
+    const next = hold('GET /v1/dead-letters?limit=50&after=dl049');
+    await evaluate(`document.getElementById('deadletters-next').click()`);
+    await next.arrived;
+    await resendNow();
+    v = await shown('deadletter-list', (x) => x.rows?.[0]?.[4] === 'main:900', 'the reload after the resend');
+    await release(next, 'after=dl049');
+    v = await evaluate(READ('deadletter-list'));
+    assert.equal(v.rows[0][0], 'dl000', 'the older Next replaced the reload');
+    assert.equal(v.rows[0][4], letters().dead_letters[0].resent_as, 'Resent as differs from GET /v1/dead-letters');
+    assert.deepEqual(v.buttons, ['deadletters-next']);
+    assert.equal(v.error, '');
+  } finally {
+    page.close();
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    fs.rmSync(profile, { recursive: true, force: true });
+    server.close();
+  }
+  console.log('ok stale-response');
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

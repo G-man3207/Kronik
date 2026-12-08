@@ -406,6 +406,7 @@
     const selected = section(content, "Actor history", "actor-history");
     selected.append(element("p", "Select an actor to read its turns."));
     let selection = 0;
+    let loads = 0;
     async function loadActor(actor, before) {
       const current = ++selection;
       const shown = [...selected.childNodes];
@@ -432,11 +433,14 @@
       selected.focus();
       $("status").textContent = `Loaded ${data.turns.length} turns.`;
     }
+    // Only the latest load fills the list: a filter, Next and First can be in flight together (#1364).
     async function loadActors(after) {
+      const current = ++loads;
       const query = new URLSearchParams({ limit: "50" });
       if (kind.value) query.set("kind", kind.value);
       if (after) query.set("after", after);
       const data = await request(`/v1/actors?${query}`, { signal });
+      if (current !== loads) return;
       if (after && !data.actors.length) return noFurther(actors, "actors-next", "Actors in kind/key order");
       const restore = keepSectionFocus(actors);
       actors.replaceChildren(element("h2", "Actors"));
@@ -730,10 +734,15 @@
     const listing = section(content, "Dead letters", "deadletter-list");
     const selected = section(content, "Resend", "deadletter-detail");
     let selectedLetter = null;
+    let loads = 0;
+    // Only the latest load fills the list or selects from it: an older page
+    // would undo a resend's reload (#1364).
     async function load(after) {
+      const current = ++loads;
       const query = new URLSearchParams({ limit: "50" });
       if (after) query.set("after", after);
       const data = await request(`/v1/dead-letters?${query}`, { signal });
+      if (current !== loads) return;
       if (after && !data.dead_letters.length) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
       const restore = keepSectionFocus(listing);
       listing.replaceChildren(element("h2", "Dead letters"));

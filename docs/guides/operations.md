@@ -482,7 +482,10 @@ form is gone when it settles, the loaded page says the action completed,
 failed, or was not sent, and a failure moves focus to the error. A dry run
 is still cancelled with the view.
 
-Paging the actor list or the dead-letter list replaces that section. When
+Paging the actor list or the dead-letter list replaces that section. Only
+the latest filter, page or reload fills it: an answer to an earlier one that
+arrives later is ignored, so the list matches the kind field, and a page
+requested before a resend does not undo the reload that shows it. When
 keyboard focus was inside it, focus moves to the section, as older turns
 already do. Choosing a row still moves focus to that row's detail, and
 opening a view still moves focus to the view heading.
