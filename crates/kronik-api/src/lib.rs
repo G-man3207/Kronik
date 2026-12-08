@@ -2201,7 +2201,10 @@ impl Api {
             .as_deref()
             .map(|v| {
                 kronik_effects::Rate::parse(v).ok_or_else(|| {
-                    bad(format!("rate must look like 2/s, 10/m or 100/h, got {v:?}"))
+                    bad(format!(
+                        "rate must look like 2/s, 10/m or 100/h, with N from 1 to {}, got {v:?}",
+                        kronik_effects::Rate::MAX_COUNT
+                    ))
                 })
             })
             .transpose()?;

@@ -1228,7 +1228,8 @@ retries after a crash: `replay-safe` and `idempotency-keyed` requests are
 sent again with the same `Idempotency-Key`, `unsafe` ones are not, and the
 guest gets `outcome-unknown` (I17). Without it the method decides:
 `replay-safe` for GET, HEAD and OPTIONS, `unsafe` otherwise. `--rate`
-limits the requests per target host.
+limits the requests per target host; N is from 1 to 10000, and a larger N
+is refused with `BAD_REQUEST`.
 
 ```text
 $ kronik grant counter http:api.example.com --delivery idempotency-keyed --rate 5/s --reason "rates API" --dry-run
