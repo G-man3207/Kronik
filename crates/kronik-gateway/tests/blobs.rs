@@ -658,6 +658,11 @@ async fn an_upload_for_another_shard_gets_the_kinds_body_phase() {
     .await;
     assert_eq!((r.status, code(&r)), (413, "PAYLOAD_TOO_LARGE".into()));
     assert!(text(&r).contains("another member"), "{}", text(&r));
+    assert!(
+        text(&r).contains("Send at most 3145728 bytes"),
+        "{}",
+        text(&r)
+    );
     let r = send(&gw, far("info", &[]), chunks(data(7 * MIB / 2), 64 << 10)).await;
     assert_eq!((r.status, code(&r)), (413, "PAYLOAD_TOO_LARGE".into()));
     assert!(text(&r).contains("another member"), "{}", text(&r));

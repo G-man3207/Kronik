@@ -1244,6 +1244,9 @@ impl Gateway {
                      member leads carries at most {limit} bytes"
                 ),
             )
+            .with_hint(format!(
+                "Send at most {limit} bytes in one request to this actor"
+            ))
         };
         if let Some(len) = content_length(req)
             && len > max
