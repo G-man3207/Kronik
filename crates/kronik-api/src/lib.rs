@@ -1955,13 +1955,18 @@ impl Api {
                     .ok_or_else(|| bad("after must be kind/key"))
             })
             .transpose()?;
-        let rows = self
+        // One row past the page says whether another page exists: the
+        // cursor is exclusive, so a full last page would lead to an empty
+        // one (#1362).
+        let mut rows = self
             .node
             .store()
             .db()
-            .actors(q.get("kind"), after, limit)
+            .actors(q.get("kind"), after, limit + 1)
             .map_err(internal)?;
-        let next = (rows.len() == limit)
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = more
             .then(|| rows.last().map(|a| format!("{}/{}", a.kind, a.key)))
             .flatten();
         Ok(ActorsResponse {
@@ -1981,16 +1986,23 @@ impl Api {
     /// node's, and `next` stays the one cursor for all of them.
     async fn cluster_actors(&self, shards: &Arc<dyn ApiShards>, q: &Query) -> Result<ApiResponse> {
         let limit = q.limit()?;
-        let mut actors = self.actors_page(q)?.actors;
+        let ActorsResponse { mut actors, next } = self.actors_page(q)?;
+        let mut more = next.is_some();
         for answer in self.ask_shards(shards, "/v1/actors", q, false).await? {
             match Self::shard_page::<ActorsResponse>(answer) {
-                Ok(page) => actors.extend(page.actors),
+                Ok(page) => {
+                    more |= page.next.is_some();
+                    actors.extend(page.actors);
+                }
                 Err(failed) => return Ok(failed),
             }
         }
         actors.sort_by(|a, b| (&a.kind, &a.key).cmp(&(&b.kind, &b.key)));
+        // Another actor follows when the merge leaves one out or a shard
+        // has more than its page (#1362).
+        more |= actors.len() > limit;
         actors.truncate(limit);
-        let next = (actors.len() == limit)
+        let next = more
             .then(|| actors.last().map(|a| format!("{}/{}", a.kind, a.key)))
             .flatten();
         ok(&ActorsResponse { actors, next })
@@ -2015,13 +2027,12 @@ impl Api {
         };
         let secrets = self.node.secret_values()?;
         let mut dead_letters = Vec::new();
+        let mut more = false;
         // shortcut: one shard after another, each asked for what the page
-        // still lacks; ask them at once if a long listing gets slow.
+        // still lacks and one more, which says whether `next` follows
+        // (#1362); ask them at once if a long listing gets slow.
         for shard in first..shards.count() {
-            let want = limit - dead_letters.len();
-            if want == 0 {
-                break;
-            }
+            let want = limit + 1 - dead_letters.len();
             let mut page = Query(vec![("limit".into(), want.to_string())]);
             page.0
                 .extend(after.take().map(|id| ("after".to_owned(), id)));
@@ -2040,9 +2051,20 @@ impl Api {
                     Err(failed) => return Ok(failed),
                 }
             };
+            // A shard's `next` says it has more than it sent: the page ends
+            // on it.
+            more = page.next.is_some();
             dead_letters.extend(page.dead_letters);
+            if more || dead_letters.len() > limit {
+                break;
+            }
         }
-        self.ok_scrubbed(DeadLettersResponse { dead_letters })
+        more |= dead_letters.len() > limit;
+        dead_letters.truncate(limit);
+        let next = more
+            .then(|| dead_letters.last().map(|d| d.id.clone()))
+            .flatten();
+        self.ok_scrubbed(DeadLettersResponse { dead_letters, next })
     }
 
     /// A shard's page of a list, or its answer as it is when that is an
@@ -2225,7 +2247,16 @@ impl Api {
                 self.fill_fates(&mut s, t, c.lsn, &mut fates).await;
                 turns.push(s);
                 if turns.len() == limit {
-                    break 'pages Some(c.lsn);
+                    // `next` only when an older turn exists: the cursor is
+                    // exclusive, so a full last page would lead to an empty
+                    // one (#1362).
+                    let older = self
+                        .node
+                        .store()
+                        .db()
+                        .history(&actor.kind, &actor.key, Some(c.lsn), 1)
+                        .map_err(internal)?;
+                    break 'pages (!older.is_empty()).then_some(c.lsn);
                 }
             }
             if refs.len() < page {
@@ -2940,12 +2971,16 @@ impl Api {
             Some(a) => self.turn_id(a)?,
             None => 0,
         };
-        let rows = self
+        // One past the page, as for actors (#1362).
+        let limit = q.limit()?;
+        let mut rows = self
             .node
             .store()
             .db()
-            .dead_letters(after, q.limit()?)
+            .dead_letters(after, limit + 1)
             .map_err(internal)?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
         let branch = self.node.branch();
         let id = |lsn| TurnId::on(branch, self.node.shard(), lsn).to_string();
         Ok(DeadLettersResponse {
@@ -2969,6 +3004,7 @@ impl Api {
                     resent_as: d.resent_as.map(id),
                 })
                 .collect(),
+            next: more.then(|| rows.last().map(|d| id(d.lsn))).flatten(),
         })
     }
 

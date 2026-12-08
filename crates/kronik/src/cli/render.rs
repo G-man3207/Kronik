@@ -703,8 +703,8 @@ fn changes(t: &TurnSummary) -> String {
     }
 }
 
-/// `full` is `Some(limit)` when the page is full, so more may follow.
-pub fn dead_letters(r: &DeadLettersResponse, full: Option<Option<u32>>) -> String {
+/// `more` is `Some(limit)` when the page has a `next`, so more follow.
+pub fn dead_letters(r: &DeadLettersResponse, more: Option<Option<u32>>) -> String {
     if r.dead_letters.is_empty() {
         return "No dead letters.\n".to_owned();
     }
@@ -730,7 +730,7 @@ pub fn dead_letters(r: &DeadLettersResponse, full: Option<Option<u32>>) -> Strin
         ));
         cmds.push(format!("kronik explain {}", d.error_code));
     }
-    if let (Some(limit), Some(last)) = (full, r.dead_letters.last()) {
+    if let (Some(limit), Some(last)) = (more, r.dead_letters.last()) {
         let mut more = format!("kronik dead-letters list --after {}", last.id);
         if let Some(l) = limit {
             let _ = write!(more, " --limit {l}");
@@ -2483,6 +2483,7 @@ mod tests {
                     dead("TURN_FAILED", "deliberate failure"),
                     dead("HOST_REDACTION_FAILURE", ""),
                 ],
+                next: None,
             },
             None,
         );

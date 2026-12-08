@@ -487,6 +487,13 @@ keyboard focus was inside it, focus moves to the section, as older turns
 already do. Choosing a row still moves focus to that row's detail, and
 opening a view still moves focus to the view heading.
 
+The actor list, an actor's turns and the dead-letter list offer a next or
+older page only when another entry follows the one on screen: the API's
+`next` is null on the last page, also when the list's length is a multiple
+of the page. A further page that comes back empty all the same, because the
+list changed in between, leaves the entries on screen and says that no
+further entries follow, not that the list is empty.
+
 A proposal's diff groups its responses, effects and state changes by what
 changed, not by the values. A response's change is its route, its status,
 the headers that were added, removed or changed and the body operations

@@ -1165,7 +1165,8 @@ Lists dead letters, oldest first: inputs whose turn failed. A dead letter's
 id is the turn id of the failed turn; `RESENT AS` is the turn that resent it.
 A cluster of several shards lists shard 0's dead letters, then shard 1's
 (ids `main:1:<lsn>`), and so on; `--after` goes on after the shard and LSN of
-the id it names (M16, ADR 0176).
+the id it names (M16, ADR 0176). When another dead letter follows the page,
+`Next` ends with the `kronik dead-letters list --after <ID>` that lists it.
 
 ```text
 $ kronik dead-letters list

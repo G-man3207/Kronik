@@ -70,7 +70,8 @@ personal data unless your token has `pii:read`.
   turn. You get the root input that started it, the turns from the root down
   to it, and every turn it caused. Use it to see why something happened.
 - `list_dead_letters` lists inputs that failed and effects with an uncertain
-  outcome, with their error codes.
+  outcome, with their error codes. Pass a result's `next` as `after` for
+  more; it is null on the last page.
 - `list_connections` lists an app's WebSocket and SSE connections: owner,
   route, state, close and frame counts. `query_history` with `connection`
   gives one connection's turns, with what each sent and whether the frames

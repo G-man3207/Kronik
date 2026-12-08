@@ -171,6 +171,81 @@ async fn endpoints() {
     assert_eq!(v["error"]["docs"], "kronik explain ACTOR_NOT_FOUND");
 }
 
+/// A list whose length is a multiple of the page has no `next` on its last
+/// page, so no empty page follows it (#1362): actors, dead letters and
+/// history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_is_set_only_when_another_row_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(Api::new(start_node(dir.path()).await));
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("counter"), "reason": "deploy"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    for key in ["a", "b"] {
+        for name in ["increment", "fail"] {
+            let path = format!("/v1/actors/counter/{key}/messages");
+            let (s, v) = call(&api, "POST", &path, json!({"name": name, "reason": "t"})).await;
+            assert_eq!(s, 200, "{v}");
+        }
+    }
+    let get = |path: String| {
+        let api = api.clone();
+        async move { call(&api, "GET", &path, Value::Null).await.1 }
+    };
+    let ids = |v: &Value, list: &str, field: &str| -> Vec<String> {
+        v[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[field].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Two actors: a page of two is the last, a page of one is not.
+    let v = get("/v1/actors?limit=2".into()).await;
+    assert_eq!(ids(&v, "actors", "key"), ["a", "b"]);
+    assert_eq!(v["next"], Value::Null, "{v}");
+    let v = get("/v1/actors?limit=1".into()).await;
+    assert_eq!(v["next"], "counter/a", "{v}");
+    let v = get("/v1/actors?limit=1&after=counter/a".into()).await;
+    assert_eq!(ids(&v, "actors", "key"), ["b"]);
+    assert_eq!(v["next"], Value::Null, "{v}");
+
+    // Two dead letters, the same.
+    let v = get("/v1/dead-letters".into()).await;
+    let letters = ids(&v, "dead_letters", "id");
+    assert_eq!((letters.len(), &v["next"]), (2, &Value::Null), "{v}");
+    let v = get("/v1/dead-letters?limit=2".into()).await;
+    assert_eq!(v["next"], Value::Null, "{v}");
+    let v = get("/v1/dead-letters?limit=1".into()).await;
+    assert_eq!(ids(&v, "dead_letters", "id"), letters[..1]);
+    assert_eq!(v["next"], letters[0].as_str(), "{v}");
+    let v = get(format!("/v1/dead-letters?limit=1&after={}", letters[0])).await;
+    assert_eq!(ids(&v, "dead_letters", "id"), letters[1..]);
+    assert_eq!(v["next"], Value::Null, "{v}");
+
+    // counter/a's turns: a page of all of them is the last.
+    let v = get("/v1/actors/counter/a/history".into()).await;
+    let turns = ids(&v, "turns", "turn_id");
+    let n = turns.len();
+    assert!(n >= 2, "{v}");
+    assert_eq!(v["next"], Value::Null, "{v}");
+    let v = get(format!("/v1/actors/counter/a/history?limit={n}")).await;
+    assert_eq!(ids(&v, "turns", "turn_id"), turns);
+    assert_eq!(v["next"], Value::Null, "{v}");
+    let v = get(format!("/v1/actors/counter/a/history?limit={}", n - 1)).await;
+    assert_eq!(ids(&v, "turns", "turn_id"), turns[..n - 1]);
+    let before = v["next"].as_u64().expect("an older turn follows");
+    let v = get(format!("/v1/actors/counter/a/history?before={before}")).await;
+    assert_eq!(ids(&v, "turns", "turn_id"), turns[n - 1..]);
+    assert_eq!(v["next"], Value::Null, "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m2_endpoints() {
     let dir = tempfile::tempdir().unwrap();

@@ -404,7 +404,10 @@ impl ScrubbedOutput for HistoryResponse {
 
 impl ScrubbedOutput for DeadLettersResponse {
     fn scrub_fields(&mut self, secrets: &mut Context<'_>) -> Result<()> {
-        let DeadLettersResponse { dead_letters } = self;
+        let DeadLettersResponse {
+            dead_letters,
+            next: _,
+        } = self;
         for DeadLetter {
             id: _,
             actor: _,
@@ -1151,6 +1154,7 @@ mod tests {
                 message: "failed".into(),
                 resent_as: Some("main:77".into()),
             }],
+            next: None,
         };
         dead.scrub_free(&secrets).unwrap();
         let value = &dead.dead_letters[0];
