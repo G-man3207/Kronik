@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A fork send or foreign add that cannot scrub its answer changes nothing
+  (#1360).** `POST /v1/forks/{name}/actors/{kind}/{key}/messages` (`kronik
+  send --fork`) and `POST /v1/foreign` (`kronik foreign add`) ran the turn or
+  declared the actor and then answered 503 `SECRET_UNAVAILABLE` while the
+  secret inventory was not certified, as after a restart or while a rebuild
+  fails. A retry sent a second message into the fork, or got
+  `FOREIGN_EXISTS`. Both now load the inventory before the change, waiting as
+  a mutation's reason does, and are refused with 503 before it when it does
+  not load: no fork turn, no `fork.send` audit, no foreign actor and no image
+  fetch. A retry is the first attempt. The inventory taken before the change
+  scrubs the answer if the inventory is lost after it.
 - **An operator send or resend answers with its reply scrubbed as the turn
   view shows it (#1358).** `POST /v1/actors/{kind}/{key}/messages` and `POST
   /v1/dead-letters/{id}/resend` (`kronik send`, `kronik dead-letters

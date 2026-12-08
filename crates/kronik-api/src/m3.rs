@@ -618,6 +618,7 @@ impl Api {
             ("actor", format!("{}/{}", actor.kind, actor.key)),
             ("message", msg.name.clone()),
         ];
+        let before = self.inventory_before_change().await?;
         let t = self
             .proposals()?
             .fork_send(name, actor, msg, req.authority.clone())
@@ -635,13 +636,16 @@ impl Api {
             outcome: o.clone(),
             scrubbed_with: None,
         }))?;
-        self.ok_scrubbed(ForkTurnResponse {
-            fork: name.to_owned(),
-            turn_id: t.id,
-            outcome: crate::outcome(&o),
-            reply: tr.reply,
-            effects: crate::effect_summaries(&t.record),
-        })
+        self.ok_scrubbed_after(
+            ForkTurnResponse {
+                fork: name.to_owned(),
+                turn_id: t.id,
+                outcome: crate::outcome(&o),
+                reply: tr.reply,
+                effects: crate::effect_summaries(&t.record),
+            },
+            before,
+        )
     }
 
     /// A fork turn (`<fork>:<lsn>` or `<fork>:r<root>.<n>`) as turn JSON,

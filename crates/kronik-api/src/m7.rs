@@ -252,6 +252,9 @@ impl Api {
                 format!("foreign actor {} is already declared", r.name),
             ));
         }
+        // Without the inventory to scrub the answer, refuse before the image
+        // is fetched and before anything is declared.
+        let before = self.inventory_before_change().await?;
         let plan = foreign
             .prepare_add(
                 kronik_foreign::AddRequest {
@@ -289,11 +292,14 @@ impl Api {
         if r.dry_run {
             view.status = None;
         }
-        self.ok_scrubbed(ForeignAddResponse {
-            dry_run: r.dry_run,
-            foreign: view,
-            warnings,
-        })
+        self.ok_scrubbed_after(
+            ForeignAddResponse {
+                dry_run: r.dry_run,
+                foreign: view,
+                warnings,
+            },
+            before,
+        )
     }
 
     fn foreign_list(&self) -> Result<ApiResponse> {

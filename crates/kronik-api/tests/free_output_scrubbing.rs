@@ -360,3 +360,184 @@ async fn a_send_or_resend_answer_is_scrubbed_like_the_turn_view() {
         assert!(!v.to_string().contains(SECRET), "{v}");
     }
 }
+
+type SecretRows = Vec<(String, i64, Vec<u8>, Vec<u8>)>;
+
+/// Destroys the stored bytes and identity of every secret and refreshes:
+/// the inventory is not certified until [`repair_inventory`] puts the rows
+/// back (the recipe of api.rs).
+async fn break_inventory(dir: &std::path::Path, node: &kronik_sched::Node) -> SecretRows {
+    let db = rusqlite::Connection::open(dir.join("keys/secrets.db")).unwrap();
+    let rows = db
+        .prepare("SELECT name, version, ciphertext, version_hash FROM secrets")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<SecretRows>>()
+        .unwrap();
+    assert!(!rows.is_empty(), "no secret to damage");
+    db.execute(
+        "UPDATE secrets SET ciphertext = x'00', version_hash = x'00'",
+        [],
+    )
+    .unwrap();
+    node.refresh_secret_inventory(node.local_operator_authority().unwrap())
+        .await
+        .unwrap_err();
+    rows
+}
+
+async fn repair_inventory(dir: &std::path::Path, node: &kronik_sched::Node, rows: SecretRows) {
+    let db = rusqlite::Connection::open(dir.join("keys/secrets.db")).unwrap();
+    for (name, version, ciphertext, version_hash) in rows {
+        db.execute(
+            "UPDATE secrets SET ciphertext = ?3, version_hash = ?4 WHERE name = ?1 AND version = ?2",
+            rusqlite::params![name, version, ciphertext, version_hash],
+        )
+        .unwrap();
+    }
+    node.refresh_secret_inventory(node.local_operator_authority().unwrap())
+        .await
+        .unwrap();
+}
+
+/// How many `action` audit events the node's log has.
+async fn audit_events(node: &kronik_sched::Node, action: &str) -> usize {
+    let mut n = 0;
+    node.reader()
+        .read(1, node.applied_lsn(), |c| {
+            if matches!(&c.record, kronik_proto::Record::AuditEvent(e) if e.action == action) {
+                n += 1;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    n
+}
+
+/// A fork send whose answer cannot be scrubbed is refused before the turn:
+/// the 503 leaves no fork turn and no `fork.send` audit, and the retry is
+/// the first attempt (#1360). With the inventory, the reply is scrubbed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_send_without_the_inventory_runs_no_turn() {
+    const SECRET: &str = "sesame-1360-value";
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(dir.path()).await;
+    let proposals =
+        kronik_fork::proposal::Proposals::open(node.clone(), dir.path().to_path_buf()).unwrap();
+    let api = Api::new(node.clone()).with_proposals(std::sync::Arc::new(proposals));
+    call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("notes"), "reason": "install fixture"}),
+    )
+    .await;
+    // Stored before it is a secret, so the state keeps it as it is.
+    let (s, v) = send(&api, "add", SECRET).await;
+    assert_eq!(s, 200, "{v}");
+    call(
+        &api,
+        "PUT",
+        "/v1/secrets/word",
+        json!({"text": SECRET, "reason": "register scrub value"}),
+    )
+    .await;
+    call(
+        &api,
+        "POST",
+        "/v1/forks",
+        json!({"at": node.applied_lsn(), "name": "try", "reason": "r"}),
+    )
+    .await;
+    let fork_send = |name: &'static str, text: &'static str| {
+        let body = json!({"name": name, "text": text, "reason": "test"});
+        common::call(&api, "POST", "/v1/forks/try/actors/notes/n/messages", body)
+    };
+    let lsn = |v: &Value| -> u64 {
+        let id = v["turn_id"].as_str().unwrap();
+        id.strip_prefix("try:").unwrap().parse().unwrap()
+    };
+
+    // The fork's reply echoes the stored value, scrubbed.
+    let (s, v) = fork_send("list", "").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["reply"]["text"], "[secret:word] [-]\n", "{v}");
+    assert!(!v.to_string().contains(SECRET), "{v}");
+    let first = lsn(&v);
+    let audits = audit_events(&node, "fork.send").await;
+
+    let rows = break_inventory(dir.path(), &node).await;
+    let (s, v) = fork_send("add", "refused").await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (503, Some("SECRET_UNAVAILABLE")),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("has run"), "{v}");
+    assert_eq!(audit_events(&node, "fork.send").await, audits);
+
+    // Once the inventory loads, the retry is the fork's next turn, and the
+    // refused note was never added.
+    repair_inventory(dir.path(), &node, rows).await;
+    let (s, v) = fork_send("list", "").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["reply"]["text"], "[secret:word] [-]\n", "{v}");
+    assert_eq!(lsn(&v), first + 1, "{v}");
+    assert_eq!(audit_events(&node, "fork.send").await, audits + 1);
+}
+
+/// A foreign add whose answer cannot be scrubbed is refused before anything
+/// else, the image included: no actor is declared, and the retry is the
+/// first attempt rather than `FOREIGN_EXISTS` (#1360). The manager has no
+/// runtime, so a retry that gets as far as the runtime fails there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_add_without_the_inventory_declares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(dir.path()).await;
+    let foreign = kronik_foreign::Foreign::new(
+        node.env().clone(),
+        kronik_foreign::ForeignConfig {
+            data_dir: dir.path().to_path_buf(),
+            run_dir: dir.path().join("run"),
+            runsc_path: "/nonexistent/runsc".into(),
+            platform: kronik_foreign::Platform::Auto,
+            insecure_registries: Vec::new(),
+            microvm_dir: "/nonexistent/microvm".into(),
+            disk_reserve: 0,
+            privilege: kronik_foreign::Privilege::Root,
+            layout_dirs: Vec::new(),
+            pull_timeout: std::time::Duration::from_secs(5),
+            start_timeout: std::time::Duration::from_secs(5),
+            checkpoints_kept: 1,
+        },
+    );
+    let api = Api::new(node.clone()).with_foreign(foreign);
+    call(
+        &api,
+        "PUT",
+        "/v1/secrets/word",
+        json!({"text": "sesame-1360-value", "reason": "a value to scrub with"}),
+    )
+    .await;
+    let add = || {
+        let body = json!({"name": "echo", "image": "oci-layout:/nonexistent", "port": 8080,
+                          "reason": "test"});
+        common::call(&api, "POST", "/v1/foreign", body)
+    };
+
+    let rows = break_inventory(dir.path(), &node).await;
+    let (s, v) = add().await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (503, Some("SECRET_UNAVAILABLE")),
+        "{v}"
+    );
+    assert!(node.config_now().foreign("echo").is_none());
+
+    repair_inventory(dir.path(), &node, rows).await;
+    let (_, v) = add().await;
+    assert_eq!(v["error"]["code"], "RUNSC_MISSING", "{v}");
+    assert!(node.config_now().foreign("echo").is_none());
+}

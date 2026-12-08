@@ -3560,8 +3560,10 @@ Then, from the first start on, every read that scrubs (`kronik history`,
 `SECRET_UNAVAILABLE`; sending messages and running turns still work, but
 `kronik send` and `kronik dead-letters resend` run the turn and then answer
 503 rather than show its reply (`kronik history` shows it; do not send it
-again); `kronik secret refresh` and `kronik secret unlink` commit and then
-answer 503 "already committed" (do not repeat them); `kronik secret backends` shows
+again); `kronik send --fork` and `kronik foreign add` are refused with 503
+and change nothing (repeat them once the reads come back); `kronik secret
+refresh` and `kronik secret unlink` commit and then answer 503 "already
+committed" (do not repeat them); `kronik secret backends` shows
 `false` in INVENTORY COMPLETE; and the daemon log repeats `secret rebuild
 failed code=SECRET_UNAVAILABLE` with `failed_version` naming the first such
 version, as `NAME@vN on BACKEND: reason`. If the provider serves the version
