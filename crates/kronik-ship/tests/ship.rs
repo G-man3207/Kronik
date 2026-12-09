@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{Proc, destination, restore_main, rt, s3_url, start, tempdir};
 use kronik_core::env::{BoxFuture, Env, Spawner};
-use kronik_ship::{KeystoreMode, RESTORE_MARKER, Remote, ShipState};
+use kronik_ship::{KeystoreMode, RESTORE_MARKER, Remote, ShipError, ShipState};
 use tokio::runtime::Runtime;
 
 /// Ships a node's data, destroys it, restores into an empty directory and
@@ -265,6 +265,7 @@ fn restore_refuses_a_bucket_whose_log_reaches_no_snapshot() {
 
     let dst = destination("ship-uncovered-dst-", &key);
     let err = restore_main(&remote, dst.path()).unwrap_err();
+    assert!(matches!(err, ShipError::LogShort(_)), "{err:?}");
     let text = err.to_string();
     assert!(text.contains("lsn 0"), "{text}");
     assert!(text.contains(&only.lsn.to_string()), "{text}");

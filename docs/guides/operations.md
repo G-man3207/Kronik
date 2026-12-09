@@ -2492,8 +2492,10 @@ node has nothing after `Log last LSN`. Do not restore the same bucket
 again. Nothing is added to it by restoring it, and a source that goes on
 shipping to it uploads its newer segments but none that the bucket has
 lost: the next restore may then print no `Skipped` line and still lack those
-records. If the gap matters, and the source or its data directory is still
-there, ship to a fresh path and restore from that one:
+records. When the log reaches no snapshot at all, restore refuses and writes
+nothing: put the lost segment objects back from a copy of the bucket, or ship
+to a fresh path as below. If the gap matters, and the source or its data
+directory is still there, ship to a fresh path and restore from that one:
 
 1. Stop the source's daemon.
 2. Move `ship.json` and every `ship-blobs.db*` out of its data directory.

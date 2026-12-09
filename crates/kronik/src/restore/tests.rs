@@ -293,6 +293,11 @@ fn a_failure_after_the_drop_leaves_the_directory_as_it_was() {
     );
     let error = ran.result.unwrap_err();
     assert!(error.message.contains("no snapshot"), "{error:?}");
+    // An empty listing is the one case another snapshot fixes (#1380).
+    assert_eq!(
+        error.hint.as_deref(),
+        Some("Take a snapshot and wait for it to ship, then restore again.")
+    );
     assert!(ran.steps.contains(&Step::Dropped) && ran.steps.contains(&Step::Reopened));
     assert!(!ran.steps.contains(&Step::Installed));
     assert_eq!(
@@ -300,6 +305,79 @@ fn a_failure_after_the_drop_leaves_the_directory_as_it_was() {
         before,
         "the failed restore left something"
     );
+}
+
+/// A log that reaches no snapshot has lost segment objects: the hint asks for
+/// them back, since another snapshot does not cover the gap (#1380).
+#[test]
+fn a_log_that_reaches_no_snapshot_asks_for_the_lost_segments() {
+    let f = fixture();
+    let name = unique_name();
+    std::fs::remove_dir_all(f.bucket.join("main/segments")).unwrap();
+    let before = listing(&f.data);
+    let url = format!("file://{}", f.bucket.display());
+    let keys = Default::default();
+    let ran = run(
+        &file_job(&f, &url, &keys),
+        &f.data,
+        owner_of(&f.data),
+        &|| Ok(()),
+        &name,
+    );
+    let error = ran.result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BadRequest, "{error:?}");
+    assert!(error.message.contains("covered by its log"), "{error:?}");
+    let hint = error.hint.unwrap();
+    assert!(hint.contains("segment objects"), "{hint}");
+    assert!(!hint.contains("Take a snapshot"), "{hint}");
+    assert_eq!(listing(&f.data), before, "the refusal wrote something");
+}
+
+/// A damaged bucket object fails the restore while it stages, before the
+/// directory that was there is replaced: the hint says so instead of telling
+/// the operator not to serve it (#1380).
+#[test]
+fn a_damaged_bucket_object_leaves_the_previous_directory_servable() {
+    let f = fixture();
+    let url = format!("file://{}", f.bucket.display());
+    let keys = Default::default();
+    let job = file_job(&f, &url, &keys);
+    let first = run(&job, &f.data, owner_of(&f.data), &|| Ok(()), &unique_name());
+    first.result.unwrap();
+    let state = f.data.join("branches/main/state.db");
+    let previous = std::fs::read(&state).unwrap();
+    // Every snapshot's files stop matching their manifest.
+    for entry in std::fs::read_dir(f.bucket.join("main/snapshots")).unwrap() {
+        let path = entry.unwrap().path().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for file in manifest["files"].as_array_mut().unwrap() {
+            file["blake3"] = "0".repeat(64).into();
+        }
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+    let forced = Job { force: true, ..job };
+    let ran = run(
+        &forced,
+        &f.data,
+        owner_of(&f.data),
+        &|| Ok(()),
+        &unique_name(),
+    );
+    let error = ran.result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageCorrupt, "{error:?}");
+    assert!(
+        error.message.contains("does not match the manifest"),
+        "{error:?}"
+    );
+    let hint = error.hint.unwrap();
+    assert!(!hint.contains("Do not serve"), "{hint}");
+    assert!(
+        hint.contains("Nothing in the data directory was replaced"),
+        "{hint}"
+    );
+    assert_eq!(std::fs::read(&state).unwrap(), previous);
+    assert!(!f.data.join(".restore").exists());
 }
 
 #[test]
@@ -364,7 +442,12 @@ fn a_refused_restore_has_the_code_of_its_variant() {
     assert!(held.hint.is_some_and(|h| h.contains("--force")));
     let none = ship_error(ShipError::NoSnapshot("no snapshot in the bucket".into()));
     assert_eq!(none.code, ErrorCode::BadRequest);
-    assert!(none.hint.is_some_and(|h| h.contains("snapshot")));
+    assert!(none.hint.is_some_and(|h| h.contains("Take a snapshot")));
+    let short = ship_error(ShipError::LogShort(
+        "the bucket's log ends at lsn 0, before its oldest snapshot at 7".into(),
+    ));
+    assert_eq!(short.code, ErrorCode::BadRequest);
+    assert!(short.hint.is_some_and(|h| h.contains("segment objects")));
     // Words in the message choose neither the code nor a hint: the code's
     // default hint only.
     let default = ApiError::new(ErrorCode::BadRequest, "").hint;

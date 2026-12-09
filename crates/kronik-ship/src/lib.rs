@@ -61,9 +61,13 @@ pub enum ShipError {
     /// not decode.
     #[error("restore: {0}")]
     Damaged(String),
-    /// The bucket holds no snapshot that its log covers.
+    /// The bucket lists no snapshot.
     #[error("restore: {0}")]
     NoSnapshot(String),
+    /// The bucket's log ends before its oldest snapshot: segment objects
+    /// are missing, and the bucket has to be repaired (ADR 0146).
+    #[error("restore: {0}")]
+    LogShort(String),
     /// The master key is missing or another key than the keystore
     /// backup's.
     #[error(transparent)]
@@ -109,7 +113,8 @@ impl ShipError {
             ShipError::Restore(_)
             | ShipError::NotEmpty(_)
             | ShipError::Damaged(_)
-            | ShipError::NoSnapshot(_) => "restore",
+            | ShipError::NoSnapshot(_)
+            | ShipError::LogShort(_) => "restore",
             ShipError::Key(_) => "master_key",
             ShipError::Keystore(_) => "keystore",
             ShipError::KeySource(_) => "key_source",
@@ -2058,7 +2063,7 @@ async fn stage_after_keys(
         .max_by_key(|m| m.lsn)
         .cloned()
     else {
-        return Err(ShipError::NoSnapshot(format!(
+        return Err(ShipError::LogShort(format!(
             "the bucket's log ends at lsn {through_lsn}, before its oldest snapshot at \
              {oldest}: no snapshot in the bucket is covered by its log"
         )));
