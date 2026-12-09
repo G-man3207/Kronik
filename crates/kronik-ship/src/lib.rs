@@ -322,7 +322,10 @@ impl Remote {
         }
         if let Some(path) = url.strip_prefix("file://") {
             std::fs::create_dir_all(path)?;
-            let fs = object_store::local::LocalFileSystem::new_with_prefix(path)?;
+            // A put returns once the file and its directory are on disk, as
+            // an S3 put returns once the object is durable: a round records
+            // what it uploaded, and does not send a closed segment again.
+            let fs = object_store::local::LocalFileSystem::new_with_prefix(path)?.with_fsync(true);
             return Ok(Remote {
                 store: Arc::new(fs),
                 prefix: String::new(),
