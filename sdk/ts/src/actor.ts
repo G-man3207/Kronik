@@ -88,7 +88,7 @@ const consoleLevels: Array<[string, Level]> = [
 ];
 for (const [method, level] of consoleLevels) {
   (console as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-    emit(level, args.map((a) => (typeof a === 'string' ? a : (toJson(a) ?? String(a)))).join(' '), []);
+    emit(level, args.map((a) => (typeof a === 'string' ? a : (toJson(a, 'null') ?? String(a)))).join(' '), []);
   };
 }
 

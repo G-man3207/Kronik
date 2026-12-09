@@ -115,19 +115,46 @@ export const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 /**
  * JSON text for `value`; a `bigint` becomes a number if it is a safe integer,
- * else a string. Plain `JSON.stringify` runs first: a replacer is a call into
- * JavaScript per value, which costs a large response much fuel, and only a
- * bigint needs it.
+ * else a string. NaN and the infinities are not JSON: they throw a
+ * {@link KronikError}, as in the other SDKs, unless `nonFinite` is `'null'`
+ * (log text), which writes them as `JSON.stringify` does. Plain
+ * `JSON.stringify` runs first: a replacer is a call into JavaScript per
+ * value, which costs a large response much fuel, and only a bigint, or a
+ * non-finite number that `JSON.stringify` wrote as `null`, needs it. Text
+ * without `null` has none; text with one is checked by {@link mayHoldNonFinite},
+ * which costs less than half the fuel of the replacer.
  */
-export function toJson(value: unknown): string {
+export function toJson(value: unknown, nonFinite: 'throw' | 'null' = 'throw'): string {
   try {
-    return JSON.stringify(value);
+    const text = JSON.stringify(value);
+    if (nonFinite === 'null' || text === undefined || !text.includes('null')) return text;
+    if (typeof value === 'object' && value !== null && !mayHoldNonFinite(value)) return text;
   } catch (e) {
     if (!(e instanceof TypeError)) throw e;
-    return JSON.stringify(value, (_key, v) =>
-      typeof v === 'bigint' ? (v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT ? Number(v) : v.toString()) : v,
-    );
   }
+  return JSON.stringify(value, (_key, v) => {
+    if (typeof v === 'bigint') return v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT ? Number(v) : v.toString();
+    if (nonFinite === 'throw' && typeof v === 'number' && !Number.isFinite(v)) {
+      throw new KronikError('json', 'the value cannot be written as JSON', `${v} is not a JSON number`, 'message');
+    }
+    return v;
+  });
+}
+
+/**
+ * Whether `value` may hold NaN or an infinity that `JSON.stringify` writes as
+ * `null`. Never false when it does; true for one in an inherited enumerable
+ * property, or for an object with a `toJSON` other than a `Date`'s, which the
+ * replacer then settles.
+ */
+function mayHoldNonFinite(value: object): boolean {
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return !(value instanceof Date);
+  for (const key in value) {
+    const v = (value as Record<string, unknown>)[key];
+    // `v - v` is 0 for a finite number, NaN for NaN and the infinities.
+    if (typeof v === 'number' ? v - v !== 0 : typeof v === 'object' && v !== null && mayHoldNonFinite(v)) return true;
+  }
+  return false;
 }
 
 /** `bytes` as UTF-8 text; throws a {@link KronikError} naming `what` if they are not. */

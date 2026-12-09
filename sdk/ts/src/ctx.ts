@@ -253,7 +253,7 @@ export class Log {
     emit(
       level,
       message,
-      Object.entries(fields).map(([k, v]) => [k, typeof v === 'string' ? v : toJson(v)]),
+      Object.entries(fields).map(([k, v]) => [k, typeof v === 'string' ? v : toJson(v, 'null')]),
     );
   }
 

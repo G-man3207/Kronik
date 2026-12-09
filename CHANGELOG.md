@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The TypeScript SDK refuses NaN and the infinities in JSON (#1404).**
+  `JSON.stringify` writes them as `null`, so `ctx.json(200, {amount: NaN})`
+  committed a body that said null, and a message body, a JSON frame or
+  `ctx.state.setJson` did the same, where the Go, Python and Rust SDKs fail
+  the turn. The SDK's JSON encoding now throws a `KronikError` of kind
+  `json` for NaN, `Infinity` and `-Infinity`, also nested in an object or
+  an array, as Go's does. Plain `JSON.stringify` still runs first, and the
+  check walks the value only when its text has a `null`: text without one
+  costs what it did, and the walk of a value with one costs about 2.4 times
+  the fuel `JSON.stringify` spends on it (22.5 million for 1,000 rows of 10
+  fields with a null in each). Finite numbers, strings and bigints encode
+  as before. Log text (`ctx.log` fields and `console`) still writes them as
+  `null`, so a log line does not fail the turn, as in Go.
 - **Metric labels leave the node scrubbed for secrets (#1398).** Spans and
   audit lines scrub secret values and token spellings out of names and
   labels (ADR 0082), but `GET /metrics` and the OTLP metrics push copied
