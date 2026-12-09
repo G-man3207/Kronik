@@ -1387,6 +1387,41 @@ async fn a_rewrite_marks_the_new_image_before_it_replaces_the_segment() {
     assert_eq!(marked.as_deref(), Some(image.as_slice()));
 }
 
+/// A prepared rewrite leaves its new image durable beside the segment, which
+/// keeps the old image until the new one is installed (#1414); a rewrite
+/// that changes nothing has no image to install.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_rewrite_replaces_the_segment_only_once_installed() {
+    let h = harness();
+    let (path, before) = closed_segment(&h).await;
+    let tmp = path.with_extension("seg.tmp");
+    let untouched = prepare_segment_rewrite(&path, |_lsn, _record| Ok(false), |_| Ok(())).unwrap();
+    assert!(!untouched.rewrite.changed);
+    assert!(!tmp.exists());
+    assert!(!untouched.install().unwrap().changed);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let mut marked = None;
+    let prepared = prepare_segment_rewrite(&path, longer_id, |image| {
+        marked = Some(image.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert!(prepared.rewrite.changed);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "replaced before install"
+    );
+    assert_eq!(std::fs::read(&tmp).ok(), marked);
+    let offsets = prepared.rewrite.offsets.clone();
+    let installed = prepared.install().unwrap();
+    assert!(installed.changed);
+    assert_eq!(installed.offsets, offsets);
+    assert_eq!(std::fs::read(&path).ok(), marked);
+    assert!(!tmp.exists());
+}
+
 /// A rewrite whose rename the directory's fsync did not make durable fails:
 /// a power loss could still bring the old image back, so nothing may build
 /// on the new one (v0.4.1 ignored the error).
