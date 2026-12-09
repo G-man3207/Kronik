@@ -415,8 +415,10 @@ fsynced before it is renamed, and the destination directory is fsynced
 after, so a power loss after restore returns keeps the bytes. The previous
 `state.db` is not removed until the new file's bytes and its directory
 entry are durable. A failure before those fsyncs leaves that previous
-file, not a short replacement. The restore marker is durable before the
-new `state.db` is the name a reader opens. An interrupt after the log has
+file, not a short replacement. The secret store is the snapshot's: a
+snapshot without one removes the directory's `keys/secrets.db`. The
+`keys/` directory and the restore marker are durable before the new
+`state.db` is the name a reader opens. An interrupt after the log has
 moved and before that replacement leaves the previous `state.db` beside
 the new log: do not start the daemon on that directory; run the restore
 again with `--force`. A directory that had no `state.db`, interrupted
@@ -428,9 +430,11 @@ When the source node is gone and its newest backup lacks a subject's key
 `--allow-missing-keys` installs that backup anyway: only the listed
 subjects' sealed values stay unreadable, and the JSON's `keys_missing`
 names them. `--without-keystore` installs no backup at all, which drops
-**every** subject's key: every sealed value stays unreadable. After
-either, `kronik integrity` lists the subjects and exits 1. The JSON's
-`keystore` says `installed`, `none_in_bucket` or `skipped`.
+**every** subject's key: every sealed value stays unreadable, and a
+forced restore removes the keystore (`keys/keystore.db`, with its WAL)
+that the directory had. After either, `kronik integrity` lists the
+subjects and exits 1. The JSON's `keystore` says `installed`,
+`none_in_bucket` or `skipped`.
 
 `--from` is `s3://bucket/prefix` or `file:///path`. Credentials and region
 come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,

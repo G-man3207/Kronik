@@ -523,3 +523,42 @@ fn without_the_keystore_installs_none_in_both_flows() {
         "a keystore was installed: {files:?}"
     );
 }
+
+/// Issue #1374: a forced restore over a directory that holds a keystore and a
+/// secret store, from a snapshot without a secret store, with
+/// `--without-keystore`, leaves neither store, nor a WAL or index of one.
+#[test]
+fn without_the_keystore_a_forced_restore_leaves_none_of_the_stores_the_directory_had() {
+    let shipped = shipped(true);
+    let rt = rt();
+    let dst = shipped.destination();
+    let first = restore_main(&shipped.remote, dst.path()).unwrap();
+    assert_eq!(first.keystore, "installed");
+    let keys = dst.path().join("keys");
+    for name in ["keystore.db", "secrets.db"] {
+        assert!(keys.join(name).is_file(), "{name}");
+        // What a node killed with the store open leaves beside it.
+        for suffix in ["-wal", "-shm"] {
+            std::fs::write(keys.join(format!("{name}{suffix}")), b"old").unwrap();
+        }
+    }
+    shipped.set_secret_store(None);
+    let report = restore_two_phases(
+        &rt,
+        &shipped.remote,
+        dst.path(),
+        true,
+        &Keys::default(),
+        KeystoreMode::Without,
+    )
+    .unwrap();
+    assert_eq!(report.keystore, "skipped");
+    let left = listing(&keys);
+    assert!(
+        !left
+            .iter()
+            .any(|f| f.contains("keystore.db") || f.contains("secrets.db")),
+        "{left:?}"
+    );
+    assert!(keys.join("master.key").is_file());
+}

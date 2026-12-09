@@ -1815,6 +1815,8 @@ struct Staged {
     segments: Vec<String>,
     components: Vec<String>,
     keystore: &'static str,
+    /// `--without-keystore`: the data directory's keystore is removed.
+    without_keystore: bool,
     keystore_backup_ms: Option<u64>,
     keystore_master: Option<kronik_privacy::MasterKey>,
     keys_missing: Vec<String>,
@@ -2140,6 +2142,7 @@ async fn stage_after_keys(
         segments,
         components,
         keystore,
+        without_keystore: mode == KeystoreMode::Without,
         keystore_backup_ms,
         keystore_master,
         keys_missing,
@@ -2503,19 +2506,31 @@ fn install_staged(
     }
     fault("keys")?;
     let keys = data.join("keys");
-    if stage.join("secrets.db").exists() {
-        replace_file(&stage.join("secrets.db"), &keys.join("secrets.db"))?;
+    // A store is what the stage holds, or none (#1374): a snapshot without a
+    // secret store leaves no secrets, and `--without-keystore` no keys, that
+    // a forced restore found here. A WAL or index the stage does not hold
+    // goes too, or the next open would replay it into the file.
+    let mut stores = vec!["secrets.db"];
+    if s.keystore == "installed" || s.without_keystore {
+        stores.push("keystore.db");
     }
-    if s.keystore == "installed" {
+    for name in stores {
         for suffix in ["", "-wal", "-shm"] {
-            let from = stage.join(format!("keystore.db{suffix}"));
-            let to = keys.join(format!("keystore.db{suffix}"));
+            let from = stage.join(format!("{name}{suffix}"));
+            let to = keys.join(format!("{name}{suffix}"));
             if from.exists() {
                 replace_file(&from, &to)?;
             } else if to.exists() {
                 std::fs::remove_file(to)?;
             }
         }
+    }
+    // Durable before the new state.db is the name: never the restored state
+    // beside the keys it replaced.
+    if keys.exists() {
+        sync_path(&keys)?;
+    }
+    if s.keystore == "installed" {
         tracing::info!(wall = ?s.keystore_backup_ms, "restore: installed a keystore backup");
     }
     if let Some(path) = &s.wrapped_path {
@@ -2557,9 +2572,6 @@ fn install_staged(
         stage.join("branch").join("state.db"),
         branch_dir.join("state.db"),
     )?;
-    if keys.exists() {
-        sync_path(&keys)?;
-    }
     sync_path(branch_dir)?;
     sync_path(&data.join("branches"))?;
     sync_path(data)?;

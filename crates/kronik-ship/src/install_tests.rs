@@ -40,6 +40,7 @@ fn staged() -> Staged {
         segments: vec![SEGMENT_NAME.into()],
         components: vec![CODE_NAME.into()],
         keystore: "none_in_bucket",
+        without_keystore: false,
         keystore_backup_ms: None,
         keystore_master: None,
         keys_missing: Vec::new(),

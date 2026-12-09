@@ -743,6 +743,21 @@ fn a_restore_installs_the_keystore_that_holds_every_needed_key() {
     assert_eq!(integrity["keys_missing"], json!([]), "{integrity}");
     b.stop();
 
+    // Issue #1374: --without-keystore over b, which holds the subject's key,
+    // removes that keystore, so the sealed values stay unreadable.
+    let (ok, v, text) = restore(&bucket, &b_config, key, &["--force", "--without-keystore"]);
+    assert!(ok, "{text}");
+    assert_eq!(v["keystore"], "skipped", "{text}");
+    assert!(!dir.join("b/data/keys/keystore.db").exists(), "{text}");
+    let b = Daemon::start(dir, "b", &b_config, key);
+    let integrity = b.api("GET", "/v1/integrity", Value::Null);
+    assert_eq!(
+        integrity["keys_missing"],
+        json!(["user:1", "user:2"]),
+        "{integrity}"
+    );
+    drop(b);
+
     // No backup holds the key (the newer one is gone): refused, nothing written.
     let mut walls = objects(&bucket, "keystore");
     walls.sort();

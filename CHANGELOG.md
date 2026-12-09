@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik restore --without-keystore` removes the keystore the directory
+  had (#1374).** The flag installs no keystore backup, so every sealed value
+  stays unreadable, but a forced restore over a directory that had
+  `keys/keystore.db` left it in place, and `kronik serve` opened the sealed
+  values with those keys. A restore from a snapshot without a secret store
+  likewise kept the directory's `keys/secrets.db`. Both are now removed,
+  with their WAL and index, in the same install as the rest, and are durable
+  before the new `state.db` takes its name. A restore into a fresh
+  directory is unchanged and still reports `keystore: skipped`.
 - **A `file://` ship target syncs each object before the round records it
   (#1373).** The local store wrote an object and returned without syncing
   the file or its directory, and the round then recorded the segment,
