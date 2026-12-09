@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Metric labels leave the node scrubbed for secrets (#1398).** Spans and
+  audit lines scrub secret values and token spellings out of names and
+  labels (ADR 0082), but `GET /metrics` and the OTLP metrics push copied
+  label values as they were recorded: a secret value or token spelling in a
+  secret's name (`kronik_secret_stale`), an actor kind or a foreign actor's
+  name was exported as it was. Both now run every label value through the
+  same scrubber as spans, built once per scrape and per push, and series
+  whose labels are then the same are added together. While the secret
+  inventory is not certified, `/metrics` answers 503 `SECRET_UNAVAILABLE`
+  and the push skips its turn, as the other exporters stall.
 - **Event webhooks deliver the events of every shard of a cluster
   (#1392).** On a cluster of more than one shard, `GET /v1/events` and
   `kronik events tail` read every shard's source (`actor-<s>`), but each

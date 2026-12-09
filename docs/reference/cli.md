@@ -191,7 +191,8 @@ continues without this listener. `GET /healthz` answers 200 with
 `{"applied_lsn","status":"ok"}` while the node runs (plus `"low_disk":true`
 below `[log] disk_reserve`, and `"blobs_low_disk":true` below
 `[blobs] disk_reserve`), and 503 after a storage failure. `GET /metrics`
-gives the Prometheus text format.
+gives the Prometheus text format, with label values scrubbed for secrets,
+or 503 `SECRET_UNAVAILABLE` while the secret inventory is not certified.
 
 ```text
 $ curl -s http://127.0.0.1:9464/healthz

@@ -363,10 +363,25 @@ fn answer(
     match path {
         "/metrics" => {
             set_scrape_gauges(node);
+            // Label values leave the node scrubbed as span attributes and
+            // audit lines are, and not without a certified inventory
+            // (ADR 0082).
+            let inventory = match node.secret_values() {
+                Ok(inventory) => inventory,
+                Err(e) => {
+                    return response(
+                        e.code.http_status(),
+                        "application/json",
+                        e.to_json().to_string(),
+                    );
+                }
+            };
+            let secrets = kronik_sched::effects::secret_patterns(&inventory);
+            let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
             response(
                 200,
                 "text/plain; version=0.0.4; charset=utf-8",
-                kronik_metrics::render(),
+                kronik_metrics::render_with(|value| scrubber.text(value)),
             )
         }
         "/healthz" => match node.fatal() {
@@ -419,6 +434,68 @@ mod tests {
             assert!(header(&headers, name).is_err());
             headers.remove(name);
         }
+    }
+
+    #[tokio::test]
+    async fn metric_labels_are_scrubbed_and_not_served_without_the_inventory() {
+        let data = tempfile::tempdir().unwrap();
+        let node = kronik_sched::start_local(
+            kronik_core::env::Env::real(tokio::runtime::Handle::current()),
+            data.path(),
+            kronik_sched::NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        let audit = kronik_proto::log::v1::Audit {
+            token_id: "unix:uid=0".into(),
+            reason: "metrics".into(),
+            wall_time_ms: node.env().clock.wall_ms(),
+        };
+        // A secret whose value is part of its name, and a token spelling.
+        let (name, value) = ("db-hunter22", "hunter22");
+        let original = node.local_operator_authority().unwrap();
+        node.secret_set(name, value.into(), &audit, false, original)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = format!("kronik_{}", "A-_9".repeat(10) + "abc");
+        kronik_metrics::set("kronik_secret_stale", &[("name", name)], 1.0);
+        let turns = [("kind", token.as_str()), ("outcome", "committed")];
+        kronik_metrics::inc("kronik_turns_total", &turns);
+        let clock = &node.env().clock;
+        let deadline = clock.monotonic() + std::time::Duration::from_secs(10);
+        let inventory = loop {
+            match node.secret_values() {
+                Ok(values) if values.iter().any(|(n, _)| n == name) => break values,
+                _ => {
+                    assert!(clock.monotonic() < deadline, "no certified inventory");
+                    clock.sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let secrets = kronik_sched::effects::secret_patterns(&inventory);
+        let scrubbed = |text: &str| kronik_sched::scrub::for_log(text, Some(&secrets));
+        let scrape = || async {
+            let response = answer(&hyper::Method::GET, "/metrics", &node);
+            let status = response.status().as_u16();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+
+        let (status, text) = scrape().await;
+        assert_eq!(status, 200, "{text}");
+        assert_ne!(scrubbed(name), name);
+        let stale = format!("kronik_secret_stale{{name=\"{}\"}} 1\n", scrubbed(name));
+        assert!(text.contains(&stale), "{text}");
+        assert!(!text.contains(&format!("name=\"{name}\"")), "{text}");
+        let turn = format!("kronik_turns_total{{kind=\"{}\",", scrubbed(&token));
+        assert!(text.contains(&turn), "{text}");
+        assert!(!text.contains(&token), "{text}");
+
+        let _window = node.hold_secret_rebuild_window().await.unwrap();
+        let (status, text) = scrape().await;
+        assert_eq!(status, 503, "{text}");
+        assert!(text.contains("SECRET_UNAVAILABLE"), "{text}");
     }
 
     #[test]
