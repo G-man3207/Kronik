@@ -55,6 +55,9 @@ pub enum RunFault {
     NotOnShard,
     /// A leader's refusal before enqueue, without running the turn.
     NotQueued,
+    /// The blobs of the batch's inputs could not be brought to the shard,
+    /// before `run_remote` (#1415).
+    NotBrought,
 }
 
 fn is_frame(job: &RemoteJob) -> bool {
@@ -132,6 +135,13 @@ impl ClusterLink for Link {
                     ..RemoteDone::default()
                 };
                 return Ok(vec![refused; jobs.len()]);
+            }
+            if matches!(fault, Some(RunFault::NotBrought)) {
+                let e = ApiError::new(
+                    ErrorCode::Unavailable,
+                    "bringing an input's blobs to shard 1: connection refused",
+                );
+                return Ok(vec![RemoteDone::refused(&e); jobs.len()]);
             }
             let mut answer = node?.run_remote(jobs).await;
             match fault {

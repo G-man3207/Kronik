@@ -2041,11 +2041,7 @@ impl kronik_sched::ClusterLink for Link {
         // Blobs between this member's own nodes come from its stores.
         if let Some(node) = self.running.node(shard) {
             return Box::pin(async move {
-                let lease = bring_inputs(&node, &data, &jobs, None)
-                    .await
-                    .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
-                let dones = node.run_remote(jobs).await;
-                drop(lease);
+                let dones = run_brought(&node, &data, jobs, None, shard).await;
                 bring_answers(&running, &data, &callers, &dones, None).await?;
                 Ok(dones)
             });
@@ -2985,27 +2981,13 @@ async fn run_jobs(
     body: Bytes,
 ) -> anyhow::Result<(u16, Bytes)> {
     use prost::Message as _;
-    let Some(node) = shard.parse().ok().and_then(|s| running.node(s)) else {
+    let shard: Option<u32> = shard.parse().ok();
+    let Some((shard, node)) = shard.and_then(|s| running.node(s).map(|n| (s, n))) else {
         return Ok((503, Bytes::from_static(b"not the shard's leader")));
     };
     let Jobs { mut jobs, keys } = Jobs::decode(body).context("jobs")?;
     wait_keys(member, slot, keys_of_jobs(&mut jobs), keys).await;
-    let dones = match bring_inputs(&node, data, &jobs, sender).await {
-        Ok(_lease) => node.run_remote(jobs).await,
-        // The sender tries again, as when the shard's leader moves.
-        Err(e) => {
-            let e = kronik_core::error::ApiError::new(
-                kronik_core::error::ErrorCode::Unavailable,
-                format!("bringing an input's blobs to shard {shard}: {e}"),
-            );
-            let failed = kronik_sched::RemoteDone {
-                error_code: e.code.as_str().to_owned(),
-                error_message: e.message,
-                ..kronik_sched::RemoteDone::default()
-            };
-            vec![failed; jobs.len()]
-        }
-    };
+    let dones = run_brought(&node, data, jobs, sender, shard).await;
     let keys = member.meta().commit();
     Ok((200, Bytes::from(Dones { dones, keys }.encode_to_vec())))
 }
@@ -3033,6 +3015,31 @@ fn blob_from(addr: String, tls: Arc<rustls::ClientConfig>) -> BlobFrom {
             .map_err(|e| e.to_string())
         })
     })
+}
+
+/// Runs `jobs` on `node`, the leader of `shard`, once the blobs their inputs
+/// reference are in its store. A failure to bring them is a refusal before
+/// any turn was queued: each job is answered `UNAVAILABLE` with
+/// `not_queued`, so a message or a connection's open goes again, and an
+/// operator's message is not reported as one that may have run (ADR 0173,
+/// #1415).
+async fn run_brought(
+    node: &kronik_sched::Node,
+    data: &Path,
+    jobs: Vec<kronik_sched::RemoteJob>,
+    sender: Option<BlobFrom>,
+    shard: u32,
+) -> Vec<kronik_sched::RemoteDone> {
+    match bring_inputs(node, data, &jobs, sender).await {
+        Ok(_lease) => node.run_remote(jobs).await,
+        Err(e) => {
+            let e = kronik_core::error::ApiError::new(
+                kronik_core::error::ErrorCode::Unavailable,
+                format!("bringing an input's blobs to shard {shard}: {e}"),
+            );
+            vec![kronik_sched::RemoteDone::refused(&e); jobs.len()]
+        }
+    }
 }
 
 /// Brings the blobs `jobs`' inputs reference into `node`'s store, from this
@@ -6237,6 +6244,101 @@ mod tests {
         assert_eq!(as_run_error(unanswered).code, ErrorCode::NotLeader);
         let lost = as_run_error(Unanswered::Lost("the answer was lost".into()));
         assert_eq!(lost.code, ErrorCode::Unavailable);
+    }
+
+    /// #1415: a blob of an input that cannot be brought before `run_remote`
+    /// leaves every turn of the batch unqueued. Each is answered
+    /// `UNAVAILABLE` with `not_queued`, so the sender does not take it for
+    /// a turn that may have run, and a connection's open goes again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_that_cannot_be_brought_leaves_the_turns_unqueued() {
+        use prost::Message as _;
+        let root = tempfile::tempdir().unwrap();
+        let (member, _) = first_member(root.path()).await;
+        let data = root.path().join("node");
+        std::fs::create_dir_all(&data).unwrap();
+        let node = kronik_sched::start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            &data,
+            kronik_sched::NodeConfig {
+                blobs: Some(kronik_sched::BlobsConfig::default()),
+                ..kronik_sched::NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let running = Running {
+            nodes: Default::default(),
+        };
+        running.set(0, node.clone(), None);
+        // A blob that no store of this member has.
+        let missing = kronik_blob::BlobMeta {
+            id: kronik_blob::BlobId::plain([7; 32]),
+            size: 5,
+            subject: None,
+            key_version: 0,
+        };
+        let job = |key: &str| kronik_sched::RemoteJob {
+            to: Some(
+                kronik_core::ids::ActorRef::new("counter", key)
+                    .unwrap()
+                    .to_pb(),
+            ),
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                    source: pb::MessageSource::Operator as i32,
+                    message_id: format!("m-{key}"),
+                    msg: Some(pb::Message {
+                        name: "increment".into(),
+                        blobs: vec![missing.to_pb()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            causal_key: Some(pb::CausalKey {
+                root: "00".repeat(16),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = Jobs {
+            jobs: vec![job("a"), job("b")],
+            keys: 0,
+        }
+        .encode_to_vec();
+        // The sending member cannot be reached for the blob.
+        let sender: BlobFrom =
+            Arc::new(|_, _| Box::pin(async { Err("connection refused".to_owned()) }));
+        let slot = KeystoreSlot::default();
+        let (status, reply) = run_jobs(
+            &member,
+            &slot,
+            &running,
+            &data,
+            Some(sender),
+            "0",
+            Bytes::from(body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        let Dones { dones, .. } = Dones::decode(reply).unwrap();
+        assert_eq!(dones.len(), 2);
+        for done in &dones {
+            assert!(done.not_queued, "{done:?}");
+            assert_eq!(done.error_code, ErrorCode::Unavailable.as_str(), "{done:?}");
+            assert!(
+                done.error_message.contains("connection refused"),
+                "{done:?}"
+            );
+        }
+        for key in ["a", "b"] {
+            assert!(
+                node.store().db().actor("counter", key).unwrap().is_none(),
+                "{key} was queued"
+            );
+        }
     }
 
     /// #1229: `init` records the TLS listen port, and the dial is not plaintext.

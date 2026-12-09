@@ -3,7 +3,8 @@
 - **Status:** Accepted (decided under the [maintainers' delegation of the
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-01)
-- **Date:** 2026-12-01, amended 2026-12-06 (#1170) and 2026-12-07 (#1237)
+- **Date:** 2026-12-01, amended 2026-12-06 (#1170), 2026-12-07 (#1237) and
+  2026-12-09 (#1415)
 
 ## Context
 
@@ -62,6 +63,12 @@ In that case return the error, say that the message may have run, and
 point the operator to the actor's history. A new `send` is a new root,
 not a retry of the old one (amended 2026-12-06, #1170, and 2026-12-07,
 for #1237).
+
+Every failure of `/run/<s>` before the shard's node takes the inputs, such as
+blobs they reference that cannot be brought to the shard's store, is a
+refusal before their turns were queued and is answered as one: each input of
+the batch gets `UNAVAILABLE` with `not_queued`, from the member that leads the
+shard and when the sender's own member leads it (amended 2026-12-09, #1415).
 
 A ping can wait behind a large batch that is still uploading, but only
 behind what the kernel's send buffer holds. The old 10 s bound covered the

@@ -153,8 +153,8 @@ impl RemoteDone {
         }
     }
 
-    /// Refused before [`Node::enqueue_local`]: the turn did not run.
-    fn refused(e: &ApiError) -> RemoteDone {
+    /// Refused before `Node::enqueue_local`: the turn did not run.
+    pub fn refused(e: &ApiError) -> RemoteDone {
         RemoteDone {
             not_queued: true,
             ..Self::failed(e)
