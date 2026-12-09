@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use kronik_log::{Committed, Log, LogReader};
@@ -14,6 +15,10 @@ use super::*;
 struct Net {
     groups: StdMutex<BTreeMap<NodeId, Group>>,
     cut: StdMutex<BTreeSet<NodeId>>,
+    /// Messages whose `POST /raft` frame was over the body limit.
+    refused: AtomicU64,
+    /// No replica ticks while this is set.
+    still: AtomicBool,
 }
 
 struct Port {
@@ -22,9 +27,18 @@ struct Port {
 }
 
 impl Outbox for Port {
-    fn send(&self, _group: GroupId, mut env: Envelope, entries: Bytes) {
+    fn send(&self, group: GroupId, mut env: Envelope, entries: Bytes) {
         let cut = self.net.cut.lock().unwrap();
         if cut.contains(&self.me) || cut.contains(&env.to) {
+            return;
+        }
+        // The receiver refuses a frame over its limit, as the transport's.
+        let frame = wire::Frame {
+            version: wire::FRAME_VERSION,
+            messages: vec![wire::encode(group, &env, entries.clone())],
+        };
+        if prost::Message::encoded_len(&frame) > wire::RAFT_MAX_BODY {
+            self.net.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
         env.from = self.me;
@@ -136,6 +150,9 @@ impl Cluster {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(10)).await;
+                if ticking.still.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let groups: Vec<Group> = ticking.groups.lock().unwrap().values().cloned().collect();
                 for g in groups {
                     g.tick();
@@ -653,6 +670,59 @@ async fn behind_the_cache() {
     assert!(starts.len() == 2 && starts[1] > had + 3, "{starts:?}");
     cut(false);
     committed_until(&c.group(behind), last).await;
+    assert_eq!(c.records(behind).await, c.records(leader).await);
+}
+
+/// A follower behind a few mebibytes of entries and then a record of
+/// `MAX_RECORD` is sent that record alone: in one append with them it is
+/// over the `/raft` body limit, the receiver refuses it, and the leader
+/// packs the same append again (#1413). From the leader's disk, and from
+/// a cache that holds the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_max_record_behind_other_entries_replicates() {
+    for cache in [SMALL_CACHE, 256 << 20] {
+        within(max_record_behind_others(cache))
+            .await
+            .expect("in time");
+    }
+}
+
+async fn max_record_behind_others(cache: usize) {
+    let c = Cluster::start_cached(3, cache, |_| None).await;
+    let leader = c.leader().await;
+    let behind = (1..=3).find(|id| *id != leader).unwrap();
+    let g = c.group(leader);
+    committed_until(&c.group(behind), 1).await;
+
+    c.net.cut.lock().unwrap().insert(behind);
+    let text = |len: usize| {
+        Record::Policy(pb::Policy {
+            rules_toml: "x".repeat(len),
+            ..Default::default()
+        })
+    };
+    for _ in 0..16 {
+        g.propose(text(128 << 10)).await.unwrap();
+    }
+    let max = text(kronik_log::MAX_RECORD as usize - 5);
+    assert_eq!(max.encoded_len(), kronik_log::MAX_RECORD as usize);
+    // Writing and reading it outlasts these tests' 100 ms election timeout,
+    // and check-quorum would depose a busy leader: time stands still while
+    // the record moves, and the replies drive the catch-up.
+    c.net.still.store(true, Ordering::Relaxed);
+    let last = g.propose(max).await.unwrap();
+    committed_until(&g, last).await;
+    c.net.cut.lock().unwrap().remove(&behind);
+    g.tick();
+    let follower = c.group(behind);
+    while follower.status().persisted < last {
+        assert_eq!(c.net.refused.load(Ordering::Relaxed), 0, "refused for size");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    c.net.still.store(false, Ordering::Relaxed);
+
+    committed_until(&follower, last).await;
+    assert_eq!(c.net.refused.load(Ordering::Relaxed), 0);
     assert_eq!(c.records(behind).await, c.records(leader).await);
 }
 

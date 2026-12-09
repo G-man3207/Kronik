@@ -308,6 +308,10 @@ limit (the log's 128 MiB record limit plus 1 MiB of framing), so one entry
 of that size replicates and a rejoining member's backlog is not refused as
 one frame. A message that alone exceeds the limit is sent by itself, so a
 size refusal of that message does not cost other groups their heartbeats.
+A group's append holds at most 8 MiB of entries unless it holds one: an
+entry that would take the entries before it past that starts the next
+append, so a record of 128 MiB goes alone and stays under the limit
+(#1413).
 The other member paths
 stay at 64 MiB. They
 are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,

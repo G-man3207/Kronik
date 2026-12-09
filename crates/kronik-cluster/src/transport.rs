@@ -24,18 +24,13 @@ use tokio::sync::mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::raft::NodeId;
-use crate::wire::{FRAME_VERSION, Frame, WireMessage};
+use crate::wire::{FRAME_VERSION, Frame, RAFT_MAX_BODY, WireMessage};
 
 /// The name every member's certificate carries and every client checks.
 pub const SERVER_NAME: &str = "kronik-cluster";
 /// The largest body on every path except `POST /raft`, and the largest
 /// response.
 pub const MAX_BODY: usize = 64 << 20;
-/// The largest `POST /raft` body: one [`kronik_log::MAX_RECORD`] entry, its
-/// envelope, and framing. A frame is cut below this. One message still goes
-/// when it alone is over it, so a refusal does not take other groups'
-/// heartbeats (#1173).
-const RAFT_MAX_BODY: usize = kronik_log::MAX_RECORD as usize + kronik_log::ENVELOPE_LEN + (1 << 20);
 /// Messages in one frame, beside the byte cap.
 const MAX_FRAME_MESSAGES: usize = 4096;
 /// Messages queued for one peer before new ones are dropped.
