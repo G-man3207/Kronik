@@ -69,6 +69,18 @@ async fn a_file_remote_has_no_credentials_to_resolve() {
     .unwrap();
 }
 
+/// A `file://` put returns only once the file and its directory are synced,
+/// as an S3 put returns once the object is durable (#1373): a round records
+/// what a put returned and never sends a recorded closed segment again.
+/// `object_store`'s local store syncs nothing unless it is told to.
+#[test]
+fn a_file_remote_syncs_each_put_before_it_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let remote = Remote::open(&format!("file://{}", directory.path().display()), None).unwrap();
+    let store = format!("{:?}", remote.store);
+    assert!(store.contains("fsync: true"), "{store}");
+}
+
 #[test]
 fn only_the_providers_own_answer_that_a_token_ran_out_is_blamed_on_the_credentials() {
     let temporary = s3(&resolved(Some("session-token")));

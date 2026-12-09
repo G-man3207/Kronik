@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `file://` ship target syncs each object before the round records it
+  (#1373).** The local store wrote an object and returned without syncing
+  the file or its directory, and the round then recorded the segment,
+  snapshot, blob or keystore backup in `ship.json` or `ship-blobs.db`. A
+  power loss after that could drop the object while the record stayed, and
+  a recorded closed segment is not sent again, so the directory kept a hole
+  for good. An upload to a `file://` target now returns only once the file
+  and its directory are on disk, as an S3 put does. S3 targets are
+  unchanged.
 - **The admin event WebSocket checks Origin (#1366).** A cookie GET skipped
   the Origin check, and a WebSocket handshake is a GET, so a page on another
   port of the admin host could open `/v1/events/ws` with the operator's

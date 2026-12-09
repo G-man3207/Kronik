@@ -2393,7 +2393,10 @@ url = "s3://my-bucket/kronik/prod"
 `url` may also be `file:///dir`: the daemon then ships to a directory on
 the same machine, and `kronik restore --from file:///dir` reads it back (into
 a nonroot installation's directory the `kronik` user reads it, so the
-directory must be readable by that user).
+directory must be readable by that user). Each object, and the directory
+that names it, is synced to disk before the round records it as shipped,
+as an S3 upload is durable when it returns, so a power loss cannot leave a
+recorded segment out of the directory.
 That runs the whole flow without a bucket, as the
 [quickstart](https://github.com/G-man3207/Kronik/wiki/Quickstart)'s step 9 does, but it is not a backup: the
 copy does not leave the machine.

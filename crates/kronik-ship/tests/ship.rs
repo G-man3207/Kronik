@@ -807,6 +807,78 @@ fn a_round_stopped_after_a_snapshot_manifest_delete_does_not_wedge_the_next() {
     assert_eq!((again.objects, again.deleted), (0, 0), "{again:?}");
 }
 
+/// A `file://` put returns only once its object and directory are synced
+/// (#1373), so an object a power loss can still drop belongs to a put that
+/// did not return success. Such a closed segment (here a directory holds its
+/// name) is not recorded in `ship.json`, the next round uploads it, and a
+/// restore replays its records.
+#[test]
+fn a_closed_segment_whose_put_did_not_succeed_is_uploaded_on_the_next_round() {
+    let src = tempdir("ship-lost-");
+    let bucket = tempdir("ship-lost-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    p.send("counter/k0", "increment", "");
+    // Restore starts here, so it needs every segment after it.
+    let m = p.snapshot();
+    for i in 0..80 {
+        p.send(&format!("counter/k{}", i % 5), "increment", "");
+    }
+    let starts = kronik_log::segment_starts(&src.path().join("branches/main/log")).unwrap();
+    assert!(starts.len() > 3, "{starts:?}");
+    let lost = starts[starts.len() - 2];
+    assert!(lost > m.lsn, "{lost} {}", m.lsn);
+    let object = bucket.path().join(format!(
+        "main/segments/{}.zst",
+        kronik_log::segment_name(lost)
+    ));
+    std::fs::create_dir_all(object.join("in-the-way")).unwrap();
+    let mut st = ShipState::load(src.path()).unwrap();
+    let failed = p.rt.block_on(kronik_ship::ship_once(
+        &Env::real(p.rt.handle().clone()),
+        &remote,
+        src.path(),
+        "main",
+        &mut st,
+    ));
+    assert!(failed.is_err(), "{failed:?}");
+    let state = ShipState::load(src.path()).unwrap();
+    assert!(state.segments.contains(&starts[0]), "{state:?}");
+    assert!(!state.segments.contains(&lost), "{state:?}");
+
+    std::fs::remove_dir_all(&object).unwrap();
+    p.ship(&remote, src.path());
+    assert!(
+        ShipState::load(src.path())
+            .unwrap()
+            .segments
+            .contains(&lost)
+    );
+    let local = std::fs::read(
+        src.path()
+            .join("branches/main/log")
+            .join(kronik_log::segment_name(lost)),
+    )
+    .unwrap();
+    let shipped = zstd::decode_all(std::fs::File::open(&object).unwrap()).unwrap();
+    assert!(
+        shipped == local,
+        "the bucket's copy of segment {lost} differs"
+    );
+    let applied = p.node.applied_lsn();
+    let hash = p.node.store().state_hash().unwrap();
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    drop(p);
+
+    let dst = destination("ship-lost-dst-", &key);
+    let r = restore_main(&remote, dst.path()).unwrap();
+    assert_eq!(r.snapshot_lsn, m.lsn);
+    let q = start(dst.path(), None);
+    assert_eq!(q.node.applied_lsn(), applied);
+    assert_eq!(q.node.store().state_hash().unwrap(), hash);
+}
+
 // -------------------------------------------------------------------------
 // The retention hold (ADR 0084, amended): retention keeps what the bucket
 // lacks.
