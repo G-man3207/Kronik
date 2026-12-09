@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cluster member refuses a client without a certificate before reading
+  its body (#1417).** A member read the whole body of a request before it
+  looked at the client certificate, and `POST /raft` takes a body of up to
+  129 MiB. A client that completed TLS without a certificate, as a joiner
+  does, could make the member buffer that much on every stream it opened,
+  and a connection could open any number of them. Every path except `/join`
+  now answers such a client with 401 from the request's headers, and a
+  connection has at most 16 requests open at once. Members use one at a
+  time; `/join` keeps its token check and its 64 MiB limit.
 - **A 128 MiB record behind other entries replicates (#1413).** A group
   packed the entries of an append up to 8 MiB and also took the entry that
   crossed that, so a follower catching up to a record of the log's 128 MiB

@@ -31,6 +31,12 @@ pub const SERVER_NAME: &str = "kronik-cluster";
 /// The largest body on every path except `POST /raft`, and the largest
 /// response.
 pub const MAX_BODY: usize = 64 << 20;
+/// Requests one connection may have open at once, in either direction. A
+/// member's link posts one frame at a time and every call has a connection
+/// of its own, so a peer uses one. Without a bound, one connection without a
+/// certificate could hold a `/join` body on each of as many streams as it
+/// opens (#1417).
+const MAX_STREAMS: u32 = 16;
 /// Messages in one frame, beside the byte cap.
 const MAX_FRAME_MESSAGES: usize = 4096;
 /// Messages queued for one peer before new ones are dropped.
@@ -304,6 +310,7 @@ async fn connection(
     handler: Arc<dyn Handler>,
 ) -> Result<(), h2::Error> {
     let mut conn = h2::server::Builder::new()
+        .max_concurrent_streams(MAX_STREAMS)
         .max_frame_size(1 << 20)
         .initial_window_size(8 << 20)
         .initial_connection_window_size(32 << 20)
@@ -327,6 +334,14 @@ async fn request(
 ) -> (u16, Bytes) {
     let path = req.uri().path().to_owned();
     let post = req.method() == Method::POST;
+    // Refused from the headers: a client without a certificate does not get
+    // a body read on any other path (#1417).
+    if from.is_none() && path != "/join" {
+        return (
+            401,
+            Bytes::from_static(b"a member's certificate is required"),
+        );
+    }
     // `/raft` holds one record of MAX_RECORD. Other routes stay at MAX_BODY.
     let limit = if path == "/raft" && post {
         RAFT_MAX_BODY
@@ -346,11 +361,6 @@ async fn request(
             Ok(f) => (400, Bytes::from(format!("frame version {}", f.version))),
             Err(e) => (400, Bytes::from(e.to_string())),
         },
-        ("/join", _) => handler.call(from, path, body).await,
-        (_, None) => (
-            401,
-            Bytes::from_static(b"a member's certificate is required"),
-        ),
         _ => handler.call(from, path, body).await,
     }
 }
@@ -398,6 +408,7 @@ async fn connect(
         .map_err(|_| io_err(format!("TLS with {addr} timed out")))?
         .map_err(|e| tls_err(format!("{addr}: {e}")))?;
     let (send, mut conn) = h2::client::Builder::new()
+        .max_concurrent_streams(MAX_STREAMS)
         .max_frame_size(1 << 20)
         .initial_window_size(8 << 20)
         .initial_connection_window_size(32 << 20)

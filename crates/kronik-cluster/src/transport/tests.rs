@@ -183,6 +183,59 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
     );
 }
 
+/// A member on loopback that records what it gets, and the TLS of a joiner
+/// that pins its CA: a client without a certificate.
+async fn member_and_joiner() -> (String, Arc<Recorder>, Arc<rustls::ClientConfig>) {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let recorder = Arc::new(Recorder::default());
+    let serving: Arc<dyn Handler> = recorder.clone();
+    tokio::spawn(async move { serve(listener, &one, serving).await });
+    let joiner = pinned_config(sha256(&ca_der(&cluster.0))).unwrap();
+    (addr, recorder, joiner)
+}
+
+// #1417: `POST /raft` without a certificate is refused from its headers.
+// The answer comes while the body is still open, so none of it is read,
+// let alone RAFT_MAX_BODY of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unauthenticated_raft_post_is_refused_before_its_body_is_read() {
+    let (addr, recorder, joiner) = member_and_joiner().await;
+    let (send, _pings) = connect(&addr, joiner).await.unwrap();
+    let mut send = send.ready().await.unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://{SERVER_NAME}/raft"))
+        .body(())
+        .unwrap();
+    let (res, mut body) = send.send_request(req, false).unwrap();
+    body.send_data(Bytes::from(vec![0u8; 1 << 20]), false)
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), res)
+        .await
+        .expect("no answer while the body was open")
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    assert!(recorder.frames.lock().unwrap().is_empty());
+}
+
+// #1417: a connection, with a certificate or without, has at most
+// MAX_STREAMS requests open at once, so it cannot hold a body on each of an
+// unbounded number of streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_has_a_bounded_number_of_streams() {
+    let (addr, _, joiner) = member_and_joiner().await;
+    let (mut send, _pings) = connect(&addr, joiner).await.unwrap();
+    // The server's settings arrive before its first answer.
+    let (status, body) = post(&mut send, "/join", Bytes::new(), Some(REQUEST_TIMEOUT))
+        .await
+        .unwrap();
+    assert_eq!((status, &body[..]), (200, &b"/join from None"[..]));
+    assert_eq!(send.current_max_send_streams(), MAX_STREAMS as usize);
+}
+
 /// Answers `/slow` after longer than the transport's answer timeout, and
 /// never answers `/hang`; counts the requests it gets.
 #[derive(Default)]

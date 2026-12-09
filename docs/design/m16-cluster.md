@@ -301,7 +301,11 @@ of `kronik cluster init` or `kronik cluster join` (default `0.0.0.0:7480`).
 Each member's certificate is signed by the cluster CA and carries its
 member id as the serial number; a peer is the member its certificate names,
 whatever its messages say. Only `/join` is served without a client
-certificate, and it needs a valid token. Raft messages travel in batches
+certificate, and it needs a valid token; any other path refuses such a
+client with 401 from the request's headers, before reading its body. A
+connection has at most 16 requests open at once, so one without a
+certificate cannot hold a `/join` body on each of an unbounded number
+(#1417). Raft messages travel in batches
 (`POST /raft`), one connection per pair of members. The receiver accepts only
 version 1 of the Raft frame. A frame is cut by bytes under the `/raft` body
 limit (the log's 128 MiB record limit plus 1 MiB of framing), so one entry
