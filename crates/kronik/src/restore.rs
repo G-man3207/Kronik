@@ -206,11 +206,11 @@ fn execute(args: RestoreArgs) -> Result<(String, RestoreOutput), ApiError> {
         Some(restore_dropping(&job, (uid, gid), &mut hooks)?)
     } else {
         rt.block_on(async {
-            let remote = Remote::open(&from, endpoint.as_deref()).map_err(ship_error)?;
             if dry_run {
-                remote.check().await.map_err(ship_error)?;
+                check_bucket(&from, endpoint.as_deref(), destination.is_some()).await?;
                 return Ok(None);
             }
+            let remote = Remote::open(&from, endpoint.as_deref()).map_err(ship_error)?;
             let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
             let report = kronik_ship::restore(
                 &remote,
@@ -261,6 +261,27 @@ fn execute(args: RestoreArgs) -> Result<(String, RestoreOutput), ApiError> {
         render(&output, &args, &data, selected_config.as_deref()),
         output,
     ))
+}
+
+/// What `--dry-run` asks of the bucket: that it can be listed. It creates
+/// nothing, so a `file://` directory that does not exist is refused, not made
+/// as the caller (root, often). As root against another user's directory
+/// (`as_root_of_another`), a `file://` bucket is opened by descriptor, as the
+/// real restore's root phase opens it: no link followed, nothing created.
+async fn check_bucket(
+    from: &str,
+    endpoint: Option<&str>,
+    as_root_of_another: bool,
+) -> Result<(), ApiError> {
+    if as_root_of_another && let Some(directory) = from.strip_prefix("file://") {
+        let bucket = kronik_ship::Bucket::local(Path::new(directory)).map_err(ship_error)?;
+        return bucket.check().await.map_err(ship_error);
+    }
+    Remote::open_existing(from, endpoint)
+        .map_err(ship_error)?
+        .check()
+        .await
+        .map_err(ship_error)
 }
 
 /// What a restore needs to know, apart from the process it runs in.
@@ -342,8 +363,9 @@ fn remotes_credentials(
     runtime: &tokio::runtime::Runtime,
     job: &Job<'_>,
 ) -> Result<RemoteCredentials, ApiError> {
+    // As root: a missing `file://` directory is not made, owned by root.
     runtime.block_on(async {
-        Remote::open(job.from, job.endpoint)
+        Remote::open_existing(job.from, job.endpoint)
             .map_err(ship_error)?
             .resolve_credentials()
             .await
@@ -548,7 +570,7 @@ fn render(
         }
         let _ = writeln!(
             out,
-            "The newest snapshot, its segments and the deployed code would be downloaded and installed. Nothing was written."
+            "A dry run reads no manifest, so it chooses no snapshot. The restore installs the newest snapshot the bucket's log reaches, which is older than the newest one when the log stops short of it (it then lists the newer ones under Skipped), with the bucket's segments and the deployed code. Nothing was written."
         );
         let _ = writeln!(
             out,

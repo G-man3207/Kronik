@@ -235,9 +235,10 @@ To move an installation:
    against the key on copies that the owner makes in `$TMPDIR`, so a `TMPDIR`
    that only root can write fails the restore after the root phase, with
    nothing installed: point it at a directory the `kronik` user can write.
-   And `--dry-run` as root asks the remote as root, so it cannot tell whether
-   the owner can read a `file://` target; the real run says so before it
-   writes anything. The work is staged in `<data-dir>/.restore`, which a
+   And `--dry-run` as root asks the remote as root: it opens a `file://`
+   target by descriptor, without following a link or creating the
+   directory, so it cannot tell whether the owner can read it; the real run
+   says so before it writes anything. The work is staged in `<data-dir>/.restore`, which a
    failed restore removes; one that is killed leaves it, nothing reads it,
    and the next restore removes it first.
    Where root reads the key file or the envelope in the data directory, and
@@ -2520,7 +2521,9 @@ after that: a failure puts it back, and after a kill the next restore puts it
 back before it deletes `.restore`. An interrupt after the log has moved
 and before the new `state.db` is in place leaves that previous file beside the new log: do
 not start the daemon, and run the restore again with `--force`. `--dry-run`
-prints the plan and writes nothing. Restore writes no log record, so it takes no
+checks that the bucket can be listed and writes nothing, not even a missing
+`file://` directory. It reads no manifest, so it does not say which snapshot
+the restore would install: the newest one the bucket's log reaches. Restore writes no log record, so it takes no
 `--reason`. It does not bring back forks, proposals or their diffs: on the
 restored node, `kronik proposals list` shows only proposals made after the
 restore, and an earlier one answers `PROPOSAL_NOT_FOUND`. Deployments and
