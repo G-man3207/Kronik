@@ -238,6 +238,9 @@ fn a_continuous_fork_talks_to_a_copy_from_the_nearest_checkpoint() {
         (&d["summary"]["forked"], &d["summary"]["exact"]),
         (&1.into(), &0.into())
     );
+    // A forked answer counts in the confidence: 0 of 1, not 1.0 for no
+    // effects (#1399).
+    assert_eq!(d["summary"]["confidence"], 0.0, "{}", d["summary"]);
     let copy = host.copies.lock().unwrap()[0].clone();
     assert_eq!(*copy.service.0.lock().unwrap(), ["a", "b", "c v2"]);
     // Messages into the fork go to the same copy.

@@ -130,8 +130,8 @@ code, evaluates the policy, and returns:
   | `root_inputs` | root inputs in the window |
   | `replayed` | how many were replayed |
   | `divergent_turns` | turns that behave differently |
-  | `exact`, `approximate`, `synthetic` | how the fork's effects were answered: by an identical recording, by a similar one, or with no recording at all |
-  | `confidence` | `exact / (exact + approximate + synthetic)` |
+  | `exact`, `approximate`, `synthetic`, `live`, `forked` | how the fork's effects were answered: by an identical recording, by a similar one, with no recording at all, by an allowlisted GET that went out live, or by the fork's copy of a foreign actor |
+  | `confidence` | `exact / (exact + approximate + synthetic + live + forked)`, 1.0 without effects |
   | `changed` | whether anything differs |
   | `pii_masked` | in a fork without personal data (yours, unless your token has `pii:read`): turns that read pseudonyms instead of real values and came out differently, so they may differ for that reason alone; not counted as divergent or as errors. Always present, 0 when none |
   | `pii_unverified` | in such a fork: turns of changed code that read pseudonyms and came out identical, so they did not run on the real values either. Always present, 0 when none |
