@@ -5,8 +5,9 @@
 //! `scripts/build-foreign-examples.sh` (`--only foreign-probe` for the
 //! probe); without them the tests say why and pass, unless
 //! `KRONIK_FOREIGN_TESTS=require` (`scripts/ci.sh foreign`), which turns that
-//! into a failure. The trusted actor also needs runc at `/usr/bin/runc`;
-//! under require that absence fails instead of skipping.
+//! into a failure. The trusted actor also needs runc at `/usr/bin/runc`, and
+//! the registry test docker and skopeo; under require their absence fails
+//! instead of skipping.
 
 // Test harness code: unwraps, std threads and std time are fine here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -1140,6 +1141,10 @@ fn foreign_add_from_a_registry_and_by_ref_name() {
         return;
     }
     if !tool("docker") || !tool("skopeo") {
+        assert!(
+            std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+            "KRONIK_FOREIGN_TESTS=require, but the registry test needs docker and skopeo"
+        );
         eprintln!("skipped: the registry test needs docker and skopeo");
         return;
     }
