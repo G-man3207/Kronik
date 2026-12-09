@@ -701,6 +701,96 @@ fn a_trace_rewind_resends_the_same_spans() {
     }
 }
 
+/// #1396: a resent connection frame starts a new trace with a `resend` link
+/// to the dead-lettered turn's span, in that turn's trace, as a resent
+/// message does (ADR 0080).
+#[test]
+fn a_connection_resend_links_to_the_dead_lettered_turn() {
+    let f = Fixture::new(false);
+    f.send("counter/a", "increment", b"");
+    let (snapshot, publication) = f.node.native_secret_snapshot_with_publication().unwrap();
+    let reader = Arc::new(
+        f.rt.block_on(f.node.capture_system_export_reader())
+            .unwrap(),
+    );
+    let retained = kronik_otel::follow::RetainedDisclosure::native(
+        reader.clone(),
+        snapshot.clone(),
+        publication,
+        f.original.clone(),
+    );
+    let all = f.records(&reader, 1);
+    let settings = Settings {
+        endpoint: "http://127.0.0.1:9".into(),
+        headers: Vec::new(),
+        service_name: "kronik".into(),
+        keys: KeyMode::Omit,
+    };
+    let mut sink =
+        f.rt.block_on(TraceSink::open(
+            f.node.clone(),
+            settings,
+            KeyHasher::Local([7; 32]),
+            f._dir.path(),
+            &serde_json::Value::Null,
+            0,
+        ))
+        .unwrap();
+    let dead = decode(
+        f.rt.block_on(sink.prepare(&all, [0; 16], &reader, &snapshot, retained.clone()))
+            .unwrap(),
+    );
+    // The increment's turn stands in for the dead letter; its resend is
+    // the next record.
+    let (source, committed) = all
+        .iter()
+        .rev()
+        .find(|(_, c)| matches!(c.record, Record::TurnRecord(_)))
+        .unwrap();
+    let Record::TurnRecord(mut turn) = committed.record.clone() else {
+        unreachable!()
+    };
+    turn.input = Some(pb::Input {
+        kind: Some(pb::input::Kind::Connection(pb::ConnectionInput {
+            connection: "c-1".into(),
+            route: "/ws".into(),
+            event: Some(pb::connection_input::Event::Frame(pb::ConnectionFrame {
+                seq: 0,
+                frame: Some(pb::Frame::default()),
+            })),
+            resend_of: f.node.turn_id(committed.lsn).to_string(),
+            audit: Some(audit()),
+            ..Default::default()
+        })),
+    });
+    let lsn = all.last().unwrap().1.lsn + 1;
+    let resend = Committed {
+        lsn,
+        pos: committed.pos,
+        record: Record::TurnRecord(turn),
+    };
+    let source = pb::ActorSource {
+        lsn,
+        ..source.clone()
+    };
+    let spans = decode(
+        f.rt.block_on(sink.prepare(&[(source, resend)], [0; 16], &reader, &snapshot, retained))
+            .unwrap(),
+    );
+    let links: Vec<_> = spans.values().flat_map(|s| &s.links).collect();
+    assert_eq!(links.len(), 1, "{spans:?}");
+    let to = dead.get(&links[0].span_id).expect("links to the dead turn");
+    assert_eq!(links[0].trace_id, to.trace_id);
+    let name = links[0].attributes[0].value.as_ref().unwrap().value.clone();
+    assert_eq!(
+        (links[0].attributes[0].key.as_str(), name),
+        (
+            "kronik.link",
+            Some(kronik_otel::otlp::common::v1::any_value::Value::StringValue("resend".into()))
+        )
+    );
+}
+
 #[test]
 fn a_revoked_native_rewind_cannot_publish_durable_control() {
     let f = Fixture::new(false);

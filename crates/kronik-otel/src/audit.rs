@@ -1130,8 +1130,8 @@ fn operation_details(
 type LineFn<'a> =
     dyn Fn(&str, &str, Option<&pb::Audit>, Option<u64>, Map<String, Value>) -> Line + 'a;
 
-/// An operator send or resend, then one line per `secret.reveal` effect
-/// (review H3).
+/// An operator send or resend of a message, or resend of a connection
+/// input, then one line per `secret.reveal` effect (review H3).
 fn turn_lines(
     t: &pb::TurnRecord,
     ctx: &Ctx,
@@ -1144,37 +1144,42 @@ fn turn_lines(
             details.insert("actor".into(), format!("{}/{key}", actor.kind).into());
         }
     };
-    let message = match t.input.as_ref().and_then(|i| i.kind.as_ref()) {
-        Some(pb::input::Kind::Message(m)) => Some(m),
+    // The action, its audit, what it resends, and the message it sends: a
+    // resent connection frame or close (M24 §4.9) has no message (#1396).
+    let operator = match t.input.as_ref().and_then(|i| i.kind.as_ref()) {
+        Some(pb::input::Kind::Message(m)) => match pb::MessageSource::try_from(m.source) {
+            Ok(pb::MessageSource::Operator) => Some(("send", &m.audit, &m.resend_of, Some(m))),
+            Ok(pb::MessageSource::DeadLetterResend) => {
+                Some(("resend", &m.audit, &m.resend_of, Some(m)))
+            }
+            _ => None,
+        },
+        Some(pb::input::Kind::Connection(c)) if !c.resend_of.is_empty() => {
+            Some(("resend", &c.audit, &c.resend_of, None))
+        }
         _ => None,
     };
-    let operator = message.and_then(|m| {
-        let action = match pb::MessageSource::try_from(m.source) {
-            Ok(pb::MessageSource::Operator) => "send",
-            Ok(pb::MessageSource::DeadLetterResend) => "resend",
-            _ => return None,
-        };
-        Some((m, action))
-    });
-    if let Some((m, action)) = operator {
+    if let Some((action, audit, resend_of, message)) = operator {
         let mut details = Map::new();
         actor_label(&mut details);
-        details.insert(
-            "message".into(),
-            m.msg
-                .as_ref()
-                .map(|m| m.name.clone())
-                .unwrap_or_default()
-                .into(),
-        );
-        if !m.resend_of.is_empty() {
-            details.insert("resend_of".into(), m.resend_of.clone().into());
+        if let Some(m) = message {
+            details.insert(
+                "message".into(),
+                m.msg
+                    .as_ref()
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default()
+                    .into(),
+            );
         }
-        out.push(line("turn", action, m.audit.as_ref(), None, details));
+        if !resend_of.is_empty() {
+            details.insert("resend_of".into(), resend_of.clone().into());
+        }
+        out.push(line("turn", action, audit.as_ref(), None, details));
     }
-    // A reveal inside an operator send carries its audit; one by guest code
-    // in any other turn is the actor's, at the turn's logical time.
-    let audit = operator.and_then(|(m, _)| m.audit.as_ref());
+    // A reveal inside an operator send or resend carries its audit; one by
+    // guest code in any other turn is the actor's, at the turn's logical time.
+    let audit = operator.and_then(|(_, audit, _, _)| audit.as_ref());
     for e in t.effects.iter().filter(|e| e.kind == "secret.reveal") {
         let mut details = Map::new();
         details.insert("effect".into(), e.ordinal.into());

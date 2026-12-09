@@ -1787,7 +1787,8 @@ token and reason (`kronik history` and the diff read them). With
 `[audit] sink` set, `kronik serve` also writes one JSON line
 (`kronik.audit/v3`) per audited record to the sink, in log order, at least
 once, from the `audit` cursor in `<data_dir>/export.json`: configuration
-changes, operator sends and resends, each `secret.reveal`, guards that
+changes, operator sends and resends (of a message, or of a connection's
+frame or close), each `secret.reveal`, guards that
 fired (`watch.guard`), the switch of a rollback via replay
 (`rollback.rebase`), the membership commands of a cluster (`cluster.init`,
 `cluster.join` and `cluster.leave`), and the mutations recorded as

@@ -57,7 +57,9 @@ is a log record.
      record each mutating route writes. A new route without one fails.
 2. **What is exported.** An audited item is a record of kind 4–10, 12, 13, 15, 17,
    a rebase's switch (16) or 40, a `TurnRecord` whose input is an `OPERATOR` or
-   `DEAD_LETTER_RESEND` message, or a `secret.reveal` effect of any
+   `DEAD_LETTER_RESEND` message or a resent connection input (a
+   `ConnectionInput` with `resend_of`, M24 §4.9, #1396), or a
+   `secret.reveal` effect of any
    `TurnRecord` (the brief: a reveal "syns i audit"). The export writes one
    JSON line (`kronik.audit/v3` since the amendment below, first
    `kronik.audit/v2`; m28-otel §4.3) per audited item, in LSN order:

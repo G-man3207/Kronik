@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A resent connection frame or close is in the audit export and links to
+  the dead letter's trace (#1396).** `kronik dead-letters resend` of a
+  failed connection frame or close stored the operator's audit on the new
+  turn, but the audit export wrote a `resend` line only for a resent
+  message, so the resend had no line and `kronik audit verify` did not miss
+  one. Its span was also a root with no link to the dead-lettered turn. It
+  now gets one `resend` line, with the token, the reason, the actor (per
+  `[otel] actor_keys`) and `resend_of`, and never the frame, the close
+  reason or the connection id; a `secret.reveal` in that turn carries the
+  same audit. Its span links to the dead-lettered turn with `kronik.link =
+  "resend"`, as a resent message's does. An operator close keeps its
+  `connection.close` event and has no turn line.
 - **The Go SDK no longer reads a blob body of 4 GiB or more as a short one
   (#1394).** `Request.Body`, `FetchResponse.Body` and a connection request's
   body converted the blob's 64-bit size to `int`, which has 32 bits in a

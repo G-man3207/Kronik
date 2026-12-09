@@ -616,6 +616,91 @@ fn reveals_get_a_line_each() {
     assert!(export(8, &Record::TurnBegin(pb::TurnBegin::default())).is_empty());
 }
 
+/// A connection input of `counter/<SUBJECT>`, with the operator's audit
+/// and `resend_of` when it is a resend (M24 §4.9).
+fn connection_turn(event: pb::connection_input::Event, resend_of: &str) -> pb::TurnRecord {
+    pb::TurnRecord {
+        actor: Some(pb::ActorRef {
+            kind: "counter".into(),
+            key: SUBJECT.into(),
+        }),
+        logical_time_ms: WALL + 7,
+        input: Some(pb::Input {
+            kind: Some(pb::input::Kind::Connection(pb::ConnectionInput {
+                connection: "c-NEEDLE-connection".into(),
+                route: "/chat/{key}/ws".into(),
+                event: Some(event),
+                resend_of: resend_of.into(),
+                audit: audit("replay the frame"),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
+/// #1396: a resent connection frame or close is an operator action, as a
+/// resent message is: one `resend` line with the audit and `resend_of`,
+/// never the frame, the close reason or the connection id. `audit verify`
+/// misses it when the sink lacks it. An operator close has its
+/// `connection.close` event instead, and no line of its own.
+#[test]
+fn a_connection_resend_has_a_resend_line() {
+    let frame = pb::connection_input::Event::Frame(pb::ConnectionFrame {
+        seq: 3,
+        frame: Some(pb::Frame {
+            kind: pb::frame::Kind::Text as i32,
+            data: Some(pb::Sealable::new_plain(Some(SUBJECT.into()), BODY)),
+            ..Default::default()
+        }),
+    });
+    let close = pb::connection_input::Event::Close(pb::ConnectionClose {
+        cause: pb::CloseCause::Client as i32,
+        reason: Some(pb::Sealable::new_plain(Some(SUBJECT.into()), BODY)),
+        ..Default::default()
+    });
+    for event in [frame, close.clone()] {
+        let record = Record::TurnRecord(connection_turn(event, "main:12"));
+        // The line as the action makes it, not as `lines` does.
+        let want = Line {
+            schema: "kronik.audit/v3".into(),
+            lsn: Some(5),
+            source: None,
+            effect: None,
+            kind: "turn".into(),
+            action: "resend".into(),
+            at_wall_ms: WALL,
+            token_id: "token:ci".into(),
+            reason: "replay the frame".into(),
+            reason_truncated: false,
+            branch: "main".into(),
+            epoch: None,
+            details: serde_json::json!({
+                "actor": format!("counter/{}", hashed("counter", SUBJECT)),
+                "resend_of": "main:12",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            record_hash: record_hash(&record, sealer()).unwrap(),
+        };
+        let got = export(5, &record);
+        assert_eq!(got, std::slice::from_ref(&want));
+        let json = got[0].to_json();
+        for needle in [SUBJECT, BODY, "NEEDLE-connection"] {
+            assert!(!json.contains(needle), "{needle} leaked: {json}");
+        }
+        let expected = expected_record(5, &record);
+        let r = verify(&expected, &[want], 0, 5);
+        assert!(r.complete, "{r:?}");
+        let r = verify(&expected, &[], 0, 5);
+        assert_eq!(r.missing.len(), 1, "{r:?}");
+    }
+    let operator_close = Record::TurnRecord(connection_turn(close, ""));
+    assert!(export(6, &operator_close).is_empty());
+    assert!(expected_record(6, &operator_close).is_empty());
+}
+
 /// Review M2: a reseal rewrites sealed payloads only; the hash, over the
 /// record with each sealable reduced to its subject tag, is unchanged.
 #[test]
