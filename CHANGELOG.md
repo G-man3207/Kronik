@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The close of an open turn after three `UNAVAILABLE` starts keeps the
+  effect its last attempt made (#1426).** On the third such start, the re-run
+  could fsync a new call or fetch and then end `UNAVAILABLE` with no retries
+  left. The close read the turn's recorded effects before the applier had
+  that result, so the closing record left it out: a call there was neither
+  an orphan nor compensated, and the turn's history did not show it. The
+  close now waits until that result is applied, as the in-start retry
+  already did (#1241). A node that fails meanwhile leaves the turn open for
+  the next start (ADR 0148).
 - **A failed erasure commit during an open turn no longer leaves the
   subject's SQL rows behind (#1425).** When the `Erasure` record failed to
   commit after the keys were deleted, the node hid the subject's rows and

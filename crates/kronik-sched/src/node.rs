@@ -1809,8 +1809,10 @@ impl Node {
                         )
                         .await;
                 }
-                // The last attempt may have noted an LSN this loop did not take.
-                let _ = self.take_unavailable_result(&execution_id);
+                // The last attempt may have noted an LSN this loop did not
+                // take: a close below reads open_effects only once it is
+                // applied (#1426).
+                let last = self.take_unavailable_result(&execution_id);
                 // A prerequisite that is still unavailable after this
                 // start's retries is not retried at every later start for
                 // ever: once its starts are spent, the turn is closed
@@ -1820,7 +1822,8 @@ impl Node {
                 if self.fatal().is_none()
                     && matches!(&result, Err(error) if error.code == ErrorCode::Unavailable)
                 {
-                    match Box::pin(self.close_exhausted_unavailable_rerun(begin, born)).await {
+                    match Box::pin(self.close_exhausted_unavailable_rerun(begin, last, born)).await
+                    {
                         Ok(Some(closed)) => result = Ok(closed),
                         Ok(None) => left_open = true,
                         Err(error) => result = Err(error),
@@ -1874,7 +1877,7 @@ impl Node {
     }
 
     /// Resolves once `lsn` is applied, or the node is fatal (#1241).
-    async fn wait_applied_or_fatal(&self, lsn: u64) -> Result<(), ApiError> {
+    pub(crate) async fn wait_applied_or_fatal(&self, lsn: u64) -> Result<(), ApiError> {
         tokio::select! {
             biased;
             () = self.store.applied.wait(lsn) => Ok(()),
