@@ -1,6 +1,6 @@
 # Kronik
 
-![Kronik: infrastructure that remembers. A recorded booking timeline forks at change #128; of 1,482 requests from yesterday replayed through it, 1,445 get the same answer and 37 a new one, and the change waits for a yes from Product.](docs/media/kronik-hero.png)
+![Kronik: infrastructure that remembers. A recorded booking timeline forks at change #128; of 1,482 requests from yesterday replayed through it, 1,445 get the same answer and 37 a new one, and the change waits for a human's approval.](docs/media/kronik-hero.png)
 
 Kronik is a source-available runtime in which a system is a deterministic
 function of its history. Every input, every effect result and every state
@@ -27,13 +27,15 @@ a reviewer signs in with OIDC to read a diff and approve it.
 
 ![Record, replay, decide, promote](docs/media/kronik-how-it-works.png)
 
-1. **Record.** Every request, outside call, timer, clock reading and random
-   number is written to the log before anything is answered.
-2. **Replay.** A proposed change forks the history and runs yesterday's
-   traffic through the new code. Outside calls get their recorded answers,
-   so nothing is sent twice.
+1. **Record.** Every request, outside call and timer is written to the log
+   before anything is answered, with each turn's time and random seed.
+2. **Replay.** A proposed change forks the history and runs recorded
+   traffic through the new code: the last hour by default, or a day with
+   `--window 24h`. Outside calls get their recorded answers, so nothing is
+   sent twice.
 3. **Decide.** The behavior diff shows what would answer, call or store
-   differently. Your policy says whether a person approves it.
+   differently. Your policy decides whether the change may go live, needs a
+   person's approval, or is denied.
 4. **Promote.** Kronik switches the code at one point in the log.
    `kronik watch` then compares errors and latency with the time before,
    and the policy's guards can roll the change back on their own.
