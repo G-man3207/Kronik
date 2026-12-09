@@ -3,6 +3,8 @@
 package kronik
 
 import (
+	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -290,6 +292,22 @@ func TestBlobBodiesAreReadLazilyAndOnce(t *testing.T) {
 	}
 	if b, ok := res.Blob(); !ok || b.Hash != ref.Hash {
 		t.Error("response blob")
+	}
+}
+
+// A blob's size is a uint64 and a wasm32 guest's int has 32 bits: a body
+// that no slice can hold fails before any read, rather than read as its
+// size's low bits. scripts/ci.sh sdks also runs this with GOARCH=386.
+func TestABlobBodyLargerThanAnIntFails(t *testing.T) {
+	for _, size := range []uint64{1 << 31, 1 << 32, 1<<32 + 100, math.MaxUint64} {
+		if size <= math.MaxInt {
+			continue // a 64-bit int holds it: reading it would allocate it
+		}
+		body, err := readBlob(BlobRef{Hash: "b3:" + strings.Repeat("ab", 32), Size: size})
+		var e *Error
+		if !errors.As(err, &e) || e.Kind != "blob.too-large" || body != nil {
+			t.Errorf("size %d: %d bytes, %v", size, len(body), err)
+		}
 	}
 }
 

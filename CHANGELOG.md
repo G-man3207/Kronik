@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The Go SDK no longer reads a blob body of 4 GiB or more as a short one
+  (#1394).** `Request.Body`, `FetchResponse.Body` and a connection request's
+  body converted the blob's 64-bit size to `int`, which has 32 bits in a
+  wasm32 guest: a 4 GiB blob read as an empty body without an error, one of
+  4 GiB and 100 bytes as its first 100 bytes, and one of 2 GiB or more as a
+  `blob.range` error. A size that the guest's `int` cannot hold now fails
+  with a `blob.too-large` error that points to `ctx.Blobs.Reader`, before
+  any read. `Blobs.Reader` and smaller bodies are unchanged.
 - **The Action's `promote` no longer passes when the newer run that should
   promote the new head failed (#1393).** When `main` had moved on, `promote`
   skipped an older commit's proposal and exited 0 if any newer push run of

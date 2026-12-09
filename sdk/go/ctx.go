@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -251,8 +252,14 @@ func (Blobs) Get(b BlobRef, off uint64, n int) ([]byte, error) {
 }
 
 // readBlob reads a whole blob: a lazy body. It must fit in the guest's
-// memory (64 MiB by default).
-func readBlob(b BlobRef) ([]byte, error) { return Blobs{}.Get(b, 0, int(b.Size)) }
+// memory (64 MiB by default). A size no slice can hold (an int has 32 bits
+// on wasm32) fails here rather than reach Get as its low bits.
+func readBlob(b BlobRef) ([]byte, error) {
+	if b.Size > math.MaxInt {
+		return nil, newError("blob.too-large", fmt.Sprintf("a blob of %d bytes is too large to read whole", b.Size), "read it in parts with ctx.Blobs.Reader", "blob", nil)
+	}
+	return Blobs{}.Get(b, 0, int(b.Size))
+}
 
 // Reader returns a reader of b: an [io.Reader], [io.ReaderAt] and
 // [io.Seeker].
