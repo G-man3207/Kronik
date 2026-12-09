@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`sudo kronik audit verify` no longer reads the nonroot service's log as
+  root (#1391).** The command opened `branches/main/log` and `export.json`
+  as root, by path: a link that the service user put in a segment's place
+  was followed to a file only root may read, a FIFO there hung the command,
+  and a large file was read whole. Against a data directory that the
+  nonroot service owns, the command now reads only the master key (and the
+  credentials of an `s3://` sink) as root, then gives up root, as `upgrade
+  check` does, and reads the log, `export.json`, the stores and a `file://`
+  sink as that user. A segment or `export.json` is opened only if it is a
+  regular file with one link and at most 4 GiB, without following a link or
+  waiting on a FIFO. A root installation's directory is verified as before.
 - **`kronik blobs get` no longer stops a download that is still moving
   after 30 seconds (#1390).** The download used the event-stream client,
   which gives every body but a live event stream 30 seconds from the start

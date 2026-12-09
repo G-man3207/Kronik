@@ -3230,7 +3230,12 @@ and the sink, `--sink` or `[audit] sink`: a `file://` directory or an
 `s3://` bucket (with `[audit] endpoint` and the `AWS_*` variables). A
 webhook cannot be read back. `--from` defaults to the record before the
 first retained one, `--to` to the audit cursor in `export.json`. It prints
-the report, and exits 1 unless the sink is complete.
+the report, and exits 1 unless the sink is complete. Run as root against a
+data directory that the nonroot service owns, it reads the master key and
+the credentials of an `s3://` sink as root, then gives up root and reads the
+log, `export.json`, the stores and a `file://` sink as that user. A segment or
+`export.json` that is not a regular file with one link, or is larger than
+4 GiB, fails the command.
 
 ```text
 $ kronik audit verify --sink file:///var/log/kronik/audit/

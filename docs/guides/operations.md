@@ -1862,7 +1862,8 @@ that stays down shows in `kronik export status`, in
 
 **Checking a sink.** `kronik audit verify` (no daemon needed; it reads the
 data directory and the master key, which an erasure's `record_hash` is
-keyed with) compares a `file://` or `s3://` sink with the log: every
+keyed with; as root against a nonroot installation it reads the key as root
+and the rest as the data directory's owner) compares a `file://` or `s3://` sink with the log: every
 audited record must have its line, with no extra or conflicting line. It
 checks up to the audit cursor by default, prints what is missing, extra or
 conflicting, and exits 1 unless the sink is complete. A webhook cannot be
