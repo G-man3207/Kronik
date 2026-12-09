@@ -1454,28 +1454,73 @@ mod tests {
         dir: &std::path::Path,
         voters: &[NodeId],
     ) -> Result<Arc<Member>, String> {
+        open_shards(env, dir, voters, 1).await
+    }
+
+    /// A member of `shards` shards, each with its own log under `dir`.
+    async fn open_shards(
+        env: Env,
+        dir: &std::path::Path,
+        voters: &[NodeId],
+        shards: u32,
+    ) -> Result<Arc<Member>, String> {
         std::fs::create_dir_all(dir).unwrap();
-        let state = state_file(dir, 0);
-        if !state.exists() {
-            let p = raft::Persistent {
-                configs: vec![(0, Membership::voters(voters.iter().copied()))],
-                ..Default::default()
-            };
-            wire::save_state(&env, &state, &p).await.unwrap();
+        for s in 0..shards {
+            let state = state_file(dir, s);
+            if !state.exists() {
+                let p = raft::Persistent {
+                    configs: vec![(0, Membership::voters(voters.iter().copied()))],
+                    ..Default::default()
+                };
+                wire::save_state(&env, &state, &p).await.unwrap();
+            }
         }
-        let log = dir.join("log");
+        let dir_of_logs = dir.to_owned();
         let cfg = MemberConfig {
             id: 1,
             dir: dir.to_owned(),
-            shards: 1,
+            shards,
             tick: Duration::from_millis(10),
-            shard: Arc::new(move |_| ShardSetup {
-                log: LogConfig::new(log.clone(), "main".to_owned()),
+            shard: Arc::new(move |s| ShardSetup {
+                log: LogConfig::new(
+                    match s {
+                        SHARD_0 => dir_of_logs.join("log"),
+                        s => dir_of_logs.join(format!("log-{s}")),
+                    },
+                    "main".to_owned(),
+                ),
                 committed: 0,
                 before_write: None,
             }),
         };
         Member::start(&env, cfg, Arc::new(Deaf)).await
+    }
+
+    /// #1400: a lost leadership of a shard above 0 stops that shard's group
+    /// and the member opens it again as a follower, in the same process;
+    /// shard 0's ends the member, whose service manager restarts it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_shard_0s_lost_leadership_ends_the_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let member = open_shards(env, dir.path(), &[1], 2).await.unwrap();
+        let shard_1 = member.group(1).unwrap();
+        shard_1.wait_for(|s| s.role == Some(Role::Leader)).await;
+        shard_1.stop();
+        assert!(shard_1.wait_for(|s| s.fatal.is_some()).await.restartable());
+        assert_eq!(member.fatal(), None);
+        member.restart(1).await.unwrap();
+        let reopened = member.group(1).unwrap();
+        assert!(reopened.status().fatal.is_none());
+        reopened.wait_for(|s| s.role == Some(Role::Leader)).await;
+
+        settled(&member, dir.path()).await;
+        let shard_0 = member.group(SHARD_0).unwrap();
+        shard_0.stop();
+        assert!(shard_0.wait_for(|s| s.fatal.is_some()).await.restartable());
+        let why = member.fatal().expect("shard 0's stop ends the member");
+        assert!(why.starts_with("shard 0: "), "{why}");
+        assert!(member.restart(SHARD_0).await.is_err());
     }
 
     async fn saved_through(dir: &std::path::Path, lsn: Lsn) -> BookFile {

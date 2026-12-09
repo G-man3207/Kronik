@@ -1279,8 +1279,11 @@ Each member needs:
   anyone else: it is mutually authenticated TLS 1.3, but only members need
   it, and the gateway port between them as well (a follower of shard 0
   forwards its gateway to the leader's);
-- a service manager that restarts the daemon (the systemd unit above does):
-  a leader that loses its leadership exits, and comes back as a follower.
+- a service manager that restarts the daemon on failure (the systemd unit
+  above does): a member that loses its leadership of shard 0 exits non-zero,
+  and comes back as a follower. Losing the leadership of another shard does
+  not end the process: that shard's node stops, and the member follows the
+  shard in place while it goes on serving.
 
 ```sh
 # On the first member, with the daemon stopped. Its log and history stay,
