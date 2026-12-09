@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (2026-12-05). The maintainers accepted every numbered
   point as shipped (#1096).
-- **Date:** 2026-12-02
+- **Date:** 2026-12-02, amended 2026-12-09 (#1415)
 
 ## Context
 
@@ -41,8 +41,10 @@ its turn's record is durable, and then once and in seq order (§4.3); a
    that may have run is not sent again: its client gets the error. If its turn
    accepts after all, nobody holds the connection, and it closes as
    `abandoned`, or as `restart` when the node was out of step meanwhile. One
-   that did not get there is sent again while its client waits. Its answer
-   waits until the hub has it.
+   that did not get there is sent again while its client waits: no leader
+   took it, or the shard refused it before queueing its turn with an error
+   worth another try, as when its request body's blob could not be brought
+   there (#1415). Its answer waits until the hub has it.
 4. **Frames to clients.** A committed turn's operations go to the hub with the
    LSN of their record, and the turn ends once they are there; the hub takes a
    record once per connection. The log is the outbox: when a delivery fails,
