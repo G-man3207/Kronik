@@ -18,7 +18,10 @@ until the v1.0 compatibility promise takes effect.
   SDK drops it, and a later write or finish fails with `blob.finished`.
   None of these host errors goes away within a turn, so no retry could
   have succeeded. Go's new `BlobWriter.Close` drops a writer that is
-  abandoned without a failure; it does nothing after `Finish`.
+  abandoned without a failure; it does nothing after `Finish`. The Rust
+  SDK's writer sends a full frame at the next write, flush or finish, so an
+  error takes none of the caller's bytes and a non-empty write never returns
+  `Ok(0)`.
 - **`[log] segment_max_mb = 0` and `segment_max_age_s = 0` are refused at
   startup (#1397).** Either value closed the log segment after every commit
   batch, so a busy node made a new segment file every few milliseconds until

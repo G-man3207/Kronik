@@ -212,13 +212,15 @@ impl BlobWriter {
 }
 
 impl io::Write for BlobWriter {
+    /// Buffers up to a frame of `buf`. A full frame goes to the host at the
+    /// next write, flush or finish, so an error takes none of `buf`, and a
+    /// retry sends the frame once.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let room = FRAME as usize - self.pending.len();
-        let n = buf.len().min(room);
-        self.pending.extend_from_slice(&buf[..n]);
         if self.pending.len() == FRAME as usize {
             self.send().map_err(io::Error::other)?;
         }
+        let n = buf.len().min(FRAME as usize - self.pending.len());
+        self.pending.extend_from_slice(&buf[..n]);
         Ok(n)
     }
 

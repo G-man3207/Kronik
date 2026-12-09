@@ -103,6 +103,30 @@ impl Actor for Files {
                 }
                 Ok(response(&writer.finish()?))
             }
+            "quota" => {
+                // Under the test's 1.5 MiB quota a frame of the write fails,
+                // taking none of the caller's bytes: a retry fails again
+                // rather than answer Ok(0), and puts that fail drop their
+                // writers.
+                let quota = |e: &Error| matches!(e, Error::Blob(BlobError::QuotaExceeded));
+                let quota_io = |e: io::Error| {
+                    e.get_ref()
+                        .and_then(|e| e.downcast_ref::<Error>())
+                        .is_some_and(quota)
+                };
+                let big = vec![0; 2 << 20];
+                let mut writer = blobs.writer();
+                let write = writer.write_all(&big).is_err_and(quota_io);
+                let again = writer.write(&big[..100]).is_err_and(quota_io);
+                let finish = writer.finish().is_err_and(|e| quota(&e));
+                let puts = (0..65)
+                    .filter(|_| blobs.put(&big).is_err_and(|e| quota(&e)))
+                    .count();
+                Ok(Output::json(
+                    200,
+                    &json!({"write": write, "again": again, "finish": finish, "puts": puts}),
+                ))
+            }
             "relay" => {
                 let answer = ctx
                     .http()
