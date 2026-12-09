@@ -241,7 +241,7 @@ fn render_inspect(r: &BlobInspectResponse) -> String {
 
 fn get(ctx: &Ctx, a: GetArgs) -> Result<ExitCode, Error> {
     let target = format!("/v1/blobs/{}/content", segment(&a.hash));
-    let response = ctx.stream(&target)?;
+    let response = ctx.download(&target)?;
     let mut body = response.body;
     if !(200..300).contains(&response.status) {
         let mut text = Vec::new();

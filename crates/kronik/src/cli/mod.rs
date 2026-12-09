@@ -946,21 +946,22 @@ impl Ctx {
     }
 
     /// Opens a streamed GET (a blob's bytes): the status, and the body read
-    /// as it arrives.
-    fn stream(&self, target: &str) -> Result<http::StreamResponse, Error> {
+    /// as it arrives. The daemon may be silent for [`REQUEST_TIMEOUT`] at a
+    /// time, as for any request, however long the whole body takes.
+    fn download(&self, target: &str) -> Result<http::StreamResponse, Error> {
         let endpoint = self
             .endpoint
             .as_ref()
             .map_err(|e| Error::Local(e.clone()))?;
         let token = self.token.as_ref().map_err(|e| Error::Local(e.clone()))?;
-        http::stream(
-            endpoint,
-            target,
-            token.as_deref(),
-            None,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .map_err(|f| Error::Local(failure_error(endpoint, f, "in time")))
+        http::download(endpoint, target, token.as_deref(), REQUEST_TIMEOUT).map_err(|f| {
+            let ms = u64::try_from(REQUEST_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            Error::Local(failure_error(
+                endpoint,
+                f,
+                &format!("within {}", units::duration(ms)),
+            ))
+        })
     }
 
     /// Parses a successful response for human output.

@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik blobs get` no longer stops a download that is still moving
+  after 30 seconds (#1390).** The download used the event-stream client,
+  which gives every body but a live event stream 30 seconds from the start
+  of the request, and the daemon's counting pass before the first byte
+  shared them. A large blob, or one over a slow link, failed with `event
+  stream opening deadline elapsed` and left no file. A download now has the
+  bound of every other request: it fails only when the daemon stays silent
+  for an hour, before the response or between two parts of the body.
+  `kronik events tail` keeps its opening deadline.
 - **`kronik restore --dry-run` no longer creates a `file://` bucket
   directory, and no longer promises the newest snapshot (#1381).** The dry
   run opened the bucket as the shipper does, which makes a missing

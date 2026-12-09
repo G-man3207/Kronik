@@ -3056,10 +3056,12 @@ subject's blob). The bytes go through the secret output matcher, as every
 answer of the daemon does: a secret value in them reads `[secret:NAME]`.
 The daemon reads the blob twice, once to count and check it and once to
 send it, so the transfer has its exact length; a transfer cut short fails
-and leaves no file. `--json` prints the hash, path and bytes written, with
-`-o` only. Only blobs that a record within retention or the state
-references can be read: `BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an
-erased subject's blob.
+and leaves no file. A download may take as long as the blob needs: as for
+every request, it fails with `UNAVAILABLE` only when the daemon stays
+silent for an hour, while it counts or between two parts of the body.
+`--json` prints the hash, path and bytes written, with `-o` only. Only
+blobs that a record within retention or the state references can be read:
+`BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an erased subject's blob.
 
 ```text
 $ kronik blobs get b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9 -o report.pdf
