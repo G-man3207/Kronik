@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Kronik is pre-alpha. The latest `v0.x` release and the latest commit on the
+Kronik is in beta. The latest `v0.x` release and the latest commit on the
 `main` branch receive security fixes. Do not run Kronik in production yet.
 
 ## Reporting a vulnerability
@@ -38,7 +38,7 @@ Do not send real secrets or personal data from a production system.
 ## Security model
 
 Kronik assumes that actor code, foreign images and agents can be faulty or
-hostile, and limits what each of them can do. Kronik is pre-alpha and its
+hostile, and limits what each of them can do. Kronik is in beta and its
 interfaces may still change, but the controls below are implemented and in
 the released versions. The cluster (M16) first shipped in `v0.6.5`; the
 milestone is not yet accepted. Restrict its member port (TCP 7480 by

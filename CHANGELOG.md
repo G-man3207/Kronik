@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Kronik are recorded here. The project is pre-alpha; the
+All notable changes to Kronik are recorded here. The project is in beta; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 

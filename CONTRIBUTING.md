@@ -1,6 +1,6 @@
 # Contributing to Kronik
 
-Kronik is pre-alpha. Before you change anything, read
+Kronik is in beta. Before you change anything, read
 [the build brief](https://github.com/G-man3207/Kronik/wiki/Build-Brief), the
 English translation of the original
 [Swedish build brief](https://github.com/G-man3207/Kronik/wiki/Build-Brief-Original-Swedish).
