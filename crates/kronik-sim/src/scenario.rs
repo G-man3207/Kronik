@@ -1786,7 +1786,11 @@ impl World {
             })
             .await
         {
-            return self.violation(format!("reading the log: {e}"));
+            // Since #1253 a hole below `applied` fails this read, so the
+            // rebuild check below reports it here.
+            return self.violation(format!(
+                "reading the log through lsn {applied} to rebuild the live state: {e}"
+            ));
         }
         type Turn = (Lsn, String, u64, Option<String>);
         let mut keys: BTreeMap<(String, String), Turn> = BTreeMap::new();

@@ -82,7 +82,9 @@ const MUTANTS: &[Mutant] = &[
         name: "no-truncate-tail",
         mutation: Mutation::Log(kronik_log::Mutation::NoTruncateTail),
         scenario: "counter",
-        caught_by: "!= rebuilt",
+        // The records appended after the torn tail leave a hole below the
+        // applied LSN, which the read for the rebuild refuses (#1409).
+        caught_by: "to rebuild the live state: STORAGE_CORRUPT",
     },
     Mutant {
         name: "no-dir-sync",
