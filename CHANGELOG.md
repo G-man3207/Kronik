@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An operator's message that a shard's leader drops when it loses the shard
+  goes to the next leader (#1427).** A `kronik send` to an actor of another
+  shard that was still queued when that shard's leader lost its leadership,
+  or that the worker had taken but not begun, was answered `UNAVAILABLE` as
+  if it might have run: the command did not send it again and told the
+  operator to check the history, which was empty. Such an input is now
+  answered `NOT_LEADER` as not queued, so the sender sends it to the next
+  leader, where it runs once. A turn that had begun keeps the answer that it
+  may have run. A sender on another member than the old leader still gives
+  the request up, and says the message may have run, when it hears from the
+  next leader before that answer arrives (ADR 0172, 0173).
 - **A leadership transfer that was given up no longer deposes the leader
   (#1416).** A transfer sends `TimeoutNow` to its caught-up target and gives
   up after an election timeout, after which the leader accepts new entries.

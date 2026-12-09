@@ -4,7 +4,7 @@
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-01)
 - **Date:** 2026-12-01, amended 2026-12-06 (#1170), 2026-12-07 (#1237) and
-  2026-12-09 (#1415)
+  2026-12-09 (#1415, #1427)
 
 ## Context
 
@@ -69,6 +69,18 @@ blobs they reference that cannot be brought to the shard's store, is a
 refusal before their turns were queued and is answered as one: each input of
 the batch gets `UNAVAILABLE` with `not_queued`, from the member that leads the
 shard and when the sender's own member leads it (amended 2026-12-09, #1415).
+
+A leader that loses the shard (`Node::halt`) before an input's turn began did
+not run it either: the input was still in its actor's queue, or the worker
+took it and stopped at the node's check before anything of the turn was
+appended. Each such input is answered `NOT_LEADER` with `not_queued`, so an
+operator's message is sent again to the shard's next leader and runs there
+once. A turn that got past that check can have committed and keeps the answer
+that it may have run. The answer reaches the sender when the sender's own
+member led the shard. A sender on another member gives the request up as
+soon as it hears from the shard's next leader (ADR 0172), which can be
+before the deposed leader's answer arrives: that is a lost answer, and the
+message may have run (amended 2026-12-09, #1427).
 
 A ping can wait behind a large batch that is still uploading, but only
 behind what the kernel's send buffer holds. The old 10 s bound covered the

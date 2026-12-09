@@ -301,6 +301,96 @@ async fn a_pre_queue_refusal_is_not_reported_as_may_have_run() {
     absent(&two.one, "one-stopped");
 }
 
+/// #1427: shard 1's leader loses the shard with an operator's message
+/// queued behind a turn whose record is in its log. The queued message did
+/// not begin: it goes to the next leader and runs there once. The turn
+/// ahead of it may have run, says so, and is not sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_queued_when_the_leadership_goes_runs_on_the_next_leader() {
+    let (dir, next_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (armed, reached) = (dir.path().join("armed"), dir.path().join("reached"));
+    let hold = kronik_sched::TestHold {
+        point: kronik_sched::HoldPoint::RecordAppended,
+        armed: armed.clone(),
+        reached: reached.clone(),
+    };
+    let two = two::Two::start_holding(dir.path(), None, Some(hold)).await;
+    let api = Arc::new(Api::new(two.zero.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![two.zero.clone(), two.one.clone()],
+        records: AtomicUsize::new(0),
+    })));
+    let counter = std::fs::read(format!("{}/counter.wasm", common::GUESTS)).unwrap();
+    let audit = pb::Audit {
+        token_id: "test".into(),
+        reason: "deploy".into(),
+        ..Default::default()
+    };
+    let authority = two.zero.local_operator_authority().unwrap();
+    two.zero
+        .deploy(&counter, audit, false, authority)
+        .await
+        .unwrap();
+    two.copy().await;
+
+    let actor = "counter/one-halt";
+    let send = || {
+        let api = api.clone();
+        tokio::spawn(async move {
+            let path = format!("/v1/actors/{actor}/messages");
+            call(
+                &api,
+                "POST",
+                &path,
+                json!({"name": "increment", "reason": "test"}),
+            )
+            .await
+        })
+    };
+    std::fs::write(&armed, b"").unwrap();
+    let appended = send();
+    two::until("the first turn's record is appended", || reached.exists()).await;
+    let queued = send();
+    let one = ActorRef::parse(actor).unwrap();
+    two::until("the second message is queued", || {
+        two.one.queued_jobs(&one) == 1
+    })
+    .await;
+
+    let next = two.another_one(next_dir.path()).await;
+    two.link.replace(1, &next);
+    two.one.halt("shard 1's leadership went".into());
+
+    let (s, v) = queued.await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = appended.await.unwrap();
+    assert_eq!(s, 503, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("may have run"),
+        "{v}"
+    );
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("kronik history {actor}")),
+        "{v}"
+    );
+    let after = Api::new(two.zero.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![two.zero.clone(), next.clone()],
+        records: AtomicUsize::new(0),
+    }));
+    let path = format!("/v1/actors/{actor}/history");
+    let (hs, history) = settled(&after, "GET", &path, Value::Null).await;
+    assert_eq!(hs, 200, "{history}");
+    let turns = history["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1, "{history}");
+    assert_eq!(turns[0]["outcome"]["kind"], "committed");
+    std::fs::remove_file(&armed).unwrap();
+}
+
 fn ids(list: &Value, field: &str) -> Vec<String> {
     list.as_array()
         .unwrap()
