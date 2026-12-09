@@ -11,8 +11,10 @@ Installs kronik from a release after verifying its GitHub OIDC attestation, then
 - promote: promotes the proposal the verify job made (input proposal),
   approving it first when the policy requires an approval and a reviewer
   of the job's GitHub environment approved this run; skipped when the
-  branch moved on and a newer push run of this workflow exists to promote the
-  new head; failed when the branch moved and no such run exists.
+  branch moved on and a newer push run of this workflow for the new head is
+  queued, running or finished with success; failed when the branch moved and
+  no such run exists (a newer run that failed or was cancelled promotes
+  nothing).
 
 Standard library only. The inputs come as INPUT_* variables; KRONIK_URL and
 KRONIK_TOKEN reach kronik through its environment, never its command line.
@@ -47,6 +49,8 @@ BOT = "github-actions[bot]"
 CONCLUSIONS = {"allow": "success", "require_approval": "neutral", "deny": "failure", "none": "neutral"}
 TITLES = {"allow": "ALLOW", "require_approval": "APPROVAL REQUIRED", "deny": "DENY", "none": "NOTHING TO PROPOSE"}
 PASSING = ("allow", "require_approval", "none")
+# The statuses of a workflow run that has not finished, so can still promote.
+LIVE_RUN = ("requested", "queued", "pending", "waiting", "in_progress")
 SUMMARY_LIMIT = 65000  # the Checks API takes at most 65535 characters
 # Events whose pull request code is_fork cannot judge: refused unless
 # allow-forks (they can run a fork's code with the secrets).
@@ -535,9 +539,11 @@ def head_of_ref():
     return head
 
 
-def newer_push_run(sha):
-    """Whether a push run of this workflow, newer than this run, exists for
-    GITHUB_REF at another commit. API errors raise: fail closed."""
+def newer_push_run(head):
+    """Whether a push run of this workflow, newer than this run, can still
+    promote `head`, GITHUB_REF's current commit: it has not finished, or it
+    finished with success. A run that failed, was cancelled or ran another
+    commit promotes nothing. API errors raise: fail closed."""
     repo, ref = env("GITHUB_REPOSITORY"), env("GITHUB_REF")
     workflow = env("GITHUB_WORKFLOW_REF").split("@", 1)[0].rsplit("/", 1)[-1]
     if not workflow:
@@ -549,7 +555,12 @@ def newer_push_run(sha):
         raise Failure(f"GitHub API GET {path}: no workflow_runs list in the answer")
     # Run ids grow with time; the newest runs come first.
     me = int(env("GITHUB_RUN_ID"))
-    return any(int(run.get("id") or 0) > me and run.get("head_sha") != sha for run in runs)
+    return any(
+        int(run.get("id") or 0) > me
+        and run.get("head_sha") == head
+        and (run.get("status") in LIVE_RUN or (run.get("status"), run.get("conclusion")) == ("completed", "success"))
+        for run in runs
+    )
 
 
 def promote(event):
@@ -568,12 +579,13 @@ def promote(event):
             # An older commit's proposal would put its code back over the
             # newer commit's; skip only if a newer run will promote the newer one.
             moved = f"{env('GITHUB_REF')} moved from {sha[:12]} to {head[:12]}"
-            if not newer_push_run(sha):
+            if not newer_push_run(head):
                 cmd = shlex.join(["kronik", "promote", pid, "--reason", reason])
                 r["extra"] = f"Not promoted: {moved}, and no newer run of this workflow will promote it."
                 report(r, render(r)[1])
                 raise Failure(
-                    f"Kronik did not promote {pid}: {moved}, and no newer push run of this workflow exists to promote it. "
+                    f"Kronik did not promote {pid}: {moved}, and no newer push run of this workflow can promote the new head "
+                    f"(none is queued or running, or finished with success). "
                     f"Re-run the workflow for the new head, or, if {pid} is still wanted, run: {cmd}"
                 )
             r["status"] = "skipped"

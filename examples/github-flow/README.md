@@ -189,6 +189,7 @@ What does not happen:
 - A pull request from a fork is not proposed. The job's `if:` skips it, and
   so does the action.
 - A promote for a commit that is no longer main's head promotes nothing: it is
-  skipped when a newer push run of the workflow exists to promote the new
-  head, and fails otherwise.
+  skipped when a newer push run of the workflow for the new head is queued,
+  running or finished with success, and fails otherwise, also when the newer
+  run failed or was cancelled.
 - Without the reviewer's approval, nothing is approved or promoted.
