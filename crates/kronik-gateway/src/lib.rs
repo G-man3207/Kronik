@@ -1411,11 +1411,14 @@ impl Gateway {
                 format!("storing the request body: {other}"),
             ),
         };
-        // A preview's space has room for this body, or the request is
-        // refused before a byte is stored.
+        // A preview's space has room for this body's file, or the request
+        // is refused before a byte is stored.
         if let Some(budget) = &budget {
             budget.seed(&store, space).await.map_err(stored)?;
-            if content_length(req).is_some_and(|len| len > budget.remaining()) {
+            let sealed = keys.as_ref().is_some_and(|k| k.seal.is_some());
+            if content_length(req)
+                .is_some_and(|len| kronik_blob::format::file_len(len, sealed) > budget.remaining())
+            {
                 return Err(preview_full(budget.limit()));
             }
         }

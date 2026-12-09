@@ -544,9 +544,10 @@ pub struct Fork {
     pub live_allowlist: Vec<String>,
     /// How long a preview fork lives unless created with `--ttl` (M11).
     pub preview_ttl: Dur,
-    /// What a preview's blob space holds: its uploads and what its turns
-    /// write (M25 §6.4). Past it, an upload is 409 PREVIEW_FULL. "0B": no
-    /// cap.
+    /// What a preview's blob space holds, in bytes of blob files on disk
+    /// (headers and frame overhead included): its uploads and what its
+    /// turns write (M25 §6.4). Past it, an upload is 409 PREVIEW_FULL.
+    /// "0B": no cap.
     pub preview_blob_bytes: Size,
 }
 

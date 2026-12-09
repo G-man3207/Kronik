@@ -712,7 +712,7 @@ the script for the real clouds, are described in the design's §9.
 |---|---|---|
 | `live_allowlist` | `[]` | Hosts that forks may call live: an effect with no recording that is a `GET` without secret headers to a listed host, whose grant's effective delivery class is `replay-safe`, goes out for real. Anything else never leaves a fork |
 | `preview_ttl` | `"24h"` | How long a preview fork lives unless `kronik preview create --ttl` says otherwise; see [previews](#previews) |
-| `preview_blob_bytes` | `"256MiB"` | What a preview's blob space holds: its uploads and the blobs its turns write, which no collector sweeps while it lives (the space is deleted with the preview). Past it an upload is `409 PREVIEW_FULL` and a turn's write answers `quota-exceeded`. `"0B"`: no cap |
+| `preview_blob_bytes` | `"256MiB"` | What a preview's blob space holds, in bytes of blob files on disk (each file's 512-byte header and frame overhead included): its uploads and the blobs its turns write, which no collector sweeps while it lives (the space is deleted with the preview). Past it an upload is `409 PREVIEW_FULL` and a turn's write answers `quota-exceeded`. `"0B"`: no cap |
 
 ### [simulators.model]
 

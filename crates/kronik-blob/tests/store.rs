@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use common::{TestKeys, content, derived, object, open, open_with, put, put_in};
 use kronik_blob::format::{self, FRAME_SIZE, FrameKey, HEADER_LEN, Header, SEALED_OVERHEAD};
-use kronik_blob::{BlobError, BlobMeta, BlobStore, NoKeys, Space, StoreConfig};
+use kronik_blob::{
+    BlobError, BlobKeys, BlobMeta, BlobStore, NoKeys, Space, SpaceBudget, StoreConfig,
+};
 use kronik_core::env::Env;
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
 
@@ -855,5 +857,95 @@ async fn adopt_names_a_received_file_as_it_is() {
     assert!(matches!(
         store.adopt(Some(&part), &wrong, &lease).await,
         Err(BlobError::Corrupt { .. })
+    ));
+}
+
+/// Writes `data` as one blob of `space`, charged to `budget`.
+async fn put_budgeted(
+    store: &Arc<BlobStore>,
+    space: &Space,
+    budget: &Arc<SpaceBudget>,
+    keys: Option<BlobKeys>,
+    data: &[u8],
+) -> Result<BlobMeta, BlobError> {
+    let lease = store.leases().take("test");
+    let mut w = store
+        .writer(space.clone(), keys, u64::MAX, lease)
+        .await?
+        .with_budget(budget.clone());
+    w.write(data).await?;
+    let meta = w.finish().await?;
+    store.ensure_durable(space, &[meta.id]).await?;
+    Ok(meta)
+}
+
+/// The bytes of the object files under a space's root.
+fn object_bytes(root: &Path) -> u64 {
+    let mut total = 0;
+    for shard in std::fs::read_dir(root.join("objects")).unwrap() {
+        for file in std::fs::read_dir(shard.unwrap().path()).unwrap() {
+            total += file.unwrap().metadata().unwrap().len();
+        }
+    }
+    total
+}
+
+/// Issue #1377: a space's budget counts the bytes its objects take on
+/// disk, the header and every frame's overhead included, and seeds with
+/// the same unit, so distinct 1-byte blobs cannot fill a preview's space
+/// past `[fork] preview_blob_bytes`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_budget_counts_the_bytes_its_objects_take_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let space = Space::Fork("f-0123456789ab".into());
+    let root = dir.path().join("branches/f-0123456789ab/blobs");
+    let limit = 8 * 1024;
+    {
+        let store = open(dir.path()).await;
+        let budget = SpaceBudget::new(limit);
+        // An empty blob is a header on disk.
+        put_budgeted(&store, &space, &budget, None, b"")
+            .await
+            .unwrap();
+        assert_eq!(budget.used(), HEADER_LEN as u64);
+        // Distinct 1-byte blobs until the space is full.
+        let (mut stored, mut full) = (0, None);
+        for byte in 0..=u8::MAX {
+            match put_budgeted(&store, &space, &budget, None, &[byte]).await {
+                Ok(_) => stored += 1,
+                Err(e) => {
+                    full = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(full, Some(BlobError::SpaceFull { limit: l }) if l == limit),
+            "{full:?} after {stored} blobs"
+        );
+        assert_eq!(
+            stored,
+            (limit - HEADER_LEN as u64) / format::file_len(1, false)
+        );
+        assert_eq!(budget.used(), object_bytes(&root));
+        assert!(object_bytes(&root) <= limit);
+    }
+    // A new process seeds with the bytes on disk; a sealed blob that just
+    // fits the rest is stored, and the space is then full.
+    let store = open(dir.path()).await;
+    let on_disk = object_bytes(&root);
+    let limit = on_disk + format::file_len(1000, true);
+    let budget = SpaceBudget::new(limit);
+    budget.seed(&store, &space).await.unwrap();
+    assert_eq!(budget.used(), on_disk);
+    let keys = TestKeys::default().keys("alice", 1, true);
+    put_budgeted(&store, &space, &budget, Some(keys), &content(40, 1000))
+        .await
+        .unwrap();
+    assert_eq!(budget.used(), limit);
+    assert_eq!(object_bytes(&root), limit);
+    assert!(matches!(
+        put_budgeted(&store, &space, &budget, None, b"z").await,
+        Err(BlobError::SpaceFull { .. })
     ));
 }

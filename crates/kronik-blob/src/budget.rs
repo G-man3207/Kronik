@@ -3,11 +3,15 @@
 //! preview's URL can upload into it and the collector never sweeps a fork's
 //! space (it goes with the fork).
 //!
-//! Writers charge the plaintext bytes they accept and give them back when
-//! they name no new object: aborted, dropped unfinished, or claiming an
-//! object of the same identity that is there already. The first charge
-//! seeds the budget with the bytes of the objects already in the space, so
-//! a daemon restart does not reset it.
+//! The unit is the bytes a blob's file takes on disk: its header, its
+//! frames and each frame's overhead, so a 1-byte blob costs its 517 bytes
+//! and distinct tiny blobs cannot fill the disk while the count stays at
+//! the limit. Writers charge that as they accept plaintext and give it
+//! back when they name no new object: aborted, dropped unfinished, or
+//! claiming an object of the same identity that is there already. The
+//! first charge seeds the budget with the lengths of the object files
+//! already in the space, the same unit, so a daemon restart does not reset
+//! it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
