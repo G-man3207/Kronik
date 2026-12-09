@@ -320,7 +320,8 @@ is refused unless `--force`):
    `DIR/branches/main/log/`; segments must be contiguous and reach past `L`.
 3. Download every component the snapshot's deployments and the segments'
    deployments name into `DIR/code/`.
-4. Install the snapshot (§3: `state.db`, `sql/`, `keys/secrets.db`).
+4. Install the snapshot (§3: `state.db`, `sql/`, `keys/secrets.db`; a
+   snapshot without `secrets.db` removes the directory's, with its WAL).
 5. Print the snapshot LSN, the first and last LSN in the restored log, the
    skipped snapshots (if any) and the state hash at `L`; `kronik serve`
    then applies the log from `L + 1`. The last LSN and the skipped
