@@ -94,6 +94,21 @@ test('bodies, JSON and requests', () => {
   assert.equal(encodeBody('hi').contentType, 'text/plain; charset=utf-8');
   assert.equal(encodeBody({ a: 1n }).contentType, 'application/json');
   assert.equal(toJson({ small: 5n, big: 2n ** 60n }), '{"small":5,"big":"1152921504606846976"}');
+  assert.equal(toJson({ n: 1, s: 'å' }), '{"n":1,"s":"å"}');
+  assert.equal(toJson({ s: 'null', n: null, big: 5n }), '{"s":"null","n":null,"big":5}');
+  // #1404: NaN and the infinities are not JSON, as in the other SDKs, also
+  // nested and next to a bigint; log text writes them as null.
+  const nonFinite = [NaN, Infinity, -Infinity, { x: Infinity }, [1, -Infinity], { a: [{ n: NaN }] }, { big: 5n, n: NaN }, { n: null, v: { toJSON: () => NaN } }];
+  for (const value of nonFinite) {
+    assert.throws(() => toJson(value), (e: unknown) => e instanceof KronikError && e.kind === 'json' && /kronik explain message/.test(e.message));
+  }
+  assert.throws(() => encodeBody({ x: NaN }), KronikError);
+  assert.throws(() => Frame.json(Infinity), KronikError);
+  assert.equal(toJson({ x: NaN, big: 5n }, 'null'), '{"x":null,"big":5}');
+  // What JSON.stringify does not write is not checked.
+  const inherited = Object.assign(Object.create({ hidden: NaN }), { n: null });
+  assert.equal(toJson(inherited), '{"n":null}');
+  assert.equal(toJson({ at: new Date(0), n: null, v: { toJSON: () => 1 } }), '{"at":"1970-01-01T00:00:00.000Z","n":null,"v":1}');
   assert.throws(() => json(new TextEncoder().encode('{'), 'the body', 'message'), /the body is not the expected JSON.*kronik explain message/);
   const req = new Request({
     method: 'GET',
