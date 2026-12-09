@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A secret that spells a fleet phase no longer stops the event feed
+  (#1376).** An operational event read a fleet-state record's phase back
+  from its `phase` detail, which the audit scrubber rewrites wherever a
+  secret's bytes occur, so a secret such as `active` or `a` turned the
+  phase into a marker. The projection then failed with `STORAGE_CORRUPT`:
+  `kronik events` and the events API stopped at that record, and a webhook
+  retried it without advancing, leaving every later event undelivered. The
+  phase now comes from the typed `FleetState` record, as ADR 0105 requires.
 - **A restore that cannot list `keystore/` fails with the store's error
   (#1375).** Any error listing the bucket's keystore backups, such as a
   denied list or an I/O error, was taken for a bucket without a backup. A
