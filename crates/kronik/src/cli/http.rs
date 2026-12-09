@@ -580,6 +580,29 @@ pub(super) fn stream(
         last_event_id,
         cancelled,
         CONNECT_TIMEOUT,
+        None,
+    )
+}
+
+/// Opens a streamed GET of a download (a blob's bytes) over the same
+/// transport. It has no opening deadline: the daemon may stay silent for
+/// `silence` before the head, which covers its counting pass, and then
+/// between two blocks of the body, however long the whole body takes, as
+/// an ordinary request may (ADR 0021).
+pub(super) fn download(
+    endpoint: &Endpoint,
+    target: &str,
+    bearer: Option<&str>,
+    silence: Duration,
+) -> Result<StreamResponse, Failure> {
+    stream_with_opening(
+        endpoint,
+        target,
+        bearer,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        silence,
+        Some(silence),
     )
 }
 
@@ -593,6 +616,7 @@ fn stream_with_opening(
     last_event_id: Option<&str>,
     cancelled: Arc<AtomicBool>,
     opening: Duration,
+    silence: Option<Duration>,
 ) -> Result<StreamResponse, Failure> {
     // Targets are built from constant paths and encoded query values, never
     // raw input, and the cursor is a bounded field value: refusals happen
@@ -627,7 +651,9 @@ fn stream_with_opening(
                 ))));
                 return;
             };
-            runtime.block_on(pump(&endpoint, request, stop, opened, blocks, opening));
+            runtime.block_on(pump(
+                &endpoint, request, stop, opened, blocks, opening, silence,
+            ));
         })
         .map_err(|e| {
             Failure::Io(io::Error::other(format!(
@@ -656,7 +682,9 @@ fn stream_with_opening(
 /// Reads one response over the transport, reports the head to the waiting
 /// caller, then forwards the body to [`ChannelBody`] until it ends, the
 /// caller cancels, or the opening deadline (which only an API error body, a
-/// non-SSE or failed response, still meets) elapses.
+/// non-SSE or failed response, still meets) elapses. With `silence`, a
+/// download's, no body has the opening deadline; each wait for a block is
+/// bounded by `silence` instead.
 // The SSE reader's wall-clock deadline is the client's own transport
 // concern, not ADR 0004's Env (this runs on the operator's terminal).
 #[allow(clippy::disallowed_methods)]
@@ -667,6 +695,7 @@ async fn pump(
     opened: std::sync::mpsc::Sender<Opening>,
     blocks: tokio::sync::mpsc::Sender<io::Result<Bytes>>,
     opening: Duration,
+    silence: Option<Duration>,
 ) {
     let started = Instant::now();
     let (status, content_type, body) = match open_head(endpoint, request, &cancelled, opening).await
@@ -679,11 +708,12 @@ async fn pump(
     };
     // API error bodies retain the opening deadline instead of hanging at
     // startup; a successful SSE body may idle indefinitely.
-    let deadline = (!is_live_sse(status, content_type.as_deref())).then(|| started + opening);
+    let deadline = (silence.is_none() && !is_live_sse(status, content_type.as_deref()))
+        .then(|| started + opening);
     if opened.send(Ok((status, content_type))).is_err() {
         return;
     }
-    forward(body, blocks, &cancelled, deadline).await;
+    forward(body, blocks, &cancelled, deadline, silence).await;
 }
 
 /// A successful SSE response: the only body allowed to idle indefinitely.
@@ -770,16 +800,20 @@ async fn open_head(
 
 /// Forwards the body one bounded block at a time, so a slow consumer applies
 /// backpressure to the daemon. Cancellation ends the stream at once.
+/// `silence` bounds each wait for the daemon's next block, not the time a
+/// block waits for the consumer.
 #[allow(clippy::disallowed_methods)]
 async fn forward(
     mut body: Incoming,
     blocks: tokio::sync::mpsc::Sender<io::Result<Bytes>>,
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
+    silence: Option<Duration>,
 ) {
     let mut check = tokio::time::interval(Duration::from_millis(250));
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pending = None;
+    let mut waiting = Instant::now();
     loop {
         tokio::select! {
             biased;
@@ -796,12 +830,25 @@ async fn forward(
                         .await;
                     return;
                 }
+                if let Some(limit) = silence
+                    && pending.is_none()
+                    && waiting.elapsed() >= limit
+                {
+                    let _ = blocks
+                        .send(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("the daemon sent nothing for {limit:?}"),
+                        )))
+                        .await;
+                    return;
+                }
             }
             permit = blocks.reserve(), if pending.is_some() => match permit {
                 Ok(permit) => {
                     if let Some(block) = pending.take() {
                         permit.send(Ok(block));
                     }
+                    waiting = Instant::now();
                 }
                 // The reader went away: nothing more to do.
                 Err(_) => return,
@@ -812,7 +859,10 @@ async fn forward(
                     let _ = blocks.send(Err(body_error(e))).await;
                     return;
                 }
-                Some(Ok(frame)) => pending = frame.into_data().ok(),
+                Some(Ok(frame)) => {
+                    pending = frame.into_data().ok();
+                    waiting = Instant::now();
+                }
             },
         }
     }
@@ -1097,6 +1147,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Duration::from_millis(50),
+            None,
         );
         assert!(
             matches!(result, Err(Failure::Timeout)) && started.elapsed() < Duration::from_secs(2),
@@ -1127,6 +1178,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Duration::from_millis(50),
+            None,
         )
         .unwrap();
         assert_eq!(response.status, 403);
@@ -1157,6 +1209,7 @@ mod tests {
             None,
             cancelled.clone(),
             Duration::from_millis(50),
+            None,
         )
         .unwrap();
         assert_eq!(response.status, 200);
@@ -1170,6 +1223,101 @@ mod tests {
             io::ErrorKind::ConnectionAborted
         );
         live_server.join().unwrap();
+    }
+
+    #[test]
+    fn download_keeps_a_moving_body_past_its_budget_and_fails_a_silent_daemon() {
+        let budget = Duration::from_millis(300);
+        // A successful octet-stream body that is still moving well past the
+        // budget, as a large blob is past CONNECT_TIMEOUT, arrives in full.
+        let directory = tempfile::tempdir().unwrap();
+        let moving_path = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&moving_path).unwrap();
+        let moving_server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                      Content-Length: 12\r\n\r\n",
+                )
+                .unwrap();
+            for byte in b"blob content" {
+                std::thread::sleep(Duration::from_millis(100));
+                socket.write_all(&[*byte]).unwrap();
+            }
+        });
+        let started = Instant::now();
+        let mut response = download(
+            &Endpoint::Unix(moving_path),
+            "/v1/blobs/b3:00/content",
+            None,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(response.status, 200);
+        let mut body = Vec::new();
+        response.body.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"blob content");
+        assert!(started.elapsed() > budget * 3, "{:?}", started.elapsed());
+        moving_server.join().unwrap();
+
+        // A daemon that accepts and then says nothing fails after the budget.
+        let directory = tempfile::tempdir().unwrap();
+        let silent_path = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&silent_path).unwrap();
+        let silent_server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut sink = [0u8; 64];
+            while socket.read(&mut sink).unwrap_or(0) > 0 {}
+        });
+        let started = Instant::now();
+        let result = download(
+            &Endpoint::Unix(silent_path),
+            "/v1/blobs/b3:00/content",
+            None,
+            budget,
+        );
+        assert!(
+            matches!(result, Err(Failure::Timeout)) && started.elapsed() >= budget,
+            "silent daemon: {:?} after {:?}",
+            result.map(|_| ()).err(),
+            started.elapsed()
+        );
+        silent_server.join().unwrap();
+
+        // A body that stops moving fails after the budget, as a silence.
+        let directory = tempfile::tempdir().unwrap();
+        let stalled_path = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&stalled_path).unwrap();
+        let stalled_server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                      Content-Length: 12\r\n\r\nblob",
+                )
+                .unwrap();
+            let mut sink = [0u8; 64];
+            while socket.read(&mut sink).unwrap_or(0) > 0 {}
+        });
+        let mut response = download(
+            &Endpoint::Unix(stalled_path),
+            "/v1/blobs/b3:00/content",
+            None,
+            budget,
+        )
+        .unwrap();
+        let mut start = [0; 4];
+        response.body.read_exact(&mut start).unwrap();
+        assert_eq!(&start, b"blob");
+        let stalled = Instant::now();
+        let error = response.body.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert_eq!(error.to_string(), "the daemon sent nothing for 300ms");
+        assert!(stalled.elapsed() >= budget, "{:?}", stalled.elapsed());
+        stalled_server.join().unwrap();
     }
 
     #[test]
