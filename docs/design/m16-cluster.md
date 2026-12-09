@@ -369,7 +369,8 @@ ADR 0171 records the decisions; this is how they run.
    the first source's, in order, that has anything at the cursor, and the
    stream (`events tail`) follows them all; a source read up to the commit
    index this member knows for its shard is not asked again until that
-   moves. Every request to a shard's leader (`/gateway/<s>`, `/api/<s>`,
+   moves. A webhook has a stream of each source, with its own cursor, on
+   the leader of shard 0, that reads the same records (#1392). Every request to a shard's leader (`/gateway/<s>`, `/api/<s>`,
    `/run/<s>`, `/resend/<s>`, `/records/<s>`, `/privacy/<s>`, `/pace`,
    `/barrier`, `/secret`, `/connections`, `/foreign`)
    is bound to that leader as §5 describes; a request for another shard's

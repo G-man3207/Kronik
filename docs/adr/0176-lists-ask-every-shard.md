@@ -3,7 +3,7 @@
 - **Status:** Accepted (decided under the [maintainers' delegation of the
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-02)
-- **Date:** 2026-12-02
+- **Date:** 2026-12-02, amended 2026-12-09 (webhooks, #1392)
 
 ## Context
 
@@ -84,3 +84,43 @@ times a second would open thousands a second with 256 shards.
 - `crates/kronik-api/tests/shards.rs` covers the lists, a resend and the
   event sources on two nodes; the cluster port's calls ran on three
   members with 16 shards.
+
+## Amendment (2026-12-09): webhooks follow every shard (#1392)
+
+Point 4 gave the feed every shard's source, but the event webhooks
+(`[[events.webhook]]`, ADR 0106) still followed shard 0's log only. A
+shard's events were listed by `GET /v1/events` and never POSTed, and the
+webhook's status looked healthy because shard 0's cursor moved.
+
+Decision: each webhook has a stream of each source the feed has, as point 4
+reads it.
+
+- **Where.** The streams run on the leader of shard 0, with the native
+  stream. A stream of shard `s` asks that shard's leader for its records
+  (`/records/<s>`), and makes, scrubs and signs the events here, with this
+  node's keys, secrets and disclosure checks, as a page of the feed does. It
+  waits for the commit index this member knows for the shard's group, so an
+  idle stream asks no leader. A leader that does not answer is asked again
+  after the short backoff of the follower's other preparation retries.
+- **Cursors.** Each stream is its own M28 follower, `events-<name>:actor-<s>`
+  in this node's cursor registry, with its own pending batch and replay
+  generation. A stall on one shard holds that shard's stream only. The
+  webhooks' status shows each stream's cursor with its shard, and a replay
+  of `<name>:actor-<s>` takes a position of `actor-<s>`, checked against
+  what that shard's log keeps. `kronik export status` and `kronik doctor`
+  measure an export's lag against this node's log, so they list the stream
+  of shard 0 only.
+- **Start and gaps.** A new stream of a shard above 0 starts at LSN 0: the
+  native start, the oldest record that this node's log keeps, is not that
+  shard's. When the shard's retention deleted records before the stream read
+  them, its leader answers from the oldest record it keeps, and the follower
+  records the range as a gap (`audit.gap`) before it goes on, as for shard 0.
+
+Consequences: a cluster of `n` shards runs `n` streams per webhook, each
+with an entry in `export.json`, which the registry rewrites whole at every
+checkpoint. Each record a stream of another shard delivers costs one
+request to that shard's leader. Verified by
+`a_webhook_delivers_the_events_of_every_shard`
+(`crates/kronik/tests/cluster_webhooks.rs`): a member of the real binary
+with two shards POSTs shard 1's dead letter as `GET /v1/events` lists it,
+shows a cursor of each shard, and replays shard 1's stream.

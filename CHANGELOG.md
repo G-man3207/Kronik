@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Event webhooks deliver the events of every shard of a cluster
+  (#1392).** On a cluster of more than one shard, `GET /v1/events` and
+  `kronik events tail` read every shard's source (`actor-<s>`), but each
+  `[[events.webhook]]` followed shard 0's log only: an event of another
+  shard was never POSTed, and `kronik events webhooks status` looked
+  healthy because shard 0's cursor moved. Each webhook now has a stream of
+  each source, `<name>:actor-native` and `<name>:actor-<s>`, with a cursor
+  of its own, on the leader of shard 0, which reads the shard's records
+  from its leader and makes and signs the events as the feed does. The
+  status shows each stream's cursor with its shard, and a replay of a
+  shard's stream takes a position of that shard's source. A one-shard node
+  keeps its single stream.
 - **A blob write that fails no longer leaves a writer that can seal the
   wrong bytes or hold one of a turn's 64 writer slots (#1395).** The Go,
   Python and TypeScript SDKs send a write in host calls of up to 1 MiB.

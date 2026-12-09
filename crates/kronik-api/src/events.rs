@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kronik_core::authority::AuthLease;
+use kronik_core::env::BoxFuture;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::SourcePos;
 use kronik_fleet::events::{self, Identity, Page, Position, ResumeCursor};
+use kronik_log::Committed;
 use kronik_otel::audit::{Keys, Mapper};
-use kronik_otel::follow::{RetainedDisclosure, Stream};
+use kronik_otel::follow::{RetainedDisclosure, ShardLog, Stream};
+use kronik_proto::log::v1 as pb;
 use kronik_sched::secrets::CertifiedSecretSnapshot;
 use kronik_sched::{Node, ShardReadPoint, ShardReader, ShardRecordPage};
 use serde::{Deserialize, Serialize};
@@ -25,7 +28,9 @@ const NATIVE: &str = "actor-native";
 pub struct Events {
     pub identity: Identity,
     node: Arc<Node>,
-    webhooks: BTreeMap<String, Arc<Stream>>,
+    /// Each webhook's stream of a source, by name, with the shard above 0
+    /// whose source it follows (M16).
+    webhooks: BTreeMap<String, (Option<u32>, Arc<Stream>)>,
     /// The sources: the node's own, then (M16) `actor-<s>` for each shard
     /// `s` above 0 of a cluster.
     sources: Vec<String>,
@@ -107,6 +112,34 @@ pub async fn shard_records(node: &Arc<Node>, next: Option<u64>) -> Result<ShardR
         (after, page)
     });
     Ok(ShardRecords { point, scanned })
+}
+
+/// Shard `shard`'s log as shard 0 reads it for its events (M16): what a
+/// webhook of the source `actor-<shard>` follows, as the API pages it.
+pub struct ShardSource {
+    pub shards: Arc<dyn ApiShards>,
+    pub shard: u32,
+}
+
+impl ShardLog for ShardSource {
+    fn committed(&self) -> Option<u64> {
+        self.shards.committed(self.shard)
+    }
+
+    fn records(&self, after: u64) -> BoxFuture<'static, Result<Vec<(pb::ActorSource, Committed)>>> {
+        let (shards, shard) = (self.shards.clone(), self.shard);
+        Box::pin(async move {
+            let next = after.saturating_add(1);
+            let mut read = shards.records(shard, Some(next)).await?;
+            if read.scanned.is_none() && read.point.retained_from > next {
+                read = shards.records(shard, None).await?;
+            }
+            Ok(read
+                .scanned
+                .map(|(_, page)| page.records)
+                .unwrap_or_default())
+        })
+    }
 }
 
 /// One request's held source and certified values, captured before its public
@@ -258,7 +291,7 @@ impl Events {
             (Some(next), Some(committed)) if next > committed)
     }
 
-    pub fn with_webhooks(mut self, webhooks: BTreeMap<String, Arc<Stream>>) -> Self {
+    pub fn with_webhooks(mut self, webhooks: BTreeMap<String, (Option<u32>, Arc<Stream>)>) -> Self {
         self.webhooks = webhooks;
         self
     }
@@ -363,13 +396,13 @@ impl Events {
         let webhooks = self
             .webhooks
             .iter()
-            .map(|(name, stream)| {
+            .map(|(name, (shard, stream))| {
                 let progress = stream.progress();
                 WebhookStatus {
                     name: name.clone(),
                     enabled: stream.enabled,
                     cursor: SourcePos::Actor {
-                        shard: None,
+                        shard: *shard,
                         lsn: progress.cursor,
                     },
                     last_error: progress.last_error,
@@ -383,22 +416,32 @@ impl Events {
     async fn validate_replay(
         &self,
         stream: &Stream,
+        shard: Option<u32>,
         cursor: &ResumeCursor,
         original: AuthLease,
     ) -> Result<Position> {
         original.check()?;
+        let source = shard.map_or(NATIVE.into(), |s| events::domain(Self::shard_source(s)));
         let position = *cursor
             .streams
-            .get(NATIVE)
+            .get(source.as_ref())
             .ok_or_else(|| bad("replay cursor lacks the webhook source"))?;
         if position.subindex != 0 {
             return Err(bad("webhook replay must begin at a record boundary"));
         }
-        let reader = self.capture(original.clone()).await?;
+        let point = match shard {
+            None => self.capture(original.clone()).await?.point().clone(),
+            // Where another shard's log stands, as its node reads it (M16).
+            Some(s) => {
+                let shards = self.shards.as_ref().ok_or_else(unavailable_source)?;
+                let next = events::coordinate(position.source);
+                shards.records(s, Some(next)).await?.point
+            }
+        };
         let SourcePos::Actor {
-            shard,
+            shard: captured,
             lsn: through,
-        } = reader.point().source
+        } = point.source
         else {
             return Err(bad("invalid captured actor replay source"));
         };
@@ -409,10 +452,10 @@ impl Events {
         else {
             return Err(bad("invalid actor replay source"));
         };
-        if shard != requested_shard || events::domain(reader.point().source) != NATIVE {
+        if captured != requested_shard || events::domain(point.source) != source {
             return Err(bad("captured replay reader belongs to another source"));
         }
-        if lsn < reader.point().retained_from.max(1) || lsn > through.saturating_add(1) {
+        if lsn < point.retained_from.max(1) || lsn > through.saturating_add(1) {
             return Err(range_gone());
         }
         if lsn - 1 > stream.progress().cursor {
@@ -543,12 +586,12 @@ impl Api {
         let feed = self.event_feed()?;
         let encoded = serde_json::to_string(&request.cursor).map_err(internal)?;
         let cursor = feed.cursor(Some(&encoded))?;
-        let stream = feed
+        let (shard, stream) = feed
             .webhooks
             .get(name)
             .ok_or_else(|| bad("unknown event webhook"))?;
         let position = feed
-            .validate_replay(stream, &cursor, req.authority.clone())
+            .validate_replay(stream, *shard, &cursor, req.authority.clone())
             .await?;
         req.authority.check()?;
         if !request.dry_run {
