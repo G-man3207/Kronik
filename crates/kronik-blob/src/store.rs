@@ -789,6 +789,20 @@ impl BlobWriter {
         self
     }
 
+    /// Charges the budget up to the bytes the file takes on disk once it
+    /// holds `size` plaintext bytes: the header, the frames and each
+    /// frame's overhead, the unit [`SpaceBudget::seed`] counts in.
+    async fn charge_budget(&mut self, size: u64) -> Result<(), BlobError> {
+        let sealed = self.frame_key().is_some();
+        if let Some((budget, charged)) = &mut self.budget {
+            budget.seed(&self.store, &self.space).await?;
+            let on_disk = format::file_len(size, sealed);
+            budget.charge(on_disk.saturating_sub(*charged))?;
+            *charged = on_disk.max(*charged);
+        }
+        Ok(())
+    }
+
     /// Gives back what this writer took from its budget.
     fn refund(&mut self) {
         if let Some((budget, charged)) = &mut self.budget {
@@ -872,11 +886,8 @@ impl BlobWriter {
             return Err(BlobError::TooLarge { limit: self.limit });
         }
         self.store.check_reserve()?;
-        if let Some((budget, charged)) = &mut self.budget {
-            budget.seed(&self.store, &self.space).await?;
-            budget.charge(data.len() as u64)?;
-            *charged += data.len() as u64;
-        }
+        self.charge_budget(self.written.saturating_add(data.len() as u64))
+            .await?;
         self.identity.update(data);
         self.written += data.len() as u64;
         while !data.is_empty() {
@@ -897,6 +908,9 @@ impl BlobWriter {
     /// blob (or claims an existing object with the same identity). The name
     /// is durable only after [`BlobStore::ensure_durable`].
     pub async fn finish(mut self) -> Result<BlobMeta, BlobError> {
+        // An empty blob may have had no write: its header (and a sealed
+        // one's frame) is charged here.
+        self.charge_budget(self.written).await?;
         let sealed = self.frame_key().is_some();
         if !self.pending.is_empty() || (sealed && self.next_frame == 0) {
             self.encode_frame(true)?;

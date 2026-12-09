@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A preview's blob cap counts the bytes its files take on disk (#1377).**
+  `[fork] preview_blob_bytes` charged each blob its plaintext length, but a
+  blob file is a 512-byte header plus the plaintext plus 4 bytes per frame
+  (16 sealed). A 1-byte blob cost 1 byte of the cap and took 517 bytes on
+  disk, so anyone with a preview's URL could fill about 129 GiB with
+  distinct tiny blobs under the default 256 MiB cap, and an empty blob cost
+  nothing. A restart seeded the cap with the file lengths, so the same
+  space could then refuse every write. Writers now charge each blob's file
+  length, header and frame overhead included, the unit the seed counts in,
+  and an upload's `Content-Length` is checked against the room in that
+  unit.
 - **A secret that spells a fleet phase no longer stops the event feed
   (#1376).** An operational event read a fleet-state record's phase back
   from its `phase` detail, which the audit scrubber rewrites wherever a
