@@ -153,8 +153,8 @@ impl RemoteDone {
         }
     }
 
-    /// Refused before [`Node::enqueue_local`]: the turn did not run.
-    fn refused(e: &ApiError) -> RemoteDone {
+    /// Refused before `Node::enqueue_local`: the turn did not run.
+    pub fn refused(e: &ApiError) -> RemoteDone {
         RemoteDone {
             not_queued: true,
             ..Self::failed(e)
@@ -783,9 +783,15 @@ impl Node {
                     Ok(done) => done.error(),
                     Err(e) => Some(e.clone()),
                 };
+                let not_queued = done.as_ref().is_ok_and(|d| d.not_queued);
                 let retry = error.as_ref().is_some_and(|e| {
                     if open {
-                        e.code == ErrorCode::NotLeader && self.hub.opening(&id)
+                        // One that did not get there goes again while its
+                        // client waits: no leader took it, or the shard
+                        // refused it before queueing its turn, as when its
+                        // body's blob could not be brought there (#1415).
+                        (e.code == ErrorCode::NotLeader || (not_queued && transient(e)))
+                            && self.hub.opening(&id)
                     } else {
                         // The shard's own INTERNAL is the turn's: it can
                         // have performed effects.

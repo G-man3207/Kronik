@@ -263,6 +263,32 @@ async fn a_pre_queue_refusal_is_not_reported_as_may_have_run() {
     );
     absent(&two.one, "one-lookup");
 
+    // #1415: the blobs of the input could not be brought to the shard
+    // before its turn was queued. Sending again runs the turn, once.
+    *two.link.next_run_fault.lock().unwrap() = Some(RunFault::NotBrought);
+    let (s, v) = send("one-blob").await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["code"], "UNAVAILABLE");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("bringing an input's blobs"), "{v}");
+    assert!(!message.contains("may have run"), "{v}");
+    assert!(
+        !v["error"]["hint"].as_str().unwrap().contains("history"),
+        "{v}"
+    );
+    absent(&two.one, "one-blob");
+    let (s, v) = send("one-blob").await;
+    assert_eq!(s, 200, "{v}");
+    let (hs, history) = settled(
+        &api,
+        "GET",
+        "/v1/actors/counter/one-blob/history",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(hs, 200, "{history}");
+    assert_eq!(history["turns"].as_array().unwrap().len(), 1, "{history}");
+
     two.one.halt("the log is full".into());
     let (s, v) = send("one-stopped").await;
     assert_eq!(s, 503, "{v}");

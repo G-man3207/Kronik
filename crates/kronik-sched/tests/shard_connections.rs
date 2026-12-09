@@ -16,7 +16,7 @@ use kronik_proto::log::v1 as pb;
 use kronik_sched::connections::RecordingTransport;
 use kronik_sched::connections::remote::{Ask, SendNow};
 use kronik_sched::{GatewayCall, RemoteJob, Waiter};
-use shards::{Two, until};
+use shards::{RunFault, Two, until};
 
 async fn start(dir: &std::path::Path) -> Two {
     let two = Two::start(dir).await;
@@ -370,6 +370,20 @@ async fn a_client_that_leaves_during_the_wait_is_not_told_it_is_open() {
             || closed.cause == Some(pb::CloseCause::Restart as i32),
         "{closed:?}"
     );
+}
+
+/// #1415: an open that its shard refused before queueing its turn, as when
+/// the blob of its request's body could not be brought there, did not get
+/// there. It is sent again while its client waits, and runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_refused_before_its_turn_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    *two.link.next_run_fault.lock().unwrap() = Some(RunFault::NotBrought);
+    let (id, client) = open(&two).await;
+    assert!(two.link.next_run_fault.lock().unwrap().is_none());
+    assert_eq!(client.recording().frames.len(), 1, "its welcome");
+    assert!(row(&two, &id).closed_lsn.is_none());
 }
 
 /// An open waits for its shard only as long as its client does.

@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An input refused before it reached its shard's turns is answered as not
+  queued (#1415).** Before a shard's node runs inputs from another shard, it
+  brings the blobs they reference into its store. A failure there was
+  answered without saying that no turn was queued, or, when the sender's own
+  member led both shards, as a link-level `UNAVAILABLE`, which the sender
+  takes for an answer that may have been lost after the turn was queued. A
+  connection's open whose request body is such a blob then failed its
+  handshake instead of going again. Every input of such a batch is now
+  refused as not queued with `UNAVAILABLE`, and an open that its shard refuses
+  before its turn with an error worth another try goes again while its client
+  waits (ADR 0173, ADR 0180).
 - **A cluster member refuses a client without a certificate before reading
   its body (#1417).** A member read the whole body of a request before it
   looked at the client certificate, and `POST /raft` takes a body of up to
