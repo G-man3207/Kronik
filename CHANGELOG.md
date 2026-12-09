@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A reseal in a cluster no longer sends a follower the envelopes it
+  replaced (#1414).** A reseal renamed a closed segment's new image over the
+  old one and then had the shard's group drop that segment from its caches.
+  A send the group had already started, and appends already queued for a
+  member's link, still carried the old envelopes, and a follower that lacked
+  the segment kept them: Raft matches index and term, not bytes, so the
+  range was not sent again and that follower's log differed from the
+  leader's file. The group now stops sending the segment's entries, drops
+  the queued appends of them and waits for the frames on their way, and only
+  then is the new image put in place. A follower that stored the old
+  envelopes before the reseal keeps them, as before (ADR 0168).
 - **The close of an open turn after three `UNAVAILABLE` starts keeps the
   effect its last attempt made (#1426).** On the third such start, the re-run
   could fsync a new call or fetch and then end `UNAVAILABLE` with no retries

@@ -7,7 +7,8 @@
   the verification), 2026-12-05 (when a follower saves its state),
   2026-12-07 (a reseal's new envelopes), 2026-12-08 (membership changes in
   the simulation; the group simulation's seeds, a planted bug and failing
-  fetches) and 2026-12-09 (what a heartbeat commits)
+  fetches) and 2026-12-09 (what a heartbeat commits; a reseal's old
+  envelopes on their way)
 
 ## Context
 
@@ -266,3 +267,46 @@ which is a shorter prefix of the same log.
 `a_member_restored_with_entries_of_another_term_catches_up` restores a member
 of three from such a copy under the leader that had matched its old log. Both
 fail without the change.
+
+## Amendment 2026-12-09: a reseal's old envelopes stay off the wire
+
+The reseal of the amendment of 2026-12-07 renamed the new segment over the old
+one and then had the group drop that segment from its reader and entry cache
+(#1414). A send the driver had started before the drop still read the old
+envelopes, and appends of them already queued on a member's link were posted
+after the rename. A follower that lacked the segment stored them, and Raft,
+which matches index and term but not bytes, did not send the range again: its
+log and the leader's file differed at committed LSNs.
+
+The new image is now written and fsynced beside the segment first
+(`prepare_segment_rewrite`), and the group puts it in place
+(`Group::replace_segment`):
+
+1. The driver fences the segment's LSNs. It sends none of them until the fence
+   is lifted, and an append that reaches into them goes without them; the
+   follower's answer to the next heartbeat asks again.
+2. The outbox recalls the appends of those LSNs (`Outbox::recall`): the
+   transport drops the ones still waiting on a member's link, and waits until
+   a frame on its way with one of them is answered or dropped.
+3. The new image is renamed over the segment, and the directory fsynced.
+4. The driver forgets the segment's reader and cache entries and lifts the
+   fence, so the next append of those LSNs reads the new file.
+
+The rename does not run on the driver, which would hold the group for a
+directory's fsync; the fence gives the same order. A replacement dropped
+before the rename lifts its fence and leaves what a crash there leaves: the
+segment is still the old image, the next start or reseal pass drops the fix
+the reseal journaled, and a reseal rewrites the segment again (m8-privacy
+§8). A follower that stored the old envelopes before the fence keeps them, as
+before. The recall waits for one frame per member at most,
+which a member that does not answer holds for up to the transport's request
+timeout of 10 seconds; the group's other entries go on meanwhile. A frame
+without those LSNs, such as the heartbeats on their way to a member that is
+down, does not hold it.
+
+`a_segment_is_replaced_only_after_a_send_that_read_it_has_gone` holds the
+leader's driver inside a read of the segment while a reseal starts, and
+`appends_queued_before_a_segment_is_replaced_are_recalled` leaves the
+segment's appends on a link. Both fail with the rename before the drop.
+`a_recall_drops_waiting_appends_and_waits_for_the_frame_on_its_way` checks
+the transport's part.

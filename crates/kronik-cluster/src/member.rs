@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use kronik_core::env::{Env, OpenMode};
+use kronik_core::env::{BoxFuture, Env, OpenMode};
 use kronik_core::ids::{ActorRef, Lsn};
 use kronik_log::LogConfig;
 use kronik_proto::Record;
@@ -36,6 +36,8 @@ const COVERAGE_LEN: usize = 20;
 pub trait Network: Send + Sync + 'static {
     fn send(&self, to: NodeId, msg: WireMessage);
     fn set_address(&self, id: NodeId, addr: String);
+    /// [`Outbox::recall`], over the messages queued for every member.
+    fn recall(&self, group: GroupId, first: Lsn, last: Lsn) -> BoxFuture<'static, ()>;
 }
 
 /// What a member opens a shard's group with.
@@ -347,6 +349,10 @@ impl Outbox for NetOutbox {
     fn send(&self, group: GroupId, env: Envelope, entries: Bytes) {
         let to = env.to;
         self.0.send(to, wire::encode(group, &env, entries));
+    }
+
+    fn recall(&self, group: GroupId, first: Lsn, last: Lsn) -> BoxFuture<'static, ()> {
+        self.0.recall(group, first, last)
     }
 }
 
@@ -1437,6 +1443,9 @@ mod tests {
     impl Network for Deaf {
         fn send(&self, _to: NodeId, _msg: WireMessage) {}
         fn set_address(&self, _id: NodeId, _addr: String) {}
+        fn recall(&self, _group: GroupId, _first: Lsn, _last: Lsn) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
     }
 
     async fn alone(dir: &std::path::Path, voters: &[NodeId]) -> Arc<Member> {

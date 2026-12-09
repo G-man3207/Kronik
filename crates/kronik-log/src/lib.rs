@@ -761,9 +761,44 @@ pub fn rewrite_segment(
 /// segment as it was.
 pub fn rewrite_segment_marked(
     path: &Path,
-    mut edit: impl FnMut(Lsn, &mut Record) -> Result<bool, String>,
+    edit: impl FnMut(Lsn, &mut Record) -> Result<bool, String>,
     before_rename: impl FnOnce(&[u8]) -> std::io::Result<()>,
 ) -> Result<SegmentRewrite, LogError> {
+    prepare_segment_rewrite(path, edit, before_rename)?.install()
+}
+
+/// A rewritten segment's new image, durable beside the segment, which still
+/// holds the old one until [`PreparedRewrite::install`]
+/// ([`prepare_segment_rewrite`]).
+#[derive(Debug)]
+pub struct PreparedRewrite {
+    /// What the rewrite did, as it will be once installed.
+    pub rewrite: SegmentRewrite,
+    path: PathBuf,
+}
+
+impl PreparedRewrite {
+    /// Renames the new image over the segment and fsyncs the directory, as
+    /// [`rewrite_segment`] does; nothing when no record changed.
+    pub fn install(self) -> Result<SegmentRewrite, LogError> {
+        if self.rewrite.changed {
+            std::fs::rename(self.path.with_extension("seg.tmp"), &self.path)?;
+            sync_dir_of(&self.path).map_err(LogError::RenameNotDurable)?;
+        }
+        Ok(self.rewrite)
+    }
+}
+
+/// [`rewrite_segment_marked`] up to the rename: the new image is durable
+/// beside the segment and `before_rename` has run, and the segment is still
+/// the old image. What still sends the old image elsewhere, such as a
+/// leader's appends to its followers, can be stopped before
+/// [`PreparedRewrite::install`] (#1414).
+pub fn prepare_segment_rewrite(
+    path: &Path,
+    mut edit: impl FnMut(Lsn, &mut Record) -> Result<bool, String>,
+    before_rename: impl FnOnce(&[u8]) -> std::io::Result<()>,
+) -> Result<PreparedRewrite, LogError> {
     let image = std::fs::read(path)?;
     let header = parse_header(&image)
         .ok_or_else(|| corrupt(format!("segment {} has no valid header", path.display())))?;
@@ -820,10 +855,14 @@ pub fn rewrite_segment_marked(
             path.display()
         )));
     }
+    let path = path.to_path_buf();
     if !changed {
-        return Ok(SegmentRewrite {
-            changed: false,
-            offsets,
+        return Ok(PreparedRewrite {
+            rewrite: SegmentRewrite {
+                changed: false,
+                offsets,
+            },
+            path,
         });
     }
     let payload = footer_payload(&index)?;
@@ -839,11 +878,12 @@ pub fn rewrite_segment_marked(
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    std::fs::rename(&tmp, path)?;
-    sync_dir_of(path).map_err(LogError::RenameNotDurable)?;
-    Ok(SegmentRewrite {
-        changed: true,
-        offsets,
+    Ok(PreparedRewrite {
+        rewrite: SegmentRewrite {
+            changed: true,
+            offsets,
+        },
+        path,
     })
 }
 

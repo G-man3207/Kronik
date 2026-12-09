@@ -169,7 +169,7 @@ pub fn keystore_retention_ms(data: &Path) -> u64 {
 /// a different file leaves the mark (the rename has not happened yet).
 ///
 /// Durably, before the rewritten image replaces the segment
-/// ([`kronik_log::rewrite_segment_marked`]): once the segment is resealed
+/// ([`kronik_log::prepare_segment_rewrite`]): once the segment is resealed
 /// no reseal finds it again, so a mark lost to a crash or a power loss
 /// after the rename would leave the shipped plain copy in the bucket.
 pub fn mark_reupload(data: &Path, start: Lsn, bytes: &[u8]) -> std::io::Result<()> {
@@ -708,7 +708,7 @@ impl Node {
                 }
                 None => Ok(()),
             };
-            let rewritten = kronik_log::rewrite_segment_marked(
+            let prepared = kronik_log::prepare_segment_rewrite(
                 &path,
                 |lsn, record| {
                     let sealer = granted.as_ref().unwrap_or(self.sealer());
@@ -734,18 +734,22 @@ impl Node {
                 mark,
             )
             .map_err(|e| self.reseal_rewrite_error(start, e))?;
-            if !rewritten.changed {
+            if !prepared.rewrite.changed {
                 continue;
             }
-            let through = rewritten
+            let through = prepared
+                .rewrite
                 .offsets
                 .last()
                 .map(|(lsn, _)| *lsn)
                 .unwrap_or(start);
-            // The group's reader and entry cache still hold this segment's
-            // old bytes. Wait until they are dropped, so a follower that
-            // asks after this returns is not served the pre-rewrite image.
-            self.note_segment_rewritten(start, through).await;
+            // A follower stores the envelopes it is sent: the group that
+            // sends this log puts the new image in place once none of the
+            // old one is on its way, and sends the new one after (#1414).
+            let rewritten = self
+                .replace_segment(start, through, prepared)
+                .await
+                .map_err(|e| self.reseal_rewrite_error(start, e))?;
             #[cfg(test)]
             crate::durable::test_ops::point(&path, "resealed")
                 .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reseal: {e}")))?;

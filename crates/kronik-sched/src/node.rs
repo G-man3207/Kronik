@@ -458,11 +458,23 @@ impl OperationOrigin {
     }
 }
 
-/// Drops a closed segment a privacy reseal rewrote in place, so a follower
-/// is not served the bytes from before the rewrite. `start` and `through`
-/// are that segment's first and last LSN.
-pub type SegmentRewritten =
-    Arc<dyn Fn(Lsn, Lsn) -> kronik_core::env::BoxFuture<'static, ()> + Send + Sync>;
+/// Puts the new image of a closed segment that a privacy reseal rewrote
+/// beside it in place ([`kronik_log::PreparedRewrite::install`]), and
+/// returns what that did. `start` and `through` are that segment's first
+/// and last LSN. A follower stores the envelopes it is sent, so the group
+/// that sends this log first makes sure none of the old image is on its way
+/// (#1414).
+pub type ReplaceSegment = Arc<
+    dyn Fn(
+            Lsn,
+            Lsn,
+            kronik_log::PreparedRewrite,
+        ) -> kronik_core::env::BoxFuture<
+            'static,
+            Result<kronik_log::SegmentRewrite, kronik_log::LogError>,
+        > + Send
+        + Sync,
+>;
 
 pub struct Node {
     pub(crate) env: Env,
@@ -557,26 +569,34 @@ pub struct Node {
     /// How often retention compacted the index rows (`db.compact`).
     pub(crate) db_compactions: std::sync::atomic::AtomicU64,
     me: Weak<Node>,
-    /// Set when this node leads a cluster shard: drops that group's cached
-    /// envelopes after a reseal rewrites a closed segment.
-    segment_rewritten: Mutex<Option<SegmentRewritten>>,
+    /// Set when this node leads a cluster shard: puts a closed segment a
+    /// reseal rewrote in place through that group.
+    segment_rewritten: Mutex<Option<ReplaceSegment>>,
     /// How many closed segments a reseal rewrote in place since start.
     segments_rewritten: AtomicU64,
 }
 
 impl Node {
-    /// Tells this node which group's caches to drop after a reseal rewrites
-    /// a closed segment. A node that does not lead a shard has none.
-    pub fn on_segment_rewritten(&self, hook: SegmentRewritten) {
+    /// Tells this node how to put a closed segment a reseal rewrote in
+    /// place: through the group of the shard it leads. A node that does
+    /// not lead a shard installs it.
+    pub fn on_segment_rewritten(&self, hook: ReplaceSegment) {
         *lock(&self.segment_rewritten) = Some(hook);
     }
 
-    pub(crate) async fn note_segment_rewritten(&self, start: Lsn, through: Lsn) {
-        self.segments_rewritten.fetch_add(1, Ordering::Release);
+    pub(crate) async fn replace_segment(
+        &self,
+        start: Lsn,
+        through: Lsn,
+        prepared: kronik_log::PreparedRewrite,
+    ) -> Result<kronik_log::SegmentRewrite, kronik_log::LogError> {
         let hook = lock(&self.segment_rewritten).clone();
-        if let Some(hook) = hook {
-            hook(start, through).await;
-        }
+        let rewritten = match hook {
+            Some(hook) => hook(start, through, prepared).await?,
+            None => prepared.install()?,
+        };
+        self.segments_rewritten.fetch_add(1, Ordering::Release);
+        Ok(rewritten)
     }
 }
 
