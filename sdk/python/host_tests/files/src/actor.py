@@ -97,6 +97,14 @@ def message(msg, ctx):
     return ctx.none()
 
 
+def topic_of(call):
+    try:
+        call()
+    except KronikError as e:
+        return e.topic
+    return None
+
+
 def http(req, ctx):
     op = req.param("op")
     answer = holds(op, req, ctx)
@@ -114,6 +122,16 @@ def http(req, ctx):
         for at in range(0, size, 300_000):
             writer.write(pattern(at, min(300_000, size - at)))
         return ctx.blob(200, writer.finish())
+    if op == "quota":
+        # Under the test's 1.5 MiB quota a write's second 1 MiB call fails:
+        # the writer is dropped, and puts that fail drop theirs.
+        writer = ctx.blobs.writer()
+        failed = topic_of(lambda: writer.write(pattern(0, (2 << 20) + 100)))
+        again = topic_of(lambda: writer.write(pattern(0, 100)))
+        finish = topic_of(writer.finish)
+        big = pattern(0, 2 << 20)
+        puts = sum(topic_of(lambda: ctx.blobs.put(big)) == "BLOB_QUOTA_EXCEEDED" for _ in range(65))
+        return ctx.json(200, {"write": failed, "again": again, "finish": finish, "puts": puts})
     if op == "relay":
         body = req.blob if req.blob is not None else req.body
         res = ctx.http.fetch(req.query_param("url"), method="POST", body=body)

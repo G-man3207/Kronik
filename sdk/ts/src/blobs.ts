@@ -166,14 +166,18 @@ export class Blobs {
 /**
  * Writes one blob in parts; {@link BlobWriter.finish} ends it. Bytes go to
  * the host as whole 64 KiB frames (calls of at most 1 MiB); what is short of
- * a frame waits for the next write or `finish`.
+ * a frame waits for the next write or `finish`. A write that throws ends the
+ * writer and frees its place among the 64 a turn may hold open: the host
+ * keeps the calls before the failed one, so the blob could no longer be the
+ * bytes written without an error.
  */
 export class BlobWriter {
-  readonly #writer = new Writer();
+  #writer: Writer | undefined = new Writer();
   #pending = new Uint8Array();
 
   /** Appends bytes, or text as UTF-8, of any length. */
   write(chunk: Uint8Array | string): void {
+    this.#open();
     let bytes = typeof chunk === 'string' ? encoder.encode(chunk) : own(chunk);
     if (this.#pending.length > 0) {
       const all = new Uint8Array(this.#pending.length + bytes.length);
@@ -187,11 +191,24 @@ export class BlobWriter {
     this.#pending = bytes.slice(whole);
   }
 
+  #open(): Writer {
+    if (this.#writer === undefined) throw new KronikError('blob.finished', 'the blob writer is finished or failed', '', 'blob');
+    return this.#writer;
+  }
+
+  #close(): void {
+    this.#writer?.[Symbol.dispose]();
+    this.#writer = undefined;
+    this.#pending = new Uint8Array();
+  }
+
   #send(bytes: Uint8Array): void {
+    const writer = this.#open();
     for (let at = 0; at < bytes.length; at += BLOB_CALL_BYTES) {
       try {
-        this.#writer.write(bytes.subarray(at, at + BLOB_CALL_BYTES));
+        writer.write(bytes.subarray(at, at + BLOB_CALL_BYTES));
       } catch (e) {
+        this.#close();
         throw hostError('blob', e);
       }
     }
@@ -200,12 +217,14 @@ export class BlobWriter {
   /** Ends the blob and gives it; the writer takes no more bytes. */
   finish(): BlobRef {
     this.#send(this.#pending);
-    this.#pending = new Uint8Array();
+    const writer = this.#open();
     try {
-      const blob = this.#writer.finish();
+      const blob = writer.finish();
       return new BlobRef(blob.hash, blob.size);
     } catch (e) {
       throw hostError('blob', e);
+    } finally {
+      this.#close();
     }
   }
 }

@@ -126,3 +126,26 @@ test('an actor holds blobs across turns and sends them in messages (M26)', async
   assert.match(e.hash, /^b3s:[0-9a-f]{64}$/);
   assert.deepEqual(await kept('e'), small);
 });
+
+// A write that fails under the kind's blob quota disposes its writer: a
+// retry and finish fail rather than seal the part the host took, and puts
+// that fail do not use up the 64 writers a turn may hold open (#1395).
+test('a write that fails under the quota disposes its writer', async (t) => {
+  const host = await TestHost.start({ dir: fixture });
+  t.after(() => host.close());
+  // 65 large puts take more fuel and memory than the interpreter gets by default.
+  const limits = await host.api('POST', '/v1/limits', {
+    kind: 'files',
+    blob_bytes_per_actor: 1.5 * MIB,
+    fuel: 500_000_000,
+    memory_bytes: 256 * MIB,
+    reason: 'test',
+  });
+  assert.equal(limits.status, 200, JSON.stringify(limits.body));
+  assert.deepEqual((await host.http('POST', '/files/a/quota')).json(), {
+    write: 'BLOB_QUOTA_EXCEEDED',
+    again: 'blob',
+    finish: 'blob',
+    puts: 65,
+  });
+});
