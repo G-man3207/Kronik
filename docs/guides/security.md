@@ -613,6 +613,14 @@ the restore instead. (A mount on the way is crossed: on a host whose
 `/etc/fuse.conf` has `user_allow_other`, a FUSE mount of the bucket's owner
 that stalls could still hang the restore until it is interrupted.)
 
+`sudo kronik audit verify` against a nonroot installation also reads only the
+master key (and the credentials of an `s3://` sink) as root, then gives up
+root and reads the log, `export.json`, the stores and a `file://` sink as the
+data directory's owner. It opens a log segment or `export.json` only if it is
+a regular file with one link and at most 4 GiB, without following a link or
+waiting on a FIFO, so a link to a file that only root may read, or a FIFO in a
+segment's place, fails the command.
+
 On a nonroot installation, check the host with `sudo kronik doctor --rootless`.
 Plain `kronik doctor` run as root checks the host as root, by path, also in the
 service user's directories (the run directory, the data directory's key

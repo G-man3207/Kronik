@@ -1024,3 +1024,196 @@ fn upgrade_check_needs_no_key_where_the_service_user_has_no_keystore() {
     );
     assert!(!shown.contains("MASTER_KEY"), "{shown}");
 }
+
+/// The world of `kronik audit verify` as root: the data directory of a node
+/// that served, given to the service user, the key where only root can read
+/// it, named by a configuration file of root's, and an empty `file://` sink of
+/// the service user's. Returns the arguments of the command but the data
+/// directory.
+fn audit_world(world: &World) -> Vec<String> {
+    let (source, key) = bucket::node_directory();
+    let copied = Command::new("cp")
+        .args(["-a", &format!("{}/.", source.path().display())])
+        .arg(&world.data)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    mkdir(&world.data, 0o700);
+    give_to_the_owner(&world.data);
+    let key_file = root_only_key(world, &key);
+    let config = world.dir.path().join("kronik.toml");
+    std::fs::write(
+        &config,
+        format!("[keys]\nmaster_key_file = \"{key_file}\"\n"),
+    )
+    .unwrap();
+    let sink = world.dir.path().join("audit");
+    mkdir(&sink, 0o700);
+    chown(&sink, OWNER, OWNER);
+    vec![
+        "--json".into(),
+        "audit".into(),
+        "verify".into(),
+        "--config".into(),
+        config.display().to_string(),
+        "--sink".into(),
+        format!("file://{}", sink.display()),
+    ]
+}
+
+/// `kronik audit verify` with `args`, over the data directory `data`.
+fn audit_verify(world: &World, args: &[String], data: &Path) -> Command {
+    let mut all: Vec<&str> = args.iter().map(String::as_str).collect();
+    let data = data.display().to_string();
+    all.extend_from_slice(&["--data-dir", &data]);
+    world.kronik(&all, &[])
+}
+
+/// The segments of main's log in `data`, in order.
+fn segments(data: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(data.join("branches/main/log"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+        .collect();
+    found.sort();
+    assert!(!found.is_empty(), "the node wrote no segment");
+    found
+}
+
+/// The message of the error that `output` reports: the command failed, and
+/// did not print a report.
+fn refusal(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(1), "{}", text(output));
+    let report = json(output);
+    report["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not an error: {report}"))
+        .to_owned()
+}
+
+#[test]
+fn audit_verify_as_root_reads_the_service_users_log_as_its_owner() {
+    let Some(world) = World::bare() else { return };
+    let args = audit_world(&world);
+    // The sink is empty, so the report is not complete: what matters is that
+    // the command read the whole log, after the drop, with root's key.
+    let output = run(audit_verify(&world, &args, &world.data));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let report = json(&output);
+    assert!(report["expected"].as_u64().unwrap() > 0, "{report}");
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(
+        std::fs::read_dir(&world.tmp).unwrap().count(),
+        0,
+        "the staged stores were left in TMPDIR"
+    );
+
+    // A root installation's directory is still verified as root, with the
+    // same report.
+    let own = world.dir.path().join("rootdata");
+    let copied = Command::new("cp")
+        .args(["-a", &format!("{}/.", world.data.display())])
+        .arg(&own)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let status = Command::new("chown")
+        .args(["-R", "0:0"])
+        .arg(&own)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let control = run(audit_verify(&world, &args, &own));
+    assert_eq!(control.status.code(), Some(1), "{}", text(&control));
+    assert_eq!(json(&control), report);
+
+    // A segment and an `export.json` that only root may read, in the service
+    // user's tree, are not read: the command reads that tree as its owner.
+    // Root's own directory with the same files still verifies.
+    for (name, path) in [
+        ("a segment", segments(&world.data)[0].clone()),
+        ("export.json", world.data.join("export.json")),
+    ] {
+        if !path.exists() {
+            std::fs::write(&path, b"{}").unwrap();
+        }
+        chown(&path, 0, 0);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let output = run(audit_verify(&world, &args, &world.data));
+        let message = refusal(&output);
+        assert!(message.contains("Permission denied"), "{name}: {message}");
+        chown(&path, OWNER, OWNER);
+        let own_path = own.join(path.strip_prefix(&world.data).unwrap());
+        if !own_path.exists() {
+            std::fs::copy(&path, &own_path).unwrap();
+        }
+        std::fs::set_permissions(&own_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let control = run(audit_verify(&world, &args, &own));
+        assert_eq!(json(&control), report, "{name}: {}", text(&control));
+    }
+}
+
+#[test]
+fn audit_verify_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_users_log() {
+    let Some(world) = World::bare() else { return };
+    let args = audit_world(&world);
+    let first = segments(&world.data)[0].clone();
+    let saved = world.dir.path().join("saved.seg");
+    std::fs::rename(&first, &saved).unwrap();
+
+    // A link where the first segment is, to a file of root's in a directory
+    // only root enters: neither root nor the owner opens it.
+    let closed = world.dir.path().join("closed");
+    mkdir(&closed, 0o700);
+    let target = closed.join("secret");
+    std::fs::write(&target, b"bytes of root's own").unwrap();
+    symlink(&target, &first).unwrap();
+    std::os::unix::fs::lchown(&first, Some(OWNER), Some(OWNER)).unwrap();
+    let watch = Watch::on(&target);
+    let output = run(audit_verify(&world, &args, &world.data));
+    let message = refusal(&output);
+    assert!(message.contains("symbolic link"), "{message}");
+    assert_eq!(
+        watch.events(),
+        0,
+        "the file was opened through the link: {}",
+        text(&output)
+    );
+    // The control: an open of the file is seen, so the watch proves something.
+    std::fs::read(&target).unwrap();
+    assert!(watch.events() > 0, "the watch sees no open at all");
+
+    // A FIFO there fails the command at once; it does not wait for a writer.
+    std::fs::remove_file(&first).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &first,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    chown(&first, OWNER, OWNER);
+    let mut child = audit_verify(&world, &args, &world.data)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("audit verify waits on a FIFO in the place of a segment");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let message = refusal(&child.wait_with_output().unwrap());
+    assert!(message.contains("FIFO"), "{message}");
+
+    // With the segment back, the same log verifies.
+    std::fs::remove_file(&first).unwrap();
+    std::fs::rename(&saved, &first).unwrap();
+    let output = run(audit_verify(&world, &args, &world.data));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert_eq!(json(&output)["complete"], false, "{}", text(&output));
+}

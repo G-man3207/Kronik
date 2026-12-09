@@ -5,15 +5,22 @@
 //! them by §4.5's definition.
 
 use std::fmt::Write as _;
+use std::io;
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use kronik_api::types::AuditResponse;
+use kronik_core::env::{BoxFuture, Env, File, Fs, OpenMode};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::SourcePos;
 use kronik_otel::audit::{Ctx as LineCtx, Item, Line, Report};
 use kronik_otel::sink::Sink;
 use kronik_otel::spans::ActorKeys;
+use kronik_privacy::key_source::{KeySource, Keys};
+use kronik_ship::RemoteCredentials;
 
 use super::render::{next, table};
 use super::{Ctx, Error, units};
@@ -131,10 +138,30 @@ fn verify(ctx: &Ctx, a: VerifyArgs) -> Result<ExitCode, Error> {
         .as_deref()
         .filter(|_| url.starts_with("s3://"));
     let sink = Sink::parse(&url, endpoint).map_err(bad)?;
+    // Run as root over the data directory of the nonroot service, root reads
+    // the master key and the credentials of an s3:// sink, and nothing in
+    // that user's tree: the log, `export.json`, the stores and a file://
+    // sink are read after the drop, by the directory's owner, as `upgrade
+    // check` does (ADR 0062). A root installation's directory is read as
+    // root, as before.
+    let (master, credentials) = if crate::cli::userns::data_dir_owner(&data_dir)?.is_some() {
+        let runtime = crate::restore::runtime()?;
+        let (master, credentials) =
+            runtime.block_on(read_as_root(&data_dir, config.keys.clone(), &sink))?;
+        drop(runtime);
+        (Some(master), credentials)
+    } else {
+        (None, RemoteCredentials::none())
+    };
+    let dropped = crate::cli::userns::as_data_dir_owner(&data_dir);
+    kronik_privacy::key_source::protect_process().map_err(|e| e.api_error())?;
+    dropped?;
     let report = crate::restore::runtime()?.block_on(compare(
         &data_dir,
         &config.keys,
+        master,
         &sink,
+        &credentials,
         a.from,
         a.to,
     ))?;
@@ -153,15 +180,51 @@ fn verify(ctx: &Ctx, a: VerifyArgs) -> Result<ExitCode, Error> {
     })
 }
 
+/// What `verify` reads as root over a data directory that another user owns:
+/// the master key (by name, through descriptors, if it lies in that tree)
+/// and the credentials of an s3:// sink, which may come from a file only root
+/// can read. Nothing else.
+async fn read_as_root(
+    data_dir: &Path,
+    keys: Keys,
+    sink: &Sink,
+) -> Result<(kronik_privacy::MasterKey, RemoteCredentials), ApiError> {
+    let env = Env::real(tokio::runtime::Handle::current());
+    let master = KeySource::load_master(&env, keys, data_dir)
+        .await
+        .map_err(|e| e.api_error())?;
+    let credentials = match sink {
+        Sink::S3 { url, endpoint } => kronik_ship::Remote::open_existing(url, endpoint.as_deref())
+            .map_err(|e| unavailable(format!("opening the audit bucket: {}", e.code())))?
+            .resolve_credentials()
+            .await
+            .map_err(|e| {
+                unavailable(format!(
+                    "reading the credentials of the audit bucket: {}",
+                    e.code()
+                ))
+            })?,
+        Sink::File(_) | Sink::Webhook(_) => RemoteCredentials::none(),
+    };
+    Ok((master, credentials))
+}
+
 /// Reads main's log in `(from, to]` and the sink's lines, and compares them.
+/// `master` is the key that root read before the drop, if it gave up root.
 async fn compare(
     data_dir: &Path,
-    keys: &kronik_privacy::key_source::Keys,
+    keys: &Keys,
+    master: Option<kronik_privacy::MasterKey>,
     sink: &Sink,
+    credentials: &RemoteCredentials,
     from: Option<u64>,
     to: Option<u64>,
 ) -> Result<Report, ApiError> {
-    let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+    let real = Env::real(tokio::runtime::Handle::current());
+    let env = Env {
+        fs: Arc::new(RegularFiles(real.clone())),
+        ..real.clone()
+    };
     let corrupt = |e: kronik_log::LogError| ApiError::new(ErrorCode::StorageCorrupt, e.to_string());
     let reader =
         kronik_log::LogReader::new(env.clone(), data_dir.join("branches/main/log"), "main");
@@ -194,13 +257,24 @@ async fn compare(
     };
     // Verification identities come only from retained records. Historical v1
     // hashes stay internal; all newly projected lines use the v2 hash domain.
-    // The master key is needed for keyed subject and actor labels.
-    let source =
-        kronik_privacy::key_source::KeySource::load(env.clone(), keys.clone(), data_dir, false)
-            .await
-            .map_err(|e| e.api_error())?;
+    // The master key is needed for keyed subject and actor labels. A key that
+    // root read is checked against the stores here, by their owner.
+    let source;
+    let master = match &master {
+        Some(master) => {
+            kronik_privacy::key_source::validate_staged_stores(master, &data_dir.join("keys"))
+                .map_err(|e| e.api_error())?;
+            master
+        }
+        None => {
+            source = KeySource::load(real, keys.clone(), data_dir, false)
+                .await
+                .map_err(|e| e.api_error())?;
+            source.master()
+        }
+    };
     let sealer = kronik_privacy::sealer::Sealer::plain().with_pseudonyms(
-        kronik_privacy::keystore::Pseudonyms::new(source.master())
+        kronik_privacy::keystore::Pseudonyms::new(master)
             .map_err(|e| kronik_privacy::key_source::KeySourceError::Key(e).api_error())?,
     );
     let keys = ActorKeys::Omit;
@@ -236,7 +310,7 @@ async fn compare(
         }
         read.map_err(corrupt)?;
     }
-    let lines = read_sink(sink).await?;
+    let lines = read_sink(sink, credentials).await?;
     Ok(kronik_otel::audit::verify(
         &expected,
         &lines,
@@ -245,13 +319,125 @@ async fn compare(
     ))
 }
 
+/// The largest segment or `export.json` that `verify` reads. A segment is
+/// closed once it holds `[log] segment_max_mb` and the batch that crossed
+/// it, far below this with the default of 64 MiB; the cap bounds what a file
+/// planted in a segment's place can make the command read into memory.
+const MAX_FILE: u64 = 1 << 32;
+
+/// The file system as `verify` reads the data directory: a file is opened for
+/// reading only if it is a regular file with one link, at most [`MAX_FILE`]
+/// bytes, without following a symbolic link or waiting on a FIFO
+/// ([`kronik_privacy::owned_tree::Dir::open_regular`]). The service user can
+/// put anything in a segment's place (#1391).
+struct RegularFiles(Env);
+
+impl Fs for RegularFiles {
+    fn open(&self, path: PathBuf, mode: OpenMode) -> BoxFuture<'static, io::Result<Arc<dyn File>>> {
+        if mode != OpenMode::Read {
+            return self.0.fs.open(path, mode);
+        }
+        let env = self.0.clone();
+        let opened = self.0.blocking("audit-open", move || {
+            let dir = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            kronik_privacy::owned_tree::Dir::open(dir)?.open_regular(name, MAX_FILE)
+        });
+        Box::pin(async move {
+            let file = opened.await.ok_or_else(stopped)??;
+            Ok(Arc::new(Regular {
+                file: Arc::new(file),
+                env,
+            }) as Arc<dyn File>)
+        })
+    }
+    fn create_dir_all(&self, path: PathBuf) -> BoxFuture<'static, io::Result<()>> {
+        self.0.fs.create_dir_all(path)
+    }
+    fn exists(&self, path: PathBuf) -> BoxFuture<'static, io::Result<bool>> {
+        self.0.fs.exists(path)
+    }
+    fn read_dir(&self, dir: PathBuf) -> BoxFuture<'static, io::Result<Vec<String>>> {
+        self.0.fs.read_dir(dir)
+    }
+    fn rename(&self, from: PathBuf, to: PathBuf) -> BoxFuture<'static, io::Result<()>> {
+        self.0.fs.rename(from, to)
+    }
+    fn remove_file(&self, path: PathBuf) -> BoxFuture<'static, io::Result<()>> {
+        self.0.fs.remove_file(path)
+    }
+    fn sync_dir(&self, dir: PathBuf) -> BoxFuture<'static, io::Result<()>> {
+        self.0.fs.sync_dir(dir)
+    }
+}
+
+/// A file [`RegularFiles`] opened: read only, and never more than
+/// [`MAX_FILE`] bytes at once.
+struct Regular {
+    file: Arc<std::fs::File>,
+    env: Env,
+}
+
+impl File for Regular {
+    fn len(&self) -> BoxFuture<'static, io::Result<u64>> {
+        let file = self.file.clone();
+        Box::pin(async move { Ok(file.metadata()?.len()) })
+    }
+    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'static, io::Result<Vec<u8>>> {
+        if len as u64 > MAX_FILE {
+            return Box::pin(async move {
+                Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("a read of {len} bytes is larger than {MAX_FILE}"),
+                ))
+            });
+        }
+        let file = self.file.clone();
+        let read = self.env.blocking("audit-read", move || {
+            let mut buf = vec![0; len];
+            let mut done = 0;
+            while done < len {
+                match file.read_at(&mut buf[done..], offset + done as u64)? {
+                    0 => break,
+                    n => done += n,
+                }
+            }
+            buf.truncate(done);
+            Ok(buf)
+        });
+        Box::pin(async move { read.await.ok_or_else(stopped)? })
+    }
+    fn write_at(&self, _offset: u64, _data: Bytes) -> BoxFuture<'static, io::Result<()>> {
+        read_only()
+    }
+    fn set_len(&self, _len: u64) -> BoxFuture<'static, io::Result<()>> {
+        read_only()
+    }
+    fn sync_data(&self) -> BoxFuture<'static, io::Result<()>> {
+        read_only()
+    }
+}
+
+fn stopped() -> io::Error {
+    io::Error::other("the runtime stopped during a read")
+}
+
+fn read_only() -> BoxFuture<'static, io::Result<()>> {
+    Box::pin(async { Err(io::ErrorKind::ReadOnlyFilesystem.into()) })
+}
+
+fn unavailable(m: String) -> ApiError {
+    ApiError::new(ErrorCode::Unavailable, m)
+        .with_hint("Check the URL, the endpoint and the AWS_* credentials.")
+}
+
 /// A sink's lines in the order they were written. A last line without its
-/// `\n` is an append in progress, and skipped.
-async fn read_sink(sink: &Sink) -> Result<Vec<Line>, ApiError> {
-    let unavailable = |m: String| {
-        ApiError::new(ErrorCode::Unavailable, m)
-            .with_hint("Check the URL, the endpoint and the AWS_* credentials.")
-    };
+/// `\n` is an append in progress, and skipped. An s3:// sink is signed with
+/// `credentials` when they were read before the drop.
+async fn read_sink(sink: &Sink, credentials: &RemoteCredentials) -> Result<Vec<Line>, ApiError> {
     let mut bodies = Vec::new();
     match sink {
         Sink::File(dir) => {
@@ -272,7 +458,7 @@ async fn read_sink(sink: &Sink) -> Result<Vec<Line>, ApiError> {
             }
         }
         Sink::S3 { url, endpoint } => {
-            let remote = kronik_ship::Remote::open(url, endpoint.as_deref())
+            let remote = kronik_ship::Remote::open_with(url, endpoint.as_deref(), credentials)
                 .map_err(|e| unavailable(format!("opening the audit bucket: {}", e.code())))?;
             for prefix in ["audit", kronik_otel::sink::OBJECT_PREFIX] {
                 let (mut names, directories) = remote
@@ -524,5 +710,126 @@ mod tests {
         assert!(text.starts_with("NOT complete: file://"), "{text}");
         assert!(text.contains("Missing (1)"), "{text}");
         assert!(text.contains("b3:00"), "{text}");
+    }
+
+    /// Run as root over another user's data directory, `verify` reads the
+    /// key (and an s3:// sink's credentials) as root, and gives up root
+    /// before anything opens the log, `export.json`, the stores or the sink,
+    /// which only `compare` opens (#1391). The root tests in
+    /// `crates/kronik/tests/restore_drop.rs` rehearse the drop; this is the
+    /// tripwire for a developer without root, as `upgrade check` has.
+    #[test]
+    fn the_drop_comes_before_another_users_log_and_stores_are_opened() {
+        let source = include_str!("audit.rs");
+        let body = |name: &str| {
+            source
+                .split(&format!("fn {name}("))
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .unwrap_or_else(|| panic!("the source of {name}"))
+        };
+        let verify = body("verify");
+        let at = |needle: &str| {
+            verify
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in verify"))
+        };
+        let drop_call = at("as_data_dir_owner(&data_dir)");
+        assert!(
+            at("read_as_root(") < drop_call,
+            "the key is read before the drop"
+        );
+        assert!(
+            drop_call < at("compare("),
+            "the data directory is read after it"
+        );
+        for opener in [
+            "LogReader",
+            "Cursors::load",
+            "KeySource::load(",
+            "validate_staged_stores",
+            "read_sink(",
+        ] {
+            assert!(!verify.contains(opener), "verify itself uses {opener}");
+            assert!(!body("read_as_root").contains(opener), "root uses {opener}");
+        }
+        for checked in ["LogReader::new(env.clone()", "Cursors::load(env.clone()"] {
+            assert!(body("compare").contains(checked), "{checked}");
+        }
+    }
+
+    /// A segment is read only if it is a regular file with one link and at
+    /// most `MAX_FILE` bytes: a symbolic link (to a file root could read), a
+    /// FIFO (at once, with no writer), a second link and a larger file fail
+    /// the read (#1391).
+    #[test]
+    fn a_segment_that_is_not_a_regular_file_with_one_link_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let real = Env::real(runtime.handle().clone());
+        let env = Env {
+            fs: Arc::new(RegularFiles(real.clone())),
+            ..real
+        };
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"a regular file").unwrap();
+        let file = runtime
+            .block_on(env.fs.open(plain.clone(), OpenMode::Read))
+            .unwrap();
+        assert_eq!(runtime.block_on(file.read_at(2, 7)).unwrap(), b"regular");
+        assert!(
+            runtime
+                .block_on(file.read_at(0, MAX_FILE as usize + 1))
+                .is_err()
+        );
+
+        let segment = |case: &str| {
+            let log = dir.path().join(case);
+            std::fs::create_dir(&log).unwrap();
+            log.join(kronik_log::segment_name(1))
+        };
+        let link = segment("link");
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        let fifo = segment("fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let linked = segment("linked");
+        std::fs::hard_link(&plain, &linked).unwrap();
+        let large = segment("large");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+        for (path, why) in [
+            (link, "symbolic link"),
+            (fifo, "FIFO"),
+            (linked, "2 hard links"),
+            (large, "larger than"),
+        ] {
+            let reader = kronik_log::LogReader::new(
+                env.clone(),
+                path.parent().unwrap().to_path_buf(),
+                "main",
+            );
+            let read = runtime.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read(1, u64::MAX, |_| Ok(())),
+                )
+                .await
+            });
+            let error = read
+                .unwrap_or_else(|_| panic!("the read of {} waited", path.display()))
+                .expect_err(why)
+                .to_string();
+            assert!(error.contains(why), "{why}: {error}");
+        }
     }
 }
