@@ -2431,7 +2431,10 @@ does.
 - **What is uploaded:** each closed log segment once, the active segment
   again whenever it has grown (so the last records of an idle node leave
   within one round), each snapshot (its files, then its manifest), and the
-  code. Everything but manifests is compressed with zstd. Segments and
+  code. Everything but manifests is compressed with zstd. A snapshot file
+  is compressed as it is read and goes up in 8 MiB parts, so the shipper's
+  memory does not grow with the size of `state.db` or an actor database.
+  Segments and
   snapshots that retention deletes locally are deleted from the bucket
   too. `<data_dir>/ship.json` records what is already up. A round does not
   open a closed segment that file already lists, unless a privacy reseal
