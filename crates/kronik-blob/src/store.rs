@@ -432,7 +432,7 @@ impl BlobStore {
         let fs = &self.env.fs;
         let _claim = dir.claim.lock().await;
         let claimable = match fs.open(object.clone(), OpenMode::Read).await {
-            Ok(file) => existing_matches(&*file, meta, sealed).await,
+            Ok(file) => existing_matches(&*file, meta, sealed).await?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(BlobError::io("opening a blob", e)),
         };
@@ -730,23 +730,30 @@ impl BlobStore {
 /// structure, identity and size), so a writer may claim it instead of
 /// replacing it. A damaged header is not claimed, nor a plain file when the
 /// new one is sealed (privacy mode was turned on since): the new file
-/// replaces it. A sealed file serves a plain writer as well.
-async fn existing_matches(file: &dyn File, meta: &BlobMeta, sealed: bool) -> bool {
-    let Ok(bytes) = file.read_at(0, HEADER_LEN).await else {
-        return false;
-    };
+/// replaces it. A sealed file serves a plain writer as well. A failed read
+/// is an error, not a mismatch: it must not replace the object (#1378).
+async fn existing_matches(
+    file: &dyn File,
+    meta: &BlobMeta,
+    sealed: bool,
+) -> Result<bool, BlobError> {
+    let bytes = file
+        .read_at(0, HEADER_LEN)
+        .await
+        .map_err(|e| BlobError::io("reading a blob header", e))?;
     let Ok(h) = Header::decode(&bytes) else {
-        return false;
+        return Ok(false);
     };
-    let Ok(len) = file.len().await else {
-        return false;
-    };
-    h.identity == *meta.id.digest()
+    let len = file
+        .len()
+        .await
+        .map_err(|e| BlobError::io("reading a blob's length", e))?;
+    Ok(h.identity == *meta.id.digest()
         && (h.sealed || !sealed)
         && h.size == meta.size
         && h.subject == meta.subject
         && h.key_version == meta.key_version
-        && len == h.file_len()
+        && len == h.file_len())
 }
 
 /// Writes one blob. Dropping it before [`BlobWriter::finish`] discards it.
