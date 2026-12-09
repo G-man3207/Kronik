@@ -214,6 +214,15 @@ export class BlobWriter {
     }
   }
 
+  /**
+   * Discards an unfinished blob and frees its place among the 64 writers a
+   * turn may hold open (`using` calls it); after `finish`, or a write that
+   * threw, it does nothing.
+   */
+  [Symbol.dispose](): void {
+    this.#close();
+  }
+
   /** Ends the blob and gives it; the writer takes no more bytes. */
   finish(): BlobRef {
     this.#send(this.#pending);

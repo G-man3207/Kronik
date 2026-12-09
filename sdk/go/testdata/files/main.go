@@ -240,11 +240,17 @@ func http(req *kronik.Request, ctx *kronik.Ctx) (kronik.Output, error) {
 		return kronik.BlobResponse(200, blob, ""), nil
 	case "quota":
 		// Under the test's 1.5 MiB quota a write's second 1 MiB call fails:
-		// the writer is closed, and puts that fail free their writers.
+		// the writer is closed, and puts that fail close theirs.
 		w := ctx.Blobs.Writer()
 		n, err := w.Write(pattern(0, 2<<20+100))
 		_, again := w.Write(pattern(n, 100))
 		_, finish := w.Finish()
+		// More writers given up on than a turn may hold open: Close frees each.
+		for range 65 {
+			w := ctx.Blobs.Writer()
+			w.Write(period)
+			w.Close()
+		}
 		big, puts := pattern(0, 2<<20), 0
 		for range 65 {
 			if _, err := ctx.Blobs.Put(big); topic(err) == "BLOB_QUOTA_EXCEEDED" {

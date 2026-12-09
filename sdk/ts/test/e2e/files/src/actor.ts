@@ -110,6 +110,12 @@ export default actor({
         const write = topic(() => writer.write(new Uint8Array((2 << 20) + 100)));
         const again = topic(() => writer.write(new Uint8Array(100)));
         const finish = topic(() => writer.finish());
+        // More writers given up on than a turn may hold open: disposing frees each.
+        for (let i = 0; i < 65; i++) {
+          const w = ctx.blobs.writer();
+          w.write(new Uint8Array(100));
+          w[Symbol.dispose]();
+        }
         const big = new Uint8Array(2 << 20);
         let puts = 0;
         for (let i = 0; i < 65; i++) if (topic(() => ctx.blobs.put(big)) === 'BLOB_QUOTA_EXCEEDED') puts++;
