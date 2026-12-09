@@ -5,7 +5,7 @@ hostile, and limits what each of them can do. This page lists the threats,
 the protections that the brief requires against each, and which of them the
 code has today; the others are marked with the milestone that brings them.
 
-Kronik is pre-alpha: do not run it in production yet. `SECURITY.md` in the
+Kronik is in beta: do not run it in production yet. `SECURITY.md` in the
 repository root says how to report a vulnerability.
 
 ## Threats and protections
