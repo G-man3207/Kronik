@@ -104,6 +104,7 @@ pub async fn start(
             "otel-traces",
             supervise(
                 node.clone(),
+                None,
                 stream.clone(),
                 options,
                 make,

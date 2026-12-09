@@ -15,7 +15,7 @@ use kronik_core::env::{Env, JoinHandle};
 use kronik_core::ids::Lsn;
 use kronik_log::Committed;
 use kronik_proto::log::v1 as pb;
-use kronik_sched::{ExportResume, Node, ShardReader};
+use kronik_sched::{ExportResume, Node, ShardReader, ShardRecordPage};
 
 use crate::cursor::{Control, Cursors, Entry, Generation};
 
@@ -111,6 +111,21 @@ pub trait Sink: Send {
     /// change here to overtake the reader.
     #[doc(hidden)]
     fn reader_captured(&mut self) {}
+}
+
+/// Another shard's committed log, as its node reads it for this one (M16,
+/// ADR 0176). A follower of it makes its batches on this node, with this
+/// node's secrets, disclosure checks and cursors.
+pub trait ShardLog: Send + Sync {
+    /// The last LSN this member knows the shard's group committed.
+    fn committed(&self) -> Option<Lsn>;
+    /// The shard's committed records after `after`, at most a page of them;
+    /// from the start of what its log keeps when retention deleted
+    /// `after + 1`, so that the follower sees the gap.
+    fn records(
+        &self,
+        after: Lsn,
+    ) -> BoxFuture<'static, Result<Vec<(pb::ActorSource, Committed)>, ApiError>>;
 }
 
 /// A stream's progress, as `kronik export status` shows it.
@@ -1220,8 +1235,12 @@ const MIN_IDLE_TICK: Duration = Duration::from_millis(100);
 /// keeps its retention hold, which `kronik doctor` shows as a stall, until
 /// the daemon restarts. Supervise it too (rebuilding its sink) if one ever
 /// dies in production.
+///
+/// With `shard`, the stream follows that shard's log instead of the node's
+/// own ([`ShardLog`]).
 pub async fn supervise<S, F, Fut>(
     node: Arc<Node>,
+    shard: Option<Arc<dyn ShardLog>>,
     stream: Arc<Stream>,
     opts: Options,
     mut make: F,
@@ -1271,7 +1290,14 @@ pub async fn supervise<S, F, Fut>(
         };
         let task = env.spawn(
             "export-follow",
-            follow(node.clone(), stream.clone(), opts, sink, original.clone()),
+            follow_log(
+                node.clone(),
+                shard.clone(),
+                stream.clone(),
+                opts,
+                sink,
+                original.clone(),
+            ),
         );
         // Stop or original revocation completes normally; only a lost worker
         // receipt is restarted from the durable cursor.
@@ -1309,6 +1335,19 @@ pub async fn follow<S: Sink + 'static>(
     sink: S,
     original: AuthLease,
 ) {
+    follow_log(node, None, stream, opts, sink, original).await;
+}
+
+/// [`follow`] of the node's own log, or of `shard`'s.
+async fn follow_log<S: Sink + 'static>(
+    node: Arc<Node>,
+    shard: Option<Arc<dyn ShardLog>>,
+    stream: Arc<Stream>,
+    opts: Options,
+    sink: S,
+    original: AuthLease,
+) {
+    let shard = shard.as_deref();
     let env = node.env().clone();
     // Owned checkpoint jobs retain their real sink state if the follower stops waiting.
     let sink = Arc::new(tokio::sync::Mutex::new(sink));
@@ -1330,7 +1369,7 @@ pub async fn follow<S: Sink + 'static>(
         kronik_metrics::set(
             "kronik_export_lag_records",
             &labels,
-            node.applied_lsn().saturating_sub(cursor) as f64,
+            applied(&node, shard).saturating_sub(cursor) as f64,
         );
     };
     'records: loop {
@@ -1393,13 +1432,14 @@ pub async fn follow<S: Sink + 'static>(
         let cursor = entry.lsn;
         let generation = entry.generation();
         let end = cursor.saturating_add(batch);
-        match wait_for_batch(&node, &stream, &sink, &opts, cursor, end).await {
+        match wait_for_batch(&node, shard, &stream, &sink, &opts, cursor, end).await {
             Ok(()) => {}
             Err(Next::Stop) => return,
             Err(Next::Restart) => continue,
         }
         let gap = match gap_after(
             &node,
+            shard,
             &sink,
             &stream,
             cursor,
@@ -1438,7 +1478,7 @@ pub async fn follow<S: Sink + 'static>(
                 Err(Next::Restart) => continue 'records,
             }
         }
-        let upto = node.applied_lsn().min(end);
+        let upto = applied(&node, shard).min(end);
         let (snapshot, publication) = match node.native_secret_snapshot_with_publication() {
             Ok(pair) => pair,
             Err(error) => {
@@ -1465,14 +1505,8 @@ pub async fn follow<S: Sink + 'static>(
         if let Ok(mut sink) = sink.try_lock() {
             sink.reader_captured();
         }
-        let page = match reader
-            .local_export_page(
-                cursor,
-                usize::try_from(batch).unwrap_or(usize::MAX),
-                BATCH_BYTES,
-            )
-            .await
-        {
+        let max = usize::try_from(batch).unwrap_or(usize::MAX);
+        let page = match read_page(shard, &reader, cursor, max).await {
             Ok(page) => page,
             Err(error) => {
                 failure(&stream, error.code.as_str().to_owned());
@@ -1482,8 +1516,10 @@ pub async fn follow<S: Sink + 'static>(
                 // read, the error says nothing about the log: capture again at
                 // the pace of the other preparation retries, which also keeps
                 // a reader that is stale every time from becoming a hot loop.
-                // A read that failed on its own keeps the long pause.
-                let stale = reader.check().is_err();
+                // So does another shard's node that did not answer, as while
+                // the shard elects a leader. A read of the node's own log that
+                // failed on its own keeps the long pause.
+                let stale = reader.check().is_err() || shard.is_some();
                 pause(
                     &env,
                     &stream,
@@ -1501,6 +1537,10 @@ pub async fn follow<S: Sink + 'static>(
         );
         let records = page.records;
         let Some(first) = records.first().map(|(_, record)| record.lsn) else {
+            // Another shard's group can commit before its node applies.
+            if shard.is_some() {
+                pause(&env, &stream, opts.interval.max(MIN_IDLE_TICK)).await;
+            }
             continue;
         };
         if first > cursor.saturating_add(1) {
@@ -1590,20 +1630,27 @@ pub async fn follow<S: Sink + 'static>(
                 if stream.is_stopping() || original.check().is_err() {
                     return;
                 }
-                let (refreshed, replacement) =
-                    match reprepare(&node, &sink, &records, cursor, generation, original.clone())
-                        .await
-                    {
-                        Ok(prepared) => prepared,
-                        Err(code) => {
-                            disclosure_conflict = code == "disclosure_conflict";
-                            failure(&stream, code);
-                            if !disclosure_conflict {
-                                pause(&env, &stream, backoff).await;
-                            }
-                            continue;
+                let (refreshed, replacement) = match reprepare(
+                    &node,
+                    shard,
+                    &sink,
+                    &records,
+                    cursor,
+                    generation,
+                    original.clone(),
+                )
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(code) => {
+                        disclosure_conflict = code == "disclosure_conflict";
+                        failure(&stream, code);
+                        if !disclosure_conflict {
+                            pause(&env, &stream, backoff).await;
                         }
-                    };
+                        continue;
+                    }
+                };
                 if refreshed != prepared {
                     failure(&stream, "disclosure_conflict".into());
                     disclosure_conflict = true;
@@ -1644,6 +1691,7 @@ pub async fn follow<S: Sink + 'static>(
                         }
                         let _ = gap_after(
                             &node,
+                            shard,
                             &sink,
                             &stream,
                             upto,
@@ -1690,20 +1738,27 @@ pub async fn follow<S: Sink + 'static>(
                 if stream.is_stopping() || original.check().is_err() {
                     return;
                 }
-                let (refreshed, replacement) =
-                    match reprepare(&node, &sink, &records, cursor, generation, original.clone())
-                        .await
-                    {
-                        Ok(prepared) => prepared,
-                        Err(code) => {
-                            disclosure_conflict = code == "disclosure_conflict";
-                            failure(&stream, code);
-                            if !disclosure_conflict {
-                                pause(&env, &stream, prepare_backoff).await;
-                            }
-                            continue;
+                let (refreshed, replacement) = match reprepare(
+                    &node,
+                    shard,
+                    &sink,
+                    &records,
+                    cursor,
+                    generation,
+                    original.clone(),
+                )
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(code) => {
+                        disclosure_conflict = code == "disclosure_conflict";
+                        failure(&stream, code);
+                        if !disclosure_conflict {
+                            pause(&env, &stream, prepare_backoff).await;
                         }
-                    };
+                        continue;
+                    }
+                };
                 if refreshed != prepared {
                     failure(&stream, "disclosure_conflict".into());
                     disclosure_conflict = true;
@@ -1720,8 +1775,11 @@ pub async fn follow<S: Sink + 'static>(
             match checkpoint(&node, &stream, &sink, candidate, retained.clone()).await {
                 Ok(saved) => {
                     entry = saved;
+                    // An offset in another shard's log is no place in this
+                    // node's.
                     resume = records
                         .last()
+                        .filter(|_| shard.is_none())
                         .map(|(_, record)| ExportResume::after(record));
                     break;
                 }
@@ -1737,10 +1795,52 @@ pub async fn follow<S: Sink + 'static>(
     }
 }
 
+/// The last LSN the followed log holds: the node's applied LSN, or what
+/// this member knows `shard`'s group committed.
+fn applied(node: &Node, shard: Option<&dyn ShardLog>) -> Lsn {
+    shard.map_or_else(|| node.applied_lsn(), |log| log.committed().unwrap_or(0))
+}
+
+/// Resolves once the followed log holds `lsn`.
+async fn wait_applied(node: &Node, shard: Option<&dyn ShardLog>, lsn: Lsn) {
+    let Some(log) = shard else {
+        return node.store().applied.wait(lsn).await;
+    };
+    // shortcut: polls the group's commit index; a watch on it if a webhook
+    // of another shard needs to wake sooner than this.
+    while log.committed().unwrap_or(0) < lsn {
+        node.env().clock.sleep(MIN_IDLE_TICK).await;
+    }
+}
+
+/// The followed log's records after `cursor`, at most `max` of them:
+/// `reader`'s, or `shard`'s as its node read them.
+async fn read_page(
+    shard: Option<&dyn ShardLog>,
+    reader: &ShardReader,
+    cursor: Lsn,
+    max: usize,
+) -> Result<ShardRecordPage, ApiError> {
+    let Some(log) = shard else {
+        return reader.local_export_page(cursor, max, BATCH_BYTES).await;
+    };
+    let mut records = log.records(cursor).await?;
+    records.truncate(max);
+    // The batch is disclosed under this node's reader, as an event page of
+    // that shard is (ADR 0176).
+    reader.check()?;
+    Ok(ShardRecordPage {
+        scanned_through: records.last().map_or(cursor, |(_, record)| record.lsn),
+        records,
+        retention_gap: None,
+    })
+}
+
 /// Waits until the log holds a record after `cursor`, then at most
 /// `opts.interval` for it to reach `end`.
 async fn wait_for_batch<S: Sink>(
     node: &Node,
+    shard: Option<&dyn ShardLog>,
     stream: &Stream,
     sink: &Arc<tokio::sync::Mutex<S>>,
     opts: &Options,
@@ -1748,14 +1848,14 @@ async fn wait_for_batch<S: Sink>(
     end: Lsn,
 ) -> Result<(), Next> {
     let env = node.env();
-    if node.applied_lsn() <= cursor {
+    if applied(node, shard) <= cursor {
         sink.lock().await.caught_up();
         let tick = opts.interval.max(MIN_IDLE_TICK);
         tokio::select! {
             biased;
             () = stream.stopped() => return Err(Next::Stop),
             () = stream.rewound.notified() => return Err(Next::Restart),
-            woke = env.timeout(tick, node.store().applied.wait(cursor.saturating_add(1))) => {
+            woke = env.timeout(tick, wait_applied(node, shard, cursor.saturating_add(1))) => {
                 if woke.is_err() {
                     return Err(Next::Restart);
                 }
@@ -1763,12 +1863,12 @@ async fn wait_for_batch<S: Sink>(
         }
         sink.lock().await.caught_up();
     }
-    if node.applied_lsn() < end {
+    if applied(node, shard) < end {
         tokio::select! {
             biased;
             () = stream.stopped() => return Err(Next::Stop),
             () = stream.rewound.notified() => return Err(Next::Restart),
-            _ = env.timeout(opts.interval, node.store().applied.wait(end)) => {}
+            _ = env.timeout(opts.interval, wait_applied(node, shard, end)) => {}
         }
     }
     Ok(())
@@ -1880,8 +1980,11 @@ async fn pause(env: &Env, stream: &Stream, duration: Duration) {
     }
 }
 
+// One gap check's plumbing: the followed log, sink, stream and cursors.
+#[allow(clippy::too_many_arguments)]
 async fn gap_after<S: Sink>(
     node: &Node,
+    shard: Option<&dyn ShardLog>,
     sink: &Arc<tokio::sync::Mutex<S>>,
     stream: &Stream,
     after: Lsn,
@@ -1889,6 +1992,10 @@ async fn gap_after<S: Sink>(
     backoff: &mut Duration,
     original: AuthLease,
 ) -> Result<Option<Lsn>, ()> {
+    // Another shard's batch shows its gap: its records start after it.
+    if shard.is_some() {
+        return Ok(None);
+    }
     let first = match node.reader().starts().await {
         Ok(starts) => starts.first().copied(),
         Err(_) => {
@@ -1920,6 +2027,7 @@ async fn gap_after<S: Sink>(
 
 async fn reprepare<S: Sink>(
     node: &Arc<Node>,
+    shard: Option<&dyn ShardLog>,
     sink: &Arc<tokio::sync::Mutex<S>>,
     records: &[(pb::ActorSource, Committed)],
     cursor: Lsn,
@@ -1937,13 +2045,16 @@ async fn reprepare<S: Sink>(
     let (snapshot, publication) = node
         .native_secret_snapshot_with_publication()
         .map_err(|error| error.code.as_str().to_owned())?;
+    let resume = records
+        .first()
+        .filter(|_| shard.is_none())
+        .map(|(_, record)| ExportResume::at(record));
     let reader = Arc::new(
-        node.capture_export_reader(records.first().map(|(_, record)| ExportResume::at(record)))
+        node.capture_export_reader(resume)
             .await
             .map_err(|error| error.code.as_str().to_owned())?,
     );
-    let page = reader
-        .local_export_page(cursor, records.len(), BATCH_BYTES)
+    let page = read_page(shard, &reader, cursor, records.len())
         .await
         .map_err(|error| error.code.as_str().to_owned())?;
     if page.retention_gap.is_some()

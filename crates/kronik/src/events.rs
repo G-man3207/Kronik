@@ -127,6 +127,7 @@ pub async fn start(
                 "events-webhook",
                 follow::supervise(
                     node.clone(),
+                    None,
                     stream.clone(),
                     Options {
                         batch: 1,
