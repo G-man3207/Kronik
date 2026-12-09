@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik restore --dry-run` no longer creates a `file://` bucket
+  directory, and no longer promises the newest snapshot (#1381).** The dry
+  run opened the bucket as the shipper does, which makes a missing
+  directory, and it runs as the caller: as root, a mistyped path became a
+  root-owned directory while the command said nothing was written. A
+  missing `file://` directory is now refused and left absent. As root
+  against a nonroot installation, the dry run opens a `file://` bucket by
+  descriptor, as the real restore's root phase does, following no link;
+  and that restore's credentials step no longer makes the directory either.
+  The dry run reads no manifest, so its text no longer says the newest
+  snapshot would be installed: it says that it chooses none, and that the
+  restore installs the newest snapshot the bucket's log reaches.
 - **The shipper no longer reads a snapshot file whole to compress it
   (#1379).** Each file of a snapshot was read into memory and compressed
   into a second buffer before its upload, so a round of `kronik serve` held

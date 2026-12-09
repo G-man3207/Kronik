@@ -290,6 +290,23 @@ impl Remote {
         endpoint: Option<&str>,
         resolved: &RemoteCredentials,
     ) -> Result<Remote, ShipError> {
+        Self::connect(url, endpoint, resolved, true)
+    }
+
+    /// [`Remote::open`] for a caller that only reads (`kronik restore`'s dry
+    /// run and its credentials step): a `file://` directory that does not
+    /// exist is [`ShipError::Local`], not created.
+    pub fn open_existing(url: &str, endpoint: Option<&str>) -> Result<Remote, ShipError> {
+        Self::connect(url, endpoint, &RemoteCredentials::none(), false)
+    }
+
+    /// The remote of `url`; `create` makes a missing `file://` directory.
+    fn connect(
+        url: &str,
+        endpoint: Option<&str>,
+        resolved: &RemoteCredentials,
+        create: bool,
+    ) -> Result<Remote, ShipError> {
         // reqwest's rustls has no bundled provider; ring is the process's
         // (an error means one is installed already).
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -328,11 +345,18 @@ impl Remote {
             });
         }
         if let Some(path) = url.strip_prefix("file://") {
-            std::fs::create_dir_all(path)?;
+            if create {
+                std::fs::create_dir_all(path)?;
+            }
             // A put returns once the file and its directory are on disk, as
             // an S3 put returns once the object is durable: a round records
             // what it uploaded, and does not send a closed segment again.
-            let fs = object_store::local::LocalFileSystem::new_with_prefix(path)?.with_fsync(true);
+            let fs = object_store::local::LocalFileSystem::new_with_prefix(path)
+                .map_err(|error| ShipError::Local {
+                    dir: PathBuf::from(path),
+                    error,
+                })?
+                .with_fsync(true);
             return Ok(Remote {
                 store: Arc::new(fs),
                 prefix: String::new(),
@@ -1553,6 +1577,18 @@ impl Bucket<'static> {
 }
 
 impl Bucket<'_> {
+    /// [`Remote::check`]: the bucket can be listed. A local bucket lists its
+    /// directory by descriptor, reading no entry.
+    pub async fn check(&self) -> Result<(), ShipError> {
+        match self {
+            Bucket::Remote(remote) => remote.check().await,
+            Bucket::Local(root) => root
+                .entries()
+                .map(|_| ())
+                .map_err(|e| ShipError::Restore(format!("the bucket: {e}"))),
+        }
+    }
+
     /// The directory of the object `rel` and its name, or `None` when a
     /// directory on the way is missing.
     fn local_parent<'r>(

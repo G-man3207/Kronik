@@ -362,6 +362,11 @@ reached, restore exits non-zero and writes nothing: the bucket has lost
 segment objects, and another snapshot does not bring them back. The restored
 directory is always one `kronik serve` starts.
 
+`--dry-run` checks that the bucket can be listed and writes nothing: a
+`file://` directory that does not exist is refused, not created. It reads no
+manifest, so it does not choose a snapshot; the restore chooses one by the
+rule above.
+
 It writes no log record, so it takes no `--reason`. The master key is never
 in the bucket. Put it in place before restoring, where `kronik serve` will
 look for it: `--master-key-file` (or `KRONIK_MASTER_KEY_FILE`), else
@@ -405,9 +410,10 @@ long as the restore takes (a restore that
 outlives them stops with the provider's answer and installs nothing). The
 owner checks the directory's stores on copies in `$TMPDIR`, so a `TMPDIR`
 that only root can write fails the restore after the root phase, with nothing
-installed. `--dry-run` as root asks the remote as root, so it cannot tell
-whether the owner can read a `file://` target; the real run says so before it
-writes anything. Against a root-owned directory, or as the owning user, it
+installed. `--dry-run` as root asks the remote as root: it opens a
+`file://` target by descriptor, as the root phase does, without following a
+link or creating the directory, so it cannot tell whether the owner can read
+it; the real run says so before it writes anything. Against a root-owned directory, or as the owning user, it
 works as before. It refuses
 a directory owned by anyone else, and a missing directory when a Kronik user
 namespace is pinned.

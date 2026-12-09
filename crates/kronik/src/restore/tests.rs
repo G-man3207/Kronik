@@ -333,6 +333,134 @@ fn a_log_that_reaches_no_snapshot_asks_for_the_lost_segments() {
     assert_eq!(listing(&f.data), before, "the refusal wrote something");
 }
 
+/// The arguments of `kronik restore --dry-run --from <url> --data-dir <data>`.
+fn dry_run_args(url: &str, data: &Path) -> RestoreArgs {
+    RestoreArgs {
+        from: url.to_owned(),
+        endpoint: None,
+        data_dir: Some(data.to_path_buf()),
+        config: None,
+        master_key_file: None,
+        without_keystore: false,
+        allow_missing_keys: false,
+        allow_missing_blobs: false,
+        branch: "main".into(),
+        force: false,
+        dry_run: true,
+    }
+}
+
+/// A dry run creates nothing: a `file://` directory that does not exist is
+/// refused and still does not exist afterwards, whether it is opened by path
+/// or, as root against another user's directory, by descriptor. The
+/// credentials step of a restore as root does not make it either (#1381).
+#[test]
+fn a_dry_run_of_a_missing_file_bucket_does_not_create_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let missing = dir.path().join("gone/bucket");
+    let url = format!("file://{}", missing.display());
+
+    let error = execute(dry_run_args(&url, &data)).unwrap_err();
+    assert!(
+        error.message.contains(&missing.display().to_string()),
+        "{error:?}"
+    );
+    let rt = runtime().unwrap();
+    for as_root_of_another in [false, true] {
+        let error = rt
+            .block_on(check_bucket(&url, None, as_root_of_another))
+            .unwrap_err();
+        assert!(
+            error.message.contains(&missing.display().to_string()),
+            "{error:?}"
+        );
+    }
+    let keys = Default::default();
+    let job = Job {
+        from: &url,
+        endpoint: None,
+        data: &data,
+        branch: "main",
+        force: false,
+        mode: kronik_ship::KeystoreMode::Require,
+        keys: &keys,
+        allow_missing_blobs: false,
+    };
+    remotes_credentials(&rt, &job).unwrap_err();
+    assert!(
+        !dir.path().join("gone").exists(),
+        "a dry run created the bucket directory"
+    );
+    assert_eq!(listing(&data), Vec::<String>::new());
+}
+
+/// A dry run reads no manifest, so it promises none: against a bucket whose
+/// newest manifest is past its log, it neither names that snapshot nor says
+/// the newest one would be installed, and the real restore skips it (#1381).
+#[test]
+fn a_dry_run_promises_no_snapshot_of_a_bucket_whose_newest_is_past_the_log() {
+    let f = fixture();
+    let name = unique_name();
+    // A second manifest, far past the log's end: its files are never fetched.
+    let snapshots = f.bucket.join("main/snapshots");
+    let shipped = std::fs::read_dir(&snapshots)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(shipped.join("manifest.json")).unwrap()).unwrap();
+    let ahead: u64 = 1_000_000;
+    manifest["lsn"] = ahead.into();
+    let newest = snapshots.join(format!("{ahead:020}"));
+    std::fs::create_dir(&newest).unwrap();
+    std::fs::write(
+        newest.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let url = format!("file://{}", f.bucket.display());
+    let bucket_before = listing(&f.bucket);
+    let before = listing(&f.data);
+
+    let (text, output) = execute(dry_run_args(&url, &f.data)).unwrap();
+    assert!(output.dry_run);
+    assert_eq!(output.snapshot_lsn, None);
+    assert!(output.snapshots_skipped.is_empty());
+    assert!(text.contains("chooses no snapshot"), "{text}");
+    assert!(
+        text.contains("the newest snapshot the bucket's log reaches"),
+        "{text}"
+    );
+    assert!(!text.contains("The newest snapshot"), "{text}");
+    assert!(!text.contains(&ahead.to_string()), "{text}");
+    assert_eq!(
+        listing(&f.data),
+        before,
+        "the dry run wrote into the data directory"
+    );
+    assert_eq!(
+        listing(&f.bucket),
+        bucket_before,
+        "the dry run wrote into the bucket"
+    );
+
+    let keys = Default::default();
+    let ran = run(
+        &file_job(&f, &url, &keys),
+        &f.data,
+        owner_of(&f.data),
+        &|| Ok(()),
+        &name,
+    );
+    let report = ran.result.unwrap();
+    assert_eq!(report.snapshots_skipped, vec![ahead], "{report:?}");
+    assert!(report.snapshot_lsn < ahead, "{report:?}");
+}
+
 /// A damaged bucket object fails the restore while it stages, before the
 /// directory that was there is replaced: the hint says so instead of telling
 /// the operator not to serve it (#1380).

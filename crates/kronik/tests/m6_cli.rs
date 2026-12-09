@@ -773,10 +773,29 @@ fn restore_refuses_an_existing_directory_and_dry_run_writes_nothing() {
     ]);
     assert_eq!(dry.code, 0, "{dry:?}");
     assert!(dry.stdout.contains("Nothing was written"), "{dry:?}");
+    assert!(dry.stdout.contains("chooses no snapshot"), "{dry:?}");
     assert!(marker.is_file());
     assert!(
         !fresh.path().join("branches").exists(),
         "dry-run wrote into the data directory"
+    );
+
+    // A `file://` directory that does not exist is refused, not created
+    // (as root, it would be root's) (#1381).
+    let missing = bucket.path().join("absent/bucket");
+    let gone = kronik(&[
+        "--json",
+        "restore",
+        "--from",
+        &format!("file://{}", missing.display()),
+        "--data-dir",
+        fresh.path().to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert_eq!(gone.code, 1, "{gone:?}");
+    assert!(
+        !bucket.path().join("absent").exists(),
+        "dry-run created the bucket directory"
     );
 }
 
