@@ -1308,6 +1308,17 @@ impl Config {
         if self.audit.batch_records == 0 {
             return Err("[audit] batch_records must be at least 1".into());
         }
+        // A segment rolls once either limit is met, so 0 would roll one per
+        // commit batch (#1397); the size's bytes must fit in a u64.
+        if !(1..=u64::MAX >> 20).contains(&self.log.segment_max_mb) {
+            return Err(format!(
+                "[log] segment_max_mb must be between 1 and {}, such as 64",
+                u64::MAX >> 20
+            ));
+        }
+        if self.log.segment_max_age_s == 0 {
+            return Err("[log] segment_max_age_s must be at least 1, such as 60".into());
+        }
         self.check_audit_hold()?;
         self.check_ship_hold()?;
         self.otel.check()?;
@@ -2020,6 +2031,28 @@ gc_interval = "1h"
             let e = parse(text).unwrap_err();
             assert!(e.message.contains(message), "{text}: {e}");
         }
+    }
+
+    /// A zero segment limit would close a segment on every commit batch, and
+    /// a size past `u64` bytes would wrap (#1397).
+    #[test]
+    fn a_zero_or_overflowing_segment_limit_is_refused() {
+        // 2^44 MiB is 2^64 bytes, one more than a u64 holds.
+        for (text, key) in [
+            ("[log]\nsegment_max_mb = 0\n", "segment_max_mb"),
+            ("[log]\nsegment_max_age_s = 0\n", "segment_max_age_s"),
+            ("[log]\nsegment_max_mb = 17592186044416\n", "segment_max_mb"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(e.message.contains(key), "{text}: {e}");
+        }
+        let largest = parse("[log]\nsegment_max_mb = 17592186044415\nsegment_max_age_s = 1\n");
+        assert_eq!(largest.unwrap().log.segment_max_mb, u64::MAX >> 20);
+        let defaults = parse("").unwrap().log;
+        assert_eq!(
+            (defaults.segment_max_mb, defaults.segment_max_age_s),
+            (64, 60)
+        );
     }
 
     #[test]

@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`[log] segment_max_mb = 0` and `segment_max_age_s = 0` are refused at
+  startup (#1397).** Either value closed the log segment after every commit
+  batch, so a busy node made a new segment file every few milliseconds until
+  the disk or its inodes ran out. A `segment_max_mb` whose size in bytes does
+  not fit in 64 bits wrapped in a release build, to 0 at 2^44. The
+  configuration check now refuses both zeros and that size before the log
+  opens, and names the key. The defaults, 64 and 60, are unchanged.
 - **A resent connection frame or close is in the audit export and links to
   the dead letter's trace (#1396).** `kronik dead-letters resend` of a
   failed connection frame or close stored the operator's audit on the new
