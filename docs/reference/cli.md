@@ -358,7 +358,8 @@ end as `Log last LSN` (`log_last_lsn`). A skipped snapshot means that the
 bucket is incomplete; the
 [operations guide](../guides/operations.md#shipping-to-object-storage) says
 what to do. When no snapshot in the bucket is
-reached, restore exits non-zero and writes nothing. The restored
+reached, restore exits non-zero and writes nothing: the bucket has lost
+segment objects, and another snapshot does not bring them back. The restored
 directory is always one `kronik serve` starts.
 
 It writes no log record, so it takes no `--reason`. The master key is never
@@ -385,7 +386,8 @@ that fails leaves the directory as it was:
 - a damaged bucket copy: a snapshot file that does not match the manifest,
   a manifest that names a path that is not a plain relative path below the
   snapshot, a component whose content does not match its name, or a segment
-  that does not decode: `STORAGE_CORRUPT`.
+  that does not decode: `STORAGE_CORRUPT`. The data directory was not
+  touched, so a node that served it before can be started again.
 
 Run as root against a nonroot installation (a data directory owned by the
 `kronik` user, M21), restore first does what only root can do, since only

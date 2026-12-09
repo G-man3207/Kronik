@@ -749,14 +749,25 @@ fn ship_error(e: ShipError) -> ApiError {
         ShipError::Config(m) => ApiError::new(ErrorCode::BadRequest, format!("ship: {m}")),
         e @ ShipError::NotEmpty(_) => ApiError::new(ErrorCode::BadRequest, e.to_string())
             .with_hint("Restore into an empty data directory, or pass --force."),
+        // Raised while staging: the data directory was not touched.
         ShipError::Damaged(m) => {
-            ApiError::new(ErrorCode::StorageCorrupt, format!("restore: {m}"))
-                .with_hint("The bucket copy is damaged. Do not serve this data directory.")
+            ApiError::new(ErrorCode::StorageCorrupt, format!("restore: {m}")).with_hint(
+                "The bucket object the message names is damaged. Nothing in the data directory was \
+                 replaced, so a node that served it before can be started again. Put an intact \
+                 copy of the object back into the bucket, then restore again.",
+            )
         }
         ShipError::NoSnapshot(m) => {
             ApiError::new(ErrorCode::BadRequest, format!("restore: {m}"))
                 .with_hint("Take a snapshot and wait for it to ship, then restore again.")
         }
+        ShipError::LogShort(m) => ApiError::new(ErrorCode::BadRequest, format!("restore: {m}"))
+            .with_hint(
+                "Nothing was written. The bucket has lost the segment objects that reach its \
+                 snapshots, and another snapshot does not bring them back: put them back into its \
+                 segments/ from a copy of the bucket, or ship the source to a fresh path and \
+                 restore from that one (operations guide, Shipping to object storage).",
+            ),
         ShipError::Restore(m) => ApiError::new(ErrorCode::BadRequest, format!("restore: {m}")),
         ShipError::Store(e) => {
             ApiError::new(ErrorCode::Unavailable, format!("object storage: {e}"))

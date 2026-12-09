@@ -1,6 +1,7 @@
 # 0146. Restore installs the newest snapshot its log reaches
 
-- **Status:** Accepted (2026-11-15)
+- **Status:** Accepted (2026-11-15). Amended on 2026-12-09: the refusal is
+  the typed `ShipError::LogShort` (#1380; see the amendment).
 - **Date:** 2026-11-15
 
 ## Context
@@ -98,3 +99,15 @@ keep their `snapshot_lsn`.
   concern.
 - Revisit if the bucket can cheaply prove a snapshot's record range, or if
   operators need to pin a particular older snapshot for an upgrade check.
+
+## Amendment (2026-12-09): the refusal is `ShipError::LogShort`
+
+The decision names `ShipError::Restore` for a log that reaches no snapshot.
+Since #1178 the CLI chooses an error's code and hint from its variant, never
+from its message, and `ShipError::Restore` gets the code's default hint. The
+refusal had become `ShipError::NoSnapshot`, which it shared with an empty
+snapshot listing, so it was told to take another snapshot, which does not put
+lost segments back (#1380). It is now its own variant, `ShipError::LogShort`,
+still `BAD_REQUEST`, and its hint asks for the lost segment objects or a
+fresh shipping path. Only an empty listing keeps `ShipError::NoSnapshot` and
+"take a snapshot". The rest of the decision is unchanged.
