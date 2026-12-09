@@ -12,7 +12,9 @@
 //!   and is open on its shard while the gateway holds it;
 //! - its frame inputs have the seqs 0 to n-1 in log order, whatever was
 //!   lost, doubled or crashed, and n is what its client sent when the
-//!   client closed it;
+//!   client closed it; only a frame that its shard refused, or whose turn
+//!   failed there without a record, stops them short, and the close is then
+//!   `unavailable`, also one its client asked for first (ADR 0180, point 2);
 //! - a client gets a connection's frames in strictly increasing seq, each
 //!   one that its owner's log holds (or a send-now of it), and all of them
 //!   up to the last one it got;
@@ -918,11 +920,17 @@ fn run_seed(seed: u64) -> usize {
             survived += 1;
         }
         // A gateway that lives on takes its client's close to the owner, and
-        // no shard closes the connection for a lost one before.
+        // no shard closes the connection for a lost one before. A frame
+        // that its shard refused, or whose turn failed there without a
+        // record, makes it `unavailable` (ADR 0180, point 2), and the frames
+        // after it do not run.
         let died = w.died.lock().unwrap().get(&s.gateway).copied();
+        let refused =
+            cause == Some(pb::CloseCause::Unavailable) && (c.frames.len() as u64) < s.sent;
         if let Some(closed) = s.closed
             && died.is_none_or(|d| d > closed + Duration::from_secs(15))
             && cause != Some(pb::CloseCause::Client)
+            && !refused
         {
             breaches.push(format!("{}: its client closed it: {cause:?}", s.id));
         }
