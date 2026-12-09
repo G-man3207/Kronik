@@ -1,5 +1,6 @@
 //! Process-wide metrics, exported at `/metrics` in the Prometheus text
-//! format (M6) and pushed over OTLP (M28, [`snapshot`]). [`METRICS`] is the
+//! format (M6) and pushed over OTLP (M28, [`snapshot_with`]), with each label
+//! value scrubbed for secrets ([`render_with`]). [`METRICS`] is the
 //! catalog: a name, its help text and its type. Recording never reads a
 //! clock: daemon code measures durations with `Env::clock` and passes them
 //! in (ADR 0004). Only the exporters read the values back, so they cannot
@@ -525,25 +526,45 @@ fn labels(pairs: &[(&'static str, String)], extra: Option<(&str, &str)>) -> Stri
 }
 
 /// Every recorded series, in the order [`render`] writes them: catalog
-/// order, then by labels.
-fn recorded() -> Vec<(&'static Def, Vec<Series>)> {
+/// order, then by labels. Each label value is as `label` gives it, and
+/// series whose label sets it makes equal are one, with their values added.
+fn recorded(label: &dyn Fn(&str) -> String) -> Vec<(&'static Def, Vec<Series>)> {
     let mut out = Vec::with_capacity(METRICS.len());
     for (def, shard) in METRICS.iter().zip(REGISTRY.iter()) {
         let mut series = match shard.0.lock() {
             Ok(series) => series.clone(),
             Err(_) => return Vec::new(),
         };
+        for (_, value) in series.iter_mut().flat_map(|s| &mut s.labels) {
+            *value = label(value);
+        }
         series.sort_by(|a, b| a.labels.cmp(&b.labels));
+        series.dedup_by(|later, kept| {
+            let same = later.labels == kept.labels;
+            if same {
+                kept.value.add(&later.value);
+            }
+            same
+        });
         out.push((def, series));
     }
     out
 }
 
 /// Every recorded series of the catalog, in the Prometheus text format
-/// (version 0.0.4), in catalog order and then by labels.
+/// (version 0.0.4), in catalog order and then by labels, with the labels as
+/// they were recorded. What leaves the node is [`render_with`].
 pub fn render() -> String {
+    render_with(str::to_owned)
+}
+
+/// [`render`] with each label value as `label` gives it: the exporters pass
+/// the secret scrubber that spans and audit lines use (ADR 0082). Series
+/// whose label sets `label` makes equal are written once, with their values
+/// added.
+pub fn render_with(label: impl Fn(&str) -> String) -> String {
     let mut out = String::new();
-    for (def, series) in recorded() {
+    for (def, series) in recorded(&label) {
         let kind = match def.kind {
             Type::Counter => "counter",
             Type::Gauge => "gauge",
@@ -605,6 +626,35 @@ pub enum SampleValue {
     },
 }
 
+impl SampleValue {
+    /// Adds what `other` counted: two series that are exported as one.
+    fn add(&mut self, other: &SampleValue) {
+        match (self, other) {
+            (Self::Counter(a), Self::Counter(b)) => *a = a.saturating_add(*b),
+            (Self::Gauge(a), Self::Gauge(b)) => *a += b,
+            (
+                Self::Histogram {
+                    buckets,
+                    sum,
+                    count,
+                },
+                Self::Histogram {
+                    buckets: more,
+                    sum: s,
+                    count: c,
+                },
+            ) => {
+                for (bucket, n) in buckets.iter_mut().zip(more) {
+                    *bucket = bucket.saturating_add(*n);
+                }
+                *sum += s;
+                *count = count.saturating_add(*c);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One recorded series.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -615,9 +665,16 @@ pub struct Sample {
 }
 
 /// Every recorded series of the catalog with its current value, in the
-/// order [`render`] writes them.
+/// order [`render`] writes them, with the labels as they were recorded.
+/// What leaves the node is [`snapshot_with`].
 pub fn snapshot() -> Vec<Sample> {
-    recorded()
+    snapshot_with(str::to_owned)
+}
+
+/// [`snapshot`] with each label value as `label` gives it, as
+/// [`render_with`].
+pub fn snapshot_with(label: impl Fn(&str) -> String) -> Vec<Sample> {
+    recorded(&label)
         .into_iter()
         .flat_map(|(def, series)| {
             series.into_iter().map(move |s| Sample {
@@ -727,6 +784,55 @@ mod tests {
             panic!("{fsync:?}")
         };
         assert_eq!((buckets[2], buckets[3], *count), (0, 1, 1));
+    }
+
+    #[test]
+    fn exported_labels_are_mapped_and_the_series_they_make_equal_are_one() {
+        let hide = |value: &str| value.replace("hunter22", "[secret:pw]");
+        let guard = "kronik_guard_triggered_total";
+        inc(guard, &[("action", "a-hunter22"), ("outcome", "ok")]);
+        add(guard, &[("action", "a-[secret:pw]"), ("outcome", "ok")], 2);
+        set("kronik_secret_stale", &[("name", "hunter22")], 1.0);
+        set("kronik_secret_stale", &[("name", "[secret:pw]")], 1.0);
+        let fetch = "kronik_secret_fetch_seconds";
+        observe(fetch, &[("backend", "hunter22")], Duration::from_millis(3));
+        observe(
+            fetch,
+            &[("backend", "[secret:pw]")],
+            Duration::from_secs(60),
+        );
+        let text = render_with(hide);
+        assert!(!text.contains("hunter22"), "{text}");
+        assert!(
+            text.contains(
+                "kronik_guard_triggered_total{action=\"a-[secret:pw]\",outcome=\"ok\"} 3\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("kronik_guard_triggered_total{").count(), 1);
+        assert!(
+            text.contains("kronik_secret_stale{name=\"[secret:pw]\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "kronik_secret_fetch_seconds_bucket{backend=\"[secret:pw]\",le=\"0.005\"} 1\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("kronik_secret_fetch_seconds_count{backend=\"[secret:pw]\"} 2\n"),
+            "{text}"
+        );
+        // The OTLP read-back merges alike; the registry keeps what was recorded.
+        let samples = snapshot_with(hide);
+        let fetches: Vec<_> = samples.iter().filter(|s| s.def.name == fetch).collect();
+        assert_eq!(fetches.len(), 1, "{fetches:?}");
+        let SampleValue::Histogram { buckets, count, .. } = &fetches[0].value else {
+            panic!("{fetches:?}")
+        };
+        assert_eq!((buckets[3], buckets[13], *count), (1, 1, 2));
+        assert!(render().contains("kronik_secret_stale{name=\"hunter22\"} 1\n"));
     }
 
     #[test]
