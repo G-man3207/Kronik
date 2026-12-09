@@ -705,8 +705,8 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    // Plain doctor, as root or as an ordinary user, lists what it always did:
-    // the nonroot service's checks come with --rootless only.
+    // Plain doctor, as root or as an ordinary user, runs every check but the
+    // nonroot service's, which come with --rootless only (#1401).
     let expected = [
         "config",
         "kernel",

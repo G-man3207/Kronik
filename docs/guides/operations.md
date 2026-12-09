@@ -1620,7 +1620,10 @@ drop-in grants), instead of counting a root smoke as proof for the service. When
 before that change, as root, the way systemd reads the key file for the unit's
 credential; over a data directory that the service user owns only the key is
 read, and the service checks its stores against it when it starts. Without
-`--rootless` the checks are those of v0.4.0.
+`--rootless` the nonroot boundary checks and `service_identity` are left out
+and the sandbox checks run as the caller, as in v0.4.0. Every other check
+runs either way, among them `export`, `key_source`, `secrets`, `retention`,
+`ship_lag` and `connections`.
 Foreign actors are optional, so the checks of what only they need warn
 rather than fail, unless `kronik.toml` asks for what is missing
 (`platform = "kvm"`).
