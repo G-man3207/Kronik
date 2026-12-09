@@ -37,6 +37,10 @@ pub trait Outbox: Send + Sync + 'static {
     /// once none that has is still on its way: those entries' image is about
     /// to be replaced ([`Group::replace_segment`]).
     fn recall(&self, group: GroupId, first: Lsn, last: Lsn) -> BoxFuture<'static, ()>;
+    /// Drops the `TimeoutNow` of `group` that `send` was given and that have
+    /// not started on their way: the leader gave that transfer up and goes
+    /// on appending, so its target must not campaign on it later (#1416).
+    fn withdraw_timeout_now(&self, group: GroupId);
 }
 
 /// Appends a record through the node whose writer owns a leader's log.
@@ -612,7 +616,13 @@ impl Driver {
 
     async fn handle(&mut self, input: Input) -> Result<(), Stop> {
         match input {
-            Input::Tick => self.raft.tick(),
+            Input::Tick => {
+                let transferring = self.raft.transferring();
+                self.raft.tick();
+                if transferring && !self.raft.transferring() {
+                    self.outbox.withdraw_timeout_now(self.id);
+                }
+            }
             Input::Stop => {
                 return Err(Stop::LostLeadership(format!(
                     "{LOST}: the group was stopped"

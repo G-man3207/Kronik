@@ -2704,6 +2704,10 @@ impl Network for Net {
     fn recall(&self, group: u32, first: Lsn, last: Lsn) -> BoxFuture<'static, ()> {
         self.links.recall(group, first, last)
     }
+
+    fn withdraw_timeout_now(&self, group: u32) {
+        self.links.withdraw_timeout_now(group);
+    }
 }
 
 /// The keystore revisions followers must reach: per leader, the newest an
@@ -5778,6 +5782,7 @@ mod tests {
         fn recall(&self, _group: u32, _first: Lsn, _last: Lsn) -> BoxFuture<'static, ()> {
             Box::pin(async {})
         }
+        fn withdraw_timeout_now(&self, _group: u32) {}
     }
 
     /// The first member of a new cluster of one shard, as `cluster init`

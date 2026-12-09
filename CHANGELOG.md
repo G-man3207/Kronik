@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A leadership transfer that was given up no longer deposes the leader
+  (#1416).** A transfer sends `TimeoutNow` to its caught-up target and gives
+  up after an election timeout, after which the leader accepts new entries.
+  The message named neither the leader's log nor the transfer, and it shares
+  the member's link with every shard's appends, so a large frame could hold
+  it until after the leader had given up and appended. The target then
+  campaigned, the leader stepped down inside its lease, and the target lost
+  the election: a shard's node stopped, and on shard 0 the member exited.
+  `TimeoutNow` now carries the leader's last index and the target campaigns
+  only while its log still ends there; a leader that gives a transfer up drops
+  the `TimeoutNow` still waiting on the link, which goes in a frame of its
+  own; and a leader hears a forced vote within its lease only from the target
+  of the transfer it makes now. A `TimeoutNow` from an older leader is taken
+  as before (ADR 0168).
 - **A reseal in a cluster no longer sends a follower the envelopes it
   replaced (#1414).** A reseal renamed a closed segment's new image over the
   old one and then had the shard's group drop that segment from its caches.

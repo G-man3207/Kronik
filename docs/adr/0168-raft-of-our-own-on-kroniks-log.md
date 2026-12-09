@@ -310,3 +310,52 @@ leader's driver inside a read of the segment while a reseal starts, and
 segment's appends on a link. Both fail with the rename before the drop.
 `a_recall_drops_waiting_appends_and_waits_for_the_frame_on_its_way` checks
 the transport's part.
+
+## Amendment 2026-12-09: a TimeoutNow is for its transfer only
+
+A leadership transfer sends `TimeoutNow` once its target has the leader's
+whole log, refuses new entries, and gives the transfer up after an election
+timeout (#1416). The message named neither the log nor the transfer, and the
+target campaigned on it whenever it arrived. A member's link carries every
+shard's messages to that member one frame at a time, and a large frame on its
+way, or one the `TimeoutNow` shared with other shards' appends, held it past
+the transfer. By then the leader had gone on appending: the target's forced
+vote raised the term, the leader stepped down inside its lease, and the target
+lost the election to the logs that had the new entries. The node of a shard's
+leader stops there, and the member that led shard 0 exits (ADR 0169).
+
+A `TimeoutNow` is now valid only for the transfer that sent it:
+
+1. It carries the leader's last index, in the message's `index` field, which
+   it left empty, so the frame keeps version 1. The target campaigns only
+   while its own log ends there: a leader appends again only after it has
+   given the transfer up. A `TimeoutNow` from an older leader has no index,
+   which reads as 0, and its target campaigns as before.
+2. A leader that gives a transfer up withdraws the `TimeoutNow` that still
+   waits on the member's link (`Outbox::withdraw_timeout_now`), before it can
+   append again.
+3. A `TimeoutNow` goes in a frame of its own. A frame on its way therefore
+   holds it where it can still be withdrawn, and the frame that carries it
+   is small.
+4. A forced vote overrides the lease of a leader only for the transfer that
+   leader makes now. A follower cannot tell whether the transfer still runs
+   and hears every forced vote, as before.
+
+Point 1 alone does not do it: messages on a link keep their order, so a
+`TimeoutNow` that waited reaches its target ahead of the entries appended
+after the transfer, and the target's log still ends at its index. The target
+then raises its term, and the leader steps down on the next answer that
+carries it, whether or not it heard the vote (point 4). What remains is a
+`TimeoutNow` whose frame is on its way when the transfer ends, which the
+target gets one small frame's trip later; the Raft thesis (§3.10) accepts that
+such a transfer can cost an extra election.
+
+`a_target_campaigns_only_on_a_timeout_now_that_names_its_last_index`,
+`a_leader_takes_a_forced_vote_only_from_its_transfer_target` and
+`a_timeout_now_held_past_an_aborted_transfer_does_not_depose_the_leader` step
+the core, and the group driver's
+`a_given_up_transfer_withdraws_its_waiting_timeout_now` holds the
+`TimeoutNow` on a link that keeps its order: without the withdrawal the leader
+is elected again, two terms later.
+`a_timeout_now_waits_to_go_alone_and_can_be_withdrawn` checks the transport's
+part.

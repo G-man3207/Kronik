@@ -142,6 +142,14 @@ impl Outbox for Port {
             }
         })
     }
+
+    fn withdraw_timeout_now(&self, group: GroupId) {
+        self.net
+            .held
+            .lock()
+            .unwrap()
+            .retain(|(g, env, _)| *g != group || !matches!(env.msg, Msg::TimeoutNow { .. }));
+    }
 }
 
 struct Cluster {
@@ -1115,6 +1123,70 @@ async fn queued_appends_recalled() {
     for id in [queued, away] {
         assert_eq!(c.policies_in(id, &segment).await, new, "replica {id}");
     }
+}
+
+/// The issue's case on a link (#1416): a transfer's `TimeoutNow` waits on
+/// its target's link past the leader's election timeout, the leader gives the
+/// transfer up and commits an entry with the third replica, and then the link
+/// sends what waited, in order. The `TimeoutNow` is no longer among it, so the
+/// target, whose log still ends where the leader's did, does not campaign, and
+/// the leader keeps its term.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_given_up_transfer_withdraws_its_waiting_timeout_now() {
+    within(withdrawn_timeout_now()).await.expect("in time");
+}
+
+async fn withdrawn_timeout_now() {
+    let c = Cluster::start(3).await;
+    let leader = c.leader().await;
+    let target = (1..=3).find(|id| *id != leader).unwrap();
+    let g = c.group(leader);
+    let first = g.propose(policy(1)).await.unwrap();
+    let caught_up = |s: &GroupStatus| {
+        s.peers
+            .iter()
+            .any(|p| p.id == target && p.matched == first && s.last == first)
+    };
+    tokio::time::timeout(Duration::from_secs(10), g.wait_for(caught_up))
+        .await
+        .expect("the target catches up");
+    let term = g.status().term;
+    c.net.hold.lock().unwrap().insert(target);
+    g.transfer_leadership(target);
+    let waiting = |c: &Cluster| {
+        c.net
+            .held
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, env, _)| matches!(env.msg, Msg::TimeoutNow { .. }))
+    };
+    for _ in 0..500 {
+        if waiting(&c) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(waiting(&c), "the TimeoutNow waits on the link");
+    // Refused until the leader gives the transfer up.
+    let next = loop {
+        match g.propose(policy(2)).await {
+            Ok(lsn) => break lsn,
+            Err(e) => {
+                assert!(e.contains("transferred"), "{e}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    assert!(
+        !waiting(&c),
+        "the given-up transfer's TimeoutNow still waits"
+    );
+    c.net.release(target);
+    committed_until(&c.group(target), next).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = g.status();
+    assert_eq!((s.role, s.term), (Some(Role::Leader), term));
 }
 
 /// A replacement dropped before its install, as a reseal whose caller went

@@ -111,6 +111,15 @@ fetches itself.
 `ClusterConfig` records carry the voters and learners of a group. A
 configuration takes effect when a replica appends it.
 
+A leadership transfer waits until the target has the leader's whole log,
+sends it `TimeoutNow` with the leader's last index, and refuses new entries
+for an election timeout; then the leader gives it up and goes on. The target
+campaigns only while its log still ends at that index, and the leader hears
+the forced vote only from the target of the transfer it makes now. A given-up
+transfer's `TimeoutNow` that still waits on the member's link is dropped, and
+a `TimeoutNow` goes in a frame of its own, so a large frame does not carry it
+past the transfer and depose a leader that went on (#1416).
+
 ## 3. Commit
 
 "Commit means that a majority has fsynced" (brief, M16). A leader's log
@@ -315,7 +324,7 @@ size refusal of that message does not cost other groups their heartbeats.
 A group's append holds at most 8 MiB of entries unless it holds one: an
 entry that would take the entries before it past that starts the next
 append, so a record of 128 MiB goes alone and stays under the limit
-(#1413).
+(#1413). A `TimeoutNow` goes in a frame of its own (§2, #1416).
 The other member paths
 stay at 64 MiB. They
 are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,

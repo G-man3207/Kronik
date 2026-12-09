@@ -775,6 +775,10 @@ impl crate::group::Outbox for Peer {
     fn recall(&self, group: GroupId, first: u64, last: u64) -> BoxFuture<'static, ()> {
         self.links.recall(group, first, last)
     }
+
+    fn withdraw_timeout_now(&self, group: GroupId) {
+        self.links.withdraw_timeout_now(group);
+    }
 }
 
 impl Handler for Peer {
