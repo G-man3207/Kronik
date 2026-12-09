@@ -166,17 +166,25 @@ pub struct EventData {
 
 impl EventData {
     fn from_line(line: Line, record: &Record) -> Result<Self, ApiError> {
-        let phase = if matches!(record, Record::AuditEvent(event)
-            if matches!(event.operation.as_ref(), Some(kronik_proto::log::v1::audit_event::Operation::FleetState(_))))
-        {
-            let value = line.details.get("phase").ok_or_else(|| {
-                ApiError::new(ErrorCode::StorageCorrupt, "missing typed fleet phase")
-            })?;
-            Some(FleetPhase::deserialize(value).map_err(|_| {
-                ApiError::new(ErrorCode::StorageCorrupt, "invalid typed fleet phase")
-            })?)
-        } else {
-            None
+        // The phase comes from the typed record, never from the scrubbed
+        // `phase` detail: a secret that spells part of it rewrites that (#1376).
+        let phase = match record {
+            Record::AuditEvent(pb::AuditEvent {
+                operation: Some(pb::audit_event::Operation::FleetState(state)),
+                ..
+            }) => Some(match pb::fleet_state::Phase::try_from(state.phase) {
+                Ok(pb::fleet_state::Phase::Pending) => FleetPhase::Pending,
+                Ok(pb::fleet_state::Phase::Requested) => FleetPhase::Requested,
+                Ok(pb::fleet_state::Phase::Active) => FleetPhase::Active,
+                Ok(pb::fleet_state::Phase::Revoked) => FleetPhase::Revoked,
+                _ => {
+                    return Err(ApiError::new(
+                        ErrorCode::StorageCorrupt,
+                        "invalid typed fleet phase",
+                    ));
+                }
+            }),
+            _ => None,
         };
         Ok(Self {
             schema: line.schema,

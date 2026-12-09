@@ -2202,6 +2202,144 @@ async fn typed_controls_publish_real_native_records_and_closed_fleet_phase() {
     assert_ne!(active.data.record_hash, revoked.data.record_hash);
 }
 
+/// #1376: the scrubber rewrites a secret's bytes in the free `phase` detail.
+/// The typed phase comes from the record, so the projection still succeeds.
+#[test]
+fn a_secret_spelling_the_fleet_phase_does_not_stop_the_projection() {
+    let fleet: Vec<_> = control_fixtures()
+        .into_iter()
+        .filter_map(|(record, _, phase)| Some((record, phase?)))
+        .collect();
+    assert_eq!(fleet.len(), 4);
+    for value in [
+        &b"pending"[..],
+        b"requested",
+        b"active",
+        b"revoked",
+        b"a",
+        b"e",
+    ] {
+        for (record, phase) in &fleet {
+            let event = events::project(
+                &mapper(),
+                &identity(),
+                &main_frame(7),
+                record,
+                &[("pin", value)],
+            )
+            .unwrap()
+            .remove(0);
+            assert_eq!(event.data.phase, Some(*phase));
+        }
+    }
+}
+
+/// #1376: a webhook prepares a committed fleet-state record while a secret
+/// spells its phase; a STORAGE_CORRUPT prepare would stall the stream there.
+#[tokio::test]
+async fn a_webhook_prepares_a_fleet_state_whose_phase_a_secret_spells() {
+    use kronik_otel::cursor::{Control, Entry};
+
+    let directory = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let node = start_local(env.clone(), directory.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let execution = node.local_operator_authority().unwrap();
+    node.secret_set(
+        "pin",
+        b"pending".to_vec(),
+        &audit().unwrap(),
+        false,
+        execution.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let Record::AuditEvent(pb::AuditEvent {
+        operation: Some(operation),
+        ..
+    }) = control_fixtures().remove(0).0
+    else {
+        panic!("the first control fixture is a fleet state")
+    };
+    let pb::audit_event::Operation::FleetState(state) = &operation else {
+        panic!("the first control fixture is a fleet state")
+    };
+    node.record_installation_identity(pb::InstallationIdentity {
+        installation: state.installation.clone(),
+    })
+    .await
+    .unwrap();
+    let SourcePos::Actor { lsn, .. } = node
+        .record_control_operation(operation, audit().unwrap(), false, execution.clone())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("a native record has an actor position")
+    };
+    // Webhooks deliver in order: the stream resumes right before the record.
+    let name = "events-fleet-phase:actor-native";
+    let generation = [3; 16];
+    let cursors = Arc::new(Cursors::load(env, directory.path()).await.unwrap());
+    cursors
+        .save(
+            name,
+            Entry {
+                lsn: lsn - 1,
+                control: Some(Control::new(generation)),
+                ..Entry::default()
+            },
+        )
+        .await
+        .unwrap();
+    let settings = webhook_settings();
+    let stream = configured_stream(name, &cursors, &settings);
+    let resolver: Arc<webhook::Resolver> = Arc::new(move |_, input, _original| {
+        Box::pin(async move { Ok(hmac_sha256(b"fleet-phase", &input)) })
+    });
+    let mapper = Arc::new(Mapper {
+        keys: Keys::Omit,
+        sealer: node.sealer().clone(),
+        branch: node.branch().into(),
+    });
+    let mut sink = Webhook::open(
+        node.clone(),
+        mapper,
+        identity(),
+        None,
+        stream,
+        cursors,
+        settings,
+        resolver,
+        execution.clone(),
+    )
+    .await
+    .unwrap();
+    let (reader, snapshot, authorization) = native_disclosure(&node, &execution).await;
+    assert!(snapshot.values.iter().any(|(name, _)| name == "pin"));
+    let page = reader
+        .local_export_page(lsn - 1, 1, kronik_otel::follow::BATCH_BYTES)
+        .await
+        .unwrap();
+    let fleet: Vec<_> = page
+        .records
+        .into_iter()
+        .filter(|(_, committed)| committed.lsn == lsn)
+        .collect();
+    assert_eq!(fleet.len(), 1);
+    let batch = sink
+        .prepare(&fleet, generation, &reader, &snapshot, authorization)
+        .await
+        .unwrap();
+    let batch = serde_json::to_value(batch.as_ref()).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(batch["events"][0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["data"]["action"], "fleet.state");
+    assert_eq!(body["data"]["phase"], "pending");
+}
+
 struct CapturedWebhook {
     headers: Vec<(String, String)>,
     body: bytes::Bytes,
