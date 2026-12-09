@@ -605,8 +605,8 @@ new traffic, and clients reconnect: reconnect with jittered backoff.
 | Key | Default | Meaning |
 |---|---|---|
 | `group_commit_ms` | `2` | How long the log writer gathers records into one fsync |
-| `segment_max_mb` | `64` | The size at which a log segment is closed |
-| `segment_max_age_s` | `60` | The age at which a log segment is closed |
+| `segment_max_mb` | `64` | The size at which a log segment is closed: at least `1`, and at most `17592186044415`, whose bytes still fit in 64 bits. `0` cannot turn it off and does not start |
+| `segment_max_age_s` | `60` | The age at which a log segment is closed: at least `1`. `0` cannot turn it off and does not start |
 | `disk_reserve` | `"512MiB"` | Below this much free space on the data directory's file system, new inputs, deployments, grants, `foreign add`, forks, proposals, approval requests and replays are refused with `UNAVAILABLE`, so new work does not drive the disk full. `foreign add` also refuses an image whose new layers would not fit above the reserve, before it fetches them. Turns already running finish, and timers, queued messages, foreign actors and the catch-up of a promote keep writing, so on a shared file system a log write can still fail: give `<data_dir>/foreign` its own file system. Idempotent retries still get their saved response; rollback, promote, approvals, `foreign remove`, revoke, `limits set` and erasure still work. No snapshot is taken (`kronik snapshot create` fails with `UNAVAILABLE`), but retention still deletes old segments, the snapshots it no longer needs and partial copies. `/v1/health` and `/healthz` add `"low_disk": true`, and `kronik_disk_below_reserve` is 1. `"0B"` turns it off; `--disk-reserve` (`KRONIK_DISK_RESERVE`) overrides it |
 
 ### [retention]
