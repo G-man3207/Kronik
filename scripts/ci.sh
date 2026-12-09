@@ -363,6 +363,9 @@ step_sdks() {
     # The SDK package's own tests (sdk_test.go, host_test.go) and testkit.
     (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go vet . ./testkit/... &&
         PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go test . ./testkit/...)
+    # A blob body's size where int has 32 bits, as in a wasm32 guest. Only
+    # this test: the cm bindings' variants are not pointer-safe under gc on 386.
+    (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local GOARCH=386 go test -run '^TestABlobBodyLargerThanAnIntFails$' .)
     cargo build --locked --release -p kronik
     # Where cargo put it, also with CARGO_TARGET_DIR set.
     kronik="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/kronik"
