@@ -113,6 +113,28 @@ fn a_link_a_fifo_or_a_linked_directory_in_the_bucket_is_refused_without_blocking
     assert!(rt.block_on(local(dir.path()).list("keystore")).is_err());
 }
 
+/// Issue #1375: only a `keystore/` that lists and holds no backup is
+/// `none_in_bucket`; a listing that fails is the restore's error.
+#[test]
+fn a_keystore_listing_that_fails_is_an_error_and_an_empty_one_is_no_backup() {
+    let dir = bucket();
+    let rt = runtime();
+    let check = |dir: &Path| {
+        rt.block_on(super::check_keystore_backup(&local(dir), None, true))
+            .map(|status| status.err())
+    };
+    assert_eq!(check(dir.path()).unwrap(), Some("skipped"));
+    let keystore = dir.path().join("keystore");
+    std::fs::remove_dir_all(&keystore).unwrap();
+    assert_eq!(check(dir.path()).unwrap(), Some("none_in_bucket"));
+    std::fs::create_dir(&keystore).unwrap();
+    assert_eq!(check(dir.path()).unwrap(), Some("none_in_bucket"));
+    std::fs::remove_dir(&keystore).unwrap();
+    symlink(dir.path().join("wrapped"), &keystore).unwrap();
+    let refused = check(dir.path());
+    assert!(matches!(refused, Err(ShipError::Restore(_))), "{refused:?}");
+}
+
 /// The bucket itself is reached without following a link and is never made.
 #[test]
 fn the_bucket_is_reached_without_a_link_and_never_created() {

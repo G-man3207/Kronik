@@ -524,6 +524,30 @@ fn without_the_keystore_installs_none_in_both_flows() {
     );
 }
 
+/// Issue #1375: a `keystore/` that cannot be listed is a store error, not a
+/// bucket without a keystore backup. The restore fails with it in every mode
+/// and in both flows, and writes nothing (`both_flows` checks).
+#[test]
+fn a_keystore_listing_that_fails_fails_the_restore_and_is_not_a_missing_backup() {
+    let shipped = shipped(true);
+    // A link to itself: listing it fails for root as well as for anyone else.
+    let keystore = shipped.bucket.path().join("keystore");
+    std::fs::remove_dir_all(&keystore).unwrap();
+    std::os::unix::fs::symlink("keystore", &keystore).unwrap();
+    for mode in [
+        KeystoreMode::Require,
+        KeystoreMode::AllowMissingKeys,
+        KeystoreMode::Without,
+    ] {
+        let (one, two, _) = both_flows(&shipped, mode);
+        for result in [one, two] {
+            let error = result.expect_err("a failed keystore listing was a missing backup");
+            assert!(matches!(error, ShipError::Store(_)), "{mode:?}: {error:?}");
+            assert!(error.to_string().contains("keystore"), "{mode:?}: {error}");
+        }
+    }
+}
+
 /// Issue #1374: a forced restore over a directory that holds a keystore and a
 /// secret store, from a snapshot without a secret store, with
 /// `--without-keystore`, leaves neither store, nor a WAL or index of one.
