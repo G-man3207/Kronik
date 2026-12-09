@@ -1043,13 +1043,16 @@ impl StateDb {
     /// a fork's continuous replay at the erasure's place. `lsn` is that
     /// place: a dead letter's blob keeps counting against its sender until
     /// the sender's next turn, as an `Erasure` record does (ADR 0119).
+    /// `clear_index`: drop the subject from `sql_subjects`; false while an
+    /// actor's delete waits for an open turn, so a stop still finds it.
     pub fn erase_subject_rows(
         &self,
         subject: &str,
         key_version: u32,
         lsn: Lsn,
+        clear_index: bool,
     ) -> Result<(), StoreError> {
-        erase_rows(&self.conn, subject, key_version, Some(lsn), true)?;
+        erase_rows(&self.conn, subject, key_version, Some(lsn), clear_index)?;
         blobs::erase_blobs(&self.conn, subject, key_version, lsn)?;
         Ok(())
     }

@@ -1253,6 +1253,12 @@ async fn line_node(dir: &std::path::Path, guest: &str, trigger: &str, hold: bool
     };
     let env = Env::real(tokio::runtime::Handle::current());
     let node = crate::start_local(env, dir, config).await.unwrap();
+    load_lines(&node, guest, trigger).await;
+    node
+}
+
+/// What [`line_node`] loads, on a node already started.
+async fn load_lines(node: &Arc<Node>, guest: &str, trigger: &str) {
     let authority = node.local_operator_authority().unwrap();
     for wasm in [COUNTER.to_owned(), COUNTER.replace("counter", guest)] {
         let component = std::fs::read(wasm).unwrap();
@@ -1261,19 +1267,18 @@ async fn line_node(dir: &std::path::Path, guest: &str, trigger: &str, hold: bool
             .unwrap();
     }
     // The guest's own migration first, then the tables beside it.
-    assert!(note(&node, "add", "first").await.unwrap().committed());
+    assert!(note(node, "add", "first").await.unwrap().committed());
     let mut schema = FK_SCHEMA.to_vec();
     schema.push(trigger);
-    let record = host_turn(&node, "fk-schema", true, &schema);
+    let record = host_turn(node, "fk-schema", true, &schema);
     node.commit(record).await.unwrap();
     let record = host_turn(
-        &node,
+        node,
         "fk-account",
         false,
         &["INSERT INTO account(id, _subject) VALUES (1, 'user:1')"],
     );
     node.commit(record).await.unwrap();
-    node
 }
 
 async fn note(node: &Arc<Node>, op: &str, body: &str) -> Option<crate::TurnResult> {
@@ -1638,5 +1643,82 @@ fn a_failed_erasure_commit_leaves_the_subject_pending_and_unreadable() {
             matches!(tombstone_of(&later), Some(pb::sealable::Value::Plain(_))),
             "a value born after the recorded erasure was still a tombstone"
         );
+    });
+}
+
+/// The actors `sql_subjects` names for `subject`.
+fn indexed_actors(node: &Node, subject: &str) -> Vec<String> {
+    let db = node.store().db();
+    let mut st = db
+        .conn()
+        .prepare("SELECT kind || '/' || key FROM sql_subjects WHERE subject = ?1")
+        .unwrap();
+    st.query_map([subject], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Issue #1425: a commit that fails while a turn of the actor has its SQL
+/// savepoint open leaves the actor's delete waiting for that turn. The
+/// subject index keeps the actor until the delete commits, so a stop before
+/// the turn ends still finds it, and the next start's `Erasure` record
+/// deletes the rows.
+#[test]
+fn a_failed_erasure_commit_during_an_open_turn_keeps_the_actor_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    fk_runtime().block_on(async {
+        let config = NodeConfig {
+            test_hold_after_call: true,
+            test_fail_erasure_commit: true,
+            ..NodeConfig::default()
+        };
+        let env = Env::real(tokio::runtime::Handle::current());
+        let node = crate::start_local(env, dir.path(), config).await.unwrap();
+        // Sealed records: the log keeps no plaintext of user:1, so `privacy
+        // status` counts only what the erasure has not removed.
+        let authority = node.local_operator_authority().unwrap();
+        node.set_privacy_mode(pb::PrivacyState::On, audit(), false, authority)
+            .await
+            .unwrap();
+        load_lines(&node, "notes-sql-call", NO_TRIGGER).await;
+        assert_eq!(indexed_actors(&node, "user:1"), ["notes/n".to_string()]);
+        // The turn's savepoint stays open after its call was answered.
+        let before = node.applied_lsn();
+        let _parked = {
+            let node = node.clone();
+            tokio::spawn(async move { note(&node, "add-call", "second").await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while node.applied_lsn() <= before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let err = erase(&node).await.unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal, "{err}");
+        assert!(node.fatal().is_some());
+        // The delete waits for the turn: the row is still there, and so is
+        // the index entry that leads the next start's record to it.
+        assert_eq!(fk_subjects(&node, "account"), ["user:1".to_string()]);
+        assert_eq!(indexed_actors(&node, "user:1"), ["notes/n".to_string()]);
+        assert_eq!(node.pending_erasures().await.unwrap(), 1);
+        // The runtime goes with the turn still open: no `end_turn` or
+        // `abort_turn` runs the deferred delete.
+    });
+    fk_runtime().block_on(async {
+        let node = crate::start_local(
+            Env::real(tokio::runtime::Handle::current()),
+            dir.path(),
+            NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node.fatal(), None);
+        assert_eq!(erasure_count(&node).await, 1);
+        assert_eq!(node.store().db().erasure_records().unwrap().len(), 1);
+        assert!(fk_subjects(&node, "account").is_empty());
+        assert_eq!(node.pending_erasures().await.unwrap(), 0);
     });
 }

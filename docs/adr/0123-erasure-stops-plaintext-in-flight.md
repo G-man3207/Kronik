@@ -107,6 +107,10 @@ running turns: it must not depend on how long other work takes.
    right after its savepoint is rolled back; until then the database's
    applied LSN stays below the erasure's, so a stop in between replays it.
    A snapshot and a state hash are not published from that window (#1277).
+   The subject index keeps the actor until that delete commits, also when a
+   failed commit hides the rows (point 6): a stop before the turn ends
+   then still finds the actor, and the next start's record deletes the rows
+   (amended 2026-12-09, #1425).
 
 A value that arrives after the erasure began (a new request of the subject)
 is new data: it is sealed under a new key version, as before.

@@ -237,7 +237,9 @@ without it.
      session as the turn's own changes). The database's applied LSN stays
      below the erasure's until then, so a stop in between replays it. A
      snapshot is not published in that window, and a state hash is not
-     returned from it: the actor file still holds the rows (#1277).
+     returned from it: the actor file still holds the rows (#1277). The
+     subject index keeps the actor until the delete commits, so a stop in
+     between finds it again, also after a failed `Erasure` commit (#1425).
    - A turn that ended its SQL before the erasure and is recorded after it
      may reference a row that went, or change one. Its record is tried in a
      savepoint that is rolled back, under the fence, and if it does not apply

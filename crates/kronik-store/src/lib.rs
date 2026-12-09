@@ -1012,6 +1012,7 @@ impl Store {
                     continue;
                 }
                 let mut checkpoint = Vec::new();
+                let mut deferred = false;
                 for name in &names {
                     let db = self.sql.get(name)?;
                     let mut db = lock(&db);
@@ -1019,14 +1020,23 @@ impl Store {
                     let (_n, needs) = db
                         .erase_subject_at(subject, applied)
                         .map_err(|e| erasure_store_error(&format!("erasure in {name}"), e))?;
-                    if needs {
+                    // As in `erase_sql`: the index stays until this delete
+                    // commits, so a stop before the open turn ends still
+                    // finds the actor (#1425).
+                    if db.erasure_deferred() {
+                        deferred = true;
+                    } else if needs {
                         checkpoint.push(name.clone());
                     }
                 }
                 // At this place: after every record applied here, so an actor's
                 // blobs of the subject count until its next turn (ADR 0119).
-                self.db()
-                    .erase_subject_rows(subject, key_version, self.applied.get() + 1)?;
+                self.db().erase_subject_rows(
+                    subject,
+                    key_version,
+                    self.applied.get() + 1,
+                    !deferred,
+                )?;
                 checkpoint
             };
             drop(pinned);

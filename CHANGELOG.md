@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A failed erasure commit during an open turn no longer leaves the
+  subject's SQL rows behind (#1425).** When the `Erasure` record failed to
+  commit after the keys were deleted, the node hid the subject's rows and
+  stopped. An actor whose turn had its SQL savepoint open got its delete
+  only when that turn ended, but the subject was dropped from the index of
+  actors that hold its rows at once. A stop before the turn ended lost the
+  delete, and the next start's record found no actor, so the rows stayed
+  readable and `privacy status` counted the erasure done. The index now
+  keeps such an actor until its delete commits, as an applied record
+  already did (ADR 0123).
 - **An input refused before it reached its shard's turns is answered as not
   queued (#1415).** Before a shard's node runs inputs from another shard, it
   brings the blobs they reference into its store. A failure there was
