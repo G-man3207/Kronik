@@ -308,6 +308,9 @@ impl ConnectionGuest for Room {
             let joined = format!("{{\"type\":\"joined\",\"user\":{}}}", json_str(&user));
             connections::broadcast(&others, &Frame::Text(joined));
         }
+        if query_value(&q, "close") == Some("1") {
+            connections::close(&req.connection, 1000, "bye");
+        }
         // `pick=last` selects the last offered subprotocol, whatever it is
         // (the token tests: browsers put bearer tokens there).
         let subprotocol = if query_value(&q, "pick") == Some("last") {
