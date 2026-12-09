@@ -1,0 +1,86 @@
+<!doctype html>
+<!--
+  Source of kronik-hero.png, the README's top image, in the style of
+  kronik.se. Render it from this directory (network access for the fonts):
+
+  google-chrome --headless --hide-scrollbars --force-device-scale-factor=2 \
+    --window-size=1280,640 --virtual-time-budget=8000 \
+    --screenshot=kronik-hero.png kronik-hero.html
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=block">
+<style>
+  :root {
+    --falu: #8a2a1e; --falu-deep: #6a1e14; --ink: #1b1816; --frost: #f2f2f0;
+    --granite: #67625c; --line: #e4e3e2; --font: "Familjen Grotesk", system-ui, sans-serif;
+    --mono: "Geist Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1280px; height: 640px; overflow: hidden; }
+  body {
+    background: var(--falu); color: #fff; font-family: var(--font);
+    display: grid; grid-template-columns: 560px 1fr; gap: 48px; padding: 56px 64px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; font-size: 26px; font-weight: 600; letter-spacing: -.01em; }
+  .brand svg { width: 34px; height: 34px; }
+  h1 { margin-top: 120px; font-size: 80px; font-weight: 600; line-height: .96; letter-spacing: -.032em; }
+  .lead { margin-top: 28px; font-size: 22px; line-height: 1.4; color: #eedcd9; max-width: 470px; }
+  .card {
+    align-self: center; background: #fff; color: var(--ink); border-radius: 10px;
+    box-shadow: 0 24px 60px rgba(40, 8, 4, .35); overflow: hidden;
+  }
+  .card header { display: flex; justify-content: space-between; padding: 14px 20px; font-size: 13px; border-bottom: 1px solid var(--line); }
+  .card header .rec { color: var(--granite); }
+  .card header .rec::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--falu); margin-right: 7px; vertical-align: 1px; }
+  .log { list-style: none; padding: 12px 20px 4px; font-family: var(--mono); font-size: 12.5px; }
+  .log li { display: grid; grid-template-columns: 100px 1fr auto; padding: 4px 0; }
+  .log .t, .log .r { color: var(--granite); }
+  .log .sub { color: var(--granite); }
+  .log .ok { color: var(--ink); }
+  .fork { margin: 10px 20px 20px; border: 1px solid #ead9d6; border-left: 3px solid var(--falu); background: #faf6f5; border-radius: 4px; padding: 16px 18px; }
+  .fork .title { font-size: 14px; }
+  .fork .title b { color: var(--falu); font-weight: 600; }
+  .total { display: flex; align-items: baseline; gap: 12px; margin-top: 12px; }
+  .total strong { font-size: 40px; font-weight: 600; letter-spacing: -.02em; }
+  .total span { font-size: 14px; color: var(--granite); }
+  .bar { position: relative; height: 6px; margin: 12px 0 16px; background: #d6d3d0; border-radius: 1px; }
+  .bar::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 3%; background: var(--falu); }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .stats strong { display: block; font-size: 20px; font-weight: 600; }
+  .stats .changed strong { color: var(--falu); }
+  .stats span { font-size: 12.5px; color: var(--granite); line-height: 1.35; }
+</style>
+</head>
+<body>
+  <div>
+    <div class="brand">
+      <svg viewBox="0 0 128 128" aria-hidden="true"><g fill="none" stroke="#fff" stroke-linecap="round"><path d="M38.5 16v17M38.5 95v17M62.3 83.8 98.5 114M62.3 44.2 98.5 14" stroke-width="16"/><circle cx="38.5" cy="64" r="13" stroke-width="8"/></g></svg>
+      Kronik
+    </div>
+    <h1>Infrastructure that remembers.</h1>
+    <p class="lead">Every change meets yesterday's traffic before it meets your customers.</p>
+  </div>
+  <div class="card">
+    <header><span><b>booking</b> on prod-1, yesterday</span><span class="rec">Recording every turn</span></header>
+    <ul class="log">
+      <li><span class="t">14:02:11.384</span><span class="ok">POST /bookings</span><span class="ok">201 Created</span></li>
+      <li><span class="t">14:02:11.391</span><span class="sub">↳ payments.charge</span><span class="r">answer recorded</span></li>
+      <li><span class="t">14:02:11.402</span><span class="sub">↳ bookings: row 8812 written</span><span class="r">state recorded</span></li>
+      <li><span class="t">14:02:11.913</span><span class="ok">GET /slots?day=2026-12-07</span><span class="ok">200 OK</span></li>
+      <li><span class="t">14:02:12.006</span><span class="ok">timer reminder.send</span><span class="ok">fired</span></li>
+    </ul>
+    <div class="fork">
+      <p class="title"><b>Change #128 forks here.</b> Let customers reschedule online.</p>
+      <div class="total"><strong>1,482</strong><span>requests from yesterday, replayed through the change</span></div>
+      <div class="bar"></div>
+      <div class="stats">
+        <div><strong>1,445</strong><span>get the same answer</span></div>
+        <div class="changed"><strong>37</strong><span>would get a new one</span></div>
+        <div><strong>Waiting</strong><span>for a yes from Product</span></div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,44 @@
+<!doctype html>
+<!--
+  Source of kronik-how-it-works.png, the image of the README's "How it
+  works" section, in the style of kronik.se. Render it from this directory
+  (network access for the fonts):
+
+  google-chrome --headless --hide-scrollbars --force-device-scale-factor=2 \
+    --window-size=1280,340 --virtual-time-budget=8000 \
+    --screenshot=kronik-how-it-works.png kronik-how-it-works.html
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=block">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1280px; height: 340px; overflow: hidden; }
+  body {
+    background: #8a2a1e; color: #fff; font-family: "Familjen Grotesk", system-ui, sans-serif;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 40px; padding: 60px 64px;
+    position: relative;
+  }
+  body::before { content: ""; position: absolute; left: 64px; right: 0; top: 80px; height: 2px; background: rgba(255, 255, 255, .35); }
+  .step { position: relative; }
+  .n {
+    width: 40px; height: 40px; border-radius: 50%; border: 2px solid #fff; background: #8a2a1e;
+    display: grid; place-items: center; font-size: 17px; font-weight: 600;
+  }
+  h2 { margin-top: 28px; font-size: 40px; font-weight: 600; letter-spacing: -.032em; line-height: 1; }
+  p { margin-top: 12px; font-size: 18px; line-height: 1.4; color: #eedcd9; }
+  code {
+    display: inline-block; margin-top: 18px; padding: 6px 10px; border-radius: 4px;
+    background: rgba(255, 255, 255, .1); border: 1px solid rgba(255, 255, 255, .2);
+    font-family: "Geist Mono", ui-monospace, monospace; font-size: 13px; color: #fff;
+  }
+</style>
+</head>
+<body>
+  <div class="step"><div class="n">1</div><h2>Record</h2><p>Every input is logged before it is answered.</p><code>POST /bookings → logged</code></div>
+  <div class="step"><div class="n">2</div><h2>Replay</h2><p>Yesterday's traffic runs through the change.</p><code>1,482 requests replayed</code></div>
+  <div class="step"><div class="n">3</div><h2>Decide</h2><p>The behavior diff shows what would differ.</p><code>37 answers differ</code></div>
+  <div class="step"><div class="n">4</div><h2>Promote</h2><p>Guards watch it and can roll it back.</p><code>guard: errors, latency</code></div>
+</body>
+</html>
