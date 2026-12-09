@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A heartbeat no longer commits a follower's entries of another term
+  (#1412).** A follower took the commit index of its leader's heartbeat from
+  the index alone, and the leader sends its match point for that follower,
+  which can predate a replaced disk or a member restored from an older copy.
+  A follower that came back with entries of another term at those indexes
+  committed them, and the leader's append that replaces them then stopped
+  the group with `STORAGE_CORRUPT: the leader rewrites committed entry`,
+  again after every restart. A heartbeat now carries the term of the
+  leader's entry at its commit index, and a follower commits through it only
+  when its own entry there has that term; otherwise the leader's appends
+  replace the suffix first. Newer followers of an older leader learn the
+  commit index from appends only until that leader is upgraded (ADR 0168).
 - **A client's close behind a refused frame closes as `unavailable` in a
   cluster (#1408).** When the owner's shard refuses a frame of a
   connection, or the frame's turn fails there without a record, the

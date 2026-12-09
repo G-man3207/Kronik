@@ -38,7 +38,10 @@ pub struct WireMessage {
     /// last_index, prev_index or the replied index.
     #[prost(uint64, tag = "5")]
     pub index: u64,
-    /// last_term, prev_term or the hint.
+    /// last_term, prev_term, the hint or a heartbeat's commit_term. An older
+    /// leader's heartbeat has none, which is 0: it commits only history of
+    /// term 0, and its followers take the rest of the commit index from
+    /// appends.
     #[prost(uint64, tag = "6")]
     pub term2: u64,
     /// granted, ok or force.
@@ -154,7 +157,10 @@ pub fn encode(group: GroupId, env: &Envelope, entries: Bytes) -> WireMessage {
             (w.kind, w.flag, w.index, w.term2, w.probe, w.matched) =
                 (6, *ok, *index, *hint, *probe, *matched);
         }
-        Msg::Heartbeat { commit } => (w.kind, w.commit) = (7, *commit),
+        Msg::Heartbeat {
+            commit,
+            commit_term,
+        } => (w.kind, w.commit, w.term2) = (7, *commit, *commit_term),
         Msg::HeartbeatReply => w.kind = 8,
         Msg::TimeoutNow => w.kind = 9,
     }
@@ -191,7 +197,10 @@ pub fn decode(from: NodeId, w: WireMessage) -> Option<(GroupId, Envelope, Bytes)
             probe: w.probe,
             matched: w.matched,
         },
-        7 => Msg::Heartbeat { commit: w.commit },
+        7 => Msg::Heartbeat {
+            commit: w.commit,
+            commit_term: w.term2,
+        },
         8 => Msg::HeartbeatReply,
         9 => Msg::TimeoutNow,
         _ => return None,
@@ -361,7 +370,9 @@ mod tests {
         }
     }
 
-    fn messages(probe: u64, matched: Index) -> [(&'static str, Msg); 9] {
+    /// Every kind of message, with the fields a v0.6.5 member does not set
+    /// (0 in its frames) given.
+    fn messages(probe: u64, matched: Index, commit_term: Term) -> [(&'static str, Msg); 9] {
         [
             (
                 "pre-vote",
@@ -402,7 +413,13 @@ mod tests {
                     matched,
                 },
             ),
-            ("heartbeat", Msg::Heartbeat { commit: 7 }),
+            (
+                "heartbeat",
+                Msg::Heartbeat {
+                    commit: 7,
+                    commit_term,
+                },
+            ),
             ("heartbeat-reply", Msg::HeartbeatReply),
             ("timeout-now", Msg::TimeoutNow),
         ]
@@ -419,7 +436,7 @@ mod tests {
 
     #[test]
     fn every_message_survives_the_wire() {
-        for (_, msg) in messages(7, 6) {
+        for (_, msg) in messages(7, 6, 4) {
             let env = envelope(msg);
             let w = encode(7, &env, Bytes::from_static(b"x"));
             let (g, back, entries) = decode(2, w).unwrap();
@@ -450,7 +467,7 @@ mod tests {
             }),
             &mut entries,
         );
-        for (name, msg) in messages(0, 0) {
+        for (name, msg) in messages(0, 0, 0) {
             let frame = Frame::decode(&fixture(&format!("frame-{name}"))[..]).unwrap();
             assert_eq!(frame.version, FRAME_VERSION, "{name}");
             let [w] = <[_; 1]>::try_from(frame.messages).unwrap();

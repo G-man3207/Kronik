@@ -5,9 +5,9 @@
   2026-11-30)
 - **Date:** 2026-11-30, amended 2026-12-03 (the seeds and the planted bugs of
   the verification), 2026-12-05 (when a follower saves its state),
-  2026-12-07 (a reseal's new envelopes) and 2026-12-08 (membership changes in
+  2026-12-07 (a reseal's new envelopes), 2026-12-08 (membership changes in
   the simulation; the group simulation's seeds, a planted bug and failing
-  fetches)
+  fetches) and 2026-12-09 (what a heartbeat commits)
 
 ## Context
 
@@ -234,3 +234,35 @@ resend's fetch succeeds.
 
 The cluster simulations hash no trace, so a seed is not run twice to check
 determinism as the DST harness's are.
+
+## Amendment 2026-12-09: a heartbeat commits through an entry of the leader's term
+
+A follower took the commit index of a heartbeat from the index alone (#1412).
+The leader sends at most its match point for that follower, and a match point
+can predate a replaced disk or an older copy. A follower that came back with
+entries of another term at those indexes committed them, and the append that
+replaces them then failed as `CommittedConflict`, which stops the group, again
+after every restart. In the paper a follower's commit index moves only on an
+append whose previous entry matches.
+
+A heartbeat now carries the term of the leader's entry at the commit index it
+sends, and a follower commits through that index only when its own entry there
+has that term: by log matching, the whole prefix is then the leader's. With
+another term there, or a shorter log, it keeps its commit index, and the
+appends that the heartbeat's reply brings replace the suffix above it. A leader
+that no longer holds the term of the match point (compacted: the follower needs
+a snapshot) sends a commit index of 0, which commits nothing.
+
+The term travels in the message's `term2` field, which heartbeats left empty,
+so the frame keeps version 1. A heartbeat from an older leader has none, which
+reads as 0: until that leader is upgraded, its newer followers commit through
+its heartbeats only within history of term 0, and otherwise learn the commit
+index from its appends. An older follower ignores the term and commits as
+before.
+
+The simulation never made that state, since a crash loses an unsynced tail,
+which is a shorter prefix of the same log.
+`a_heartbeat_does_not_commit_a_suffix_of_another_term` steps it directly, and
+`a_member_restored_with_entries_of_another_term_catches_up` restores a member
+of three from such a copy under the leader that had matched its old log. Both
+fail without the change.
