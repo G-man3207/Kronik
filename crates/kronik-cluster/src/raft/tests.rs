@@ -1640,3 +1640,144 @@ fn a_member_restored_with_entries_of_another_term_catches_up() {
     assert_eq!(sim.nodes[&lost].log, sim.nodes[&leader].log);
     assert_eq!(sim.nodes[&lost].raft.as_ref().unwrap().commit(), full);
 }
+
+/// A `TimeoutNow` names the leader's last index, and its target campaigns
+/// only while its own log ends there: one that has the entries the leader
+/// appended after it gave the transfer up does not (#1416).
+#[test]
+fn a_target_campaigns_only_on_a_timeout_now_that_names_its_last_index() {
+    let saved = Persistent {
+        term: 3,
+        runs: vec![(1, 3)],
+        configs: vec![(0, Membership::voters([1, 2, 3]))],
+        ..Persistent::default()
+    };
+    let now = |last_index| Envelope {
+        from: 1,
+        to: 2,
+        term: 3,
+        msg: Msg::TimeoutNow { last_index },
+    };
+    let mut raft = Raft::new(cfg(2, 43), saved.clone(), 10, 10);
+    for stale in [9, 11] {
+        assert_eq!(raft.step(now(stale)), Ok(Step::None));
+        assert_eq!((raft.role(), raft.term()), (Role::Follower, 3), "{stale}");
+        assert!(raft.take_messages().is_empty(), "{stale}");
+    }
+    assert_eq!(raft.step(now(10)), Ok(Step::None));
+    assert_eq!((raft.role(), raft.term()), (Role::Candidate, 4));
+    let votes = raft.take_messages();
+    assert_eq!(votes.len(), 2);
+    assert!(votes.iter().all(|v| v.term == 4
+        && v.msg
+            == Msg::Vote {
+                last_index: 10,
+                last_term: 3,
+                force: true,
+            }));
+    // An older leader names no index: its target campaigns as before.
+    let mut raft = Raft::new(cfg(2, 44), saved, 10, 10);
+    raft.step(now(0)).expect("a TimeoutNow");
+    assert_eq!((raft.role(), raft.term()), (Role::Candidate, 4));
+}
+
+/// A forced vote overrides a leader's lease only for the transfer that leader
+/// is making: one from a target whose transfer it gave up, or from another
+/// voter, leaves it leading in its term (#1416).
+#[test]
+fn a_leader_takes_a_forced_vote_only_from_its_transfer_target() {
+    let (mut sim, leader, target) = caught_up_member(13);
+    let other = (1..=3).find(|id| *id != leader && *id != target).unwrap();
+    let raft = sim.nodes.get_mut(&leader).unwrap().raft.as_mut().unwrap();
+    let (term, last) = (raft.term(), raft.last_index());
+    raft.take_messages();
+    let vote = |from| Envelope {
+        from,
+        to: leader,
+        term: term + 1,
+        msg: Msg::Vote {
+            last_index: last,
+            last_term: term,
+            force: true,
+        },
+    };
+    let (from_target, from_other) = (vote(target), vote(other));
+    assert_eq!(raft.step(from_target.clone()), Ok(Step::None));
+    assert_eq!(
+        (raft.role(), raft.term()),
+        (Role::Leader, term),
+        "no transfer"
+    );
+    raft.transfer_leadership(other).expect("a transfer");
+    raft.step(from_target.clone()).expect("a vote");
+    assert_eq!(
+        (raft.role(), raft.term()),
+        (Role::Leader, term),
+        "a transfer to another voter"
+    );
+    raft.transfer_leadership(target).expect("a transfer");
+    raft.step(from_other).expect("a vote");
+    assert_eq!((raft.role(), raft.term()), (Role::Leader, term));
+    raft.take_messages();
+    raft.step(from_target).expect("a vote");
+    assert_eq!((raft.role(), raft.term()), (Role::Follower, term + 1));
+    assert_eq!(
+        raft.take_messages()
+            .into_iter()
+            .map(|m| (m.to, m.msg))
+            .collect::<Vec<_>>(),
+        vec![(target, Msg::VoteReply { granted: true })]
+    );
+}
+
+/// The issue's sequence: a transfer's `TimeoutNow` is held on the link past
+/// the leader's election timeout, the leader gives the transfer up and
+/// appends, and the `TimeoutNow` then reaches its target, which has that
+/// entry. The target does not campaign, and the leader keeps its term (#1416).
+#[test]
+fn a_timeout_now_held_past_an_aborted_transfer_does_not_depose_the_leader() {
+    let (mut sim, leader, target) = caught_up_member(17);
+    let (term, last) = {
+        let raft = sim.nodes.get_mut(&leader).unwrap().raft.as_mut().unwrap();
+        raft.transfer_leadership(target).expect("a transfer");
+        (raft.term(), raft.last_index())
+    };
+    sim.drive(leader, Step::None, &[], 0);
+    let mut held = Vec::new();
+    let mut hold = |sim: &mut Sim| {
+        let (now, rest) = sim
+            .net
+            .drain(..)
+            .partition(|p| matches!(p.env.msg, Msg::TimeoutNow { .. }));
+        sim.net = rest;
+        held.extend(now.into_iter().map(|p: Packet| p.env));
+    };
+    hold(&mut sim);
+    // Proposals are refused until the transfer is given up.
+    sim.proposing = true;
+    while last_of(&sim, leader) == last {
+        sim.step();
+        hold(&mut sim);
+    }
+    sim.proposing = false;
+    for _ in 0..20 {
+        sim.step();
+        hold(&mut sim);
+    }
+    let raft = sim.nodes[&leader].raft.as_ref().unwrap();
+    assert_eq!((raft.role(), raft.term()), (Role::Leader, term));
+    assert!(!raft.transferring());
+    assert_eq!(last_of(&sim, target), raft.last_index());
+    assert!(!held.is_empty());
+    for env in held {
+        assert_eq!(env.msg, Msg::TimeoutNow { last_index: last });
+        let raft = sim.nodes.get_mut(&target).unwrap().raft.as_mut().unwrap();
+        let step = raft.step(env).expect("a TimeoutNow");
+        sim.drive(target, step, &[], 0);
+    }
+    for _ in 0..50 {
+        sim.step();
+    }
+    assert_eq!(sim.leader(), Some(leader));
+    assert_eq!(sim.nodes[&leader].raft.as_ref().unwrap().term(), term);
+}

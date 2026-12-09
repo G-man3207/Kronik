@@ -35,7 +35,8 @@ pub struct WireMessage {
     pub term: u64,
     #[prost(uint32, tag = "4")]
     pub kind: u32,
-    /// last_index, prev_index or the replied index.
+    /// last_index, prev_index or the replied index. An older leader's
+    /// `TimeoutNow` has none, which is 0: its target campaigns as before.
     #[prost(uint64, tag = "5")]
     pub index: u64,
     /// last_term, prev_term, the hint or a heartbeat's commit_term. An older
@@ -168,7 +169,7 @@ pub fn encode(group: GroupId, env: &Envelope, entries: Bytes) -> WireMessage {
             commit_term,
         } => (w.kind, w.commit, w.term2) = (7, *commit, *commit_term),
         Msg::HeartbeatReply => w.kind = 8,
-        Msg::TimeoutNow => w.kind = 9,
+        Msg::TimeoutNow { last_index } => (w.kind, w.index) = (9, *last_index),
     }
     w
 }
@@ -208,7 +209,9 @@ pub fn decode(from: NodeId, w: WireMessage) -> Option<(GroupId, Envelope, Bytes)
             commit_term: w.term2,
         },
         8 => Msg::HeartbeatReply,
-        9 => Msg::TimeoutNow,
+        9 => Msg::TimeoutNow {
+            last_index: w.index,
+        },
         _ => return None,
     };
     Some((
@@ -378,7 +381,12 @@ mod tests {
 
     /// Every kind of message, with the fields a v0.6.5 member does not set
     /// (0 in its frames) given.
-    fn messages(probe: u64, matched: Index, commit_term: Term) -> [(&'static str, Msg); 9] {
+    fn messages(
+        probe: u64,
+        matched: Index,
+        commit_term: Term,
+        transfer_index: Index,
+    ) -> [(&'static str, Msg); 9] {
         [
             (
                 "pre-vote",
@@ -427,7 +435,12 @@ mod tests {
                 },
             ),
             ("heartbeat-reply", Msg::HeartbeatReply),
-            ("timeout-now", Msg::TimeoutNow),
+            (
+                "timeout-now",
+                Msg::TimeoutNow {
+                    last_index: transfer_index,
+                },
+            ),
         ]
     }
 
@@ -442,7 +455,7 @@ mod tests {
 
     #[test]
     fn every_message_survives_the_wire() {
-        for (_, msg) in messages(7, 6, 4) {
+        for (_, msg) in messages(7, 6, 4, 12) {
             let env = envelope(msg);
             let w = encode(7, &env, Bytes::from_static(b"x"));
             let (g, back, entries) = decode(2, w).unwrap();
@@ -473,7 +486,7 @@ mod tests {
             }),
             &mut entries,
         );
-        for (name, msg) in messages(0, 0, 0) {
+        for (name, msg) in messages(0, 0, 0, 0) {
             let frame = Frame::decode(&fixture(&format!("frame-{name}"))[..]).unwrap();
             assert_eq!(frame.version, FRAME_VERSION, "{name}");
             let [w] = <[_; 1]>::try_from(frame.messages).unwrap();
