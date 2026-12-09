@@ -1,8 +1,9 @@
 # 0004. Deterministic simulation testing on our own executor
 
 - **Status:** Accepted
-- **Date:** 2026-10-25, amended 2026-12-03 (the mutation suite) and
-  2026-12-04 (the trace variable, the tokio check)
+- **Date:** 2026-10-25, amended 2026-12-03 (the mutation suite, its
+  `no-truncate-tail` check on 2026-12-09) and 2026-12-04 (the trace variable,
+  the tokio check)
 
 ## Current decision
 
@@ -517,7 +518,7 @@ over fifty million steps.
 | --- | --- | --- | --- |
 | `effect-before-turn-begin` | `effects` | I14: the service saw a key without a durable `TurnBegin` | 64 |
 | `ack-before-fsync` | `counter` | A start that finds `state.db` ahead of the log | 32 |
-| `no-truncate-tail` | `counter` | The live state is not what the log rebuilds | 14 |
+| `no-truncate-tail` | `counter` | The log cannot be read through the applied LSN to rebuild the live state | 24 |
 | `no-dir-sync` | `effects` | I14: the service saw a key without a durable `TurnBegin` | 20 |
 | `wall-clock-time` | `counter` | I15: an actor's logical time went back | 65 |
 | `no-rerun` | `effects` | An unsafe effect was sent under two keys | 34 |
@@ -544,6 +545,17 @@ the service saw by key. The check now also requires that all that the service
 saw of one request has one key, under either delivery class, and it runs also
 when the drain at the end of a run fails, which is how an open turn that nothing
 runs again shows first.
+
+On 2026-12-09, `no-truncate-tail` was caught by none of 0..100 (#1409). The
+bug still has its effect: recovery leaves the torn tail and the writer appends
+after it, so records the node applied sit behind bytes that do not parse. Since
+a finite read of the log refuses a hole instead of returning the prefix
+(#1253), the rebuild check's read of the log through the applied LSN fails
+with `STORAGE_CORRUPT` before it can compare a counter, and `!= rebuilt` was
+no longer reachable. The check now names itself in that violation (`reading
+the log through lsn N to rebuild the live state`), and the mutant is caught by
+that text with `STORAGE_CORRUPT`: 24 seeds of 0..100. The bug is the same; the
+check that catches it is the same, one step earlier.
 
 ## Amendment 2026-12-04: the trace variable and the tokio check
 
