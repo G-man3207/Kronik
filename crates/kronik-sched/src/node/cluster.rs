@@ -25,6 +25,9 @@ use crate::connections::remote::{Edge, GatewayAnswer, GatewayCall};
 use crate::privacy::shard::{PrivacyAnswer, PrivacyQuery};
 use kronik_core::env::BoxFuture;
 
+#[cfg(test)]
+mod tests;
+
 /// The most messages one delivery to a shard carries.
 const BATCH: usize = 256;
 /// No frame is added to a connection's batch past this: the cluster port
@@ -138,8 +141,9 @@ pub struct RemoteDone {
     /// A call's callee turn, for its caller's record.
     #[prost(message, optional, tag = "6")]
     pub source: Option<pb::ActorSource>,
-    /// The leader refused this job before queueing its turn. Absent on an
-    /// answer from a leader that does not set it, which is treated as queued.
+    /// The leader refused this job before queueing its turn, or lost its
+    /// leadership before the turn began (#1427). Absent on an answer from a
+    /// leader that does not set it, which is treated as queued.
     #[prost(bool, tag = "7")]
     pub not_queued: bool,
 }
@@ -153,7 +157,8 @@ impl RemoteDone {
         }
     }
 
-    /// Refused before `Node::enqueue_local`: the turn did not run.
+    /// Refused before `Node::enqueue_local`, or dropped before its turn
+    /// began: the turn did not run.
     pub fn refused(e: &ApiError) -> RemoteDone {
         RemoteDone {
             not_queued: true,
@@ -1028,6 +1033,9 @@ impl Node {
                     turn_id: self.turn_id(lsn).to_string(),
                     ..RemoteDone::default()
                 },
+                // The leadership went before the turn began: the sender
+                // sends it to the next leader (#1427).
+                None if is_not_begun(&e) => RemoteDone::refused(&e),
                 None => RemoteDone::failed(&e),
             },
         }

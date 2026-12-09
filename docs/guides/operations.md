@@ -1361,11 +1361,13 @@ the address a member dials from has to be the one the leader accepts.
 well. If that shard's leader refuses before it queues the turn, the command
 returns that error: `NOT_LEADER` is retried until a leader of the actor's
 shard accepts it, and a node that has already stopped answers `UNAVAILABLE`
-with its stop text. Neither says the message may have run. If it fails and
-says the message may have run, that shard's leader may have committed the
-turn although its answer was lost: run `kronik history <KIND/KEY>` before
-sending again, since a new `send` is a new message, not a retry of the
-first.
+with its stop text. Neither says the message may have run. A leader that loses
+the shard before the message's turn began answers `NOT_LEADER` as well, and the
+message goes to the next leader, unless the sender's member hears from that
+leader first. If it fails and says the message may have run, that shard's
+leader may have committed the turn although its answer was lost: run
+`kronik history <KIND/KEY>` before sending again, since a new `send` is a new
+message, not a retry of the first.
 
 To take a member out, run `kronik cluster leave --reason <REASON>` on it
 while its daemon runs; it returns once every shard has removed the member,

@@ -50,6 +50,20 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(ErrorCode::Internal, e.to_string())
 }
 
+/// What a node that lost its shard's leadership answers for an input whose
+/// turn it did not begin: nothing of it is in the log (#1427).
+const NOT_BEGUN: &str = "this member stopped leading the actor's shard before the input's \
+                         turn began; it did not run here, send it again";
+
+fn not_begun() -> ApiError {
+    ApiError::new(ErrorCode::NotLeader, NOT_BEGUN)
+}
+
+/// Whether `e` is [`not_begun`]'s answer.
+fn is_not_begun(e: &ApiError) -> bool {
+    e.code == ErrorCode::NotLeader && e.message == NOT_BEGUN
+}
+
 pub(crate) fn store_err(e: StoreError) -> ApiError {
     match e {
         StoreError::Corrupt(m) => ApiError::new(ErrorCode::StorageCorrupt, m),
@@ -1545,11 +1559,20 @@ impl Node {
     /// for one learns at once instead of waiting for a turn that will not
     /// run here. A root input is retried by its client; a message stays in
     /// the log or in its sender's outbox, and the shard's next leader runs
-    /// it.
+    /// it. A queued first run has not begun, and one with a reply is
+    /// answered so: an operator's message from another shard then goes to
+    /// the next leader instead of being reported as one that may have run
+    /// (#1427).
     pub fn halt(&self, message: String) {
         self.fatal.set(Stop::LostLeadership(message));
-        for slot in lock(&self.actors).values_mut() {
-            slot.queue.clear();
+        let dropped: Vec<Job> = lock(&self.actors)
+            .values_mut()
+            .flat_map(|slot| slot.queue.drain(..))
+            .collect();
+        for job in dropped {
+            if let (Some(reply), None) = (job.reply, job.rerun) {
+                let _ = reply.send(Err(not_begun()));
+            }
         }
     }
 
@@ -2429,6 +2452,12 @@ impl Node {
     ) -> Result<TurnResult, ApiError> {
         origin.check()?;
         if let Some(f) = self.fatal() {
+            // A first run has nothing in the log yet; a re-run's turn began
+            // before, and a full blob store's retry is a re-run once it
+            // wrote its `TurnBegin`.
+            if rerun.is_none() && self.fatal.lost_leadership() {
+                return Err(not_begun());
+            }
             return Err(ApiError::new(ErrorCode::Unavailable, f));
         }
         if let Some(answered) = self.check_new_input(actor, &input, rerun.as_ref())? {
