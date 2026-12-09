@@ -112,8 +112,8 @@ of leaving them out. It also runs the conformance harness's own regressions
 (`scripts/isolation-conformance-test.py`): one audits the owner of a separate
 actor root, which needs root, so the suite fails without it and lives
 outside `scripts/tests`. The trusted actor needs runc at `/usr/bin/runc` (CI
-installs it); under require a missing binary fails the foreign test instead
-of skipping. It also builds the hostile `foreign-probe` image and runs
+installs it), and the registry test needs Docker and skopeo; under require a
+missing binary fails the foreign test instead of skipping. It also builds the hostile `foreign-probe` image and runs
 M21's malicious actor, bounded for CI: root in its gVisor sandbox under the
 root daemon, the probe tries the host's TCP, UDP, Unix and abstract-socket
 listeners, its files, processes and devices, writes into its directories and a

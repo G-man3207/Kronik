@@ -497,7 +497,8 @@ pathlib.Path(sys.argv[1]).write_text(text[:start] + "ignore = []" + text[end + 1
 # KRONIK_FOREIGN_TESTS=require (as in CI), which makes every skip, here and
 # in the tests, a failure. The trusted actor needs runc at /usr/bin/runc;
 # under require that absence fails the foreign test (CI installs it). M14's
-# Postgres fork test also needs docker, for
+# Postgres fork test also needs docker, for the foreign-pg image's base, and
+# the registry test docker and skopeo; under require their absence fails too.
 step_foreign() {
     local runsc="${KRONIK_RUNSC:-/usr/local/bin/runsc}"
     if [ "$(id -u)" != 0 ] || [ ! -x "$runsc" ]; then
