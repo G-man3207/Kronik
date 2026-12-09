@@ -100,11 +100,13 @@ impl TraceSink {
         source: &pb::ActorSource,
         reader: &kronik_sched::ShardReader,
     ) -> Result<Option<SpanRef>, String> {
-        let Some(pb::input::Kind::Message(message)) = input.and_then(|input| input.kind.as_ref())
-        else {
-            return Ok(None);
+        // A message or a connection's frame or close (#1396) can be resent.
+        let resend_of = match input.and_then(|input| input.kind.as_ref()) {
+            Some(pb::input::Kind::Message(message)) => &message.resend_of,
+            Some(pb::input::Kind::Connection(connection)) => &connection.resend_of,
+            _ => return Ok(None),
         };
-        let Some(id) = kronik_core::ids::TurnId::parse(&message.resend_of) else {
+        let Some(id) = kronik_core::ids::TurnId::parse(resend_of) else {
             return Ok(None);
         };
         if id.branch != source.branch {

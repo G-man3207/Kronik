@@ -138,7 +138,9 @@ M28 builds on v0.1 and needs no other v0.2+ milestone. It can use M11's
   records:
   - Deployment (4), Grant (5), Limits (6), Policy (7), Approval (8),
     PrivacyMode (9), ForeignActor (10), Erasure (12), EngineUpgrade (13);
-  - operator sends and resends (`MessageInput.audit` in the `TurnRecord`).
+  - operator sends and resends (`MessageInput.audit` in the `TurnRecord`),
+    and resends of a connection's frame or close (`ConnectionInput.audit`,
+    M24).
 
   `BranchCreated` (11) carries one only in fork logs. Twelve mutating
   routes write no audited record to main's log (§4.2), and six of them drop
@@ -413,7 +415,10 @@ record** of main's log, in LSN order. An audited record is:
   #1196; a member's record written before it had one has no line, and the
   cluster's other records are bookkeeping);
 - a `TurnRecord` whose input is a message with source `OPERATOR` or
-  `DEAD_LETTER_RESEND`, which carries `MessageInput.audit`;
+  `DEAD_LETTER_RESEND`, which carries `MessageInput.audit`, or a resent
+  connection frame or close (a `ConnectionInput` with `resend_of`, M24
+  §4.9), which carries `ConnectionInput.audit` (#1396). An operator close
+  has no turn line: its `connection.close` `AuditEvent` is the line;
 - each `secret.reveal` effect of any `TurnRecord` (the brief says
   a reveal "syns i audit"). One line per reveal effect, keyed by the turn's
   LSN and the effect's ordinal, naming the actor (per §3.5) and the secret,
@@ -610,6 +615,7 @@ One object per line, UTF-8, `\n`-terminated, keys in this order:
 | ClusterMeta (member, kind `cluster_member`) | `cluster.leave` when it marks the member removed, otherwise `cluster.init` for member 1 (the member `init` makes) and `cluster.join` for any other | `node`, `address`, `gateway` |
 | AuditEvent | its `action` | `target` and `details` |
 | operator send / resend | `send` or `resend` | `actor` (per §3.5), `message` (the name; never the body), `resend_of` |
+| connection frame or close resend | `resend` | `actor` (per §3.5), `resend_of`; never the frame, the close reason or the connection id |
 | `secret.reveal` effect | `secret.reveal` | `effect` (ordinal), `actor` (per §3.5), `secret` (the name), `version`, `status` |
 
 - **Privacy (ADR 0082):**
