@@ -38,6 +38,9 @@ pub trait Network: Send + Sync + 'static {
     fn set_address(&self, id: NodeId, addr: String);
     /// [`Outbox::recall`], over the messages queued for every member.
     fn recall(&self, group: GroupId, first: Lsn, last: Lsn) -> BoxFuture<'static, ()>;
+    /// [`Outbox::withdraw_timeout_now`], over the messages queued for every
+    /// member.
+    fn withdraw_timeout_now(&self, group: GroupId);
 }
 
 /// What a member opens a shard's group with.
@@ -353,6 +356,10 @@ impl Outbox for NetOutbox {
 
     fn recall(&self, group: GroupId, first: Lsn, last: Lsn) -> BoxFuture<'static, ()> {
         self.0.recall(group, first, last)
+    }
+
+    fn withdraw_timeout_now(&self, group: GroupId) {
+        self.0.withdraw_timeout_now(group);
     }
 }
 
@@ -1446,6 +1453,7 @@ mod tests {
         fn recall(&self, _group: GroupId, _first: Lsn, _last: Lsn) -> BoxFuture<'static, ()> {
             Box::pin(async {})
         }
+        fn withdraw_timeout_now(&self, _group: GroupId) {}
     }
 
     async fn alone(dir: &std::path::Path, voters: &[NodeId]) -> Arc<Member> {

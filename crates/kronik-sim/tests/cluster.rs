@@ -138,6 +138,9 @@ impl Outbox for Port {
     fn recall(&self, _group: GroupId, _first: Lsn, _last: Lsn) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
+
+    // Nor transfer their leadership.
+    fn withdraw_timeout_now(&self, _group: GroupId) {}
 }
 
 impl World {

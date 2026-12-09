@@ -172,7 +172,14 @@ pub enum Msg {
         commit_term: Term,
     },
     HeartbeatReply,
-    TimeoutNow,
+    /// The leader hands its leadership to the receiver, whose log it has
+    /// matched through `last_index`, its own last entry. The receiver
+    /// campaigns only while its log still ends there: a leader appends again
+    /// only after it gave the transfer up (#1416). An older leader names no
+    /// index (0), and its target campaigns as before.
+    TimeoutNow {
+        last_index: Index,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -759,8 +766,8 @@ impl Raft {
             .get(&to)
             .is_some_and(|pr| pr.matched == self.last);
         if caught_up {
-            let term = self.p.term;
-            self.send(to, term, Msg::TimeoutNow);
+            let (term, last_index) = (self.p.term, self.last);
+            self.send(to, term, Msg::TimeoutNow { last_index });
         } else {
             self.send_append(to);
         }
@@ -934,8 +941,19 @@ impl Raft {
                     }
                 }
                 Msg::PreVoteReply { granted: true } => {}
-                Msg::Vote { force: false, .. } if self.in_lease() => return Ok(Step::None),
-                Msg::Append { .. } | Msg::Heartbeat { .. } | Msg::TimeoutNow => {
+                // Within the lease only a transfer's forced vote is heard. A
+                // follower cannot tell whether the leader still makes that
+                // transfer; the leader hears it only from the target of the
+                // transfer it makes now, so a `TimeoutNow` held on the wire
+                // past the transfer does not depose it (#1416).
+                Msg::Vote { force, .. }
+                    if self.in_lease()
+                        && !(*force
+                            && (self.role != Role::Leader || self.transfer == Some(from))) =>
+                {
+                    return Ok(Step::None);
+                }
+                Msg::Append { .. } | Msg::Heartbeat { .. } | Msg::TimeoutNow { .. } => {
                     self.become_follower(term, Some(from));
                 }
                 _ => self.become_follower(term, None),
@@ -1083,8 +1101,12 @@ impl Raft {
                     }
                 }
             }
-            Msg::TimeoutNow => {
-                if self.is_voter() && self.role != Role::Leader {
+            Msg::TimeoutNow { last_index } => {
+                // The leader's log when it sent this. A log that ends
+                // elsewhere has had entries since, which a leader appends only
+                // after it gave the transfer up (#1416).
+                let current = last_index == self.last || last_index == 0;
+                if current && self.is_voter() && self.role != Role::Leader {
                     self.campaign(false, true);
                 }
             }
@@ -1275,8 +1297,8 @@ impl Raft {
                 return;
             }
             if self.transfer == Some(from) && caught_up {
-                let term = self.p.term;
-                self.send(from, term, Msg::TimeoutNow);
+                let (term, last_index) = (self.p.term, self.last);
+                self.send(from, term, Msg::TimeoutNow { last_index });
             }
             if !caught_up {
                 self.send_append(from);

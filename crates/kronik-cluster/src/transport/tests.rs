@@ -667,6 +667,86 @@ async fn a_recall_drops_waiting_appends_and_waits_for_the_frame_on_its_way() {
     );
 }
 
+/// A `TimeoutNow` waits on the link while a frame is on its way, where its
+/// leader can withdraw it once it gives the transfer up, and then goes in a
+/// frame of its own: no frame of other messages' bytes carries it past its
+/// transfer (#1416).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timeout_now_waits_to_go_alone_and_can_be_withdrawn() {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (go, gate) = std::sync::mpsc::channel();
+    let held = Arc::new(Held {
+        frames: StdMutex::default(),
+        go: StdMutex::new(gate),
+    });
+    let serving: Arc<dyn Handler> = held.clone();
+    tokio::spawn(async move { serve(listener, &one, serving).await });
+    let links = Links::new(client_config(&member(&cluster, 2)).unwrap());
+    links.set_address(1, addr);
+
+    let message = |group, kind| WireMessage {
+        group,
+        kind,
+        index: 7,
+        ..Default::default()
+    };
+    let beat = |group| message(group, 7);
+    let now = |group| message(group, 9);
+    // A frame is on its way, held there.
+    links.send(1, beat(3));
+    while held.frames.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for m in [beat(3), now(3), beat(3), now(4), beat(4)] {
+        links.send(1, m);
+    }
+    links.withdraw_timeout_now(3);
+    for _ in 0..4 {
+        go.send(()).unwrap();
+    }
+    let mut got = Vec::new();
+    for _ in 0..500 {
+        got = held.frames.lock().unwrap().clone();
+        if got.concat().len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        got,
+        [
+            vec![beat(3)],
+            vec![beat(3), beat(3)],
+            vec![now(4)],
+            vec![beat(4)]
+        ],
+        "group 3's TimeoutNow is withdrawn and group 4's goes alone"
+    );
+}
+
+#[test]
+fn take_frame_sends_a_timeout_now_alone() {
+    let beat = WireMessage {
+        kind: 7,
+        ..Default::default()
+    };
+    let now = WireMessage {
+        kind: 9,
+        index: 4,
+        ..Default::default()
+    };
+    let mut incoming = [now.clone(), beat.clone()].into_iter();
+    let (frame, held) = take_frame(beat.clone(), &mut || incoming.next(), usize::MAX);
+    assert_eq!(frame, std::slice::from_ref(&beat));
+    let held = held.expect("the TimeoutNow starts the next frame");
+    let (frame, held) = take_frame(held, &mut || incoming.next(), usize::MAX);
+    assert_eq!((frame, held), (vec![now], None));
+    assert_eq!(incoming.next(), Some(beat), "nothing was taken behind it");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_raft_body_over_64_mib_is_still_refused() {
     let (addr, _, caller) = slow_member().await;
@@ -694,6 +774,10 @@ impl crate::group::Outbox for Peer {
 
     fn recall(&self, group: GroupId, first: u64, last: u64) -> BoxFuture<'static, ()> {
         self.links.recall(group, first, last)
+    }
+
+    fn withdraw_timeout_now(&self, group: GroupId) {
+        self.links.withdraw_timeout_now(group);
     }
 }
 

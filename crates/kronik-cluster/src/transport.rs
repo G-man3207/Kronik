@@ -546,6 +546,14 @@ struct Waiting {
     sending: Vec<(GroupId, Index, Index)>,
 }
 
+/// Kind 9 is a `TimeoutNow`. It goes in a frame of its own, and waits on the
+/// link, where its leader can withdraw it, while another frame is on its way:
+/// a frame of other messages' bytes does not carry it past the transfer it
+/// is for (#1416).
+fn is_timeout_now(m: &WireMessage) -> bool {
+    m.kind == 9
+}
+
 /// The group, first and last entry of an append with entries.
 fn entries_of(m: &WireMessage) -> Option<(GroupId, Index, Index)> {
     // Kind 5 is an append, of the entries after `index`.
@@ -610,6 +618,17 @@ impl Links {
         }
     }
 
+    /// [`Outbox::withdraw_timeout_now`](crate::group::Outbox::withdraw_timeout_now)
+    /// over every member's link: drops the waiting `TimeoutNow` of `group`.
+    pub fn withdraw_timeout_now(&self, group: GroupId) {
+        let links = lock(&self.links);
+        for l in links.values() {
+            lock(&l.queue.waiting)
+                .messages
+                .retain(|m| m.group != group || !is_timeout_now(m));
+        }
+    }
+
     /// [`Outbox::recall`](crate::group::Outbox::recall) over every member's
     /// link: drops the waiting appends of `group` with an entry in
     /// `first ..= last`, and resolves once a frame on its way with such an
@@ -663,18 +682,24 @@ fn varint_len(mut n: u64) -> usize {
 /// Messages for one frame. `first` always goes, even when it alone is over
 /// `limit`: a refusal of that one message must not drop what was queued
 /// behind it. Further messages stop at [`MAX_FRAME_MESSAGES`] or at `limit`
-/// encoded bytes.
+/// encoded bytes. A `TimeoutNow` goes alone ([`is_timeout_now`]).
 fn take_frame(
     first: WireMessage,
     mut next: impl FnMut() -> Option<WireMessage>,
     limit: usize,
 ) -> (Vec<WireMessage>, Option<WireMessage>) {
+    if is_timeout_now(&first) {
+        return (vec![first], None);
+    }
     let mut messages = vec![first];
     let mut len = raft_frame_len(messages.iter().map(|m| m.encoded_len()));
     while messages.len() < MAX_FRAME_MESSAGES {
         let Some(msg) = next() else {
             break;
         };
+        if is_timeout_now(&msg) {
+            return (messages, Some(msg));
+        }
         let add = 1 + varint_len(msg.encoded_len() as u64) + msg.encoded_len();
         if len + add > limit {
             return (messages, Some(msg));
