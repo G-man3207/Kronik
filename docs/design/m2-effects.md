@@ -238,10 +238,13 @@ the backoff above, for a recorded prerequisite that the applier or a
 call's callee may still supply. If the start's retries end that way, the
 start counts; on the third such start the turn is closed as failed with
 `UNAVAILABLE`, under its own execution id, with the latest recorded
-effects (`close_open_turn`). A message or timer input other than a `call`'s
-then becomes a dead letter: fix the prerequisite, then resend it; an HTTP
-client sends a new request with a new `Idempotency-Key`, since the failed
-outcome is now recorded for the old one (ADR 0148). The count lives in
+effects (`close_open_turn`): the close waits until the applier has the
+result of an effect that start's last attempt made, unless the node has
+failed, which leaves the turn open (#1426). A message or timer input other
+than a `call`'s then becomes a dead letter: fix the prerequisite, then
+resend it; an HTTP client sends a new request with a new
+`Idempotency-Key`, since the failed outcome is now recorded for the old one
+(ADR 0148). The count lives in
 `state.db`'s `meta` table, per branch, not in the log: a rebuilt state starts
 it over.
 `SECRET_UNAVAILABLE` is not counted and waits without bound, because the

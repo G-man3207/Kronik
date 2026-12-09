@@ -2386,8 +2386,9 @@ fn fetch_rerun_begin(node: &Node, execution_id: &str, spec: &str) -> pb::TurnBeg
 }
 
 /// An open turn whose re-run will fetch `/hang`, then meet an unprojectable
-/// call. The listener stays up across the dropped runtime.
-fn prepare_open_fetch(hang: &Hang, dir: &std::path::Path) -> String {
+/// call, with `starts` starts already counted as `UNAVAILABLE`. The listener
+/// stays up across the dropped runtime.
+fn prepare_open_fetch(hang: &Hang, dir: &std::path::Path, starts: u32) -> String {
     let execution_id = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".to_string();
     let spec = format!("GET {}\nT call counter/callee ping", hang.url("/hang"));
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2396,6 +2397,12 @@ fn prepare_open_fetch(hang: &Hang, dir: &std::path::Path) -> String {
         deploy_fetch_extra(&node).await;
         let begin = fetch_rerun_begin(&node, &execution_id, &spec);
         persist(&node, &begin, &[unprojectable_call(&begin, 1)]).await;
+        for _ in 0..starts {
+            node.store()
+                .db()
+                .note_rerun_unavailable("main", &execution_id)
+                .unwrap();
+        }
     });
     execution_id
 }
@@ -2412,6 +2419,62 @@ async fn parked_fetch_retry(
         .await
         .unwrap();
     wait_hang(&node, hang, 1).await;
+    park_applier(&node, reached).await;
+    hang.release();
+    node.env
+        .timeout(Duration::from_secs(5), async {
+            while *super::super::lock(&STALLED) == 0 {
+                node.env.clock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the re-run did not enter the unavailable retry");
+    node.env.clock.sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        hang.seen(),
+        1,
+        "the recorded fetch was sent again while its result was still unapplied"
+    );
+    node
+}
+
+/// Runs the last allowed start of the re-run from `prepare_open_fetch`, with
+/// no in-start retry, and parks the applier while the fetch hangs. Returns
+/// once the start is counted and 400 ms have passed: a close that does not
+/// wait has read `open_effects` without the fetch by then.
+async fn parked_last_start(
+    hang: &Hang,
+    dir: &std::path::Path,
+    reached: &std::path::Path,
+    execution_id: &str,
+) -> Arc<Node> {
+    let mut cfg = parked_config(dir);
+    cfg.test_rerun_unavailable_attempts = Some(0);
+    let node = crate::start_local(env(), dir, cfg).await.unwrap();
+    wait_hang(&node, hang, 1).await;
+    park_applier(&node, reached).await;
+    hang.release();
+    node.env
+        .timeout(Duration::from_secs(5), async {
+            while node
+                .store()
+                .db()
+                .rerun_unavailable_starts("main", execution_id)
+                .unwrap()
+                < super::RERUN_UNAVAILABLE_STARTS
+            {
+                node.env.clock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the last start was not counted");
+    node.env.clock.sleep(Duration::from_millis(400)).await;
+    node
+}
+
+/// Parks the applier at the next turn record, the turn of a send to another
+/// actor, and returns once it waits there.
+async fn park_applier(node: &Arc<Node>, reached: &std::path::Path) {
     let node2 = node.clone();
     node.env.spawn("park", async move {
         let _ = node2
@@ -2432,22 +2495,6 @@ async fn parked_fetch_retry(
         })
         .await
         .expect("the applier did not park");
-    hang.release();
-    node.env
-        .timeout(Duration::from_secs(5), async {
-            while *super::super::lock(&STALLED) == 0 {
-                node.env.clock.sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the re-run did not enter the unavailable retry");
-    node.env.clock.sleep(Duration::from_millis(400)).await;
-    assert_eq!(
-        hang.seen(),
-        1,
-        "the recorded fetch was sent again while its result was still unapplied"
-    );
-    node
 }
 
 fn parked_config(dir: &std::path::Path) -> crate::NodeConfig {
@@ -2486,7 +2533,7 @@ fn arm_hold(dir: &std::path::Path) -> std::path::PathBuf {
 fn an_unavailable_rerun_does_not_resend_an_effect_still_being_applied() {
     let hang = Hang::start();
     let data = tempfile::tempdir().unwrap();
-    let execution_id = prepare_open_fetch(&hang, data.path());
+    let execution_id = prepare_open_fetch(&hang, data.path(), 0);
     let armed = arm_hold(data.path());
     let reached = data.path().join("hold-reached");
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2518,7 +2565,7 @@ fn an_unavailable_rerun_does_not_resend_an_effect_still_being_applied() {
 fn a_fatal_node_does_not_block_the_unavailable_retry() {
     let hang = Hang::start();
     let data = tempfile::tempdir().unwrap();
-    let _execution_id = prepare_open_fetch(&hang, data.path());
+    let _execution_id = prepare_open_fetch(&hang, data.path(), 0);
     let _armed = arm_hold(data.path());
     let reached = data.path().join("hold-reached");
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2537,6 +2584,106 @@ fn a_fatal_node_does_not_block_the_unavailable_retry() {
             .expect("a fatal node left the retry waiting");
         assert_eq!(hang.seen(), 1);
         assert_eq!(node.store().db().open_turns().unwrap().len(), 1);
+    });
+}
+
+/// Issue #1426: the last allowed start closes an `UNAVAILABLE` re-run with
+/// the effect its last attempt appended, which is in the log and not yet in
+/// `open_effects`. The close waits for it, does not perform it again, and
+/// still sends the recorded call's compensation.
+#[test]
+fn the_close_of_an_unavailable_rerun_keeps_the_effect_its_last_attempt_appended() {
+    let hang = Hang::start();
+    let data = tempfile::tempdir().unwrap();
+    let execution_id = prepare_open_fetch(&hang, data.path(), super::RERUN_UNAVAILABLE_STARTS - 1);
+    let armed = arm_hold(data.path());
+    let reached = data.path().join("hold-reached");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let _serial = TESTS.lock().await;
+        let node = parked_last_start(&hang, data.path(), &reached, &execution_id).await;
+        std::fs::remove_file(&armed).unwrap();
+        let open = || node.store().db().open_turns().unwrap();
+        let letters = || node.store().db().dead_letters(0, 10).unwrap();
+        node.env
+            .timeout(Duration::from_secs(30), async {
+                while !open().is_empty() || letters().is_empty() {
+                    node.env.clock.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("not closed: {:?} {:?}", open(), letters()));
+        let closed = last_turn_of(&node, "counter", "a").await;
+        assert_eq!(closed.execution_id, execution_id);
+        assert_eq!(
+            closed.outcome.as_ref().unwrap().error_code,
+            "UNAVAILABLE",
+            "{closed:?}"
+        );
+        let mut effects: Vec<(u32, &str)> = closed
+            .effects
+            .iter()
+            .map(|e| (e.ordinal, e.kind.as_str()))
+            .collect();
+        effects.sort_unstable();
+        assert_eq!(effects, [(0, "http.fetch"), (1, "actor.call")]);
+        assert_eq!(hang.seen(), 1, "the close performed the fetch again");
+        node.env
+            .timeout(Duration::from_secs(30), async {
+                while node
+                    .store()
+                    .db()
+                    .actor("counter", "callee")
+                    .unwrap()
+                    .is_none()
+                {
+                    node.env.clock.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the callee got no compensation");
+    });
+}
+
+/// Issue #1426: a node that fails while that close waits for the effect does
+/// not close the turn, also once the effect is applied.
+#[test]
+fn a_fatal_node_does_not_close_an_unavailable_rerun_whose_effect_is_unapplied() {
+    let hang = Hang::start();
+    let data = tempfile::tempdir().unwrap();
+    let execution_id = prepare_open_fetch(&hang, data.path(), super::RERUN_UNAVAILABLE_STARTS - 1);
+    let armed = arm_hold(data.path());
+    let reached = data.path().join("hold-reached");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let _serial = TESTS.lock().await;
+        let node = parked_last_start(&hang, data.path(), &reached, &execution_id).await;
+        node.stop("disk full".into());
+        std::fs::remove_file(&armed).unwrap();
+        let fetch_applied = || {
+            node.store()
+                .db()
+                .open_effects(&execution_id)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "http.fetch")
+        };
+        let open = || node.store().db().open_turns().unwrap();
+        // The applier goes on: the fetch's result is applied, unless a close
+        // was applied after it and took the turn's effects with it.
+        node.env
+            .timeout(Duration::from_secs(5), async {
+                while !fetch_applied() && !open().is_empty() {
+                    node.env.clock.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the applier did not apply the fetch");
+        // Time for a close that only waited for the apply to commit.
+        node.env.clock.sleep(Duration::from_millis(400)).await;
+        assert_eq!(open().len(), 1, "a fatal node closed the turn");
+        assert!(node.store().db().dead_letters(0, 10).unwrap().is_empty());
+        assert_eq!(hang.seen(), 1);
     });
 }
 

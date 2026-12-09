@@ -287,9 +287,16 @@ impl Node {
     /// recorded value itself cannot be fetched yet, and the turn waits for it
     /// without bound (design m23 5.3). A start with a different failure either
     /// closed the turn already or did not get far enough to spend a start.
+    ///
+    /// `last_result_lsn` is the last effect result the start's last attempt
+    /// appended (0: none); the retry waited for those of earlier attempts
+    /// (#1241). The close waits until it is applied, so that its record
+    /// holds that effect (#1426); a node that fails meanwhile returns the
+    /// error and leaves the turn open.
     pub(crate) async fn close_exhausted_unavailable_rerun(
         &self,
         begin: pb::TurnBegin,
+        last_result_lsn: u64,
         born: Born,
     ) -> Result<Option<TurnResult>, ApiError> {
         let starts = self
@@ -324,6 +331,9 @@ impl Node {
              the turn is closed as failed, and a message or timer input other than a call's \
              is a dead letter"
         );
+        // open_effects misses a result the last attempt fsynced until it is
+        // applied, and the close would leave that effect out (#1426).
+        self.wait_applied_or_fatal(last_result_lsn).await?;
         let recorded = self
             .store()
             .db()
