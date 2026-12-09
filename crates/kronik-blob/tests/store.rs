@@ -652,6 +652,67 @@ async fn a_sealed_write_replaces_a_plain_file_of_the_same_blob() {
     assert!(r.is_sealed());
 }
 
+/// #1378: a failed read of an existing object's header or length fails the
+/// claim and leaves the object in place. A plain writer does not install its
+/// plaintext over a sealed file it could not read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_of_an_existing_object_fails_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = Env::real(tokio::runtime::Handle::current());
+    // While set, the next header read (or length read) of an object fails.
+    let fail = Arc::new(Mutex::new(None::<&'static str>));
+    let fs = hooked(real.fs.clone(), {
+        let fail = fail.clone();
+        move |call| {
+            let mut fail = fail.lock().unwrap();
+            let hit = match (call, *fail) {
+                (
+                    FsCall::ReadAt {
+                        path, offset: 0, ..
+                    },
+                    Some("header"),
+                )
+                | (FsCall::Len(path), Some("len")) => path.to_string_lossy().contains("objects"),
+                _ => false,
+            };
+            if hit {
+                *fail = None;
+                return Then::Fail(std::io::Error::other("injected"));
+            }
+            Then::Forward
+        }
+    });
+    let env = Env { fs, ..real };
+    let store = BlobStore::open(env, dir.path(), StoreConfig::default())
+        .await
+        .unwrap();
+    let keys = TestKeys::default();
+    let data = content(11, FRAME_SIZE + 10);
+    let sealed = put(&store, Some(keys.keys("user:6", 1, true)), &data, 5000).await;
+    let path = object(dir.path(), &sealed);
+    let before = std::fs::read(&path).unwrap();
+    for what in ["header", "len"] {
+        *fail.lock().unwrap() = Some(what);
+        let mut w = store
+            .writer(
+                Space::Main,
+                Some(keys.keys("user:6", 1, false)),
+                u64::MAX,
+                store.leases().take("t"),
+            )
+            .await
+            .unwrap();
+        w.write(&data).await.unwrap();
+        assert!(matches!(w.finish().await, Err(BlobError::Io(_))), "{what}");
+        assert!(fail.lock().unwrap().is_none(), "{what} was read");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{what}");
+    }
+    // Without the error, the plain writer claims the sealed file.
+    let plain = put(&store, Some(keys.keys("user:6", 1, false)), &data, 5000).await;
+    assert_eq!(plain, sealed);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
 /// Review B-M3: an erased subject's blob is gone, plain or sealed
 /// (ADR 0118 §4).
 #[tokio::test(flavor = "multi_thread")]

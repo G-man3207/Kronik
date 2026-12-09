@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A failed read of an existing blob no longer replaces it (#1378).** A
+  writer that finds an object with its blob's name reads the object's header
+  and length to decide whether to claim it or replace it. A failed read was
+  taken for a mismatch, so the writer's file was renamed over the object:
+  with privacy mode turned off, a plain writer of a subject's blob could
+  install plaintext over the sealed file. The read error now fails the write
+  and the object stays in place. A header that reads and does not match,
+  such as a damaged one, is still replaced.
 - **A preview's blob cap counts the bytes its files take on disk (#1377).**
   `[fork] preview_blob_bytes` charged each blob its plaintext length, but a
   blob file is a 512-byte header plus the plaintext plus 4 bytes per frame
