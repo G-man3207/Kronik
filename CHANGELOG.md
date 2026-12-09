@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The Action's `promote` no longer passes when the newer run that should
+  promote the new head failed (#1393).** When `main` had moved on, `promote`
+  skipped an older commit's proposal and exited 0 if any newer push run of
+  the workflow existed, whatever its state. A newer run that failed, was
+  cancelled or timed out still counted, so the job was green while nothing
+  deployed either commit. A newer run now counts only if it is for the
+  branch's current head and is still requested, queued, pending, waiting or
+  in progress, or finished with success. Otherwise the job fails as it does
+  without a newer run, and prints the `kronik promote` command for the
+  proposal it left.
 - **`sudo kronik audit verify` no longer reads the nonroot service's log as
   root (#1391).** The command opened `branches/main/log` and `export.json`
   as root, by path: a link that the service user put in a segment's place

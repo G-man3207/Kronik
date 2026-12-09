@@ -617,28 +617,49 @@ class PromoteTest(ActionTest):
     def test_moved_branch_skips_when_a_newer_run_exists(self):
         # A1: an older commit's proposal would undo the newer commit's code.
         self.gh.main_head = "c" * 40
-        self.gh.runs = [{"id": 43, "head_sha": "c" * 40}, {"id": 42, "head_sha": MERGE_SHA}]
-        for scen in (scenario("allow"), scenario("require_approval")):
-            with self.subTest(outcome=scen["wait"]["stdout"]["policy"]["outcome"]):
-                p, calls = self.promote(scen)
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # A run that has not finished, or finished with success, promotes the head.
+        live = [{"status": s} for s in ("queued", "in_progress", "waiting", "pending", "requested")]
+        for state in live + [{"status": "completed", "conclusion": "success"}]:
+            self.gh.runs = [dict(state, id=43, head_sha="c" * 40), {"id": 42, "head_sha": MERGE_SHA, "status": "in_progress"}]
+            for scen in (scenario("allow"), scenario("require_approval")):
+                with self.subTest(state=state, outcome=scen["wait"]["stdout"]["policy"]["outcome"]):
+                    p, calls = self.promote(scen)
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
+                    self.assertIn(f"::notice::Kronik: did not promote p-1: refs/heads/main moved from {MERGE_SHA[:12]} to cccccccccccc", p.stdout)
+                    self.assertEqual(self.outputs()["status"], "skipped")
+                    self.assertNotIn(self.APPROVALS, [r["path"] for r in self.gh.requests])
+
+    def assert_moved_branch_fails(self, runs, outcomes=("allow",)):
+        self.gh.main_head = "c" * 40
+        self.gh.runs = runs
+        for outcome in outcomes:
+            with self.subTest(runs=runs, outcome=outcome):
+                p, calls = self.promote(scenario(outcome))
+                self.assertEqual(p.returncode, 1, p.stdout)
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
-                self.assertIn(f"::notice::Kronik: did not promote p-1: refs/heads/main moved from {MERGE_SHA[:12]} to cccccccccccc", p.stdout)
-                self.assertEqual(self.outputs()["status"], "skipped")
+                self.assertIn("no newer push run of this workflow can promote the new head", p.stdout)
+                self.assertIn("kronik promote p-1 --reason", p.stdout)
+                self.assertIn(self.RUNS, [r["path"] for r in self.gh.requests])
                 self.assertNotIn(self.APPROVALS, [r["path"] for r in self.gh.requests])
 
     def test_moved_branch_fails_without_a_newer_run(self):
         # R3: nothing would ever promote the new head; a silent skip hides it.
-        self.gh.main_head = "c" * 40
-        for runs in ([], [{"id": 42, "head_sha": MERGE_SHA}], [{"id": 41, "head_sha": "c" * 40}], [{"id": 43, "head_sha": MERGE_SHA}]):
-            with self.subTest(runs=runs):
-                self.gh.runs = runs
-                p, calls = self.promote(scenario("allow"))
-                self.assertEqual(p.returncode, 1, p.stdout)
-                self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
-                self.assertIn("no newer push run of this workflow exists", p.stdout)
-                self.assertIn("kronik promote p-1 --reason", p.stdout)
-                self.assertIn(self.RUNS, [r["path"] for r in self.gh.requests])
+        live = {"status": "in_progress"}
+        for runs in ([], [dict(live, id=42, head_sha=MERGE_SHA)], [dict(live, id=41, head_sha="c" * 40)], [dict(live, id=43, head_sha=MERGE_SHA)]):
+            self.assert_moved_branch_fails(runs)
+
+    def test_moved_branch_fails_when_the_newer_run_cannot_promote(self):
+        # #1393: a newer run that failed, was cancelled, never started or ran
+        # another commit promotes nothing, so the older proposal is not skipped.
+        finished = [
+            {"status": "completed", "conclusion": c}
+            for c in ("failure", "cancelled", "timed_out", "startup_failure", "action_required", "neutral", "skipped", "stale", None)
+        ]
+        for state in finished + [{}]:
+            self.assert_moved_branch_fails([dict(state, id=43, head_sha="c" * 40)], ("allow", "require_approval"))
+        # A live run of a commit main has already moved past.
+        self.assert_moved_branch_fails([{"id": 43, "head_sha": "d" * 40, "status": "in_progress"}])
 
     def test_moved_branch_runs_api_error_fails(self):
         self.gh.main_head = "c" * 40
