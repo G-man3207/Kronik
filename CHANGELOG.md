@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The shipper no longer reads a snapshot file whole to compress it
+  (#1379).** Each file of a snapshot was read into memory and compressed
+  into a second buffer before its upload, so a round of `kronik serve` held
+  `state.db` or an actor database and its compressed copy at once, with no
+  bound on either. A snapshot file is now compressed as it is read, in
+  zstd's 128 KiB input chunks, and its compressed stream goes up in 8 MiB
+  parts: one put when it fits in one part, a multipart upload above, as
+  blobs already do. The objects are unchanged: `<file>.zst` holds one zstd
+  frame and restores as before.
 - **A failed read of an existing blob no longer replaces it (#1378).** A
   writer that finds an object with its blob's name reads the object's header
   and length to decide whether to claim it or replace it. A failed read was

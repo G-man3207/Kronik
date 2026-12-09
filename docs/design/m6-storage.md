@@ -186,7 +186,11 @@ before anything moves into place.
   segment only when its length differs from the size last uploaded
   ([ADR 0122](../adr/0122-shipping-and-restoring-blobs.md) §3). The read,
   the record scan and the zstd compression run on the blocking pool, so a
-  round does not hold a runtime worker across the retained log. A segment
+  round does not hold a runtime worker across the retained log. A snapshot
+  file is compressed as it is read, in zstd's 128 KiB input chunks, and goes
+  up in 8 MiB parts of the compressed stream (a multipart upload above one
+  part), so a round holds neither the whole file nor its compressed form
+  (#1379). A segment
   that retention deletes after the listing does not fail the round. The active
   segment is uploaded again
   whenever it grew since the last round (the object is replaced; a torn

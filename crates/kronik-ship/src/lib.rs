@@ -31,6 +31,8 @@ mod blobs;
 #[cfg(test)]
 mod bucket_tests;
 #[cfg(test)]
+mod compress_tests;
+#[cfg(test)]
 mod credential_tests;
 #[cfg(test)]
 mod install_tests;
@@ -775,6 +777,77 @@ async fn blocking_ship<T: Send + 'static>(
     }
 }
 
+/// A zstd stream of `reader`'s bytes, which reads them in zstd's own input
+/// chunk size (`ZSTD_CStreamInSize`, 128 KiB).
+fn compressing<R: std::io::Read>(
+    reader: R,
+) -> Result<zstd::stream::read::Encoder<'static, std::io::BufReader<R>>, ShipError> {
+    Ok(zstd::stream::read::Encoder::new(reader, LEVEL)?)
+}
+
+/// Up to [`blobs::PART_BYTES`] more of `stream`; shorter only at its end.
+fn next_part(stream: &mut impl std::io::Read) -> Result<Vec<u8>, ShipError> {
+    use std::io::Read as _;
+    let mut part = Vec::new();
+    stream
+        .by_ref()
+        .take(blobs::PART_BYTES)
+        .read_to_end(&mut part)?;
+    Ok(part)
+}
+
+/// Compresses the file at `path` into the object under `rel` and returns the
+/// object's size. zstd reads the file in fixed chunks on `env`'s blocking
+/// pool and its output goes up in parts of [`blobs::PART_BYTES`]: one put
+/// when it fits in one part, a multipart upload above, as blobs go up
+/// ([`Remote::put_file`]). Neither the file nor its compressed form is held
+/// whole, so a large `state.db` does not have to fit in memory (#1379).
+async fn put_compressed(
+    env: &Env,
+    remote: &Remote,
+    rel: &str,
+    path: &Path,
+) -> Result<u64, ShipError> {
+    let path = path.to_owned();
+    let (mut stream, mut part) = blocking_ship(env, "ship-compress", move || {
+        let mut stream = compressing(std::fs::File::open(path)?)?;
+        let part = next_part(&mut stream)?;
+        Ok((stream, part))
+    })
+    .await?;
+    let mut size = part.len() as u64;
+    if size < blobs::PART_BYTES {
+        remote.put(rel, part).await?;
+        return Ok(size);
+    }
+    let mut upload = remote
+        .store
+        .put_multipart(&remote.key(rel))
+        .await
+        .map_err(|e| remote.store_error(e))?;
+    while !part.is_empty() {
+        if let Err(e) = upload.put_part(PutPayload::from(part)).await {
+            let _ = upload.abort().await;
+            return Err(remote.store_error(e));
+        }
+        let next = blocking_ship(env, "ship-compress", move || {
+            let part = next_part(&mut stream)?;
+            Ok((stream, part))
+        })
+        .await;
+        match next {
+            Ok(next) => (stream, part) = next,
+            Err(e) => {
+                let _ = upload.abort().await;
+                return Err(e);
+            }
+        }
+        size += part.len() as u64;
+    }
+    upload.complete().await.map_err(|e| remote.store_error(e))?;
+    Ok(size)
+}
+
 /// Uploads what is missing remotely: the blobs that what follows references
 /// (ADR 0122), closed segments (once), the active segment when it grew (so
 /// an idle node's last records leave within one round), snapshots (files,
@@ -952,17 +1025,9 @@ pub async fn ship_once_with_fault(
             .await?;
         let base = format!("{branch}/snapshots/{:020}", m.lsn);
         for (f, path) in m.files.iter().zip(&paths) {
-            let z = blocking_ship(env, "ship-compress", {
-                let path = path.clone();
-                move || {
-                    let bytes = std::fs::read(&path)?;
-                    compress(&bytes)
-                }
-            })
-            .await?;
-            report.bytes += z.len() as u64;
+            report.bytes +=
+                put_compressed(env, remote, &format!("{base}/{}.zst", f.path), path).await?;
             report.objects += 1;
-            remote.put(&format!("{base}/{}.zst", f.path), z).await?;
         }
         let manifest = std::fs::read(dir.join("manifest.json"))?;
         report.bytes += manifest.len() as u64;
