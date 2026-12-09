@@ -318,7 +318,10 @@ class BlobReader(io.RawIOBase):
 class BlobWriter:
     """Writes one blob in parts; `finish()` ends it and returns its BlobRef.
     Bytes go to the host as whole 64 KiB frames (calls of at most 1 MiB);
-    what is short of a frame waits for the next write or `finish()`."""
+    what is short of a frame waits for the next write or `finish()`. A write
+    that fails ends the writer and frees its place among the 64 a turn may
+    hold open: the host keeps the calls before the failed one, so the blob
+    could no longer be the bytes written without an error."""
 
     def __init__(self, h, writer):
         self._h = h
@@ -330,10 +333,21 @@ class BlobWriter:
             try:
                 self._writer.write(data[at : at + BLOB_CALL_BYTES])
             except self._h.Err as e:
+                self._close()
                 raise host_error("blob", e.value) from None
+
+    def _close(self):
+        writer, self._writer, self._pending = self._writer, None, b""
+        if writer is not None:
+            writer.__exit__(None, None, None)
+
+    def _check_open(self):
+        if self._writer is None:
+            raise KronikError("blob.finished", "the blob writer is finished or failed", "", "blob")
 
     def write(self, data):
         """Appends bytes, or a str as UTF-8, of any length; returns how many bytes."""
+        self._check_open()
         data = data.encode() if isinstance(data, str) else bytes(data)
         n = len(data)
         if self._pending:
@@ -345,12 +359,14 @@ class BlobWriter:
 
     def finish(self):
         """Ends the blob and returns its BlobRef; the writer takes no more bytes."""
-        self._send(self._pending)
-        self._pending = b""
+        self._check_open()
         try:
+            self._send(self._pending)
             blob = self._writer.finish()
         except self._h.Err as e:
             raise host_error("blob", e.value) from None
+        finally:
+            self._close()
         return BlobRef(blob.hash, blob.size)
 
 

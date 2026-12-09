@@ -114,6 +114,22 @@ class BlobsTest(unittest.TestCase):
         self.assertRegex(e["hash"], r"^b3s:[0-9a-f]{64}$")
         self.assertEqual(kept("e"), small)
 
+    def test_a_write_that_fails_under_the_quota_drops_its_writer(self):
+        """A retry and finish fail rather than seal the part the host took, and
+        puts that fail do not use up the 64 writers a turn may hold open
+        (#1395)."""
+        host = TestHost.start(HERE / "files")
+        self.addCleanup(host.close)
+        # 65 large puts take more fuel and memory than the interpreter gets by default.
+        limits = host.api(
+            "POST", "/v1/limits", {"kind": "files", "blob_bytes_per_actor": MIB + MIB // 2, "fuel": 500_000_000, "memory_bytes": 256 << 20, "reason": "test"}
+        )
+        self.assertEqual(limits.status, 200, limits.body)
+        self.assertEqual(
+            host.http("POST", "/files/a/quota").json(),
+            {"write": "BLOB_QUOTA_EXCEEDED", "again": "blob", "finish": "blob", "puts": 65},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

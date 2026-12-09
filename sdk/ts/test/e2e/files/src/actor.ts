@@ -95,6 +95,32 @@ export default actor({
         for (let at = 0; at < size; at += 300_000) writer.write(pattern(at, Math.min(300_000, size - at)));
         return ctx.blob(200, writer.finish());
       }
+      case 'quota': {
+        // Under the test's 1.5 MiB quota a write's second 1 MiB call fails:
+        // the writer is disposed, and puts that fail dispose theirs.
+        const topic = (f: () => unknown) => {
+          try {
+            f();
+            return null;
+          } catch (e) {
+            return e instanceof KronikError ? e.topic : String(e);
+          }
+        };
+        const writer = ctx.blobs.writer();
+        const write = topic(() => writer.write(new Uint8Array((2 << 20) + 100)));
+        const again = topic(() => writer.write(new Uint8Array(100)));
+        const finish = topic(() => writer.finish());
+        // More writers given up on than a turn may hold open: disposing frees each.
+        for (let i = 0; i < 65; i++) {
+          const w = ctx.blobs.writer();
+          w.write(new Uint8Array(100));
+          w[Symbol.dispose]();
+        }
+        const big = new Uint8Array(2 << 20);
+        let puts = 0;
+        for (let i = 0; i < 65; i++) if (topic(() => ctx.blobs.put(big)) === 'BLOB_QUOTA_EXCEEDED') puts++;
+        return ctx.json(200, { write, again, finish, puts });
+      }
       case 'relay': {
         const res = ctx.http.fetch({ method: 'POST', url: req.queryParam('url') ?? '', body: req.blob ?? req.body });
         return ctx.json(200, { status: res.status, blob: res.blob !== undefined, size: res.body.length, sum: probe(res.body) });

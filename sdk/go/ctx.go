@@ -267,7 +267,8 @@ func (Blobs) Reader(b BlobRef) *BlobReader { return &BlobReader{blob: b} }
 
 // Writer returns a writer of a new blob, tagged with the turn's default
 // subject: Write its bytes, then Finish to get the blob, which the turn may
-// use as a response or fetch body.
+// use as a response or fetch body. A turn holds at most 64 writers open at
+// once: Close one you give up on (defer w.Close() after Writer is safe).
 func (Blobs) Writer() *BlobWriter { return &BlobWriter{w: blobs.NewWriter()} }
 
 // Put stores data as a blob tagged with the turn's default subject; the
@@ -403,7 +404,10 @@ func (r *BlobReader) Seek(offset int64, whence int) (int64, error) {
 
 // BlobWriter writes one blob in parts; [BlobWriter.Finish] ends it. Bytes
 // go to the host as whole 64 KiB frames (calls of at most 1 MiB); what is
-// short of a frame waits for the next Write or Finish.
+// short of a frame waits for the next Write or Finish. A Write that fails
+// ends the writer, as [BlobWriter.Close] does: the host keeps the calls
+// before the failed one, so the blob could no longer be the bytes the
+// caller was told were written.
 type BlobWriter struct {
 	w       blobs.Writer
 	pending []byte
@@ -420,10 +424,15 @@ func (w *BlobWriter) send(p []byte) error {
 	return nil
 }
 
-// Write appends p, of any length.
+func finished() error {
+	return newError("blob.finished", "the blob writer is finished, closed or failed", "", "blob", nil)
+}
+
+// Write appends p, of any length. On an error it keeps none of p and the
+// writer is closed.
 func (w *BlobWriter) Write(p []byte) (int, error) {
 	if w.done {
-		return 0, newError("blob.finished", "a finished blob writer takes no more bytes", "", "blob", nil)
+		return 0, finished()
 	}
 	data := p
 	if len(w.pending) > 0 {
@@ -431,6 +440,7 @@ func (w *BlobWriter) Write(p []byte) (int, error) {
 	}
 	whole := len(data) - len(data)%BlobFrameBytes
 	if err := w.send(data[:whole]); err != nil {
+		w.Close()
 		return 0, err
 	}
 	// A copy: the caller may reuse p.
@@ -441,21 +451,30 @@ func (w *BlobWriter) Write(p []byte) (int, error) {
 // Finish ends the blob and returns it; the writer takes no more bytes.
 func (w *BlobWriter) Finish() (BlobRef, error) {
 	if w.done {
-		return BlobRef{}, newError("blob.finished", "the blob writer is already finished", "", "blob", nil)
+		return BlobRef{}, finished()
 	}
-	w.done = true
+	defer w.Close()
 	if err := w.send(w.pending); err != nil {
-		w.w.ResourceDrop()
 		return BlobRef{}, err
 	}
-	w.pending = nil
 	res := w.w.Finish()
-	w.w.ResourceDrop()
 	if res.IsErr() {
 		return BlobRef{}, blobError(res.Err())
 	}
 	b := res.OK()
 	return BlobRef{Hash: b.Hash, Size: b.Size}, nil
+}
+
+// Close discards an unfinished blob and frees its place among the 64
+// writers a turn may hold open; after Finish, or a Write that failed, it
+// does nothing.
+func (w *BlobWriter) Close() error {
+	if !w.done {
+		w.done = true
+		w.pending = nil
+		w.w.ResourceDrop()
+	}
+	return nil
 }
 
 // BlobResponse is an HTTP response whose body is b (a blob the turn got or

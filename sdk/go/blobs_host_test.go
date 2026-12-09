@@ -192,3 +192,29 @@ func TestBlobHoldsAndMessages(t *testing.T) {
 		t.Fatalf("e: %q", msg)
 	}
 }
+
+// A write that fails under the kind's blob quota closes its writer: a retry
+// and Finish fail rather than seal the part the host took, and puts that
+// fail do not use up the 64 writers a turn may hold open (#1395).
+func TestBlobsInAnActorUnderAQuota(t *testing.T) {
+	host := testkit.Start(t, testkit.Options{Dir: "testdata/files"})
+	limits := host.API("POST", "/v1/limits", map[string]any{"kind": "files", "blob_bytes_per_actor": mib + mib/2, "reason": "test"})
+	if limits.Status != 200 {
+		t.Fatalf("limits: %d %s", limits.Status, limits.Body)
+	}
+	res := host.HTTP("POST", "/files/a/quota", nil)
+	if res.Status != 200 {
+		t.Fatalf("quota: %d %s", res.Status, res.Text())
+	}
+	var got struct {
+		N                    int
+		Write, Again, Finish string
+		Puts                 int
+	}
+	res.JSON(&got)
+	// The host took the first 1 MiB call of the write, which the closed
+	// writer discards.
+	if got.N != 0 || got.Write != "BLOB_QUOTA_EXCEEDED" || got.Again != "blob" || got.Finish != "blob" || got.Puts != 65 {
+		t.Fatalf("quota: %+v", got)
+	}
+}

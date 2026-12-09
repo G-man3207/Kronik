@@ -106,3 +106,20 @@ fn an_actor_holds_blobs_across_turns_and_sends_them_in_messages() -> Result<(), 
     assert_blob(host.http("GET", "/files/e/kept", [])?, &small);
     Ok(())
 }
+
+/// A write that fails under the kind's blob quota takes none of the
+/// caller's bytes, so a retry fails as well instead of answering `Ok(0)`;
+/// finish fails, and puts that fail drop their writers (#1395).
+#[test]
+#[ignore = "needs a kronik binary in KRONIK_BIN"]
+fn a_write_that_fails_under_the_quota_keeps_none_of_its_bytes() -> Result<(), TestError> {
+    let mut host = TestHost::start(FILES)?;
+    let limits = json!({"kind": "files", "blob_bytes_per_actor": 3 << 19, "reason": "test"});
+    assert_eq!(host.api("POST", "/v1/limits", Some(limits))?.0, 200);
+    let answer: Value = host.http("POST", "/files/a/quota", [])?.json()?;
+    assert_eq!(
+        answer,
+        json!({"write": true, "again": true, "finish": true, "puts": 65})
+    );
+    Ok(())
+}

@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A blob write that fails no longer leaves a writer that can seal the
+  wrong bytes or hold one of a turn's 64 writer slots (#1395).** The Go,
+  Python and TypeScript SDKs send a write in host calls of up to 1 MiB.
+  When a later call failed, the host kept the earlier ones, but the writer
+  still described the buffer from before the write: a retry stored those
+  bytes twice, and `Finish` sealed the part that went through although the
+  write had reported an error. Go and TypeScript never dropped the host
+  writer of a failed write either, so 64 large `Put`s that failed made the
+  next writer trap the turn. A write that fails now ends the writer: the
+  SDK drops it, and a later write or finish fails with `blob.finished`.
+  None of these host errors goes away within a turn, so no retry could
+  have succeeded. Go's new `BlobWriter.Close` drops a writer that is
+  abandoned without a failure; it does nothing after `Finish`. A TypeScript
+  `BlobWriter` can be dropped the same way with `[Symbol.dispose]()`
+  (`using`). The Rust SDK's writer sends a full frame at the next write,
+  flush or finish, so an error takes none of the caller's bytes and a
+  non-empty write never returns `Ok(0)`.
 - **`[log] segment_max_mb = 0` and `segment_max_age_s = 0` are refused at
   startup (#1397).** Either value closed the log segment after every commit
   batch, so a busy node made a new segment file every few milliseconds until

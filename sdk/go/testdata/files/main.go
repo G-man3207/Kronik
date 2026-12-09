@@ -113,6 +113,9 @@ func keep(ctx *kronik.Ctx, b kronik.BlobRef, err error) (kronik.Output, error) {
 }
 
 func topic(err error) string {
+	if err == nil {
+		return ""
+	}
 	var e *kronik.Error
 	if errors.As(err, &e) {
 		return e.Topic
@@ -235,6 +238,26 @@ func http(req *kronik.Request, ctx *kronik.Ctx) (kronik.Output, error) {
 			return kronik.Output{}, err
 		}
 		return kronik.BlobResponse(200, blob, ""), nil
+	case "quota":
+		// Under the test's 1.5 MiB quota a write's second 1 MiB call fails:
+		// the writer is closed, and puts that fail close theirs.
+		w := ctx.Blobs.Writer()
+		n, err := w.Write(pattern(0, 2<<20+100))
+		_, again := w.Write(pattern(n, 100))
+		_, finish := w.Finish()
+		// More writers given up on than a turn may hold open: Close frees each.
+		for range 65 {
+			w := ctx.Blobs.Writer()
+			w.Write(period)
+			w.Close()
+		}
+		big, puts := pattern(0, 2<<20), 0
+		for range 65 {
+			if _, err := ctx.Blobs.Put(big); topic(err) == "BLOB_QUOTA_EXCEEDED" {
+				puts++
+			}
+		}
+		return ctx.JSON(200, map[string]any{"n": n, "write": topic(err), "again": topic(again), "finish": topic(finish), "puts": puts})
 	case "relay":
 		url, _ := req.QueryParam("url")
 		fetch := kronik.FetchRequest{Method: "POST", URL: url}

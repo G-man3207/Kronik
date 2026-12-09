@@ -77,6 +77,8 @@ class FakeBlobs:
         self.subjects = []
         self.privacy = None
         self.fail = None
+        # How many writer calls succeed before the next raises quota-exceeded.
+        self.writes_left = None
 
     def add(self, data):
         ref = types.BlobRef("b3:" + format(len(self.store), "064x"), len(data))
@@ -125,10 +127,17 @@ class FakeBlobs:
                 blobs.calls.append(("write", len(chunk)))
                 if len(chunk) > MIB:
                     raise Err(BlobError_Invalid("more than 1 MiB in one call"))
+                if blobs.writes_left is not None:
+                    if blobs.writes_left == 0:
+                        raise Err(BlobError_QuotaExceeded())
+                    blobs.writes_left -= 1
                 self.parts.append(bytes(chunk))
 
             def finish(self):
                 return blobs.add(b"".join(self.parts))
+
+            def __exit__(self, *exc):
+                blobs.calls.append(("drop",))
 
         return Writer()
 
@@ -558,6 +567,37 @@ class BlobTests(unittest.TestCase):
         self.assertEqual(ref.size, 2 * MIB + 7)
         # Whole frames go at once; the rest waits for finish.
         self.assertEqual([c for c in blobs.calls if c[0] == "write"], [("write", MIB), ("write", MIB), ("write", 7)])
+        self.assertEqual(blobs.calls[-1], ("drop",))
+
+    def test_a_failed_write_ends_the_writer(self):
+        blobs = FakeBlobs()
+        w = Ctx(blob_host(blobs)).blobs.writer()
+        w.write(b"a" * 100)
+        # The host takes the first 1 MiB call and refuses the second.
+        blobs.writes_left = 1
+        with self.assertRaises(KronikError) as e:
+            w.write(b"b" * (2 * MIB))
+        self.assertEqual(e.exception.topic, "BLOB_QUOTA_EXCEEDED")
+        # The writer is dropped: a retry and finish send nothing again and
+        # seal no blob.
+        blobs.writes_left = None
+        for again in (lambda: w.write(b"b" * (2 * MIB)), w.finish):
+            with self.assertRaises(KronikError) as e:
+                again()
+            self.assertEqual(e.exception.kind, "blob.finished")
+        self.assertEqual(blobs.calls, [("write", MIB), ("write", MIB), ("drop",)])
+        self.assertEqual(blobs.store, {})
+
+    def test_a_large_put_that_fails_drops_its_writer(self):
+        blobs = FakeBlobs()
+        b = Ctx(blob_host(blobs)).blobs
+        blobs.writes_left = 1
+        # More puts than a turn's 64 open writers.
+        for _ in range(65):
+            with self.assertRaises(KronikError) as e:
+                b.put(bytes(2 * MIB))
+            self.assertEqual(e.exception.topic, "BLOB_QUOTA_EXCEEDED")
+        self.assertEqual(blobs.calls.count(("drop",)), 65)
 
     def test_blob_errors_name_their_codes(self):
         b = Ctx(blob_host(FakeBlobs())).blobs
@@ -610,7 +650,7 @@ class HoldTests(unittest.TestCase):
         big = b.put(bytes(MIB + 1))
         self.assertEqual(big.size, MIB + 1)
         self.assertIn(big.hash, blobs.held)
-        self.assertEqual([c[0] for c in blobs.calls], ["put", "write", "write", "retain"])
+        self.assertEqual([c[0] for c in blobs.calls], ["put", "write", "write", "drop", "retain"])
 
     def test_put_for_restores_the_default_subject(self):
         blobs = FakeBlobs()
