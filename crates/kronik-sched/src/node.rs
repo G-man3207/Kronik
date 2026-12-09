@@ -3660,8 +3660,8 @@ impl Node {
     }
 
     /// How many jobs wait in `actor`'s queue (tests).
-    #[cfg(test)]
-    pub(crate) fn queued_jobs(&self, actor: &ActorRef) -> usize {
+    #[doc(hidden)]
+    pub fn queued_jobs(&self, actor: &ActorRef) -> usize {
         lock(&self.actors)
             .get(actor)
             .map_or(0, |slot| slot.queue.len())

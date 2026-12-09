@@ -19,7 +19,7 @@ use kronik_sched::secrets::{SecretAnswer, SecretQuery};
 use kronik_sched::snapshots::StorageConfig;
 use kronik_sched::{
     ClusterLink, GatewayAnswer, GatewayCall, Node, NodeConfig, PrivacyAnswer, PrivacyQuery,
-    RemoteDone, RemoteJob,
+    RemoteDone, RemoteJob, TestHold,
 };
 use prost::Message as _;
 
@@ -221,6 +221,15 @@ impl Two {
 
     /// Logs with segments of this size.
     pub async fn start_with(dir: &Path, segment_max_bytes: Option<u64>) -> Two {
+        Two::start_holding(dir, segment_max_bytes, None).await
+    }
+
+    /// With `hold` on shard 1's node.
+    pub async fn start_holding(
+        dir: &Path,
+        segment_max_bytes: Option<u64>,
+        hold: Option<TestHold>,
+    ) -> Two {
         let link = Arc::new(Link::default());
         let keystore = Arc::new(KeystoreSlot::default());
         let config = NodeConfig {
@@ -248,6 +257,7 @@ impl Two {
             NodeConfig {
                 shard: 1,
                 storage: Some(StorageConfig::new(dir.join("shards/1"))),
+                test_hold: hold,
                 ..config.clone()
             },
             Some(Arc::new(Sealer::shared(keystore))),
@@ -276,9 +286,31 @@ impl Two {
         node
     }
 
+    /// A new node for shard 1, with a log of its own in `dir` and shard 0's
+    /// configuration: the shard's next leader.
+    pub async fn another_one(&self, dir: &Path) -> Arc<Node> {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let keystore = self.config.cluster.as_ref().unwrap().keystore.clone();
+        let config = NodeConfig {
+            shard: 1,
+            storage: Some(StorageConfig::new(dir.to_path_buf())),
+            ..self.config.clone()
+        };
+        let sealer = Some(Arc::new(Sealer::shared(keystore)));
+        let node = kronik_sched::start_shard(env, dir, config, sealer)
+            .await
+            .unwrap();
+        self.copy_to(&node).await;
+        node
+    }
+
     /// Copies shard 0's configuration to shard 1 and raises the barrier, as
     /// the members do.
     pub async fn copy(&self) {
+        self.copy_to(&self.one).await;
+    }
+
+    async fn copy_to(&self, one: &Node) {
         let mut records = Vec::new();
         let last = self.zero.applied_lsn();
         let read = self.zero.reader().read(1, last, |c| {
@@ -288,10 +320,10 @@ impl Two {
         read.await.unwrap();
         for record in records {
             if kronik_sched::copied_epoch(&record).is_some() {
-                self.one.copy_config(record).await.unwrap();
+                one.copy_config(record).await.unwrap();
             }
         }
-        assert_eq!(self.one.epoch(), self.zero.epoch());
+        assert_eq!(one.epoch(), self.zero.epoch());
         self.link.barrier.store(self.zero.epoch(), Ordering::SeqCst);
     }
 
