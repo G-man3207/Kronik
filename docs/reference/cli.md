@@ -434,7 +434,10 @@ names them. `--without-keystore` installs no backup at all, which drops
 forced restore removes the keystore (`keys/keystore.db`, with its WAL)
 that the directory had. After either, `kronik integrity` lists the
 subjects and exits 1. The JSON's `keystore` says `installed`,
-`none_in_bucket` or `skipped`.
+`none_in_bucket` or `skipped`. `none_in_bucket` means that `keystore/`
+listed and held no backup: a listing that fails (a permission, I/O or
+store error) fails the restore with that error, in every mode, and nothing
+is written.
 
 `--from` is `s3://bucket/prefix` or `file:///path`. Credentials and region
 come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,

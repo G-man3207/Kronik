@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A restore that cannot list `keystore/` fails with the store's error
+  (#1375).** Any error listing the bucket's keystore backups, such as a
+  denied list or an I/O error, was taken for a bucket without a backup. A
+  KMS-keyed restore then said the bucket had no keystore backup and
+  suggested `--allow-missing-keys` or `--without-keystore`, which install a
+  node that cannot open its sealed values while the backups are still in
+  the bucket, and a `--without-keystore` restore reported `none_in_bucket`.
+  The restore now fails with the listing's error and writes nothing. A
+  missing or empty `keystore/` is still `none_in_bucket`.
 - **`kronik restore --without-keystore` removes the keystore the directory
   had (#1374).** The flag installs no keystore backup, so every sealed value
   stays unreadable, but a forced restore over a directory that had

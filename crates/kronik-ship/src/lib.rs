@@ -2670,19 +2670,15 @@ struct KeystoreBackup {
 /// the master key before restore writes anything: a backup that is there
 /// but can't be installed fails the restore, unless `without` (then the
 /// restored node starts without the subjects' keys, and sealed values stay
-/// unreadable). Otherwise the status: `none_in_bucket` or `skipped`.
+/// unreadable). Otherwise the status: `none_in_bucket` or `skipped`. A
+/// missing `keystore/` lists empty; a listing that fails is the restore's
+/// error, not a bucket without a backup.
 async fn check_keystore_backup(
     bucket: &Bucket<'_>,
     master: Option<&kronik_privacy::MasterKey>,
     without: bool,
 ) -> Result<Result<KeystoreBackup, &'static str>, ShipError> {
-    let names = match bucket.list("keystore").await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::info!(code = e.code(), "restore: no keystore backups");
-            return Ok(Err("none_in_bucket"));
-        }
-    };
+    let names = bucket.list("keystore").await?;
     // The newest backup, not the newest before the snapshot: keys are only
     // ever added, a backup shipped after the snapshot holds the keys of its
     // values too, and erasures after it are applied again from the log.
