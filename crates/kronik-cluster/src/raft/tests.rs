@@ -820,7 +820,10 @@ fn heartbeat(from: NodeId, term: Term) -> Envelope {
         from,
         to: 2,
         term,
-        msg: Msg::Heartbeat { commit: 0 },
+        msg: Msg::Heartbeat {
+            commit: 0,
+            commit_term: 0,
+        },
     }
 }
 
@@ -1291,7 +1294,10 @@ fn a_follower_hears_its_leader_for_one_election_timeout() {
         from: 1,
         to: 2,
         term: 1,
-        msg: Msg::Heartbeat { commit: 0 },
+        msg: Msg::Heartbeat {
+            commit: 0,
+            commit_term: 0,
+        },
     };
     r.step(heartbeat.clone()).expect("a heartbeat");
     assert_eq!(r.live_leader(), Some(1));
@@ -1552,4 +1558,85 @@ fn a_member_restored_from_a_shorter_log_catches_up() {
         max_appends <= 32,
         "{max_appends} appends in flight to the restored member"
     );
+}
+
+/// A heartbeat commits a follower's log only through an entry of the term
+/// the leader's has there. The leader's match point can predate a replaced
+/// disk or an older copy: committing the follower's own suffix under it made
+/// the append that replaces that suffix a `CommittedConflict`, which stops
+/// the group (#1412).
+#[test]
+fn a_heartbeat_does_not_commit_a_suffix_of_another_term() {
+    let saved = Persistent {
+        term: 3,
+        runs: vec![(1, 1), (9, 2)],
+        configs: vec![(0, Membership::voters([1, 2, 3]))],
+        ..Persistent::default()
+    };
+    let mut raft = Raft::new(cfg(2, 41), saved, 10, 8);
+    let beat = |commit, commit_term| Envelope {
+        from: 1,
+        to: 2,
+        term: 3,
+        msg: Msg::Heartbeat {
+            commit,
+            commit_term,
+        },
+    };
+    raft.step(beat(10, 3)).expect("a heartbeat");
+    assert_eq!(
+        raft.commit(),
+        8,
+        "entries 9 and 10 are term 2 here, 3 there"
+    );
+    raft.step(beat(9, 3)).expect("a heartbeat");
+    assert_eq!(raft.commit(), 8);
+    assert_eq!(
+        raft.step(append(1, 3, (8, 1), &[3, 3], Vec::new())),
+        write(Some(9), (9, 10)),
+        "the leader's entries replace the uncommitted suffix"
+    );
+    raft.local_persisted(10);
+    assert_eq!(raft.commit(), 8);
+    raft.step(beat(12, 3)).expect("a heartbeat");
+    assert_eq!(raft.commit(), 8, "a commit index past this log");
+    raft.step(beat(10, 3)).expect("a heartbeat");
+    assert_eq!(raft.commit(), 10, "the leader's entries, once matched");
+}
+
+/// A member restored from a copy whose entries have an older term than the
+/// leader's at the same indexes, under the leader that matched its old log:
+/// its heartbeats do not commit that copy, and the leader's appends replace
+/// it (#1412).
+#[test]
+fn a_member_restored_with_entries_of_another_term_catches_up() {
+    let (mut sim, leader, lost) = caught_up_member(9);
+    let term = sim.nodes[&leader].raft.as_ref().unwrap().term();
+    let full = last_of(&sim, leader);
+    sim.crash(lost);
+    {
+        let rep = sim.nodes.get_mut(&lost).unwrap();
+        for e in rep.log.iter_mut() {
+            *e = (term - 1, 0);
+        }
+        rep.saved.runs = vec![(1, term - 1)];
+        rep.commit_seen = 0;
+    }
+    drop_links(&mut sim, lost);
+    sim.restart(lost);
+    assert_eq!(last_of(&sim, lost), full);
+    sim.proposing = false;
+    for _ in 0..400 {
+        sim.step();
+        if sim.nodes[&lost].log == sim.nodes[&leader].log
+            && sim.nodes[&lost].raft.as_ref().unwrap().commit() == full
+        {
+            break;
+        }
+    }
+    assert_eq!(sim.leader(), Some(leader));
+    assert_eq!(sim.nodes[&leader].raft.as_ref().unwrap().term(), term);
+    assert_eq!(last_of(&sim, leader), full, "the leader wrote a new entry");
+    assert_eq!(sim.nodes[&lost].log, sim.nodes[&leader].log);
+    assert_eq!(sim.nodes[&lost].raft.as_ref().unwrap().commit(), full);
 }

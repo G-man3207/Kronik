@@ -163,8 +163,13 @@ pub enum Msg {
         probe: u64,
         matched: Index,
     },
+    /// `commit` is at most the follower's match point, and `commit_term`
+    /// the term of the leader's entry there: a follower commits through it
+    /// only when its own entry there has that term. `commit` 0 commits
+    /// nothing.
     Heartbeat {
         commit: Index,
+        commit_term: Term,
     },
     HeartbeatReply,
     TimeoutNow,
@@ -838,8 +843,18 @@ impl Raft {
             })
             .collect();
         for (id, matched) in msgs {
-            let commit = self.commit.min(matched);
-            self.send(id, term, Msg::Heartbeat { commit });
+            // A match point the log no longer holds the term of (compacted
+            // away: the follower needs a snapshot) commits nothing.
+            let at = self.commit.min(matched);
+            let (commit, commit_term) = self.term_at(at).map_or((0, 0), |t| (at, t));
+            self.send(
+                id,
+                term,
+                Msg::Heartbeat {
+                    commit,
+                    commit_term,
+                },
+            );
         }
     }
 
@@ -1014,15 +1029,22 @@ impl Raft {
                     from, prev_index, prev_term, &terms, configs, commit, probe, matched,
                 );
             }
-            Msg::Heartbeat { commit } => {
+            Msg::Heartbeat {
+                commit,
+                commit_term,
+            } => {
                 if self.role != Role::Follower || self.leader != Some(from) {
                     self.become_follower(term, Some(from));
                 }
                 self.elapsed = 0;
-                // The leader sends at most what it knows this log matches.
-                let to = commit.min(self.last);
-                if to > self.commit {
-                    self.commit = to;
+                // The leader sends at most its match point for this log,
+                // which can predate a replaced disk or an older copy. An
+                // entry of the leader's term there makes the whole prefix
+                // the leader's (log matching), as an append's previous
+                // entry does; another term, or no entry, commits nothing,
+                // and the appends replace that suffix (#1412).
+                if commit > self.commit && self.term_at(commit) == Some(commit_term) {
+                    self.commit = commit;
                 }
                 let t = self.p.term;
                 self.send(from, t, Msg::HeartbeatReply);

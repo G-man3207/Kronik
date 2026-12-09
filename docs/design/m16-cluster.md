@@ -127,7 +127,10 @@ A follower writes the leader's envelopes byte for byte at the same LSNs
 leader's log disagrees. It never cuts a committed entry, and it does not
 cut a prefix that does not parse up to the truncation point (a torn entry,
 an LSN break, or a kind 255 entry that is not the closing footer): that is
-`STORAGE_CORRUPT`, and the files stay as they are.
+`STORAGE_CORRUPT`, and the files stay as they are. A follower learns the
+commit index from the leader's appends, and from its heartbeats only through
+an entry that has the leader's term there: a match point the leader still
+holds can predate a replaced disk or an older copy (#1412).
 
 ## 4. What a leader runs
 
