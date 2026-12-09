@@ -577,6 +577,7 @@ fn a_panicked_follower_restarts() {
         "test-supervise",
         supervise(
             f.node.clone(),
+            None,
             stream.clone(),
             OPTS,
             make,

@@ -866,9 +866,22 @@ and retries it with bounded backoff, and only an acknowledged delivery
 advances the durable cursor. A lost acknowledgement can therefore produce a
 duplicate with the same `Kronik-Event-Id` and `Idempotency-Key`.
 
-`kronik events webhooks status` shows each target's cursor, last error and
-gaps. `kronik events webhooks replay` rewinds one with a reason and the
-ordinary audit and authorization.
+On a cluster of more than one shard (M16), each target has a stream of each
+source the feed lists, with a cursor of its own: `<name>:actor-native` for
+shard 0, and `<name>:actor-<s>` for each shard `s` above 0. A stream that
+stalls on one shard holds only that shard's events. The leader of shard 0
+reads each shard's records from that shard's leader, and makes and signs
+the events with its own keys and secrets, as it makes the pages of
+`GET /v1/events` ([ADR 0176](../adr/0176-lists-ask-every-shard.md)). A new
+target's stream of shard 0 starts at the oldest record the log keeps; its
+stream of another shard starts at that shard's first record, so records the
+shard's retention already deleted count as a gap, with an `audit.gap` line.
+
+`kronik events webhooks status` shows each stream's cursor (with its shard),
+last error and gaps. `kronik export status`, which measures lag against
+shard 0's log, lists a target's stream of shard 0 only. `kronik events webhooks replay` rewinds one stream with
+a reason and the ordinary audit and authorization; its cursor holds a
+position of that stream's own source (`actor-native` or `actor-<s>`).
 
 ```toml
 [[events.webhook]]

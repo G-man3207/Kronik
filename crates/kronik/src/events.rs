@@ -19,17 +19,19 @@ use kronik_otel::{
 use kronik_proto::log::v1 as pb;
 use kronik_sched::Node;
 
-/// This serve path owns one native actor log, not a synthetic global shard.
-/// Member actors use their actual registered M28 source and member runner.
+/// Each webhook gets a stream of each source the event feed has: the node's
+/// own log, and (M16) each shard above 0 of a cluster's, with a cursor of
+/// its own, made here with this node's keys and secrets as the feed's pages
+/// of that shard are (ADR 0176).
 pub async fn start(
     node: Arc<Node>,
     installation: &str,
     config: &crate::config::Events,
     cursors: Arc<Cursors>,
     execution: AuthLease,
-) -> Result<BTreeMap<String, Arc<Stream>>, ApiError> {
+    shards: Option<Arc<dyn kronik_api::ApiShards>>,
+) -> Result<BTreeMap<String, (Option<u32>, Arc<Stream>)>, ApiError> {
     execution.check()?;
-    let shard = None;
     if config.webhook.len() > 64 {
         return Err(ApiError::new(
             ErrorCode::BadRequest,
@@ -41,13 +43,16 @@ pub async fn start(
         branch: node.branch().into(),
     };
     identity.validate().map_err(config_error)?;
-    kronik_fleet::events::ResumeCursor::new(identity.clone())
-        .rewind(kronik_fleet::events::Position {
-            source: SourcePos::Actor { shard, lsn: 1 },
-            subindex: 0,
-        })
-        .map_err(config_error)?;
-    let domain = kronik_fleet::events::domain(SourcePos::Actor { shard, lsn: 1 });
+    let count = shards.as_ref().map_or(1, |shards| shards.count());
+    let sources: Vec<Option<u32>> = std::iter::once(None).chain((1..count).map(Some)).collect();
+    for &shard in &sources {
+        kronik_fleet::events::ResumeCursor::new(identity.clone())
+            .rewind(kronik_fleet::events::Position {
+                source: SourcePos::Actor { shard, lsn: 1 },
+                subindex: 0,
+            })
+            .map_err(config_error)?;
+    }
     let mut streams = BTreeMap::new();
     let mapper = Arc::new(Mapper {
         keys: Keys::Omit,
@@ -61,88 +66,101 @@ pub async fn start(
                 config_error("event webhook endpoint is invalid")
                     .with_hint("Use HTTPS or loopback HTTP without credentials or fragments.")
             })?;
-            let public_name = format!("{}:{domain}", webhook.name);
-            if streams.contains_key(&public_name) {
-                return Err(ApiError::new(
-                    ErrorCode::BadRequest,
-                    "event webhook names must be unique",
-                ));
-            }
             let committed = node
                 .secret_identity(node.branch(), &webhook.secret, webhook.version)
                 .await?;
             let secret = pin_version(node.branch(), committed)?;
-            let label = format!("events-{}:{domain}", webhook.name);
-            if label.len() > 128 {
-                return Err(config_error("event webhook stream identity is too long"));
+            for &shard in &sources {
+                let domain = kronik_fleet::events::domain(SourcePos::Actor { shard, lsn: 1 });
+                let public_name = format!("{}:{domain}", webhook.name);
+                if streams.contains_key(&public_name) {
+                    return Err(ApiError::new(
+                        ErrorCode::BadRequest,
+                        "event webhook names must be unique",
+                    ));
+                }
+                let label = format!("events-{}:{domain}", webhook.name);
+                if label.len() > 128 {
+                    return Err(config_error("event webhook stream identity is too long"));
+                }
+                let name: Arc<str> = label.into();
+                // Another shard's log is followed from its start: its
+                // retention shows in the first batch, as a gap.
+                let first = match (shard, node.storage_config()) {
+                    (None, Some(storage)) => node.log_first(storage)?,
+                    _ => 1,
+                };
+                let cursor = cursors
+                    .get(name.as_ref())
+                    .map_or(first.saturating_sub(1), |entry| entry.lsn);
+                let stream = Stream::new(
+                    name,
+                    true,
+                    kronik_otel::http::scheme_host(&webhook.url),
+                    cursor,
+                    cursors.clone(),
+                );
+                // The initial cursor is checked against this node's log, so
+                // another shard's starts at 0; one it already has stays.
+                let initial = if shard.is_none() { cursor } else { 0 };
+                stream
+                    .initialize_native_cursor(
+                        &node,
+                        Entry {
+                            lsn: initial,
+                            ..Entry::default()
+                        },
+                        execution.clone(),
+                    )
+                    .await?;
+                let (factory_node, factory_mapper, factory_identity) =
+                    (node.clone(), mapper.clone(), identity.clone());
+                let (factory_stream, factory_cursors, factory_signer) =
+                    (stream.clone(), cursors.clone(), signer.clone());
+                let factory_execution = execution.clone();
+                let settings = Settings {
+                    url: webhook.url.clone(),
+                    secret: secret.clone(),
+                };
+                let make = move |_entry| {
+                    Webhook::open(
+                        factory_node.clone(),
+                        factory_mapper.clone(),
+                        factory_identity.clone(),
+                        shard,
+                        factory_stream.clone(),
+                        factory_cursors.clone(),
+                        settings.clone(),
+                        factory_signer.clone(),
+                        factory_execution.clone(),
+                    )
+                };
+                let log = shard.zip(shards.clone()).map(|(shard, shards)| {
+                    Arc::new(kronik_api::events::ShardSource { shards, shard })
+                        as Arc<dyn follow::ShardLog>
+                });
+                stream.own_task(node.env().spawn(
+                    "events-webhook",
+                    follow::supervise(
+                        node.clone(),
+                        log,
+                        stream.clone(),
+                        Options {
+                            batch: 1,
+                            interval: Duration::from_millis(100),
+                        },
+                        make,
+                        execution.clone(),
+                    ),
+                ));
+                streams.insert(public_name, (shard, stream));
             }
-            let name: Arc<str> = label.into();
-            let first = match node.storage_config() {
-                Some(storage) => node.log_first(storage)?,
-                None => 1,
-            };
-            let cursor = cursors
-                .get(name.as_ref())
-                .map_or(first.saturating_sub(1), |entry| entry.lsn);
-            let stream = Stream::new(
-                name,
-                true,
-                kronik_otel::http::scheme_host(&webhook.url),
-                cursor,
-                cursors.clone(),
-            );
-            stream
-                .initialize_native_cursor(
-                    &node,
-                    Entry {
-                        lsn: cursor,
-                        ..Entry::default()
-                    },
-                    execution.clone(),
-                )
-                .await?;
-            let (factory_node, factory_mapper, factory_identity) =
-                (node.clone(), mapper.clone(), identity.clone());
-            let (factory_stream, factory_cursors, factory_signer) =
-                (stream.clone(), cursors.clone(), signer.clone());
-            let factory_execution = execution.clone();
-            let settings = Settings {
-                url: webhook.url.clone(),
-                secret,
-            };
-            let make = move |_entry| {
-                Webhook::open(
-                    factory_node.clone(),
-                    factory_mapper.clone(),
-                    factory_identity.clone(),
-                    shard,
-                    factory_stream.clone(),
-                    factory_cursors.clone(),
-                    settings.clone(),
-                    factory_signer.clone(),
-                    factory_execution.clone(),
-                )
-            };
-            stream.own_task(node.env().spawn(
-                "events-webhook",
-                follow::supervise(
-                    node.clone(),
-                    stream.clone(),
-                    Options {
-                        batch: 1,
-                        interval: Duration::from_millis(100),
-                    },
-                    make,
-                    execution.clone(),
-                ),
-            ));
-            streams.insert(public_name, stream);
         }
         Ok(())
     }
     .await;
     if let Err(mut error) = initialized {
-        for stream in streams.into_values() {
+        for (_, stream) in streams.into_values() {
             if let Err(cleanup) = stream.stop_and_join().await {
                 error.message.push_str("; cleanup ");
                 error.message.push_str(cleanup.code.as_str());
@@ -163,7 +181,15 @@ pub(crate) async fn start_native(
     execution: AuthLease,
     shards: Option<Arc<dyn kronik_api::ApiShards>>,
 ) -> Result<(Arc<kronik_api::events::Events>, Vec<Arc<Stream>>), ApiError> {
-    let streams = start(node.clone(), installation, config, cursors, execution).await?;
+    let streams = start(
+        node.clone(),
+        installation,
+        config,
+        cursors,
+        execution,
+        shards.clone(),
+    )
+    .await?;
     let identity = Identity {
         installation: installation.to_owned(),
         branch: node.branch().to_owned(),
@@ -174,10 +200,14 @@ pub(crate) async fn start_native(
             if let Some(shards) = shards {
                 events = events.with_shards(shards);
             }
-            Ok((Arc::new(events), streams.into_values().collect()))
+            // `kronik export status` and `kronik doctor` measure an export's
+            // lag against this node's log: another shard's stream shows in
+            // the webhooks' status only, with its shard.
+            let native = streams.into_values().filter(|(shard, _)| shard.is_none());
+            Ok((Arc::new(events), native.map(|(_, stream)| stream).collect()))
         }
         Err(mut error) => {
-            for stream in streams.into_values() {
+            for (_, stream) in streams.into_values() {
                 if let Err(cleanup) = stream.stop_and_join().await {
                     error.message.push_str("; cleanup ");
                     error.message.push_str(cleanup.code.as_str());
