@@ -27,6 +27,19 @@ if ! command -v cargo >/dev/null 2>&1 && [ -f "${CARGO_HOME:-$HOME/.cargo}/env" 
     . "${CARGO_HOME:-$HOME/.cargo}/env"
 fi
 
+# Fails when the generated files under the given paths differ from the
+# commit: a tracked file changed or was deleted (git diff), or the generator
+# wrote a file git does not track (#1403). Leaves the index alone.
+check_generated() {
+    local untracked
+    git diff --exit-code -- "$@" || return
+    untracked="$(git ls-files --others --exclude-standard -- "$@")"
+    if [ -n "$untracked" ]; then
+        printf 'generated but not committed:\n%s\n' "$untracked" >&2
+        return 1
+    fi
+}
+
 step_fmt() {
     cargo fmt --all --check
 }
@@ -304,7 +317,7 @@ step_examples() {
 step_ts() {
     local kronik compatibility_root
     npm ci --prefix sdk/ts --no-audit --no-fund
-    (cd sdk/ts && npm run --silent check && node --test test/*.test.ts && npm run --silent types && git diff --exit-code -- types)
+    (cd sdk/ts && npm run --silent check && node --test test/*.test.ts && npm run --silent types && check_generated types)
     cargo build --locked --release -p kronik
     # Where cargo put it, also with CARGO_TARGET_DIR set.
     kronik="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/kronik"
@@ -358,7 +371,7 @@ step_sdks() {
     scripts/install-sdk-tools.sh "$tools"
     export KRONIK_SDK_TOOLS="$tools"
     cmp wit/kronik-actor.wit sdk/go/wit/deps/kronik-actor/kronik-actor.wit
-    (cd sdk/go && PATH="$tools/bin:$PATH" ./generate.sh && git diff --exit-code -- internal/wit)
+    (cd sdk/go && PATH="$tools/bin:$PATH" ./generate.sh && check_generated internal/wit)
     python3 -m unittest discover -s sdk/python/tests
     # The SDK package's own tests (sdk_test.go, host_test.go) and testkit.
     (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go vet . ./testkit/... &&
