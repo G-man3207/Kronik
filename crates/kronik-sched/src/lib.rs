@@ -61,7 +61,7 @@ pub use gate::Drain;
 pub use node::cluster::{Cluster, ClusterLink, RemoteDone, RemoteJob, copied_epoch};
 pub use node::{
     BodyPolicy, CodeSwitch, DeployResult, ExportResume, Ingress, IngressExtras, METHODS, Node,
-    NodeParts, Probe, RouteEntry, SegmentRewritten, ShardReadPoint, ShardReader, ShardRecordPage,
+    NodeParts, Probe, ReplaceSegment, RouteEntry, ShardReadPoint, ShardReader, ShardRecordPage,
     StartError, SystemAudit, Waiter, body_subject,
 };
 pub use privacy::shard::{PrivacyAnswer, PrivacyQuery};

@@ -316,7 +316,10 @@ starts a background compaction that requires the mode to be `on`:
   recomputed. A replay with the keys gives exactly the results of the
   unrewritten log.
 - It works on closed segments only. Each rewritten segment is written next
-  to the old one, fsynced and renamed over it. Because record sizes change
+  to the old one, fsynced and renamed over it. In a cluster the shard's
+  group does the rename, once none of the old envelopes is on its way to a
+  follower ([ADR 0168](../adr/0168-raft-of-our-own-on-kroniks-log.md)).
+  Because record sizes change
   (tombstones are shorter), the segment's `turn_index` and `open_turns`
   offsets are then fixed in one `state.db` transaction. Snapshot manifests
   name segments by start LSN only, so they stay valid.

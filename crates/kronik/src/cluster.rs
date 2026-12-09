@@ -28,6 +28,7 @@ use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT}
 use kronik_cluster::wire::WireMessage;
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
 use kronik_core::error::{ApiError, ErrorCode};
+use kronik_core::ids::Lsn;
 use kronik_effects::foreign::{ForeignHost, ForeignSlot};
 use kronik_gateway::Gateway;
 use kronik_privacy::keystore::Keystore;
@@ -2699,6 +2700,10 @@ impl Network for Net {
     fn set_address(&self, id: NodeId, addr: String) {
         self.links.set_address(id, addr);
     }
+
+    fn recall(&self, group: u32, first: Lsn, last: Lsn) -> BoxFuture<'static, ()> {
+        self.links.recall(group, first, last)
+    }
 }
 
 /// The keystore revisions followers must reach: per leader, the newest an
@@ -3892,14 +3897,21 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
     })
 }
 
-/// Drops shard `shard`'s cached envelopes after its node reseals a closed
-/// segment. The group is looked up each time: a restart opens a new one.
-fn on_rewritten_segment(member: Arc<Member>, shard: u32) -> kronik_sched::SegmentRewritten {
-    Arc::new(move |start, through| {
+/// Puts a closed segment that shard `shard`'s node resealed in place through
+/// that shard's group, which first stops the old image on its way to the
+/// followers (#1414). The group is looked up each time: a restart opens a
+/// new one.
+fn on_rewritten_segment(member: Arc<Member>, shard: u32) -> kronik_sched::ReplaceSegment {
+    Arc::new(move |start, through, prepared| {
         let member = member.clone();
         Box::pin(async move {
-            if let Some(group) = member.group(shard) {
-                group.segment_rewritten(start, through).await;
+            match member.group(shard) {
+                Some(group) => {
+                    group
+                        .replace_segment(start, through, || prepared.install())
+                        .await
+                }
+                None => prepared.install(),
             }
         })
     })
@@ -5763,6 +5775,9 @@ mod tests {
     impl Network for Deaf {
         fn send(&self, _to: NodeId, _msg: WireMessage) {}
         fn set_address(&self, _id: NodeId, _addr: String) {}
+        fn recall(&self, _group: u32, _first: Lsn, _last: Lsn) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
     }
 
     /// The first member of a new cluster of one shard, as `cluster init`

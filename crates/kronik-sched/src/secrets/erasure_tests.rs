@@ -598,6 +598,57 @@ fn a_reseal_leaves_tombstones_that_a_full_scan_reads_as_erased() {
     });
 }
 
+/// A reseal puts each segment it rewrote in place through the hook of the
+/// group that sends the log, which sees the old image until it installs the
+/// new one (#1414).
+#[test]
+fn a_reseal_installs_each_rewritten_segment_through_the_hook() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let node = crate::start_local(
+            env(),
+            data.path(),
+            crate::NodeConfig {
+                segment_max_bytes: Some(2_048),
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        settle(&node).await;
+        privacy(&node, pb::PrivacyState::On).await;
+        quiesce(&node).await;
+        finished(&node, 1, fetch(Some("user:1"), None)).await;
+        append_noise(&node, 80).await;
+        erase(&node, "user:1").await;
+        let log = node.reader().dir().to_path_buf();
+        let installed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = installed.clone();
+        node.on_segment_rewritten(Arc::new(move |start, through, prepared| {
+            let (log, seen) = (log.clone(), seen.clone());
+            Box::pin(async move {
+                let path = log.join(kronik_log::segment_name(start));
+                let old = std::fs::read(&path).unwrap();
+                let rewritten = prepared.install();
+                let replaced = std::fs::read(&path).unwrap() != old;
+                seen.lock().unwrap().push((start, through, replaced));
+                rewritten
+            })
+        }));
+        let done = node.reseal(audit(), false, authority(&node)).await.unwrap();
+        let installed = installed.lock().unwrap().clone();
+        assert!(done.segments > 0, "{done:?}");
+        assert_eq!(installed.len() as u64, done.segments, "{installed:?}");
+        assert!(
+            installed
+                .iter()
+                .all(|(start, through, replaced)| start <= through && *replaced),
+            "{installed:?}"
+        );
+        assert_eq!(node.segments_rewritten(), done.segments);
+    });
+}
+
 /// Scans a log of one effect on a node with the privacy mode on.
 async fn scan_of(effect: pb::EffectRecord) -> Result<scan::LogScan, ApiError> {
     let data = tempfile::tempdir().unwrap();

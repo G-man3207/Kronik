@@ -691,6 +691,10 @@ impl crate::group::Outbox for Peer {
     fn send(&self, group: GroupId, env: Envelope, entries: Bytes) {
         self.links.send(env.to, wire::encode(group, &env, entries));
     }
+
+    fn recall(&self, group: GroupId, first: u64, last: u64) -> BoxFuture<'static, ()> {
+        self.links.recall(group, first, last)
+    }
 }
 
 impl Handler for Peer {

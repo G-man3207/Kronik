@@ -36,7 +36,7 @@ use bytes::Bytes;
 use kronik_cluster::group::{BeforeWrite, Group, GroupConfig, Outbox};
 use kronik_cluster::raft::{self, Envelope, Membership, NodeId as Member, Persistent, Role};
 use kronik_cluster::wire::{self, GroupId};
-use kronik_core::env::{Clock, Env};
+use kronik_core::env::{BoxFuture, Clock, Env};
 use kronik_core::ids::Lsn;
 use kronik_log::{LogConfig, LogReader, Mutation};
 use kronik_proto::Record;
@@ -132,6 +132,11 @@ impl Outbox for Port {
                 }),
             );
         }
+    }
+
+    // The simulated groups never replace a segment.
+    fn recall(&self, _group: GroupId, _first: Lsn, _last: Lsn) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
     }
 }
 

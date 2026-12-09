@@ -32,6 +32,11 @@ use crate::wire::{self, GroupId};
 /// Where a group's messages go: the member's transport.
 pub trait Outbox: Send + Sync + 'static {
     fn send(&self, group: GroupId, env: Envelope, entries: Bytes);
+    /// Drops the appends of `group` with an entry in `first ..= last` that
+    /// `send` was given and that have not started on their way, and resolves
+    /// once none that has is still on its way: those entries' image is about
+    /// to be replaced ([`Group::replace_segment`]).
+    fn recall(&self, group: GroupId, first: Lsn, last: Lsn) -> BoxFuture<'static, ()>;
 }
 
 /// Appends a record through the node whose writer owns a leader's log.
@@ -155,8 +160,17 @@ enum Input {
     },
     /// The running fetch ended: `None` when the driver gave it up.
     Fetched(Option<Result<(), String>>),
-    /// A closed segment was rewritten in place: drop it from the reader
-    /// and the entry cache, then answer.
+    /// A closed segment's image is about to be replaced: send none of its
+    /// entries until [`Input::SegmentRewritten`], and answer with the
+    /// outbox's recall of those sent before ([`Group::replace_segment`]).
+    FenceSegment {
+        start: Lsn,
+        through: Lsn,
+        done: oneshot::Sender<BoxFuture<'static, ()>>,
+    },
+    /// A closed segment's image was replaced in place, or its replacement
+    /// given up: drop it from the reader and the entry cache, lift its
+    /// fence, then answer.
     SegmentRewritten {
         start: Lsn,
         through: Lsn,
@@ -171,6 +185,26 @@ struct Held {
     first: Lsn,
     entries: Bytes,
     _fetch: oneshot::Sender<()>,
+}
+
+/// Ends a [`Group::replace_segment`]'s fence when dropped.
+struct Lift {
+    tx: mpsc::UnboundedSender<Input>,
+    start: Lsn,
+    through: Lsn,
+    done: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for Lift {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            let _ = self.tx.send(Input::SegmentRewritten {
+                start: self.start,
+                through: self.through,
+                done,
+            });
+        }
+    }
 }
 
 struct Shared {
@@ -256,6 +290,7 @@ impl Group {
             pending: Vec::new(),
             was_leader: false,
             dropped: BTreeMap::new(),
+            fenced: Vec::new(),
         };
         env.spawn("raft-group", Box::pin(driver.run(rx)));
         Ok(Group {
@@ -283,23 +318,42 @@ impl Group {
         self.send(Input::Message(Box::new(env), entries));
     }
 
-    /// Drops a closed segment the log rewrote in place, and returns once
-    /// the driver has dropped it, so the next send reads the file.
-    /// `through` is the segment's last LSN.
-    pub async fn segment_rewritten(&self, start: Lsn, through: Lsn) {
-        let (done, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(Input::SegmentRewritten {
-                start,
-                through,
-                done,
-            })
-            .is_err()
-        {
-            return;
+    /// Replaces the image of the closed segment `start ..= through` with
+    /// the one `install` puts in its place, and returns once the group
+    /// sends the new image (#1414). A follower stores the envelopes it is
+    /// sent and does not ask again, so none of the old image may reach one
+    /// after `install`: the group stops sending these entries, its outbox
+    /// drops the appends of them it still holds and waits for those on
+    /// their way ([`Outbox::recall`]), and only then `install` runs. The
+    /// entries go again once it has, read from the new file. A stopped
+    /// group sends nothing, and `install` runs at once.
+    pub async fn replace_segment<T>(
+        &self,
+        start: Lsn,
+        through: Lsn,
+        install: impl FnOnce() -> T,
+    ) -> T {
+        let (done, recalled) = oneshot::channel();
+        let (lifted, rx) = oneshot::channel();
+        // Lifts the fence even when this future is dropped before it ends.
+        let lift = Lift {
+            tx: self.tx.clone(),
+            start,
+            through,
+            done: Some(lifted),
+        };
+        self.send(Input::FenceSegment {
+            start,
+            through,
+            done,
+        });
+        if let Ok(recall) = recalled.await {
+            recall.await;
         }
+        let out = install();
+        drop(lift);
         let _ = rx.await;
+        out
     }
 
     pub fn status(&self) -> GroupStatus {
@@ -527,6 +581,9 @@ struct Driver {
     /// The first entry of the append last reported as dropped, by follower:
     /// a follower that waits at one entry is reported once.
     dropped: BTreeMap<NodeId, Lsn>,
+    /// The closed segments whose image is being replaced, as first and last
+    /// entry: none of their entries is sent ([`Input::FenceSegment`]).
+    fenced: Vec<(Lsn, Lsn)>,
 }
 
 impl Driver {
@@ -718,6 +775,14 @@ impl Driver {
                 self.writer = Some((commits, append));
                 let _ = done.send(Ok(()));
             }
+            Input::FenceSegment {
+                start,
+                through,
+                done,
+            } => {
+                self.fenced.push((start, through));
+                let _ = done.send(self.outbox.recall(self.id, start, through));
+            }
             Input::SegmentRewritten {
                 start,
                 through,
@@ -725,6 +790,9 @@ impl Driver {
             } => {
                 self.reader.forget_segment(start);
                 self.cache.drop_range(start, through);
+                if let Some(i) = self.fenced.iter().position(|f| *f == (start, through)) {
+                    self.fenced.swap_remove(i);
+                }
                 let _ = done.send(());
             }
         }
@@ -1191,7 +1259,18 @@ impl Driver {
             && !terms.is_empty()
         {
             let from = *prev_index + 1;
-            let to = *prev_index + terms.len() as u64;
+            let mut to = *prev_index + terms.len() as u64;
+            // The entries of a segment whose image is being replaced go once
+            // the new one is in place: those before them go alone, and the
+            // follower's answer to the next heartbeat asks again (#1414).
+            for &(start, through) in &self.fenced {
+                if from <= through && to >= start {
+                    to = to.min(start.saturating_sub(1));
+                }
+            }
+            if to < from {
+                return;
+            }
             let parts = match self.entries(from, to).await {
                 Ok(p) => p,
                 Err(e) => {

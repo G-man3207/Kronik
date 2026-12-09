@@ -3,13 +3,22 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::Duration;
 
+use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_log::{Committed, Log, LogReader};
 
 use super::*;
+
+/// Where the replacement of a segment is, as the deliveries see it.
+const BEFORE: u8 = 0;
+/// The group recalled the segment's appends ([`Outbox::recall`]).
+const RECALLED: u8 = 1;
+/// The new image is in place.
+const INSTALLED: u8 = 2;
 
 #[derive(Default)]
 struct Net {
@@ -19,6 +28,72 @@ struct Net {
     refused: AtomicU64,
     /// No replica ticks while this is set.
     still: AtomicBool,
+    /// Messages to these replicas wait in `held`, as on a link that has not
+    /// sent them yet.
+    hold: StdMutex<BTreeSet<NodeId>>,
+    held: StdMutex<Vec<(GroupId, Envelope, Bytes)>>,
+    /// What a recall then waits for, as for a frame already on its way.
+    in_flight: StdMutex<Option<oneshot::Receiver<()>>>,
+    /// [`BEFORE`], [`RECALLED`] or [`INSTALLED`].
+    phase: AtomicU8,
+    /// The policies appends delivered: to whom, at which LSN, their text and
+    /// the phase then.
+    delivered: StdMutex<Vec<(NodeId, Lsn, String, u8)>>,
+}
+
+impl Net {
+    fn deliver(&self, env: Envelope, entries: Bytes) {
+        if let Msg::Append { prev_index, .. } = &env.msg {
+            let phase = self.phase.load(Ordering::SeqCst);
+            let mut delivered = self.delivered.lock().unwrap();
+            for (lsn, bytes) in split_envelopes(prev_index + 1, &entries).unwrap() {
+                let payload = bytes.get(kronik_log::ENVELOPE_LEN..).unwrap_or(&[]);
+                if let Ok(Record::Policy(p)) = Record::decode(bytes[16], payload) {
+                    delivered.push((env.to, lsn, p.rules_toml, phase));
+                }
+            }
+        }
+        if let Some(g) = self.groups.lock().unwrap().get(&env.to) {
+            g.deliver(env, entries);
+        }
+    }
+
+    /// Sends what waits for `id`, in order, and stops holding its messages.
+    fn release(&self, id: NodeId) {
+        let mut hold = self.hold.lock().unwrap();
+        hold.remove(&id);
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *self.held.lock().unwrap())
+            .into_iter()
+            .partition(|(_, env, _)| env.to == id);
+        *self.held.lock().unwrap() = rest;
+        for (_, env, entries) in mine {
+            self.deliver(env, entries);
+        }
+    }
+
+    /// No entry of `first ..= last` went out while that segment was being
+    /// replaced, and none with its old image once the new one was in place.
+    fn check_replacement(&self, first: Lsn, last: Lsn) {
+        for (to, lsn, text, phase) in self.delivered.lock().unwrap().iter() {
+            if !(first..=last).contains(lsn) {
+                continue;
+            }
+            assert_ne!(
+                *phase, RECALLED,
+                "entry {lsn} went to {to} while its segment was being replaced"
+            );
+            assert!(
+                *phase != INSTALLED || text.ends_with("-resealed"),
+                "entry {lsn} went to {to} with its old image once the new one was in place"
+            );
+        }
+    }
+}
+
+/// Whether `env` is an append with an entry in `first ..= last`.
+fn has_entries_in(env: &Envelope, first: Lsn, last: Lsn) -> bool {
+    matches!(&env.msg, Msg::Append { prev_index, terms, .. }
+        if !terms.is_empty() && *prev_index < last && *prev_index + terms.len() as u64 >= first)
 }
 
 struct Port {
@@ -42,9 +117,30 @@ impl Outbox for Port {
             return;
         }
         env.from = self.me;
-        if let Some(g) = self.net.groups.lock().unwrap().get(&env.to) {
-            g.deliver(env, entries);
+        let hold = self.net.hold.lock().unwrap();
+        if hold.contains(&env.to) {
+            self.net.held.lock().unwrap().push((group, env, entries));
+            return;
         }
+        self.net.deliver(env, entries);
+    }
+
+    fn recall(&self, group: GroupId, first: Lsn, last: Lsn) -> BoxFuture<'static, ()> {
+        let _ =
+            self.net
+                .phase
+                .compare_exchange(BEFORE, RECALLED, Ordering::SeqCst, Ordering::SeqCst);
+        self.net
+            .held
+            .lock()
+            .unwrap()
+            .retain(|(g, env, _)| *g != group || !has_entries_in(env, first, last));
+        let in_flight = self.net.in_flight.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(frame) = in_flight {
+                let _ = frame.await;
+            }
+        })
     }
 }
 
@@ -130,6 +226,16 @@ impl Cluster {
         before_write: impl Fn(NodeId) -> Option<BeforeWrite>,
     ) -> Cluster {
         let env = Env::real(tokio::runtime::Handle::current());
+        Cluster::start_in(env, n, cache_bytes, before_write).await
+    }
+
+    /// [`Cluster::start_cached`], the replicas doing their I/O through `env`.
+    async fn start_in(
+        env: Env,
+        n: u64,
+        cache_bytes: usize,
+        before_write: impl Fn(NodeId) -> Option<BeforeWrite>,
+    ) -> Cluster {
         let net = Arc::new(Net::default());
         let mut dirs = Vec::new();
         for id in 1..=n {
@@ -186,6 +292,34 @@ impl Cluster {
         panic!("no ready leader");
     }
 
+    /// Proposes policies on `leader` until its first segment has closed.
+    async fn close_first_segment(&self, leader: NodeId) -> Closed {
+        let g = self.group(leader);
+        let log = self.dirs[(leader - 1) as usize].path().join("log");
+        let mut last = 0;
+        let mut n = 0u32;
+        while kronik_log::segment_starts(&log).unwrap().len() < 2 {
+            n += 1;
+            last = g.propose(policy(n)).await.unwrap();
+            assert!(n < 80, "the segment never closed");
+        }
+        let starts = kronik_log::segment_starts(&log).unwrap();
+        Closed {
+            start: starts[0],
+            through: starts[1] - 1,
+            last,
+            path: log.join(kronik_log::segment_name(starts[0])),
+        }
+    }
+
+    /// The policies of `segment` in replica `id`'s log.
+    async fn policies_in(&self, id: NodeId, segment: &Closed) -> Vec<(Lsn, String)> {
+        policy_text(&self.records(id).await)
+            .into_iter()
+            .filter(|(lsn, _)| (segment.start..=segment.through).contains(lsn))
+            .collect()
+    }
+
     async fn records(&self, id: NodeId) -> Vec<(Lsn, Record)> {
         let mut out = Vec::new();
         LogReader::new(
@@ -201,6 +335,32 @@ impl Cluster {
         .unwrap();
         out
     }
+}
+
+/// A leader's closed segment ([`Cluster::close_first_segment`]).
+struct Closed {
+    start: Lsn,
+    through: Lsn,
+    /// The last LSN proposed, in the next segment.
+    last: Lsn,
+    path: PathBuf,
+}
+
+/// A reseal's rewrite, as these tests make it: every policy of the segment
+/// at `path` gains `-resealed`. Not installed yet.
+fn resealed(path: &Path) -> kronik_log::PreparedRewrite {
+    kronik_log::prepare_segment_rewrite(
+        path,
+        |_lsn, record| {
+            let Record::Policy(p) = record else {
+                return Ok(false);
+            };
+            p.rules_toml.push_str("-resealed");
+            Ok(true)
+        },
+        |_| Ok(()),
+    )
+    .unwrap()
 }
 
 async fn committed_until(g: &Group, lsn: Lsn) {
@@ -726,9 +886,9 @@ async fn max_record_behind_others(cache: usize) {
     assert_eq!(c.records(behind).await, c.records(leader).await);
 }
 
-/// A privacy reseal rewrites a closed segment in place. A follower that
-/// asks after [`Group::segment_rewritten`] is sent the file, not the
-/// envelopes the group cached (#1254).
+/// A privacy reseal replaces a closed segment. A follower that asks after
+/// [`Group::replace_segment`] is sent the file, not the envelopes the group
+/// cached (#1254); one that stored the old envelopes before keeps them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rewritten_closed_segment_is_not_served_from_the_group_cache() {
     within(rewritten_segment_is_reread())
@@ -747,61 +907,245 @@ fn policy_text(records: &[(Lsn, kronik_proto::Record)]) -> Vec<(Lsn, String)> {
 }
 
 async fn rewritten_segment_is_reread() {
-    // Five voters: two can miss the rewrite and the leader still commits.
+    // Five voters: two can miss the segment and the leader still commits.
     let c = Cluster::start_cached(5, CACHE_BYTES, |_| None).await;
     let leader = c.leader().await;
     let mut others = (1..=5).filter(|id| *id != leader);
     let stale = others.next().unwrap();
     let fresh = others.next().unwrap();
-    let g = c.group(leader);
-    let log = c.dirs[(leader - 1) as usize].path().join("log");
-    committed_until(&c.group(stale), 1).await;
     committed_until(&c.group(fresh), 1).await;
-    c.net.cut.lock().unwrap().insert(stale);
     c.net.cut.lock().unwrap().insert(fresh);
-    let mut last = 0;
-    let mut n = 0u32;
-    while kronik_log::segment_starts(&log).unwrap().len() < 2 {
-        n += 1;
-        last = g.propose(policy(n)).await.unwrap();
-        assert!(n < 80, "the segment never closed");
-    }
-    let starts = kronik_log::segment_starts(&log).unwrap();
-    let path = log.join(kronik_log::segment_name(starts[0]));
-    kronik_log::rewrite_segment(&path, |_lsn, record| {
-        let kronik_proto::Record::Policy(p) = record else {
-            return Ok(false);
-        };
-        p.rules_toml.push_str("-resealed");
-        Ok(true)
-    })
-    .unwrap();
-    // The entry cache still holds the pre-rewrite envelopes.
-    c.net.cut.lock().unwrap().remove(&stale);
-    committed_until(&c.group(stale), last).await;
-    let stale_policies = policy_text(&c.records(stale).await);
+    let segment = c.close_first_segment(leader).await;
+    committed_until(&c.group(stale), segment.last).await;
+    let stale_policies = c.policies_in(stale, &segment).await;
     assert!(
         !stale_policies.is_empty(),
         "the closed segment held no policy to rewrite"
     );
-    assert!(
-        stale_policies
-            .iter()
-            .all(|(_, text)| !text.ends_with("-resealed")),
-        "the cache already served the rewritten file: {stale_policies:?}"
-    );
-    g.segment_rewritten(starts[0], starts[1] - 1).await;
+    let prepared = resealed(&segment.path);
+    c.group(leader)
+        .replace_segment(segment.start, segment.through, || prepared.install())
+        .await
+        .unwrap();
+    // The entry cache held the old envelopes: the follower is sent the file.
     c.net.cut.lock().unwrap().remove(&fresh);
-    committed_until(&c.group(fresh), last).await;
-    let fresh_policies = policy_text(&c.records(fresh).await);
-    assert_eq!(fresh_policies, policy_text(&c.records(leader).await));
+    committed_until(&c.group(fresh), segment.last).await;
+    let fresh_policies = c.policies_in(fresh, &segment).await;
+    assert_eq!(fresh_policies, c.policies_in(leader, &segment).await);
     assert!(
         fresh_policies
             .iter()
-            .any(|(_, text)| text.ends_with("-resealed")),
-        "the follower was not sent the rewritten segment"
+            .all(|(_, text)| text.ends_with("-resealed")),
+        "the follower was not sent the rewritten segment: {fresh_policies:?}"
     );
-    assert_ne!(fresh_policies, stale_policies);
+    // The follower that stored the old envelopes is left as it is.
+    assert_eq!(c.policies_in(stale, &segment).await, stale_policies);
+    assert!(
+        stale_policies
+            .iter()
+            .all(|(_, text)| !text.ends_with("-resealed"))
+    );
+}
+
+/// The gate of [`a_segment_is_replaced_only_after_a_send_that_read_it_has_gone`]:
+/// the file whose read it stops, what it says once a read has stopped there,
+/// and what lets that read go on.
+type Gate = Arc<StdMutex<Option<(PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
+/// A reseal replaces a closed segment while the leader's driver is reading
+/// it for a follower: the new image goes in place only once the append built
+/// from the old one has gone, and nothing of the segment goes out between
+/// then and the new image being in place. A follower that asks afterwards is
+/// sent the new image (#1414).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_segment_is_replaced_only_after_a_send_that_read_it_has_gone() {
+    within(replaced_after_a_send()).await.expect("in time");
+}
+
+async fn replaced_after_a_send() {
+    let gate: Gate = Arc::default();
+    let at_gate = gate.clone();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    env.fs = hooked(env.fs.clone(), move |call| {
+        let FsCall::ReadAt { path, .. } = call else {
+            return Then::Forward;
+        };
+        let mut armed = at_gate.lock().unwrap();
+        if !armed.as_ref().is_some_and(|(at, _, _)| at == path) {
+            return Then::Forward;
+        }
+        let Some((_, stopped, go_on)) = armed.take() else {
+            return Then::Forward;
+        };
+        let _ = stopped.send(());
+        Then::Wait(Box::pin(async move {
+            go_on
+                .await
+                .map_err(|_| std::io::Error::other("the gate was dropped"))
+        }))
+    });
+    // The cache holds two entries: the segment is read from the leader's file.
+    let c = Cluster::start_in(env, 5, SMALL_CACHE, |_| None).await;
+    let leader = c.leader().await;
+    let mut others = (1..=5).filter(|id| *id != leader);
+    let (reading, fresh) = (others.next().unwrap(), others.next().unwrap());
+    for id in [reading, fresh] {
+        committed_until(&c.group(id), 1).await;
+        c.net.cut.lock().unwrap().insert(id);
+    }
+    let segment = c.close_first_segment(leader).await;
+    let prepared = resealed(&segment.path);
+
+    // The leader's driver reads the segment for `reading` and stops there.
+    let (stopped, at_read) = oneshot::channel();
+    let (go_on, gone_on) = oneshot::channel();
+    *gate.lock().unwrap() = Some((segment.path.clone(), stopped, gone_on));
+    c.net.cut.lock().unwrap().remove(&reading);
+    at_read.await.unwrap();
+    // A driver held there sends no heartbeat: no replica ticks meanwhile, or
+    // one with the old image would be elected and send it.
+    c.net.still.store(true, Ordering::Relaxed);
+    let g = c.group(leader);
+    let net = c.net.clone();
+    let replacing = tokio::spawn(async move {
+        g.replace_segment(segment.start, segment.through, move || {
+            net.phase.store(INSTALLED, Ordering::SeqCst);
+            prepared.install()
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        c.net.phase.load(Ordering::SeqCst),
+        BEFORE,
+        "the segment was replaced while the driver read its old image"
+    );
+    go_on.send(()).unwrap();
+    replacing.await.unwrap().unwrap();
+    c.net.still.store(false, Ordering::Relaxed);
+
+    c.net.cut.lock().unwrap().remove(&fresh);
+    for id in [reading, fresh] {
+        committed_until(&c.group(id), segment.last).await;
+    }
+    c.net.check_replacement(segment.start, segment.through);
+    let fresh_policies = c.policies_in(fresh, &segment).await;
+    assert!(!fresh_policies.is_empty());
+    assert_eq!(fresh_policies, c.policies_in(leader, &segment).await);
+    assert!(
+        fresh_policies
+            .iter()
+            .all(|(_, text)| text.ends_with("-resealed")),
+        "{fresh_policies:?}"
+    );
+}
+
+/// Appends of a closed segment that still wait on a follower's link when a
+/// reseal replaces the segment are dropped there, and the leader sends none
+/// of the segment until the new image is in place, also to a follower that
+/// comes back meanwhile: followers that lacked the segment store the new
+/// image (#1414).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_queued_before_a_segment_is_replaced_are_recalled() {
+    within(queued_appends_recalled()).await.expect("in time");
+}
+
+async fn queued_appends_recalled() {
+    // The default cache: the leader holds the segment's old envelopes.
+    let c = Cluster::start(5).await;
+    let leader = c.leader().await;
+    let mut others = (1..=5).filter(|id| *id != leader);
+    let (queued, away) = (others.next().unwrap(), others.next().unwrap());
+    for id in [queued, away] {
+        committed_until(&c.group(id), 1).await;
+    }
+    // `queued`'s link takes the segment's appends and sends none yet;
+    // `away` misses them.
+    c.net.hold.lock().unwrap().insert(queued);
+    c.net.cut.lock().unwrap().insert(away);
+    let segment = c.close_first_segment(leader).await;
+    let waiting = |c: &Cluster| {
+        c.net
+            .held
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, env, _)| has_entries_in(env, segment.start, segment.through))
+    };
+    assert!(waiting(&c), "no append of the segment waits on the link");
+    let prepared = resealed(&segment.path);
+
+    // A frame is on its way when the group recalls: the replacement waits.
+    let (arrived, frame) = oneshot::channel();
+    *c.net.in_flight.lock().unwrap() = Some(frame);
+    let g = c.group(leader);
+    let net = c.net.clone();
+    let replacing = tokio::spawn(async move {
+        g.replace_segment(segment.start, segment.through, move || {
+            net.phase.store(INSTALLED, Ordering::SeqCst);
+            prepared.install()
+        })
+        .await
+    });
+    for _ in 0..500 {
+        if c.net.phase.load(Ordering::SeqCst) != BEFORE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        c.net.phase.load(Ordering::SeqCst),
+        RECALLED,
+        "the segment was not recalled before it was replaced"
+    );
+    assert!(!waiting(&c), "an append of the segment still waits");
+    // Back meanwhile, `away` asks for the segment for twenty ticks.
+    c.net.cut.lock().unwrap().remove(&away);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    arrived.send(()).unwrap();
+    replacing.await.unwrap().unwrap();
+
+    c.net.release(queued);
+    for id in [queued, away] {
+        committed_until(&c.group(id), segment.last).await;
+    }
+    c.net.check_replacement(segment.start, segment.through);
+    let new = c.policies_in(leader, &segment).await;
+    assert!(new.iter().all(|(_, text)| text.ends_with("-resealed")));
+    for id in [queued, away] {
+        assert_eq!(c.policies_in(id, &segment).await, new, "replica {id}");
+    }
+}
+
+/// A replacement dropped before its install, as a reseal whose caller went
+/// away, leaves no fence behind: the segment goes to followers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_dropped_midway_sends_the_segment_again() {
+    within(dropped_replacement()).await.expect("in time");
+}
+
+async fn dropped_replacement() {
+    let c = Cluster::start(5).await;
+    let leader = c.leader().await;
+    let away = (1..=5).find(|id| *id != leader).unwrap();
+    committed_until(&c.group(away), 1).await;
+    c.net.cut.lock().unwrap().insert(away);
+    let segment = c.close_first_segment(leader).await;
+    // The recall waits for a frame that never arrives.
+    let (_never, frame) = oneshot::channel();
+    *c.net.in_flight.lock().unwrap() = Some(frame);
+    let g = c.group(leader);
+    let replacing = tokio::spawn(async move {
+        g.replace_segment(segment.start, segment.through, || panic!("installed"))
+            .await
+    });
+    while c.net.phase.load(Ordering::SeqCst) == BEFORE {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    replacing.abort();
+    assert!(replacing.await.unwrap_err().is_cancelled());
+    c.net.cut.lock().unwrap().remove(&away);
+    committed_until(&c.group(away), segment.last).await;
 }
 
 /// The events logged on the thread that holds its guard, one line each.
