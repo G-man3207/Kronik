@@ -208,6 +208,24 @@ mod tests {
         assert_eq!(t.text, AGENT_GUIDE.trim_ascii());
     }
 
+    /// The guide's `confidence` row gives the diff schema's formula, with
+    /// every count it divides by (#1399).
+    #[test]
+    fn the_agent_guide_states_the_diff_confidence() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/reference/diff-v1.schema.json"))
+                .unwrap();
+        let described = schema["$defs"]["DiffSummary"]["properties"]["confidence"]["description"]
+            .as_str()
+            .unwrap();
+        let formula = described.split(';').next().unwrap();
+        let row = AGENT_GUIDE
+            .lines()
+            .find(|l| l.trim_start().starts_with("| `confidence` |"))
+            .unwrap();
+        assert!(row.contains(&format!("`{formula}`")), "{row}");
+    }
+
     #[test]
     fn unknown_topics_are_not_found() {
         for name in ["", "actors", "NO_SUCH_CODE", "turn_id", " actor"] {
