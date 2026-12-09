@@ -254,6 +254,32 @@ async fn a_frame_that_fails_inside_its_shard_closes_its_connection() {
     assert_eq!(client.recording().closed.unwrap().0, 1013);
 }
 
+/// A client's close that waits behind such a frame does not say that every
+/// frame its client sent ran (#1408): the connection closes as
+/// `unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_close_behind_a_failed_frame_closes_as_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    // The frame waits for shard 1, and the client's close queues behind it.
+    two.link.one_down.store(true, Ordering::SeqCst);
+    two.zero.hub().incoming(&id, text("echo a")).await;
+    two.zero.hub().incoming(&id, text("echo b")).await;
+    client.client_close(Some((1000, "done".into())));
+    two.link.frames_fail.store(true, Ordering::SeqCst);
+    until("the frames' failure", || {
+        two.link.failed_frames.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    two.link.one_down.store(false, Ordering::SeqCst);
+    until("the close", || row(&two, &id).closed_lsn.is_some()).await;
+    let row = row(&two, &id);
+    assert_eq!(row.cause, Some(pb::CloseCause::Unavailable as i32));
+    assert_eq!(row.code, Some(1013));
+    assert_eq!(row.frames_in, 0);
+}
+
 /// An open's answer waits until the hub has it, or its client would be told
 /// that it is open, and find it gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

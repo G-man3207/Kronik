@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A client's close behind a refused frame closes as `unavailable` in a
+  cluster (#1408).** When the owner's shard refuses a frame of a
+  connection, or the frame's turn fails there without a record, the
+  connection closes with the cause `unavailable` and the frames after it do
+  not run (ADR 0180). If the client had already closed, its close was on
+  its way behind the frame and reached the actor as a `client` close, which
+  says that every frame the client sent ran, while the last ones never did.
+  That close now arrives as `unavailable` with 1013 and an empty reason;
+  `frames_received` still counts every frame the gateway read. Found by
+  seed 715 of the `shard_connections` simulation.
 - **The TypeScript SDK refuses NaN and the infinities in JSON (#1404).**
   `JSON.stringify` writes them as `null`, so `ctx.json(200, {amount: NaN})`
   committed a body that said null, and a message body, a JSON frame or

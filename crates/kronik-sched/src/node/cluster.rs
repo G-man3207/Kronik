@@ -234,6 +234,28 @@ fn connection_event(input: Option<&pb::Input>) -> Option<(String, ConnectionEven
     Some((c.connection.clone(), event))
 }
 
+/// Makes a client's close of a connection whose shard refused a frame the
+/// host's `unavailable` close (ADR 0180, point 2), with its code and an empty
+/// reason tagged with the connection's subject; the counts stay the hub's.
+fn unavailable(job: &mut RemoteJob) {
+    use pb::connection_input::Event;
+    let Some(pb::input::Kind::Connection(c)) = job.input.as_mut().and_then(|i| i.kind.as_mut())
+    else {
+        return;
+    };
+    let Some(Event::Close(close)) = c.event.as_mut() else {
+        return;
+    };
+    if close.cause != pb::CloseCause::Client as i32 {
+        return;
+    }
+    let cause = pb::CloseCause::Unavailable;
+    close.cause = cause as i32;
+    close.code = u32::from(crate::connections::host_code(cause));
+    let subject = close.reason.as_ref().and_then(|r| r.subject.clone());
+    close.reason = Some(pb::Sealable::new_plain(subject, Vec::new()));
+}
+
 /// The way to the gateway's hub for the node of a shard above 0.
 pub(super) fn edge(cfg: &NodeConfig) -> Option<Arc<Edge>> {
     let link = &cfg.cluster.as_ref()?.link;
@@ -714,6 +736,9 @@ impl Node {
                 if queue.refused {
                     batch.retain(|(job, _)| !frame(job));
                     queue.jobs.retain(|(job, _)| !frame(job));
+                    // A client's close that came before the refusal would
+                    // say that every frame its client sent ran (#1408).
+                    queue.jobs.iter_mut().for_each(|(job, _)| unavailable(job));
                 }
                 let mut bytes: usize = batch.iter().map(|(j, _)| j.encoded_len()).sum();
                 while batch.len() < BATCH

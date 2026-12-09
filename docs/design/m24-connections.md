@@ -786,7 +786,7 @@ numbering.
 | `operator` | the operator's code (default 1008) | `kronik connections close` (§12). |
 | `rebase` | 1012 | A rollback via replay switched the owner's kind (§7.7). |
 | `abandoned` | 1001 (rarely delivered) | The accepted connection had no client: an open that outlived the gateway timeout, a client that left before the handshake, or a failed upgrade. |
-| `unavailable` | 1013 Try Again Later | The node could not admit a frame (§5.5). |
+| `unavailable` | 1013 Try Again Later | The node could not admit a frame (§5.5); in a cluster, the owner's shard refused one, also after the client's close ([ADR 0180](../adr/0180-connections-and-foreign-calls-in-a-cluster.md), point 2). |
 
 The WebSocket codes are the common vocabulary for SSE too. An SSE stream
 that the client ends is recorded with 1006, and one that the actor or host

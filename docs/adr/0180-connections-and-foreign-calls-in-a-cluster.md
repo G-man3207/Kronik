@@ -120,3 +120,15 @@ its turn's record is durable, and then once and in seq order (§4.3); a
   (`crates/kronik-sim/tests/shard_connections.rs`: rooms on three shards under
   crashes of each, failing fsyncs and lost, doubled and delayed calls); and on
   three members by `scripts/cluster-connections.py`.
+
+## Amendment (2026-12-09): a client's close behind a refused frame (#1408)
+
+Point 2's close with the cause `unavailable` also replaces a client's close
+that is already on its way to the shard when the shard refuses a frame
+before it, or its turn fails there without a record. The client's close
+came first at the gateway, but in the connection's input order the refused
+frame does, and the frames after it do not run. As a `client` close it
+would tell the actor that every frame its client sent ran. The close keeps
+the hub's counts (`frames_written`, `frames_received`) and gets 1013 and an
+empty reason, as a host close does. An actor's, an operator's or another
+host close stays as it is: none of them says that every frame ran.
