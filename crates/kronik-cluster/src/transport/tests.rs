@@ -568,6 +568,105 @@ async fn a_queued_backlog_over_the_body_limit_is_not_refused() {
     );
 }
 
+/// Records the raft frames it gets, and answers each once `go` has a
+/// message for it or has gone.
+struct Held {
+    frames: StdMutex<Vec<Vec<WireMessage>>>,
+    go: StdMutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Handler for Held {
+    fn raft(&self, _from: NodeId, messages: Vec<WireMessage>) {
+        self.frames.lock().unwrap().push(messages);
+        // Off the worker: a worker blocked in a task can stall the timers.
+        let _ = tokio::task::block_in_place(|| self.go.lock().unwrap().recv());
+    }
+
+    fn call(&self, _: Option<NodeId>, _: String, _: Bytes) -> BoxFuture<'static, (u16, Bytes)> {
+        Box::pin(async { (404, Bytes::new()) })
+    }
+}
+
+/// A recall drops the appends of its group and range that wait on a link,
+/// and resolves once a frame on its way with entries of that range has been
+/// answered: the segment of those entries is about to be replaced (#1414).
+/// A frame on its way without them, such as a member's heartbeats while it
+/// is down, does not hold a recall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recall_drops_waiting_appends_and_waits_for_the_frame_on_its_way() {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (go, gate) = std::sync::mpsc::channel();
+    let held = Arc::new(Held {
+        frames: StdMutex::default(),
+        go: StdMutex::new(gate),
+    });
+    let serving: Arc<dyn Handler> = held.clone();
+    tokio::spawn(async move { serve(listener, &one, serving).await });
+    let links = Links::new(client_config(&member(&cluster, 2)).unwrap());
+    links.set_address(1, addr);
+
+    let append = |group, prev, n| WireMessage {
+        group,
+        kind: 5,
+        index: prev,
+        terms: vec![1; n],
+        entries: Bytes::from_static(b"entries"),
+        ..Default::default()
+    };
+    // Entry 12 of group 3 is on its way, held there.
+    links.send(1, append(3, 11, 1));
+    while held.frames.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Behind it: entries 10 ..= 12 of group 3, which the recall names, and
+    // what it does not.
+    let heartbeat = WireMessage {
+        group: 3,
+        kind: 7,
+        commit: 1,
+        ..Default::default()
+    };
+    let recalled = append(3, 9, 3);
+    let mut kept = vec![append(3, 19, 2), append(4, 9, 3), heartbeat];
+    links.send(1, recalled.clone());
+    for m in &kept {
+        links.send(1, m.clone());
+    }
+    tokio::time::timeout(Duration::from_secs(1), links.recall(3, 13, 15))
+        .await
+        .expect("no frame on its way has those entries");
+    let mut recall = links.recall(3, 12, 15);
+    // What is sent after the recall goes.
+    kept.push(append(3, 11, 1));
+    links.send(1, kept[3].clone());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut recall)
+            .await
+            .is_err(),
+        "the recall ended before the frame on its way was answered"
+    );
+    drop(go);
+    tokio::time::timeout(Duration::from_secs(5), recall)
+        .await
+        .expect("the recall ends once that frame is answered");
+    let mut got = Vec::new();
+    for _ in 0..500 {
+        got = held.frames.lock().unwrap().concat();
+        if got.len() > kept.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        &got[1..],
+        &kept[..],
+        "what the recall named, and only that, is dropped"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_raft_body_over_64_mib_is_still_refused() {
     let (addr, _, caller) = slow_member().await;

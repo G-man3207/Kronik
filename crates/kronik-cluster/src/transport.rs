@@ -9,7 +9,7 @@
 //! call.
 #![allow(clippy::disallowed_methods)] // the real network, outside DST (ADR 0004 §3)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,11 +20,11 @@ use prost::Message as _;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::raft::NodeId;
-use crate::wire::{FRAME_VERSION, Frame, RAFT_MAX_BODY, WireMessage};
+use crate::raft::{Index, NodeId};
+use crate::wire::{FRAME_VERSION, Frame, GroupId, RAFT_MAX_BODY, WireMessage};
 
 /// The name every member's certificate carries and every client checks.
 pub const SERVER_NAME: &str = "kronik-cluster";
@@ -520,7 +520,41 @@ pub struct Links {
 
 struct Link {
     addr: Arc<Mutex<String>>,
-    tx: mpsc::Sender<WireMessage>,
+    queue: Arc<Queue>,
+    /// Wakes the link's task for a queued message; the task ends when this
+    /// goes.
+    bell: mpsc::Sender<()>,
+}
+
+/// A member's messages that wait for its link, which takes them a frame at
+/// a time.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    /// A frame was answered or dropped.
+    done: Notify,
+}
+
+#[derive(Default)]
+struct Waiting {
+    messages: VecDeque<WireMessage>,
+    /// The frames taken so far, numbered from 1.
+    taken: u64,
+    /// The number of the last frame that was answered or dropped.
+    done: u64,
+    /// The entries of the appends in the frame on its way ([`entries_of`]).
+    sending: Vec<(GroupId, Index, Index)>,
+}
+
+/// The group, first and last entry of an append with entries.
+fn entries_of(m: &WireMessage) -> Option<(GroupId, Index, Index)> {
+    // Kind 5 is an append, of the entries after `index`.
+    (m.kind == 5 && !m.terms.is_empty())
+        .then(|| (m.group, m.index + 1, m.index + m.terms.len() as u64))
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Links {
@@ -543,10 +577,17 @@ impl Links {
             *l.addr.lock().unwrap_or_else(|e| e.into_inner()) = addr;
             return;
         }
-        let (tx, rx) = mpsc::channel(QUEUE);
+        let (bell, rung) = mpsc::channel(1);
         let addr = Arc::new(Mutex::new(addr));
-        tokio::spawn(run_link(id, addr.clone(), self.cfg.clone(), rx));
-        links.insert(id, Link { addr, tx });
+        let queue = Arc::new(Queue::default());
+        tokio::spawn(run_link(
+            id,
+            addr.clone(),
+            self.cfg.clone(),
+            queue.clone(),
+            rung,
+        ));
+        links.insert(id, Link { addr, queue, bell });
     }
 
     pub fn address(&self, id: NodeId) -> Option<String> {
@@ -561,8 +602,42 @@ impl Links {
     pub fn send(&self, to: NodeId, msg: WireMessage) {
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = links.get(&to) {
-            let _ = l.tx.try_send(msg);
+            let mut waiting = lock(&l.queue.waiting);
+            if waiting.messages.len() < QUEUE {
+                waiting.messages.push_back(msg);
+                let _ = l.bell.try_send(());
+            }
         }
+    }
+
+    /// [`Outbox::recall`](crate::group::Outbox::recall) over every member's
+    /// link: drops the waiting appends of `group` with an entry in
+    /// `first ..= last`, and resolves once a frame on its way with such an
+    /// append has been answered or dropped.
+    pub fn recall(&self, group: GroupId, first: Index, last: Index) -> BoxFuture<'static, ()> {
+        let hit = |e: Option<(GroupId, Index, Index)>| {
+            e.is_some_and(|(g, from, to)| g == group && from <= last && to >= first)
+        };
+        let links = lock(&self.links);
+        let mut taken = Vec::new();
+        for l in links.values() {
+            let mut waiting = lock(&l.queue.waiting);
+            waiting.messages.retain(|m| !hit(entries_of(m)));
+            if waiting.sending.iter().any(|e| hit(Some(*e))) {
+                taken.push((l.queue.clone(), waiting.taken));
+            }
+        }
+        Box::pin(async move {
+            for (queue, frame) in taken {
+                loop {
+                    let done = queue.done.notified();
+                    if lock(&queue.waiting).done >= frame {
+                        break;
+                    }
+                    done.await;
+                }
+            }
+        })
     }
 }
 
@@ -610,29 +685,56 @@ fn take_frame(
     (messages, None)
 }
 
+/// Marks its frame answered or dropped when it goes.
+struct Taken<'a>(&'a Queue, u64);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        let mut waiting = lock(&self.0.waiting);
+        waiting.done = self.1;
+        waiting.sending.clear();
+        drop(waiting);
+        self.0.done.notify_waiters();
+    }
+}
+
 async fn run_link(
     id: NodeId,
     addr: Arc<Mutex<String>>,
     cfg: Arc<rustls::ClientConfig>,
-    mut rx: mpsc::Receiver<WireMessage>,
+    queue: Arc<Queue>,
+    mut rung: mpsc::Receiver<()>,
 ) {
     let mut conn: Option<Sender> = None;
     let mut backoff = Duration::from_millis(50);
-    // A message that did not fit in the frame just sent.
-    let mut pending: Option<WireMessage> = None;
     loop {
-        let first = if let Some(m) = pending.take() {
-            m
-        } else {
-            match rx.recv().await {
-                Some(m) => m,
-                None => return,
+        let next = {
+            let mut waiting = lock(&queue.waiting);
+            match waiting.messages.pop_front() {
+                Some(first) => {
+                    // A count-only batch can exceed what the receiver
+                    // accepts, and the refusal drops every group's
+                    // heartbeats in that frame (#1173).
+                    let (messages, rest) =
+                        take_frame(first, || waiting.messages.pop_front(), RAFT_MAX_BODY);
+                    // It starts the next frame, and can be recalled until then.
+                    if let Some(m) = rest {
+                        waiting.messages.push_front(m);
+                    }
+                    waiting.taken += 1;
+                    waiting.sending = messages.iter().filter_map(entries_of).collect();
+                    Some((messages, waiting.taken))
+                }
+                None => None,
             }
         };
-        // A count-only batch can exceed what the receiver accepts, and the
-        // refusal drops every group's heartbeats in that frame (#1173).
-        let (messages, rest) = take_frame(first, &mut || rx.try_recv().ok(), RAFT_MAX_BODY);
-        pending = rest;
+        let Some((messages, frame)) = next else {
+            if rung.recv().await.is_none() {
+                return;
+            }
+            continue;
+        };
+        let _taken = Taken(&queue, frame);
         if conn.is_none() {
             let to = addr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match connect(&to, cfg.clone()).await {
