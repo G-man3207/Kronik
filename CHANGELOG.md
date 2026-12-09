@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A 128 MiB record behind other entries replicates (#1413).** A group
+  packed the entries of an append up to 8 MiB and also took the entry that
+  crossed that, so a follower catching up to a record of the log's 128 MiB
+  limit behind a few mebibytes of other entries was sent both in one
+  message. Its `POST /raft` frame was over the 129 MiB body limit, the
+  receiver refused it with `body too large`, and the leader sent the same
+  append again, so the follower never got past that record. An entry that
+  would take an append past 8 MiB now waits for the next append, which it
+  starts: a record of the limit's size always goes alone, and one alone
+  fits the frame.
 - **A heartbeat no longer commits a follower's entries of another term
   (#1412).** A follower took the commit index of its leader's heartbeat from
   the index alone, and the leader sends its match point for that follower,

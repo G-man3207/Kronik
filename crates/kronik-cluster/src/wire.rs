@@ -91,6 +91,12 @@ pub struct Frame {
 }
 
 pub const FRAME_VERSION: u32 = 1;
+/// The largest `POST /raft` body: one [`kronik_log::MAX_RECORD`] entry, its
+/// envelope, and framing. A frame is cut below this. One message still goes
+/// when it alone is over it, so a refusal does not take other groups'
+/// heartbeats (#1173). A group's append holds such an entry alone (#1413).
+pub const RAFT_MAX_BODY: usize =
+    kronik_log::MAX_RECORD as usize + kronik_log::ENVELOPE_LEN + (1 << 20);
 
 fn wire_membership(index: Index, m: &Membership) -> WireMembership {
     WireMembership {

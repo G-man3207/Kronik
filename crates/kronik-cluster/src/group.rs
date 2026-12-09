@@ -37,7 +37,8 @@ pub trait Outbox: Send + Sync + 'static {
 /// Appends a record through the node whose writer owns a leader's log.
 pub type AppendFn = Arc<dyn Fn(Record) -> BoxFuture<'static, Result<Lsn, String>> + Send + Sync>;
 
-/// The largest append message, in bytes of entries; one entry always goes.
+/// The largest append message, in bytes of entries. One entry always goes,
+/// and a larger one goes alone (#1413).
 const MAX_MESSAGE_BYTES: usize = 8 << 20;
 /// The cache of recent entries of a group that is the only one on its
 /// member, in bytes.
@@ -1133,12 +1134,20 @@ impl Driver {
     }
 
     /// Entries `from ..= to`, from memory or disk, up to the message size.
+    /// An entry that would take the entries before it past
+    /// [`MAX_MESSAGE_BYTES`] waits for the next message, which it starts:
+    /// a record of [`kronik_log::MAX_RECORD`] behind others is over the
+    /// `/raft` body limit, and one alone fits it (#1413).
     async fn entries(&mut self, from: Lsn, to: Lsn) -> Result<Vec<Bytes>, String> {
         let mut out = Vec::new();
         let mut size = 0;
         let mut lsn = from;
+        let fits = |size: usize, b: &Bytes| size == 0 || size + b.len() <= MAX_MESSAGE_BYTES;
         while lsn <= to {
             if let Some(b) = self.cache.entries.get(&lsn) {
+                if !fits(size, b) {
+                    break;
+                }
                 size += b.len();
                 out.push(b.clone());
                 lsn += 1;
@@ -1154,7 +1163,11 @@ impl Driver {
                 if n == 0 {
                     break;
                 }
+                // The read counts the entry that crosses its byte cap.
                 for (_, b) in split_envelopes(lsn, &bytes).map_err(|e| e.to_string())? {
+                    if !fits(size, &b) {
+                        return Ok(out);
+                    }
                     size += b.len();
                     out.push(b);
                 }
