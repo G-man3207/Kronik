@@ -187,7 +187,8 @@ pub async fn drive(hub: Arc<Hub>, conn: String, out: mpsc::Sender<Vec<u8>>) {
                 }
             }
             Some(Outgoing::Close { .. }) => {
-                // The actor's close: the stream ends after its frames.
+                // The actor's close, or a slow consumer's decided before the
+                // stream started: the stream ends after its frames.
                 if let Ok(Ok(_)) = tokio::time::timeout(cfg.close_timeout, out.reserve()).await
                     && let Some(prev) = unconfirmed.take()
                 {

@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An open turn that accepts and closes completes the handshake (#1428).**
+  A connection's open turn that accepted and also closed the connection, or
+  whose own frames passed `[connections] outbound_queue_bytes`, was answered
+  `UNAVAILABLE` "the client left before the connection was open": the client
+  got no `101` (or SSE `200`), no welcome and no close frame. The client now
+  gets the handshake, then the frames the turn queued and the actor's close,
+  or the slow consumer's 1008 close. A client that leaves while the open
+  waits is still not told it is open.
 - **An operator's message that a shard's leader drops when it loses the shard
   goes to the next leader (#1427).** A `kronik send` to an actor of another
   shard that was still queued when that shard's leader lost its leadership,

@@ -126,7 +126,8 @@ impl Node {
             // A committed accept is published only once the hub has settled
             // it. While the row is still opening the client must not see
             // 101, and open_finished must not drop an accept the log holds
-            // (#1239).
+            // (#1239). An accept its turn also closed is published too: the
+            // client gets 101, then the turn's frames and the close (#1428).
             let accepted = r.as_ref().is_ok_and(|t| {
                 t.committed() && matches!(t.outcome.output, Some(pb::outcome::Output::Accept(_)))
             });

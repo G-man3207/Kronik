@@ -351,7 +351,8 @@ Every input of a connection is a root input of its owner, with
 - **The handshake follows the record.** When the open turn's record is
   fsynced and applied, the gateway sends `101` (WebSocket) or the `200`
   event-stream head (SSE), with the actor's headers and `kronik-turn-id`.
-  Then come the frames that the open turn itself queued (a welcome). A
+  Then come the frames that the open turn itself queued (a welcome), and
+  its close when the same turn also closed the connection (§4.3). A
   refusal is sent as the actor's response. A failed open turn answers 500
   `TURN_FAILED` with the turn id, or `EFFECT_OUTCOME_UNKNOWN`.
 - Failed opens are not dead letters: the client got the error, as with
@@ -745,7 +746,9 @@ numbering.
   then hold more than `outbound_queue_bytes` (1 MiB), the connection is a
   slow consumer: it is marked closing, its queue is dropped, and a close
   frame 1008 (`slow-consumer`) is attempted within `close_timeout`. Then
-  TCP is closed, and the close input records `frames_written`.
+  TCP is closed, and the close input records `frames_written`. When the
+  open turn's own frames pass the limit, the client still gets the
+  handshake, then the 1008 close (#1428).
 - A `send-now` instead waits up to the effect timeout for room (§4.4).
 - **No write waits for ever** (review S1, S2). A frame or a ping that the
   client does not take within `ping_timeout` closes the connection: as a

@@ -35,10 +35,15 @@ fn text(s: &str) -> pb::Frame {
 
 /// Starts the open of a connection to `room/one`.
 fn begin(two: &Two) -> (String, Arc<Waiter>) {
+    begin_with(two, "user=ada")
+}
+
+/// Starts the open of a connection to `room/one` with `query`.
+fn begin_with(two: &Two, query: &str) -> (String, Arc<Waiter>) {
     let request = pb::HttpInput {
         method: "GET".into(),
         path: "/room/one/ws".into(),
-        query: "user=ada".into(),
+        query: query.into(),
         params: vec![pb::Param {
             name: "key".into(),
             value: "one".into(),
@@ -370,6 +375,50 @@ async fn a_client_that_leaves_during_the_wait_is_not_told_it_is_open() {
             || closed.cause == Some(pb::CloseCause::Restart as i32),
         "{closed:?}"
     );
+}
+
+/// #1428: an accept whose turn also closes waits for the hub like any
+/// accept, then completes the handshake: the welcome and the actor's close.
+/// A client that leaves during that wait is still not told it is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accept_that_also_closes_is_told_once_the_hub_settled_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let committed = |id: &str| two.one.store().db().connection_any(id).unwrap().is_some();
+    two.link.deliver_down.store(true, Ordering::SeqCst);
+    let (id, waiter) = begin_with(&two, "user=ada&close=1");
+    until("the open committed on the owner", || committed(&id)).await;
+    let early = tokio::time::timeout(Duration::from_millis(200), waiter.wait()).await;
+    assert!(
+        early.is_err(),
+        "the accept was published before the hub settled"
+    );
+    two.link.deliver_down.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the handshake")
+        .unwrap();
+    assert!(r.committed(), "{:?}", r.outcome);
+    let transport = RecordingTransport::attach(two.zero.hub(), &id).unwrap();
+    until("the close", || row(&two, &id).closed_lsn.is_some()).await;
+    let rec = transport.recording();
+    assert_eq!(rec.frames.len(), 1, "its welcome: {rec:?}");
+    assert_eq!(rec.closed, Some((1000, "bye".into())));
+    assert_eq!(row(&two, &id).cause, Some(pb::CloseCause::Actor as i32));
+
+    two.link.deliver_down.store(true, Ordering::SeqCst);
+    let (left, waiter) = begin_with(&two, "user=bob&close=1");
+    until("the second open committed on the owner", || {
+        committed(&left)
+    })
+    .await;
+    two.zero.hub().abandon(&left);
+    two.link.deliver_down.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the client was not answered");
+    assert!(r.is_err(), "got an accept: {r:?}");
+    assert!(RecordingTransport::attach(two.zero.hub(), &left).is_err());
 }
 
 /// #1415: an open that its shard refused before queueing its turn, as when
