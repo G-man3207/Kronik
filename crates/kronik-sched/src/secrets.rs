@@ -116,7 +116,8 @@ fn warn_fetch_failed(scope: &Scope, version: Option<&str>, reason: &str) {
 }
 /// `kronik_secret_stale` and the operator's line when a name's value turns
 /// stale (an effect used it past `refresh` because its backend did not
-/// answer) or fresh again. Never a value.
+/// answer) or fresh again. Never a value: a name that holds one leaves the
+/// node scrubbed, as every metric label does (ADR 0082).
 fn note_stale(row: &pb::SecretVersion, stale: bool, age: Duration) {
     kronik_metrics::set(
         "kronik_secret_stale",

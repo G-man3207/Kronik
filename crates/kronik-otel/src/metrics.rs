@@ -1,12 +1,15 @@
 //! Metrics over OTLP (m28-otel §3.7): every `[otel] metrics_interval`, the
 //! `kronik-metrics` registry as one `ExportMetricsServiceRequest` to
 //! `<endpoint>/v1/metrics`, cumulative since the daemon's start. Each push
-//! replaces the last, so a failed one is only logged.
+//! replaces the last, so a failed one is only logged. Label values are
+//! scrubbed for secrets, and without a certified secret inventory the push
+//! is skipped (ADR 0082).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use kronik_core::authority::AuthLease;
+use kronik_core::error::ApiError;
 use kronik_metrics::{BUCKETS, Sample, SampleValue, Type};
 use kronik_sched::Node;
 use prost::Message as _;
@@ -120,6 +123,23 @@ pub fn request(
     }
 }
 
+/// A push's encoded request: the registry with each label value scrubbed as
+/// span attributes and audit lines are, by one scrubber (ADR 0082). While
+/// the node's secret inventory is not certified, its error, and nothing is
+/// pushed.
+fn body(
+    node: &Node,
+    resource: &Resource,
+    start_unix_nano: u64,
+    now_unix_nano: u64,
+) -> Result<Vec<u8>, ApiError> {
+    let inventory = node.secret_values()?;
+    let secrets = kronik_sched::effects::secret_patterns(&inventory);
+    let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
+    let samples = kronik_metrics::snapshot_with(|value| scrubber.text(value));
+    Ok(request(resource, &samples, start_unix_nano, now_unix_nano).encode_to_vec())
+}
+
 /// Pushes the registry every `interval`, forever. `before` sets the
 /// scrape-time gauges first, as the admin endpoint does.
 // The exporter loop's configuration: node, endpoint and credentials.
@@ -156,7 +176,16 @@ pub async fn push_loop(
             engine: kronik_runtime::ENGINE_VERSION,
         };
         let now = env.clock.wall_ms().saturating_mul(1_000_000);
-        let body = request(&resource, &kronik_metrics::snapshot(), start, now).encode_to_vec();
+        let body = match body(&node, &resource, start, now) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::warn!(
+                    code = %error.code,
+                    "otel: no certified secret inventory to scrub metric labels with; this push is skipped"
+                );
+                continue;
+            }
+        };
         let resp = crate::http::post(
             &node,
             url.clone(),
@@ -280,6 +309,87 @@ mod tests {
             "60 s must land past the last bound: {delta:?}"
         );
         assert!(delta.iter().sum::<u64>() >= 2, "{delta:?}");
+    }
+
+    #[tokio::test]
+    async fn a_push_scrubs_label_values_and_is_not_made_without_the_inventory() {
+        use crate::otlp::common::v1::any_value;
+        use kronik_core::error::ErrorCode;
+        use kronik_proto::log::v1 as pb;
+
+        let data = tempfile::tempdir().unwrap();
+        let node = kronik_sched::start_local(
+            kronik_core::env::Env::real(tokio::runtime::Handle::current()),
+            data.path(),
+            kronik_sched::NodeConfig::default(),
+        )
+        .await
+        .unwrap();
+        let audit = pb::Audit {
+            token_id: "unix:uid=0".into(),
+            reason: "metrics".into(),
+            wall_time_ms: node.env().clock.wall_ms(),
+        };
+        // A secret whose value is part of its name, and a token-shaped
+        // foreign actor name.
+        let (name, value) = ("db-hunter22", "hunter22");
+        let original = node.local_operator_authority().unwrap();
+        node.secret_set(name, value.into(), &audit, false, original)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = format!("kronik_{}", "A-_9".repeat(10) + "abc");
+        kronik_metrics::set("kronik_secret_stale", &[("name", name)], 1.0);
+        let foreign = [("isolation", "gvisor"), ("name", token.as_str())];
+        kronik_metrics::set("kronik_foreign_pids", &foreign, 3.0);
+        let clock = &node.env().clock;
+        let deadline = clock.monotonic() + Duration::from_secs(10);
+        let inventory = loop {
+            match node.secret_values() {
+                Ok(values) if values.iter().any(|(n, _)| n == name) => break values,
+                _ => {
+                    assert!(clock.monotonic() < deadline, "no certified inventory");
+                    clock.sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let secrets = kronik_sched::effects::secret_patterns(&inventory);
+        let scrubbed = |text: &str| kronik_sched::scrub::for_log(text, Some(&secrets));
+        let resource = Resource {
+            service_name: "kronik",
+            service_version: "v",
+            node: "main",
+            engine: "e",
+        };
+        let pushed = body(&node, &resource, 1, 2).unwrap();
+        assert!(!pushed.windows(token.len()).any(|w| w == token.as_bytes()));
+        let req = ExportMetricsServiceRequest::decode(pushed.as_slice()).unwrap();
+        let names = |metric: &str| -> Vec<String> {
+            let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
+            let Some(metric::Data::Gauge(g)) =
+                &metrics.iter().find(|m| m.name == metric).unwrap().data
+            else {
+                panic!("{metric}")
+            };
+            g.data_points
+                .iter()
+                .flat_map(|p| &p.attributes)
+                .filter(|a| a.key == "name")
+                .filter_map(|a| match a.value.as_ref()?.value.as_ref()? {
+                    any_value::Value::StringValue(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_ne!(scrubbed(name), name);
+        assert_eq!(names("kronik_secret_stale"), [scrubbed(name)]);
+        assert_eq!(names("kronik_foreign_pids"), [scrubbed(&token)]);
+        // Without a certified inventory there is nothing to push.
+        let _window = node.hold_secret_rebuild_window().await.unwrap();
+        assert_eq!(
+            body(&node, &resource, 1, 2).unwrap_err().code,
+            ErrorCode::SecretUnavailable
+        );
     }
 
     /// A histogram series: definition name, rendered label set, bucket counts.

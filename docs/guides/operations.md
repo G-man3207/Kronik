@@ -1710,6 +1710,13 @@ with OIDC, Host must match the configured admin origin:
 | `kronik_foreign_memory_bytes` | gauge | `isolation`, `name` | Memory of the foreign actor's sandbox, as its memory limit counts it |
 | `kronik_foreign_pids` | gauge | `isolation`, `name` | Processes and threads of the foreign actor's sandbox on the host |
 
+Label values are scrubbed as span attributes are (ADR 0082): a secret value
+or a token spelling in a secret's name, an actor kind or a foreign actor's
+name leaves as `[secret:<name>]`, and series whose labels are then the same
+are added together. While the secret inventory is not certified (right after
+a start or a secret change, usually for milliseconds), `/metrics` answers
+`503` with `SECRET_UNAVAILABLE` and the OTLP push skips its turn.
+
 A Prometheus scrape job:
 
 ```yaml
@@ -1792,6 +1799,9 @@ the same key always gives the same label, and without the node's key it
 cannot be reversed. The hash key derives from the master key, or on a node
 without one from `<data_dir>/otel.key` (created at first use, mode 0600).
 `"plain"` exports keys as they are (test data); `"none"` leaves them out.
+Span attributes and metric labels are scrubbed for secret values and token
+spellings; without a certified secret inventory the spans wait and the
+metrics push is skipped.
 
 ### The audit log
 
