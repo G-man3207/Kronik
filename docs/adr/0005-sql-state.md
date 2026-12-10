@@ -278,8 +278,13 @@ All checks go through the authorizer unless noted. Every denial returns
   authorizes internally is allowed.
 - **Transactions:** `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and
   `RELEASE`, so a guest cannot end the host's savepoints.
-- **Objects:** TEMP tables, views, triggers and indexes; `CREATE VIRTUAL
-  TABLE` (FTS and R-tree are a later decision).
+- **Objects:** TEMP objects (a TEMP table, view, trigger or index), because
+  they would outlive the turn on the connection (§4); `CREATE VIRTUAL
+  TABLE` (FTS and R-tree are a later decision). A non-TEMP index, view or
+  trigger is allowed in `migrate` (§2). A trigger runs on ordinary turns and
+  its effects are captured in the changeset, which apply replays with
+  triggers off (§1); scrub and erasure run with guest triggers off
+  (amendment 2026-12-07).
 - **Functions and tables:** `changes()`, `total_changes()`, the `dbstat`
   table, and `_kronik*` tables.
 - **Subjects:** `UPDATE … SET _subject`.

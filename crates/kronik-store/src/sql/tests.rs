@@ -173,6 +173,46 @@ fn storage_affecting_statements_are_denied() {
     }
 }
 
+/// #1460: only TEMP objects are denied. A non-TEMP index, view and trigger
+/// commit in `migrate`, and the trigger's effect on an ordinary turn is in
+/// the changeset, so a rebuild (which applies with triggers off) has it once.
+#[test]
+fn only_temp_objects_are_denied() {
+    let schema = [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+        "CREATE TABLE copy (body TEXT)",
+        "CREATE INDEX notes_body ON notes(body)",
+        "CREATE VIEW bodies AS SELECT body FROM notes",
+        "CREATE TRIGGER copy_body AFTER INSERT ON notes \
+         BEGIN INSERT INTO copy(body) VALUES (new.body); END",
+    ];
+    let mut live = actor("objects");
+    let schema_turn = commit_ok(&mut live, &opts(1, 1, true), &schema, 1);
+    // A TEMP index needs a TEMP table, which is denied first.
+    for q in [
+        "CREATE TEMP TABLE scratch (x)",
+        "CREATE TEMP VIEW scratch AS SELECT 1",
+        "CREATE TEMP TRIGGER scratch AFTER INSERT ON notes BEGIN SELECT 1; END",
+    ] {
+        let (_, res) = commit(&mut live, &opts(2, 2, true), &[q], 2);
+        assert!(
+            matches!(&res[0], Err(SqlError::Denied(m)) if m.contains("TEMP")),
+            "{q} -> {res:?}"
+        );
+    }
+    let inserted = commit_ok(
+        &mut live,
+        &opts(3, 3, false),
+        &["INSERT INTO notes(body) VALUES ('a')"],
+        2,
+    );
+    let mut rebuilt = actor("objects-rebuilt");
+    rebuilt.apply(&schema_turn, 1, &BTreeSet::new()).unwrap();
+    rebuilt.apply(&inserted, 2, &BTreeSet::new()).unwrap();
+    assert_eq!(table_texts(&mut rebuilt, "SELECT body FROM copy"), ["a"]);
+    assert_eq!(table_texts(&mut rebuilt, "SELECT body FROM bodies"), ["a"]);
+}
+
 /// #1276: `_KRONIK_…` is reserved like `_kronik_…`, and a table already stored
 /// under that spelling is still scrubbed, erased and included in the hash.
 #[test]
