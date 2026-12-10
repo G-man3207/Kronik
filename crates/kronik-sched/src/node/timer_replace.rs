@@ -221,7 +221,7 @@ async fn a_queued_fire_does_not_delete_a_later_schedule() {
 }
 
 /// #1243: a turn that commits while start is still before the timer wheel
-/// (the window of `open_connections` and the restart closes) reschedules
+/// (the window after recovered turns are queued) reschedules
 /// timer 7 and cancels timer 8, the way a recovered turn does. The wheel
 /// must keep the new due. Filling it from the rows read at the top of start
 /// puts 7 back at the old due, and `fire_timer` drops the mismatch.

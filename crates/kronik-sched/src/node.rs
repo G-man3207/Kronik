@@ -1272,10 +1272,41 @@ impl Node {
                 },
             );
         }
+        #[cfg(test)]
+        if let Some(hold) = node.cfg.test_hold_open_connections.clone() {
+            hold.park(&node).await;
+        }
+        // After recovered turns. A snapshot from the top of start would put
+        // a reschedule back at the old due, and the fire would be dropped
+        // until the next process start (#1243).
+        let timers = node
+            .store
+            .db()
+            .timers(None)
+            .map_err(|e| node.start_failure(e.into()))?;
+        let now = node.timer_now();
+        {
+            let mut w = lock(&node.wheel);
+            for t in &timers {
+                w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
+            }
+        }
         let pending = mailbox.len();
         for row in mailbox {
             if rerun_messages.contains(&row.message_id) {
                 continue;
+            }
+            // A timer that was due when the message was sent fires ahead of
+            // it, as in the process that queued both: one held by a blob
+            // store give-up stays ahead of the inputs behind it (#1429).
+            // Later timers are the timer loop's.
+            let sent = match &row.input.kind {
+                Some(pb::input::Kind::Message(m)) => m.sent_logical_time_ms,
+                _ => 0,
+            };
+            let due = lock(&node.wheel).take_due_by(sent.min(now.logical_ms));
+            for (actor, id, due_ms) in due {
+                node.fire_timer(actor, id, due_ms);
             }
             node.enqueue_mailbox(row);
         }
@@ -1305,25 +1336,6 @@ impl Node {
                 continue;
             }
             node.admit_restart_close(row, last);
-        }
-        #[cfg(test)]
-        if let Some(hold) = node.cfg.test_hold_open_connections.clone() {
-            hold.park(&node).await;
-        }
-        // After recovered turns. A snapshot from the top of start would put
-        // a reschedule back at the old due, and the fire would be dropped
-        // until the next process start (#1243).
-        let timers = node
-            .store
-            .db()
-            .timers(None)
-            .map_err(|e| node.start_failure(e.into()))?;
-        {
-            let now = node.timer_now();
-            let mut w = lock(&node.wheel);
-            for t in &timers {
-                w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
-            }
         }
         let weak = Arc::downgrade(&node);
         env.spawn("timers", timer_loop(weak));

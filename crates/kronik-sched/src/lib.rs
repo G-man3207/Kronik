@@ -135,7 +135,7 @@ pub struct NodeConfig {
     #[cfg(test)]
     #[doc(hidden)]
     pub test_hold_fork_seal: Option<Arc<ForkSealHold>>,
-    /// Test hook: start parks after restart closes are admitted and before
+    /// Test hook: start parks after recovered turns are queued and before
     /// the timer wheel is installed, so a turn can reschedule in that
     /// window (#1243).
     #[cfg(test)]
