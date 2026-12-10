@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A request's sealable path, query or parameter value with a plain copy
+  does not decode (#1444).** A `TurnBegin`, `TurnRecord` or connection open
+  whose `HttpInput` set `sealed_path` and a non-empty `path`, `sealed_query`
+  and `query`, or `Param.sealed_value` and `Param.value`, decoded. Erasure and
+  reseal visit only the sealable, so the plain copy stayed in the segment
+  after the subject was erased. Kronik never writes one; a restored or
+  otherwise written log that holds one is now `STORAGE_CORRUPT`. A record with
+  only the sealable fields, or only the plain ones (a request without a
+  subject, or a record from before the sealable fields), still decodes.
+
 - **A configuration record with epoch 0 does not decode (#1443).** A
   `Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
   `SimulatorConfig`, `PrivacyMode` or `Erasure` record whose epoch was 0
