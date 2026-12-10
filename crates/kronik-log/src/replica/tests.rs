@@ -12,6 +12,7 @@ use crate::{Committed, Log, LogReader};
 
 fn policy(n: u32) -> Record {
     Record::Policy(pb::Policy {
+        epoch: 1,
         rules_toml: format!("rule {n}"),
         ..Default::default()
     })

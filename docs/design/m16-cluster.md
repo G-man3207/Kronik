@@ -404,7 +404,9 @@ ADR 0171 records the decisions; this is how they run.
    single node. The member book collects shard 0's committed configuration
    records (`Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
    `SimulatorConfig`, `SecretLink`, the built-in `SecretVersion`s that are
-   epochs, item 9, and `PrivacyMode` and `Erasure`, item 12). The leader of
+   epochs, item 9, and `PrivacyMode` and `Erasure`, item 12). Each carries an
+   epoch of at least 1, since a shard's own epoch starts at 0; one with 0
+   does not decode (#1443). The leader of
    every other shard copies each record it lacks into its own log, in order,
    under its turn gate's switch lock (`Node::copy_config`), and reports the
    LSN of each epoch its log holds to the leader of shard 0. Once every shard

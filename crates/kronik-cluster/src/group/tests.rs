@@ -160,6 +160,7 @@ struct Cluster {
 
 fn policy(n: u32) -> Record {
     Record::Policy(pb::Policy {
+        epoch: 1,
         rules_toml: format!("rule {n}"),
         ..Default::default()
     })
@@ -571,6 +572,7 @@ impl Fetches {
 
 fn marked() -> Record {
     Record::Policy(pb::Policy {
+        epoch: 1,
         rules_toml: MARK.into(),
         ..Default::default()
     })
@@ -865,6 +867,7 @@ async fn max_record_behind_others(cache: usize) {
     c.net.cut.lock().unwrap().insert(behind);
     let text = |len: usize| {
         Record::Policy(pb::Policy {
+            epoch: 1,
             rules_toml: "x".repeat(len),
             ..Default::default()
         })
@@ -872,7 +875,8 @@ async fn max_record_behind_others(cache: usize) {
     for _ in 0..16 {
         g.propose(text(128 << 10)).await.unwrap();
     }
-    let max = text(kronik_log::MAX_RECORD as usize - 5);
+    // 5 bytes for the rules field's tag and length, 2 for the epoch.
+    let max = text(kronik_log::MAX_RECORD as usize - 7);
     assert_eq!(max.encoded_len(), kronik_log::MAX_RECORD as usize);
     // Writing and reading it outlasts these tests' 100 ms election timeout,
     // and check-quorum would depose a busy leader: time stands still while

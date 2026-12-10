@@ -152,8 +152,12 @@ impl Record {
             }
             Record::EffectResult(m) => effect(m.effect.as_ref(), "EffectResult.effect"),
             Record::TurnRecord(m) => turn_record(m),
-            Record::Deployment(m) => deployment(m),
+            Record::Deployment(m) => {
+                epoch(m.epoch, "Deployment.epoch")?;
+                deployment(m)
+            }
             Record::Grant(m) => {
+                epoch(m.epoch, "Grant.epoch")?;
                 enum_value::<pb::GrantOp>(m.op, "Grant.op")?;
                 if let Some(delivery) = m.delivery {
                     enum_value::<pb::Delivery>(delivery, "Grant.delivery")?;
@@ -165,9 +169,11 @@ impl Record {
                 }
                 Ok(())
             }
-            Record::Limits(_) | Record::Policy(_) => Ok(()),
+            Record::Limits(m) => epoch(m.epoch, "Limits.epoch"),
+            Record::Policy(m) => epoch(m.epoch, "Policy.epoch"),
             Record::Approval(m) => validate_approval(m),
             Record::PrivacyMode(m) => {
+                epoch(m.epoch, "PrivacyMode.epoch")?;
                 enum_value::<pb::PrivacyState>(m.mode, "PrivacyMode.mode")?;
                 if m.reseal_requested && m.mode != pb::PrivacyState::On as i32 {
                     return Err(invalid(
@@ -178,6 +184,7 @@ impl Record {
                 Ok(())
             }
             Record::ForeignActor(m) => {
+                epoch(m.epoch, "ForeignActor.epoch")?;
                 enum_value::<pb::ForeignOp>(m.op, "ForeignActor.op")?;
                 if m.op == pb::ForeignOp::Add as i32 {
                     enum_value::<pb::Isolation>(m.isolation, "ForeignActor.isolation")?;
@@ -190,10 +197,10 @@ impl Record {
                 }
                 Ok(())
             }
-            Record::BranchCreated(_)
-            | Record::Erasure(_)
-            | Record::EngineUpgrade(_)
-            | Record::SnapshotMarker(_) => Ok(()),
+            Record::Erasure(m) => epoch(m.epoch, "Erasure.epoch"),
+            Record::BranchCreated(_) | Record::EngineUpgrade(_) | Record::SnapshotMarker(_) => {
+                Ok(())
+            }
             Record::ClusterTerm(m) => {
                 if m.term == 0 || m.leader == 0 {
                     return Err(invalid("ClusterTerm", "needs a term and a leader"));
@@ -255,6 +262,7 @@ impl Record {
                 Ok(())
             }
             Record::SimulatorConfig(m) => {
+                epoch(m.epoch, "SimulatorConfig.epoch")?;
                 let ok = m.target.split_once(':').is_some_and(|(scheme, host)| {
                     matches!(scheme, "http" | "foreign") && !host.is_empty()
                 });
@@ -530,6 +538,20 @@ fn deployment(m: &pb::Deployment) -> Result<(), DecodeError> {
             ));
         }
         some(k.manifest.as_ref(), "KindVersion.manifest")?;
+    }
+    Ok(())
+}
+
+/// A configuration record that creates an epoch needs one of at least 1: a
+/// shard copies only epochs above its own, which starts at 0, so an epoch of
+/// 0 would apply on shard 0 alone (#1443). `SecretVersion` is not one of
+/// these: there 0 means "not an epoch" (ADR 0178).
+fn epoch(value: u64, what: &'static str) -> Result<(), DecodeError> {
+    if value == 0 {
+        return Err(invalid(
+            what,
+            "a configuration epoch of at least 1 required",
+        ));
     }
     Ok(())
 }
