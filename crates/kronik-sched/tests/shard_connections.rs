@@ -40,6 +40,11 @@ fn begin(two: &Two) -> (String, Arc<Waiter>) {
 
 /// Starts the open of a connection to `room/one` with `query`.
 fn begin_with(two: &Two, query: &str) -> (String, Arc<Waiter>) {
+    begin_as(two, query, pb::ConnectionProtocol::Websocket)
+}
+
+/// Starts the open of a `protocol` connection to `room/one` with `query`.
+fn begin_as(two: &Two, query: &str, protocol: pb::ConnectionProtocol) -> (String, Arc<Waiter>) {
     let request = pb::HttpInput {
         method: "GET".into(),
         path: "/room/one/ws".into(),
@@ -52,7 +57,6 @@ fn begin_with(two: &Two, query: &str) -> (String, Arc<Waiter>) {
         route: "/room/{key}/ws".into(),
         ..Default::default()
     };
-    let protocol = pb::ConnectionProtocol::Websocket;
     two.zero
         .connection_open(Two::room_one(), request, protocol, None, None, false)
         .unwrap()
@@ -90,6 +94,24 @@ fn got(t: &RecordingTransport) -> Vec<String> {
 
 fn row(two: &Two, id: &str) -> kronik_store::db::ConnectionRow {
     two.one.store().db().connection_any(id).unwrap().unwrap()
+}
+
+/// The process's count of the room's SSE opens with `result`. The other
+/// tests here open WebSockets, so theirs do not move it.
+fn sse_opens(result: &str) -> u64 {
+    kronik_metrics::snapshot()
+        .into_iter()
+        .filter(|s| s.def.name == "kronik_connections_opened_total")
+        .filter(|s| {
+            s.labels.iter().any(|(k, v)| *k == "kind" && v == "room")
+                && s.labels.iter().any(|(k, v)| *k == "protocol" && v == "sse")
+                && s.labels.iter().any(|(k, v)| *k == "result" && v == result)
+        })
+        .map(|s| match s.value {
+            kronik_metrics::SampleValue::Counter(n) => n,
+            other => panic!("{other:?}"),
+        })
+        .sum()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -419,6 +441,80 @@ async fn an_accept_that_also_closes_is_told_once_the_hub_settled_it() {
         .expect("the client was not answered");
     assert!(r.is_err(), "got an accept: {r:?}");
     assert!(RecordingTransport::attach(two.zero.hub(), &left).is_err());
+}
+
+/// #1431: a refused open does not wait for the gateway's hub. Its client is
+/// answered and its actor's next input commits while deliveries fail, and
+/// the hub's opening row is dropped. It is counted at most once, and the
+/// next open works once deliveries do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_open_does_not_hold_its_actor_while_delivery_is_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let refused = sse_opens("refused");
+    two.link.deliver_down.store(true, Ordering::SeqCst);
+    let (id, waiter) = begin_as(&two, "deny=1", pb::ConnectionProtocol::Sse);
+    let r = tokio::time::timeout(Duration::from_secs(3), waiter.wait())
+        .await
+        .expect("the refusal waited for the hub")
+        .unwrap();
+    assert!(r.committed(), "{:?}", r.outcome);
+    assert!(
+        !matches!(r.outcome.output, Some(pb::outcome::Output::Accept(_))),
+        "{:?}",
+        r.outcome
+    );
+    assert!(
+        two.zero.hub().live_stats(&id).is_none(),
+        "the slot was kept"
+    );
+
+    let ping = pb::Message {
+        name: "ping".into(),
+        ..Default::default()
+    };
+    let audit = pb::Audit {
+        token_id: "test".into(),
+        reason: "test".into(),
+        wall_time_ms: 0,
+    };
+    let owner = two.zero.local_operator_authority().unwrap();
+    let send = two.zero.send(Two::room_one(), ping, audit, false, owner);
+    let pong = tokio::time::timeout(Duration::from_secs(3), send)
+        .await
+        .expect("the next input waited behind the refusal")
+        .unwrap()
+        .unwrap();
+    assert!(pong.committed(), "{:?}", pong.outcome);
+    assert_eq!(pong.turn_id.shard, 1);
+
+    two.link.deliver_down.store(false, Ordering::SeqCst);
+    open(&two).await;
+    assert!(sse_opens("refused") <= refused + 1);
+}
+
+/// #1431: an accept whose delivery's answer was lost is delivered again. The
+/// hub settled it the first time, so it is counted once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accept_delivered_again_is_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    // In step with the gateway, so the open does not wait for it.
+    open(&two).await;
+    let accepted = sse_opens("accepted");
+    two.link.answers_lost.store(true, Ordering::SeqCst);
+    let (id, waiter) = begin_as(&two, "user=ada", pb::ConnectionProtocol::Sse);
+    until("the hub settled the open", || {
+        two.zero.hub().live_stats(&id).is_some_and(|s| s.open)
+    })
+    .await;
+    two.link.answers_lost.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the handshake")
+        .unwrap();
+    assert!(r.committed(), "{:?}", r.outcome);
+    assert_eq!(sse_opens("accepted"), accepted + 1);
 }
 
 /// #1415: an open that its shard refused before queueing its turn, as when
