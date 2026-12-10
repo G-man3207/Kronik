@@ -1032,6 +1032,52 @@ fn a_cached_model_answer_is_declined_to_a_later_turn_that_used_a_secret() {
     assert_eq!(seen, 1);
 }
 
+/// #1509, m12-simulators §3.3: the model refuses a request with a secret
+/// header, also when the same request without it filled the cache. The
+/// fingerprint leaves out `authorization`, so both GETs have one cache key.
+/// The turn asks the extra GET clean (`T extra`), then with a secret
+/// `authorization` header: that one fails closed, and the model is not asked
+/// again.
+#[test]
+fn a_cached_model_answer_is_declined_to_a_secret_header() {
+    let (by_route, synthetic_by, seen) = model_taint(
+        InForks::Compute,
+        &[("one", "\nT extra\nT auth authorization api-key")],
+    );
+    assert_eq!(
+        by_route,
+        routes(&[("one", "fail-closed"), ("one", "model")])
+    );
+    assert_eq!(
+        synthetic_by,
+        json!({"fail-closed": 1, "model": 1}),
+        "{by_route:?}"
+    );
+    assert_eq!(seen, 1);
+}
+
+/// #1509: across turns, with a secret `cookie` header. The first turn is
+/// clean and fills the cache; the second sends the same GET with the secret
+/// header and fails closed; the third is clean and still gets the cached
+/// answer, without a second call.
+#[test]
+fn a_cached_model_answer_is_declined_to_a_later_secret_header_and_kept() {
+    let (by_route, synthetic_by, seen) = model_taint(
+        InForks::Compute,
+        &[("x", ""), ("x", "\nT auth cookie api-key"), ("x", "")],
+    );
+    assert_eq!(
+        by_route,
+        routes(&[("x", "fail-closed"), ("x", "model"), ("x", "model")])
+    );
+    assert_eq!(
+        synthetic_by,
+        json!({"fail-closed": 1, "model": 2}),
+        "{by_route:?}"
+    );
+    assert_eq!(seen, 1);
+}
+
 /// Review N12-7: privacy mode in force at the fork point counts, also when
 /// the base snapshot's configuration predates the window: no recorded
 /// exchange is an example for a replay up to a point before privacy was

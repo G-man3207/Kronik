@@ -69,10 +69,13 @@ paid API.
   refusals are cached too. A cached answer is served only to a turn that
   could ask the model itself: a turn that has seen a subject or a secret,
   or ran SQL, is declined even when another turn, or an earlier fetch of
-  its own, cached the answer to its request (#1350). The entry stays for
-  the clean turns that ask the same request. A cache file that cannot be
-  read or parsed fails the replay rather than silently asking the model
-  again. A dry run never calls the model and writes no cache.
+  its own, cached the answer to its request (#1350). A request with a
+  secret header is declined although the same request without one, which
+  has the same fingerprint, is cached (#1509). The entry stays for the
+  clean turns that ask the same request without a secret header. A cache
+  file that cannot be read or parsed fails the replay rather than silently
+  asking the model again. A dry run never calls the model and writes no
+  cache.
   Transport, deadline, non-success status and response-size failures remain
   host availability prerequisites, not cached refusals. Invalid model
   protocol remains a host failure with fixed safe text; it likewise creates
