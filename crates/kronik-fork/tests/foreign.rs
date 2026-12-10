@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use kronik_core::env::{BoxFuture, HttpRequest, HttpResponse, NetError};
+use kronik_core::error::ErrorCode;
 use kronik_effects::foreign::{Checkpoint, CopySpec, ForeignCopy, ForeignHost, ForeignSlot};
 use kronik_fork::diff::{DiffOptions, ForeignFork};
 use kronik_fork::proposal::{Proposals, ProposeRequest};
@@ -497,6 +498,66 @@ fn dry_runs_rebases_and_rejected_proposals_keep_no_copies() {
     assert_eq!(prop.status, "rejected");
     let last = host.copies.lock().unwrap().last().unwrap().clone();
     assert!(*last.stopped.lock().unwrap());
+}
+
+/// Issue #1510: a promote that marks the proposal stale stops the copies
+/// its evaluation kept, whether its kind changed code since (the pins) or
+/// main's state was rebased past its fork point (the fork floor). A dry run
+/// leaves them as they were.
+#[test]
+fn a_promote_that_finds_the_proposal_stale_stops_its_copies() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    let (p, props, fork_lsn) = pg_node(dir.path(), &host);
+    let quiet = "[[rule]]\nname = \"quiet\"\nwhen = \"false\"\naction = \"allow\"\n";
+    p.rt.block_on(p.node.set_policy(quiet, audit(), false, p.owner()))
+        .unwrap();
+    let copy_of = |prop: &kronik_fork::proposal::Proposal| {
+        assert_eq!(prop.summary["forked"], 1, "{}", prop.summary);
+        host.copies.lock().unwrap().last().unwrap().clone()
+    };
+    let pinned = propose_at(&p, &props, fork_lsn, "counter-fetch-extra", false);
+    let pinned_copy = copy_of(&pinned);
+    let floored = propose_at(&p, &props, fork_lsn, "counter-fetch-extra", false);
+    let floored_copy = copy_of(&floored);
+    let promoted = propose_at(&p, &props, fork_lsn, "counter-body-v2", false);
+    let epoch =
+        p.rt.block_on(props.promote(&promoted.id, audit(), false, p.owner()))
+            .unwrap()
+            .epoch;
+    let stale = |id: &str, copy: &Copy, why: &str| {
+        for dry_run in [true, false] {
+            let err =
+                p.rt.block_on(props.promote(id, audit(), dry_run, p.owner()))
+                    .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProposalStale, "{err}");
+            assert!(err.message.contains(why), "{err}");
+            assert_eq!(*copy.stopped.lock().unwrap(), !dry_run, "dry run {dry_run}");
+        }
+        assert_eq!(p.rt.block_on(props.get(id)).unwrap().status, "stale");
+    };
+    // `counter` runs other code than when `pinned` was made.
+    stale(&pinned.id, &pinned_copy, "no longer runs");
+    // A state rebase lands after `floored` was made.
+    call(&p, "d");
+    p.settle();
+    let (r, _) =
+        p.rt.block_on(props.rebase(
+            kronik_fork::proposal::RebaseRequest {
+                epoch,
+                options: DiffOptions::default(),
+                workers: Some(2),
+                audit: audit(),
+                dry_run: false,
+            },
+            p.owner(),
+        ))
+        .unwrap();
+    p.rt.block_on(props.approve(&r.id, audit(), false, None, None, p.owner()))
+        .unwrap();
+    p.rt.block_on(props.promote(&r.id, audit(), false, p.owner()))
+        .unwrap();
+    stale(&floored.id, &floored_copy, "state rebase");
 }
 
 /// Review M14: main runs while a foreign actor is being checkpointed.

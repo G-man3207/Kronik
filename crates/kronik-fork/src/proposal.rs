@@ -2036,6 +2036,7 @@ impl Proposals {
             if !dry_run {
                 entry.meta.status = "stale".into();
                 self.save(&entry.meta, None)?;
+                copies::retire(entry.live.take()).await;
             }
             return Err(e);
         }
@@ -2114,6 +2115,7 @@ impl Proposals {
             if !dry_run {
                 entry.meta.status = "stale".into();
                 self.save(&entry.meta, None)?;
+                copies::retire(entry.live.take()).await;
             }
             return Err(e);
         }
