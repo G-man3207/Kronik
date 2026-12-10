@@ -767,6 +767,111 @@ mod retained_file_tests {
         );
     }
 
+    /// Another shard's log, read from the node's own, whose leader cannot
+    /// send the page that starts at `at` (#1516).
+    struct Oversized {
+        node: Arc<kronik_sched::Node>,
+        at: Lsn,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ShardLog for Oversized {
+        fn committed(&self) -> Option<Lsn> {
+            Some(self.node.applied_lsn())
+        }
+
+        fn records(
+            &self,
+            after: Lsn,
+        ) -> BoxFuture<'static, Result<Vec<(pb::ActorSource, Committed)>, ApiError>> {
+            let (node, at, asked) = (self.node.clone(), self.at, self.asked.clone());
+            Box::pin(async move {
+                if after + 1 == at {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    return Err(ApiError::new(
+                        ErrorCode::PayloadTooLarge,
+                        "a page too large to send",
+                    ));
+                }
+                let reader = node.capture_system_export_reader().await?;
+                Ok(reader
+                    .local_export_page(after, 1, BATCH_BYTES)
+                    .await?
+                    .records)
+            })
+        }
+    }
+
+    // #1516: a page another shard's leader cannot send is not asked for again
+    // and again from the same cursor. The stream shows the code and waits
+    // until a replay, which reads from the replayed cursor and waits at the
+    // record again.
+    #[tokio::test]
+    async fn a_page_too_large_to_send_waits_for_a_replay() {
+        let data = tempfile::tempdir().unwrap();
+        let (node, original, audit, _) =
+            node_with_secret(data.path(), "first", b"first", "records to follow").await;
+        node.secret_set(
+            "second",
+            b"second".to_vec(),
+            &audit,
+            false,
+            original.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        settled(&node).await;
+        let env = node.env().clone();
+        let cursors = Arc::new(Cursors::load(env.clone(), data.path()).await.unwrap());
+        let stream = Stream::new("probe", true, String::new(), 0, cursors);
+        let probe = Probe::default();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shard: Arc<dyn ShardLog> = Arc::new(Oversized {
+            node: node.clone(),
+            at: 2,
+            asked: asked.clone(),
+        });
+        stream.own_task(env.spawn(
+            "probe-follow",
+            follow_log(
+                node.clone(),
+                Some(shard),
+                stream.clone(),
+                Options {
+                    batch: 1,
+                    interval: Duration::from_millis(10),
+                },
+                probe.clone(),
+                original.clone(),
+            ),
+        ));
+        let asked_for = |n: usize| {
+            let (env, asked) = (env.clone(), asked.clone());
+            async move {
+                env.timeout(Duration::from_secs(20), async {
+                    while asked.load(Ordering::SeqCst) < n {
+                        env.clock.sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        asked_for(1).await;
+        // A read that failed otherwise is asked for again after FIRST_BACKOFF.
+        env.clock.sleep(FIRST_BACKOFF * 2).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "asked again");
+        let progress = stream.progress();
+        assert_eq!(progress.cursor, 1);
+        assert_eq!(progress.last_error.as_deref(), Some("PAYLOAD_TOO_LARGE"));
+
+        stream.rewind(&node, 0, original).await.unwrap();
+        asked_for(2).await;
+        stream.stop_and_join().await.unwrap();
+        assert_eq!(lock(&probe.delivered).clone(), [(1, 1), (1, 1)]);
+    }
+
     // Source fixture for the existing Root Node::secret_hmac(..., OriginalLAST)
     // immutable FILE port. No provider echo or general-resolver cache grants.
     #[tokio::test]
@@ -1510,6 +1615,20 @@ async fn follow_log<S: Sink + 'static>(
             Ok(page) => page,
             Err(error) => {
                 failure(&stream, error.code.as_str().to_owned());
+                // Another shard's leader read a page too large to send, and
+                // would read the same one again: the stream waits at that
+                // record, its code in the status, until a replay or a
+                // restart, as on a disclosure conflict, and does not ask for
+                // it again and again (#1516). It holds no reader meanwhile.
+                if error.code == ErrorCode::PayloadTooLarge {
+                    drop((reader, snapshot, publication));
+                    tokio::select! {
+                        biased;
+                        () = stream.stopped() => return,
+                        () = original.cancelled() => return,
+                        () = stream.rewound.notified() => continue,
+                    }
+                }
                 // A reader is good for the configuration and the execution it
                 // was captured under. When either moved since, as when a
                 // configuration commit lands between the capture and this
