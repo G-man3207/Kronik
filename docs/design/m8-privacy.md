@@ -521,7 +521,10 @@ Where the code differs from the sections above:
   `pii-masked-needs-approval` (require_approval, in `RuleSet::evaluate`,
   ADR 0031); a `pii:read` reviewer re-runs on real data to see such a
   turn's real behaviour before approving. Validation (`kronik_proto` `input()`) requires a value in
-  each present sealable field.
+  each present sealable field, and an empty `path`, `query` or
+  `Param.value` next to a present `sealed_path`, `sealed_query` or
+  `Param.sealed_value` (#1444): erasure and reseal visit only the
+  sealable, so a plain copy would outlive the subject.
 - **Idempotent replays stay with their requester (v0.1).**
   `HttpInput.request_hash` is a version byte
   (`INGRESS_HASH_VERSION` = 3) and a hash of the method, path, query, body

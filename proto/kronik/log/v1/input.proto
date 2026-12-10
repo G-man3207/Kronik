@@ -23,7 +23,8 @@ message HttpInput {
   // For a request with a subject these three are empty and the request's
   // path, query and parameter values are in the sealable fields below
   // (I9: the subject's data can be sealed and erased). Records from before
-  // those fields have them here, plain.
+  // those fields have them here, plain. A record with a present sealable
+  // and a non-empty plain copy does not decode (#1444).
   string path = 2;
   string query = 3;
   // Route parameters, in pattern order.

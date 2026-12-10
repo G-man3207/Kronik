@@ -653,18 +653,25 @@ fn message(
 
 fn http_input(h: &pb::HttpInput) -> Result<(), DecodeError> {
     // The sealable request line is optional (records from before it,
-    // requests without a subject), but a present one has a value.
-    for (s, what) in [
-        (h.sealed_path.as_ref(), "HttpInput.sealed_path"),
-        (h.sealed_query.as_ref(), "HttpInput.sealed_query"),
-    ] {
+    // requests without a subject), but a present one has a value and
+    // its plain field is empty: erasure and reseal visit the sealable
+    // only, so a plain copy would outlive the subject (I9).
+    let params = h
+        .params
+        .iter()
+        .map(|p| (&p.sealed_value, &p.value, "Param.sealed_value"));
+    for (s, plain, what) in [
+        (&h.sealed_path, &h.path, "HttpInput.sealed_path"),
+        (&h.sealed_query, &h.query, "HttpInput.sealed_query"),
+    ]
+    .into_iter()
+    .chain(params)
+    {
         if s.is_some() {
-            sealable(s, what)?;
-        }
-    }
-    for p in &h.params {
-        if p.sealed_value.is_some() {
-            sealable(p.sealed_value.as_ref(), "Param.sealed_value")?;
+            sealable(s.as_ref(), what)?;
+            if !plain.is_empty() {
+                return Err(invalid(what, "the plain field must be empty"));
+            }
         }
     }
     headers(&h.headers)?;
@@ -1241,6 +1248,67 @@ mod tests {
             http(None, empty),
             Err(DecodeError::Invalid { .. })
         ));
+    }
+
+    /// A sealable path, query or parameter value leaves its plain field
+    /// empty: erasure and reseal visit only the sealable, so a plain copy
+    /// would outlive the subject's erasure (#1444).
+    #[test]
+    fn a_sealable_request_line_has_no_plain_copy() {
+        let request = |path: &str, sealed_path, query: &str, sealed_query, value: &str, sealed| {
+            pb::HttpInput {
+                method: "GET".into(),
+                path: path.into(),
+                query: query.into(),
+                params: vec![pb::Param {
+                    name: "key".into(),
+                    value: value.into(),
+                    sealed_value: sealed,
+                }],
+                body: Some(pb::Body {
+                    value: Some(pb::body::Value::Inline(plain(b"").unwrap_or_default())),
+                }),
+                sealed_path,
+                sealed_query,
+                ..Default::default()
+            }
+        };
+        let decode = |h: pb::HttpInput| {
+            let input = Some(pb::Input {
+                kind: Some(pb::input::Kind::Http(h)),
+            });
+            let mut t = turn_record();
+            t.input = input.clone();
+            let begin = pb::TurnBegin {
+                actor: t.actor.clone(),
+                causal_key: t.causal_key.clone(),
+                input,
+                ..Default::default()
+            };
+            let a = Record::decode(kind::TURN_RECORD, &Record::TurnRecord(t).encode());
+            let b = Record::decode(kind::TURN_BEGIN, &Record::TurnBegin(begin).encode());
+            assert_eq!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+            a.map(|_| ())
+        };
+        let s = |v: &[u8]| Some(pb::Sealable::new_plain(Some("user:1".into()), v));
+        let p = "/users/secret-token";
+        for both in [
+            request(p, s(p.as_bytes()), "", None, "", None),
+            request("", None, "q=1", s(b"q=1"), "", None),
+            request("", None, "", None, "v", s(b"v")),
+        ] {
+            assert!(
+                matches!(decode(both), Err(DecodeError::Invalid { .. })),
+                "a plain copy next to a sealable decoded"
+            );
+        }
+        // With a subject: the sealables only.
+        decode(request("", s(p.as_bytes()), "", s(b"q=1"), "", s(b"v"))).unwrap();
+        // Without a subject: the plain fields only.
+        decode(request(p, None, "q=1", None, "v", None)).unwrap();
+        // A record from before the sealable fields.
+        let old = unhex(include_str!("../tests/fixtures/http-input-v1.hex").trim()).unwrap();
+        decode(<pb::HttpInput as prost::Message>::decode(old.as_slice()).unwrap()).unwrap();
     }
     /// A TurnRecord written before `duration_us` existed decodes with 0.
     /// Fixture: `tests/fixtures/turn-record-v1.hex`.
