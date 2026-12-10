@@ -549,6 +549,9 @@ step_foreign() {
     # A microVM's busy cgroup is killed before its jail is removed (#1338): the
     # test makes a cgroup of its own, which needs root.
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib microvm::tests::a_busy_cgroup_is_killed_before_its_jail_is_removed
+    # A new actor of the name, after a declaration change, reclaims that busy
+    # cgroup before it starts (#1498): the test makes a threaded cgroup, as root.
+    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib supervisor::tests::a_new_actor_of_the_name_reclaims_a_busy_microvm_first
     # A microVM guest's final flush returns a failed writeback (#1483): the
     # test mounts a drive on a loop device that cannot write back, as root.
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-guest-init --lib sys::tests::a_flush_whose_writeback_fails_returns_the_error
