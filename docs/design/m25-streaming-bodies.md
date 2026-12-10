@@ -304,7 +304,10 @@ and new components.
   do not fit what is left of either is `quota-exceeded` or `FUEL_EXHAUSTED`
   and stores nothing; a writer whose scrubber has taken in a refused chunk
   stores nothing more, and its later writes and its finish are
-  `quota-exceeded`.
+  `quota-exceeded`. A `finish` the store refuses (`erased` or
+  `quota-exceeded`) keeps no blob, so, as for a refused `put`, the bytes
+  the writer's chunks counted no longer count against either; the writer
+  stays finished.
 - A turn holds at most 64 writers open at once (`MAX_OPEN_WRITERS`); the
   constructor cannot return an error, so another traps. A writer creates its
   part file with its first full frame and writes every frame when it is

@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A refused writer `finish` no longer spends the turn's blob budgets
+  (#1481).** A writer's `write` counts each chunk the store accepts against
+  `blob_bytes_per_actor` and the turn's I/O budget (fuel × 64). When the
+  store then refused the `finish` (`quota-exceeded`, for instance when what
+  the scrubber held back did not fit, or `erased`), it kept no blob, but
+  the chunks stayed counted, so a later write that fitted the turn's budget
+  was refused. A refused `finish` now gives those bytes back, as a refused
+  `put` never spends them. The writer stays finished.
+
 - **A turn's blob quota counts the bytes stored after scrubbing (#1479).**
   Once a turn has used a secret, the blobs it writes are scrubbed: each
   value becomes its `[secret:<name>]` placeholder, which can be much longer.
