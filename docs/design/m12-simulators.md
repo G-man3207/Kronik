@@ -130,10 +130,11 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
   `const` repeated by `minItems` cannot allocate more), and strings of at
   most 4096 characters. A schema that cannot be satisfied within them (required
   recursion past depth 16, a formatted string that does not fit its length
-  bounds, `minimum` above `maximum`, `minLength` above `maxLength`) gives no
-  answer rather than an invalid one. Choices come from a stream keyed
-  by BLAKE3 of `"kronik.contract.v1"`, the target and the request
-  fingerprint, so the same request always gets the same bytes.
+  bounds, `minimum` above `maximum`, an integer bound that is not an i64
+  such as `1.5` or 2^63, a number range wider than f64, `minLength` above
+  `maxLength`) gives no answer rather than an invalid one. Choices come
+  from a stream keyed by BLAKE3 of `"kronik.contract.v1"`, the target and
+  the request fingerprint, so the same request always gets the same bytes.
 - Headers: `content-type: application/json`.
 - An operation without a usable response, or a path without a match, is no
   answer.

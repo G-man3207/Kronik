@@ -31,9 +31,9 @@ order (I1).
   without `minItems` that refers back to a `$ref` being generated is left
   out or empty. A schema that cannot be satisfied within the bounds
   (required recursion, a format that does not fit its length bounds,
-  `minimum` above `maximum`) gives no answer, never an invalid one; the next
-  simulator answers. An `operate` token cannot make the daemon generate
-  without bound.
+  `minimum` above `maximum`, a bound the type cannot hold) gives no answer,
+  never an invalid one; the next simulator answers. An `operate` token
+  cannot make the daemon generate without bound.
 - Validity is tested with an independent validator for the same subset in
   the test code, and the keyword edges with direct assertions.
 
