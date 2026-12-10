@@ -2,8 +2,9 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25, amended 2026-12-03 (sandbox metrics, installation),
-  2026-12-04 (sandbox id, overlay medium, the doctor's sandbox check) and
-  2026-12-08 (zstd layers, the nonroot service)
+  2026-12-04 (sandbox id, overlay medium, the doctor's sandbox check),
+  2026-12-08 (zstd layers, the nonroot service) and 2026-12-10 (the actor
+  directories)
 
 ## Context
 
@@ -49,20 +50,22 @@ single `runsc` binary is no longer a complete install.
 ### 1. Running a foreign actor
 
 Kronik runs each foreign actor in its own sandbox, as a child process, without
-`--detach` (the sandbox id and the overlay flag: amendment 2026-12-04):
+`--detach` (the sandbox id and the overlay flag: amendment 2026-12-04; the
+actor directories: [amendment 2026-12-10](#amendment-2026-12-10-the-actor-directories)):
 
 ```text
 runsc --root /run/kronik/runsc --platform=systrap --network=sandbox \
-      run --bundle /var/lib/kronik/foreign/<name>/bundle kronik-foreign-<name>
+      run --bundle /var/lib/kronik/foreign/actors/<name>/bundle kronik-foreign-<name>
 ```
 
 - `--platform=kvm` replaces `systrap` only when `[foreign] platform` asks for
   it and `/dev/kvm` exists.
 - `--host-uds` keeps its default, `none`.
-- The container's stdout and stderr go to files under
-  `/var/lib/kronik/foreign/<name>/` for `kronik foreign logs`. runsc passes
-  its own stdio to the container (seen even with `--detach`), so the daemon
-  gives the child files or pipes, never its own stdio.
+- The container's stdout and stderr go, through a pipe the daemon reads, to
+  `/var/lib/kronik/foreign/actors/<name>/output.log` for `kronik foreign
+  logs`. runsc passes its own stdio to the container (seen even with
+  `--detach`), so the daemon gives the child files or pipes, never its own
+  stdio.
 
 ### 2. Network: a namespace with only `lo`
 
@@ -114,7 +117,7 @@ Kronik builds bundles as `oci-tool bundle` does:
   capabilities are Docker's default set minus `CAP_NET_RAW` for root and none
   for other users, and the mounts are `/proc`, `/dev`, `/dev/pts`,
   `/dev/shm`, a read-only `/sys` and the actor's data directory
-  (`foreign/<name>/data`).
+  (`foreign/actors/<name>/data`).
 
 ### 5. Limits
 
@@ -274,7 +277,7 @@ quota the numbers are similar except for the tails.
     overlay (runsc's default `--overlay2=root:self`, with its filestore in the
     rootfs directory; the daemon passes `root:memory`, amendment 2026-12-04):
     writes there never reach the bundle and do not survive the sandbox.
-    Only bind mounts such as `foreign/<name>/data` persist, and they cannot
+    Only bind mounts such as `foreign/actors/<name>/data` persist, and they cannot
     be replayed.
   - Thread creation and new connections are slow in the sandbox: a new
     connection costs about 7 ms of sandbox CPU on the test VPS, so clients
@@ -379,3 +382,24 @@ Two statements above describe v0.1, and the code has moved on:
   as v0.1 did. `kronik doctor` checks that it runs as root as before;
   `kronik doctor --rootless` checks what the nonroot service needs instead
   ([ADR 0062](0062-non-root-systemd-units.md), "Doctor and proof").
+
+## Amendment (2026-12-10): the actor directories
+
+§1, §4 and the known limitations named the spike's layout, with each actor
+directly in `foreign/<name>/`. There an actor named `blobs` shared its
+directory with the blob store in `foreign/blobs/`, so the daemon keeps every
+actor in `foreign/actors/<name>/` (`Paths` in
+`crates/kronik-foreign/src/supervisor.rs`; [the M7
+design](../design/m7-foreign.md), §3), and the text above now names those
+paths:
+
+- the bundle is `foreign/actors/<name>/bundle`;
+- the data directory, bind-mounted at `/data`, is
+  `foreign/actors/<name>/data`;
+- what the program and runsc write is in `foreign/actors/<name>/output.log`
+  (the previous 8 MiB in `output.log.1`), which `kronik foreign logs` reads.
+
+`foreign/<name>/` is not a layout to build. It is what a daemon from before
+v0.1.1 left behind, and `migrate` in `crates/kronik-foreign/src/layout.rs`
+moves it into `actors/` once, at the first start. The sandbox id in §1 stays
+as the 2026-12-04 amendment gives it.
