@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A scrubbed `wasi:http` request body is sent with its own length
+  (#1478).** A request body above the blob threshold is stored as a blob,
+  and a secret the turn used is replaced in it by its placeholder, which has
+  another length. The `Content-Length` the guest set (as StarlingMonkey's
+  `fetch` does) still counted the bytes the guest wrote, and went out with
+  the scrubbed body: when the body grew, the peer read the rest as another
+  request on the same connection, which the log did not show as an effect;
+  when it shrank, the peer waited for bytes that never came. A streamed
+  request body now always goes out with the length of the bytes sent, on
+  the first execution and when an effect is sent again. Inline bodies are
+  unchanged.
+
 - **An erasure waiting for an open SQL turn is no longer reported as
   corrupt storage (#1459).** While an erasure's SQL deletes waited for an
   open turn, `kronik snapshot create` and `kronik integrity` failed with

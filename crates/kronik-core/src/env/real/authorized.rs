@@ -85,27 +85,29 @@ pub(super) fn send_stream(
     original: AuthLease,
 ) -> BoxFuture<'static, Result<HttpStreamResponse, NetError>> {
     Box::pin(async move {
+        let mut headers = req.headers;
         let body = match req.body {
             HttpBody::Bytes(bytes) => http_body_util::Full::new(bytes)
                 .map_err(|never| match never {})
                 .boxed_unsync(),
-            HttpBody::Stream { len, source } => SourceBody {
-                len,
-                sent: 0,
-                source: Some(source),
-                pull: None,
+            HttpBody::Stream { len, source } => {
+                // Hyper frames the body by a caller's `Content-Length`
+                // before its exact length. A spooled body may be scrubbed
+                // after the guest counted it (#1478), so that header is
+                // dropped and Hyper sends `len`: no bytes spill into the
+                // next request, and the peer waits for none that never come.
+                headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+                SourceBody {
+                    len,
+                    sent: 0,
+                    source: Some(source),
+                    pull: None,
+                }
+                .boxed_unsync()
             }
-            .boxed_unsync(),
         };
-        let response = exchange(
-            connector,
-            &req.method,
-            &req.url,
-            &req.headers,
-            body,
-            &original,
-        )
-        .await?;
+        let response =
+            exchange(connector, &req.method, &req.url, &headers, body, &original).await?;
         let (status, headers) = head(&response);
         Ok(HttpStreamResponse {
             status,
