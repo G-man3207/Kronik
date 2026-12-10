@@ -3,6 +3,7 @@
 - **Status:** Proposed. Ships with the fix for #1232; a maintainer's
   acceptance is the ruling it awaits.
 - **Date:** 2026-12-07
+- **Updated:** 2026-12-10 (the share is counted at accept, #1491)
 
 ## Context
 
@@ -29,8 +30,9 @@ who can reach the leader could set the subject.
    the peer: the subject is accepted only when it is in `trusted_proxies`,
    and the forwarded-client walk uses it. The header is not recorded.
 3. A verified hop is not one client's share of the gateway connections.
-   The share is decided on the first request, so a follower is not refused
-   at accept. Without the pin, the cap at accept is unchanged.
+   Every connection is counted against its TCP peer at accept, as without
+   member forwarding, and one whose first request is a verified hop gives
+   that count back (amended below, #1491).
 4. `trusted_proxies` stays the operator's reverse proxies. Members are not
    added to it, and the default stays empty.
 
@@ -55,3 +57,25 @@ closed and the hop is an ordinary client. The hop is plaintext when
 `[tls]` is off ([ADR 0182](0182-a-followers-gateway-hop-speaks-tls.md));
 the MAC is not the key, and a copy of it does not verify from another
 address.
+
+## Amendment (2026-12-10): the share is counted at accept
+
+Decision 3 first deferred the per-client cap until the first request, so
+that a follower was not refused at accept. The pin cannot be checked before
+the head is in, so every connection that was no trusted proxy's held a
+`max_connections` slot uncounted until then (#1491). One address could open
+every slot with sockets that sent nothing, or TLS handshakes that never
+finished, and hold them for the 10 second head or handshake timeout, wave
+after wave; `accept` waited for a free slot, so no other client and no
+member hop was accepted. A head over the share was answered on the slot it
+held, for up to `[connections] ping_timeout`.
+
+Every connection that is no trusted proxy's is now counted against its TCP
+peer at accept. One over the share is refused there on the refusal path,
+which holds no slot: `503` within 2 seconds, or closed unanswered while 64
+refusals are already in flight. A
+connection whose first request is a verified hop gives its count back, so
+any number of hops stay open once each has sent its first request. A
+follower that opens more connections at once than the share, before the
+first request of each, has the excess refused with `503` and
+`retry-after: 1`.

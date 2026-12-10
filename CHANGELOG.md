@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **One address can no longer hold every gateway connection on a cluster
+  (#1491).** With member forwarding on, a leader's gateway left the
+  per-client share (a quarter of `max_connections`) until the first request
+  head was read, so that a follower's hop was not refused at accept. Until
+  then each connection held a slot that counted against nobody: one address
+  could fill every slot with sockets that sent nothing, or TLS handshakes
+  that never finished, for the 10 second head or handshake timeout, and the
+  gateway accepted no other client and no member hop meanwhile. A head over
+  the share was answered `503` on the slot it held, for up to
+  `[connections] ping_timeout`. Every connection that is no trusted proxy's
+  is now counted at accept, as without member forwarding, and one over the
+  share is refused there without a slot. A connection whose first request
+  is a verified member hop gives its count back, so any number of hops stay
+  open once each has sent its first request; a follower that opens more
+  than the share at once gets `503` with `retry-after: 1` for the rest
+  (ADR 0183, amended).
+
 - **A microVM's application now starts with `SIGPIPE` at its default
   (#1484).** The guest's PID1 ignores `SIGPIPE`, as every program the Rust
   toolchain builds does, and the application it execs kept that ignored
