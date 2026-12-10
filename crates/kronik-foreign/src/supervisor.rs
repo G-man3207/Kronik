@@ -1229,6 +1229,14 @@ mod tests {
     use super::*;
     use crate::test_support::resolver;
 
+    /// A guest whose data drive did not flush keeps the VM up past the stop
+    /// grace (#1483), so its stop is logged as forced, not as a clean stop
+    /// that a restart from a guest kernel panic would look like.
+    #[test]
+    fn a_guest_that_did_not_flush_outlives_the_stop_grace() {
+        assert!(kronik_guest_init::FAILED_END_HOLD > STOP_GRACE);
+    }
+
     #[test]
     fn the_actor_directory_is_private_and_its_data_directory_traversable() {
         use std::os::unix::fs::PermissionsExt as _;

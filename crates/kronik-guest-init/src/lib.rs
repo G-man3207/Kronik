@@ -10,6 +10,7 @@ pub use sys::{loopback_up, power_off};
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
+use std::time::Duration;
 
 pub const SCHEMA: &str = "kronik.guest/v1";
 pub const MAX_MANIFEST_BYTES: usize = 128 * 1024;
@@ -22,6 +23,13 @@ pub const READY: &[u8] = b"KRONIK/1 READY\n";
 pub const CONTROL_PORT: u32 = 10001;
 pub const STOP: &[u8] = b"STOP\n";
 pub const STOP_OK: &[u8] = b"OK\n";
+/// How long PID1 keeps a VM that it could not end cleanly (the data drive
+/// did not flush, or the restart failed) before it exits (#1483). The exit
+/// panics the guest kernel and `panic=1` restarts it, which ends the VMM as
+/// a clean stop does. Held past the host's 10 second stop grace, a stop is
+/// killed and logged as forced instead; an application that ended on its
+/// own is still restarted afterwards.
+pub const FAILED_END_HOLD: Duration = Duration::from_secs(20);
 
 /// Resolved OCI process settings, not host paths. `env` contains `KEY=VALUE`
 /// entries, including the image's resolved PATH. Secrets must never be logged.
