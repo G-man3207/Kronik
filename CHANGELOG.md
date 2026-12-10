@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A head snapshot that still holds erased SQL is replaced (#1457).** A
+  snapshot taken while an erasure's SQL deletes waited for an open turn, as
+  v0.6.1 and v0.6.5 took one, still holds the subject's rows. When it was the
+  newest snapshot and no record had been applied after it, every snapshot
+  request returned it again: the erasure's snapshot job failed its check on
+  every retry, the snapshots from before the erasure were never deleted, and
+  `kronik snapshot list` and the shipper kept using it. Such a snapshot is no
+  longer reused: a new cut of the live databases replaces it once the
+  deferred delete has committed, and the older snapshots are then deleted.
+  A clean snapshot at the applied LSN is still reused.
+
 - **A snapshot older than an erasure stays deleted after a power loss
   (#1458).** After an erasure, the snapshots from before it were removed
   without syncing the snapshots directory, so a power loss after the
