@@ -297,6 +297,14 @@ and new components.
   store is called. A `get` is charged for every 64 KiB frame it touches,
   whole, since the store reads and checks whole frames
   (`kronik_runtime::read_charge`).
+- A written blob counts against the create quota and the I/O budget by the
+  bytes the store keeps, after scrubbing (below), not the bytes the guest
+  passed: a secret shorter than its placeholder grows. A `write`, `put` or
+  `finish` (which stores what the scrubber held back) whose scrubbed bytes
+  do not fit what is left of either is `quota-exceeded` or `FUEL_EXHAUSTED`
+  and stores nothing; a writer whose scrubber has taken in a refused chunk
+  stores nothing more, and its later writes and its finish are
+  `quota-exceeded`.
 - A turn holds at most 64 writers open at once (`MAX_OPEN_WRITERS`); the
   constructor cannot return an error, so another traps. A writer creates its
   part file with its first full frame and writes every frame when it is

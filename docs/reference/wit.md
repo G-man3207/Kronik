@@ -643,6 +643,12 @@ normal turn. A turn with no blob host traps with `NOT_IMPLEMENTED`.
   dropped, or still open when the turn ends, is discarded. A turn holds at
   most 64 writers open at once: constructing another traps (finished and
   dropped writers do not count).
+- **Quota.** The bytes one turn stores in blobs, with `put` or a writer, may
+  not pass the kind's `blob_bytes_per_actor`; a call that would is
+  `quota-exceeded` and stores nothing. They count as stored: once the turn
+  has used a secret, its value is stored, and counted, as its
+  `[secret:<name>]` placeholder, and a writer refused then takes no more
+  data.
 - **`put`, `retain` and `release`** (M26) store and hold blobs: `put` and
   `retain` make the actor hold the blob once the turn commits, and `release`
   ends the actor's own hold at commit. Holds are recorded in the turn record

@@ -134,10 +134,11 @@ struct Slot {
     writer: Option<BlobWriter>,
     /// The scrubber, and how many secret values it matches.
     scrub: Option<(StreamScrubber<'static>, usize)>,
-    /// A writer of a subject erased since the turn began, or in a fork of one
-    /// that has no key since: it stores nothing, and every write and its
-    /// finish answer `erased`.
-    refused: bool,
+    /// What every write and the finish answer when the writer stores
+    /// nothing more: `Erased` for a subject erased since the turn began, or
+    /// in a fork of one that has no key since; `TooLarge` once its scrubber
+    /// took in a chunk that was `Over` its room.
+    refused: Option<BlobHostError>,
 }
 
 impl TurnBlobs {
@@ -520,7 +521,7 @@ impl Inner {
             Slot {
                 writer: None,
                 scrub: None,
-                refused: true,
+                refused: Some(BlobHostError::Erased),
             },
         );
         id
@@ -665,7 +666,7 @@ impl BlobHost for TurnBlobs {
             let mut slot = Slot {
                 writer: Some(writer),
                 scrub: None,
-                refused: false,
+                refused: None,
             };
             // A turn that used secrets before the writer starts scrubs from
             // its first byte.
@@ -676,7 +677,12 @@ impl BlobHost for TurnBlobs {
         })
     }
 
-    fn write(&self, writer: u64, chunk: Vec<u8>) -> BoxFuture<'static, Result<(), BlobHostError>> {
+    fn write(
+        &self,
+        writer: u64,
+        chunk: Vec<u8>,
+        room: u64,
+    ) -> BoxFuture<'static, Result<u64, BlobHostError>> {
         let inner = self.0.clone();
         Box::pin(async move {
             let (mut w, bytes) = {
@@ -684,8 +690,8 @@ impl BlobHost for TurnBlobs {
                 let slot = writers
                     .get_mut(&writer)
                     .ok_or_else(|| BlobHostError::Host(format!("no blob writer {writer}")))?;
-                if slot.refused {
-                    return Err(BlobHostError::Erased);
+                if let Some(refused) = &slot.refused {
+                    return Err(refused.clone());
                 }
                 let mut bytes = inner.rescrub(slot)?;
                 match &mut slot.scrub {
@@ -694,6 +700,17 @@ impl BlobHost for TurnBlobs {
                     }
                     None if bytes.is_empty() => bytes = chunk,
                     None => bytes.extend_from_slice(&chunk),
+                }
+                let stored = bytes.len() as u64;
+                if stored > room {
+                    // The scrubber has taken the chunk in, and the blob
+                    // cannot go on without it: the part file goes too.
+                    if slot.scrub.is_some() {
+                        slot.refused = Some(BlobHostError::TooLarge);
+                        slot.scrub = None;
+                        slot.writer = None;
+                    }
+                    return Err(BlobHostError::Over(stored));
                 }
                 let w = slot
                     .writer
@@ -705,25 +722,35 @@ impl BlobHost for TurnBlobs {
             if let Some(slot) = lock(&inner.writers).get_mut(&writer) {
                 slot.writer = Some(w);
             }
-            result
+            result.map(|()| bytes.len() as u64)
         })
     }
 
-    fn finish(&self, writer: u64) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+    fn finish(
+        &self,
+        writer: u64,
+        room: u64,
+    ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
         let inner = self.0.clone();
         Box::pin(async move {
             let slot = lock(&inner.writers)
                 .remove(&writer)
                 .ok_or_else(|| BlobHostError::Host(format!("no blob writer {writer}")))?;
-            if slot.refused {
-                return Err(BlobHostError::Erased);
+            if let Some(refused) = slot.refused {
+                return Err(refused);
             }
             let mut w = slot
                 .writer
                 .ok_or_else(|| BlobHostError::Host(format!("blob writer {writer} is busy")))?;
+            let mut stored = 0;
             if let Some((scrubber, _)) = slot.scrub {
                 let (tail, replaced) = scrubber.finish_counted().map_err(scrub_error)?;
                 lock(&inner.replaced).insert(writer, replaced);
+                stored = tail.len() as u64;
+                if stored > room {
+                    // Dropping the writer deletes its part file.
+                    return Err(BlobHostError::Over(stored));
+                }
                 w.write(&tail).await.map_err(host_error)?;
             }
             let meta = w.finish().await.map_err(host_error)?;
@@ -742,7 +769,7 @@ impl BlobHost for TurnBlobs {
                 )
                 .await;
             }
-            Ok(meta.to_pb())
+            Ok((meta.to_pb(), stored))
         })
     }
 
@@ -859,9 +886,9 @@ mod tests {
             {
                 lock(secrets).push(secret("late", b"LATE-VALUE"));
             }
-            blobs.write(id, chunk.to_vec()).await.unwrap();
+            blobs.write(id, chunk.to_vec(), u64::MAX).await.unwrap();
         }
-        let blob = blobs.finish(id).await.unwrap();
+        let (blob, _) = blobs.finish(id, u64::MAX).await.unwrap();
         blobs.ensure_durable().await.unwrap();
         lock(&COUNTED).push(blobs.replaced(id));
         let meta = BlobMeta::from_pb(&blob).unwrap();
@@ -919,10 +946,83 @@ mod tests {
         let secrets: Secrets = Arc::default();
         let (blobs, _store) = host(dir.path(), &secrets).await;
         let id = blobs.create(None).await.unwrap();
-        blobs.write(id, b"never finished".to_vec()).await.unwrap();
+        blobs
+            .write(id, b"never finished".to_vec(), u64::MAX)
+            .await
+            .unwrap();
         blobs.discard(id);
         assert!(lock(&blobs.0.created).is_empty());
-        assert!(blobs.write(id, b"more".to_vec()).await.is_err());
+        assert!(blobs.write(id, b"more".to_vec(), u64::MAX).await.is_err());
+        blobs.ensure_durable().await.unwrap();
+    }
+
+    /// Issue #1479: a write stores, and reports, its bytes once scrubbed,
+    /// and the finish what the scrubber held back; past the room the turn
+    /// gives the call, nothing is stored. A writer whose scrubber took in a
+    /// refused chunk stores nothing more; one that scrubs nothing goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writer_stores_its_scrubbed_bytes_within_the_room_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: Secrets = Arc::default();
+        let (blobs, _store) = host(dir.path(), &secrets).await;
+
+        // No secret: what is stored is what was written.
+        let id = blobs.create(None).await.unwrap();
+        let ten = b"0123456789".to_vec();
+        assert_eq!(
+            blobs.write(id, ten.clone(), 9).await,
+            Err(BlobHostError::Over(10))
+        );
+        assert_eq!(blobs.write(id, ten, 10).await, Ok(10));
+        let (blob, tail) = blobs.finish(id, 0).await.unwrap();
+        assert_eq!((blob.size, tail), (10, 0));
+
+        // A one-byte value whose placeholder is 73 bytes.
+        let name = "n".repeat(64);
+        let placeholder = format!("[secret:{name}]").len() as u64;
+        assert_eq!(placeholder, 73);
+        lock(&secrets).push(secret(&name, &[1]));
+
+        // A few bytes stay in the lookahead; the finish stores them.
+        let id = blobs.create(None).await.unwrap();
+        assert_eq!(blobs.write(id, vec![1; 3], u64::MAX).await, Ok(0));
+        let (blob, tail) = blobs.finish(id, 3 * placeholder).await.unwrap();
+        assert_eq!((blob.size, tail), (3 * placeholder, 3 * placeholder));
+        // A finish whose held-back bytes pass its room names no blob.
+        let named = lock(&blobs.0.created).len();
+        let id = blobs.create(None).await.unwrap();
+        assert_eq!(blobs.write(id, vec![1; 3], u64::MAX).await, Ok(0));
+        assert_eq!(
+            blobs.finish(id, 3 * placeholder - 1).await,
+            Err(BlobHostError::Over(3 * placeholder))
+        );
+        assert_eq!(lock(&blobs.0.created).len(), named);
+
+        // A chunk that fills the lookahead (64 KiB for a one-byte value) is
+        // stored at once, grown 73 times.
+        let chunk = vec![1u8; 70_000];
+        let at_once = 65_536 * placeholder;
+        let id = blobs.create(None).await.unwrap();
+        assert_eq!(blobs.write(id, chunk.clone(), at_once).await, Ok(at_once));
+        let (blob, tail) = blobs.finish(id, u64::MAX).await.unwrap();
+        assert_eq!(tail, (70_000 - 65_536) * placeholder);
+        assert_eq!(blob.size, 70_000 * placeholder);
+        // One byte less of room: nothing is stored, and the writer, whose
+        // scrubber took the chunk in, stores nothing more.
+        let id = blobs.create(None).await.unwrap();
+        assert_eq!(
+            blobs.write(id, chunk, at_once - 1).await,
+            Err(BlobHostError::Over(at_once))
+        );
+        assert_eq!(
+            blobs.write(id, b"x".to_vec(), u64::MAX).await,
+            Err(BlobHostError::TooLarge)
+        );
+        assert_eq!(
+            blobs.finish(id, u64::MAX).await,
+            Err(BlobHostError::TooLarge)
+        );
+        assert_eq!(lock(&blobs.0.created).len(), named + 1);
         blobs.ensure_durable().await.unwrap();
     }
 }
