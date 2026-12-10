@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A GNU sparse layer can no longer unpack past the 8 GiB limit (#1497).**
+  The unpack limit counted only the bytes read from the decompressed layer,
+  and `tar` fills the holes of a GNU sparse member (typeflag `S`) with zeros
+  that are not in it, so a layer of a few kilobytes could write files of
+  nearly 8 GiB each into the rootfs, in the daemon, until the data volume
+  filled. A file now counts its logical size: one larger than what is left
+  of the limit fails the unpack before it is created, and the holes are
+  charged to the limit that every member and layer of the image shares.
+  Regular files are counted as before.
+
 - **A contract fake no longer answers outside a `minimum` or `maximum`
   (#1492).** An integer bound that is not an i64 (a float token such as
   `1.5`, or 2^63 and above) was read as no bound, so the fake drew 0 to
