@@ -126,11 +126,14 @@ pub(crate) struct Ctx {
     /// succeeds. A VMM whose cgroup `cleanup` could not empty can still have
     /// the name's `data.ext4` open, so the next start of the name reclaims
     /// it first, also a new `Actor`'s after a declaration change (#1498).
+    /// The startup sweep adds those it could not reclaim (#1499).
     pub microvms: Mutex<std::collections::BTreeMap<String, Vec<MicroVm>>>,
 }
 
-/// A microVM's jail root, output directory and cgroup.
-pub(crate) type MicroVm = (PathBuf, PathBuf, String);
+/// A microVM's jail root, output directory and cgroup: `None` for a leftover
+/// whose ownership state named no cgroup of this daemon's, which no start can
+/// kill, so the name does not start while its jail's directory is there.
+pub(crate) type MicroVm = (PathBuf, PathBuf, Option<String>);
 
 /// Actor name -> (secret name, value) pairs it was given.
 pub(crate) type Injected = std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>;
@@ -916,17 +919,28 @@ async fn start_microvm(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process
         .cloned()
         .unwrap_or_default();
     for (jail, out, cgroup) in earlier {
-        crate::microvm::reclaim(env, &jail, &out, &cgroup)
-            .await
-            .map_err(|e| format!("removing the actor's previous microVM: {e}"))?;
+        let directory = jail.parent().unwrap_or(&jail);
+        match cgroup {
+            Some(cgroup) => crate::microvm::reclaim(env, &jail, &out, &cgroup)
+                .await
+                .map_err(|e| format!("removing the actor's previous microVM: {e}"))?,
+            None if directory.exists() => {
+                return Err(format!(
+                    "removing the actor's previous microVM: its ownership state names no cgroup \
+                     of this daemon, so its VMM cannot be stopped; remove {} once it has exited",
+                    directory.display()
+                ));
+            }
+            None => {}
+        }
         if let Some(vms) = lock(&ctx.microvms).get_mut(a.name()) {
-            vms.retain(|vm| vm.2 != cgroup);
+            vms.retain(|vm| vm.0 != jail);
         }
     }
     lock(&ctx.microvms)
         .entry(a.name().to_owned())
         .or_default()
-        .push((root.clone(), output.clone(), a.cgroup.clone()));
+        .push((root.clone(), output.clone(), Some(a.cgroup.clone())));
     let directory = ctx.microvm_dir.clone();
     let assets = env
         .blocking("foreign-vm-assets", move || {
@@ -1438,8 +1452,114 @@ mod tests {
             assert!(!e.contains(previous), "{e}");
             assert!(!jail.parent().unwrap().exists() && !out.exists());
             let kept = lock(&ctx.microvms)["echo"].clone();
-            assert_eq!(kept.iter().map(|vm| &vm.2).collect::<Vec<_>>(), [&b.cgroup]);
+            let kept: Vec<_> = kept.iter().map(|vm| vm.2.as_deref()).collect();
+            assert_eq!(kept, [Some(b.cgroup.as_str())]);
         }
+        let parent = crate::sys::cgroup_dir(&ctx.cgroup_parent);
+        for dir in parent.ancestors().take(2) {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+
+    /// The startup sweep keeps a leftover microVM it cannot reclaim, goes on
+    /// to the others, and holds back only that actor's name (#1499): its next
+    /// start reclaims the leftover first and fails while it is busy, a
+    /// leftover whose state names no cgroup of this daemon's keeps the name
+    /// from starting while its directory is there, and an actor whose
+    /// leftover went starts. A threaded cgroup refuses `cgroup.procs` and
+    /// `cgroup.kill`, as a VMM's that does not exit stays busy; it needs root
+    /// and a writable cgroup2 tree. Elsewhere the test says so, or fails
+    /// under `KRONIK_FOREIGN_TESTS=require`. With no microVM assets, a start
+    /// that is past the reclaim fails at them.
+    #[tokio::test]
+    async fn a_leftover_the_startup_sweep_keeps_holds_back_its_actor_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = crate::manager::Foreign::new(env, crate::test_support::config(tmp.path()));
+        let ctx = &f.ctx;
+        let runtime = Runtime {
+            engine: crate::runtime::Engine::Firecracker,
+            program: tmp.path().join("firecracker"),
+            root: ctx.paths.run.join("microvm"),
+        };
+        // `busy`'s VMM does not exit, `idle`'s is gone, and `odd`'s state
+        // names the daemon's own cgroup.
+        let leftovers = ["busy", "idle", "odd"].map(|name| {
+            let id = format!(
+                "kronik-foreign-{:032x}",
+                name.len() + name.as_bytes()[0] as usize
+            );
+            let cgroup = format!("{}/{id}", ctx.cgroup_parent);
+            let jail = runtime.root.join(&id).join("jail");
+            std::fs::create_dir_all(&jail).unwrap();
+            let state = if name == "odd" { "/daemon" } else { &cgroup };
+            let state = serde_json::json!({ "cgroup": state }).to_string();
+            let state_file = jail.parent().unwrap().join("state.json");
+            crate::checkpoint::write_private(&state_file, state.as_bytes()).unwrap();
+            let output = ctx.paths.actor(name).join(".microvm").join(&id);
+            std::fs::create_dir_all(&output).unwrap();
+            (name, jail, output, cgroup)
+        });
+        let group = crate::sys::cgroup_dir(&leftovers[0].3);
+        let busy = std::fs::create_dir_all(&group)
+            .and_then(|()| std::fs::write(group.join("cgroup.type"), "threaded"));
+        if let Err(error) = busy {
+            let _ = std::fs::remove_dir(&group);
+            assert!(
+                std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                "KRONIK_FOREIGN_TESTS=require, but the test cannot make a cgroup: {error}"
+            );
+            eprintln!("skipped: a cgroup of the test's own needs root ({error})");
+            return;
+        }
+        // An output of `busy`'s that is no VM's any more still goes.
+        let older = ctx.paths.actor("busy").join(".microvm").join("older");
+        std::fs::create_dir_all(&older).unwrap();
+
+        let cleaned = f.cleanup_leftovers().await;
+        assert_eq!((cleaned.sandboxes, cleaned.failed), (1, 2), "{cleaned:?}");
+        let [busy, idle, odd] = &leftovers;
+        for (name, jail, output, _) in [busy, odd] {
+            assert!(jail.parent().unwrap().exists() && output.exists(), "{name}");
+        }
+        assert!(!idle.1.parent().unwrap().exists() && !older.exists());
+        assert!(!ctx.paths.actor("idle").join(".microvm").exists());
+        let kept = lock(&ctx.microvms).clone();
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|(n, vms)| (n.as_str(), vms.as_slice()))
+            .collect();
+        let busy_vm = (busy.1.clone(), busy.2.clone(), Some(busy.3.clone()));
+        let odd_vm = (odd.1.clone(), odd.2.clone(), None);
+        assert_eq!(kept, [("busy", &[busy_vm][..]), ("odd", &[odd_vm][..])]);
+
+        let previous = "removing the actor's previous microVM";
+        let start = async |name: &str| {
+            let decl = pb::ForeignActor {
+                name: name.into(),
+                memory_bytes: 256 << 20,
+                ..pb::ForeignActor::default()
+            };
+            let a = Actor::new(ctx, decl, runtime.clone(), None);
+            start_microvm(ctx, &a).await.err().unwrap()
+        };
+        for _ in 0..2 {
+            let busy = start("busy").await;
+            assert!(busy.contains(previous), "{busy}");
+            let odd = start("odd").await;
+            assert!(odd.contains(previous) && odd.contains("no cgroup"), "{odd}");
+        }
+        let idle = start("idle").await;
+        assert!(!idle.contains(previous), "{idle}");
+        // `busy`'s VMM is gone, and the operator removed `odd`'s directory:
+        // their next starts go past the reclaim.
+        std::fs::remove_dir(&group).unwrap();
+        std::fs::remove_dir_all(odd.1.parent().unwrap()).unwrap();
+        for name in ["busy", "odd"] {
+            let e = start(name).await;
+            assert!(!e.contains(previous), "{name}: {e}");
+        }
+        assert!(!busy.1.parent().unwrap().exists() && !busy.2.exists());
         let parent = crate::sys::cgroup_dir(&ctx.cgroup_parent);
         for dir in parent.ancestors().take(2) {
             let _ = std::fs::remove_dir(dir);

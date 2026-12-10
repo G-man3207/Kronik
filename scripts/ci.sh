@@ -552,6 +552,11 @@ step_foreign() {
     # A new actor of the name, after a declaration change, reclaims that busy
     # cgroup before it starts (#1498): the test makes a threaded cgroup, as root.
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib supervisor::tests::a_new_actor_of_the_name_reclaims_a_busy_microvm_first
+    # The startup sweep goes past a leftover microVM it cannot reclaim, killing
+    # the VMMs after it, and holds back only that actor's name (#1499): the
+    # tests put a process in a cgroup and make a threaded one, as root.
+    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib microvm::tests::stale_ownership_state_cannot_target_the_daemon_cgroup_or_stop_the_sweep
+    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib supervisor::tests::a_leftover_the_startup_sweep_keeps_holds_back_its_actor_only
     # A microVM guest's final flush returns a failed writeback (#1483): the
     # test mounts a drive on a loop device that cannot write back, as root.
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-guest-init --lib sys::tests::a_flush_whose_writeback_fails_returns_the_error

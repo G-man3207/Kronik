@@ -947,17 +947,24 @@ pub(crate) async fn reclaim(
     .map_err(|e| e.to_string())
 }
 
+/// The instances `cleanup_stale` could not reclaim: each one's directory name
+/// under the runtime root, with its cgroup once its ownership state named
+/// this instance's (`None`: no cgroup of it can be trusted to kill).
+pub(crate) type Kept = Vec<(String, Option<String>)>;
+
 /// Recover only this daemon's fixed VMM roots after its run-directory lock is
 /// acquired. Killing a cgroup avoids PID reuse and never needs a runtime binary.
+/// Returns how many it removed and those it kept; only a runtime root it
+/// cannot list is an error.
 pub(crate) async fn cleanup_stale(
     env: &Env,
     runtime: &Path,
     parent: &str,
-) -> Result<usize, String> {
-    let mut removed = 0;
+) -> Result<(usize, Kept), String> {
+    let (mut removed, mut kept) = (0, Vec::new());
     let entries = match fs::read_dir(runtime) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, kept)),
         Err(e) => return Err(e.to_string()),
     };
     for entry in entries {
@@ -991,83 +998,107 @@ pub(crate) async fn cleanup_stale(
             );
             continue;
         };
-        let (name, suffix) = (name.as_str(), suffix.as_str());
-        let state = directory.join("state.json");
-        let state = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(state)
-        {
-            Ok(file) => {
-                let metadata = file.metadata().map_err(|e| e.to_string())?;
-                if !metadata.is_file() || metadata.len() > 1024 {
-                    return Err("invalid VMM ownership state type or size".into());
-                }
-                serde_json::from_reader::<_, State>(file.take(1025))
-                    .map_err(|_| "invalid VMM ownership state")?
+        // One instance that fails is kept and reported, and the sweep goes
+        // on: every later one is still killed and removed (#1499).
+        let mut owned = None;
+        match stale_instance(env, &directory, &name, &suffix, parent, &mut owned).await {
+            Ok(gone) => removed += usize::from(gone),
+            Err(error) => {
+                tracing::error!(
+                    instance = name,
+                    %error,
+                    "recovering a leftover microVM failed; its jail and backing files are retained"
+                );
+                kept.push((name, owned));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // The durable state precedes child creation. Only its private
-                // staging file can exist when publication was interrupted.
-                if fs::read_dir(&directory)
-                    .map_err(|e| e.to_string())?
-                    .any(|e| match e {
-                        Ok(e) => e.file_name() != ".state.tmp",
-                        Err(_) => true,
-                    })
-                {
-                    return Err(
-                        "VMM runtime has no durable ownership state; retained for diagnosis".into(),
-                    );
-                }
-                crate::sys::detach_jail_root(&directory.join("jail"));
-                fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
-                continue;
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        let child = state
-            .cgroup
-            .strip_prefix(parent)
-            .and_then(|p| p.strip_prefix('/'))
-            .filter(|p| !p.is_empty() && !p.contains('/') && *p != "." && *p != "..")
-            .ok_or("VMM ownership cgroup escapes this daemon")?;
-        let expected = if name.starts_with("kronik-foreign-") {
-            name.to_owned()
-        } else {
-            format!("copy-{suffix}")
-        };
-        if child != expected {
-            return Err("VMM ownership state names another sandbox's cgroup".into());
         }
-        let group = crate::sys::cgroup_dir(&state.cgroup);
-        if group.exists() {
+    }
+    Ok((removed, kept))
+}
+
+/// Kills and removes one instance directory of `cleanup_stale`: `false` when
+/// it was an interrupted staging directory. Sets `owned` to its cgroup once
+/// its ownership state names this instance's.
+async fn stale_instance(
+    env: &Env,
+    directory: &Path,
+    name: &str,
+    suffix: &str,
+    parent: &str,
+    owned: &mut Option<String>,
+) -> Result<bool, String> {
+    let state = directory.join("state.json");
+    let state = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(state)
+    {
+        Ok(file) => {
+            let metadata = file.metadata().map_err(|e| e.to_string())?;
+            if !metadata.is_file() || metadata.len() > 1024 {
+                return Err("invalid VMM ownership state type or size".into());
+            }
+            serde_json::from_reader::<_, State>(file.take(1025))
+                .map_err(|_| "invalid VMM ownership state")?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // The durable state precedes child creation. Only its private
+            // staging file can exist when publication was interrupted.
+            if fs::read_dir(directory)
+                .map_err(|e| e.to_string())?
+                .any(|e| match e {
+                    Ok(e) => e.file_name() != ".state.tmp",
+                    Err(_) => true,
+                })
+            {
+                return Err(
+                    "VMM runtime has no durable ownership state; retained for diagnosis".into(),
+                );
+            }
+            crate::sys::detach_jail_root(&directory.join("jail"));
+            fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let child = state
+        .cgroup
+        .strip_prefix(parent)
+        .and_then(|p| p.strip_prefix('/'))
+        .filter(|p| !p.is_empty() && !p.contains('/') && *p != "." && *p != "..")
+        .ok_or("VMM ownership cgroup escapes this daemon")?;
+    let expected = if name.starts_with("kronik-foreign-") {
+        name.to_owned()
+    } else {
+        format!("copy-{suffix}")
+    };
+    if child != expected {
+        return Err("VMM ownership state names another sandbox's cgroup".into());
+    }
+    *owned = Some(state.cgroup.clone());
+    let group = crate::sys::cgroup_dir(&state.cgroup);
+    if group.exists() {
+        let members = fs::read_to_string(group.join("cgroup.procs")).map_err(|e| e.to_string())?;
+        if !members.trim().is_empty() {
+            fs::write(group.join("cgroup.kill"), "1").map_err(|e| e.to_string())?;
+        }
+        let deadline = env.clock.monotonic() + Duration::from_secs(10);
+        loop {
             let members =
                 fs::read_to_string(group.join("cgroup.procs")).map_err(|e| e.to_string())?;
-            if !members.trim().is_empty() {
-                fs::write(group.join("cgroup.kill"), "1").map_err(|e| e.to_string())?;
+            if members.trim().is_empty() {
+                break;
             }
-            let deadline = env.clock.monotonic() + Duration::from_secs(10);
-            loop {
-                let members =
-                    fs::read_to_string(group.join("cgroup.procs")).map_err(|e| e.to_string())?;
-                if members.trim().is_empty() {
-                    break;
-                }
-                if env.clock.monotonic() >= deadline {
-                    return Err(
-                        "owned VMM did not exit; retaining its jail and backing files".into(),
-                    );
-                }
-                env.clock.sleep(Duration::from_millis(20)).await;
+            if env.clock.monotonic() >= deadline {
+                return Err("owned VMM did not exit; retaining its jail and backing files".into());
             }
-            fs::remove_dir(group).map_err(|e| e.to_string())?;
+            env.clock.sleep(Duration::from_millis(20)).await;
         }
-        crate::sys::detach_jail_root(&directory.join("jail"));
-        fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
-        removed += 1;
+        fs::remove_dir(group).map_err(|e| e.to_string())?;
     }
-    Ok(removed)
+    crate::sys::detach_jail_root(&directory.join("jail"));
+    fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Minimal uncompressed newc archive: no host device creation and no guest
@@ -1515,7 +1546,8 @@ mod tests {
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join(".state.tmp"), b"half").unwrap();
         let env = Env::real(tokio::runtime::Handle::current());
-        cleanup_stale(&env, run, "").await.unwrap();
+        let (removed, kept) = cleanup_stale(&env, run, "").await.unwrap();
+        assert_eq!((removed, kept), (0, Vec::new()));
         assert!(!stale.exists(), "the stale runtime directory is removed");
         for kept in [
             "stray-file",
@@ -1533,19 +1565,88 @@ mod tests {
         assert!(run.is_dir());
     }
 
+    /// An instance whose state names a cgroup that is not its own is kept,
+    /// with no cgroup to kill, and the sweep goes on: the valid instances
+    /// beside it, in any `read_dir` order, are still killed and removed
+    /// (#1499). The VMM of one of them, a `sleep` in a cgroup of the test's
+    /// own, needs root and a writable cgroup2 tree; elsewhere that part says
+    /// so, or fails under `KRONIK_FOREIGN_TESTS=require`.
     #[tokio::test]
-    async fn stale_ownership_state_cannot_target_the_daemon_cgroup() {
+    async fn stale_ownership_state_cannot_target_the_daemon_cgroup_or_stop_the_sweep() {
+        use std::os::unix::process::ExitStatusExt as _;
         let directory = tempfile::tempdir().unwrap();
-        let root = directory
-            .path()
-            .join(format!("kronik-foreign-{}", "a".repeat(32)));
+        let pid = std::process::id();
+        let valid = [
+            (format!("kronik-foreign-{pid:032x}"), String::new()),
+            (
+                format!("kronik-copy-{pid:016x}"),
+                format!("/copy-{pid:016x}"),
+            ),
+            (
+                format!("kronik-copy-{:016x}", pid + 1),
+                format!("/copy-{:016x}", pid + 1),
+            ),
+        ]
+        .map(|(id, cgroup)| {
+            let cgroup = if cgroup.is_empty() {
+                format!("/{id}")
+            } else {
+                cgroup
+            };
+            let state = serde_json::json!({ "cgroup": cgroup }).to_string();
+            fs::create_dir_all(directory.path().join(&id).join("jail")).unwrap();
+            crate::checkpoint::write_private(
+                &directory.path().join(&id).join("state.json"),
+                state.as_bytes(),
+            )
+            .unwrap();
+            (id, cgroup)
+        });
+        // Made last, so tmpfs, which lists the newest entry first, has the
+        // sweep meet it before the others.
+        let bad = format!("kronik-foreign-{}", "a".repeat(32));
+        let root = directory.path().join(&bad);
         fs::create_dir(&root).unwrap();
         crate::checkpoint::write_private(&root.join("state.json"), b"{\"cgroup\":\"/daemon\"}")
             .unwrap();
+        let group = crate::sys::cgroup_dir(&valid[0].1);
+        let mut vmm = match fs::create_dir(&group) {
+            Ok(()) => {
+                let vmm = std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap();
+                fs::write(group.join("cgroup.procs"), vmm.id().to_string()).unwrap();
+                Some(vmm)
+            }
+            Err(error) => {
+                assert!(
+                    std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                    "KRONIK_FOREIGN_TESTS=require, but the test cannot make a cgroup: {error}"
+                );
+                eprintln!("no VMM in a cgroup: a cgroup of the test's own needs root ({error})");
+                None
+            }
+        };
         let env = Env::real(tokio::runtime::Handle::current());
-        let error = cleanup_stale(&env, directory.path(), "").await.unwrap_err();
-        assert!(error.contains("another sandbox"));
+        let swept = cleanup_stale(&env, directory.path(), "").await;
+        let status = vmm.as_mut().map(|vmm| {
+            if swept.is_err() {
+                let _ = vmm.kill();
+            }
+            vmm.wait().unwrap()
+        });
+        let _ = fs::remove_dir(&group);
+        let (removed, kept) = swept.unwrap();
+        assert_eq!(kept, [(bad, None)]);
         assert!(root.join("state.json").is_file());
+        assert_eq!(removed, valid.len());
+        for (id, _) in &valid {
+            assert!(!directory.path().join(id).exists(), "{id}");
+        }
+        if let Some(status) = status {
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
     }
 
     /// The VMM can outlive its launcher, and `remove_files` refuses its busy
