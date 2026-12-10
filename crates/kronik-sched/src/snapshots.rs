@@ -1117,10 +1117,11 @@ impl Node {
         let root = snapshots_dir(&storage.data_dir, branch);
         crate::durable::create_dir_all(&storage.data_dir, &root)
             .map_err(|e| io_err("snapshot directory", e))?;
-        let copy = self
-            .store()
-            .snapshot_to(tmp)
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")))?;
+        let copy = self.store().snapshot_to(tmp).map_err(|e| match e {
+            // An erasure waits for an open SQL turn: retry after it (#1459).
+            kronik_store::StoreError::Busy(m) => ApiError::new(ErrorCode::Unavailable, m),
+            e => ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")),
+        })?;
         let mut rel: Vec<PathBuf> = copy.files.clone();
         if let Some(s) = &self.secrets {
             let stage = s.stage_encrypted_snapshot(tmp).map_err(|e| {

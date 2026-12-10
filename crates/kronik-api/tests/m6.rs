@@ -108,3 +108,81 @@ async fn snapshots_and_integrity() {
         assert_eq!(s, 400, "through {bad}: {v}");
     }
 }
+
+/// Issue #1459: an erasure whose deletes wait for an open SQL turn holds
+/// back a snapshot and the state hash. Both answer a retryable
+/// `UNAVAILABLE` that says to retry once the turn has ended, not
+/// `INTERNAL` or `STORAGE_CORRUPT`, and both succeed after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_erasure_held_by_an_open_sql_turn_is_retryable() {
+    let dir = tempfile::Builder::new()
+        .prefix("api-m6-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let node = start_node(dir.path()).await;
+    let api = Arc::new(Api::new(node.clone()));
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("notes"), "reason": "r"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/actors/notes/n/messages",
+        json!({"name": "add", "text": "of user:1", "subject": "user:1", "reason": "r"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    // A turn between its statements, as one waiting on an effect.
+    let db = node.store().sql.get("notes/n").unwrap();
+    db.lock()
+        .unwrap()
+        .begin_turn(&kronik_store::sql::TurnOpts {
+            seed: [7; 32],
+            time_ms: 1,
+            default_subject: None,
+            migrate: false,
+            sql_budget: 1_000_000,
+            max_bytes: 0,
+        })
+        .unwrap();
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/privacy/erase",
+        json!({"subject": "user:1", "reason": "r"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    for (method, path, body) in [
+        ("POST", "/v1/snapshots", json!({"reason": "r"})),
+        ("GET", "/v1/integrity", Value::Null),
+    ] {
+        let (s, v) = call(&api, method, path, body).await;
+        assert_eq!(
+            (s, &v["error"]["code"]),
+            (503, &json!("UNAVAILABLE")),
+            "{v}"
+        );
+        let text = v.to_string();
+        assert!(text.contains("open SQL turn"), "{v}");
+        assert!(text.contains("retry once that turn has ended"), "{v}");
+        assert!(!text.contains("STORAGE_CORRUPT"), "{v}");
+        assert!(!text.contains("This is a bug"), "{v}");
+    }
+
+    db.lock().unwrap().end_turn(false).unwrap();
+    let (s, v) = call(&api, "POST", "/v1/snapshots", json!({"reason": "r"})).await;
+    assert_eq!(s, 200, "{v}");
+    let snap = kronik_sched::snapshots::snapshots_dir(dir.path(), node.branch())
+        .join(format!("{:020}", v["lsn"].as_u64().unwrap()));
+    assert!(!kronik_store::snapshot::holds_erased_sql(&snap).unwrap());
+    let (s, v) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+}

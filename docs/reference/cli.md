@@ -2954,6 +2954,9 @@ required, as for every mutation; the snapshot record itself is marked
 Nothing is taken when nothing has been applied since the last snapshot,
 unless that snapshot still holds SQL rows an erasure deletes: a new one then
 replaces it once the erasure's deletes have committed (#1457).
+While an erasure's deletes wait for an open SQL turn, no snapshot is taken:
+the command answers `UNAVAILABLE` and says to run it again once that turn
+has ended (#1459).
 Every snapshot also checkpoints the `--fork-mode sandbox` foreign actors
 (M14); `kronik foreign list` shows the newest checkpoint.
 
@@ -2985,6 +2988,9 @@ node gives the source's log hash, its state hash is the source's, and
 `through_lsn` in the JSON). Log first LSN is the oldest
 record retention has kept. The window is `[retention] history` back from
 the newest logical time; a fork point before the cutoff is refused.
+While an erasure's deletes wait for an open SQL turn, the state hash is
+not taken: the command answers `UNAVAILABLE` and says to run it again once
+that turn has ended (#1459).
 
 ```text
 $ kronik integrity
