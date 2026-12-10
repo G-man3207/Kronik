@@ -493,6 +493,30 @@ async fn a_refused_open_does_not_hold_its_actor_while_delivery_is_down() {
     assert!(sse_opens("refused") <= refused + 1);
 }
 
+/// #1431: an accept whose delivery's answer was lost is delivered again. The
+/// hub settled it the first time, so it is counted once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accept_delivered_again_is_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    // In step with the gateway, so the open does not wait for it.
+    open(&two).await;
+    let accepted = sse_opens("accepted");
+    two.link.answers_lost.store(true, Ordering::SeqCst);
+    let (id, waiter) = begin_as(&two, "user=ada", pb::ConnectionProtocol::Sse);
+    until("the hub settled the open", || {
+        two.zero.hub().live_stats(&id).is_some_and(|s| s.open)
+    })
+    .await;
+    two.link.answers_lost.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the handshake")
+        .unwrap();
+    assert!(r.committed(), "{:?}", r.outcome);
+    assert_eq!(sse_opens("accepted"), accepted + 1);
+}
+
 /// #1415: an open that its shard refused before queueing its turn, as when
 /// the blob of its request's body could not be brought there, did not get
 /// there. It is sent again while its client waits, and runs once.

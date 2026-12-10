@@ -578,12 +578,9 @@ impl Hub {
         } else {
             "failed"
         };
-        kronik_metrics::inc(
-            "kronik_connections_opened_total",
-            &[("kind", kind), ("protocol", protocol), ("result", result)],
-        );
         let mut abandoned = false;
         let mut unattached = false;
+        let mut again = false;
         // Another shard closes its own (`remote`).
         let local = self.node().is_none_or(|n| n.remote_shard(owner).is_none());
         let (restart, gauges) = {
@@ -603,7 +600,12 @@ impl Hub {
                     }
                     None
                 }
-                Some(_) => None,
+                // Settled already: a delivery sent again after its answer
+                // was lost (#1431).
+                Some(_) => {
+                    again = true;
+                    None
+                }
                 None => accept.filter(|_| local).map(|_| inner.restart_after_lsn),
             };
             if let Some(protocol) = opened {
@@ -611,6 +613,12 @@ impl Hub {
             }
             (restart, inner.take_gauges())
         };
+        if !again {
+            kronik_metrics::inc(
+                "kronik_connections_opened_total",
+                &[("kind", kind), ("protocol", protocol), ("result", result)],
+            );
+        }
         self.publish(gauges);
         if abandoned {
             self.close_host(&input.connection, pb::CloseCause::Abandoned);

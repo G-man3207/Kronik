@@ -48,7 +48,7 @@ its turn's record is durable, and then once and in seq order (§4.3); a
    no deadline. A refusal or a failed open is answered once its record is
    committed, after one try to deliver it, so the actor's next input does not
    wait for the hub; the gateway drops the opening row when the answer comes
-   (#1431).
+   (#1431). The hub counts an open once, whatever is delivered again.
 4. **Frames to clients.** A committed turn's operations go to the hub with the
    LSN of their record, and the turn ends once they are there; the hub takes a
    record once per connection. The log is the outbox: when a delivery fails,
