@@ -1453,6 +1453,118 @@ fn a_seen_secret_is_scrubbed_from_written_cells_without_scanning() {
     );
 }
 
+/// #1450: a seen secret in a text or blob primary key is replaced in that key
+/// and in every other cell of the row, whatever the key's place in the table.
+/// An integer key, and a text key without the secret, still find the row.
+#[test]
+fn a_seen_secret_in_a_primary_key_is_scrubbed_from_the_whole_row() {
+    let text = "sk-live-0123456789";
+    let other = "pk-test-9876543210";
+    let secrets: &[(&str, &[u8])] = &[("api", text.as_bytes()), ("pub", other.as_bytes())];
+    let blob = |s: &str| Value::Blob(s.as_bytes().to_vec());
+    let txt = |s: &str| Value::Text(s.into());
+    let bytes = |v: &Value| match v {
+        Value::Text(t) => t.as_bytes().to_vec(),
+        Value::Blob(b) => b.clone(),
+        _ => Vec::new(),
+    };
+    let cases: &[(&str, &str, &str, Vec<Value>)] = &[
+        (
+            "text key first",
+            "CREATE TABLE note (id TEXT PRIMARY KEY, body TEXT)",
+            "INSERT INTO note(id, body) VALUES (?1, ?2)",
+            vec![txt(text), txt(&format!("a {text} b"))],
+        ),
+        (
+            "blob key first",
+            "CREATE TABLE note (id BLOB PRIMARY KEY, body BLOB)",
+            "INSERT INTO note(id, body) VALUES (?1, ?2)",
+            vec![blob(text), blob(&format!("a {text} b"))],
+        ),
+        (
+            "text key between",
+            "CREATE TABLE note (body TEXT, id TEXT PRIMARY KEY, tail TEXT)",
+            "INSERT INTO note(body, id, tail) VALUES (?1, ?2, ?3)",
+            vec![txt(text), txt(text), txt(text)],
+        ),
+        (
+            "composite key, two secrets",
+            "CREATE TABLE note (a TEXT, b BLOB, body TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID",
+            "INSERT INTO note(a, b, body) VALUES (?1, ?2, ?3)",
+            vec![
+                txt(&format!("{text}/{other}")),
+                blob(&format!("{other}{text}")),
+                txt(&format!("{other} {text}")),
+            ],
+        ),
+        (
+            "text key without the secret",
+            "CREATE TABLE note (id TEXT PRIMARY KEY, body TEXT)",
+            "INSERT INTO note(id, body) VALUES (?1, ?2)",
+            vec![txt("plain"), txt(text)],
+        ),
+        (
+            "integer key",
+            "CREATE TABLE note (id INTEGER PRIMARY KEY, body TEXT)",
+            "INSERT INTO note(id, body) VALUES (?1, ?2)",
+            vec![Value::Integer(7), txt(text)],
+        ),
+    ];
+    for (name, create, insert, values) in cases {
+        let mut a = actor("pk");
+        commit_ok(
+            &mut a,
+            &opts(1, 1, true),
+            &[create, "CREATE TABLE warm (x TEXT)"],
+            1,
+        );
+        a.begin_turn(&opts(2, 2, false)).unwrap();
+        a.execute("INSERT INTO warm(x) VALUES ('warm')", &[])
+            .unwrap();
+        a.scrub(secrets).unwrap();
+        let warm = a.end_turn(true).unwrap();
+        a.apply(&warm, 2, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            a.scrub_memory().0.len(),
+            2,
+            "{name}: the secrets are not seen"
+        );
+
+        a.begin_turn(&opts(3, 3, false)).unwrap();
+        a.execute(insert, values).unwrap();
+        let changed = a.scrub(secrets).unwrap();
+        let cells = values
+            .iter()
+            .filter(|v| holds(&bytes(v), text.as_bytes()) || holds(&bytes(v), other.as_bytes()))
+            .count() as u64;
+        assert!(
+            changed >= cells,
+            "{name}: {changed} of {cells} cells changed"
+        );
+        let t = a.end_turn(true).unwrap();
+        for (_, cs) in &t.changesets {
+            assert!(
+                !holds(cs, text.as_bytes()),
+                "{name}: the log holds the secret"
+            );
+            assert!(
+                !holds(cs, other.as_bytes()),
+                "{name}: the log holds the other"
+            );
+        }
+        a.apply(&t, 3, &BTreeSet::new()).unwrap();
+        a.begin_turn(&opts(4, 4, false)).unwrap();
+        let rows = a.query("SELECT * FROM note", &[]).unwrap();
+        a.end_turn(false).unwrap();
+        assert_eq!(rows.values.len(), 1, "{name}: the row is gone");
+        for cell in &rows.values[0] {
+            let cell_bytes = bytes(cell);
+            assert!(!holds(&cell_bytes, text.as_bytes()), "{name}: {cell:?}");
+            assert!(!holds(&cell_bytes, other.as_bytes()), "{name}: {cell:?}");
+        }
+    }
+}
+
 /// #198: the one-time scan is remembered in the actor database, so a restart
 /// does not scan again.
 #[test]

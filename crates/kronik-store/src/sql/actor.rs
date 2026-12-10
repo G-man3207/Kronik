@@ -1158,7 +1158,7 @@ impl SqlActor {
                 continue;
             }
             match self.row_key(change)? {
-                Some(key) => changed += self.scrub_row(&change.table, &key, secrets)?,
+                Some(mut key) => changed += self.scrub_row(&change.table, &mut key, secrets)?,
                 // No key to name the row: scan that table, not the others.
                 None => changed += self.scrub_one_table(&change.table, secrets)?,
             }
@@ -1170,7 +1170,7 @@ impl SqlActor {
         let cols = self.table_columns(table)?;
         let mut changed = 0u64;
         for col in &cols {
-            changed += self.scrub_column(table, col, secrets, "", &[])?;
+            changed += self.scrub_column(table, col, secrets, &mut [])?;
         }
         Ok(changed)
     }
@@ -1178,33 +1178,39 @@ impl SqlActor {
     fn scrub_row(
         &mut self,
         table: &str,
-        key: &[(String, Value)],
+        key: &mut [(String, Value)],
         secrets: &[(&str, &[u8])],
     ) -> Result<u64, String> {
         let cols = self.table_columns(table)?;
-        let pred = key
-            .iter()
-            .enumerate()
-            .map(|(i, (col, _))| format!("{} = ?{}", quote_ident(col), i + 3))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let extra = format!("{pred} AND ");
-        let params: Vec<Value> = key.iter().map(|(_, value)| value.clone()).collect();
         let mut changed = 0u64;
         for col in &cols {
-            changed += self.scrub_column(table, col, secrets, &extra, &params)?;
+            changed += self.scrub_column(table, col, secrets, key)?;
         }
         Ok(changed)
     }
 
+    /// Scrubs `col` in every row, or only in the row whose primary key is
+    /// `key` when that is not empty. A scrub can rewrite a text or blob key
+    /// column, so each update returns the row's key and `key` takes it: the
+    /// next column and the next secret still find the row (#1450).
     fn scrub_column(
         &mut self,
         table: &str,
         col: &str,
         secrets: &[(&str, &[u8])],
-        extra_where: &str,
-        extra: &[Value],
+        key: &mut [(String, Value)],
     ) -> Result<u64, String> {
+        let names: Vec<String> = key.iter().map(|(name, _)| quote_ident(name)).collect();
+        let extra_where: String = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{name} = ?{} AND ", i + 3))
+            .collect();
+        let returning = if names.is_empty() {
+            String::new()
+        } else {
+            format!(" RETURNING {}", names.join(", "))
+        };
         let table = quote_ident(table);
         let col = quote_ident(col);
         let mut changed = 0u64;
@@ -1218,11 +1224,10 @@ impl SqlActor {
                 };
                 let sql = format!(
                     "UPDATE {table} SET {col} = {assign} \
-                     WHERE {extra_where}typeof({col}) = 'text' AND instr({col}, ?1) > 0"
+                     WHERE {extra_where}typeof({col}) = 'text' AND instr({col}, ?1) > 0{returning}"
                 );
-                let mut params = vec![Value::Text(text.to_owned()), Value::Text(marker.clone())];
-                params.extend(extra.iter().cloned());
-                changed += self.exec_scrub(&sql, &params)?;
+                let head = [Value::Text(text.to_owned()), Value::Text(marker.clone())];
+                changed += self.exec_scrub(&sql, head, key)?;
             }
             // A blob needle makes instr() compare bytes. The host's replace
             // answers a blob, byte for byte. A wipe binds a blob so the cell
@@ -1234,26 +1239,41 @@ impl SqlActor {
             };
             let sql = format!(
                 "UPDATE {table} SET {col} = {assign} \
-                 WHERE {extra_where}typeof({col}) = 'blob' AND instr({col}, ?1) > 0"
+                 WHERE {extra_where}typeof({col}) = 'blob' AND instr({col}, ?1) > 0{returning}"
             );
             let replacement = if wipe {
                 Value::Blob(marker.into_bytes())
             } else {
                 Value::Text(marker)
             };
-            let mut params = vec![Value::Blob(value.to_vec()), replacement];
-            params.extend(extra.iter().cloned());
-            changed += self.exec_scrub(&sql, &params)?;
+            changed += self.exec_scrub(&sql, [Value::Blob(value.to_vec()), replacement], key)?;
         }
         Ok(changed)
     }
 
-    fn exec_scrub(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
+    /// Runs one scrub update with `head` as ?1 and ?2 and `key`'s values after
+    /// them. A row the update returns is the changed row's key as it is now.
+    fn exec_scrub(
+        &mut self,
+        sql: &str,
+        head: [Value; 2],
+        key: &mut [(String, Value)],
+    ) -> Result<u64, String> {
         lock(&self.shared).host = true;
         let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
-        let n = stmt
-            .execute(rusqlite::params_from_iter(params.iter()))
-            .map_err(|e| e.to_string())? as u64;
+        let params = head
+            .into_iter()
+            .chain(key.iter().map(|(_, value)| value.clone()));
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(params))
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            for (i, (_, value)) in key.iter_mut().enumerate() {
+                *value = row.get(i).map_err(|e| e.to_string())?;
+            }
+        }
+        drop(rows);
+        let n = self.conn.changes();
         #[cfg(test)]
         {
             self.last_scrub_fullscan_steps = self.last_scrub_fullscan_steps.saturating_add(

@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A seen secret in a text or blob primary key is scrubbed from the whole
+  row (#1450).** Once a secret had been scanned for, a later turn replaced it
+  only in the rows it wrote, one column at a time, finding the row by the key
+  the changeset named. When the secret was in a text or blob primary-key
+  column, the first update rewrote the key, and the updates of the columns
+  after it matched no row: the secret stayed in those cells, in the changeset
+  sealed into the log and in the actor database. Each update now returns the
+  row's key, and the next one uses it, so every column of the row is scrubbed,
+  with a composite key or more than one secret too. An integer key, a key
+  without the secret, and a table without a primary key are scrubbed as
+  before.
+
 - **A request's sealable path, query or parameter value with a plain copy
   does not decode (#1444).** A `TurnBegin`, `TurnRecord` or connection open
   whose `HttpInput` set `sealed_path` and a non-empty `path`, `sealed_query`
