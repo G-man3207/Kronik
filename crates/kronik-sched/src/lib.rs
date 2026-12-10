@@ -145,6 +145,11 @@ pub struct NodeConfig {
     #[cfg(test)]
     #[doc(hidden)]
     pub test_fail_erasure_commit: bool,
+    /// Test hook: every read of an open turn's recorded effects for its
+    /// re-run or close fails, and is counted here (#1430).
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub test_fail_recorded_effects: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// `privacy.keystore_backup_retention` (default 30 days). Erasure
     /// completion and keystore backup expiry use this window.
     pub keystore_backup_retention: Duration,
@@ -341,6 +346,8 @@ impl Default for NodeConfig {
             test_hold_open_connections: None,
             #[cfg(test)]
             test_fail_erasure_commit: false,
+            #[cfg(test)]
+            test_fail_recorded_effects: None,
             keystore_backup_retention: Duration::from_secs(30 * 86_400),
             sql_bytes_per_actor: 1 << 30,
             disk_reserve: 0,

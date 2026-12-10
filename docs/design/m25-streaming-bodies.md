@@ -251,7 +251,9 @@ store below the reserve cannot finish by waiting: after five attempts in a
 row that began with room and met the reserve anyway, its caller gets
 `BLOB_STORE_FULL` and the worker does not run that actor's later inputs;
 nothing is recorded, so an open turn is re-run at the next start, and a
-message stays in the mailbox and a timer in `timers`, ahead of them.
+message stays in the mailbox and a timer in `timers`, ahead of them. A
+retry of a turn that wrote its `TurnBegin` and stops on another error
+(its `open_effects` cannot be read) holds the actor the same way (#1430).
 
 ## 5. The WIT and the turn host
 
