@@ -12,6 +12,7 @@
 //! `..` are rejected. Setuid and setgid bits are cleared. Lifted from spike
 //! C's `oci-tool` and hardened.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as _;
 use std::ffi::OsString;
@@ -328,21 +329,23 @@ pub struct UnpackStats {
     pub setid_cleared: u64,
 }
 
-/// Counts bytes through the decoder and fails once the budget is spent.
-struct Budget<R> {
+/// Counts bytes through the decoder and fails once the budget is spent. The
+/// budget is shared by every layer of an image, and `apply_layer_inner`
+/// also charges it the bytes of a file that the layer does not hold.
+struct Budget<'a, R> {
     inner: R,
-    remaining: u64,
+    remaining: &'a Cell<u64>,
     exceeded: bool,
 }
 
-impl<R: Read> Read for Budget<R> {
+impl<R: Read> Read for Budget<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        if n as u64 > self.remaining {
+        let Some(left) = self.remaining.get().checked_sub(n as u64) else {
             self.exceeded = true;
             return Err(io::Error::other("the image exceeds the unpack byte limit"));
-        }
-        self.remaining -= n as u64;
+        };
+        self.remaining.set(left);
         Ok(n)
     }
 }
@@ -426,6 +429,7 @@ pub fn unpack(
         .map_err(|e| io_error(format!("chmod {}", rootfs.display()), e))?;
     let mut stats = UnpackStats::default();
     let mut directories = HashMap::new();
+    let budget = Cell::new(limits.max_bytes);
     for (i, (layer, diff_id)) in image.layers.iter().zip(&image.diff_ids).enumerate() {
         let what = || format!("layer {i} ({})", layer.digest);
         let codec = layer_codec(&layer.media_type)?;
@@ -438,11 +442,17 @@ pub fn unpack(
         };
         let mut reader = Budget {
             inner: HashingReader::new(decoded),
-            remaining: limits.max_bytes - stats.bytes.min(limits.max_bytes),
+            remaining: &budget,
             exceeded: false,
         };
-        let mut result =
-            apply_layer_inner(rootfs, &mut reader, &mut stats, limits, &mut directories);
+        let mut result = apply_layer_inner(
+            rootfs,
+            &mut reader,
+            &budget,
+            &mut stats,
+            limits,
+            &mut directories,
+        );
         if result.is_ok() {
             // Trailing padding after the end-of-archive marker is part of
             // the diff_id.
@@ -697,14 +707,17 @@ fn apply_layer(
     limits: &UnpackLimits,
 ) -> Result<(), ImageError> {
     let mut directories = HashMap::new();
-    apply_layer_inner(root, reader, stats, limits, &mut directories)?;
+    let budget = Cell::new(limits.max_bytes);
+    apply_layer_inner(root, reader, &budget, stats, limits, &mut directories)?;
     finish_directories(root, &directories)
 }
 
-/// Applies one uncompressed layer tarball to `root`.
+/// Applies one uncompressed layer tarball to `root`. `budget` is what is left
+/// of `limits.max_bytes`; `reader` already spends it on the bytes it reads.
 fn apply_layer_inner(
     root: &Path,
     reader: impl Read,
+    budget: &Cell<u64>,
     stats: &mut UnpackStats,
     limits: &UnpackLimits,
     directories: &mut HashMap<PathBuf, DirectoryMetadata>,
@@ -864,6 +877,18 @@ fn apply_layer_inner(
                 stats.setid_cleared += setid;
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
+                // A file costs its logical size. `tar` fills the holes of a
+                // GNU sparse member with zeros that are not in the layer, so
+                // the reader never counts them: the size is checked before
+                // anything is written, and charged in full after the copy.
+                let size = entry.size();
+                let left = budget.get();
+                if size > left {
+                    return Err(invalid(format!(
+                        "the image unpacks to more than {} bytes",
+                        limits.max_bytes
+                    )));
+                }
                 if remove_any(&dest)? {
                     directories.retain(|path, _| !path.starts_with(&dest_rel));
                 }
@@ -875,6 +900,7 @@ fn apply_layer_inner(
                     .open(&dest)
                     .map_err(io_ctx)?;
                 copy_entry(&mut entry, &mut file, &what)?;
+                budget.set(budget.get().min(left - size));
                 if let Some((uid, gid)) = owners {
                     fchown(&file, Some(uid), Some(gid))
                         .map_err(|e| io_ctx(unmapped_owner(e, uid, gid)))?;
@@ -1473,6 +1499,9 @@ mod tests {
         Owned(&'a str, u32, u64, u64),
         /// A directory with a mode.
         DirMode(&'a str, u32),
+        /// A GNU sparse file of this logical size: one 512-byte block of
+        /// `x` at its end, after a hole the archive does not hold.
+        Sparse(&'a str, u64),
     }
 
     fn layer(entries: &[E]) -> Vec<u8> {
@@ -1529,6 +1558,15 @@ mod tests {
                     h.set_mode(*mode);
                     h.set_size(0);
                     b.append_data(&mut h, p, io::empty()).unwrap();
+                }
+                E::Sparse(p, size) => {
+                    h.set_entry_type(tar::EntryType::GNUSparse);
+                    h.set_size(512);
+                    let gnu = h.as_gnu_mut().unwrap();
+                    gnu.set_real_size(*size);
+                    gnu.sparse[0].set_offset(size - 512);
+                    gnu.sparse[0].set_length(512);
+                    b.append_data(&mut h, p, &[b'x'; 512][..]).unwrap();
                 }
             }
         }
@@ -1834,9 +1872,11 @@ mod tests {
         let bytes = tar.into_inner().unwrap();
         let mut stats = UnpackStats::default();
         let mut directories = HashMap::new();
+        let budget = Cell::new(u64::MAX);
         apply_layer_inner(
             tmp.path(),
             bytes.as_slice(),
+            &budget,
             &mut stats,
             &no_owners(),
             &mut directories,
@@ -1846,6 +1886,7 @@ mod tests {
         apply_layer_inner(
             tmp.path(),
             later.as_slice(),
+            &budget,
             &mut stats,
             &no_owners(),
             &mut directories,
@@ -2168,6 +2209,70 @@ mod tests {
         let stats = unpack(&store, &image, &tmp.path().join("r3"), &no_owners()).unwrap();
         assert_eq!(stats.entries, 3);
         assert!(stats.bytes > 10_000);
+    }
+
+    /// `tar` fills a GNU sparse member's holes with zeros the layer does not
+    /// hold (#1497): they count against `max_bytes` with the layer's bytes,
+    /// over every member and layer, and an oversized member fails before its
+    /// file is written.
+    #[test]
+    fn sparse_holes_count_against_the_byte_limit() {
+        const MIB: u64 = 1 << 20;
+        let tmp = temp_dir();
+        let store = new_store(&tmp);
+        let image = |layers: &[&[E]]| {
+            let layers: Vec<_> = layers
+                .iter()
+                .map(|entries| TestLayer {
+                    media_type: MEDIA_LAYER_TAR,
+                    tar: layer(entries),
+                })
+                .collect();
+            Image::open(&store, &store_image(&store, &layers, None)).unwrap()
+        };
+        let limited = |max_bytes| UnpackLimits {
+            max_bytes,
+            ..no_owners()
+        };
+        let mut n = 0;
+        let mut unpack_into = |image: &Image, max_bytes| {
+            n += 1;
+            let root = tmp.path().join(format!("r{n}"));
+            (unpack(&store, image, &root, &limited(max_bytes)), root)
+        };
+
+        // One member: its archive is far below the limit, its logical size
+        // above it.
+        let one = image(&[&[E::Sparse("big", 4 * MIB)]]);
+        assert!(layer(&[E::Sparse("big", 4 * MIB)]).len() < 4096);
+        let (result, root) = unpack_into(&one, MIB);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains(&format!("more than {MIB} bytes")), "{err}");
+        assert!(!root.join("big").exists());
+        // Above its logical size it is written in full, inside the limit.
+        let (result, root) = unpack_into(&one, 5 * MIB);
+        result.unwrap();
+        let written = fs::read(root.join("big")).unwrap();
+        assert_eq!(written.len() as u64, 4 * MIB);
+        assert!(written[..written.len() - 512].iter().all(|&b| b == 0));
+        assert!(written[written.len() - 512..].iter().all(|&b| b == b'x'));
+
+        // Members that each fit are counted together, in one layer or across
+        // layers.
+        let two = [E::Sparse("a", 3 * MIB), E::Sparse("b", 3 * MIB)];
+        for image in [image(&[&two]), image(&[&two[..1], &two[1..]])] {
+            let (result, root) = unpack_into(&image, 4 * MIB);
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("more than {} bytes", 4 * MIB)),
+                "{err}"
+            );
+            assert!(root.join("a").exists());
+            assert!(!root.join("b").exists());
+            let (result, root) = unpack_into(&image, 7 * MIB);
+            result.unwrap();
+            assert_eq!(fs::metadata(root.join("b")).unwrap().len(), 3 * MIB);
+        }
     }
 
     #[test]

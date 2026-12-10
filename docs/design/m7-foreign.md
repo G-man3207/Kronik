@@ -169,10 +169,12 @@ systemd and stays.
   rootfs, `..` never leaves it, entries containing `..` are rejected, files
   are created with `O_CREAT|O_EXCL`, hard links must point inside the
   rootfs. Device nodes and FIFOs are skipped. An image that unpacks to more
-  than 8 GiB or 1 000 000 entries is rejected. Owners and modes come from
-  the tar headers, without setuid and setgid (the sticky bit stays): a
-  foreign actor needs neither, and no setid file comes from an image
-  (ADR 0027).
+  than 8 GiB or 1 000 000 entries is rejected; a file counts its logical
+  size, so the holes of a GNU sparse file, which the layer does not hold,
+  count too, and a file over what is left fails before it is written.
+  Owners and modes come from the tar headers, without setuid and setgid
+  (the sticky bit stays): a foreign actor needs neither, and no setid file
+  comes from an image (ADR 0027).
 - **`config.json`** from the image config plus the record: `Entrypoint` +
   `Cmd`, `Env` (secrets override image variables of the same name; a
   default `PATH` if missing), `WorkingDir` (created if missing), `User`
