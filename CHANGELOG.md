@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A deferred erasure whose delete fails stays pending, and retention does
+  not skip it (#1452).** An erasure applied while a turn of the actor had its
+  savepoint open ran its deletes when the turn ended. When they failed, the
+  erasure was dropped from the queue, with every erasure queued after it,
+  though `state.db` already had it. Retention's idle raise then stamped the
+  actor database past the erasure with the rows still in it, so the next
+  snapshot published them, and once the log was deleted no start could
+  replay the record. The failed erasure and the ones after it now stay
+  queued and run again before the actor's next turn and in the idle raise.
+  Until they succeed, the raise leaves that database alone and retention
+  keeps the log, snapshots and the state hash wait as for an open turn, and
+  the connection is not closed to make room for another actor's.
+
 - **An erasure deletes a child of the same subject whose `ON DELETE SET
   NULL` would fail, whatever the tables are called (#1451).** The erasure
   deleted the subject's rows table by table in name order. When a parent

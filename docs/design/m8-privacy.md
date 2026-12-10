@@ -240,6 +240,9 @@ without it.
      returned from it: the actor file still holds the rows (#1277). The
      subject index keeps the actor until the delete commits, so a stop in
      between finds it again, also after a failed `Erasure` commit (#1425).
+     A delete that fails when the turn ends stays queued and runs again
+     before the actor's next turn and in retention's idle raise, which does
+     not stamp the file past it meanwhile (#1452).
    - A turn that ended its SQL before the erasure and is recorded after it
      may reference a row that went, or change one. Its record is tried in a
      savepoint that is rolled back, under the fence, and if it does not apply

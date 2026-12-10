@@ -274,7 +274,10 @@ before anything moves into place.
   are written, one row each. A crash before the delete loses nothing; a crash
   after a delete leaves a log that every database reaches. A database a turn
   has open (its savepoint would roll the stamp back) is retried briefly and
-  then stops the pass, as does a missing file.
+  then stops the pass, as does a missing file. So does a database whose
+  deferred erasure failed: `state.db` has the erasure and the file still has
+  the rows, and a stamp would skip the erasure. The pass runs that delete
+  again first, outside the apply lock (#1452).
 - **A window cut short.** A proposal's `--window` can reach back before
   what the log and snapshots still hold, or before the history window. The
   fork then starts at the oldest point it may take: the oldest usable

@@ -770,6 +770,13 @@ impl SqlActor {
     }
 
     pub fn begin_turn(&mut self, opts: &TurnOpts) -> rusqlite::Result<()> {
+        // The turn must not read the rows of an erasure whose delete failed.
+        self.retry_deferred_erasures().map_err(|e| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(e),
+            )
+        })?;
         self.vfs.set_time_ms(opts.time_ms);
         {
             let mut g = lock(&self.shared);
@@ -1023,15 +1030,29 @@ impl SqlActor {
     /// state hash that copied the pre-delete files discards itself. The
     /// apply lock is not taken: a snapshot holds it and then this actor's
     /// mutex.
+    ///
+    /// A delete that fails stays queued, with the ones after it: `state.db`
+    /// already has the erasure, so the rows still have to go (#1452).
     fn run_deferred_erasures(&mut self) -> Result<(), String> {
-        if self.deferred_erasures.is_empty() {
+        if self.deferred_erasures.is_empty() || self.session.is_some() {
             return Ok(());
         }
         let _cut = self.sql_cut.as_ref().map(crate::SqlCut::begin);
-        for (subject, lsn) in std::mem::take(&mut self.deferred_erasures) {
+        while let Some((subject, lsn)) = self.deferred_erasures.first().cloned() {
             self.erase_subject(&subject, lsn)?;
+            self.deferred_erasures.remove(0);
         }
         Ok(())
+    }
+
+    /// Runs the erasures a failed deferred delete left queued, when no turn
+    /// or overlay has the connection: before the next turn reads the rows,
+    /// and in the idle raise ([`crate::Store::raise_idle_sql`]).
+    pub(crate) fn retry_deferred_erasures(&mut self) -> Result<(), String> {
+        if !self.conn.is_autocommit() {
+            return Ok(());
+        }
+        self.run_deferred_erasures()
     }
 
     /// Replaces exact occurrences of each secret with `[secret:<name>]`
@@ -1726,7 +1747,8 @@ impl SqlActor {
     /// Until then the database's applied LSN stays below `lsn`, so a stop
     /// in between replays the erasure. A snapshot and a state hash are not
     /// published in that window: the cut would keep the rows and then skip
-    /// the record (issue #1277).
+    /// the record (issue #1277). A deferred delete that fails stays queued
+    /// and runs again when the connection is idle (#1452).
     pub fn erase_subject(&mut self, subject: &str, lsn: u64) -> Result<u64, String> {
         let (n, checkpoint) = self.erase_subject_at(subject, lsn)?;
         if checkpoint {
@@ -2139,12 +2161,14 @@ impl SqlActor {
     /// Which secrets were scanned is the `_kronik_scrubbed` table now
     /// connected, not the set from the database just discarded (#1284). A
     /// failed read clears that set: a retry that skips the copy must not
-    /// keep the old scans.
+    /// keep the old scans. An erasure still queued for the old bytes is
+    /// dropped: run on the new ones, it would lower their applied LSN (#1452).
     pub fn reset_caches(&mut self) -> rusqlite::Result<()> {
         let seen = load_scrubbed(&self.conn);
         self.subject_cols.clear();
         self.has_triggers = None;
         self.pending_scrub = None;
+        self.deferred_erasures.clear();
         self.seen_secrets = match &seen {
             Ok(ids) => ids.clone(),
             Err(_) => HashSet::new(),
