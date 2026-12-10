@@ -642,7 +642,9 @@ normal turn. A turn with no blob host traps with `NOT_IMPLEMENTED`.
   turn may use: retain it, send it, or return it as a body. A writer that is
   dropped, or still open when the turn ends, is discarded. A turn holds at
   most 64 writers open at once: constructing another traps (finished and
-  dropped writers do not count).
+  dropped writers do not count). Every blob a `finish` or `put` makes costs
+  the turn's blob budget one 64 KiB frame on top of its bytes, as the host
+  writes its header and syncs it even when it is empty or already stored.
 - **Quota.** The bytes one turn stores in blobs, with `put` or a writer, may
   not pass the kind's `blob_bytes_per_actor`; a call that would is
   `quota-exceeded` and stores nothing. A refused `finish` stores no blob,
@@ -704,7 +706,7 @@ host either records it or derives it from what it recorded (I1, I2):
 | Effect response (M2) | 10 MiB | `too-large` |
 | Everything one turn records: its input, effects and their results, state writes, messages, timers, SQL changes and output | 128 MiB, one log record; not a setting | A new effect that no longer fits does not happen and the turn fails with `TURN_TOO_LARGE`; a response larger than what is left is `too-large`; a turn whose writes, messages, SQL changes or output do not fit fails with `TURN_TOO_LARGE` |
 | Table elements | 100,000 per table; not a setting | `table.grow` returns -1; a component that declares a larger table is refused at deploy |
-| Blob bytes a turn reads and writes (M25), reads counted in whole 64 KiB frames; a refusal does not count | 64 per unit of the fuel limit | The turn fails with `FUEL_EXHAUSTED` |
+| Blob bytes a turn reads and writes (M25), reads counted in whole 64 KiB frames, and each blob it finishes as one more frame; a refusal does not count | 64 per unit of the fuel limit | The turn fails with `FUEL_EXHAUSTED` |
 | Blob writers open at once in one turn (M25) | 64 | Constructing another traps |
 
 Fuel, memory (which also sets the host-buffer budget), message and state

@@ -57,7 +57,8 @@ use wasmtime_wasi_io::bindings::wasi::io::{poll, streams};
 use wasmtime_wasi_io::streams::{DynInputStream, DynOutputStream, StreamError, StreamResult};
 
 use super::blobs::{
-    BLOB_FRAME_BYTES, BlobHost, BlobHostError, MAX_BLOB_CALL_BYTES, MAX_OPEN_WRITERS, read_charge,
+    BLOB_FINISH_BYTES, BLOB_FRAME_BYTES, BlobHost, BlobHostError, MAX_BLOB_CALL_BYTES,
+    MAX_OPEN_WRITERS, read_charge,
 };
 use super::{
     FetchBody, FetchHeader, FetchOutcome, FetchRequest, FetchResponseBody, LogEvent, TurnHost,
@@ -525,7 +526,7 @@ impl TurnHost {
                 return Ok(Some(self.over_quota()));
             }
             self.ensure_blob_io(piece.len() as u64)?;
-            match host.write(writer, piece.to_vec(), self.blob_room()).await {
+            match host.write(writer, piece.to_vec(), self.blob_room(0)).await {
                 Ok(stored) => self.charge_stored(stored)?,
                 Err(BlobHostError::Over(needed)) => {
                     self.over(needed)?;
@@ -578,10 +579,12 @@ impl TurnHost {
             None => (FetchBody::Inline(p.bytes), self.subject.clone()),
             Some(writer) => {
                 let host = self.blob_reader()?;
+                // As a guest's `finish`, the store syncs a file (#1482).
+                self.ensure_blob_io(BLOB_FINISH_BYTES)?;
                 self.blob_state.open.retain(|open| *open != writer);
-                match host.finish(writer, self.blob_room()).await {
+                match host.finish(writer, self.blob_room(BLOB_FINISH_BYTES)).await {
                     Ok((blob, tail)) => {
-                        self.charge_stored(tail)?;
+                        self.charge_finished(tail)?;
                         let replaced = host.replaced(writer);
                         if replaced > 0 {
                             self.warn(format!(
@@ -1341,10 +1344,15 @@ mod tests {
                     assert_eq!(created, std::slice::from_ref(&before));
                     assert_eq!(blob.subject, before);
                     assert_eq!(req.subject, before, "{before:?} then {after:?}");
+                    // The finish of the spool pays for its sync (#1482).
+                    let stored = host.blob_state.created;
+                    assert_eq!(stored, 2 * chunk as u64);
+                    assert_eq!(host.blob_state.moved, stored + BLOB_FINISH_BYTES);
                 }
                 FetchBody::Inline(bytes) => {
                     assert_eq!(bytes.len(), 2 * chunk);
                     assert!(created.is_empty());
+                    assert_eq!(host.blob_state.moved, 0);
                     assert_eq!(req.subject, after, "{before:?} then {after:?}");
                 }
                 FetchBody::NotHeld { .. } => panic!("not held"),

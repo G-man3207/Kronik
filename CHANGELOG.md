@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An empty blob now spends the turn's blob I/O budget (#1482).** The
+  store writes a blob's header and syncs its file when the blob is
+  finished, also when it is empty or already stored, but the turn's I/O
+  budget (fuel × 64) only counted the bytes a call moved. A `put` of no
+  bytes, or a writer finished without a write, synced a file for free, so a
+  loop of them synced one file per call until the turn's Wasm fuel ran
+  out. Every blob a turn finishes (`put`,
+  a writer's `finish`, a spooled `wasi:http` request body) now costs one
+  64 KiB frame of that budget on top of its bytes, checked before the store
+  is called: such a loop stops with `FUEL_EXHAUSTED` after 48,828 blobs. A
+  refused finish still costs nothing, and the create quota
+  (`blob_bytes_per_actor`) is unchanged.
+
 - **A `call` that is never enqueued no longer keeps its blobs in the
   turn's quota (#1480).** A `call` charges its request and compensation
   blobs against `blob_bytes_per_actor` before it is enqueued (#1311), and

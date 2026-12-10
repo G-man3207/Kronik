@@ -39,6 +39,7 @@ struct MemBlobs {
     discarded: Mutex<Vec<u64>>,
     reads: AtomicU64,
     grow: AtomicU64,
+    finishes: AtomicU64,
 }
 
 impl MemBlobs {
@@ -110,6 +111,7 @@ impl BlobHost for MemBlobs {
         writer: u64,
         _room: u64,
     ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
+        self.finishes.fetch_add(1, Ordering::Relaxed);
         let bytes = self.writers.lock().unwrap().remove(&writer).unwrap();
         let blob = self.store(bytes);
         Box::pin(async move { Ok((blob, 0)) })
@@ -600,6 +602,31 @@ async fn the_bytes_a_turn_creates_are_the_bytes_the_store_kept() {
         .run_limited(http("put", "size=13", inline(b"")), small, true)
         .await;
     assert!(answer(&put).ends_with(" 949"), "{}", answer(&put));
+}
+
+/// Issue #1482: the store writes a header and syncs a file for every blob
+/// it finishes, even an empty one. A guest that finishes empty blobs in a
+/// loop, with `put` or a writer that writes nothing, at the default fuel,
+/// stops with `FUEL_EXHAUSTED` once those finishes have spent the blob I/O
+/// budget, long before its Wasm fuel; the store is not asked to finish the
+/// blob past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_blobs_spend_the_blob_budget() {
+    use kronik_runtime::{BLOB_BYTES_PER_FUEL, BLOB_FINISH_BYTES};
+    let w = world();
+    let fuel = TurnLimits::default().fuel;
+    let finishes = fuel * BLOB_BYTES_PER_FUEL / BLOB_FINISH_BYTES;
+    for via in ["writer", "put"] {
+        let before = w.blobs.finishes.load(Ordering::Relaxed);
+        let out = w
+            .run(http("empty-blobs", &format!("via={via}"), inline(b"")))
+            .await;
+        assert_eq!(out.outcome.error_code, "FUEL_EXHAUSTED", "{via}");
+        let after = w.blobs.finishes.load(Ordering::Relaxed);
+        assert_eq!(after - before, finishes, "{via}");
+        assert!(out.fuel_used < fuel / 2, "{via}: {}", out.fuel_used);
+        assert!(w.blobs.writers.lock().unwrap().is_empty(), "{via}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
