@@ -2972,6 +2972,12 @@ impl ReplayGate {
                     )
                 };
                 let answer = match &self.dispatch {
+                    // As `answer` refuses a saved answer to it (#1509).
+                    ReplayDispatch::RecordedOnly
+                        if crate::simulators::has_secret_header(&request) =>
+                    {
+                        None
+                    }
                     ReplayDispatch::RecordedOnly => model
                         .cached_answer(&cap, &fp)
                         .map_err(model_error)?

@@ -1234,6 +1234,17 @@ fn qualify_legacy_answer(
     .map_err(|error| ApiError::new(ErrorCode::SecretUnavailable, error.to_string()))
 }
 
+/// Whether a request carries a secret header, which the model client refuses
+/// (m12-simulators §3.3), with a saved answer or without one.
+pub fn has_secret_header(req: &pb::HttpEffectRequest) -> bool {
+    req.headers.iter().any(|header| {
+        matches!(
+            header.value.as_ref(),
+            Some(pb::http_effect_header::Value::Secret(_))
+        )
+    })
+}
+
 /// Read immutable cache data before publication; its final callback only moves.
 fn deliver_model_result(
     source: &ModelSecretSnapshot,
@@ -1422,6 +1433,12 @@ impl ModelAccess {
         if let Some(slot) = existing.as_ref()
             && let Some(saved) = slot.answer.get()
         {
+            // The fingerprint leaves out `authorization` and `cookie`, so a
+            // clean request's saved answer would also match one with a
+            // secret header: refuse it here too, and keep the answer (#1509).
+            if has_secret_header(req) {
+                return deliver_model_result(&source, original, Ok(None));
+            }
             if slot.source_fingerprint.is_none() {
                 qualify_legacy_answer(source.snapshot(), saved)?;
             }
@@ -1441,12 +1458,7 @@ impl ModelAccess {
             return Err(source_scope_error());
         };
         publication.check_current()?;
-        if req.headers.iter().any(|header| {
-            matches!(
-                header.value.as_ref(),
-                Some(pb::http_effect_header::Value::Secret(_))
-            )
-        }) {
+        if has_secret_header(req) {
             return deliver_model_result(&source, original, Ok(None));
         }
         let redact_error =

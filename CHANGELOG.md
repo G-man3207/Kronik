@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cached model answer is no longer served to a request with a secret
+  header (#1509).** The model simulator refuses a request that carries a
+  secret header (m12-simulators §3.3), but only when the answer was not
+  already cached. The cache key is the request's fingerprint, which leaves
+  out `authorization` and `cookie`, so a GET with a secret one of those
+  matched the answer to the same GET without it, and the diff graded it
+  `model`. Such a request now fails closed (`replay: no recording`) whether
+  or not the answer is cached, the model is not called, and the cached answer
+  stays for the same request without a secret header.
+
 - **A fork's live GET no longer reaches a port the fetch gate refuses, and
   the live allowlist matches a host as its grant spells it (#1508).** A fork
   admitted an unrecorded `GET` to a `[fork] live_allowlist` host on the host
