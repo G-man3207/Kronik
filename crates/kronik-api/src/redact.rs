@@ -10,7 +10,8 @@
 //!   with `pii:read` get that far).
 //! - Callers without `pii:read` never see a subject id: [`redact`] drops
 //!   the subject of every value for them, and [`redact_turn`] that of every
-//!   blob reference (M26 §9.5; its keyed hash reveals nothing).
+//!   blob reference (M26 §9.5; its keyed hash reveals nothing) and of a
+//!   connection accept (M24 §12).
 
 use kronik_privacy::sealer::{Opened, Sealer};
 use kronik_proto::log::v1 as pb;
@@ -69,11 +70,17 @@ pub fn is_erased(s: &pb::Sealable, sealer: &Sealer) -> bool {
 }
 
 /// [`redact`] for every value of a turn record; without `pii` the blob
-/// references lose their subject too.
+/// references and a connection accept lose their subject too, as the
+/// connections API drops it (#1517).
 pub fn redact_turn(t: &mut pb::TurnRecord, sealer: &Sealer, pii: bool) {
     kronik_proto::sealables::turn_mut(t, &mut |s| redact(s, sealer, pii));
     if !pii {
         kronik_proto::blobs::turn_mut(t, &mut |r| r.subject = None);
+        if let Some(pb::outcome::Output::Accept(a)) =
+            t.outcome.as_mut().and_then(|o| o.output.as_mut())
+        {
+            a.subject = None;
+        }
     }
 }
 

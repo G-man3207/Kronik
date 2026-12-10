@@ -3438,6 +3438,9 @@ mod connection_turn_json_tests {
             },
         ];
         let original = open.clone();
+        let sealer = kronik_privacy::sealer::Sealer::plain();
+        // As `main_turn` and `fork_turn_json` render it.
+        redact::redact_turn(&mut open, &sealer, false);
         redact_credentials(&mut open, false);
         let v = turn_json("main", 7, &open).0;
         validate(&v);
@@ -3466,12 +3469,17 @@ mod connection_turn_json_tests {
             serde_json::Value::Null
         );
         let mut unredacted = original;
+        redact::redact_turn(&mut unredacted, &sealer, true);
         redact_credentials(&mut unredacted, true);
         let mut with_pii = turn_json("main", 7, &unredacted).0;
         accept_subprotocol(&mut with_pii, &unredacted, true);
         assert_eq!(with_pii["output"]["accept"]["subprotocol"], "room.v1");
         validate(&with_pii);
-        assert_eq!(v["output"]["accept"]["subject"], "user:ada");
+        // The accept's subject, like every subject id, needs pii:read, as
+        // on the connections API (#1517).
+        assert_eq!(with_pii["output"]["accept"]["subject"], "user:ada");
+        assert_eq!(v["output"]["accept"]["subject"], serde_json::Value::Null);
+        assert!(!v.to_string().contains("user:ada"), "{v}");
         assert_eq!(v["connection_ops"][0]["frame"]["kind"], "event");
         assert_eq!(v["connection_ops"][1]["op"], "close");
         assert_eq!(v["connection_ops"][1]["code"], 1000);
