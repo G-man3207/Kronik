@@ -271,3 +271,120 @@ fn a_snapshot_is_durable_before_its_marker() {
         assert_eq!(ops.last(), Some(&Op::Sync(dest.clone())), "{ops:#?}");
     });
 }
+
+/// One deletion of the snapshot `dir` in `ops`, as durable as a creation
+/// (#1458): renamed to a `.tmp-` name, which `list` skips and
+/// [`sweep_partial`] removes, then the snapshots directory `root` synced.
+fn assert_discarded(ops: &[crate::durable::test_ops::Op], root: &Path, dir: &Path) {
+    use crate::durable::test_ops::Op;
+    let renamed = ops.iter().position(|op| {
+        matches!(op, Op::Rename(from, to) if from == dir
+            && to.parent() == Some(root)
+            && to.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".tmp-")))
+    });
+    let renamed = renamed
+        .unwrap_or_else(|| panic!("{} is not renamed out of the list: {ops:#?}", dir.display()));
+    assert!(
+        ops[renamed..].contains(&Op::Sync(root.to_path_buf())),
+        "the snapshots directory is not synced after {} is renamed: {ops:#?}",
+        dir.display()
+    );
+    assert!(!dir.exists(), "{}", dir.display());
+}
+
+/// A snapshot older than an erasure is gone durably before the erasure's
+/// snapshot job returns (#1458). A crash after its rename and before the
+/// sync leaves a name that `list` never returns.
+#[test]
+fn a_snapshot_older_than_an_erasure_is_deleted_durably() {
+    use crate::durable::test_ops::{Op, watch};
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        history(&node).await;
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        let listed = || -> Vec<Lsn> {
+            list(dir.path(), &branch)
+                .into_iter()
+                .map(|(_, m)| m.lsn)
+                .collect()
+        };
+        let first = node.snapshot_configured("manual").await.unwrap();
+        send(&node, "counter/k0", "increment", "").await;
+        let second = node.snapshot_configured("manual").await.unwrap();
+        send(&node, "counter/k0", "increment", "").await;
+        assert_eq!(listed(), vec![first.lsn, second.lsn]);
+
+        let failing = watch(&root, {
+            let root = root.clone();
+            move |op| *op == Op::Sync(root.clone())
+        });
+        let crashed = node.delete_snapshots_before(second.lsn);
+        drop(failing);
+        assert!(crashed.is_err(), "returned before the sync: {crashed:?}");
+        assert_eq!(listed(), vec![second.lsn]);
+        sweep_partial(&root);
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let watching = watch(&root, |_| false);
+        let owner = node.local_operator_authority().unwrap();
+        let erased = node
+            .erase_subject("user:1", audit(), false, owner)
+            .await
+            .unwrap();
+        let ops = watching.ops();
+        drop(watching);
+        assert_discarded(&ops, &root, &root.join(dir_name(second.lsn)));
+        let erasure = erased.lsn.unwrap();
+        assert!(
+            !listed().is_empty() && listed().iter().all(|lsn| *lsn >= erasure),
+            "{:?}",
+            listed()
+        );
+    });
+}
+
+/// Retention deletes a snapshot it no longer keeps the same way (#1458).
+#[test]
+fn retention_deletes_a_snapshot_durably() {
+    use crate::durable::test_ops::watch;
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        history(&node).await;
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        for _ in 0..3 {
+            node.snapshot_configured("manual").await.unwrap();
+            send(&node, "counter/k0", "increment", "").await;
+        }
+        let before = list(dir.path(), &branch);
+        assert_eq!(before.len(), 3);
+        let mut storage = node.storage_config().unwrap().clone();
+        storage.snapshots_kept = 1;
+
+        let watching = watch(&root, |_| false);
+        node.prune_snapshots(&storage);
+        let ops = watching.ops();
+        drop(watching);
+        let after: Vec<Lsn> = list(dir.path(), &branch)
+            .into_iter()
+            .map(|(_, m)| m.lsn)
+            .collect();
+        let pruned: Vec<&PathBuf> = before
+            .iter()
+            .filter(|(_, m)| !after.contains(&m.lsn))
+            .map(|(dir, _)| dir)
+            .collect();
+        assert!(!pruned.is_empty(), "nothing pruned: {after:?}");
+        for dir in pruned {
+            assert_discarded(&ops, &root, dir);
+        }
+    });
+}
