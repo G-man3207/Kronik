@@ -401,7 +401,9 @@ turn.
   monotonic clock, whichever is first (ADR 0006). So a host clock that
   steps back, which holds logical time still at its high-water mark until
   the wall clock catches up, delays no timer; one that steps forward fires
-  the timers logical time passes.
+  the timers logical time passes. At start, a timer that was due when a
+  queued message was sent fires before that message is queued, as in the
+  process that queued both (#1429).
 
 ## 8. API additions (`/v1`, same conventions as m1-core §4)
 

@@ -695,6 +695,130 @@ fn a_blob_store_give_up_keeps_the_message_ahead_of_later_inputs() {
     assert!(history[1].lsn < history[0].lsn);
 }
 
+/// #1429: a timer that fills the store itself before any effect (no
+/// `TurnBegin`) stays ahead of its actor's later inputs: a message sent
+/// after it fired does not commit, and the timer's row keeps its due time.
+/// The next start runs the timer first.
+#[allow(clippy::disallowed_methods)]
+#[test]
+fn a_blob_store_give_up_keeps_a_timer_ahead_of_later_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path(), Some(BlobsConfig::default()));
+    for key in ["a", "b"] {
+        let put = post(&p, key, "put", "size=100");
+        assert!(answer(&put).starts_with("blob "), "{put:?}");
+    }
+    let store = p.node.blob_store().unwrap().clone();
+    let reserve = 1u64 << 30;
+    store.set_reserve(reserve);
+    let room = reserve + 100;
+    store.set_free(room);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reading = {
+        let (stop, store) = (stop.clone(), store.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                store.set_free(room);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        })
+    };
+    assert_eq!(
+        answer(&post(
+            &p,
+            "a",
+            "schedule",
+            "delay=100&op=write?size=1000000"
+        )),
+        "scheduled"
+    );
+    let timers = |p: &Proc| p.node.store().db().timers(Some(("media", "a"))).unwrap();
+    let due = timers(&p)[0].due_ms;
+    // The timer has fired and is retrying (its attempts sleep 3.1 s).
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert_eq!(answer(&post(&p, "b", "send", "to=a&op=info")), "sent");
+    // Past the give-up, a worker that moved on would have run the message.
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    let queued: Vec<_> = p
+        .node
+        .store()
+        .db()
+        .mailbox()
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| match row.input.kind {
+            Some(pb::input::Kind::Message(m)) => m.msg.map(|msg| msg.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queued, ["info"], "the message committed during the give-up");
+    assert_eq!(
+        p.node
+            .store()
+            .db()
+            .history("media", "a", None, 10)
+            .unwrap()
+            .len(),
+        2,
+        "media/a committed more than put and schedule"
+    );
+    let rows = timers(&p);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].due_ms, due);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reading.join().unwrap();
+    drop(p);
+
+    let p = start_proc(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let history = loop {
+        let history = p.node.store().db().history("media", "a", None, 10).unwrap();
+        let pending = p.node.store().db().mailbox().unwrap().len();
+        if history.len() >= 4 && pending == 0 && timers(&p).is_empty() {
+            break history;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the next start did not run the timer and the message: {} turns, {pending} queued",
+            history.len()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let input_at = |lsn| {
+        let turn = p.rt.block_on(async {
+            match p.node.read_record(lsn).await.unwrap().unwrap().record {
+                Record::TurnRecord(t) => t,
+                other => panic!("{other:?}"),
+            }
+        });
+        assert_eq!(
+            turn.outcome.unwrap().kind,
+            pb::OutcomeKind::Committed as i32
+        );
+        match turn.input.unwrap().kind.unwrap() {
+            pb::input::Kind::Timer(t) => format!("timer {} {}", t.msg.unwrap().name, t.due_ms),
+            pb::input::Kind::Message(m) => format!("message {}", m.msg.unwrap().name),
+            other => panic!("{other:?}"),
+        }
+    };
+    // Newest first.
+    assert_eq!(
+        [input_at(history[1].lsn), input_at(history[0].lsn)],
+        [
+            format!("timer write?size=1000000 {due}"),
+            "message info".to_string()
+        ],
+        "the next start did not run the timer before the message"
+    );
+}
+
 fn post(p: &Proc, key: &str, op: &str, query: &str) -> TurnResult {
     p.rt.block_on(async {
         wait_turn(

@@ -93,6 +93,23 @@ impl Wheel {
                 ready.insert((*due, actor.clone(), *id));
             }
         }
+        self.take(ready)
+    }
+
+    /// Timers due at logical time `by` or earlier, by due time alone, moved
+    /// to the firing set as [`Wheel::take_due`] moves them. A start fires
+    /// them ahead of a queued message sent at `by` (#1429).
+    pub fn take_due_by(&mut self, by: u64) -> Vec<(ActorRef, u64, u64)> {
+        let ready = self
+            .due
+            .iter()
+            .take_while(|(due, _, _)| *due <= by)
+            .cloned()
+            .collect();
+        self.take(ready)
+    }
+
+    fn take(&mut self, ready: BTreeSet<(u64, ActorRef, u64)>) -> Vec<(ActorRef, u64, u64)> {
         let mut out = Vec::new();
         for (due, actor, id) in ready {
             if self.firing.contains(&(actor.clone(), id)) {
@@ -208,6 +225,26 @@ mod tests {
         assert_eq!(w.next_wait(at(50, 50)), None);
         assert!(w.done(&a, 7));
         assert_eq!(w.take_due(at(50, 50)), vec![(a.clone(), 7, 50)]);
+    }
+
+    /// #1429: by due time alone, in order, each id once.
+    #[test]
+    fn take_due_by_takes_only_what_was_due_then() {
+        let a = ActorRef::parse("t/a").unwrap();
+        let mut w = Wheel::default();
+        // At start (logical 100): two overdue timers and one not yet due.
+        w.add(a.clone(), 1, 50, at(100, 0));
+        w.add(a.clone(), 2, 20, at(100, 0));
+        w.add(a.clone(), 3, 500, at(100, 0));
+        assert!(w.take_due_by(10).is_empty());
+        assert_eq!(
+            w.take_due_by(60),
+            vec![(a.clone(), 2, 20), (a.clone(), 1, 50)]
+        );
+        assert!(w.take_due_by(60).is_empty());
+        // The rest is the timer loop's.
+        assert!(w.take_due(at(100, 0)).is_empty());
+        assert_eq!(w.due(&a, 3), Some(500));
     }
 
     /// Cancel while the fire is queued leaves nothing for a later take.

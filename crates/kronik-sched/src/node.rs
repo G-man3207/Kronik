@@ -1272,10 +1272,41 @@ impl Node {
                 },
             );
         }
+        #[cfg(test)]
+        if let Some(hold) = node.cfg.test_hold_open_connections.clone() {
+            hold.park(&node).await;
+        }
+        // After recovered turns. A snapshot from the top of start would put
+        // a reschedule back at the old due, and the fire would be dropped
+        // until the next process start (#1243).
+        let timers = node
+            .store
+            .db()
+            .timers(None)
+            .map_err(|e| node.start_failure(e.into()))?;
+        let now = node.timer_now();
+        {
+            let mut w = lock(&node.wheel);
+            for t in &timers {
+                w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
+            }
+        }
         let pending = mailbox.len();
         for row in mailbox {
             if rerun_messages.contains(&row.message_id) {
                 continue;
+            }
+            // A timer that was due when the message was sent fires ahead of
+            // it, as in the process that queued both: one held by a blob
+            // store give-up stays ahead of the inputs behind it (#1429).
+            // Later timers are the timer loop's.
+            let sent = match &row.input.kind {
+                Some(pb::input::Kind::Message(m)) => m.sent_logical_time_ms,
+                _ => 0,
+            };
+            let due = lock(&node.wheel).take_due_by(sent.min(now.logical_ms));
+            for (actor, id, due_ms) in due {
+                node.fire_timer(actor, id, due_ms);
             }
             node.enqueue_mailbox(row);
         }
@@ -1305,25 +1336,6 @@ impl Node {
                 continue;
             }
             node.admit_restart_close(row, last);
-        }
-        #[cfg(test)]
-        if let Some(hold) = node.cfg.test_hold_open_connections.clone() {
-            hold.park(&node).await;
-        }
-        // After recovered turns. A snapshot from the top of start would put
-        // a reschedule back at the old due, and the fire would be dropped
-        // until the next process start (#1243).
-        let timers = node
-            .store
-            .db()
-            .timers(None)
-            .map_err(|e| node.start_failure(e.into()))?;
-        {
-            let now = node.timer_now();
-            let mut w = lock(&node.wheel);
-            for t in &timers {
-                w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
-            }
         }
         let weak = Arc::downgrade(&node);
         env.spawn("timers", timer_loop(weak));
@@ -1742,10 +1754,11 @@ impl Node {
             let retry_begin = job.rerun.as_ref().map(|rerun| rerun.begin.clone());
             let retry_subject = job.subject.clone();
             let born = job.born;
-            // A mailbox row is deleted only when a turn record is applied.
-            // An open turn is the job's re-run, or a `TurnBegin` this attempt
-            // wrote (`blob_waits` after the blob retry). Either is still the
-            // actor's next input at the next start, so later inputs wait.
+            // A mailbox or timer row is deleted only when a turn record is
+            // applied (#1429). An open turn is the job's re-run, or a
+            // `TurnBegin` this attempt wrote (`blob_waits` after the blob
+            // retry). Each is still the actor's next input at the next
+            // start, so later inputs wait.
             let queued_message = matches!(
                 &job.input.kind,
                 Some(pb::input::Kind::Message(m))
@@ -1896,7 +1909,7 @@ impl Node {
             let began = lock(&self.blob_waits).remove(&actor).is_some();
             let hold = left_open
                 || (matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull)
-                    && (queued_message || was_rerun || began));
+                    && (queued_message || timer.is_some() || was_rerun || began));
             if let Some(lsn) = resend {
                 lock(&self.resending).remove(&lsn);
             }
