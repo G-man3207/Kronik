@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A proposal that goes stale on promote no longer leaves its foreign
+  sandbox copies running (#1510).** A promote that found main's state
+  rebased past the proposal's fork point, or a pinned kind running other
+  code than when the proposal was made, marked the proposal `stale` and kept
+  its live replay state: the copies of `fork_mode = "sandbox"` actors that
+  the evaluation started, or that the promote had just started, kept running
+  until the fork was deleted or the daemon stopped. Both exits now stop the
+  copies and delete their directories, as the other stale exits already did
+  (m14-foreign-forks §4). A dry run still leaves them as they were.
+
 - **A cached model answer is no longer served to a request with a secret
   header (#1509).** The model simulator refuses a request that carries a
   secret header (m12-simulators §3.3), but only when the answer was not
