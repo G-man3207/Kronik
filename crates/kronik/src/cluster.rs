@@ -1918,12 +1918,16 @@ enum Unanswered {
     /// The leader may have had it: its answer was lost, or this member
     /// stopped hearing from it as the leader.
     Lost(String),
+    /// The leader answered with more than the transport reads
+    /// ([`transport::TransportError::TooLarge`]): asking again gets the
+    /// same answer (#1516).
+    TooLarge(String),
 }
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let why = match self {
-            Self::NotSent(why) | Self::Lost(why) => why,
+            Self::NotSent(why) | Self::Lost(why) | Self::TooLarge(why) => why,
         };
         f.write_str(why)
     }
@@ -1947,11 +1951,45 @@ async fn call_leader(
     let call = transport::call_within(&leader.address, tls, path, body, wait);
     match member.while_leads(shard, leader.node, call).await {
         Some(Err(transport::TransportError::Connect(why))) => Err(Unanswered::NotSent(why)),
+        Some(Err(e @ transport::TransportError::TooLarge(_))) => {
+            Err(Unanswered::TooLarge(e.to_string()))
+        }
         Some(answer) => answer.map_err(|e| Unanswered::Lost(e.to_string())),
         None => Err(Unanswered::Lost(format!(
             "member {} no longer leads shard {shard}, or this member stopped hearing from it",
             leader.node
         ))),
+    }
+}
+
+/// The answer of `shard`'s leader to `/records/<shard>` ([`ApiShards::records`]).
+fn records_answer(
+    shard: u32,
+    answer: Result<(u16, Bytes), Unanswered>,
+) -> Result<kronik_api::events::ShardRecords, ApiError> {
+    use prost::Message as _;
+    match answer {
+        Ok((200, reply)) => WireRecords::decode(reply)
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+            .into_records(shard),
+        // The shard's node refused: its error as it gave it.
+        Ok((422, reply)) => Err(serde_json::from_slice(&reply).unwrap_or_else(|_| {
+            ApiError::new(ErrorCode::Internal, "a shard's leader answered badly")
+        })),
+        // The leader answered, and would answer the same page again: not a
+        // leader to wait for (#1516).
+        Err(Unanswered::TooLarge(why)) => Err(ApiError::new(
+            ErrorCode::PayloadTooLarge,
+            format!("the leader of shard {shard} read a page of records too large to send: {why}"),
+        )
+        .with_hint(
+            "That record cannot cross the cluster port; `kronik events webhooks status` shows \
+             a webhook of this source waiting at it.",
+        )),
+        _ => Err(ApiError::new(
+            ErrorCode::NotLeader,
+            format!("the leader of shard {shard} did not answer; retry shortly"),
+        )),
     }
 }
 
@@ -1964,7 +2002,9 @@ fn as_run_error(unanswered: Unanswered) -> kronik_core::error::ApiError {
     use kronik_core::error::ErrorCode;
     match unanswered {
         Unanswered::NotSent(why) => kronik_core::error::ApiError::new(ErrorCode::NotLeader, why),
-        Unanswered::Lost(why) => kronik_core::error::ApiError::new(ErrorCode::Unavailable, why),
+        Unanswered::Lost(why) | Unanswered::TooLarge(why) => {
+            kronik_core::error::ApiError::new(ErrorCode::Unavailable, why)
+        }
     }
 }
 
@@ -2504,7 +2544,7 @@ impl kronik_api::ApiShards for Router {
             })?;
             let body = Bytes::from(RecordsRequest { next }.encode_to_vec());
             let path = format!("/records/{shard}");
-            match call_leader(
+            let answer = call_leader(
                 &member,
                 tls,
                 shard,
@@ -2513,19 +2553,8 @@ impl kronik_api::ApiShards for Router {
                 body,
                 Some(REQUEST_TIMEOUT),
             )
-            .await
-            {
-                Ok((200, reply)) => WireRecords::decode(reply)
-                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
-                    .into_records(shard),
-                // The shard's node refused: its error as it gave it.
-                Ok((422, reply)) => Err(serde_json::from_slice(&reply).unwrap_or_else(|_| {
-                    ApiError::new(ErrorCode::Internal, "a shard's leader answered badly")
-                })),
-                _ => Err(not_leader(format!(
-                    "the leader of shard {shard} did not answer; retry shortly"
-                ))),
-            }
+            .await;
+            records_answer(shard, answer)
         })
     }
 
@@ -6264,6 +6293,66 @@ mod tests {
         assert_eq!(as_run_error(unanswered).code, ErrorCode::NotLeader);
         let lost = as_run_error(Unanswered::Lost("the answer was lost".into()));
         assert_eq!(lost.code, ErrorCode::Unavailable);
+    }
+
+    /// #1516: a leader's answer over the transport's limit is `TooLarge`,
+    /// which a page of another shard's records gives as `PAYLOAD_TOO_LARGE`,
+    /// not as a leader that did not answer. A page of one record of
+    /// MAX_RECORD is within the limit of `/records/<shard>`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_records_answer_too_large_to_read_is_not_not_leader() {
+        use prost::Message as _;
+        struct Huge;
+        impl Handler for Huge {
+            fn raft(&self, _from: NodeId, _messages: Vec<WireMessage>) {}
+            fn call(
+                &self,
+                _from: Option<NodeId>,
+                _path: String,
+                _body: Bytes,
+            ) -> BoxFuture<'static, (u16, Bytes)> {
+                Box::pin(async { (200, Bytes::from(vec![0; transport::MAX_BODY + 1])) })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(root.path()).await;
+        let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
+        let (cert, key) = issue(&file.cluster_id, &ca_key, file.node).unwrap();
+        let identity = transport::Identity { ca, cert, key };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leader = pb::ClusterMember {
+            node: file.node,
+            address: listener.local_addr().unwrap().to_string(),
+            ..Default::default()
+        };
+        let serving = identity.clone();
+        tokio::spawn(async move { transport::serve(listener, &serving, Arc::new(Huge)).await });
+        let tls = transport::client_config(&identity).unwrap();
+        let call = call_leader(&member, tls, 0, &leader, "/status", Bytes::new(), None).await;
+        assert!(matches!(call, Err(Unanswered::TooLarge(_))), "{call:?}");
+        let code = |answer| records_answer(1, answer).err().map(|e| e.code);
+        assert_eq!(code(call), Some(ErrorCode::PayloadTooLarge));
+        let lost = Err(Unanswered::Lost("lost".into()));
+        assert_eq!(code(lost), Some(ErrorCode::NotLeader));
+
+        let page = WireRecords {
+            scanned: true,
+            records: vec![WireRecord {
+                source: Some(pb::ActorSource {
+                    shard: Some(1),
+                    lsn: 1,
+                    branch: "main".into(),
+                }),
+                segment: 1,
+                offset: 4096,
+                kind: 1,
+                record: vec![0; kronik_log::MAX_RECORD as usize],
+            }],
+            ..WireRecords::default()
+        };
+        let n = page.encoded_len();
+        assert!(n > transport::MAX_BODY, "{n}");
+        assert!(n <= transport::answer_limit("/records/1"), "{n}");
     }
 
     /// #1415: a blob of an input that cannot be brought before `run_remote`

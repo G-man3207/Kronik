@@ -762,6 +762,60 @@ async fn a_non_raft_body_over_64_mib_is_still_refused() {
     assert_eq!(&body[..], b"body too large");
 }
 
+/// Answers with as many bytes as the request body names.
+struct Sized;
+
+impl Handler for Sized {
+    fn raft(&self, _from: NodeId, _messages: Vec<WireMessage>) {}
+
+    fn call(
+        &self,
+        _from: Option<NodeId>,
+        _path: String,
+        body: Bytes,
+    ) -> BoxFuture<'static, (u16, Bytes)> {
+        let n: usize = std::str::from_utf8(&body).unwrap().parse().unwrap();
+        Box::pin(async move { (200, Bytes::from(vec![7; n])) })
+    }
+}
+
+async fn ask(
+    addr: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    path: &str,
+    n: usize,
+) -> Result<(u16, Bytes), TransportError> {
+    call(addr, tls.clone(), path, Bytes::from(n.to_string())).await
+}
+
+// #1516: a page of a shard's records may be one record of MAX_RECORD, so the
+// answer to `/records/<shard>` is read up to `/raft`'s ceiling. Past a
+// path's limit the answer is TooLarge, not a lost answer. Every other answer
+// still stops at 64 MiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_records_answer_holds_one_max_record() {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { serve(listener, &one, Arc::new(Sized)).await });
+    let tls = client_config(&member(&cluster, 2)).unwrap();
+
+    let (status, body) = ask(&addr, &tls, "/records/1", RAFT_MAX_BODY).await.unwrap();
+    assert_eq!((status, body.len()), (200, RAFT_MAX_BODY));
+    drop(body);
+    let over = ask(&addr, &tls, "/records/1", RAFT_MAX_BODY + 1).await;
+    assert!(
+        matches!(over, Err(TransportError::TooLarge(n)) if n == RAFT_MAX_BODY),
+        "{over:?}"
+    );
+    let status = ask(&addr, &tls, "/status", MAX_BODY + 1).await;
+    assert!(
+        matches!(status, Err(TransportError::TooLarge(n)) if n == MAX_BODY),
+        "{status:?}"
+    );
+}
+
 struct Peer {
     group: StdMutex<Option<Group>>,
     links: Arc<Links>,

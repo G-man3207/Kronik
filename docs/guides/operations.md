@@ -878,7 +878,9 @@ stream of another shard starts at that shard's first record, so records the
 shard's retention already deleted count as a gap, with an `audit.gap` line.
 
 `kronik events webhooks status` shows each stream's cursor (with its shard),
-last error and gaps. `kronik export status`, which measures lag against
+last error and gaps. A stream of another shard whose next record is too
+large to cross the cluster port shows `PAYLOAD_TOO_LARGE` and waits at that
+record until a replay or a restart, instead of asking for it again. `kronik export status`, which measures lag against
 shard 0's log, lists a target's stream of shard 0 only. `kronik events webhooks replay` rewinds one stream with
 a reason and the ordinary audit and authorization; its cursor holds a
 position of that stream's own source (`actor-native` or `actor-<s>`).
@@ -963,8 +965,11 @@ On a cluster, a record of that size replicates. Members send Raft frames
 under a body limit of 128 MiB plus 1 MiB of framing, so a follower can
 receive one such record, and a member catching up a backlog of several
 gigabytes is not refused a frame for its size. A message that alone fills
-a frame does not carry other groups' heartbeats. Other traffic on the
-cluster port stays at 64 MiB.
+a frame does not carry other groups' heartbeats. The records of a shard
+that another member leads, which shard 0's leader reads for
+`GET /v1/events` and the webhooks, have the same limit, so that record
+reaches the events and the webhooks too. Other traffic on the cluster port
+stays at 64 MiB.
 
 What the host buffers for a turn besides its record is bounded too: its
 guest logs and stdout/stderr, state writes, messages and timers share one
