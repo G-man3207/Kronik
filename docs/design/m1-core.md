@@ -410,9 +410,9 @@ draft still link). The WIT is frozen for v0.1 from here.
   combined into one `apply_v2` so a foreign key across subjects is checked
   after every subject's changes ([ADR 0160](../adr/0160-cross-subject-foreign-key-apply.md)).
   A rebuild uses that same path. An erased subject's changeset is omitted;
-  a foreign key that fails only for that reason is left until the subject's
-  erasure, and is `STORAGE_CORRUPT` if it remains. The unsplit changeset is
-  not in the log.
+  a foreign key that fails only for that reason is left until the last
+  omitted subject's erasure, and is `STORAGE_CORRUPT` if it remains. The
+  unsplit changeset is not in the log.
 - **Torn tail.** Open checks the active segment only. An incomplete entry,
   a failed CRC, or a broken LSN is truncated from the first bad byte
   (ADR 0004) when that entry is above the applied LSN: a torn batch can

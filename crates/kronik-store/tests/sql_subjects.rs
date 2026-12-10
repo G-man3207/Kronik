@@ -869,6 +869,132 @@ fn a_forced_erasure_of_a_referenced_parent_stays_corrupt() {
     }
 }
 
+const ALICE_SECRET: &str = "SECRET-alice-4b2d";
+
+/// Bob's account and Carol's line referencing it, then Alice's account,
+/// with Alice's erasure, the line's delete and Bob's erasure after them, as
+/// numbered in the log. `delete` false leaves the line in place. `live`
+/// applies each record before the next key is erased, as the node did.
+fn two_omitted_parents(sealer: &Sealer, delete: bool, live: Option<&Store>) -> Vec<Committed> {
+    let bob = format!(
+        "INSERT INTO account(id, note, _subject) VALUES (1, '{PARENT_SECRET}', 'user:bob')"
+    );
+    let line = "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:carol')";
+    let alice = format!(
+        "INSERT INTO account(id, note, _subject) VALUES (2, '{ALICE_SECRET}', 'user:alice')"
+    );
+    let (first, second) = ([bob.as_str(), line], [alice.as_str()]);
+    let delete_line: &[&str] = &["DELETE FROM line WHERE id = 1"];
+    let steps = [NOTE_SCHEMA, &first, &second, delete_line];
+    let turns = guest_turns(&steps[..if delete { 4 } else { 3 }]);
+    let at = |lsn: u64, t: &TurnSql| {
+        let changes = if t.changesets.is_empty() {
+            Vec::new()
+        } else {
+            seal_changes(sealer, &t.changesets, lsn)
+        };
+        turn(lsn, &t.ddl, changes)
+    };
+    let apply = |records: &[Committed]| {
+        if let Some(live) = live {
+            live.apply(records).unwrap();
+        }
+    };
+    let mut log: Vec<Committed> = turns[..3]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| at(i as u64 + 1, t))
+        .collect();
+    apply(&log);
+    let alice_version = sealer.erase("user:alice", 4).unwrap();
+    log.push(erasure_of(4, "user:alice", alice_version));
+    if delete {
+        log.push(at(5, &turns[3]));
+    }
+    apply(&log[3..]);
+    let lsn = log.len() as u64 + 1;
+    let bob_version = sealer.erase("user:bob", lsn).unwrap();
+    log.push(erasure_of(lsn, "user:bob", bob_version));
+    apply(&log[log.len() - 1..]);
+    log
+}
+
+fn holds_alice(dir: &std::path::Path) -> bool {
+    let path = kronik_store::sql::actor_file(&dir.join("sql"), "notes/n");
+    let mut bytes = std::fs::read(&path).unwrap_or_default();
+    if let Ok(wal) = std::fs::read(format!("{}-wal", path.display())) {
+        bytes.extend(wal);
+    }
+    holds(&bytes, ALICE_SECRET)
+}
+
+/// Issue #1453: Alice's erasure is applied while Carol's line still
+/// references Bob's account. A rebuild omits both accounts, so that
+/// violation is still there at Alice's erasure. It is Bob's, whose erasure
+/// is later in the log, and the line is deleted before it.
+#[test]
+fn an_erasure_rebuilds_while_another_omitted_subjects_child_is_present() {
+    let sealer = sealer_on(5);
+    let live_dir = tempfile::tempdir().unwrap();
+    let live = file_store(live_dir.path());
+    live.set_sealer(sealer.clone());
+    let log = two_omitted_parents(&sealer, true, Some(&live));
+    assert!(account_notes(&live).is_empty());
+    assert!(store_fk(&live).1.is_empty());
+    let hash = actor_hash(&live);
+
+    let dir = tempfile::tempdir().unwrap();
+    let rebuilt = file_store(dir.path());
+    rebuilt.set_sealer(sealer.clone());
+    rebuilt.apply(&from_log(&log)).unwrap();
+    assert_eq!(actor_hash(&rebuilt), hash, "rebuild");
+    assert_eq!(actor_applied(&rebuilt), 6);
+    assert!(account_notes(&rebuilt).is_empty());
+    assert!(store_fk(&rebuilt).1.is_empty(), "the line is deleted");
+    assert!(!db_holds_secret(dir.path()) && !holds_alice(dir.path()));
+
+    // Stopped after any record and continued in a new process: the
+    // omissions are remembered in the actor file.
+    for cut in 1..log.len() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let first = file_store(dir.path());
+            first.set_sealer(sealer.clone());
+            first.apply(&from_log(&log[..cut])).unwrap();
+        }
+        let second = file_store(dir.path());
+        second.set_sealer(sealer.clone());
+        second.apply(&from_log(&log[cut..])).unwrap();
+        assert_eq!(actor_hash(&second), hash, "rebuild cut after {cut}");
+        assert!(!db_holds_secret(dir.path()) && !holds_alice(dir.path()));
+    }
+}
+
+/// The line is never deleted. Alice's erasure is applied, because Bob's
+/// omitted account can be the missing parent until Bob's erasure. That one
+/// is `STORAGE_CORRUPT` and not applied.
+#[test]
+fn the_last_omitted_subjects_erasure_stays_corrupt() {
+    let sealer = sealer_on(4);
+    let records = from_log(&two_omitted_parents(&sealer, false, None));
+    let dir = tempfile::tempdir().unwrap();
+    let rebuilt = file_store(dir.path());
+    rebuilt.set_sealer(sealer.clone());
+    for _ in 0..2 {
+        let err = rebuilt.apply(&records).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::Corrupt(msg)
+                if msg.contains("foreign key still fails") && msg.contains("lsn 5")),
+            "{err}"
+        );
+        assert_eq!(actor_applied(&rebuilt), 4, "Alice's erasure only");
+        assert_eq!(store_fk(&rebuilt).1.len(), 1, "the line is kept");
+        assert!(!db_holds_secret(dir.path()) && !holds_alice(dir.path()));
+        let db = rebuilt.sql.get("notes/n").unwrap();
+        assert!(db.lock().unwrap().conn.is_autocommit());
+    }
+}
+
 /// A foreign key the omitted subject could not have satisfied is not applied.
 #[test]
 fn an_omitted_subject_does_not_apply_an_unexplained_foreign_key() {
