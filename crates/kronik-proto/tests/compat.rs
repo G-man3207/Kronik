@@ -335,6 +335,7 @@ fn secret_version(version: u64, phase: pb::secret_version::Phase) -> pb::SecretV
         phase: phase as i32,
         hash_revision: if version <= u32::MAX as u64 { 1 } else { 2 },
         epoch: 0,
+        superseded: false,
     }
 }
 
@@ -368,6 +369,14 @@ fn secret_identity_committed_formats() {
             pb::SecretVersion {
                 epoch: 9,
                 ..secret_version(3, Phase::Active)
+            },
+        ),
+        // A version that a start finished behind a newer one (#1468).
+        (
+            "secret-version-superseded-v1",
+            pb::SecretVersion {
+                superseded: true,
+                ..secret_version(2, Phase::Active)
             },
         ),
         (
@@ -474,6 +483,21 @@ fn secret_identity_rejects_invalid_boundaries_and_provenance() {
     let mut m = secret_version(1, Phase::Active);
     m.epoch = i64::MAX as u64 + 1;
     bad.push(m);
+    // Only an active built-in version without an epoch is superseded.
+    for phase in [Phase::Reserved, Phase::Failed] {
+        let mut m = secret_version(1, phase);
+        m.superseded = true;
+        bad.push(m);
+    }
+    let mut m = secret_version(1, Phase::Active);
+    m.superseded = true;
+    m.epoch = 1;
+    bad.push(m);
+    let mut m = secret_version(1, Phase::Active);
+    m.superseded = true;
+    m.backend = "vault".into();
+    m.link_generation = 1;
+    bad.push(m);
     for m in bad {
         let record = Record::SecretVersion(m);
         assert!(Record::decode(45, &record.encode()).is_err(), "{record:?}");
@@ -490,6 +514,9 @@ fn secret_identity_rejects_invalid_boundaries_and_provenance() {
     }
     let mut m = fence.clone();
     m.epoch = 1;
+    assert!(Record::SecretVersion(m).validate().is_err());
+    let mut m = fence.clone();
+    m.superseded = true;
     assert!(Record::SecretVersion(m).validate().is_err());
     let mut m = fence.clone();
     m.audit.as_mut().unwrap().token_id = "admin".into();

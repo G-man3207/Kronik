@@ -2096,6 +2096,7 @@ impl Node {
             phase: Phase::Reserved as i32,
             hash_revision: revision(version),
             epoch: 0,
+            superseded: false,
         }
     }
     async fn admit_secret(

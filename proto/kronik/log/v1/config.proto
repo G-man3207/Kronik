@@ -358,6 +358,11 @@ message SecretVersion {
   // configuration epoch, which the other shards copy (M16, ADR 0178); 0 on
   // every other record.
   uint64 epoch = 14;
+  // An ACTIVE built-in version that a start finished behind a newer active
+  // version: never in force, so shard 0's leader does not give it to a shard
+  // as the version from before the cluster had several shards (ADR 0178,
+  // #1468). Its epoch is 0; false on every other record.
+  bool superseded = 15;
 }
 
 // Link/unlink creates an ordinary configuration epoch. Empty backend unlinks;

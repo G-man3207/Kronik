@@ -67,6 +67,7 @@ fn row(version: u64, generation: u64) -> pb::SecretVersion {
         phase: Phase::Active as i32,
         hash_revision: revision(version),
         epoch: 0,
+        superseded: false,
     }
 }
 fn link(name: &str, generation: u64, reference: &str) -> pb::SecretLink {
