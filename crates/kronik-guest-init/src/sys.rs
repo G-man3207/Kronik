@@ -526,17 +526,26 @@ fn child_setup(config: &GuestConfig, exec: &Exec) -> io::Result<()> {
         unsafe { libc::sigemptyset(&mut empty) },
         "initializing child signal mask",
     )?;
-    for signal in SIGNALS {
-        // SAFETY: resetting to the default disposition uses no function pointer.
-        if unsafe { libc::signal(signal, libc::SIG_DFL) } == libc::SIG_ERR {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    default_signals()?;
     // SAFETY: empty valid signal set unblocks all application signals.
     check(
         unsafe { libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) },
         "unblocking application signals",
     )
+}
+
+/// Puts the application's signals back to their defaults before `execve`,
+/// which keeps a signal that is ignored ignored. That includes `SIGPIPE`,
+/// which the Rust runtime ignores in PID1 (#1484); PID1's own sends use
+/// `MSG_NOSIGNAL` instead.
+fn default_signals() -> io::Result<()> {
+    for signal in SIGNALS.into_iter().chain([libc::SIGPIPE]) {
+        // SAFETY: resetting to the default disposition uses no function pointer.
+        if unsafe { libc::signal(signal, libc::SIG_DFL) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn spawn(config: &GuestConfig, exec: &Exec) -> io::Result<libc::pid_t> {
@@ -1471,6 +1480,40 @@ mod tests {
             .expect("the supervisor waits for an application that is never reaped")
             .unwrap();
         assert!(start.elapsed() >= Duration::from_secs(5) + KILL_WAIT);
+    }
+
+    /// PID1, like every Rust program, ignores `SIGPIPE`, and `execve` keeps
+    /// an ignored signal ignored. The application gets the default, as one
+    /// `std::process::Command` starts does: a write to a closed pipe ends it
+    /// (#1484).
+    #[test]
+    fn the_application_dies_on_a_write_to_a_closed_pipe() {
+        // SAFETY: the child makes only async-signal-safe calls and _exits.
+        let pid = unsafe { libc::fork() };
+        check(pid, "forking").unwrap();
+        if pid == 0 {
+            let mut fds = [0; 2];
+            // SAFETY: the disposition PID1 has; fds holds pipe's two ends.
+            let code = unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                if default_signals().is_err() || libc::pipe(fds.as_mut_ptr()) < 0 {
+                    2
+                } else {
+                    libc::close(fds[0]);
+                    libc::write(fds[1], b"x".as_ptr().cast(), 1);
+                    1
+                }
+            };
+            // SAFETY: ends the forked child without the parent's destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above.
+        check(unsafe { libc::waitpid(pid, &mut status, 0) }, "waiting").unwrap();
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGPIPE,
+            "the write did not end the process: status {status:#x}"
+        );
     }
 
     /// The command is pinned so that nobody turns it back into a power-off,
