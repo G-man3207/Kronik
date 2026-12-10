@@ -286,12 +286,17 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     needle.len() >= 4 && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// `[secret:<name>]`, or [`SCRUB_WIPE`] when that marker contains `value`.
-/// A replacement that contains the needle leaves it in the cell, and a second
-/// `replace` of the same marker never finishes.
-fn scrub_marker(name: &str, value: &[u8]) -> (String, bool) {
+/// `[secret:<name>]`, or [`SCRUB_WIPE`] when that marker contains any value
+/// of the call, its own included. A replacement that contains its own needle
+/// leaves it in the cell, and a second `replace` of the same marker never
+/// finishes (#1281); one that contains another value puts that value back
+/// after its own replace has run (#1454).
+fn scrub_marker(name: &str, call: &[(&str, &[u8])]) -> (String, bool) {
     let ordinary = format!("[secret:{name}]");
-    if contains_bytes(ordinary.as_bytes(), value) {
+    if call
+        .iter()
+        .any(|(_, value)| contains_bytes(ordinary.as_bytes(), value))
+    {
         (SCRUB_WIPE.to_string(), true)
     } else {
         (ordinary, false)
@@ -1057,8 +1062,8 @@ impl SqlActor {
 
     /// Replaces exact occurrences of each secret with `[secret:<name>]`
     /// inside the turn, so the captured changeset and the applied database
-    /// do not hold the value (#37, #198). When that marker contains the
-    /// value, the cell is set to `[~]` instead (#1281).
+    /// do not hold the value (#37, #198). When that marker contains any
+    /// value of the call, the cell is set to `[~]` instead (#1281, #1454).
     ///
     /// A turn that wrote nothing does not run `instr`. The first write that
     /// presents a secret value scans every user cell once; that scan is part
@@ -1102,7 +1107,7 @@ impl SqlActor {
         let changed = (|| {
             let mut changed = 0u64;
             if !unseen.is_empty() {
-                changed += self.scrub_tables(&unseen)?;
+                changed += self.scrub_tables(&unseen, &secrets)?;
                 self.pending_scrub = Some(PendingScrub {
                     secrets: unseen
                         .iter()
@@ -1112,7 +1117,7 @@ impl SqlActor {
                 });
             }
             if !seen.is_empty() {
-                changed += self.scrub_written(&changes, &seen)?;
+                changed += self.scrub_written(&changes, &seen, &secrets)?;
             }
             Ok(changed)
         })();
@@ -1159,11 +1164,15 @@ impl SqlActor {
         Ok(())
     }
 
-    fn scrub_tables(&mut self, secrets: &[(&str, &[u8])]) -> Result<u64, String> {
+    fn scrub_tables(
+        &mut self,
+        secrets: &[(&str, &[u8])],
+        call: &[(&str, &[u8])],
+    ) -> Result<u64, String> {
         let tables = self.user_tables()?;
         let mut changed = 0u64;
         for table in &tables {
-            changed += self.scrub_one_table(table, secrets)?;
+            changed += self.scrub_one_table(table, secrets, call)?;
         }
         Ok(changed)
     }
@@ -1172,6 +1181,7 @@ impl SqlActor {
         &mut self,
         changes: &[Change],
         secrets: &[(&str, &[u8])],
+        call: &[(&str, &[u8])],
     ) -> Result<u64, String> {
         let mut changed = 0u64;
         for change in changes {
@@ -1179,19 +1189,26 @@ impl SqlActor {
                 continue;
             }
             match self.row_key(change)? {
-                Some(mut key) => changed += self.scrub_row(&change.table, &mut key, secrets)?,
+                Some(mut key) => {
+                    changed += self.scrub_row(&change.table, &mut key, secrets, call)?;
+                }
                 // No key to name the row: scan that table, not the others.
-                None => changed += self.scrub_one_table(&change.table, secrets)?,
+                None => changed += self.scrub_one_table(&change.table, secrets, call)?,
             }
         }
         Ok(changed)
     }
 
-    fn scrub_one_table(&mut self, table: &str, secrets: &[(&str, &[u8])]) -> Result<u64, String> {
+    fn scrub_one_table(
+        &mut self,
+        table: &str,
+        secrets: &[(&str, &[u8])],
+        call: &[(&str, &[u8])],
+    ) -> Result<u64, String> {
         let cols = self.table_columns(table)?;
         let mut changed = 0u64;
         for col in &cols {
-            changed += self.scrub_column(table, col, secrets, &mut [])?;
+            changed += self.scrub_column(table, col, secrets, call, &mut [])?;
         }
         Ok(changed)
     }
@@ -1201,11 +1218,12 @@ impl SqlActor {
         table: &str,
         key: &mut [(String, Value)],
         secrets: &[(&str, &[u8])],
+        call: &[(&str, &[u8])],
     ) -> Result<u64, String> {
         let cols = self.table_columns(table)?;
         let mut changed = 0u64;
         for col in &cols {
-            changed += self.scrub_column(table, col, secrets, key)?;
+            changed += self.scrub_column(table, col, secrets, call, key)?;
         }
         Ok(changed)
     }
@@ -1214,11 +1232,17 @@ impl SqlActor {
     /// `key` when that is not empty. A scrub can rewrite a text or blob key
     /// column, so each update returns the row's key and `key` takes it: the
     /// next column and the next secret still find the row (#1450).
+    ///
+    /// `secrets` are replaced; `call` is every value of the scrub call, which
+    /// no marker may contain. A marker next to the cell's other bytes can
+    /// still spell a value that has a `[` or `]`, so when one has, a cell
+    /// that holds any value of the call afterwards is wiped (#1454).
     fn scrub_column(
         &mut self,
         table: &str,
         col: &str,
         secrets: &[(&str, &[u8])],
+        call: &[(&str, &[u8])],
         key: &mut [(String, Value)],
     ) -> Result<u64, String> {
         let names: Vec<String> = key.iter().map(|(name, _)| quote_ident(name)).collect();
@@ -1235,8 +1259,18 @@ impl SqlActor {
         let table = quote_ident(table);
         let col = quote_ident(col);
         let mut changed = 0u64;
-        for (name, value) in secrets {
-            let (marker, wipe) = scrub_marker(name, value);
+        let edge = call
+            .iter()
+            .any(|(_, value)| value.iter().any(|b| matches!(b, b'[' | b']')));
+        let replaces = secrets.iter().map(|(name, value)| {
+            let (marker, wipe) = scrub_marker(name, call);
+            (*value, marker, wipe)
+        });
+        let wipes = call
+            .iter()
+            .filter(|_| edge)
+            .map(|(_, value)| (*value, SCRUB_WIPE.to_string(), true));
+        for (value, marker, wipe) in replaces.chain(wipes) {
             if let Ok(text) = std::str::from_utf8(value) {
                 let assign = if wipe {
                     "?2".to_string()
