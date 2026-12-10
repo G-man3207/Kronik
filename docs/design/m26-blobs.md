@@ -153,7 +153,11 @@ As built (M26 slice B14):
   counts against: the sender, or the timer's actor (`StateDb::charged_bytes`,
   `charged_by_pin`, `BlobHost::charged_bytes`, `charged_by_pin`). A `send`,
   `schedule` or `call` whose blobs would pass it traps the turn with
-  `BLOB_QUOTA_EXCEEDED`. A blob whose subject was erased counts for nothing
+  `BLOB_QUOTA_EXCEEDED`; a `call` is checked before it is enqueued. A call
+  that is never enqueued (`not-found`, `reentrant`, or `failed` because
+  policy denied it or it did not fit the turn's effect bytes) pins nothing,
+  so its blobs stop counting when it returns, unless a hold or another edge
+  of the turn keeps them (`CallOutcome::NotSent`). A blob whose subject was erased counts for nothing
   from the actor's next turn after the erasure on: the rows that named it
   went with the subject, and its bytes with the erasure (ADR 0119, second
   amendment; `blobs.erased_lsn` against the actor's `last_lsn`). The hold

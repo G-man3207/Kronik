@@ -498,10 +498,11 @@ impl TurnHost {
     /// Charges the blobs a timer, sent message or compensation of the turn
     /// carries to the actor (ADR 0119 as amended 2026-11-14): past
     /// `blob_bytes_per_actor` the turn traps with `BLOB_QUOTA_EXCEEDED`, as
-    /// these calls have no error to answer with.
-    pub(crate) fn charge_edge(&mut self, blobs: &[pb::BlobRef]) -> wasmtime::Result<()> {
+    /// these calls have no error to answer with. Returns the hashes no edge
+    /// of the turn carried before, for [`Self::uncharge_edge`].
+    pub(crate) fn charge_edge(&mut self, blobs: &[pb::BlobRef]) -> wasmtime::Result<Vec<String>> {
         if blobs.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let total = self.would_charge(blobs)?;
         if total > self.limits.blob_bytes {
@@ -511,13 +512,23 @@ impl TurnHost {
                 self.limits.blob_bytes
             );
         }
+        let mut added = Vec::new();
         for blob in blobs {
-            self.blob_state
-                .sent
-                .entry(blob.hash.clone())
-                .or_insert_with(|| blob.clone());
+            if !self.blob_state.sent.contains_key(&blob.hash) {
+                self.blob_state.sent.insert(blob.hash.clone(), blob.clone());
+                added.push(blob.hash.clone());
+            }
         }
-        Ok(())
+        Ok(added)
+    }
+
+    /// Takes back what [`Self::charge_edge`] added for an edge that pins
+    /// nothing: a call that was never enqueued (#1480). A blob that is
+    /// held, or that another edge of the turn carries, still counts.
+    pub(crate) fn uncharge_edge(&mut self, added: &[String]) {
+        for hash in added {
+            self.blob_state.sent.remove(hash);
+        }
     }
 
     /// Holds `blob`, which is in `T`: `quota-exceeded` past
@@ -1101,11 +1112,12 @@ mod tests {
         assert!(retain(&mut host, &old).await.is_ok());
     }
 
-    /// Counts `call`s and answers `not-found`, so a trap before the gate
-    /// is an enqueue that did not happen.
+    /// Counts `call`s and answers `not-found`, or `answer` when set, so a
+    /// trap before the gate is an enqueue that did not happen.
     #[derive(Default)]
     struct CallGate {
         calls: Mutex<u32>,
+        answer: Option<CallOutcome>,
     }
 
     impl CallGate {
@@ -1130,7 +1142,8 @@ mod tests {
             _: Option<pb::Message>,
         ) -> BoxFuture<'static, Result<CallOutcome, GateError>> {
             *self.calls.lock().unwrap() += 1;
-            Box::pin(async { Ok(CallOutcome::NotFound) })
+            let answer = self.answer.clone().unwrap_or(CallOutcome::NotFound);
+            Box::pin(async move { Ok(answer) })
         }
         fn crypto(
             &self,
@@ -1154,7 +1167,18 @@ mod tests {
         quota: u64,
         held: impl IntoIterator<Item = pb::BlobRef>,
     ) -> (crate::host::TurnHost, Arc<CallGate>) {
-        let gate = Arc::new(CallGate::default());
+        calling_with(quota, held, None)
+    }
+
+    fn calling_with(
+        quota: u64,
+        held: impl IntoIterator<Item = pb::BlobRef>,
+        answer: Option<CallOutcome>,
+    ) -> (crate::host::TurnHost, Arc<CallGate>) {
+        let gate = Arc::new(CallGate {
+            answer,
+            ..CallGate::default()
+        });
         let host = host_with(quota, Arc::new(QuotaBlobs::new(held)), Some(gate.clone()));
         (host, gate)
     }
@@ -1256,6 +1280,7 @@ mod tests {
         assert!(host.blob_state.sent.is_empty());
 
         // The same hash in the request and the compensation counts once.
+        // The call was not enqueued, so it gives the charge back (#1480).
         let (mut host, gate) = calling(quota, []);
         let blob = finish_writer(&mut host, &vec![5; quota as usize]).await;
         reached_the_gate(
@@ -1267,7 +1292,7 @@ mod tests {
             .await,
         );
         assert_eq!(gate.calls(), 1);
-        assert_eq!(host.blob_state.sent.len(), 1);
+        assert!(host.blob_state.sent.is_empty());
 
         // Already held: the call adds nothing.
         let held = sized(4, quota);
@@ -1298,6 +1323,113 @@ mod tests {
         let compensate = finish_writer(&mut host, &[2; 3]).await;
         reached_the_gate(call_blobs(&mut host, &[request], Some(&[compensate])).await);
         assert_eq!(gate.calls(), 1);
+    }
+
+    async fn send_blobs(
+        host: &mut crate::host::TurnHost,
+        blobs: &[BlobRef],
+    ) -> wasmtime::Result<()> {
+        Messaging::send(
+            host,
+            types::ActorRef {
+                kind: "media".into(),
+                key: "c".into(),
+            },
+            guest_msg(blobs),
+        )
+        .await
+    }
+
+    /// A reference that entered the turn without a hold, as an input's or
+    /// a fetch response's does: in `T`, charged to nobody.
+    fn borrowed(host: &mut crate::host::TurnHost, blob: pb::BlobRef) -> BlobRef {
+        host.blob_state.admit(blob.clone());
+        to_wit(&blob)
+    }
+
+    /// Issue #1480: a call that was never enqueued (`not-found`,
+    /// `reentrant`, a policy denial, the turn's effect bytes) pins nothing,
+    /// so its blobs stop counting in the turn at once. Every other outcome
+    /// keeps them charged until the sender's next turn.
+    #[tokio::test]
+    async fn a_call_that_was_not_enqueued_gives_back_its_charge() {
+        let quota = 8u64;
+        let not_sent = [
+            (CallOutcome::NotFound, messaging::CallError::NotFound),
+            (CallOutcome::Reentrant, messaging::CallError::Reentrant),
+            (
+                CallOutcome::NotSent("POLICY_DENIED".into()),
+                messaging::CallError::Failed("POLICY_DENIED".into()),
+            ),
+            (
+                CallOutcome::NotSent("EFFECT_BYTES_EXCEEDED".into()),
+                messaging::CallError::Failed("EFFECT_BYTES_EXCEEDED".into()),
+            ),
+        ];
+        for (answer, error) in not_sent {
+            // A blob the turn only finished: the call answers, keeps
+            // nothing, and another blob of the whole quota can be sent.
+            let (mut host, gate) = calling_with(quota, [], Some(answer.clone()));
+            let fresh = finish_writer(&mut host, &vec![1; quota as usize]).await;
+            let res = call_blobs(&mut host, &[fresh], None).await.unwrap();
+            assert_eq!(format!("{:?}", res.unwrap_err()), format!("{error:?}"));
+            assert_eq!(gate.calls(), 1);
+            assert!(host.blob_state.sent.is_empty(), "{answer:?}");
+            let other = borrowed(&mut host, sized(2, quota));
+            send_blobs(&mut host, &[other]).await.unwrap();
+
+            // A hold released after such a call makes room at once.
+            let held = sized(3, quota);
+            let (mut host, _) = calling_with(quota, [held.clone()], Some(answer.clone()));
+            let fresh = finish_writer(&mut host, &vec![4; quota as usize]).await;
+            assert!(
+                call_blobs(&mut host, &[to_wit(&held)], None)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            release(&mut host, &held).await;
+            assert!(wit::Host::retain(&mut host, fresh).await.unwrap().is_ok());
+
+            // Still held: the refund takes off nothing the hold keeps.
+            let held = sized(5, quota);
+            let (mut host, _) = calling_with(quota, [held.clone()], Some(answer.clone()));
+            assert!(
+                call_blobs(&mut host, &[to_wit(&held)], None)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            let other = borrowed(&mut host, sized(6, 1));
+            assert_quota(send_blobs(&mut host, &[other]).await.unwrap_err());
+
+            // Already on another edge of the turn: the send still keeps it.
+            let (mut host, _) = calling_with(quota, [], Some(answer.clone()));
+            let blob = finish_writer(&mut host, &vec![7; quota as usize]).await;
+            send_blobs(&mut host, std::slice::from_ref(&blob))
+                .await
+                .unwrap();
+            assert!(call_blobs(&mut host, &[blob], None).await.unwrap().is_err());
+            assert_eq!(host.blob_state.sent.len(), 1);
+            let other = borrowed(&mut host, sized(8, 1));
+            assert_quota(send_blobs(&mut host, &[other]).await.unwrap_err());
+        }
+
+        // A call that was enqueued keeps its blobs charged for the turn.
+        for answer in [
+            CallOutcome::Timeout,
+            CallOutcome::Ok(None),
+            CallOutcome::Rejected("no".into()),
+            CallOutcome::Failed("callee failed".into()),
+            CallOutcome::Erased("erased".into()),
+        ] {
+            let (mut host, _) = calling_with(quota, [], Some(answer.clone()));
+            let fresh = finish_writer(&mut host, &vec![9; quota as usize]).await;
+            call_blobs(&mut host, &[fresh], None).await.unwrap().ok();
+            assert_eq!(host.blob_state.sent.len(), 1, "{answer:?}");
+            let other = borrowed(&mut host, sized(10, 1));
+            assert_quota(send_blobs(&mut host, &[other]).await.unwrap_err());
+        }
     }
 
     /// A store whose next answers are scripted, then succeed. Like a
