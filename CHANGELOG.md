@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A microVM's application now starts with `SIGPIPE` at its default
+  (#1484).** The guest's PID1 ignores `SIGPIPE`, as every program the Rust
+  toolchain builds does, and the application it execs kept that ignored
+  disposition, because `execve` leaves an ignored signal ignored. A write
+  to a closed pipe or socket returned `EPIPE` and the application kept
+  running, where a program started any other way dies with `SIGPIPE`. PID1
+  now resets `SIGPIPE` to the default with the other signals before it
+  execs the application. PID1's own sockets still send with `MSG_NOSIGNAL`.
+
 - **An empty blob now spends the turn's blob I/O budget (#1482).** The
   store writes a blob's header and syncs its file when the blob is
   finished, also when it is empty or already stored, but the turn's I/O
