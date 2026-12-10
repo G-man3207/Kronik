@@ -1237,6 +1237,10 @@ impl SqlActor {
     /// no marker may contain. A marker next to the cell's other bytes can
     /// still spell a value that has a `[` or `]`, so when one has, a cell
     /// that holds any value of the call afterwards is wiped (#1454).
+    ///
+    /// `_subject`, in any ASCII case, is left as it is, as pseudonymization
+    /// leaves it: erasure and the per-subject split find the row by it, and
+    /// a rewrite of it fails the turn as a move to another subject (#1455).
     fn scrub_column(
         &mut self,
         table: &str,
@@ -1245,6 +1249,9 @@ impl SqlActor {
         call: &[(&str, &[u8])],
         key: &mut [(String, Value)],
     ) -> Result<u64, String> {
+        if is_subject_column(col) {
+            return Ok(0);
+        }
         let names: Vec<String> = key.iter().map(|(name, _)| quote_ident(name)).collect();
         let extra_where: String = names
             .iter()

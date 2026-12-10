@@ -170,7 +170,8 @@ Secrets arrive with M2.
 - **Scrubbing.** When a turn used or revealed a secret, exact occurrences of
   the value are replaced by `[secret:<name>]` in the turn's state writes,
   SQL text and blob values (a blob stays a blob; a cell whose marker would
-  contain one of the values is set to `[~]` instead), messages, timers,
+  contain one of the values is set to `[~]` instead; a `_subject` column
+  keeps its value, which names the row's subject), messages, timers,
   compensations, output, effect requests and responses (each
   `EffectResult` before it is appended) and log events before anything is
   written, so the value reaches neither the log nor a state file. Fork turns are scrubbed the same way. Responses from HTTP targets are scrubbed of the inserted
