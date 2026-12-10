@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A SQL secret marker no longer puts another secret of the same turn back
+  into a cell (#1454).** The secrets a turn used were replaced in SQL cells
+  one after another, and a later secret's marker could contain an earlier
+  value: `[secret:password]` contains `pass`, and every ordinary marker
+  contains `secr`. That value then stayed in the changeset sealed into the
+  log and in the actor database, and later turns did not scan for it again.
+  A cell is now set to `[~]` when its marker would contain any value the
+  turn scrubs, and, when one of those values contains `[` or `]`, when the
+  cell still holds one after the markers are in place. The ordinary marker
+  is kept otherwise.
+
 - **A rebuild applies an erasure while another erased subject's child is
   still there (#1453).** A rebuild cannot open an erased subject's SQL
   changeset, so it omits that subject's rows and keeps a child that

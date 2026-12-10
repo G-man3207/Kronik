@@ -1266,6 +1266,160 @@ fn a_marker_that_contains_the_secret_does_not_keep_it() {
     a.end_turn(false).unwrap();
 }
 
+/// Inserts each cell as text and as a blob, scrubs `secrets`, applies the
+/// turn, and returns the rows written. Neither the changesets nor any cell
+/// of the database may hold a value of the call.
+#[track_caller]
+fn scrub_cells(
+    a: &mut SqlActor,
+    lsn: u64,
+    cells: &[&str],
+    secrets: &[(&str, &[u8])],
+) -> Vec<Vec<Value>> {
+    a.begin_turn(&opts(lsn as u8, lsn as i64, false)).unwrap();
+    let before = a.query("SELECT count(*) FROM keys", &[]).unwrap().values[0][0].clone();
+    for cell in cells {
+        a.execute(
+            "INSERT INTO keys(t, b) VALUES (?1, ?2)",
+            &[
+                Value::Text((*cell).into()),
+                Value::Blob(cell.as_bytes().to_vec()),
+            ],
+        )
+        .unwrap();
+    }
+    a.scrub(secrets).unwrap();
+    let t = a.end_turn(true).unwrap();
+    a.apply(&t, lsn, &BTreeSet::new()).unwrap();
+    a.begin_turn(&opts(lsn as u8, lsn as i64, false)).unwrap();
+    let all = a
+        .query("SELECT t, b FROM keys ORDER BY id", &[])
+        .unwrap()
+        .values;
+    a.end_turn(false).unwrap();
+    for (_, value) in secrets {
+        for (_, cs) in &t.changesets {
+            assert!(!holds(cs, value), "the changeset kept {value:?}");
+        }
+        for cell in all.iter().flatten() {
+            let bytes = match cell {
+                Value::Text(s) => s.as_bytes(),
+                Value::Blob(b) => b,
+                other => panic!("expected text or blob, got {other:?}"),
+            };
+            assert!(!holds(bytes, value), "{cell:?} kept {value:?}");
+        }
+    }
+    let Value::Integer(before) = before else {
+        panic!("count(*) is {before:?}")
+    };
+    all[usize::try_from(before).unwrap()..].to_vec()
+}
+
+/// Issue #1454: one secret's marker can hold another value of the same call
+/// (`[secret:password]` holds `pass`, every ordinary marker holds `secr`), and
+/// a marker next to the cell's other bytes can spell a value with `[` or `]`.
+/// In either order, on the first sighting and after it, no cell and no
+/// changeset keeps a value. A cell holding none of them keeps its marker,
+/// and a later turn does not scan again.
+#[test]
+fn a_marker_that_contains_another_secret_does_not_put_it_back() {
+    let pass: (&str, &[u8]) = ("k", b"pass");
+    let horse: (&str, &[u8]) = ("password", b"CORRECTHORSE");
+    let secr: (&str, &[u8]) = ("s", b"secr");
+    let api: (&str, &[u8]) = ("api", b"sk-live-0123456789");
+    let hunter: (&str, &[u8]) = ("a", b"hunter2");
+    let edge: (&str, &[u8]) = ("b", b"a]yz");
+    let own: (&str, &[u8]) = ("a", b"a]a]");
+    let cases: [(&str, &[&str], Vec<_>, &[&str]); 6] = [
+        (
+            "pass first",
+            &["CORRECTHORSE", "a pass"],
+            vec![pass, horse],
+            &["[~]", "a [secret:k]"],
+        ),
+        (
+            "CORRECTHORSE first",
+            &["CORRECTHORSE", "a pass"],
+            vec![horse, pass],
+            &["[~]", "a [secret:k]"],
+        ),
+        (
+            "secr first",
+            &["x-sk-live-0123456789-y"],
+            vec![secr, api],
+            &["[~]"],
+        ),
+        (
+            "secr last",
+            &["x-sk-live-0123456789-y"],
+            vec![api, secr],
+            &["[~]"],
+        ),
+        (
+            "a marker's edge spells another value",
+            &["hunter2yz", "a]yz!"],
+            vec![edge, hunter],
+            &["[~]", "[secret:b]!"],
+        ),
+        (
+            "a marker's edge spells its own value",
+            &["a]a]a]"],
+            vec![own],
+            &["[~]"],
+        ),
+    ];
+    for (case, cells, secrets, expected) in cases {
+        let mut a = actor(&format!("scrub-other-marker-{case}"));
+        commit_ok(
+            &mut a,
+            &opts(1, 1, true),
+            &["CREATE TABLE keys (id INTEGER PRIMARY KEY, t TEXT, b BLOB)"],
+            1,
+        );
+        let want: Vec<Vec<Value>> = expected
+            .iter()
+            .map(|e| vec![Value::Text((*e).into()), Value::Blob(e.as_bytes().to_vec())])
+            .collect();
+        assert_eq!(
+            scrub_cells(&mut a, 2, cells, &secrets),
+            want,
+            "{case}: first sighting"
+        );
+        a.begin_turn(&opts(3, 3, false)).unwrap();
+        a.execute("INSERT INTO keys(t) VALUES ('again')", &[])
+            .unwrap();
+        a.scrub(&secrets).unwrap();
+        assert_eq!(
+            a.last_scrub_fullscan_steps, 0,
+            "{case}: a seen secret scanned again"
+        );
+        a.end_turn(false).unwrap();
+        assert_eq!(
+            scrub_cells(&mut a, 4, cells, &secrets),
+            want,
+            "{case}: seen"
+        );
+    }
+
+    // CORRECTHORSE seen alone, then with pass: the turn scans for pass, and
+    // the seen secret's marker in the row it wrote must not bring pass back.
+    // (A cell turn 2 had set to `[secret:password]` would be rewritten by
+    // that scan, and its old image is in the changeset, which ADR 0158
+    // accepts; turn 2 writes none.)
+    let mut a = actor("scrub-other-marker-mixed");
+    commit_ok(
+        &mut a,
+        &opts(1, 1, true),
+        &["CREATE TABLE keys (id INTEGER PRIMARY KEY, t TEXT, b BLOB)"],
+        1,
+    );
+    scrub_cells(&mut a, 2, &["probe"], &[horse]);
+    let rows = scrub_cells(&mut a, 3, &["CORRECTHORSE", "a pass"], &[pass, horse]);
+    assert_eq!(rows[0][0], Value::Text("[~]".into()));
+    assert_eq!(rows[1][0], Value::Text("a [secret:k]".into()));
+}
+
 /// #198: a turn that uses a secret and does not write SQL does not run `instr`.
 #[test]
 fn a_read_only_sql_turn_does_not_scrub() {

@@ -1,7 +1,7 @@
 # 0158. A SQL secret is scanned once, then only in rows the turn wrote
 
 - **Status:** Accepted
-- **Date:** 2026-11-18, amended 2026-12-07 (a replaced database reloads scan memory)
+- **Date:** 2026-11-18, amended 2026-12-07 (a replaced database reloads scan memory) and 2026-12-10 (a marker that contains another secret)
 
 ## Context
 
@@ -69,3 +69,17 @@ the cell, and a second pass rewrites the marker forever. When the marker
 would, the SQL cell is set to `[~]` (text, or a blob of those bytes). That
 token is shorter than any value this scrub replaces, so it cannot contain
 the value. The ordinary marker is unchanged when it does not. Issue #1281.
+
+## Amendment (2026-12-10): a marker that contains another secret
+
+The secrets of one scrub are replaced one after another. A later marker can
+contain an earlier value (`[secret:password]` contains `pass`, and every
+ordinary marker contains `secr`), and nothing scans the cell again: the
+value was back in the changeset and the actor database, and remembered as
+scanned. The wipe now applies when the marker contains any value of the
+call, the secret's own included, whether that value is scanned for or was
+already seen. A marker next to the cell's other bytes can still spell a
+value that contains `[` or `]`; when a value of the call does, a cell that
+still holds any value of the call after the replacements is set to `[~]`
+too. The ordinary marker is unchanged when the cell holds none of them.
+Issue #1454.
