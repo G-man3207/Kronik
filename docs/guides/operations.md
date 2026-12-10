@@ -2792,8 +2792,8 @@ Below the reserve:
 - a turn that by itself fills the store past the reserve stops with
   `BLOB_STORE_FULL` after five attempts in a row that each began with room
   above the reserve and still met it. Nothing of it is recorded: a message
-  stays queued, and an open turn runs again at the next start, ahead of
-  that actor's later inputs, which wait until that input commits.
+  or a timer stays queued, and an open turn runs again at the next start,
+  ahead of that actor's later inputs, which wait until that input commits.
 
 `kronik_blob_store_below_reserve` is 1 meanwhile, and `/v1/health` and
 `/healthz` say `"blobs_low_disk": true`. Turns without blobs are not affected.

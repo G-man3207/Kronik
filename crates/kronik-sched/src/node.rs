@@ -1754,10 +1754,11 @@ impl Node {
             let retry_begin = job.rerun.as_ref().map(|rerun| rerun.begin.clone());
             let retry_subject = job.subject.clone();
             let born = job.born;
-            // A mailbox row is deleted only when a turn record is applied.
-            // An open turn is the job's re-run, or a `TurnBegin` this attempt
-            // wrote (`blob_waits` after the blob retry). Either is still the
-            // actor's next input at the next start, so later inputs wait.
+            // A mailbox or timer row is deleted only when a turn record is
+            // applied (#1429). An open turn is the job's re-run, or a
+            // `TurnBegin` this attempt wrote (`blob_waits` after the blob
+            // retry). Each is still the actor's next input at the next
+            // start, so later inputs wait.
             let queued_message = matches!(
                 &job.input.kind,
                 Some(pb::input::Kind::Message(m))
@@ -1908,7 +1909,7 @@ impl Node {
             let began = lock(&self.blob_waits).remove(&actor).is_some();
             let hold = left_open
                 || (matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull)
-                    && (queued_message || was_rerun || began));
+                    && (queued_message || timer.is_some() || was_rerun || began));
             if let Some(lsn) = resend {
                 lock(&self.resending).remove(&lsn);
             }

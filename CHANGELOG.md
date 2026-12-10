@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A timer that gives up on a full blob store stays ahead of its actor's
+  later inputs (#1429).** A timer turn that filled the blob store by itself
+  before any effect was given up after five attempts, as a message is, but
+  the worker then ran that actor's later messages, timers and connection
+  inputs, which could commit ahead of it. The actor now waits until the
+  process stops, the timer's row stays at its due time, and the next start
+  fires a timer that was due when a queued message was sent before that
+  message, where it used to queue every message first.
+
 - **An open turn that accepts and closes completes the handshake (#1428).**
   A connection's open turn that accepted and also closed the connection, or
   whose own frames passed `[connections] outbound_queue_bytes`, was answered
