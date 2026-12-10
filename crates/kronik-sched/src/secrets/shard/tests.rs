@@ -300,6 +300,67 @@ async fn a_version_from_before_the_shards_is_shard_0s_to_give() {
     assert_eq!(s.both("old", None).await, some("new-value"));
 }
 
+/// A reserved version a start finishes behind a newer one has no epoch
+/// either, but was never in force: a shard still below the newer version's
+/// epoch is given the version from before the shards, not the finish, and
+/// not "no secret" for a finished deletion (#1468).
+#[tokio::test]
+async fn a_superseded_finish_is_not_the_version_from_before_the_shards() {
+    for deleted in [false, true] {
+        let s = Shards::start().await;
+        assert_eq!(s.set("token", "first-value").await, 1);
+        s.link.shards.store(2, Ordering::Relaxed);
+        let file = s.zero.secrets().unwrap().clone();
+        let audit = system_audit(&s.zero.env, "test");
+        let scope = Scope::file("token", 0);
+        let mut row = if deleted {
+            s.zero
+                .secret_record(&scope, 2, "1".into(), Vec::new(), true, audit)
+        } else {
+            let hash = file.version_hash("token", 2, b"stale-value").unwrap();
+            s.zero
+                .secret_record(&scope, 2, "2".into(), hash, false, audit)
+        };
+        s.zero
+            .commit(Record::SecretVersion(row.clone()))
+            .await
+            .unwrap();
+        assert_eq!(s.set("token", "second-value").await, 3);
+        assert_eq!((s.zero.epoch(), s.one.epoch()), (1, 0));
+        if deleted {
+            // What a start publishes for a reserved deletion behind a newer
+            // version. The file still holds version 1.
+            row.phase = pb::secret_version::Phase::Active as i32;
+            row.superseded = true;
+            s.zero.commit(Record::SecretVersion(row)).await.unwrap();
+        } else {
+            file.set_at("token", 2, b"stale-value", [9; 24], 1, "test", "test")
+                .unwrap();
+            let authority = s.zero.local_operator_authority().unwrap();
+            s.zero
+                .initialize_secret_versions(false, authority)
+                .await
+                .unwrap();
+        }
+        let rows = s.zero.secret_rows(Some("token")).await.unwrap();
+        let finished = rows.iter().find(|row| row.version == 2).unwrap();
+        assert!(active(finished) && finished.epoch == 0 && finished.superseded);
+        assert_eq!(finished.deleted, deleted);
+
+        assert_eq!(
+            s.both("token", None).await,
+            some("first-value"),
+            "{deleted}"
+        );
+        s.copy().await;
+        assert_eq!(
+            s.both("token", None).await,
+            some("second-value"),
+            "{deleted}"
+        );
+    }
+}
+
 /// A set that stopped before its version became active is finished at the
 /// next start of shard 0's node, as an epoch too.
 #[tokio::test]
@@ -411,6 +472,7 @@ async fn a_shard_at_the_older_epoch_is_not_given_a_superseded_version() {
             // newer version: ACTIVE, no epoch. The file still holds version
             // 1, which that epoch names.
             row.phase = pb::secret_version::Phase::Active as i32;
+            row.superseded = true;
             s.zero.commit(Record::SecretVersion(row)).await.unwrap();
         } else {
             s.zero
@@ -426,7 +488,10 @@ async fn a_shard_at_the_older_epoch_is_not_given_a_superseded_version() {
         }
         let rows = s.zero.secret_rows(Some("token")).await.unwrap();
         let finished = rows.iter().find(|row| row.version == 2).unwrap();
-        assert!(active(finished) && finished.epoch == 0, "{deleted}");
+        assert!(
+            active(finished) && finished.epoch == 0 && finished.superseded,
+            "{deleted}"
+        );
         assert_eq!(finished.deleted, deleted);
         assert!(rows.iter().any(|row| row.version == 3 && row.epoch > 1));
 

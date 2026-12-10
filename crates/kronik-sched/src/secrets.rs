@@ -2257,10 +2257,12 @@ impl Node {
                 Phase::Failed as i32
             };
             // Behind a newer version it is not in force: no epoch, as the
-            // other shards may have the newer one (ADR 0178).
+            // other shards may have the newer one, and marked so that the
+            // leader does not take it for a pre-cluster version (ADR 0178).
             let superseded = rows.iter().any(|row| {
                 active(row) && row.name == pending.name && row.version > pending.version
             });
+            pending.superseded = matching && superseded;
             let deploy = match matching && !superseded {
                 true => self.secret_epoch_lock(&original).await?,
                 false => None,
