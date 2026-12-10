@@ -489,16 +489,38 @@ fn changeset_hash(changesets: &[(Option<String>, Vec<u8>)]) -> blake3::Hash {
     hasher.finalize()
 }
 
+/// The quoted name of the host table `base` is kept in, and whether it
+/// exists. SQLite compares names without ASCII case, and v0.6.5 let a guest
+/// create `"_KRONIK_scrubbed"`, which every statement takes for
+/// `_kronik_scrubbed`. That table stays the guest's, so the log rebuilds it
+/// and the hash keeps it. The host's is the first of `base`, `base_1`, …
+/// stored under exactly that name, or else the first that no name in the
+/// schema matches in any case (#1456).
+fn host_table(conn: &Connection, base: &str) -> rusqlite::Result<(String, bool)> {
+    let names: Vec<String> = conn
+        .prepare_cached("SELECT name FROM sqlite_schema")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    // A name matches at most one candidate, so one of them is free.
+    let mut candidates = (0..=names.len()).map(|n| match n {
+        0 => base.to_owned(),
+        n => format!("{base}_{n}"),
+    });
+    if let Some(own) = candidates.clone().find(|c| names.contains(c)) {
+        return Ok((quote_ident(&own), true));
+    }
+    let free = candidates
+        .find(|c| !names.iter().any(|n| n.eq_ignore_ascii_case(c)))
+        .unwrap_or_else(|| base.to_owned());
+    Ok((quote_ident(&free), false))
+}
+
 fn load_scrubbed(conn: &Connection) -> rusqlite::Result<HashSet<(String, [u8; 32])>> {
-    let exists: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE name = '_kronik_scrubbed'",
-        [],
-        |r| r.get(0),
-    )?;
-    if exists == 0 {
+    let (table, exists) = host_table(conn, "_kronik_scrubbed")?;
+    if !exists {
         return Ok(HashSet::new());
     }
-    let mut st = conn.prepare("SELECT name, value_hash FROM _kronik_scrubbed")?;
+    let mut st = conn.prepare(&format!("SELECT name, value_hash FROM {table}"))?;
     let rows = st.query_map([], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
     })?;
@@ -587,14 +609,22 @@ impl SqlActor {
              PRAGMA cache_size = -512;
              PRAGMA secure_delete = ON;",
         )?;
-        let has_meta: bool = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name = '_kronik_meta'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)?;
-        if !has_meta {
+        // Created here, before any guest statement: only a file Kronik did
+        // not write has another case of the name, which SQLite takes for
+        // this one (#1456).
+        let meta: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE name = '_kronik_meta' COLLATE NOCASE")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if let Some(other) = meta.iter().find(|n| *n != "_kronik_meta") {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "the actor database has \"{other}\", which SQLite takes for Kronik's _kronik_meta"
+                )),
+            ));
+        }
+        if meta.is_empty() {
             conn.execute_batch(
                 "CREATE TABLE _kronik_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
                  INSERT INTO _kronik_meta VALUES ('applied_lsn', 0);",
@@ -1145,20 +1175,19 @@ impl SqlActor {
 
     fn write_scrubbed(&self, secrets: &[(String, [u8; 32])]) -> Result<(), String> {
         lock(&self.shared).host = true;
+        let (table, _) = host_table(&self.conn, "_kronik_scrubbed").map_err(|e| e.to_string())?;
         self.conn
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS _kronik_scrubbed (
+            .execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {table} (
                     name TEXT NOT NULL,
                     value_hash BLOB NOT NULL,
-                    PRIMARY KEY (name, value_hash))",
-            )
+                    PRIMARY KEY (name, value_hash))"
+            ))
             .map_err(|e| e.to_string())?;
+        let insert = format!("INSERT OR IGNORE INTO {table} (name, value_hash) VALUES (?1, ?2)");
         for (name, hash) in secrets {
             self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO _kronik_scrubbed (name, value_hash) VALUES (?1, ?2)",
-                    rusqlite::params![name, hash.as_slice()],
-                )
+                .execute(&insert, rusqlite::params![name, hash.as_slice()])
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -1690,20 +1719,22 @@ impl SqlActor {
     }
 
     fn has_omitted(&self) -> Result<bool, String> {
-        if !self.omitted_table()? {
+        let Some(table) = self.omitted_table()? else {
             return Ok(false);
-        }
+        };
         self.conn
-            .query_row("SELECT count(*) > 0 FROM _kronik_omitted", [], |r| r.get(0))
+            .query_row(&format!("SELECT count(*) > 0 FROM {table}"), [], |r| {
+                r.get(0)
+            })
             .map_err(|e| e.to_string())
     }
 
     fn omitted_has(&self, subject: &str) -> Result<bool, String> {
-        if !self.omitted_table()? {
+        let Some(table) = self.omitted_table()? else {
             return Ok(false);
-        }
+        };
         match self.conn.query_row(
-            "SELECT 1 FROM _kronik_omitted WHERE subject = ?1",
+            &format!("SELECT 1 FROM {table} WHERE subject = ?1"),
             [subject],
             |_| Ok(()),
         ) {
@@ -1713,14 +1744,10 @@ impl SqlActor {
         }
     }
 
-    fn omitted_table(&self) -> Result<bool, String> {
-        self.conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_schema WHERE name = '_kronik_omitted'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())
+    fn omitted_table(&self) -> Result<Option<String>, String> {
+        let (table, exists) =
+            host_table(&self.conn, "_kronik_omitted").map_err(|e| e.to_string())?;
+        Ok(exists.then_some(table))
     }
 
     /// Subjects whose changesets this rebuild skipped. Cleared when that
@@ -1729,12 +1756,17 @@ impl SqlActor {
         if subjects.is_empty() {
             return Ok(());
         }
+        let (table, _) = host_table(&self.conn, "_kronik_omitted").map_err(|e| e.to_string())?;
         self.conn
-            .execute_batch("CREATE TABLE IF NOT EXISTS _kronik_omitted (subject TEXT PRIMARY KEY)")
+            .execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {table} (subject TEXT PRIMARY KEY)"
+            ))
             .map_err(|e| e.to_string())?;
         let mut st = self
             .conn
-            .prepare_cached("INSERT OR IGNORE INTO _kronik_omitted (subject) VALUES (?1)")
+            .prepare_cached(&format!(
+                "INSERT OR IGNORE INTO {table} (subject) VALUES (?1)"
+            ))
             .map_err(|e| e.to_string())?;
         for subject in subjects {
             st.execute([subject]).map_err(|e| e.to_string())?;
@@ -1743,11 +1775,14 @@ impl SqlActor {
     }
 
     fn forget_omitted(&self, subject: &str) -> Result<(), String> {
-        if !self.omitted_table()? {
+        let Some(table) = self.omitted_table()? else {
             return Ok(());
-        }
+        };
         self.conn
-            .execute("DELETE FROM _kronik_omitted WHERE subject = ?1", [subject])
+            .execute(
+                &format!("DELETE FROM {table} WHERE subject = ?1"),
+                [subject],
+            )
             .map(|_n| ())
             .map_err(|e| e.to_string())
     }
@@ -2995,6 +3030,86 @@ mod tests {
             conn.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
                 .unwrap();
         }
+    }
+
+    /// #1456: a v0.6.5 guest table `"_KRONIK_omitted"` is the same SQLite
+    /// identifier as `_kronik_omitted`. A rebuild that omits an erased
+    /// subject remembers it in a host table, across a restart, and leaves the
+    /// guest table as it was.
+    #[test]
+    fn a_case_variant_omitted_table_does_not_take_the_omitted_subjects() {
+        let dir = tempfile::tempdir().unwrap();
+        let opener = FileOpener {
+            root: dir.path().to_path_buf(),
+        };
+        let ddl = TurnSql {
+            ddl: vec![
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, _subject TEXT)".into(),
+                "CREATE TABLE \"_KRONIK_omitted\" (id INTEGER)".into(),
+            ],
+            ..TurnSql::default()
+        };
+        let mut src = SqlActor::open(&MemOpener, "src").unwrap();
+        src.apply(&ddl, 1, &BTreeSet::new()).unwrap();
+        src.begin_turn(&TurnOpts {
+            seed: [2; 32],
+            time_ms: 2,
+            default_subject: Some("user:1".into()),
+            migrate: false,
+            sql_budget: 50_000_000,
+            max_bytes: 0,
+        })
+        .unwrap();
+        src.execute(
+            "INSERT INTO notes(body, _subject) VALUES ('x', 'user:1')",
+            &[],
+        )
+        .unwrap();
+        let written = src.end_turn(true).unwrap();
+        {
+            let mut a = SqlActor::open(&opener, "notes/n").unwrap();
+            a.apply(&ddl, 1, &BTreeSet::new()).unwrap();
+            let erased = BTreeSet::from(["user:1".to_string()]);
+            a.apply(&written, 2, &erased).unwrap();
+        }
+        let mut a = SqlActor::open(&opener, "notes/n").unwrap();
+        assert_eq!(a.omitted_has("user:1"), Ok(true), "the omission was lost");
+        a.set_host();
+        let guest: (String, String, i64) = a
+            .conn
+            .query_row(
+                "SELECT name, (SELECT group_concat(name) FROM pragma_table_info(m.name)), \
+                 (SELECT count(*) FROM \"_KRONIK_omitted\") \
+                 FROM sqlite_schema m WHERE name = '_kronik_omitted' COLLATE NOCASE",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(guest, ("_KRONIK_omitted".into(), "id".into(), 0));
+        a.erase_subject("user:1", 3).unwrap();
+        assert_eq!(a.has_omitted(), Ok(false));
+    }
+
+    /// #1456: `_kronik_meta` exists from an actor's first open, before any
+    /// guest statement, so only a file Kronik did not write has it in another
+    /// case. Opening that file names the table instead of failing on the
+    /// `CREATE`.
+    #[test]
+    fn a_case_variant_meta_table_fails_the_open_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let opener = FileOpener {
+            root: dir.path().to_path_buf(),
+        };
+        opener
+            .open("notes/n", "unix")
+            .unwrap()
+            .execute_batch("CREATE TABLE \"_KRONIK_meta\" (k TEXT, v INTEGER)")
+            .unwrap();
+        let err = SqlActor::open(&opener, "notes/n")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("\"_KRONIK_meta\""), "{err}");
     }
 
     /// Issue #196: `DELETE WHERE _subject = ?` searches, including on a

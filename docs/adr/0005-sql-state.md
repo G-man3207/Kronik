@@ -698,3 +698,24 @@ A failure on every try leaves the actor's turns failing and retention
 stopped, and a restart replays the record. A rebase switch or a restore that
 replaces the file drops the queue: the new file has its own applied LSN, and
 the old entry would lower it. Issue #1452.
+
+## Amendment (2026-12-10): a guest table that takes an internal name
+
+SQLite compares names without ASCII case, so a table that v0.6.5 let a guest
+create as `"_KRONIK_scrubbed"` or `"_KRONIK_omitted"` is the table every
+statement means by `_kronik_scrubbed` or `_kronik_omitted`. The host's
+`CREATE TABLE IF NOT EXISTS` was a no-op on it and the insert failed, after
+the turn record was durable, so apply failed at every start.
+
+The guest table keeps its name. Renaming it would change the guest schema
+outside the log: a rebuild would create it again under the old name, the
+state hash of the live actor and of its rebuild would differ (I1), and a
+later changeset that names the new table would not apply to the rebuild.
+The host keeps its table under the first of `_kronik_scrubbed`,
+`_kronik_scrubbed_1`, … stored under exactly that name, or else the first
+that no name in the schema matches in any case, and the same for
+`_kronik_omitted`. Those names keep the exact `_kronik` prefix, so they stay
+out of the session, scrub, erasure and the hash. `_kronik_meta` is created
+at the first open, before any guest statement, so only a file Kronik did not
+write has another case of it. Opening that file fails with an error that
+names the table. Issue #1456.

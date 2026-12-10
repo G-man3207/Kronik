@@ -311,6 +311,77 @@ fn a_case_variant_kronik_table_is_reserved_and_still_scrubbed() {
     );
 }
 
+/// #1456: v0.6.5 let a guest create `"_KRONIK_scrubbed"`, which SQLite takes
+/// for `_kronik_scrubbed`. The host keeps its scrub memory in a table of its
+/// own, and the guest table keeps its name, columns and place in the hash.
+#[test]
+fn a_case_variant_scrub_table_is_not_the_hosts_scrub_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let opener = FileOpener {
+        root: dir.path().to_path_buf(),
+    };
+    let secret = "sk-live-0123456789";
+    let id = (
+        "api".to_string(),
+        *blake3::hash(secret.as_bytes()).as_bytes(),
+    );
+    // A v0.6.5 migrate turn: the host replays its DDL, as a rebuild does.
+    let mut log = vec![TurnSql {
+        ddl: vec![
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)".into(),
+            "CREATE TABLE \"_KRONIK_scrubbed\" (id INTEGER PRIMARY KEY)".into(),
+        ],
+        ..TurnSql::default()
+    }];
+    let mut a = SqlActor::open(&opener, "notes/n").unwrap();
+    a.apply(&log[0], 1, &BTreeSet::new()).unwrap();
+    for lsn in [2, 3] {
+        // The second turn runs after a restart, with the secret remembered.
+        drop(a);
+        a = SqlActor::open(&opener, "notes/n").unwrap();
+        a.begin_turn(&opts(lsn as u8, lsn as i64, false)).unwrap();
+        a.execute(
+            "INSERT INTO notes(body) VALUES (?1)",
+            &[Value::Text(secret.into())],
+        )
+        .unwrap();
+        a.scrub(&[("api", secret.as_bytes())]).unwrap();
+        if lsn == 3 {
+            assert_eq!(a.last_scrub_fullscan_steps, 0, "the restart scanned again");
+        }
+        let t = a.end_turn(true).unwrap();
+        assert!(
+            t.changesets
+                .iter()
+                .all(|(_, cs)| !holds(cs, secret.as_bytes())),
+            "the changeset kept the secret"
+        );
+        a.apply(&t, lsn, &BTreeSet::new()).unwrap();
+        assert_eq!(a.scrub_memory().0, std::slice::from_ref(&id));
+        log.push(t);
+    }
+    a.set_host();
+    let guest: (String, String) = a
+        .conn
+        .query_row(
+            "SELECT name, (SELECT group_concat(name) FROM pragma_table_info(m.name)) \
+             FROM sqlite_schema m WHERE name = '_kronik_scrubbed' COLLATE NOCASE",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(guest, ("_KRONIK_scrubbed".into(), "id".into()));
+    let mut rebuilt = actor("rebuilt");
+    for (i, t) in log.iter().enumerate() {
+        rebuilt.apply(t, i as u64 + 1, &BTreeSet::new()).unwrap();
+    }
+    assert_eq!(
+        a.canonical_hash().unwrap(),
+        rebuilt.canonical_hash().unwrap(),
+        "the live actor and its rebuild from the log differ"
+    );
+}
+
 #[test]
 fn physical_diagnostics_are_denied_in_guest_private_prepare_and_schema_replay() {
     let raw = rusqlite::Connection::open_in_memory().unwrap();
