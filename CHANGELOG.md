@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A snapshot older than an erasure stays deleted after a power loss
+  (#1458).** After an erasure, the snapshots from before it were removed
+  without syncing the snapshots directory, so a power loss after the
+  erasure's snapshot job had finished could bring one back, still holding
+  the subject's rows, as a snapshot that `kronik snapshot list` and the
+  shipper use. Retention removed snapshots the same way. Both now rename the
+  directory out of the snapshot names and sync the snapshots directory
+  before removing its files, as a follower already did.
+
 - **A secret inside a stored `_subject` no longer fails the turn that
   reveals it (#1455).** Scrubbing replaced the secret in every SQL column,
   `_subject` included. A row stored as `_subject = 'user:alice@example.com'`

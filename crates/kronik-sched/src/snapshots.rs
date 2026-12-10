@@ -750,7 +750,8 @@ fn named(data: &Path, branch: &str, prefix: &str) -> Vec<(Lsn, PathBuf)> {
 }
 
 /// Deletes the snapshot directory `dir`, under another name: what a crash
-/// leaves of it is swept, and never taken for a snapshot.
+/// leaves of it is swept, and never taken for a snapshot. The rename is
+/// durable before this returns, so a power loss cannot bring `dir` back.
 fn discard(dir: &Path) -> std::io::Result<()> {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let gone = dir.with_file_name(format!(".tmp-gone-{name}"));
@@ -1436,8 +1437,7 @@ impl Node {
         }
         for (dir, m) in &all {
             if m.lsn < erasure_lsn {
-                std::fs::remove_dir_all(dir)
-                    .map_err(|e| io_err("deleting a snapshot older than an erasure", e))?;
+                discard(dir).map_err(|e| io_err("deleting a snapshot older than an erasure", e))?;
                 tracing::info!(lsn = m.lsn, "deleted a snapshot older than an erasure");
             }
         }
@@ -1667,7 +1667,7 @@ impl Node {
             if plan.keep.contains(&m.lsn) || Some(m.lsn) == rebase_base {
                 continue;
             }
-            if let Err(e) = std::fs::remove_dir_all(dir) {
+            if let Err(e) = discard(dir) {
                 tracing::warn!(lsn = m.lsn, error = %e, "could not delete an old snapshot");
             }
         }
