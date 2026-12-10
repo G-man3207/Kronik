@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A microVM whose data drive did not flush no longer stops as if it had
+  (#1483).** Guest PID1 ended the VM with `sync`, which cannot fail, so a
+  writeback of the data drive that failed (`EIO`) or a drive that filled
+  (`ENOSPC`) still restarted the guest, and the host logged a clean stop
+  while the last writes were missing. PID1 now flushes the data drive with
+  `syncfs`, which returns those errors. On one, it logs the error to the
+  console and keeps the VM up for 20 seconds, past the host's 10 second
+  stop grace, instead of restarting it: the host kills the VMM and logs the
+  stop with `forced = true`. When the application ended on its own, the VM
+  ends 20 seconds later and the actor restarts as before. A stop whose
+  flush succeeds ends as before.
+
 - **A GNU sparse layer can no longer unpack past the 8 GiB limit (#1497).**
   The unpack limit counted only the bytes read from the decompressed layer,
   and `tar` fills the holes of a GNU sparse member (typeflag `S`) with zeros

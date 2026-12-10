@@ -1013,7 +1013,7 @@ fn wait_until_gone(
 /// delivered when a process next runs, so until it has been reaped it may
 /// still write; one that outlives this wait is stuck in the kernel and cannot
 /// return to user space to write again. The longest stop, an application
-/// that outlives every deadline, reaches `sync` after 5 + 1 + 2 + 1 = 9
+/// that outlives every deadline, reaches the flush after 5 + 1 + 2 + 1 = 9
 /// seconds, within the host's 10 seconds after the acknowledged `STOP`.
 const KILL_WAIT: Duration = Duration::from_secs(1);
 
@@ -1280,11 +1280,43 @@ pub(super) fn run_guest(config: GuestConfig) -> io::Result<()> {
 /// into an exit, and aarch64 resets through PSCI.
 const END_VM: libc::c_int = libc::LINUX_REBOOT_CMD_RESTART;
 
-/// Ends the VM: syncs the guest file systems, then restarts the machine,
-/// which makes Firecracker exit. The PID1 binary calls it on both normal
+/// Flushes the filesystem at `data`, the data drive's: the guest's only
+/// persistent one, as the root's upper layer is a tmpfs and its image is
+/// read-only. `syncfs` returns a writeback that failed (`EIO`) or a drive
+/// that filled (`ENOSPC`) since the mount, unless a `syncfs` has already
+/// returned it; `sync` cannot fail (#1483). Without `data`, setup ended
+/// before the root moved onto the drive's mount point, and no application
+/// ran: `sync` flushes what setup wrote.
+fn flush(data: &Path) -> io::Result<()> {
+    let data = match fs::File::open(data) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // SAFETY: sync takes no arguments.
+            unsafe {
+                libc::sync();
+            }
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("opening the guest data drive: {error}"),
+            ));
+        }
+    };
+    // SAFETY: the descriptor is open for the duration of the call.
+    check(
+        unsafe { libc::syncfs(data.as_raw_fd()) },
+        "flushing the guest data drive",
+    )
+}
+
+/// Ends the VM: flushes the data drive, then restarts the machine, which
+/// makes Firecracker exit. The PID1 binary calls it on both normal
 /// termination and fatal setup failure. Firecracker has no guest power
 /// management and exits on a restart (see `END_VM`). A failure is returned
-/// instead of pretending the VM stopped.
+/// instead of pretending the VM stopped: a flush that fails does not
+/// restart the VM, which would end the VMM as a clean stop does.
 pub fn power_off() -> io::Result<()> {
     if std::process::id() != 1 {
         return Err(io::Error::new(
@@ -1292,11 +1324,9 @@ pub fn power_off() -> io::Result<()> {
             "only guest PID1 may end the VM",
         ));
     }
-    // SAFETY: sync flushes guest filesystems; reboot affects this VM only.
-    unsafe {
-        libc::sync();
-    }
-    // SAFETY: the restart command takes no pointer arguments.
+    flush(Path::new("/data"))?;
+    // SAFETY: the restart command takes no pointer arguments; it affects
+    // this VM only.
     check(unsafe { libc::reboot(END_VM) }, "ending the guest")
 }
 
@@ -1353,7 +1383,7 @@ mod tests {
 
     /// A process that ignores `SIGTERM` and keeps writing is killed, and the
     /// stop returns only once it is gone (#1317): nothing is left to reap,
-    /// and the file it wrote no longer changes, so the `sync` that follows
+    /// and the file it wrote no longer changes, so the flush that follows
     /// is the last word.
     #[test]
     fn the_stop_returns_only_once_a_killed_process_is_gone() {
@@ -1513,6 +1543,85 @@ mod tests {
         assert!(
             libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGPIPE,
             "the write did not end the process: status {status:#x}"
+        );
+    }
+
+    /// `power_off` flushes the data drive with `syncfs`, which returns the
+    /// error of a writeback that failed where `sync` returns nothing (#1483).
+    /// The drive here is an ext4 image on a loop device, sparse on a tmpfs
+    /// too small for what is written, so its writeback fails. That needs
+    /// root, a loop device and `mkfs.ext4`: elsewhere the test says so, or
+    /// fails under `KRONIK_FOREIGN_TESTS=require`.
+    #[test]
+    fn a_flush_whose_writeback_fails_returns_the_error() {
+        use std::process::Command;
+        let run = |command: &mut Command| -> Result<String, String> {
+            let output = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("{command:?}: {}", stderr.trim()));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        let root =
+            std::env::temp_dir().join(format!("kronik-guest-init-flush-{}", std::process::id()));
+        let (backing, data) = (root.join("backing"), root.join("data"));
+        let image = backing.join("data.ext4");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&backing).unwrap();
+        fs::create_dir(&data).unwrap();
+        // Setup ended before the root moved: there is no data drive yet.
+        flush(&root.join("missing")).unwrap();
+        // A filesystem that writes back flushes.
+        flush(&data).unwrap();
+
+        let mut device = None;
+        let flushed = (|| -> Result<io::Result<()>, String> {
+            run(Command::new("mount")
+                .args(["-t", "tmpfs", "-o", "size=8m", "tmpfs"])
+                .arg(&backing))?;
+            fs::File::create(&image)
+                .and_then(|file| file.set_len(64 << 20))
+                .map_err(|e| e.to_string())?;
+            run(Command::new("mkfs.ext4").args(["-q", "-F"]).arg(&image))?;
+            let device = device.insert(run(Command::new("losetup")
+                .args(["--find", "--show"])
+                .arg(&image))?);
+            run(Command::new("mount")
+                .args(["-t", "ext4", device.as_str()])
+                .arg(&data))?;
+            // Accepted into the page cache: 32 MiB fit the drive's 64 MiB,
+            // and only the writeback finds that its backing has 8 MiB.
+            fs::write(data.join("file"), vec![1u8; 32 << 20]).map_err(|e| e.to_string())?;
+            Ok(flush(&data))
+        })();
+        let _ = run(Command::new("umount").arg(&data));
+        if let Some(device) = device {
+            let _ = run(Command::new("losetup").arg("-d").arg(device));
+        }
+        let _ = run(Command::new("umount").arg(&backing));
+        let _ = fs::remove_dir_all(&root);
+        let flushed = match flushed {
+            Ok(flushed) => flushed,
+            Err(error) => {
+                assert!(
+                    std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                    "KRONIK_FOREIGN_TESTS=require, but the test cannot make a failing drive: {error}"
+                );
+                eprintln!(
+                    "skipped: a drive whose writeback fails needs root, a loop device and mkfs.ext4 ({error})"
+                );
+                return;
+            }
+        };
+        let error = flushed
+            .expect_err("a writeback that failed was flushed as if it had not")
+            .to_string();
+        assert!(
+            [libc::EIO, libc::ENOSPC]
+                .iter()
+                .any(|code| error.ends_with(&format!("(os error {code})"))),
+            "{error}"
         );
     }
 

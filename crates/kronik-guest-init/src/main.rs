@@ -22,6 +22,9 @@ fn main() {
         && let Err(error) = kronik_guest_init::power_off()
     {
         eprintln!("kronik-guest-init: ending the VM failed: {error}");
+        // Exiting now would restart the guest (`panic=1`) and end the VMM
+        // as a clean stop does: the host's stop grace runs out first.
+        std::thread::sleep(kronik_guest_init::FAILED_END_HOLD);
     }
     std::process::exit(1);
 }
