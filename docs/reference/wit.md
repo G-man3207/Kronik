@@ -215,7 +215,8 @@ placeholders in order.
   The SQL function
   `kronik_subject()` returns the current default subject, for example
   `_subject TEXT DEFAULT (kronik_subject())`. `UPDATE ... SET _subject` is
-  denied, and a turn that moves a row to another subject fails.
+  denied, and a turn that moves a row to another subject fails. Secret
+  scrubbing does not rewrite `_subject`.
 - **Denied** with `denied(reason)`: `load_extension()`, `ATTACH` and
   `DETACH`, `VACUUM`, `ANALYZE`, a standalone `REINDEX`, transaction control
   (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), TEMP tables,

@@ -1719,6 +1719,65 @@ fn a_seen_secret_in_a_primary_key_is_scrubbed_from_the_whole_row() {
     }
 }
 
+/// #1455: scrub leaves `_subject`, in any ASCII case, as pseudonymization
+/// does. A secret inside a stored subject does not fail the turn with
+/// `subjects/move-detected`, on the first sighting's scan or on a later
+/// turn's written row; the other cells still lose it, and erasure still
+/// finds the rows.
+#[test]
+fn scrub_leaves_a_subject_that_holds_the_secret() {
+    let secret = "alice@example.com";
+    let subject = "user:alice@example.com";
+    for col in ["_subject", "_Subject"] {
+        let mut a = actor(&format!("scrub-subject-{col}"));
+        let ddl = format!("CREATE TABLE note (id INTEGER PRIMARY KEY, body TEXT, {col} TEXT)");
+        commit_ok(&mut a, &opts(1, 1, true), &[&ddl], 1);
+        let mut o = opts(2, 2, false);
+        o.default_subject = Some(subject.into());
+        let first = format!("INSERT INTO note(body, {col}) VALUES ('hello', '{subject}')");
+        commit_ok(&mut a, &o, &[&first], 2);
+        let turns = [
+            // The first sighting scans every cell.
+            format!("INSERT INTO note(body, {col}) VALUES ('mail {secret}', '{subject}')"),
+            // A seen secret is replaced in the rows the turn wrote.
+            format!("UPDATE note SET body = 'again {secret}' WHERE id = 1"),
+        ];
+        for (lsn, stmt) in (3u8..).zip(&turns) {
+            let mut o = opts(lsn, lsn.into(), false);
+            o.default_subject = Some(subject.into());
+            a.begin_turn(&o).unwrap();
+            a.execute(stmt, &[]).unwrap();
+            assert!(a.scrub(&[("mail", secret.as_bytes())]).unwrap() >= 1);
+            let t = a
+                .end_turn(true)
+                .unwrap_or_else(|e| panic!("{col}: {stmt}: {e}"));
+            assert!(
+                t.changesets
+                    .iter()
+                    .all(|(s, _)| s.as_deref() == Some(subject)),
+                "{col}: {stmt}: {:?}",
+                t.changesets.iter().map(|(s, _)| s).collect::<Vec<_>>()
+            );
+            a.apply(&t, lsn.into(), &BTreeSet::new()).unwrap();
+        }
+        a.begin_turn(&opts(5, 5, false)).unwrap();
+        let rows = a
+            .query(&format!("SELECT body, {col} FROM note ORDER BY id"), &[])
+            .unwrap();
+        a.end_turn(false).unwrap();
+        let text = |s: &str| Value::Text(s.into());
+        assert_eq!(
+            rows.values,
+            [
+                vec![text("again [secret:mail]"), text(subject)],
+                vec![text("mail [secret:mail]"), text(subject)],
+            ],
+            "{col}"
+        );
+        assert_eq!(a.erase_subject(subject, 5).unwrap(), 2, "{col}");
+    }
+}
+
 /// #198: the one-time scan is remembered in the actor database, so a restart
 /// does not scan again.
 #[test]

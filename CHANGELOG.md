@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A secret inside a stored `_subject` no longer fails the turn that
+  reveals it (#1455).** Scrubbing replaced the secret in every SQL column,
+  `_subject` included. A row stored as `_subject = 'user:alice@example.com'`
+  made every turn that revealed `alice@example.com` and wrote SQL fail with
+  `subjects/move-detected`, though the guest did not change that column:
+  the host's own rewrite looked like a move to another subject. The turn was
+  discarded with the cells that did need scrubbing. Scrub now leaves a
+  `_subject` column, in any ASCII case, as pseudonymization does, so erasure
+  still finds the row; the row's other cells are still scrubbed.
+
 - **A SQL secret marker no longer puts another secret of the same turn back
   into a cell (#1454).** The secrets a turn used were replaced in SQL cells
   one after another, and a later secret's marker could contain an earlier

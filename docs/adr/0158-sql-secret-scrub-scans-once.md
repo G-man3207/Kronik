@@ -1,7 +1,7 @@
 # 0158. A SQL secret is scanned once, then only in rows the turn wrote
 
 - **Status:** Accepted
-- **Date:** 2026-11-18, amended 2026-12-07 (a replaced database reloads scan memory) and 2026-12-10 (a marker that contains another secret)
+- **Date:** 2026-11-18, amended 2026-12-07 (a replaced database reloads scan memory) and 2026-12-10 (a marker that contains another secret; scrub leaves `_subject`)
 
 ## Context
 
@@ -83,3 +83,17 @@ value that contains `[` or `]`; when a value of the call does, a cell that
 still holds any value of the call after the replacements is set to `[~]`
 too. The ordinary marker is unchanged when the cell holds none of them.
 Issue #1454.
+
+## Amendment (2026-12-10): scrub leaves `_subject`
+
+Scrub replaced the secret in every column, `_subject` included, though the
+guest may not write that column and pseudonymization leaves it. A stored
+subject that contains the value, such as `user:alice@example.com` for a
+secret `alice@example.com`, was rewritten on the first sighting's scan or in
+a written row, and the per-subject split then failed the turn with
+`subjects/move-detected`. The whole turn was discarded, the other cells with
+it, and every later turn that revealed the value failed the same way. Scrub
+now skips a `_subject` column in any ASCII case: erasure and the split find
+the row by that value. The other cells of the row are still scrubbed. A
+subject identifier that contains a secret stays in the subject column and in
+the changeset, as the changeset's subject already does. Issue #1455.
