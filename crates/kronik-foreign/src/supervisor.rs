@@ -121,7 +121,16 @@ pub(crate) struct Ctx {
     /// under them may still be registered, so each actor of theirs deletes
     /// its container before its first `run`.
     pub unlisted: Mutex<Vec<PathBuf>>,
+    /// Actor name -> the microVMs of that name that may still exist: the
+    /// jail, output and cgroup of each start, until a reclaim of them
+    /// succeeds. A VMM whose cgroup `cleanup` could not empty can still have
+    /// the name's `data.ext4` open, so the next start of the name reclaims
+    /// it first, also a new `Actor`'s after a declaration change (#1498).
+    pub microvms: Mutex<std::collections::BTreeMap<String, Vec<MicroVm>>>,
 }
+
+/// A microVM's jail root, output directory and cgroup.
+pub(crate) type MicroVm = (PathBuf, PathBuf, String);
 
 /// Actor name -> (secret name, value) pairs it was given.
 pub(crate) type Injected = std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>;
@@ -897,12 +906,27 @@ async fn start_microvm(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process
         .file_name()
         .ok_or("microVM runtime has no instance identity")?;
     let output = ctx.paths.actor(a.name()).join(".microvm").join(instance);
-    // The jail, output and cgroup are this actor's for its life: what an
-    // earlier run left (its cgroup was still busy at `cleanup`) goes before
-    // anything is rebuilt, and no second VMM starts beside the first.
-    crate::microvm::reclaim(env, &root, &output, &a.cgroup)
-        .await
-        .map_err(|e| format!("removing the actor's previous microVM: {e}"))?;
+    // What an earlier microVM of this name left (its cgroup was still busy
+    // at `cleanup`), this actor's or the one a declaration change replaced,
+    // goes before anything is rebuilt: its VMM can still have `data.ext4`
+    // open, and no second VMM starts beside it (#1498). While one keeps a
+    // process, the start fails, and the next start tries it again.
+    let earlier = lock(&ctx.microvms)
+        .get(a.name())
+        .cloned()
+        .unwrap_or_default();
+    for (jail, out, cgroup) in earlier {
+        crate::microvm::reclaim(env, &jail, &out, &cgroup)
+            .await
+            .map_err(|e| format!("removing the actor's previous microVM: {e}"))?;
+        if let Some(vms) = lock(&ctx.microvms).get_mut(a.name()) {
+            vms.retain(|vm| vm.2 != cgroup);
+        }
+    }
+    lock(&ctx.microvms)
+        .entry(a.name().to_owned())
+        .or_default()
+        .push((root.clone(), output.clone(), a.cgroup.clone()));
     let directory = ctx.microvm_dir.clone();
     let assets = env
         .blocking("foreign-vm-assets", move || {
@@ -1346,6 +1370,80 @@ mod tests {
         std::fs::write(&status, "1").unwrap();
         assert!(error(&b).await.contains("is still registered"));
         assert_eq!(calls(), deletes(5));
+    }
+
+    /// A microVM whose cgroup `cleanup` could not empty can still have the
+    /// name's `data.ext4` open. The next start of the name reclaims it before
+    /// it builds anything, also a new `Actor`'s after a declaration change,
+    /// and fails while it is busy (#1498). A threaded cgroup refuses
+    /// `cgroup.kill`, so `reclaim` fails on it as on a VMM that does not exit,
+    /// and keeps its files. That cgroup needs root and a writable cgroup2
+    /// tree; elsewhere the test says so, or fails under
+    /// `KRONIK_FOREIGN_TESTS=require`. This test has no microVM assets, so a
+    /// start that is past the reclaim fails at them, before `data.ext4`.
+    #[tokio::test]
+    async fn a_new_actor_of_the_name_reclaims_a_busy_microvm_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = crate::manager::Foreign::new(env, crate::test_support::config(tmp.path()));
+        let ctx = &f.ctx;
+        let runtime = Runtime {
+            engine: crate::runtime::Engine::Firecracker,
+            program: tmp.path().join("firecracker"),
+            root: ctx.paths.run.join("microvm"),
+        };
+        let decl = pb::ForeignActor {
+            name: "echo".into(),
+            memory_bytes: 256 << 20,
+            ..pb::ForeignActor::default()
+        };
+        let a = Actor::new(ctx, decl.clone(), runtime.clone(), None);
+        let previous = "removing the actor's previous microVM";
+        let error = async |a: &Arc<Actor>| start_microvm(ctx, a).await.err().unwrap();
+        assert!(!error(&a).await.contains(previous));
+        // The replacement after a change of the declaration: a new id.
+        let changed = pb::ForeignActor {
+            memory_bytes: 512 << 20,
+            ..decl
+        };
+        let b = Actor::new(ctx, changed, runtime, None);
+        assert_ne!(a.cgroup, b.cgroup);
+        // A's VMM after the change, then b's own after a restart.
+        for (old, new) in [(&a, &b), (&b, &b)] {
+            let jail = old.runtime.root.join("jail");
+            let out = ctx.paths.actor("echo").join(".microvm");
+            let out = out.join(old.runtime.root.file_name().unwrap());
+            let group = crate::sys::cgroup_dir(&old.cgroup);
+            let busy = std::fs::create_dir_all(&group)
+                .and_then(|()| std::fs::write(group.join("cgroup.type"), "threaded"));
+            if let Err(error) = busy {
+                let _ = std::fs::remove_dir(&group);
+                assert!(
+                    std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                    "KRONIK_FOREIGN_TESTS=require, but the test cannot make a cgroup: {error}"
+                );
+                eprintln!("skipped: a cgroup of the test's own needs root ({error})");
+                return;
+            }
+            std::fs::create_dir_all(&jail).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            for _ in 0..2 {
+                let e = error(new).await;
+                assert!(e.contains(previous), "{e}");
+            }
+            assert!(jail.exists() && out.exists(), "a busy VM's files stay");
+            // The old VMM is gone: the next start removes its files.
+            std::fs::remove_dir(&group).unwrap();
+            let e = error(new).await;
+            assert!(!e.contains(previous), "{e}");
+            assert!(!jail.parent().unwrap().exists() && !out.exists());
+            let kept = lock(&ctx.microvms)["echo"].clone();
+            assert_eq!(kept.iter().map(|vm| &vm.2).collect::<Vec<_>>(), [&b.cgroup]);
+        }
+        let parent = crate::sys::cgroup_dir(&ctx.cgroup_parent);
+        for dir in parent.ancestors().take(2) {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     /// A layer that changed on disk and kept its size: a start that is going

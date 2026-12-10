@@ -927,9 +927,10 @@ fn remove_jail(root: &Path, output: &Path, cgroup: &str) -> io::Result<()> {
 /// Removes what a VM left at `root`, `output` and `cgroup`, after it has
 /// killed the whole cgroup and waited until it was empty: the VMM is not the
 /// launcher process the daemon waits for, and can still be running or
-/// exiting when the launcher has been reaped. An actor's cleanup and its
-/// next start both call it, so a start removes what an earlier cleanup could
-/// not, and never starts a second VMM beside the first.
+/// exiting when the launcher has been reaped. An actor's cleanup and the
+/// next start of its name both call it, also a new `Actor`'s after a
+/// declaration change, so a start removes what an earlier cleanup could not,
+/// and never starts a second VMM beside the first.
 pub(crate) async fn reclaim(
     env: &Env,
     root: &Path,

@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A declaration change no longer starts a second VMM on a microVM's data
+  drive (#1498).** When a microVM's cgroup still had a process after its
+  stop, only that `Actor` remembered to retry the cleanup at its next start.
+  A change to the declaration replaces the `Actor`, and the new one, with a
+  cgroup of its own, opened the name's `data.ext4` while the old VMM could
+  still have it, with the old guest still running on the previous secrets.
+  The daemon now keeps every microVM of an actor name that may still exist
+  until its cgroup is found empty and its jail removed, and every start of
+  that name, by the same actor or a new one, reclaims them first: while one
+  still has a process, the start fails and backs off, and no second VMM
+  starts. A restart that does not change the declaration reclaims as before.
+
 - **A microVM whose data drive did not flush no longer stops as if it had
   (#1483).** Guest PID1 ended the VM with `sync`, which cannot fail, so a
   writeback of the data drive that failed (`EIO`) or a drive that filled

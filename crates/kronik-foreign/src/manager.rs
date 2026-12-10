@@ -379,6 +379,7 @@ impl Foreign {
             gc_wake: Arc::new(tokio::sync::Notify::new()),
             adding: Mutex::new(BTreeMap::new()),
             unlisted: Mutex::new(Vec::new()),
+            microvms: Mutex::new(BTreeMap::new()),
         };
         let run_lock = if cleanup && !ctx.paths.run.exists() {
             Ok(None)
