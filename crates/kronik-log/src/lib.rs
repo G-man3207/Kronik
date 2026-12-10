@@ -28,7 +28,9 @@
 //! that passes its CRC but does not decode or validate, is `STORAGE_CORRUPT`.
 //! A header that does not parse, on a file longer than the header, is
 //! `STORAGE_CORRUPT` too and the file is left alone: it can hold records
-//! fsynced before apply. A shorter file is a torn create and is rewritten.
+//! fsynced before apply. A file that is not longer than the header cannot
+//! hold a record: it is a torn create, or a header-sized file whose check
+//! failed, and is rewritten unless its start LSN was applied.
 //!
 //! Record size: a writer never appends a body larger than [`MAX_RECORD`]
 //! ([`LogError::TooLarge`], nothing written). Readers accept a larger entry

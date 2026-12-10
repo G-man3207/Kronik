@@ -1902,6 +1902,57 @@ async fn a_long_file_with_a_bad_header_is_not_recreated() {
     assert_eq!(opened.truncated_bytes, 3);
 }
 
+/// A file exactly as long as a header cannot hold a record either: one whose
+/// header check fails is rewritten at its start LSN, unless that LSN was
+/// applied. One byte longer is `STORAGE_CORRUPT` and is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_sized_file_with_a_bad_header_is_recreated() {
+    let mut h = harness();
+    let (log, _, _rx) = h.open().await.unwrap();
+    log.append(samples()[3].clone()).await.unwrap();
+    drop(log);
+
+    let seg = h.cfg.dir.join(segment_name(2));
+    let mut damaged = header_bytes(&h.cfg.branch, 2);
+    let len = damaged.len();
+    assert_eq!(len, header_len(&h.cfg.branch));
+    damaged[len - 1] ^= 0xff; // the header CRC
+    assert!(parse_header(&damaged).is_none());
+
+    // Its start LSN was applied: refused, and the file is unchanged.
+    h.cfg.acknowledged_through = 2;
+    std::fs::write(&seg, &damaged).unwrap();
+    let err = h
+        .open()
+        .await
+        .err()
+        .expect("an applied segment was recreated");
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    assert_eq!(std::fs::read(&seg).unwrap(), damaged, "the file changed");
+
+    // One byte past the header, above the applied LSN: still refused.
+    h.cfg.acknowledged_through = 1;
+    let mut longer = damaged.clone();
+    longer.push(0);
+    std::fs::write(&seg, &longer).unwrap();
+    let err = h.open().await.err().expect("a longer file was recreated");
+    assert!(matches!(err, LogError::Corrupt(_)), "{err}");
+    assert!(err.to_string().contains("nothing was truncated"), "{err}");
+    assert_eq!(std::fs::read(&seg).unwrap(), longer, "the file changed");
+
+    // Exactly a header, above the applied LSN: rewritten at the same LSN.
+    std::fs::write(&seg, &damaged).unwrap();
+    let (log, opened, _rx) = h.open().await.unwrap();
+    assert!(opened.recreated_active);
+    assert_eq!(opened.next_lsn, 2);
+    assert_eq!(opened.truncated_bytes, len as u64);
+    assert_eq!(std::fs::read(&seg).unwrap(), header_bytes(&h.cfg.branch, 2));
+    assert_eq!(log.append(samples()[4].clone()).await.unwrap(), 2);
+    drop(log);
+    let got = h.read_all().await.unwrap();
+    assert_eq!(got.iter().map(|c| c.lsn).collect::<Vec<_>>(), vec![1, 2]);
+}
+
 #[tokio::test]
 async fn canceling_an_unpolled_real_writer_publishes_native_closure_synchronously() {
     struct HeldWriter {

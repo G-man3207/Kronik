@@ -67,8 +67,9 @@ enforcement in CI.
   holds is read, whatever its length (below). A header whose magic,
   version or CRC does not check, on a file longer than the header (24
   bytes plus the branch name), is `STORAGE_CORRUPT` and the file is not
-  replaced. A file shorter than the header is a torn create and is
-  rewritten.
+  replaced. A file that is not longer than the header cannot hold a
+  record: it is a torn create, or a header-sized file whose check failed,
+  and is rewritten, unless its start LSN is at or below the applied LSN.
 
 ### Record size
 
