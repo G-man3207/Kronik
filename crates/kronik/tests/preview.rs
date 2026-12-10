@@ -125,15 +125,17 @@ fn wasm(guest: &str) -> String {
 #[test]
 fn a_preview_runs_new_requests_on_the_new_code_without_live_effects() {
     let tmp = tempfile::tempdir().unwrap();
-    // 127.0.0.2 is loopback too: the allowlisted host, next to a denied one.
+    // Two loopback hosts, whose explicit ports the fetch gate allows (#269):
+    // the allowlisted one, listed as its grant spells it (#1508), next to a
+    // denied one.
     let (denied, denied_hits) = common::http_target("127.0.0.1", "pong");
-    let (allowed, allowed_hits) = common::http_target("127.0.0.2", "pong");
+    let (allowed, allowed_hits) = common::http_target("::1", "pong");
     let d = Daemon::start(
         tmp.path(),
-        "[gateway]\npreview_domain = \"preview.test\"\n\n[fork]\nlive_allowlist = [\"127.0.0.2\"]\n",
+        "[gateway]\npreview_domain = \"preview.test\"\n\n[fork]\nlive_allowlist = [\"::1\"]\n",
     );
     d.deploy("counter");
-    for capability in ["http:127.0.0.1", "http:127.0.0.2"] {
+    for capability in ["http:127.0.0.1", "http:[::1]"] {
         d.api(
             "POST",
             "/v1/grants",

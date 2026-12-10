@@ -13,6 +13,7 @@ use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::ErrorCode;
 use kronik_core::ids::{ActorRef, CodeHash, Lsn};
 use kronik_core::sync::lock;
+use kronik_effects::config::http_capability_host;
 use kronik_effects::http::{
     CompiledScrubber, fingerprint, fingerprint_v2, parse_request_url, prepared_target,
     prepared_version, target_of, under_rules_of,
@@ -2822,6 +2823,22 @@ impl ReplayGate {
                 return out;
             }
         }
+        // What a host-only grant cannot name (#269) production refuses
+        // before any socket opens: without its recording the fork denies it
+        // in the same words, not with a stub, a simulator or a live GET.
+        if !foreign
+            && let Some(error) = kronik_sched::effects::scheme_or_port_refusal(
+                &t.scheme,
+                &t.host,
+                t.port,
+                req.headers
+                    .iter()
+                    .any(|(_, value)| matches!(value, FetchHeader::Secret { .. })),
+            )
+        {
+            self.push(self.denied(ordinal, kind, cap, error.clone()))?;
+            return Ok(FetchOutcome::Denied(error));
+        }
         // A body the turn may not use is a denial (M25 §7.2): production's
         // recording of it was matched above; without one, the fork denies
         // in production's words.
@@ -2865,7 +2882,10 @@ impl ReplayGate {
             && req.method.eq_ignore_ascii_case("GET")
             && delivery == Delivery::ReplaySafe
             && secretless
-            && live.hosts.contains(&t.host)
+            && live
+                .hosts
+                .iter()
+                .any(|host| http_capability_host(host) == http_capability_host(&t.host))
         {
             let env = live.env.clone();
             return self

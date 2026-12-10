@@ -761,8 +761,16 @@ differs from it:
   (grounding `live`, a fourth count next to exact, approximate and
   synthetic in `summary` and `grounding`; `confidence =
   exact / (exact + approximate + synthetic + live)`). Anything else, POSTs
-  and `foreign://` included, never leaves (stub or `FailClosed`). The hosts
-  in force are recorded in `options.live_allowlist`.
+  and `foreign://` included, never leaves (stub or `FailClosed`). A listed
+  host matches as an `http:` grant does: lowercase, an IPv6 literal without
+  brackets (`::1` is `http://[::1]/`). The hosts in force are recorded in
+  `options.live_allowlist` in that spelling.
+- **The fetch gate's refusals (#269).** An HTTP effect without a recording
+  that production's gate refuses before any socket opens, an explicit port
+  beyond loopback (`HTTP_PORT_REFUSED`) or a secret header over cleartext
+  `http` (`SECRET_CLEARTEXT_REFUSED`), is denied in the same words, ahead
+  of stub rules, simulators and the live allowlist (#1508). A recorded
+  effect is still answered from its recording.
 - **`--no-pii`** is accepted on fork create and propose and recorded in
   `options.no_pii` and `BranchCreated.no_pii`; until privacy mode (M8)
   nothing is sealed, so it changes no value.

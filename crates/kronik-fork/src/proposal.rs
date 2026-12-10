@@ -546,9 +546,13 @@ impl Proposals {
 
     /// `[fork] live_allowlist`: hosts whose unrecorded replay-safe GETs
     /// (without secret headers) may go out live from forks; empty by
-    /// default.
+    /// default. Kept as an `http:` grant spells a host (lowercase, an IPv6
+    /// literal without brackets), the spelling the gate compares.
     pub fn with_live_allowlist(mut self, hosts: Vec<String>) -> Proposals {
-        self.live_allowlist = hosts;
+        self.live_allowlist = hosts
+            .iter()
+            .map(|host| kronik_effects::config::http_capability_host(host))
+            .collect();
         self
     }
 

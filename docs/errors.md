@@ -680,7 +680,7 @@ HTTP status 403, milestone M2. The fetch URL names a port, which no capability c
 
 Default hint: Fetch the scheme's default port by omitting `:port`; ports are not part of the capability.
 
-The fetch URL names an explicit port, for example `https://api.example.com:8443`. An `http:` capability names only a host — a grant that itself spells a port is refused, because ports are not part of it — so no grant can cover another port of that host: it may be a different service than the one the operator intended. The guest gets `denied`, and the attempt is recorded in the turn.
+The fetch URL names an explicit port, for example `https://api.example.com:8443`. An `http:` capability names only a host — a grant that itself spells a port is refused, because ports are not part of it — so no grant can cover another port of that host: it may be a different service than the one the operator intended. The guest gets `denied`, and the attempt is recorded in the turn. A fork denies such a fetch the same way when it has no recording of it, a `GET` to a host in `[fork] live_allowlist` included, and connects nowhere.
 
 To fix it, fetch the scheme's default port by omitting `:port` from the URL. If the service has to stay on another port, give it a host name of its own that answers on the scheme's default port (for example a reverse proxy in front of it), fetch that name, and grant it as usual.
 
@@ -1218,7 +1218,7 @@ HTTP status 403, milestone M2. A secret header would transit cleartext http.
 
 Default hint: Use an https URL for this request, or a loopback host, or send the header without a secret.
 
-The request carries a secret header (`{{secret:NAME}}`) and its URL is cleartext `http` to a host beyond loopback. The host inserts the value at the effect boundary and never shows it to the guest, but on cleartext it would transmit it unencrypted to that host, readable by anything on the path. The guest gets `denied`, and the attempt is recorded in the turn. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) are the exception: their bytes never leave the machine, so local sidecars and test servers may take a secret over `http`.
+The request carries a secret header (`{{secret:NAME}}`) and its URL is cleartext `http` to a host beyond loopback. The host inserts the value at the effect boundary and never shows it to the guest, but on cleartext it would transmit it unencrypted to that host, readable by anything on the path. The guest gets `denied`, and the attempt is recorded in the turn; a fork denies such a fetch the same way when it has no recording of it. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) are the exception: their bytes never leave the machine, so local sidecars and test servers may take a secret over `http`.
 
 To fix it, use an `https` URL for the request, or send the header without a secret.
 
