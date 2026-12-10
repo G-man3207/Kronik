@@ -307,6 +307,79 @@ fn a_cross_subject_reference_is_not_a_corrupt_erasure() {
     assert_eq!(actor_applied(&live), 2);
 }
 
+/// Issue #1451: a same-subject child whose `ON DELETE SET NULL` would null a
+/// NOT NULL column, or `SET DEFAULT` to NULL. Whichever table sorts first,
+/// the check lets the erasure through and its apply deletes both of the
+/// subject's rows, keeps the other subject's, and is not `STORAGE_CORRUPT`. A rebuild of the log, and one that applies the erasure
+/// in a new process, reach the same actor hash.
+#[test]
+fn a_same_subject_set_null_child_erases_in_any_table_order() {
+    for (child, action) in [
+        ("line", "SET NULL"),
+        ("a_line", "SET NULL"),
+        ("line", "SET DEFAULT"),
+    ] {
+        let schema = [
+            FK_SCHEMA[0].to_owned(),
+            format!(
+                "CREATE TABLE {child} (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL \
+                 REFERENCES account(id) ON DELETE {action}, _subject TEXT)"
+            ),
+        ];
+        let inserts = [
+            "INSERT INTO account(id, _subject) VALUES (1, 'user:1'), (2, 'user:2')".to_owned(),
+            format!(
+                "INSERT INTO {child}(id, account_id, _subject) \
+                 VALUES (1, 1, 'user:1'), (2, 2, 'user:2')"
+            ),
+        ];
+        let schema: Vec<&str> = schema.iter().map(String::as_str).collect();
+        let inserts: Vec<&str> = inserts.iter().map(String::as_str).collect();
+        let turns = guest_turns(&[&schema, &inserts]);
+        let sealer = Arc::new(Sealer::plain());
+        let log = [
+            turn(1, &turns[0].ddl, Vec::new()),
+            turn(2, &[], sealable_changes(turns[1].changesets.clone())),
+            erasure_of(3, "user:1", 0),
+        ];
+        let lines = format!("SELECT account_id, _subject FROM {child} ORDER BY id");
+
+        let live_dir = tempfile::tempdir().unwrap();
+        let live = file_store(live_dir.path());
+        live.set_sealer(sealer.clone());
+        live.apply(&log[..2]).unwrap();
+        assert_eq!(live.erasure_blocked("user:1").unwrap(), None, "{child}");
+        live.apply(&log[2..])
+            .unwrap_or_else(|e| panic!("{child} {action}: erasure apply: {e}"));
+        assert_eq!(account_line(&live), [(2, "user:2".into())], "{child}");
+        assert_eq!(
+            select::<i64, String>(&live, &lines),
+            [(2, "user:2".into())],
+            "{child}: the other subject's row changed"
+        );
+        assert_eq!(actor_applied(&live), 3, "{child}");
+        let hash = actor_hash(&live);
+
+        let rebuilt_dir = tempfile::tempdir().unwrap();
+        let rebuilt = file_store(rebuilt_dir.path());
+        rebuilt.set_sealer(sealer.clone());
+        rebuilt.apply(&from_log(&log)).unwrap();
+        assert_eq!(actor_hash(&rebuilt), hash, "{child}: rebuild");
+
+        let split_dir = tempfile::tempdir().unwrap();
+        {
+            let split = file_store(split_dir.path());
+            split.set_sealer(sealer.clone());
+            split.apply(&from_log(&log[..2])).unwrap();
+        }
+        let split = file_store(split_dir.path());
+        split.set_sealer(sealer.clone());
+        split.apply(&from_log(&log[2..])).unwrap();
+        assert_eq!(actor_hash(&split), hash, "{child}: erasure after a restart");
+        assert_eq!(actor_applied(&split), 3, "{child}");
+    }
+}
+
 type FkRows = (Vec<(i64, String)>, Vec<(i64, i64, String)>);
 
 fn guest_turns(turns: &[&[&str]]) -> Vec<TurnSql> {

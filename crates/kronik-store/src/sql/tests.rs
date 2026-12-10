@@ -1958,9 +1958,11 @@ fn quoted_bodies(a: &mut SqlActor) -> Vec<String> {
 
 /// A statement that fails during erasure rolls `kronik_apply` back before
 /// the error is returned. The failure is a foreign-key action that cannot
-/// null a NOT NULL column, not parent-before-child order. The applied LSN
-/// does not move, the savepoint is not left open, triggers are back on, and
-/// a later erasure of the same quoted parent and child still deletes both.
+/// null a NOT NULL column in two rows that reference each other, so no
+/// delete order avoids it (#1451), not parent-before-child order. The
+/// applied LSN does not move, the savepoint is not left open, triggers are
+/// back on, and a later erasure of the same quoted parent and child still
+/// deletes both.
 #[test]
 fn a_failed_erasure_statement_rolls_the_savepoint_back() {
     let schema = [
@@ -1971,7 +1973,7 @@ fn a_failed_erasure_statement_rolls_the_savepoint_back() {
          BEGIN INSERT INTO fired(n, _subject) VALUES (1, new._subject); END",
         "CREATE TABLE hold (id INTEGER PRIMARY KEY, \
          early_id INTEGER NOT NULL REFERENCES early(id) ON DELETE SET NULL, \
-         _subject TEXT)",
+         up INTEGER NOT NULL REFERENCES hold(id) ON DELETE SET NULL, _subject TEXT)",
         "CREATE TABLE \"m\"\"parent\" (id INTEGER PRIMARY KEY, _subject TEXT)",
         "CREATE TABLE \"z\"\"child\" (id INTEGER PRIMARY KEY, \
          parent INTEGER NOT NULL REFERENCES \"m\"\"parent\"(id), _subject TEXT)",
@@ -1981,7 +1983,7 @@ fn a_failed_erasure_statement_rolls_the_savepoint_back() {
     let inserts = [
         "INSERT INTO early(body) VALUES ('kept')",
         "INSERT INTO early(body, _subject) VALUES ('other', 'user:2')",
-        "INSERT INTO hold(early_id, _subject) VALUES (1, 'user:1')",
+        "INSERT INTO hold(id, early_id, up, _subject) VALUES (1, 1, 2, 'user:1'), (2, 1, 1, 'user:1')",
         "INSERT INTO \"m\"\"parent\"(id, _subject) VALUES (1, 'user:1')",
         "INSERT INTO \"z\"\"child\"(id, parent, _subject) VALUES (1, 1, 'user:1')",
     ];
@@ -1991,6 +1993,10 @@ fn a_failed_erasure_statement_rolls_the_savepoint_back() {
     assert!(
         err.contains("NOT NULL"),
         "the quoted names parse; a nulling action, not delete order, fails the statement: {err}"
+    );
+    assert!(
+        err.starts_with("constraint:"),
+        "not a corrupt database: {err}"
     );
     assert!(
         !err.contains("FOREIGN KEY"),
@@ -2028,7 +2034,10 @@ fn a_failed_erasure_statement_rolls_the_savepoint_back() {
     );
 
     a.set_host();
-    a.conn.execute("DROP TABLE hold", []).unwrap();
+    // The drop's implicit delete would hit the same cycle.
+    a.conn
+        .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE hold; PRAGMA foreign_keys = ON;")
+        .unwrap();
     let n = a.erase_subject("user:1", 3).unwrap();
     assert!(n >= 3, "erasure after the rollback did not delete: {n}");
     assert_eq!(a.applied_lsn().unwrap(), 3);
@@ -2199,23 +2208,27 @@ fn an_erasure_inside_an_overlay_restores_immediate_foreign_keys() {
     assert_eq!(fk_rows(&mut fork).len(), 2);
 }
 
-/// The rollback path clears the pragma too. A nulling action aborts the
-/// delete inside the overlay; a later dangling insert still fails.
+/// The rollback path clears the pragma too. A nulling action between two
+/// rows that reference each other aborts the delete inside the overlay; a
+/// later dangling insert still fails.
 #[test]
 fn a_failed_erasure_inside_an_overlay_leaves_foreign_keys_immediate() {
     let mut a = actor("fk-overlay-rollback");
+    let knot = "CREATE TABLE knot (id INTEGER PRIMARY KEY, \
+                up INTEGER NOT NULL REFERENCES knot(id) ON DELETE SET NULL, _subject TEXT)";
     commit_ok(
         &mut a,
         &opts(1, 1, true),
-        &[
-            FK_SCHEMA[0],
-            "CREATE TABLE line (id INTEGER PRIMARY KEY, \
-             account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE SET NULL, \
-             _subject TEXT)",
-        ],
+        &[FK_SCHEMA[0], FK_SCHEMA[1], knot],
         1,
     );
-    commit_ok(&mut a, &as_subject(2, "user:1"), FK_INSERTS, 2);
+    let knots = "INSERT INTO knot(id, up, _subject) VALUES (1, 2, 'user:1'), (2, 1, 'user:1')";
+    commit_ok(
+        &mut a,
+        &as_subject(2, "user:1"),
+        &[FK_INSERTS, &[knots]].concat(),
+        2,
+    );
     a.overlay_begin().unwrap();
     let err = a.erase_subject("user:1", 3).unwrap_err();
     assert!(err.contains("NOT NULL"), "{err}");
