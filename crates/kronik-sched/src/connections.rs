@@ -171,7 +171,8 @@ pub enum SendNowStatus {
 pub enum Outgoing {
     /// A frame, with its outgoing seq; a broadcast's targets share it.
     Frame { seq: u64, frame: Arc<pb::Frame> },
-    /// The actor's close, after the frames before it: send it, wait at most
+    /// The actor's close, after the frames before it, or a slow consumer's
+    /// decided before the transport attached: send it, wait at most
     /// `close_timeout` for the client's, end, and report [`Hub::finished`].
     Close { code: u16, reason: String },
 }
@@ -671,13 +672,19 @@ impl Hub {
             .is_some_and(|l| l.state == State::Opening && !l.abandoned)
     }
 
-    /// A committed accept may be told to the client: the row is open and
-    /// the handshake was not abandoned (#1239).
+    /// A committed accept may be told to the client: the handshake was not
+    /// abandoned, and the row is open (#1239) or closing with a close still
+    /// queued for its transport, the open turn's own or a slow consumer's
+    /// (#1428).
     pub(crate) fn accept_ready(&self, conn: &str) -> bool {
-        lock(&self.inner)
-            .live
-            .get(conn)
-            .is_some_and(|l| l.state == State::Open && !l.abandoned)
+        lock(&self.inner).live.get(conn).is_some_and(|l| {
+            !l.abandoned
+                && match l.state {
+                    State::Open => true,
+                    State::Closing => matches!(l.queue.back(), Some(Outgoing::Close { .. })),
+                    State::Opening => false,
+                }
+        })
     }
 
     /// The open turn of `conn` finished. One that did not settle the open
@@ -762,10 +769,22 @@ impl Hub {
                                 self.queued.fetch_sub(live.queued_bytes, Ordering::Relaxed);
                                 live.queued_bytes = 0;
                                 tracing::info!(connection = %id, owner = %live.owner, "closing a slow consumer");
+                                let code = host_code(pb::CloseCause::SlowConsumer);
+                                if live.transport.is_none() && !live.abandoned {
+                                    // Accepted, not attached yet: the close
+                                    // waits for the transport, as an actor's
+                                    // does, so the client still gets the
+                                    // handshake and then 1008 (#1428).
+                                    live.queue.push_back(Outgoing::Close {
+                                        code,
+                                        reason: "slow-consumer".into(),
+                                    });
+                                    continue;
+                                }
                                 close.push((
                                     id.clone(),
                                     live.transport.clone(),
-                                    host_code(pb::CloseCause::SlowConsumer),
+                                    code,
                                     "slow-consumer",
                                 ));
                             } else if let Some(t) = &live.transport

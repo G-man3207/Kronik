@@ -754,6 +754,100 @@ fn the_queues_share_a_node_wide_budget() {
     }
 }
 
+/// The events of `conn`'s inputs in the log, in order.
+fn inputs(p: &Proc, conn: &str) -> Vec<&'static str> {
+    log(p)
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            Record::TurnRecord(t) => match t.input.and_then(|i| i.kind) {
+                Some(pb::input::Kind::Connection(c)) if c.connection == conn => {
+                    Some(match c.event {
+                        Some(pb::connection_input::Event::Open(_)) => "open",
+                        Some(pb::connection_input::Event::Frame(_)) => "frame",
+                        Some(pb::connection_input::Event::Close(_)) => "close",
+                        None => "none",
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// #1428 (§4.2, §4.3): an open turn that accepts and closes completes the
+/// handshake. The client is told it is open, then gets the welcome the
+/// turn queued and the actor's close; the log has one close input.
+#[test]
+fn an_open_that_accepts_and_closes_writes_its_frames_and_the_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path());
+    p.deploy(ROOM, false).unwrap();
+    let (a, r) = p.open("lobby", "user=ada&close=1");
+    assert!(r.committed(), "{r:?}");
+    assert!(
+        matches!(r.outcome.output, Some(pb::outcome::Output::Accept(_))),
+        "{r:?}"
+    );
+    let ta = RecordingTransport::attach(p.node.hub(), &a).unwrap();
+    p.until("ada's close", || {
+        p.row(&a).is_some_and(|r| r.closed_lsn.is_some())
+    });
+    let rec = ta.recording();
+    assert_eq!(rec.frames.len(), 1, "{rec:?}");
+    assert!(
+        frames(&rec)[0].1.contains("\"type\":\"welcome\""),
+        "{rec:?}"
+    );
+    assert_eq!(rec.closed, Some((1000, "bye".into())));
+    let row = p.row(&a).unwrap();
+    assert_eq!(
+        (row.cause, row.code, row.frames_written),
+        (Some(pb::CloseCause::Actor as i32), Some(1000), Some(1))
+    );
+    assert_eq!(inputs(&p, &a), ["open", "close"]);
+    assert_eq!(p.node.hub().live(), 0);
+}
+
+/// #1428 (§5.6): an open turn whose frames pass `outbound_queue_bytes`
+/// closes as a slow consumer. The client is still told it is open, then
+/// gets the 1008 close; it is not told that it left.
+#[test]
+fn an_open_whose_frames_overflow_its_queue_closes_as_a_slow_consumer() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(
+        dir.path(),
+        kronik_sched::connections::ConnectionsConfig {
+            outbound_queue_bytes: 16,
+            ..Default::default()
+        },
+    );
+    p.deploy(ROOM, false).unwrap();
+    let (a, r) = p.open("lobby", "user=ada");
+    assert!(r.committed(), "{r:?}");
+    assert!(
+        matches!(r.outcome.output, Some(pb::outcome::Output::Accept(_))),
+        "{r:?}"
+    );
+    let ta = RecordingTransport::attach(p.node.hub(), &a).unwrap();
+    p.until("ada's close", || {
+        p.row(&a).is_some_and(|r| r.closed_lsn.is_some())
+    });
+    let rec = ta.recording();
+    assert!(rec.frames.is_empty(), "{rec:?}");
+    assert_eq!(rec.closed, Some((1008, "slow-consumer".into())));
+    let row = p.row(&a).unwrap();
+    assert_eq!(
+        (row.cause, row.code, row.frames_written),
+        (
+            Some(pb::CloseCause::SlowConsumer as i32),
+            Some(1008),
+            Some(0)
+        )
+    );
+    assert_eq!(inputs(&p, &a), ["open", "close"]);
+}
+
 /// Review L6: during a graceful stop no transport attaches, also to an open
 /// that committed meanwhile; the next start closes it.
 #[test]

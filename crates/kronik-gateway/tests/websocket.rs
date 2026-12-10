@@ -169,6 +169,31 @@ async fn websocket_connections_end_to_end() {
     s.task.abort();
 }
 
+/// #1428 (§4.2, §4.3): an open turn that accepts and closes answers 101,
+/// then writes the welcome it queued and the actor's close, and records one
+/// close input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_that_accepts_and_closes_answers_101_then_its_frames_and_the_close() {
+    let s = server(ConnectionsConfig::default()).await;
+    let (mut ada, _) = s.connect("/room/lobby/ws?user=ada&close=1", None).await;
+    assert!(text(&mut ada).await.contains("\"type\":\"welcome\""));
+    match next(&mut ada).await {
+        Message::Close(Some(f)) => {
+            assert_eq!(u16::from(f.code), 1000);
+            assert_eq!(f.reason.as_str(), "bye");
+        }
+        other => panic!("expected a close, got {other:?}"),
+    }
+    until("its close", Duration::from_secs(10), async || {
+        s.closes().await.lines().count() == 1
+    })
+    .await;
+    let closes = s.closes().await;
+    assert!(closes.contains("actor 1000 bye"), "{closes}");
+    assert_eq!(s.node.hub().live(), 0);
+    s.task.abort();
+}
+
 /// §5.7: an idle connection gets pings and stays open while its client
 /// answers them; a client that answers nothing is closed with
 /// `ping-timeout` (1001).
