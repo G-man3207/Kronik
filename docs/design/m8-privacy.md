@@ -663,7 +663,10 @@ Where the code differs from the sections above:
   that LSN once the new one exists. Each is renamed out of the snapshot
   names and the snapshots directory is synced before its files go, so once
   the job has returned a power loss cannot bring it back (retention deletes
-  the same way). `pick_base` will not use a snapshot
+  the same way). A newest snapshot at the applied LSN is reused only
+  when its actor files hold no rows an erasure deletes; one that still
+  does is replaced with a new cut before the older ones go (#1457).
+  `pick_base` will not use a snapshot
   from before an erasure. A fork the log itself still holds (the log
   starts at LSN 1) replays that log and is not outside retention. A fork
   the log no longer reaches, with no snapshot at or after the erasure,

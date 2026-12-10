@@ -1003,7 +1003,8 @@ impl Node {
     }
 
     /// Takes a snapshot at the applied LSN unless the newest one is already
-    /// there (then returns it). `reason`: `interval`, `shutdown`, `manual`.
+    /// there and holds no SQL rows an erasure deletes (then returns it).
+    /// `reason`: `interval`, `shutdown`, `manual`.
     /// Refused below `[log] disk_reserve`; retention still runs then (it
     /// only deletes), so the node can climb back above the reserve.
     pub async fn snapshot(&self, reason: &str, authority: AuthLease) -> Result<Manifest, ApiError> {
@@ -1059,8 +1060,14 @@ impl Node {
         let branch = self.branch().to_owned();
         let root = snapshots_dir(&storage.data_dir, &branch);
         sweep_partial(&root);
-        if let Some((_, newest)) = list(&storage.data_dir, &branch).pop()
+        // Not one that still holds rows an erasure deletes, as v0.6.1 and
+        // v0.6.5 took while the delete waited for an open turn: returning it
+        // again would keep it forever when nothing more is applied. A new
+        // cut replaces it; `snapshot_to` refuses one until the delete has
+        // committed (#1457). One that cannot be checked is replaced too.
+        if let Some((dir, newest)) = list(&storage.data_dir, &branch).pop()
             && newest.lsn == self.store().applied.get()
+            && matches!(kronik_store::snapshot::holds_erased_sql(&dir), Ok(false))
         {
             return Ok(newest);
         }
@@ -1174,7 +1181,9 @@ impl Node {
             .map_err(|e| io_err("syncing the snapshot", e))?;
         let dest = root.join(dir_name(copy.lsn));
         if dest.exists() {
-            std::fs::remove_dir_all(&dest).map_err(|e| io_err("old snapshot", e))?;
+            // Out of the snapshot names first (#1458): a crash while its files
+            // go must not leave a manifest without them (#1457).
+            discard(&dest).map_err(|e| io_err("old snapshot", e))?;
         }
         crate::durable::rename(tmp, &dest).map_err(|e| io_err("snapshot rename", e))?;
         crate::durable::sync(&root).map_err(|e| io_err("syncing the snapshots", e))?;

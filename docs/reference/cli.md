@@ -2951,7 +2951,9 @@ and no when shipping is off or the snapshot has not been uploaded.
 Takes a snapshot now (`POST /v1/snapshots`, scope `operate`). The reason is
 required, as for every mutation; the snapshot record itself is marked
 `manual`. `--dry-run` reports the LSN it would capture and writes nothing.
-Nothing is taken when nothing has been applied since the last snapshot.
+Nothing is taken when nothing has been applied since the last snapshot,
+unless that snapshot still holds SQL rows an erasure deletes: a new one then
+replaces it once the erasure's deletes have committed (#1457).
 Every snapshot also checkpoints the `--fork-mode sandbox` foreign actors
 (M14); `kronik foreign list` shows the newest checkpoint.
 

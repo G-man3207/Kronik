@@ -388,3 +388,105 @@ fn retention_deletes_a_snapshot_durably() {
         }
     });
 }
+
+/// `user:1`'s rows in a notes database.
+fn user_rows(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM notes WHERE _subject = 'user:1'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn user_rows_at(path: &Path) -> i64 {
+    user_rows(&rusqlite::Connection::open(path).unwrap())
+}
+
+/// Labels the snapshot in `dir` as taken at `lsn`, with its files as they are.
+fn relabel(dir: &Path, lsn: Lsn) {
+    let path = dir.join("manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    m.lsn = lsn;
+    m.id = format!("{}-{lsn:020}", m.branch);
+    for f in &mut m.files {
+        (f.size, f.blake3) = hash_file(&dir.join(&f.path)).unwrap();
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+}
+
+/// A snapshot at the applied LSN whose actor file still holds rows an
+/// erasure deletes, as v0.6.1 and v0.6.5 could leave one (#1277), is not
+/// returned again (#1457): the erasure's job replaces it with a cut of the
+/// live databases and only then deletes the snapshots from before the
+/// erasure. A clean snapshot at the applied LSN is reused, not copied.
+#[test]
+fn a_head_snapshot_that_holds_erased_sql_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        history(&node).await;
+        let owner = || node.local_operator_authority().unwrap();
+        let mut note = message("add", "");
+        note.body = Some(pb::Sealable::new_plain(
+            Some("user:1".into()),
+            b"of user:1".to_vec(),
+        ));
+        let to = ActorRef::parse("notes/n").unwrap();
+        let r = node.send(to, note, audit(), false, owner()).await.unwrap();
+        assert!(r.expect("a turn").committed());
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+        let before = node.snapshot_configured("manual").await.unwrap();
+        let older = dir.path().join("older");
+        std::fs::create_dir_all(&older).unwrap();
+        kronik_store::snapshot::copy_tree(&root.join(dir_name(before.lsn)), &older).unwrap();
+        assert_eq!(user_rows_at(&older.join(&notes)), 1);
+
+        let erasure = node
+            .erase_subject("user:1", audit(), false, owner())
+            .await
+            .unwrap()
+            .lsn
+            .unwrap();
+        node.wait_applied_or_fatal(node.committed_head())
+            .await
+            .unwrap();
+        let applied = node.applied_lsn();
+        let (clean, m) = list(dir.path(), &branch).pop().unwrap();
+        assert!(m.lsn >= erasure && m.lsn < applied, "{} {applied}", m.lsn);
+
+        // A clean snapshot at the applied LSN is the one returned.
+        let head = root.join(dir_name(applied));
+        std::fs::rename(&clean, &head).unwrap();
+        relabel(&head, applied);
+        let reused = node.take_snapshot("manual").await.unwrap();
+        assert_eq!(
+            (reused.lsn, reused.created_wall_ms),
+            (applied, m.created_wall_ms)
+        );
+        assert_eq!(node.committed_head(), applied, "a marker was appended");
+
+        // What an older release left: the snapshot from before the erasure,
+        // and a head at the applied LSN whose state.db has the erasure while
+        // its actor file still has user:1's note.
+        let restored = root.join(dir_name(before.lsn));
+        std::fs::create_dir_all(&restored).unwrap();
+        kronik_store::snapshot::copy_tree(&older, &restored).unwrap();
+        std::fs::copy(older.join(&notes), head.join(&notes)).unwrap();
+        relabel(&head, applied);
+        assert!(kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+
+        node.erasure_snapshot(erasure).await.unwrap();
+        let listed: Vec<Lsn> = list(dir.path(), &branch)
+            .into_iter()
+            .map(|(_, m)| m.lsn)
+            .collect();
+        assert_eq!(listed, vec![applied]);
+        assert!(!kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+        assert_eq!(user_rows_at(&head.join(&notes)), 0);
+        let live = node.store().sql.get("notes/n").unwrap();
+        assert_eq!(user_rows(&live.lock().unwrap().conn), 0);
+    });
+}
