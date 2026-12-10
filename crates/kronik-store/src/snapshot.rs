@@ -317,14 +317,16 @@ impl SqlActor {
     /// the caller knows because it holds the apply lock ([`Store::raise_idle_sql`]).
     /// Never lowers it. `None` when a turn has its savepoint open on this
     /// connection between its statements: the stamp would be rolled back
-    /// with the turn, so the caller must try again.
+    /// with the turn, so the caller must try again. `None` too while a
+    /// deferred erasure is queued: `state.db` has the erasure and this file
+    /// still has its rows, so the stamp would skip the erasure (#1452).
     pub fn raise_applied(&mut self, floor: u64, to: u64) -> Result<Option<bool>, StoreError> {
         self.set_host();
         let applied = self.applied_lsn().map_err(sqlite)?;
         if applied >= floor || applied >= to {
             return Ok(Some(false));
         }
-        if !self.conn.is_autocommit() {
+        if !self.conn.is_autocommit() || self.erasure_deferred() {
             return Ok(None);
         }
         self.stamp_applied(to)?;
@@ -2535,6 +2537,68 @@ mod tests {
             note_rows(&actor_file(&dir.path().join("sql"), "notes/n")),
             0
         );
+    }
+
+    /// Issue #1452: the deferred delete fails, so `state.db` has the erasure
+    /// and the actor file still has the row. The idle raise must not stamp
+    /// the file past it, nor may the pool drop the queued erasure. The next
+    /// idle pass runs it with no new turn.
+    #[test]
+    fn a_failed_deferred_erasure_blocks_the_raise_until_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        let db = store.sql.get("notes/n").unwrap();
+        db.lock().unwrap().begin_turn(&erasure_opts(3)).unwrap();
+        store.apply(&[erasure_of(3)]).unwrap();
+        // A write that fails, not on a constraint (the issue's I/O error).
+        let query_only = |on: bool| {
+            let db = store.sql.get("notes/n").unwrap();
+            let db = db.lock().unwrap();
+            db.conn.pragma_update(None, "query_only", on).unwrap();
+        };
+        query_only(true);
+        let err = db.lock().unwrap().end_turn(false).unwrap_err();
+        assert!(err.contains("readonly"), "{err}");
+        drop(db);
+        store
+            .apply(&[crate::sql_turn(4, "m", "CREATE TABLE t (x)")])
+            .unwrap();
+        // Past the pool's capacity of 4: the idle `notes/n` goes first.
+        for key in ["a", "b", "c", "d", "e"] {
+            store.sql.get(&format!("other/{key}")).unwrap();
+        }
+        let applied = || {
+            let db = store.sql.get("notes/n").unwrap();
+            db.lock().unwrap().applied_lsn().unwrap()
+        };
+
+        let out = store.raise_idle_sql(3, 64).unwrap();
+        assert_eq!(out.blocked, ["notes/n"], "{out:?}");
+        assert_eq!(applied(), 2);
+        assert!(store.replay_from().unwrap() < 3);
+        // The cause goes; the erasure stays queued until the next idle pass.
+        query_only(false);
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(copy.join("sql")).unwrap();
+        store.db().backup_to(&copy.join("state.db")).unwrap();
+        let dest = actor_file(&copy.join("sql"), "notes/n");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let db = store.sql.get("notes/n").unwrap();
+        db.lock().unwrap().backup_to(&dest).unwrap();
+        drop(db);
+        assert!(holds_erased_sql(&copy).unwrap());
+        assert!(store.snapshot_to(&dir.path().join("refused")).is_err());
+
+        let out = store.raise_idle_sql(3, 64).unwrap();
+        assert!(out.blocked.is_empty(), "{out:?}");
+        // The erasure's own LSN, at the floor: nothing left to raise.
+        assert_eq!(applied(), 3);
+        let snap = dir.path().join("snap");
+        store.snapshot_to(&snap).unwrap();
+        assert!(!holds_erased_sql(&snap).unwrap());
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 0);
     }
 
     #[test]

@@ -1696,7 +1696,8 @@ impl Node {
                 ErrorCode::Internal,
                 format!(
                     "compaction waits: {} actor database(s) could not be raised or made \
-                     durable (a turn is open on them, or the file is missing), first {}",
+                     durable (a turn is open on them, the file is missing, or an erasure's \
+                     deferred delete failed), first {}",
                     raised.blocked.len(),
                     raised.blocked[0]
                 ),

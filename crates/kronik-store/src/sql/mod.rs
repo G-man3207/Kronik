@@ -309,10 +309,11 @@ fn evict(g: &mut PoolInner) {
     if g.open.len() <= g.capacity || g.overlay.is_some() {
         return;
     }
+    // A queued erasure lives only on the connection: closing it would drop the delete (#1452).
     let mut idle: Vec<(u64, String)> = g
         .open
         .iter()
-        .filter(|(_, (_, a))| Arc::strong_count(a) == 1)
+        .filter(|(_, (_, a))| Arc::strong_count(a) == 1 && !lock(a).erasure_deferred())
         .map(|(k, (t, _))| (*t, k.clone()))
         .collect();
     idle.sort_unstable();

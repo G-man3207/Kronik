@@ -245,7 +245,8 @@ pub struct IdleRaise {
     /// Of those, raised and made durable.
     pub raised: usize,
     /// Databases that could not be raised or made durable (a turn open on
-    /// them, a missing file): the log must not be deleted yet.
+    /// them, a missing file, a failed deferred erasure): the log must not be
+    /// deleted yet.
     pub blocked: Vec<String>,
 }
 
@@ -680,8 +681,9 @@ impl Store {
     /// earlier commit of that file is durable.
     ///
     /// Databases that cannot be raised now (a turn has its savepoint open on
-    /// them, or the file is missing) are returned in `blocked`: the caller
-    /// must not delete the log.
+    /// them, the file is missing, or an erasure's deferred delete failed and
+    /// fails again here) are returned in `blocked`: the caller must not
+    /// delete the log.
     pub fn raise_idle_sql(&self, floor: Lsn, batch: usize) -> Result<IdleRaise, StoreError> {
         let names = self.db().sql_actors()?;
         let mut out = IdleRaise::default();
@@ -691,7 +693,17 @@ impl Store {
             for name in chunk {
                 out.checked += 1;
                 if self.sql.exists(name) {
-                    dbs.push((name.clone(), self.sql.get(name)?));
+                    let db = self.sql.get(name)?;
+                    // A deferred delete that failed runs again, outside the
+                    // apply lock as at a turn's end (#1452).
+                    if let Err(e) = lock(&db).retry_deferred_erasures() {
+                        tracing::warn!(
+                            actor = name,
+                            error = %e,
+                            "a deferred erasure failed again; the log it needs stays"
+                        );
+                    }
+                    dbs.push((name.clone(), db));
                 } else {
                     out.blocked.push(name.clone());
                 }

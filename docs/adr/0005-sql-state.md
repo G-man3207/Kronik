@@ -683,3 +683,18 @@ erasure and keep the rows. `snapshot_to` and `state_hash` retry until the
 deletes have run, or fail; `install` refuses a snapshot whose actor file
 is still behind the erasure and still holds the subject. A subject who writes
 again after the erasure is not that case. Issue #1277.
+
+## Amendment (2026-12-10): a deferred delete that fails stays queued
+
+When the turn ends and the deferred delete fails, `state.db` already has the
+erasure and the actor file still has the rows. The erasure, and the ones
+queued after it, stay queued on the connection. They run again before the
+next turn of the actor begins and when the retention pass raises idle
+actors, each time outside the apply lock as at a turn's end. Until they
+succeed, the raise does not stamp that file, so retention keeps the log it
+still needs; a snapshot and a state hash wait as for an open turn; and the
+pool does not close that connection, because the queue lives only there.
+A failure on every try leaves the actor's turns failing and retention
+stopped, and a restart replays the record. A rebase switch or a restore that
+replaces the file drops the queue: the new file has its own applied LSN, and
+the old entry would lower it. Issue #1452.

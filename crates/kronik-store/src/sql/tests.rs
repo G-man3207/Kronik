@@ -1865,6 +1865,61 @@ fn an_erasure_during_a_turn_is_not_rolled_back_by_its_end() {
     );
 }
 
+/// Issue #1452: a deferred erasure whose delete fails stays queued, with the
+/// one after it, and runs before the next turn reads the rows.
+#[test]
+fn a_failed_deferred_erasure_stays_queued_and_runs_before_the_next_turn() {
+    let mut a = subject_actor("deferred-fails");
+    commit_ok(
+        &mut a,
+        &as_subject(2, "user:1"),
+        &["INSERT INTO notes(body) VALUES ('one')"],
+        2,
+    );
+    commit_ok(
+        &mut a,
+        &as_subject(3, "user:2"),
+        &["INSERT INTO notes(body) VALUES ('two')"],
+        3,
+    );
+    a.begin_turn(&opts(4, 4, false)).unwrap();
+    a.erase_subject("user:1", 4).unwrap();
+    a.erase_subject("user:2", 5).unwrap();
+    // A write that fails, not on a constraint (the issue's I/O error).
+    a.conn.pragma_update(None, "query_only", true).unwrap();
+    let err = a.end_turn(false).unwrap_err();
+    assert!(err.contains("readonly"), "{err}");
+    assert!(a.erasure_deferred(), "the failed erasure was dropped");
+    assert_eq!(a.applied_lsn().unwrap(), 3);
+    a.conn.pragma_update(None, "query_only", false).unwrap();
+    assert_eq!(subject_rows(&mut a), []);
+    assert!(!a.erasure_deferred());
+    assert_eq!(a.applied_lsn().unwrap(), 5);
+}
+
+/// A rebase switch replaces the file: an erasure still queued for the old
+/// content must not write its older LSN over the new one (#1452).
+#[test]
+fn a_switch_drops_an_erasure_queued_for_the_old_content() {
+    let mut a = subject_actor("deferred-switch");
+    commit_ok(
+        &mut a,
+        &as_subject(2, "user:1"),
+        &["INSERT INTO notes(body) VALUES ('one')"],
+        2,
+    );
+    a.begin_turn(&opts(3, 3, false)).unwrap();
+    a.erase_subject("user:1", 3).unwrap();
+    a.conn.pragma_update(None, "query_only", true).unwrap();
+    a.end_turn(false).unwrap_err();
+    a.conn.pragma_update(None, "query_only", false).unwrap();
+    a.clear_at(9).unwrap();
+    assert!(!a.erasure_deferred());
+    a.begin_turn(&opts(4, 4, false)).unwrap();
+    a.end_turn(false).unwrap();
+    assert_eq!(a.applied_lsn().unwrap(), 9);
+}
+
 /// A migrate may create a table whose name or primary-key column contains
 /// `"`. Erasure, subject lookup on an UPDATE, and the actor database hash
 /// must quote those names. The erasure deletes the subject's rows, advances
