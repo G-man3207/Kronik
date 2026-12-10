@@ -167,7 +167,8 @@ forward is plaintext. The follower appends the client's address and a pin
 the leader checks ([ADR 0183](../adr/0183-a-member-forward-is-not-the-client.md));
 on a match that address is the peer, so the subject follows the client. The
 hop is exempt from the per-client connection share, not counted as the
-follower or as that client. Members are not added to
+follower or as that client, once its first request has verified it; until
+then it counts as the follower's address (#1491). Members are not added to
 `trusted_proxies`.
 
 It forwards plain HTTP only. A WebSocket upgrade, and a GET that an SSE

@@ -991,12 +991,6 @@ impl Gateway {
         self
     }
 
-    /// The per-client connection cap waits for the first request, so a
-    /// member hop is not refused at accept.
-    pub(crate) fn defers_client_cap(&self) -> bool {
-        self.member_forward.is_some()
-    }
-
     /// The client a verified member hop appended, if `req` is one.
     pub(crate) fn member_client(&self, req: &HttpRequest) -> Option<IpAddr> {
         self.member_forward.as_ref().and_then(|pin| pin(req))

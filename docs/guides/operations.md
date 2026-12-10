@@ -1350,7 +1350,11 @@ with the cluster key against the TCP source it sees and that appended
 address. On a match, the appended address is the peer: the subject is
 accepted only when that address is in `trusted_proxies`. The hop is exempt
 from the gateway's per-client connection share: it is not counted as the
-follower, and it is not counted as the appended client. Do not add members to
+follower, and it is not counted as the appended client. That exemption
+starts with the connection's first request. Until then, the connection
+counts against the follower's address like any other, so a follower that
+opens more than a quarter of the connections at once gets `503` with
+`retry-after: 1` on the extra ones. Do not add members to
 `trusted_proxies`. The default stays empty. A request that is not a matching
 hop is still the TCP peer's, so a client cannot set the subject or the
 client address by writing the header. A NAT between members changes the

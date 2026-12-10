@@ -1,7 +1,8 @@
 //! The gateway's TCP listener (`server::serve`) with a TLS configuration:
 //! a request is served over TLS, a TLS-ALPN-01 validation by an ACME CA
 //! ends after the handshake (ADR 0009), and a connection over its client's
-//! share of the slots is answered 503, plain or over TLS.
+//! share of the slots is answered 503, plain or over TLS, with or without
+//! member forwarding (#1491).
 #![cfg(feature = "server")]
 // Test helpers outside #[test] functions may unwrap too; the tests run on
 // the tokio runtime directly.
@@ -9,11 +10,13 @@
 
 mod common;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::room_node;
 use kronik_gateway::tls::ACME_TLS_ALPN;
+use kronik_sched::Node;
 use kronik_sched::connections::ConnectionsConfig;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -67,7 +70,23 @@ async fn connect(
     tls: Option<&Arc<rustls::ClientConfig>>,
     alpn: &[u8],
 ) -> Box<dyn Stream> {
-    let tcp = TcpStream::connect(addr).await.unwrap();
+    connect_from(Ipv4Addr::LOCALHOST.into(), addr, tls, alpn).await
+}
+
+/// Another client address than [`connect`]'s: all of 127.0.0.0/8 is
+/// loopback.
+const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+/// [`connect`] from the client address `source`.
+async fn connect_from(
+    source: IpAddr,
+    addr: std::net::SocketAddr,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    alpn: &[u8],
+) -> Box<dyn Stream> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(source, 0)).unwrap();
+    let tcp = socket.connect(addr).await.unwrap();
     let Some(tls) = tls else {
         return Box::new(tcp);
     };
@@ -202,21 +221,8 @@ async fn a_connection_over_its_clients_share_is_answered_503_plain_and_over_tls(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_hop_is_not_capped_as_one_client() {
     let (_dir, node) = room_node(ConnectionsConfig::default()).await;
-    let gw = std::sync::Arc::new(
-        kronik_gateway::Gateway::new(node, kronik_gateway::GatewayConfig::default())
-            .with_member_forward(std::sync::Arc::new(|req| {
-                req.headers
-                    .iter()
-                    .any(|(n, v)| {
-                        n.eq_ignore_ascii_case(kronik_gateway::MEMBER_FORWARD_HEADER) && v == "pin"
-                    })
-                    .then(|| "203.0.113.5".parse().unwrap())
-            })),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     // 16 slots: six hops plus four of one client's share, and the refused fifth.
-    let _task = tokio::spawn(kronik_gateway::server::serve(listener, gw, None, 16));
+    let (addr, _task) = serve_member_forward(&node, None, 16).await;
     let hold = concat!(
         "GET / HTTP/1.1\r\n",
         "Host: localhost\r\n",
@@ -250,10 +256,17 @@ async fn a_member_hop_is_not_capped_as_one_client() {
         seventh.contains("ROUTE_NOT_FOUND"),
         "a member hop was capped: {seventh}"
     );
+    // A pin that does not verify is counted as the TCP peer.
+    let wrong = concat!(
+        "GET / HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "x-kronik-forward: wrong\r\n",
+        "\r\n",
+    );
     let mut held = Vec::new();
-    for _ in 0..4 {
+    for request in [wrong, KEEP_ALIVE, KEEP_ALIVE, KEEP_ALIVE] {
         let mut s = connect(addr, None, b"http/1.1").await;
-        s.write_all(KEEP_ALIVE.as_bytes()).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
         read_head(&mut s).await;
         held.push(s);
     }
@@ -265,4 +278,64 @@ async fn a_member_hop_is_not_capped_as_one_client() {
     );
     drop(hops);
     drop(held);
+}
+
+/// #1491: with member forwarding on, a socket that has sent no request
+/// head, or no ClientHello, counts against its address's share at accept.
+/// Sixteen silent sockets from one address hold four of the sixteen slots;
+/// the next connection from it is answered 503 at once, not after a head
+/// timeout frees a slot, and another address is still served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_sockets_hold_only_their_share_with_member_forwarding() {
+    let (_dir, node) = room_node(ConnectionsConfig::default()).await;
+    let (config, client) = tls_configs();
+    // Well inside the 10 s head and handshake timeouts, which free a slot.
+    let quick = Duration::from_secs(5);
+    for server in [None, Some(config)] {
+        let tls = server.as_ref().map(|_| &client);
+        let (addr, _task) = serve_member_forward(&node, server, 16).await;
+        let mut silent = Vec::new();
+        for _ in 0..16 {
+            silent.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let refused = tokio::time::timeout(quick, answer(addr, tls, GET))
+            .await
+            .expect("a connection over the share is refused at accept");
+        assert!(
+            refused.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{refused}"
+        );
+        assert!(refused.contains("retry-after: 1"), "{refused}");
+        let mut other = tokio::time::timeout(quick, connect_from(OTHER, addr, tls, b"http/1.1"))
+            .await
+            .expect("another address is accepted");
+        other.write_all(KEEP_ALIVE.as_bytes()).await.unwrap();
+        let served = read_verdict(&mut other).await;
+        assert!(served.contains("ROUTE_NOT_FOUND"), "{served}");
+        drop(silent);
+    }
+}
+
+/// A gateway that checks member hops, on `slots` connections: the pin is
+/// `x-kronik-forward: pin`, for the appended client 203.0.113.5.
+async fn serve_member_forward(
+    node: &Arc<Node>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    slots: usize,
+) -> (SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let gw = Arc::new(
+        kronik_gateway::Gateway::new(node.clone(), kronik_gateway::GatewayConfig::default())
+            .with_member_forward(Arc::new(|req| {
+                req.headers
+                    .iter()
+                    .any(|(n, v)| {
+                        n.eq_ignore_ascii_case(kronik_gateway::MEMBER_FORWARD_HEADER) && v == "pin"
+                    })
+                    .then(|| "203.0.113.5".parse().unwrap())
+            })),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(kronik_gateway::server::serve(listener, gw, tls, slots));
+    (addr, task)
 }
