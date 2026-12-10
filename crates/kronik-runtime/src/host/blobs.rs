@@ -32,6 +32,11 @@ pub const BLOB_BYTES_PER_FUEL: u64 = 64;
 /// a read is charged for every frame it touches, as the store reads and
 /// checks whole frames.
 pub const BLOB_FRAME_BYTES: u64 = 65_536;
+/// The blob I/O each blob the store finishes costs on top of the bytes it
+/// keeps (#1482): the store writes the blob's header and syncs its file even
+/// when the blob is empty or already stored, and a host call is not metered
+/// by Wasm fuel. A frame, as a one-byte read is charged.
+pub const BLOB_FINISH_BYTES: u64 = BLOB_FRAME_BYTES;
 /// The writers one turn may hold open at once: each holds a part file and
 /// up to a frame of data. Constructing another traps; finished and dropped
 /// writers do not count.
@@ -167,7 +172,7 @@ pub(crate) struct TurnBlobs {
     pub(super) open: Vec<u64>,
     /// Bytes the store accepted for `get` and `write`, against fuel × 64.
     /// A guest-visible refusal does not add to this.
-    moved: u64,
+    pub(super) moved: u64,
     /// Bytes the store accepted into blobs, against `TurnLimits::blob_bytes`.
     pub(super) created: u64,
     /// Whether the actor held a blob when the turn started, by hash, as
@@ -299,13 +304,17 @@ impl TurnHost {
     }
 
     /// The most bytes the store may keep from one `write` or `finish`: what
-    /// is left of the turn's create quota and of its blob I/O budget.
-    pub(super) fn blob_room(&self) -> u64 {
+    /// is left of the turn's create quota, and of its blob I/O budget less
+    /// `reserved` (a finish's [`BLOB_FINISH_BYTES`]).
+    pub(super) fn blob_room(&self, reserved: u64) -> u64 {
         let quota = self
             .limits
             .blob_bytes
             .saturating_sub(self.blob_state.created);
-        let io = self.blob_io_budget().saturating_sub(self.blob_state.moved);
+        let io = self
+            .blob_io_budget()
+            .saturating_sub(self.blob_state.moved)
+            .saturating_sub(reserved);
         quota.min(io)
     }
 
@@ -314,6 +323,15 @@ impl TurnHost {
     pub(super) fn charge_stored(&mut self, bytes: u64) -> wasmtime::Result<()> {
         self.blob_state.created = self.blob_state.created.saturating_add(bytes);
         self.charge_blob_bytes(bytes)
+    }
+
+    /// Counts a blob the store finished: the `kept` bytes the call stored,
+    /// as [`Self::charge_stored`], and [`BLOB_FINISH_BYTES`] of I/O for its
+    /// header and sync (#1482), which the caller checked with
+    /// [`Self::ensure_blob_io`] and kept out of the room it gave the store.
+    pub(super) fn charge_finished(&mut self, kept: u64) -> wasmtime::Result<()> {
+        self.charge_stored(kept)?;
+        self.charge_blob_bytes(BLOB_FINISH_BYTES)
     }
 
     /// A store's [`BlobHostError::Over`]: `Ok` when the `needed` bytes pass
@@ -613,14 +631,15 @@ impl wit::Host for TurnHost {
                  (finish or drop one first)"
             );
         }
-        self.ensure_blob_io(bytes.len() as u64)?;
+        // The store syncs a file even for an empty blob (#1482).
+        self.ensure_blob_io((bytes.len() as u64).saturating_add(BLOB_FINISH_BYTES))?;
         let id = match host.create(self.subject.clone()).await {
             Ok(id) => id,
             Err(error) => return Err(self.blob_failure(error)),
         };
         self.blob_state.open.push(id);
         // What the store keeps, once scrubbed, is counted, not `bytes`.
-        let room = self.blob_room();
+        let room = self.blob_room(BLOB_FINISH_BYTES);
         let kept = match host.write(id, bytes, room).await {
             Ok(head) => {
                 self.blob_state.open.retain(|open| *open != id);
@@ -648,7 +667,7 @@ impl wit::Host for TurnHost {
             Err(BlobHostError::TooLarge) => return Ok(Err(wit::BlobError::QuotaExceeded)),
             Err(error) => return Err(self.blob_failure(error)),
         };
-        self.charge_stored(kept)?;
+        self.charge_finished(kept)?;
         // `put` holds what it stored (M26 §3). Over the quota, the blob is
         // neither held nor in `T`: the collector takes it.
         let wit_ref = to_wit(&blob);
@@ -731,7 +750,7 @@ impl wit::HostWriter for TurnHost {
         }
         self.ensure_blob_io(chunk.len() as u64)?;
         // What the store keeps, once scrubbed, is counted, not `chunk`.
-        match host.write(id, chunk, self.blob_room()).await {
+        match host.write(id, chunk, self.blob_room(0)).await {
             Ok(stored) => {
                 self.charge_stored(stored)?;
                 let state = self.table.get_mut(&writer)?;
@@ -757,11 +776,14 @@ impl wit::HostWriter for TurnHost {
         if !self.blob_state.open.contains(&id) {
             return Ok(Err(invalid("the writer is finished".into())));
         }
+        // The store syncs a file even for a writer that wrote nothing
+        // (#1482); past the budget the writer stays open for the turn's end.
+        self.ensure_blob_io(BLOB_FINISH_BYTES)?;
         self.blob_state.open.retain(|open| *open != id);
         let charged = self.table.get(&writer)?.charged;
-        let refused = match host.finish(id, self.blob_room()).await {
+        let refused = match host.finish(id, self.blob_room(BLOB_FINISH_BYTES)).await {
             Ok((blob, tail)) => {
-                self.charge_stored(tail)?;
+                self.charge_finished(tail)?;
                 let wit_ref = to_wit(&blob);
                 self.blob_state.admit(blob);
                 return Ok(Ok(wit_ref));
@@ -1444,6 +1466,7 @@ mod tests {
         write_calls: AtomicU64,
         create_calls: AtomicU64,
         read_calls: AtomicU64,
+        finish_calls: AtomicU64,
         parts: Mutex<BTreeMap<u64, Vec<u8>>>,
         next: AtomicU64,
     }
@@ -1459,6 +1482,7 @@ mod tests {
                 write_calls: AtomicU64::new(0),
                 create_calls: AtomicU64::new(0),
                 read_calls: AtomicU64::new(0),
+                finish_calls: AtomicU64::new(0),
                 parts: Mutex::new(BTreeMap::new()),
                 next: AtomicU64::new(1),
             })
@@ -1538,6 +1562,7 @@ mod tests {
             writer: u64,
             room: u64,
         ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
+            self.finish_calls.fetch_add(1, Ordering::Relaxed);
             let refused = {
                 let mut queued = self.finishes.lock().unwrap();
                 if queued.is_empty() {
@@ -1572,6 +1597,9 @@ mod tests {
             self.parts.lock().unwrap().remove(&writer);
         }
     }
+
+    /// The fuel whose I/O budget pays for one finish (#1482).
+    const FINISH_FUEL: u64 = BLOB_FINISH_BYTES / BLOB_BYTES_PER_FUEL;
 
     fn spent(host: &crate::host::TurnHost) -> (u64, u64) {
         (host.blob_state.created, host.blob_state.moved)
@@ -1611,8 +1639,9 @@ mod tests {
     /// store is called.
     #[tokio::test]
     async fn a_refused_blob_does_not_spend_the_turn_budget() {
-        // One 64-byte chunk fills both budgets. A refusal that counted would
-        // make the following chunk quota-exceeded or out of fuel.
+        // One 64-byte chunk fills both budgets (with a finish's I/O for
+        // `put`). A refusal that counted would make the following chunk
+        // quota-exceeded or out of fuel.
         let chunk = vec![1u8; 64];
         for fail in [BlobHostError::TooLarge, BlobHostError::Erased] {
             let blobs = Scripted::new();
@@ -1631,7 +1660,7 @@ mod tests {
 
             let blobs = Scripted::new();
             blobs.fail_write(fail.clone());
-            let mut host = host_budget(64, 1, blobs.clone(), None);
+            let mut host = host_budget(64, 1 + FINISH_FUEL, blobs.clone(), None);
             let refused = wit::Host::put(&mut host, chunk.clone())
                 .await
                 .unwrap()
@@ -1642,13 +1671,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(spent(&host), (64, 64));
+            assert_eq!(spent(&host), (64, 64 + BLOB_FINISH_BYTES));
         }
 
         // `put` can also refuse at finish, after the write was accepted.
         let blobs = Scripted::new();
         blobs.fail_finish(BlobHostError::TooLarge);
-        let mut host = host_budget(64, 1, blobs, None);
+        let mut host = host_budget(64, 1 + FINISH_FUEL, blobs, None);
         let refused = wit::Host::put(&mut host, chunk.clone())
             .await
             .unwrap()
@@ -1656,7 +1685,7 @@ mod tests {
         assert!(matches!(refused, wit::BlobError::QuotaExceeded));
         assert_eq!(spent(&host), (0, 0));
         wit::Host::put(&mut host, chunk).await.unwrap().unwrap();
-        assert_eq!(spent(&host), (64, 64));
+        assert_eq!(spent(&host), (64, 64 + BLOB_FINISH_BYTES));
 
         // One refused read of a frame must not exhaust a budget of one frame.
         let blobs = Scripted::new();
@@ -1752,24 +1781,25 @@ mod tests {
         assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 100);
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
 
-        // The finish stores what the scrubber held back, and counts it.
+        // The finish stores what the scrubber held back, and counts it; the
+        // I/O budget also pays for the finish itself (#1482).
         let blobs = grown(5);
         let mut host = host_budget(100, crate::engine::DEFAULT_FUEL, blobs.clone(), None);
         let writer = open_writer(&mut host).await;
         write_to(&mut host, &writer, vec![1; 9]).await.unwrap();
         assert_eq!(spent(&host), (90, 90));
         assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 95);
-        assert_eq!(spent(&host), (95, 95));
+        assert_eq!(spent(&host), (95, 95 + BLOB_FINISH_BYTES));
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
         // Held-back bytes that fill the quota fit; the next ones do not.
         let writer = open_writer(&mut host).await;
         assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 5);
-        assert_eq!(spent(&host), (100, 100));
+        assert_eq!(spent(&host), (100, 100 + 2 * BLOB_FINISH_BYTES));
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
         let writer = open_writer(&mut host).await;
         let refused = finish_to(&mut host, &writer).await.unwrap_err();
         assert!(matches!(refused, wit::BlobError::QuotaExceeded));
-        assert_eq!(spent(&host), (100, 100));
+        assert_eq!(spent(&host), (100, 100 + 2 * BLOB_FINISH_BYTES));
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
 
         // `put` counts its write and its finish together.
@@ -1780,7 +1810,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(blob.size, 46);
-        assert_eq!(spent(&host), (46, 46));
+        assert_eq!(spent(&host), (46, 46 + BLOB_FINISH_BYTES));
         // Of the 54 bytes left, 60 do not fit; 50 do, but not their tail.
         for bytes in [6, 5] {
             let refused = wit::Host::put(&mut host, vec![1; bytes])
@@ -1788,14 +1818,14 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
             assert!(matches!(refused, wit::BlobError::QuotaExceeded));
-            assert_eq!(spent(&host), (46, 46));
+            assert_eq!(spent(&host), (46, 46 + BLOB_FINISH_BYTES));
         }
         let blob = wit::Host::put(&mut host, vec![1; 4])
             .await
             .unwrap()
             .unwrap();
         assert_eq!(blob.size, 46);
-        assert_eq!(spent(&host), (92, 92));
+        assert_eq!(spent(&host), (92, 92 + 2 * BLOB_FINISH_BYTES));
 
         // Past the I/O budget (fuel 1: 64 bytes), the turn runs out of fuel
         // and the chunk is not stored.
@@ -1823,11 +1853,11 @@ mod tests {
     /// finished, and a writer that fits the budget from before it runs.
     #[tokio::test]
     async fn a_refused_finish_gives_back_its_writes() {
-        // One 64-byte chunk fills both budgets.
+        // One 64-byte chunk and a finish fill both budgets.
         let chunk = vec![1u8; 64];
         for fail in [BlobHostError::TooLarge, BlobHostError::Erased] {
             let blobs = Scripted::new();
-            let mut host = host_budget(64, 1, blobs.clone(), None);
+            let mut host = host_budget(64, 1 + FINISH_FUEL, blobs.clone(), None);
             let writer = open_writer(&mut host).await;
             write_to(&mut host, &writer, chunk.clone()).await.unwrap();
             assert_eq!(spent(&host), (64, 64));
@@ -1850,14 +1880,14 @@ mod tests {
             let writer = open_writer(&mut host).await;
             write_to(&mut host, &writer, chunk.clone()).await.unwrap();
             assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 64);
-            assert_eq!(spent(&host), (64, 64));
+            assert_eq!(spent(&host), (64, 64 + BLOB_FINISH_BYTES));
             wit::HostWriter::drop(&mut host, writer).await.unwrap();
         }
 
         // What the scrubber held back passes the quota at the finish.
         let blobs = Scripted::new();
         blobs.tail.store(10, Ordering::Relaxed);
-        let mut host = host_budget(64, 1, blobs.clone(), None);
+        let mut host = host_budget(64, 1 + FINISH_FUEL, blobs.clone(), None);
         let writer = open_writer(&mut host).await;
         write_to(&mut host, &writer, vec![1; 60]).await.unwrap();
         assert_eq!(spent(&host), (60, 60));
@@ -1868,7 +1898,93 @@ mod tests {
         let writer = open_writer(&mut host).await;
         write_to(&mut host, &writer, vec![1; 54]).await.unwrap();
         assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 64);
-        assert_eq!(spent(&host), (64, 64));
+        assert_eq!(spent(&host), (64, 64 + BLOB_FINISH_BYTES));
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
+    }
+
+    /// Issue #1482: the store writes a header and syncs a file for every
+    /// blob it finishes, even an empty one or one it already has, so each
+    /// finish costs [`BLOB_FINISH_BYTES`] of the I/O budget on top of the
+    /// bytes it keeps, and not the create quota. A finish or `put` the
+    /// budget cannot pay for runs out of fuel before the store is asked.
+    #[tokio::test]
+    async fn every_finished_blob_pays_for_its_sync() {
+        const FIN: u64 = BLOB_FINISH_BYTES;
+        // Room for two finishes and 10 bytes.
+        let fuel = (2 * FIN + 10) / BLOB_BYTES_PER_FUEL + 1;
+        let budget = fuel * BLOB_BYTES_PER_FUEL;
+
+        // Writers that write nothing.
+        let blobs = Scripted::new();
+        let mut host = host_budget(1 << 20, fuel, blobs.clone(), None);
+        for n in 1..=2 {
+            let writer = open_writer(&mut host).await;
+            assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 0);
+            assert_eq!(spent(&host), (0, n * FIN));
+            wit::HostWriter::drop(&mut host, writer).await.unwrap();
+        }
+        let writer = open_writer(&mut host).await;
+        let over = wit::HostWriter::finish(
+            &mut host,
+            wasmtime::component::Resource::new_borrow(writer.rep()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(over.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert_eq!(blobs.finish_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(spent(&host), (0, 2 * FIN));
+        // Still open, so the turn's end discards it.
+        assert_eq!(host.blob_state.open.len(), 1);
+
+        // Empty `put`s: the second finds the blob stored and still pays.
+        let blobs = Scripted::new();
+        let mut host = host_budget(1 << 20, fuel, blobs.clone(), None);
+        for n in 1..=2 {
+            let blob = wit::Host::put(&mut host, Vec::new())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(blob.size, 0);
+            assert_eq!(spent(&host), (0, n * FIN));
+        }
+        let over = wit::Host::put(&mut host, Vec::new()).await.unwrap_err();
+        assert_eq!(over.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert_eq!(blobs.create_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(spent(&host), (0, 2 * FIN));
+
+        // Bytes are charged on top of the finish, by `put` and by a writer.
+        let blobs = Scripted::new();
+        let mut host = host_budget(1 << 20, fuel, blobs.clone(), None);
+        let blob = wit::Host::put(&mut host, vec![1; 4])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob.size, 4);
+        assert_eq!(spent(&host), (4, 4 + FIN));
+        let writer = open_writer(&mut host).await;
+        write_to(&mut host, &writer, vec![1; 6]).await.unwrap();
+        assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 6);
+        assert_eq!(spent(&host), (10, 10 + 2 * FIN));
+        wit::HostWriter::drop(&mut host, writer).await.unwrap();
+
+        // The finish's I/O is kept out of the room the store gets: a tail
+        // that would leave less than it is not stored, and the turn runs
+        // out of fuel.
+        let blobs = Scripted::new();
+        let mut host = host_budget(1 << 20, fuel, blobs.clone(), None);
+        let writer = open_writer(&mut host).await;
+        write_to(&mut host, &writer, vec![1; (budget - FIN) as usize])
+            .await
+            .unwrap();
+        blobs.tail.store(1, Ordering::Relaxed);
+        let over = wit::HostWriter::finish(
+            &mut host,
+            wasmtime::component::Resource::new_borrow(writer.rep()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(over.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert_eq!(blobs.finish_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(spent(&host), (budget - FIN, budget - FIN));
     }
 }

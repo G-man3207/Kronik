@@ -296,7 +296,12 @@ and new components.
   remaining create quota or I/O budget cannot hold is refused before the
   store is called. A `get` is charged for every 64 KiB frame it touches,
   whole, since the store reads and checks whole frames
-  (`kronik_runtime::read_charge`).
+  (`kronik_runtime::read_charge`). Every blob the store finishes (`put`, a
+  writer's `finish`, a spooled `wasi:http` request body) also costs one
+  frame of the I/O budget (`BLOB_FINISH_BYTES`) on top of its bytes, since
+  the store writes its header and syncs its file even for an empty blob or
+  one it already has (#1482). A finish the budget cannot pay for traps
+  before the store is called; a refused one costs nothing.
 - A written blob counts against the create quota and the I/O budget by the
   bytes the store keeps, after scrubbing (below), not the bytes the guest
   passed: a secret shorter than its placeholder grows. A `write`, `put` or

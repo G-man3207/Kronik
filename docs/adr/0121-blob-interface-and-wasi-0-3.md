@@ -2,7 +2,8 @@
 
 - **Status:** Accepted (2026-11-13)
 - **Date:** 2026-11-13
-- **Updated:** 2026-12-04 (`put`, `retain` and `release` work)
+- **Updated:** 2026-12-04 (`put`, `retain` and `release` work), 2026-12-10
+  (a finished blob costs a frame of I/O)
 
 ## Context
 
@@ -183,3 +184,21 @@ changes to what the actor holds, which the turn's record carries
 with blobs off: there every function of the interface traps with it. In
 `describe`, every function of the interface traps because `describe` must
 not use blobs.
+
+## Amendment (2026-12-10): a finished blob costs a frame of I/O
+
+Section 4's budget counted the bytes a call moves. A blob without bytes moved
+none, yet the store writes its header and syncs its file when the blob is
+finished, also when it is empty or already stored (#1482). A turn that
+finished empty blobs in a loop, with `put` or a writer that wrote nothing,
+synced a file for each until its Wasm fuel ran out.
+
+Every blob the store finishes now costs `BLOB_FINISH_BYTES`, one 64 KiB
+frame, of the turn's I/O budget on top of the bytes it keeps, as a one-byte
+read is charged a frame: `put`, a writer's `finish` and a `wasi:http`
+request body spooled into a blob. The cost is checked before the store is
+called, so a finish the budget cannot pay for traps with `FUEL_EXHAUSTED`
+and syncs nothing, and it is kept out of the room the store gets for what a
+finish stores. A finish the store refuses costs nothing, as a refused `put`
+does. The create quota (`blob_bytes_per_actor`) still counts blob bytes
+only. At the default fuel limit a turn finishes at most 48,828 blobs.

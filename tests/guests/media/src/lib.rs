@@ -45,6 +45,9 @@
 //!   does, finishes it, and answers `discarded` without it.
 //! - `open-writer`: writes into a writer it never finishes.
 //! - `fail-after-write` writes a blob, then fails the turn.
+//! - `empty-blobs` (`via=put` or `via=writer`): finishes empty blobs, with
+//!   `put` or a writer that writes nothing, until a call fails or the turn
+//!   runs out of fuel (the blob I/O budget, #1482).
 //!
 //! M26, what an actor holds. Several operations use the reference stored in
 //! state as `ref` (`<hash> <size>`, as bytes: it keeps nothing).
@@ -484,6 +487,17 @@ fn run(op: &str, query: &str, body: HttpBody) -> Result<Output, HandlerError> {
         "fail-after-write" => {
             write_pattern(1000, 1000).map_err(|e| failed("write", &e))?;
             return Err(HandlerError::Failed("failed after a write".into()));
+        }
+        "empty-blobs" => {
+            let put = query_value(query, "via") == Some("put");
+            loop {
+                let made = if put {
+                    blobs::put(&[])
+                } else {
+                    Writer::new().finish()
+                };
+                made.map_err(|e| failed("finish", &e))?;
+            }
         }
         "put" => {
             let size = query_u64(query, "size", 1000);
