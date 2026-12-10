@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **One leftover microVM that cannot be reclaimed no longer leaves the others
+  running (#1499).** At startup, the first instance under `run/microvm` that
+  the daemon could not kill and remove (an ownership state it rejects, or a
+  cgroup that does not empty) ended the sweep: every later VMM a previous
+  process left kept running in its old cgroup, and the daemon started every
+  actor anyway, a second VMM on a data drive the old guest, with the previous
+  secrets, could still have open. The sweep now reports such an instance,
+  keeps its jail, snapshot output and fork copy, and goes on to the others,
+  whose outputs and stopped copies are removed as before. The next start of
+  the kept instance's actor name reclaims it first and fails, and backs off,
+  while its cgroup still has a process, or, when its ownership state names no
+  cgroup of this daemon, while its runtime directory is there. Other actors
+  start as before. Each kept instance counts as one failure in
+  `kronik foreign cleanup --json`.
+
 - **A declaration change no longer starts a second VMM on a microVM's data
   drive (#1498).** When a microVM's cgroup still had a process after its
   stop, only that `Actor` remembered to retry the cleanup at its next start.

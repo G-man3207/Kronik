@@ -960,7 +960,7 @@ impl Foreign {
 
     /// Kills and deletes every container under Kronik's runtime roots and
     /// removes leftover namespaces, sockets and `config.json` files (§5).
-    async fn cleanup_leftovers(&self) -> Cleaned {
+    pub(crate) async fn cleanup_leftovers(&self) -> Cleaned {
         let env = &self.ctx.env;
         let mut cleaned = Cleaned::default();
         for rt in [self.runsc("systrap"), self.runc()] {
@@ -1032,21 +1032,24 @@ impl Foreign {
                 }
             }
         }
-        let microvm_safe = match crate::microvm::cleanup_stale(
+        // The microVM instances the sweep could not reclaim, or `None` when
+        // it could not list them: their outputs and copies stay (#1499).
+        let kept = match crate::microvm::cleanup_stale(
             env,
             &self.ctx.paths.run.join("microvm"),
             &self.ctx.cgroup_parent,
         )
         .await
         {
-            Ok(count) => {
+            Ok((count, kept)) => {
                 cleaned.sandboxes += count as u64;
-                true
+                cleaned.failed += kept.len() as u64;
+                Some(kept)
             }
             Err(error) => {
                 tracing::error!(%error, "recovering leftover microVMs failed; backing files retained");
                 cleaned.failed += 1;
-                false
+                None
             }
         };
         let netns = self.ctx.paths.netns_dir();
@@ -1059,6 +1062,8 @@ impl Foreign {
         let files = env
             .blocking("foreign-cleanup", move || {
                 let (mut namespaces, mut failed) = (0, 0);
+                // Actor name, instance and cgroup of each kept microVM.
+                let mut held = Vec::new();
                 if let Ok(entries) = std::fs::read_dir(&netns) {
                     for e in entries.flatten() {
                         match crate::sys::delete_netns(&e.path()) {
@@ -1085,16 +1090,28 @@ impl Foreign {
                         if e.file_type().is_ok_and(|kind| !kind.is_dir() && !kind.is_symlink()) {
                             continue;
                         }
-                        if microvm_safe {
-                            let output = e.path().join(".microvm");
-                            match std::fs::remove_dir_all(&output) {
-                                Ok(()) => configs += 1,
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                                Err(error) => {
-                                    failed += 1;
-                                    tracing::warn!(path=%output.display(), %error, "removing interrupted microVM snapshot outputs failed");
+                        if let Some(kept) = &kept {
+                            let outputs = e.path().join(".microvm");
+                            let outputs_of = std::fs::read_dir(&outputs).into_iter().flatten();
+                            for output in outputs_of.flatten() {
+                                // A kept instance's output stays, and the next
+                                // start of this name reclaims it first.
+                                let id = output.file_name();
+                                let kept = kept.iter().find(|(kept, _)| id == kept.as_str());
+                                if let Some((id, cgroup)) = kept {
+                                    let name = e.file_name().to_string_lossy().into_owned();
+                                    held.push((name, id.clone(), cgroup.clone()));
+                                    continue;
+                                }
+                                match std::fs::remove_dir_all(output.path()) {
+                                    Ok(()) => configs += 1,
+                                    Err(error) => {
+                                        failed += 1;
+                                        tracing::warn!(path=%output.path().display(), %error, "removing interrupted microVM snapshot outputs failed");
+                                    }
                                 }
                             }
+                            let _ = std::fs::remove_dir(&outputs);
                         }
                         if std::fs::remove_file(e.path().join("bundle/config.json")).is_ok() {
                             configs += 1;
@@ -1125,7 +1142,13 @@ impl Foreign {
                 for fork in dirs(&branches) {
                     for actor in dirs(&fork.join("foreign")) {
                         for copy in dirs(&actor) {
-                            if microvm_safe && copy.join("data.ext4").exists() {
+                            // A copy whose VMM the sweep kept stays whole.
+                            let key = copy.file_name().unwrap_or_default().to_string_lossy();
+                            let id = format!("kronik-copy-{key}");
+                            let stopped = kept
+                                .as_ref()
+                                .is_some_and(|kept| kept.iter().all(|(kept, _)| *kept != id));
+                            if stopped && copy.join("data.ext4").exists() {
                                 match std::fs::remove_dir_all(&copy) {
                                     Ok(()) => configs += 1,
                                     Err(error) => {
@@ -1141,13 +1164,22 @@ impl Foreign {
                         }
                     }
                 }
-                (namespaces, configs, failed)
+                (namespaces, configs, failed, held)
             })
             .await;
-        if let Some((namespaces, configs, failed)) = files {
+        if let Some((namespaces, configs, failed, held)) = files {
             cleaned.namespaces = namespaces;
             cleaned.configs = configs;
             cleaned.failed += failed;
+            let mut microvms = lock(&self.ctx.microvms);
+            for (name, id, cgroup) in held {
+                let jail = self.ctx.paths.run.join("microvm").join(&id).join("jail");
+                let output = self.ctx.paths.actor(&name).join(".microvm").join(id);
+                microvms
+                    .entry(name)
+                    .or_default()
+                    .push((jail, output, cgroup));
+            }
         }
         cleaned
     }
