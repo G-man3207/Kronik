@@ -427,6 +427,7 @@ pub fn validate_secret_version(m: &pb::SecretVersion) -> Result<(), DecodeError>
             || !m.canonical_ref.is_empty()
             || m.hash_revision != 0
             || m.epoch != 0
+            || m.superseded
             || audit.token_id != "system"
         {
             return Err(invalid(
@@ -474,6 +475,12 @@ pub fn validate_secret_version(m: &pb::SecretVersion) -> Result<(), DecodeError>
         return Err(invalid(
             "SecretVersion.epoch",
             "only an active built-in version is a configuration epoch",
+        ));
+    }
+    if m.superseded && (m.phase != Phase::Active as i32 || m.backend != "file" || m.epoch != 0) {
+        return Err(invalid(
+            "SecretVersion.superseded",
+            "only an active built-in version without an epoch is superseded",
         ));
     }
     if m.backend == "file" {

@@ -277,5 +277,6 @@ fn expected_version(pin: &SecretVersion) -> pb::SecretVersion {
         deleted: false,
         audit: None,
         epoch: 0,
+        superseded: false,
     }
 }

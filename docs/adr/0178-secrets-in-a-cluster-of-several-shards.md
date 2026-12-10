@@ -125,3 +125,21 @@ newest active built-in version whose epoch is greater than 0 and not above
 the turn's. When none is in range, a pre-cluster version is the answer while
 no newer active row is visible at that epoch. An epoch-0 deletion is not "no
 secret" while an older epoch-qualified version is in range.
+
+## Amendment (2026-12-10): a finish behind a newer version is marked
+
+The amendment above could not tell a version from before the cluster had
+several shards from a reserved version that a start finished behind a newer
+active one: both are `ACTIVE` with epoch 0. Once the newer version has an
+epoch above the asking turn's, the leader gave that turn the finish, which
+was never in force, or "no secret" for a finished deletion (#1468).
+
+`SecretVersion` gains `superseded` (field 15): a start sets it on the
+`ACTIVE` record of a reserved built-in version that it finishes behind a
+newer active version, which has no epoch (point 1). It is false on every
+other record, and valid only on an active built-in version whose epoch is 0.
+When no version of an epoch in range is active, the leader answers with the
+newest active built-in version whose epoch is 0 and that is not superseded.
+The log format stays v1: the field is additive, with a fixture. A finish
+recorded before this field is not marked and is still taken for a version
+from before the shards.
