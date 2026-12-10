@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An erasure deletes a child of the same subject whose `ON DELETE SET
+  NULL` would fail, whatever the tables are called (#1451).** The erasure
+  deleted the subject's rows table by table in name order. When a parent
+  table sorted before its child, and the child's `ON DELETE SET NULL` or
+  `SET DEFAULT` would put NULL into a NOT NULL column, deleting the parent
+  failed, though the child was the subject's too and about to be deleted.
+  The check let the erasure through, so the keys were destroyed and the
+  record appended, and its apply, live and on every start, stopped with
+  `STORAGE_CORRUPT`. A table's delete that fails a constraint now runs again
+  after the other tables' deletes, so both rows go and the record applies,
+  also from a log that already holds it. A failure that no table order
+  avoids, such as a cycle of such actions, is a constraint, not
+  `STORAGE_CORRUPT`. Another subject's reference is refused as before.
+
 - **A seen secret in a text or blob primary key is scrubbed from the whole
   row (#1450).** Once a secret had been scanned for, a later turn replaced it
   only in the rows it wrote, one column at a time, finding the row by the key

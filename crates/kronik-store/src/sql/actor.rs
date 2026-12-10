@@ -1746,7 +1746,8 @@ impl SqlActor {
     /// is open. A row of another subject that references a row this would
     /// delete is refused before any delete: `ON DELETE CASCADE` or
     /// `SET NULL` would change that row, and turning foreign keys off would
-    /// leave it dangling.
+    /// leave it dangling. An action that fails on a child row of this subject
+    /// runs again once that child is deleted ([`delete_subject_rows`]).
     pub(crate) fn erase_subject_at(
         &mut self,
         subject: &str,
@@ -1772,13 +1773,7 @@ impl SqlActor {
                     .map_err(|e| e.to_string())?;
                 // Nested RELEASE does not check; a violation already present is not this erasure's.
                 let before = foreign_key_violations(&self.conn)?;
-                let mut n = 0u64;
-                for t in &tables {
-                    n += self
-                        .conn
-                        .execute(&subject_delete_sql(t), [subject])
-                        .map_err(|e| e.to_string())? as u64;
-                }
+                let mut n = delete_subject_rows(&self.conn, &tables, subject)?;
                 n += rows_without_subject_column(&self.conn, subject)?;
                 self.conn
                     .execute(
@@ -2458,6 +2453,44 @@ pub fn canonical_hash_raw(conn: &Connection) -> rusqlite::Result<String> {
 /// The statement [`SqlActor::erase_subject_at`] runs. Tests explain it.
 pub(crate) fn subject_delete_sql(table: &str) -> String {
     format!("DELETE FROM {} WHERE _subject = ?1", quote_ident(table))
+}
+
+/// Deletes `subject`'s rows from every table in `tables`. A delete that fails
+/// a constraint runs again after the others: an `ON DELETE SET NULL` or
+/// `SET DEFAULT` that reaches a child row of the same subject fails only
+/// while that row is still there, and table names are not a
+/// foreign-key order (#1451). Such a failure is not a corrupt database:
+/// one that no order avoids is returned as a constraint.
+///
+/// ponytail: tables are reordered, rows are not. A cycle of such actions,
+/// or one between rows of one table, still fails; delete row by row if a
+/// real schema needs it.
+fn delete_subject_rows(conn: &Connection, tables: &[String], subject: &str) -> Result<u64, String> {
+    let mut n = 0u64;
+    let mut pending: Vec<&String> = tables.iter().collect();
+    loop {
+        let mut failed = Vec::new();
+        let mut why = None;
+        for &t in &pending {
+            match conn.execute(&subject_delete_sql(t), [subject]) {
+                Ok(k) => n += k as u64,
+                // `ON CONFLICT ROLLBACK` ends the transaction: nothing left to retry in.
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                        && !conn.is_autocommit() =>
+                {
+                    why.get_or_insert_with(|| e.to_string());
+                    failed.push(t);
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        match why {
+            None => return Ok(n),
+            Some(why) if failed.len() == pending.len() => return Err(erasure_constraint(&why)),
+            Some(_) => pending = failed,
+        }
+    }
 }
 
 /// Index `_subject` so that delete is a search (#196). A guest index that
