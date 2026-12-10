@@ -209,7 +209,11 @@ placeholders in order.
   nothing.
 - **Schema.** DDL is allowed only in a `migrate` turn, before its first DML
   statement; elsewhere it is `denied`. Tables without a `PRIMARY KEY` are
-  allowed.
+  allowed, and so are indexes, views and triggers that are not TEMP. A
+  trigger runs on ordinary turns, and its effects are captured in the
+  turn's changeset with the statement's own. Secret scrubbing and erasure
+  run with guest triggers off, so a trigger cannot copy a secret or an
+  erased row.
 - **Subjects.** A row's subject is its `_subject` column, in any ASCII case
   of that name; rows of tables without one take the turn's default subject.
   The SQL function
@@ -219,8 +223,9 @@ placeholders in order.
   scrubbing does not rewrite `_subject`.
 - **Denied** with `denied(reason)`: `load_extension()`, `ATTACH` and
   `DETACH`, `VACUUM`, `ANALYZE`, a standalone `REINDEX`, transaction control
-  (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), TEMP tables,
-  views, triggers and indexes, virtual tables, `CREATE TABLE ... AS`,
+  (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), TEMP objects
+  (a TEMP table, view, trigger or index; see **Schema** for the others),
+  virtual tables, `CREATE TABLE ... AS`,
   `changes()` and `total_changes()`, the `dbstat` table, tables whose names
   start with `_kronik` in any ASCII case, and every pragma except a read-only allowlist (`table_info`,
   `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`,
