@@ -10,6 +10,7 @@ use crate::secrets::certification_tests::{begin, config, env, install_file, plai
 use crate::test_support::COUNTER;
 use kronik_core::env::{BoxFuture, HttpRequest, HttpResponse, Net, NetError, Spawner};
 use kronik_privacy::{SecretMeta, secret_backend::config::Definition};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -2060,12 +2061,58 @@ fn an_open_turn_is_closed_after_three_starts_whose_rerun_is_unavailable() {
 fn an_open_turn_left_unavailable_blocks_later_inputs() {
     let data = tempfile::tempdir().unwrap();
     let execution_id = "abababababababababababababababab";
+    open_turn_with_a_message_behind(data.path(), execution_id);
+    rerun_starts(
+        data.path(),
+        execution_id,
+        1..=super::RERUN_UNAVAILABLE_STARTS,
+    );
+}
+
+/// #1430: a re-run that stops because its recorded effects cannot be read
+/// is still the actor's next input. The message behind it does not run,
+/// the start does not count toward the close, and the later starts run the
+/// open turn first.
+#[test]
+fn a_rerun_whose_effects_cannot_be_read_blocks_later_inputs() {
+    let _serial = TESTS.blocking_lock();
+    let data = tempfile::tempdir().unwrap();
+    let execution_id = "acacacacacacacacacacacacacacacac";
+    open_turn_with_a_message_behind(data.path(), execution_id);
+    // One in-start retry: it reads the recorded effects again.
+    assert_eq!(start_failing_reads(data.path(), execution_id, 1, 0), 0);
+    rerun_starts(
+        data.path(),
+        execution_id,
+        1..=super::RERUN_UNAVAILABLE_STARTS,
+    );
+}
+
+/// #1430: the close of an open turn whose starts are spent fails when its
+/// recorded effects cannot be read. The turn stays open and stays the
+/// actor's next input; the next start closes it before the message behind
+/// it runs.
+#[test]
+fn a_failed_close_of_an_open_turn_blocks_later_inputs() {
+    let data = tempfile::tempdir().unwrap();
+    let execution_id = "adadadadadadadadadadadadadadadad";
+    let last = super::RERUN_UNAVAILABLE_STARTS;
+    open_turn_with_a_message_behind(data.path(), execution_id);
+    rerun_starts(data.path(), execution_id, 1..=last - 1);
+    assert_eq!(
+        start_failing_reads(data.path(), execution_id, 0, last),
+        last
+    );
+    rerun_starts(data.path(), execution_id, last + 1..=last + 1);
+}
+
+/// An open turn of `counter/a` whose re-run is `UNAVAILABLE`, and a mailbox
+/// message for that actor behind it.
+fn open_turn_with_a_message_behind(data: &std::path::Path, execution_id: &str) {
     {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let node = crate::start_local(env(), data.path(), config())
-                .await
-                .unwrap();
+            let node = crate::start_local(env(), data, config()).await.unwrap();
             counter_with_grants(&node).await;
             let begin = unavailable_rerun_begin(&node, execution_id);
             let effect = unprojectable_call(&begin, 0);
@@ -2087,7 +2134,7 @@ fn an_open_turn_left_unavailable_blocks_later_inputs() {
         &ActorRef::parse("counter/sender").unwrap(),
         0,
     );
-    let state = data.path().join("branches/main/state.db");
+    let state = data.join("branches/main/state.db");
     rusqlite::Connection::open(&state)
         .unwrap()
         .execute(
@@ -2097,13 +2144,19 @@ fn an_open_turn_left_unavailable_blocks_later_inputs() {
             rusqlite::params![input.encode_to_vec(), causal.encode_to_vec()],
         )
         .unwrap();
+}
 
+/// Starts the node over `data` once for each of `starts`, without in-start
+/// retries. A start before the third counts one and leaves the turn open,
+/// with the message behind it; the third, or a later one, closes the turn,
+/// and the message runs after it.
+fn rerun_starts(data: &std::path::Path, execution_id: &str, starts: RangeInclusive<u32>) {
     let mut config = config();
     config.test_rerun_unavailable_attempts = Some(0);
-    for start in 1..=super::RERUN_UNAVAILABLE_STARTS {
+    for start in starts {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let node = crate::start_local(env(), data.path(), config.clone())
+            let node = crate::start_local(env(), data, config.clone())
                 .await
                 .unwrap();
             let open = || node.store().db().open_turns().unwrap();
@@ -2123,18 +2176,7 @@ fn an_open_turn_left_unavailable_blocks_later_inputs() {
                     })
                     .await
                     .unwrap_or_else(|_| panic!("start {start}: the failed re-run was not counted"));
-                // Long enough for the message to commit if the worker moved on.
-                node.env.clock.sleep(Duration::from_secs(1)).await;
-                assert_eq!(open().len(), 1, "start {start}: the open turn was closed");
-                assert_eq!(
-                    mailbox().len(),
-                    1,
-                    "start {start}: the later message was consumed"
-                );
-                assert!(
-                    node.store().db().actor("counter", "a").unwrap().is_none(),
-                    "start {start}: a later input committed"
-                );
+                assert_held(&node, start).await;
             } else {
                 node.env
                     .timeout(Duration::from_secs(30), async {
@@ -2188,6 +2230,59 @@ fn an_open_turn_left_unavailable_blocks_later_inputs() {
             }
         });
     }
+}
+
+/// A start whose reads of the open turn's recorded effects fail, with
+/// `attempts` in-start retries of its `UNAVAILABLE` re-run. The turn and the
+/// message behind it stay; the result is the start count of the turn.
+fn start_failing_reads(
+    data: &std::path::Path,
+    execution_id: &str,
+    attempts: u32,
+    start: u32,
+) -> u32 {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut config = config();
+    config.test_rerun_unavailable_attempts = Some(attempts);
+    config.test_fail_recorded_effects = Some(reads.clone());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let node = crate::start_local(env(), data, config).await.unwrap();
+        node.env
+            .timeout(Duration::from_secs(30), async {
+                while reads.load(Ordering::SeqCst) == 0 {
+                    node.env.clock.sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("start {start}: no read of the recorded effects failed"));
+        assert_held(&node, start).await;
+        node.store()
+            .db()
+            .rerun_unavailable_starts("main", execution_id)
+            .unwrap()
+    })
+}
+
+/// The actor has not run the message behind its open turn: both are still
+/// there, and the actor has no state.
+async fn assert_held(node: &Node, start: u32) {
+    // Long enough for the message to commit if the worker moved on.
+    node.env.clock.sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        node.store().db().open_turns().unwrap().len(),
+        1,
+        "start {start}: the open turn was closed"
+    );
+    assert_eq!(
+        node.store().db().mailbox().unwrap().len(),
+        1,
+        "start {start}: the later message was consumed"
+    );
+    assert!(
+        node.store().db().actor("counter", "a").unwrap().is_none(),
+        "start {start}: a later input committed"
+    );
 }
 
 /// A recorded successful call a re-run cannot hand to the guest: the reply's

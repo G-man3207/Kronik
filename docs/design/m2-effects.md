@@ -252,6 +252,14 @@ recorded value itself is what is missing (design m23 §5.3), and a start
 whose node failed does not count either: the next start has to run the
 turn.
 
+Until its turn record is applied, an open turn is its actor's next input
+(ADR 0148). A start that leaves the re-run open, or whose re-run or close
+stops on another error (its recorded effects cannot be read, its input or
+causal key is missing, the closing record is not written), runs none of
+that actor's later inputs until the process stops, and the next start
+runs the open turn first (#1235, #1430). Such an error does not count as a
+start.
+
 ## 5. `call`, compensations and orphans
 
 - **Message id** `= message_id(caller causal key, ordinal)`; the callee's

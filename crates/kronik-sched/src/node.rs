@@ -1757,8 +1757,9 @@ impl Node {
             // A mailbox or timer row is deleted only when a turn record is
             // applied (#1429). An open turn is the job's re-run, or a
             // `TurnBegin` this attempt wrote (`blob_waits` after the blob
-            // retry). Each is still the actor's next input at the next
-            // start, so later inputs wait.
+            // retry); whatever error ends its attempt, it has no record. Each
+            // is still the actor's next input at the next start, so later
+            // inputs wait (#1430).
             let queued_message = matches!(
                 &job.input.kind,
                 Some(pb::input::Kind::Message(m))
@@ -1768,7 +1769,6 @@ impl Node {
                     )
             );
             let was_rerun = job.rerun.is_some();
-            let mut left_open = false;
             // What an unchanged run needs, should the turn meet a full blob
             // store (ADR 0117 §9).
             let blob_retry = self.blobs.as_ref().map(|_| BlobRetry {
@@ -1835,10 +1835,10 @@ impl Node {
                         result = Err(error);
                         break;
                     }
-                    let recorded = match self.store.db().open_effects(&begin.execution_id) {
+                    let recorded = match self.recorded_effects(&begin.execution_id) {
                         Ok(recorded) => recorded,
                         Err(error) => {
-                            result = Err(store_err(error));
+                            result = Err(error);
                             break;
                         }
                     };
@@ -1881,7 +1881,7 @@ impl Node {
                     match Box::pin(self.close_exhausted_unavailable_rerun(begin, last, born)).await
                     {
                         Ok(Some(closed)) => result = Ok(closed),
-                        Ok(None) => left_open = true,
+                        Ok(None) => {}
                         Err(error) => result = Err(error),
                     }
                 } else if result.is_ok()
@@ -1907,9 +1907,9 @@ impl Node {
             // The give-up leaves a `TurnBegin` here so this, not a second
             // read of `open_turns`, says the turn is open (#1235).
             let began = lock(&self.blob_waits).remove(&actor).is_some();
-            let hold = left_open
+            let hold = (result.is_err() && (was_rerun || began))
                 || (matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull)
-                    && (queued_message || timer.is_some() || was_rerun || began));
+                    && (queued_message || timer.is_some()));
             if let Some(lsn) = resend {
                 lock(&self.resending).remove(&lsn);
             }
@@ -1977,7 +1977,9 @@ impl Node {
             self.env.clock.sleep(delay).await;
             delay = delay.saturating_mul(2).min(MAX);
             let room = self.blobs_below_reserve().is_none();
-            let begun = lock(&self.blob_waits).remove(actor);
+            // Left in `blob_waits` until the worker is done: an attempt
+            // that stops before its re-run still holds the actor (#1430).
+            let begun = lock(&self.blob_waits).get(actor).cloned();
             result = match begun {
                 Some((begin, last_result_lsn)) => {
                     tokio::select! {
@@ -1987,10 +1989,7 @@ impl Node {
                             return Err(ApiError::new(ErrorCode::Unavailable, message));
                         }
                     }
-                    let recorded = match self.store.db().open_effects(&begin.execution_id) {
-                        Ok(recorded) => recorded,
-                        Err(error) => return Err(store_err(error)),
-                    };
+                    let recorded = self.recorded_effects(&begin.execution_id)?;
                     let (Some(input), Some(key)) = (begin.input.clone(), begin.causal_key.clone())
                     else {
                         return Err(ApiError::new(
@@ -2046,6 +2045,26 @@ impl Node {
             }
         }
         result
+    }
+
+    /// The recorded effects of an open turn, read again for its re-run or
+    /// its close.
+    pub(crate) fn recorded_effects(
+        &self,
+        execution_id: &str,
+    ) -> Result<Vec<pb::EffectRecord>, ApiError> {
+        #[cfg(test)]
+        if let Some(reads) = &self.cfg.test_fail_recorded_effects {
+            reads.fetch_add(1, Ordering::SeqCst);
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "injected failure of a recorded effects read",
+            ));
+        }
+        self.store
+            .db()
+            .open_effects(execution_id)
+            .map_err(store_err)
     }
 
     /// Remembers the `TurnBegin` of a turn that met a full blob store after

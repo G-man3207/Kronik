@@ -3529,7 +3529,11 @@ what holds the log:
   list`: fix what the turn needs and resend it. An HTTP input keeps its
   `Idempotency-Key`; use a new key for a new attempt. A `SECRET_UNAVAILABLE`
   wait is not counted and not closed this way; it lasts as long as its
-  backend does. A turn that does not end and does not wait is a defect: keep
+  backend does. A re-run or close that stops on another error (its
+  recorded effects cannot be read from `state.db`, or its closing record
+  cannot be written) is not counted either: the log has `input not
+  processed` with that error, the turn stays open, and that actor's later
+  inputs wait until a later start runs it. A turn that does not end and does not wait is a defect: keep
   a copy of the data directory and report it with the execution id and the
   log around it.
 - `snapshot`: a kept snapshot was taken while a turn was open, and a start

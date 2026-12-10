@@ -334,11 +334,7 @@ impl Node {
         // open_effects misses a result the last attempt fsynced until it is
         // applied, and the close would leave that effect out (#1426).
         self.wait_applied_or_fatal(last_result_lsn).await?;
-        let recorded = self
-            .store()
-            .db()
-            .open_effects(&execution_id)
-            .map_err(crate::node::store_err)?;
+        let recorded = self.recorded_effects(&execution_id)?;
         let result = self
             .close_open_turn(
                 begin,
