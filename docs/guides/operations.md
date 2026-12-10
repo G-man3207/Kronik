@@ -2331,7 +2331,10 @@ position: `state.db`, every actor's SQL database, and the secret store
 copies of the external secret versions the node recorded, [ADR
 0142](../adr/0142-scrub-only-copies-of-external-secret-versions.md)). It is
 not taken while an erasure is waiting for an open SQL turn: the actor file
-would still hold the rows the erasure deletes. It lives in
+would still hold the rows the erasure deletes. `kronik snapshot create` and
+`kronik integrity` then answer `UNAVAILABLE`, saying that an open SQL turn
+holds the erasure's deletes: run them again once that turn has ended. It
+lives in
 `<data_dir>/snapshots/main/<lsn>/`, with a `manifest.json` listing every
 file's size and BLAKE3 hash. The daemon takes one:
 

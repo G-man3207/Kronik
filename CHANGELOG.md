@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An erasure waiting for an open SQL turn is no longer reported as
+  corrupt storage (#1459).** While an erasure's SQL deletes waited for an
+  open turn, `kronik snapshot create` and `kronik integrity` failed with
+  `INTERNAL` and a `STORAGE_CORRUPT` message, which say to report a bug or
+  restore. They now answer `UNAVAILABLE`, saying that an open SQL turn holds
+  the erasure's deletes and to retry once that turn has ended. A state hash
+  that failed only because applies kept moving said an erasure was waiting;
+  it now says the applied state kept moving.
+
 - **A head snapshot that still holds erased SQL is replaced (#1457).** A
   snapshot taken while an erasure's SQL deletes waited for an open turn, as
   v0.6.1 and v0.6.5 took one, still holds the subject's rows. When it was the

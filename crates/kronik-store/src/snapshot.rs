@@ -467,11 +467,18 @@ fn hash_cut_stable(store: &Store, epoch: u64, cut: u64) -> bool {
 }
 
 fn hash_moved(waiting: bool) -> StoreError {
-    StoreError::Corrupt(if waiting {
-        "state hash: an erasure is waiting for an open SQL turn".into()
+    if waiting {
+        erasure_waits("state hash")
     } else {
-        "state hash: the applied state kept moving".into()
-    })
+        StoreError::Corrupt("state hash: the applied state kept moving".into())
+    }
+}
+
+/// The cut a snapshot or a state hash needs comes once the turn ends.
+fn erasure_waits(what: &str) -> StoreError {
+    StoreError::Busy(format!(
+        "{what}: an open SQL turn holds an erasure's deletes; retry once that turn has ended"
+    ))
 }
 
 /// A staging directory under `sql/` so [`sweep_hash_copies`] removes one a crash left.
@@ -636,11 +643,11 @@ impl Store {
                 files,
             });
         }
-        Err(StoreError::Corrupt(if waiting {
-            "snapshot: an erasure is waiting for an open SQL turn".into()
+        Err(if waiting {
+            erasure_waits("snapshot")
         } else {
-            "snapshot: the applied LSN kept moving during copy".into()
-        }))
+            StoreError::Corrupt("snapshot: the applied LSN kept moving during copy".into())
+        })
     }
 
     /// The state hash (m6-storage §8) at the applied LSN.
@@ -672,7 +679,9 @@ impl Store {
             #[cfg(test)]
             fire_state_hash_hook();
             let Some((epoch, cut)) = hash_cut(self) else {
-                waiting = true;
+                // `None` is also an apply or a delete in flight: only a
+                // queued erasure is one waiting for a turn (#1459).
+                waiting |= self.sql.erasure_deferred();
                 std::thread::yield_now();
                 continue;
             };
@@ -732,7 +741,9 @@ impl Store {
             #[cfg(test)]
             fire_state_hash_hook();
             let Some((epoch, cut)) = hash_cut(self) else {
-                waiting = true;
+                // `None` is also an apply or a delete in flight: only a
+                // queued erasure is one waiting for a turn (#1459).
+                waiting |= self.sql.erasure_deferred();
                 std::thread::yield_now();
                 continue;
             };
@@ -2447,8 +2458,7 @@ mod tests {
             .unwrap();
         store.apply(&[erasure_of(3)]).unwrap();
         let snap = dir.path().join("snap");
-        let err = store.snapshot_to(&snap).unwrap_err().to_string();
-        assert!(err.contains("erasure is waiting"), "{err}");
+        assert_waits_for_the_turn(&store.snapshot_to(&snap).unwrap_err());
         assert!(!snap.join("state.db").exists());
         store
             .sql
@@ -2498,6 +2508,41 @@ mod tests {
             note_rows(&actor_file(&crash.path().join("sql"), "notes/n")),
             0
         );
+    }
+
+    /// Issue #1459: retry once the turn has ended. Not a corrupt store.
+    fn assert_waits_for_the_turn(err: &StoreError) {
+        let text = err.to_string();
+        assert!(matches!(err, StoreError::Busy(_)), "{text}");
+        assert!(
+            text.contains("open SQL turn") && text.contains("retry"),
+            "{text}"
+        );
+        assert!(!text.contains("STORAGE_CORRUPT"), "{text}");
+    }
+
+    /// Issue #1459, both hash loops: a queued erasure says to retry after
+    /// the turn; a cut that never settles with none queued says the state
+    /// moved and does not name an erasure.
+    #[test]
+    fn a_state_hash_names_an_erasure_only_when_one_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        for store in [crate::file_store(dir.path(), 4), Store::memory().unwrap()] {
+            notes(&store);
+            {
+                let _committing = store.sql_cut.begin();
+                let err = store.state_hash().unwrap_err().to_string();
+                assert!(err.contains("kept moving"), "{err}");
+                assert!(!err.contains("erasure"), "{err}");
+            }
+            commit_row(&store, 2, "secret");
+            let db = store.sql.get("notes/n").unwrap();
+            db.lock().unwrap().begin_turn(&erasure_opts(3)).unwrap();
+            store.apply(&[erasure_of(3)]).unwrap();
+            assert_waits_for_the_turn(&store.state_hash().unwrap_err());
+            db.lock().unwrap().end_turn(false).unwrap();
+            store.state_hash().unwrap();
+        }
     }
 
     std::thread_local! {
