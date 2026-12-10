@@ -514,28 +514,22 @@ impl TurnHost {
         }
     }
 
-    /// Appends `chunk` to a request body's blob. Bytes the store accepts
-    /// count against the turn's create quota and blob budget, as a guest's
-    /// `write`; a refusal leaves both as they were.
+    /// Appends `chunk` to a request body's blob. Bytes the store keeps,
+    /// once scrubbed, count against the turn's create quota and blob budget,
+    /// as a guest's `write`; a refusal leaves both as they were.
     async fn spool(&mut self, writer: u64, chunk: Bytes) -> wasmtime::Result<Option<Refused>> {
         let host = self.blob_reader()?;
         for piece in chunk.chunks(MAX_BLOB_CALL_BYTES) {
-            let quota = self.limits.blob_bytes;
             let created = self.blob_state.created.saturating_add(piece.len() as u64);
-            if created > quota {
-                return Ok(Some((
-                    HttpErr::HttpRequestBodySize(Some(quota)),
-                    format!(
-                        "the request body passes the {quota} bytes a turn may write into blobs"
-                    ),
-                )));
+            if created > self.limits.blob_bytes {
+                return Ok(Some(self.over_quota()));
             }
-            let moved = piece.len() as u64;
-            self.ensure_blob_io(moved)?;
-            match host.write(writer, piece.to_vec()).await {
-                Ok(()) => {
-                    self.blob_state.created = created;
-                    self.charge_blob_bytes(moved)?;
+            self.ensure_blob_io(piece.len() as u64)?;
+            match host.write(writer, piece.to_vec(), self.blob_room()).await {
+                Ok(stored) => self.charge_stored(stored)?,
+                Err(BlobHostError::Over(needed)) => {
+                    self.over(needed)?;
+                    return Ok(Some(self.over_quota()));
                 }
                 Err(BlobHostError::Erased) => return Ok(Some(erased())),
                 Err(BlobHostError::TooLarge) => return Ok(Some(too_large_for_a_blob())),
@@ -543,6 +537,16 @@ impl TurnHost {
             }
         }
         Ok(None)
+    }
+
+    /// The refusal of a request body that passes the bytes a turn may
+    /// write into blobs.
+    fn over_quota(&self) -> Refused {
+        let quota = self.limits.blob_bytes;
+        (
+            HttpErr::HttpRequestBodySize(Some(quota)),
+            format!("the request body passes the {quota} bytes a turn may write into blobs"),
+        )
     }
 
     /// Drops a request body's blob writer.
@@ -575,8 +579,9 @@ impl TurnHost {
             Some(writer) => {
                 let host = self.blob_reader()?;
                 self.blob_state.open.retain(|open| *open != writer);
-                match host.finish(writer).await {
-                    Ok(blob) => {
+                match host.finish(writer, self.blob_room()).await {
+                    Ok((blob, tail)) => {
+                        self.charge_stored(tail)?;
                         let replaced = host.replaced(writer);
                         if replaced > 0 {
                             self.warn(format!(
@@ -587,6 +592,10 @@ impl TurnHost {
                             ));
                         }
                         (FetchBody::Blob(blob), p.subject)
+                    }
+                    Err(BlobHostError::Over(needed)) => {
+                        self.over(needed)?;
+                        return Ok(Err(self.over_quota()));
                     }
                     Err(BlobHostError::Erased) => return Ok(Err(erased())),
                     Err(BlobHostError::TooLarge) => return Ok(Err(too_large_for_a_blob())),
@@ -1058,19 +1067,28 @@ mod tests {
                 let id = self.next.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async move { Ok(id) })
             }
-            fn write(&self, _: u64, _: Vec<u8>) -> BoxFuture<'static, Result<(), BlobHostError>> {
+            fn write(
+                &self,
+                _: u64,
+                chunk: Vec<u8>,
+                _: u64,
+            ) -> BoxFuture<'static, Result<u64, BlobHostError>> {
                 self.write_calls.fetch_add(1, Ordering::Relaxed);
                 let answer = {
                     let mut queued = self.writes.lock().unwrap();
                     if queued.is_empty() {
-                        Ok(())
+                        Ok(chunk.len() as u64)
                     } else {
-                        queued.remove(0)
+                        queued.remove(0).map(|()| chunk.len() as u64)
                     }
                 };
                 Box::pin(async move { answer })
             }
-            fn finish(&self, _: u64) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+            fn finish(
+                &self,
+                _: u64,
+                _: u64,
+            ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
                 Box::pin(async { Err(BlobHostError::Host("unfinished".into())) })
             }
             fn discard(&self, _: u64) {}
@@ -1149,6 +1167,27 @@ mod tests {
         assert_eq!(blobs.write_calls.load(Ordering::Relaxed), 0);
         assert_eq!(host.blob_state.created, 0);
 
+        // Issue #1479: what the store would keep once scrubbed decides. Over
+        // the create quota the body is refused; over the I/O budget (fuel 1:
+        // 64 bytes) the turn runs out of fuel. Neither counts.
+        let blobs = answers(Some(BlobHostError::Over(65)));
+        let mut host = turn(64, 10, blobs.clone());
+        let refused = host
+            .spool(1, Bytes::from(vec![1; 8]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(refused.0, HttpErr::HttpRequestBodySize(Some(64))));
+        assert_eq!(host.blob_state.created, 0);
+        let blobs = answers(Some(BlobHostError::Over(65)));
+        let mut host = turn(1 << 20, 1, blobs.clone());
+        let over = host.spool(1, Bytes::from(vec![1; 8])).await.unwrap_err();
+        assert_eq!(
+            over.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::OutOfFuel)
+        );
+        assert_eq!(host.blob_state.created, 0);
+
         // A refused response frame is a read. One frame is the whole budget.
         let blobs = Arc::new(Answers {
             writes: Mutex::new(Vec::new()),
@@ -1218,21 +1257,31 @@ mod tests {
                 let id = created.len() as u64;
                 Box::pin(async move { Ok(id) })
             }
-            fn write(&self, _: u64, _: Vec<u8>) -> BoxFuture<'static, Result<(), BlobHostError>> {
-                Box::pin(async { Ok(()) })
+            fn write(
+                &self,
+                _: u64,
+                chunk: Vec<u8>,
+                _: u64,
+            ) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+                let stored = chunk.len() as u64;
+                Box::pin(async move { Ok(stored) })
             }
             fn finish(
                 &self,
                 writer: u64,
-            ) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+                _: u64,
+            ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
                 let subject = self.0.lock().unwrap()[writer as usize - 1].clone();
                 Box::pin(async move {
-                    Ok(pb::BlobRef {
-                        hash: format!("b3s:{}", "ab".repeat(32)),
-                        size: 16,
-                        subject,
-                        key_version: 1,
-                    })
+                    Ok((
+                        pb::BlobRef {
+                            hash: format!("b3s:{}", "ab".repeat(32)),
+                            size: 16,
+                            subject,
+                            key_version: 1,
+                        },
+                        0,
+                    ))
                 })
             }
             fn discard(&self, _: u64) {}

@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A turn's blob quota counts the bytes stored after scrubbing (#1479).**
+  Once a turn has used a secret, the blobs it writes are scrubbed: each
+  value becomes its `[secret:<name>]` placeholder, which can be much longer.
+  `put`, writer `write` and a spooled `wasi:http` request body counted the
+  bytes the guest passed against `blob_bytes_per_actor` and the turn's I/O
+  budget (fuel × 64), while the store kept the longer scrubbed bytes. One
+  turn writing a one-byte secret over and over could store about 73 times
+  its quota. Both meters now count what the store keeps, including what a
+  writer's `finish` stores, and a call whose scrubbed bytes do not fit is
+  `quota-exceeded` (or `FUEL_EXHAUSTED` for the I/O budget) and stores
+  nothing. A writer whose scrubber has taken in a refused chunk stores
+  nothing more. Turns that used no secret are unchanged.
+
 - **A scrubbed `wasi:http` request body is sent with its own length
   (#1478).** A request body above the blob threshold is stored as a blob,
   and a secret the turn used is replaced in it by its placeholder, which has

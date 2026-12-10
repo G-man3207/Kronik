@@ -28,7 +28,9 @@ const MEDIA: &[u8] = include_bytes!("../../../tests/guests/media.wasm");
 const COUNTER: &[u8] = include_bytes!("../../../tests/guests/counter.wasm");
 
 /// Blobs in memory: complete `b3:` references, writers and what was
-/// discarded.
+/// discarded. With `grow` above 0, a write stores that many bytes for each
+/// byte, as a scrubber does when a one-byte secret becomes its placeholder,
+/// within the room the turn gives it.
 #[derive(Default)]
 struct MemBlobs {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
@@ -36,6 +38,7 @@ struct MemBlobs {
     next: AtomicU64,
     discarded: Mutex<Vec<u64>>,
     reads: AtomicU64,
+    grow: AtomicU64,
 }
 
 impl MemBlobs {
@@ -78,20 +81,38 @@ impl BlobHost for MemBlobs {
         Box::pin(async move { Ok(id) })
     }
 
-    fn write(&self, writer: u64, chunk: Vec<u8>) -> BoxFuture<'static, Result<(), BlobHostError>> {
+    fn write(
+        &self,
+        writer: u64,
+        chunk: Vec<u8>,
+        room: u64,
+    ) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+        let grow = self.grow.load(Ordering::Relaxed).max(1) as usize;
+        let stored: Vec<u8> = chunk
+            .iter()
+            .flat_map(|b| std::iter::repeat_n(*b, grow))
+            .collect();
+        let n = stored.len() as u64;
+        if n > room {
+            return Box::pin(async move { Err(BlobHostError::Over(n)) });
+        }
         self.writers
             .lock()
             .unwrap()
             .get_mut(&writer)
             .unwrap()
-            .extend_from_slice(&chunk);
-        Box::pin(async { Ok(()) })
+            .extend_from_slice(&stored);
+        Box::pin(async move { Ok(n) })
     }
 
-    fn finish(&self, writer: u64) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+    fn finish(
+        &self,
+        writer: u64,
+        _room: u64,
+    ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
         let bytes = self.writers.lock().unwrap().remove(&writer).unwrap();
         let blob = self.store(bytes);
-        Box::pin(async move { Ok(blob) })
+        Box::pin(async move { Ok((blob, 0)) })
     }
 
     fn discard(&self, writer: u64) {
@@ -550,6 +571,35 @@ async fn the_limits_of_a_call_a_turns_writes_and_its_reads_hold() {
         .await;
     assert_eq!(over.outcome.error_code, "FUEL_EXHAUSTED");
     assert_eq!(over.outcome.kind, pb::OutcomeKind::FuelExhausted as i32);
+}
+
+/// Issue #1479: a turn that revealed a one-byte secret whose placeholder is
+/// 73 bytes stores 73 bytes for each byte it writes. The bytes a turn may
+/// create count what the store kept, so the guest's writes stop at the
+/// quota of stored bytes, not after a quota of its own bytes, and `put` is
+/// refused the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bytes_a_turn_creates_are_the_bytes_the_store_kept() {
+    let w = world();
+    w.blobs.grow.store(73, Ordering::Relaxed);
+    let small = TurnLimits {
+        blob_bytes: 1000,
+        ..TurnLimits::default()
+    };
+    // 13 one-byte writes keep 949 bytes; a 14th would pass 1000.
+    let quota = w
+        .run_limited(http("quota", "size=1", inline(b"")), small, true)
+        .await;
+    assert_eq!(answer(&quota), "13 quota-exceeded");
+    assert!(w.blobs.writers.lock().unwrap().is_empty());
+    let put = w
+        .run_limited(http("put", "size=14", inline(b"")), small, true)
+        .await;
+    assert_eq!(answer(&put), "quota-exceeded");
+    let put = w
+        .run_limited(http("put", "size=13", inline(b"")), small, true)
+        .await;
+    assert!(answer(&put).ends_with(" 949"), "{}", answer(&put));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

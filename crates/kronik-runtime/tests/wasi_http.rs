@@ -528,8 +528,14 @@ impl BlobHost for MemBlobs {
         })
     }
 
-    fn write(&self, writer: u64, chunk: Vec<u8>) -> BoxFuture<'static, Result<(), BlobHostError>> {
+    fn write(
+        &self,
+        writer: u64,
+        chunk: Vec<u8>,
+        _room: u64,
+    ) -> BoxFuture<'static, Result<u64, BlobHostError>> {
         self.note(format!("write {writer} {}", chunk.len()));
+        let stored = chunk.len() as u64;
         self.writers
             .lock()
             .unwrap()
@@ -539,15 +545,19 @@ impl BlobHost for MemBlobs {
         let delay = jitter(&self.jitter, 1000);
         Box::pin(async move {
             tokio::time::sleep(delay).await;
-            Ok(())
+            Ok(stored)
         })
     }
 
-    fn finish(&self, writer: u64) -> BoxFuture<'static, Result<pb::BlobRef, BlobHostError>> {
+    fn finish(
+        &self,
+        writer: u64,
+        _room: u64,
+    ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
         let bytes = self.writers.lock().unwrap().remove(&writer).unwrap();
         let blob = self.store(bytes);
         self.note(format!("finish {writer} {}", blob.size));
-        Box::pin(async move { Ok(blob) })
+        Box::pin(async move { Ok((blob, 0)) })
     }
 
     fn discard(&self, writer: u64) {
