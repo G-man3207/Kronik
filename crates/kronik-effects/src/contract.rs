@@ -330,8 +330,13 @@ impl Contract {
                 Value::String(s)
             }
             "integer" => {
-                let min = schema.get("minimum").and_then(Value::as_i64);
-                let max = schema.get("maximum").and_then(Value::as_i64);
+                let (Ok(min), Ok(max)) = (
+                    bound(schema, "minimum", Value::as_i64),
+                    bound(schema, "maximum", Value::as_i64),
+                ) else {
+                    draw.over = true;
+                    return Value::Null;
+                };
                 let (lo, hi) = match (min, max) {
                     (Some(lo), Some(hi)) => (lo, hi),
                     (Some(lo), None) => (lo, lo.saturating_add(1000)),
@@ -347,8 +352,13 @@ impl Contract {
                 Value::from(int_between(draw, lo, hi))
             }
             "number" => {
-                let min = schema.get("minimum").and_then(Value::as_f64);
-                let max = schema.get("maximum").and_then(Value::as_f64);
+                let (Ok(min), Ok(max)) = (
+                    bound(schema, "minimum", Value::as_f64),
+                    bound(schema, "maximum", Value::as_f64),
+                ) else {
+                    draw.over = true;
+                    return Value::Null;
+                };
                 let (lo, hi) = match (min, max) {
                     (Some(lo), Some(hi)) => (lo, hi),
                     (Some(lo), None) => (lo, lo + 1000.0),
@@ -362,13 +372,26 @@ impl Contract {
                 }
                 draw.charge(24);
                 let frac = draw.below(1_000_001) as f64 / 1_000_000.0;
-                serde_json::Number::from_f64(lo + (hi - lo) * frac)
-                    .map_or(Value::Null, Value::Number)
+                let x = lo + (hi - lo) * frac;
+                // A span past f64 (-1e308 to 1e308) has no answer, not null.
+                if !x.is_finite() {
+                    draw.over = true;
+                    return Value::Null;
+                }
+                // lo + (hi - lo) can round one step past hi.
+                Value::from(x.clamp(lo, hi))
             }
             "boolean" => Value::Bool(draw.below(2) == 1),
             _ => Value::Null,
         }
     }
+}
+
+/// `schema[key]` as `read` gives it: `Ok(None)` when absent, `Err` when
+/// present but not a bound the draw can honor (`1.5` or 2^63 for an
+/// integer), which gives no answer rather than an unbounded one (#1492).
+fn bound<T>(schema: &Value, key: &str, read: fn(&Value) -> Option<T>) -> Result<Option<T>, ()> {
+    schema.get(key).map(|b| read(b).ok_or(())).transpose()
 }
 
 /// The lowest 2xx response with a JSON schema, else `default` / `2XX`.
@@ -707,6 +730,10 @@ mod tests {
 
     /// The answer for `GET /x` whose schema is `components.schemas.N`.
     fn fake(n: Value) -> Option<Value> {
+        fake_seeded(n, b"seed")
+    }
+
+    fn fake_seeded(n: Value, seed: &[u8]) -> Option<Value> {
         let doc = serde_json::json!({
             "openapi": "3.0.3",
             "paths": {"/x": {"get": {"responses": {"200": {"content": {
@@ -714,8 +741,46 @@ mod tests {
             "components": {"schemas": {"N": n}},
         });
         let c = Contract::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
-        c.answer("GET", "https://h/x", b"seed")
+        c.answer("GET", "https://h/x", seed)
             .map(|a| serde_json::from_slice(&a.body).unwrap())
+    }
+
+    /// #1492: a `minimum` or `maximum` the generator cannot honor gives no
+    /// answer, never a value outside it or `null` for a number.
+    #[test]
+    fn bounds_the_generator_cannot_honor_give_no_answer() {
+        for n in [
+            // Integer bounds that are not an i64: 2^63, float tokens, a string.
+            serde_json::json!({"type": "integer", "minimum": 9_223_372_036_854_775_808u64}),
+            serde_json::json!({"type": "integer", "maximum": 9_223_372_036_854_775_808u64}),
+            serde_json::json!({"type": "integer", "minimum": 1.5}),
+            serde_json::json!({"type": "integer", "minimum": 1.0, "maximum": 5}),
+            serde_json::json!({"type": "integer", "maximum": "5"}),
+            // Number bounds that are not numbers.
+            serde_json::json!({"type": "number", "minimum": "5"}),
+            // Finite bounds whose span is not.
+            serde_json::json!({"type": "number", "minimum": -1e308, "maximum": 1e308}),
+        ] {
+            assert_eq!(fake(n.clone()), None, "{n}");
+        }
+        // Bounds the generator handles still bound the answer, with the same
+        // bytes as before.
+        let v =
+            fake(serde_json::json!({"type": "integer", "minimum": 1, "maximum": 100000})).unwrap();
+        assert!((1..=100_000).contains(&v.as_i64().unwrap()), "{v}");
+        let v = fake(serde_json::json!({"type": "number", "minimum": -1e307, "maximum": 1e307}))
+            .unwrap();
+        assert!(v.as_f64().unwrap().abs() <= 1e307, "{v}");
+    }
+
+    /// #1492: the top of a number's range is the maximum, even where
+    /// `minimum + (maximum - minimum)` rounds past it (2^53 + 4 here).
+    #[test]
+    fn a_number_answer_does_not_round_past_its_maximum() {
+        let n = serde_json::json!({"type": "number", "minimum": -1, "maximum": 9_007_199_254_740_994u64});
+        // This seed draws the top of the range (frac 1).
+        let v = fake_seeded(n, b"top1591445").unwrap();
+        assert_eq!(v.as_f64(), Some(9_007_199_254_740_994.0), "{v}");
     }
 
     /// M4: recursion and breadth are bounded; an unsatisfiable schema gets

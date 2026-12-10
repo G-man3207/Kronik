@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A contract fake no longer answers outside a `minimum` or `maximum`
+  (#1492).** An integer bound that is not an i64 (a float token such as
+  `1.5`, or 2^63 and above) was read as no bound, so the fake drew 0 to
+  1000, and a number range wider than f64 (`-1e308` to `1e308`) answered
+  `null`. Both now give no contract answer, as `minimum` above `maximum`
+  does, and the next simulator answers. A number drawn at the top of its
+  range is now held at `maximum` where the sum rounded one step past it.
+  Bounds the fake already honored give the same bytes as before.
+
 - **One address can no longer hold every gateway connection on a cluster
   (#1491).** With member forwarding on, a leader's gateway left the
   per-client share (a quarter of `max_connections`) until the first request
