@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A rebuild applies an erasure while another erased subject's child is
+  still there (#1453).** A rebuild cannot open an erased subject's SQL
+  changeset, so it omits that subject's rows and keeps a child that
+  references one until the child's delete. At each erasure of such a
+  subject it then required no foreign-key violation at all, so a child of
+  another erased subject, deleted later in the log, stopped the rebuild with
+  `STORAGE_CORRUPT` and the node did not start, though the live node had
+  committed the same history. An erasure is now applied while another
+  omitted subject's erasure is still later in the log. A violation still
+  there at the last of them stays `STORAGE_CORRUPT`, and that erasure is not
+  applied.
+
 - **A deferred erasure whose delete fails stays pending, and retention does
   not skip it (#1452).** An erasure applied while a turn of the actor had its
   savepoint open ran its deletes when the turn ended. When they failed, the

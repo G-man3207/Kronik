@@ -1811,13 +1811,19 @@ impl SqlActor {
                     return Err(erasure_constraint("FOREIGN KEY constraint failed"));
                 }
                 // A parent this rebuild never wrote, because its changeset
-                // was erased. The child has to be gone by now.
-                if self.omitted_has(subject)? && !foreign_key_violations(&self.conn)?.is_empty() {
+                // was erased. The child has to be gone once no other omitted
+                // subject is left: until that one's erasure, later in the
+                // log, the missing parent can be its row (#1453).
+                let omitted = self.omitted_has(subject)?;
+                self.forget_omitted(subject)?;
+                if omitted
+                    && !self.has_omitted()?
+                    && !foreign_key_violations(&self.conn)?.is_empty()
+                {
                     return Err(format!(
                         "foreign key still fails after omitting the erased changeset of {subject}"
                     ));
                 }
-                self.forget_omitted(subject)?;
                 Ok(n)
             })();
             let closed = self.finish_erasure_savepoint(deleted.is_ok());

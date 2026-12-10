@@ -1,7 +1,8 @@
 # 0160. Apply a turn's SQL changesets together
 
 - **Status:** Accepted
-- **Date:** 2026-11-19, amended 2026-12-08 (an omitted erased changeset)
+- **Date:** 2026-11-19, amended 2026-12-08 (an omitted erased changeset) and
+  2026-12-10 (several omitted subjects)
 
 ## Context
 
@@ -61,6 +62,8 @@ if every missing parent is a table with a `_subject` column. The omitted
 changeset is not applied. Any other conflict still aborts the savepoint.
 
 Those subjects are remembered in the actor database until their erasure is
-applied. If a foreign-key violation is still there then, the erasure is not
-applied and the apply is `STORAGE_CORRUPT`. A violation the later turns
-have already removed is not.
+applied. If a foreign-key violation is still there when the last of them is
+erased, that erasure is not applied and the apply is `STORAGE_CORRUPT`.
+Before then, the missing parent can be the row of a subject whose erasure
+is still later in the log, so an earlier erasure is applied (issue #1453).
+A violation the later turns have already removed is not.
