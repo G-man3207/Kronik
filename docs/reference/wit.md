@@ -645,7 +645,8 @@ normal turn. A turn with no blob host traps with `NOT_IMPLEMENTED`.
   dropped writers do not count).
 - **Quota.** The bytes one turn stores in blobs, with `put` or a writer, may
   not pass the kind's `blob_bytes_per_actor`; a call that would is
-  `quota-exceeded` and stores nothing. They count as stored: once the turn
+  `quota-exceeded` and stores nothing. A refused `finish` stores no blob,
+  and its writer's chunks stop counting. They count as stored: once the turn
   has used a secret, its value is stored, and counted, as its
   `[secret:<name>]` placeholder, and a writer refused then takes no more
   data.
