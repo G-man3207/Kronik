@@ -209,3 +209,80 @@ fn a_wasi_http_exchange_above_the_threshold_goes_through_the_blob_store() {
     assert!(effect.blobs.contains(&sent), "{:?}", effect.blobs);
     assert!(p.stored(dir.path(), &sent) == expected);
 }
+
+/// #1478: a spooled body is scrubbed after the guest counted it for its
+/// `content-length`. It goes out with the length of the scrubbed bytes,
+/// whether the placeholder is longer than the secret or shorter: the peer
+/// reads one request whose `content-length` is the body it got, nothing is
+/// left on the connection for it to read as another request, and it does
+/// not wait for bytes that are never sent.
+#[test]
+fn a_scrubbed_spooled_body_is_sent_with_its_own_length() {
+    const SIZE: u64 = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path());
+    let owner = p.node.local_operator_authority().unwrap();
+    let secrets = [
+        ("short", "q7!zx"),
+        ("long", "a secret value that is longer than its placeholder"),
+    ];
+    for (name, value) in secrets {
+        p.rt.block_on(async {
+            p.node
+                .secret_set(
+                    name,
+                    value.as_bytes().to_vec(),
+                    &audit(),
+                    false,
+                    owner.clone(),
+                )
+                .await
+                .unwrap();
+            p.node
+                .grant(
+                    "counter",
+                    &format!("secret-reveal:{name}"),
+                    None,
+                    None,
+                    kronik_effects::InForks::Recorded,
+                    audit(),
+                    false,
+                    owner.clone(),
+                )
+                .await
+                .unwrap();
+        });
+    }
+    // A keep-alive peer that keeps every request it reads.
+    let got: Got = Arc::new(Mutex::new(Vec::new()));
+    let seen = got.clone();
+    let addr = http::serve(move |req, stream| {
+        seen.lock().unwrap().push((req.head, req.body));
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    for (name, value) in secrets {
+        let r = p.send(
+            "wbig",
+            &format!("POST http://{addr}/sink\nsize={SIZE}\nlength=yes\nreveal={name}"),
+        );
+        let text = reply(&r);
+        assert!(text.starts_with("200 "), "{name}: {text}");
+        let mut expected = format!("[secret:{name}]").into_bytes();
+        expected.extend((value.len() as u64..SIZE).map(pattern));
+        let requests = std::mem::take(&mut *got.lock().unwrap());
+        assert_eq!(requests.len(), 1, "{name}: the peer read another request");
+        let (head, body) = &requests[0];
+        let lengths: Vec<&str> = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.trim())
+            .collect();
+        assert_eq!(lengths, [expected.len().to_string()], "{name}: {head}");
+        assert!(
+            *body == expected,
+            "{name}: the peer got {} other bytes",
+            body.len()
+        );
+    }
+}

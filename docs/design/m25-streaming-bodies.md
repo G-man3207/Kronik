@@ -545,7 +545,9 @@ In `TurnFx::fetch` (`kronik-sched/src/effects.rs`), for `FetchBody::Blob(m)`:
   that is the same value, so the same bytes sent inline or as a blob match
   exactly; for `b3s:` they differ (and match approximately).
 - The wire request streams the blob from the store (`HttpBody::Stream`, the
-  blob's size as `content-length`), decrypting a sealed one.
+  blob's size as `content-length`), decrypting a sealed one. A
+  `content-length` the guest set is not sent: it counts the bytes the guest
+  wrote, and scrubbing may have changed them (#1478).
 - A blob's bytes were scrubbed when it was written (§5.2, §7.4); the request
   record holds no bytes to scrub.
 
