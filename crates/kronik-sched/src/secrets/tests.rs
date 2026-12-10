@@ -3622,8 +3622,10 @@ async fn an_aborted_builtin_write_does_not_leave_the_inventory_uncertified() {
     assert!(scrubs(&node, "beta", b"beta-secret-value").await);
 }
 
-/// Issue #1299: `secret delete` commits, then a failed directory sync returns
-/// before `finish_owned_file_change`. The next certification settles that.
+/// Issues #1299 and #1469: `secret delete` commits, then a failed directory
+/// sync returns before the deletion is published. The secret cycle publishes
+/// it before its next certification: the ledger and the store agree on the
+/// name without a restart, and the other secrets still scrub.
 #[tokio::test]
 #[cfg(debug_assertions)]
 async fn a_committed_delete_whose_directory_sync_fails_is_reconciled() {
@@ -3643,9 +3645,6 @@ async fn a_committed_delete_whose_directory_sync_fails_is_reconciled() {
             .is_some(),
         "the delete committed before the sync failed"
     );
-    node.refresh_secret_inventory(revocable::lease())
-        .await
-        .unwrap();
     assert!(scrubs(&node, "beta", b"beta-secret-value").await);
     let unknown = lock(&runtime.cache.state)
         .names
@@ -3653,4 +3652,61 @@ async fn a_committed_delete_whose_directory_sync_fails_is_reconciled() {
         .and_then(|slot| slot.file_mutation.as_ref())
         .is_some_and(|pending| pending.current_unknown);
     assert!(!unknown);
+    let newest = node
+        .secret_rows(Some("alpha"))
+        .await
+        .unwrap()
+        .into_iter()
+        .max_by_key(|row| row.version)
+        .unwrap();
+    assert!(newest.deleted && active(&newest), "{newest:?}");
+    let (listed, _) = node.secret_list().await.unwrap();
+    assert!(listed.iter().all(|meta| meta.name != "alpha"), "{listed:?}");
+    // Not SECRET_VERSION_GONE for the version the ledger had in force.
+    let revealed = node
+        .resolve_secret("alpha", None, &node.config_now(), revocable::lease())
+        .await
+        .map(|secret| secret.is_some())
+        .map_err(|error| error.code);
+    assert_eq!(revealed, Ok(false), "a deleted secret is not found");
+}
+
+/// Issue #1469: until the deletion is published, the certification does not
+/// settle the committed delete, so the ledger's previous version is never
+/// certified as readable while the store has deleted it.
+#[tokio::test]
+async fn an_unpublished_committed_delete_is_not_certified() {
+    let (_data, node) = two_builtin_secrets().await;
+    let runtime = node.secret_runtime.clone().unwrap();
+    // The cycle would publish it: hold it out with the name's lock, and
+    // leave what `secret delete` leaves when its directory sync fails.
+    let held = runtime.name_lock("alpha").lock_owned().await;
+    let through = runtime.file.physical_highwater("alpha").unwrap();
+    let version = node.next_secret_version("alpha").await.unwrap();
+    let row = node.secret_record(
+        &Scope::file("alpha", 0),
+        version,
+        through.to_string(),
+        Vec::new(),
+        true,
+        audit(),
+    );
+    node.commit(Record::SecretVersion(row.clone()))
+        .await
+        .unwrap();
+    runtime.cache.register(row);
+    runtime.cache.invalidate_file_operational("alpha", through);
+    runtime.file.delete("alpha", through, 1).unwrap();
+    let refused = node
+        .refresh_secret_inventory(revocable::lease())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::SecretUnavailable);
+    drop(held);
+    assert!(scrubs(&node, "beta", b"beta-secret-value").await);
+    let rows = node.secret_rows(Some("alpha")).await.unwrap();
+    assert!(
+        rows.iter().any(|row| row.deleted && active(row)),
+        "{rows:?}"
+    );
 }

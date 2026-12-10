@@ -143,3 +143,19 @@ newest active built-in version whose epoch is 0 and that is not superseded.
 The log format stays v1: the field is additive, with a fixture. A finish
 recorded before this field is not marked and is still taken for a version
 from before the shards.
+
+## Amendment (2026-12-10): a committed delete is finished without a restart
+
+Point 1 has a start finish a reserved version. A `secret delete` that
+committed in `secrets.db` and then failed its directory sync answered
+`SECRET_UNAVAILABLE` and left its record reserved until the next start.
+Meanwhile shard 0 no longer read the version the log still had in force, and
+the other shards, with no epoch for the deletion, kept serving it (#1469).
+
+The secret cycle now finishes such a deletion before it certifies the
+inventory, as a start does: when the reserved deletion is the newest version
+of its name and the store's deletion floor covers it, the cycle syncs the
+directory again and records the deletion `ACTIVE`, as the next epoch on
+several shards. Until then the inventory is not certified, so a read that
+scrubs answers `SECRET_UNAVAILABLE`. A reserved deletion behind a newer
+version is still left to the next start.

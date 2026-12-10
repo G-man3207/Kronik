@@ -2146,6 +2146,81 @@ impl Node {
         }
         Ok(row)
     }
+    /// Whether the store's deletion floor covers a reserved built-in
+    /// deletion. When it does, the directory is synced, as the delete does
+    /// before it publishes.
+    async fn reserved_deletion_landed(
+        &self,
+        pending: &pb::SecretVersion,
+    ) -> Result<bool, ApiError> {
+        let through = pending
+            .source_version
+            .parse::<u64>()
+            .map_err(|_| unavailable())?;
+        if through == 0 || through.to_string() != pending.source_version {
+            return Err(unavailable());
+        }
+        let file = self.runtime()?.file.clone();
+        let name = pending.name.clone();
+        self.env
+            .blocking("native-pending-deletion-floor", move || {
+                let matched = file
+                    .stored_deletion_floor(&name)
+                    .map_err(|_| unavailable())?
+                    .is_some_and(|floor| floor.through_version >= through);
+                if matched {
+                    file.sync_parent_directory().map_err(|_| unavailable())?;
+                }
+                Ok::<_, ApiError>(matched)
+            })
+            .await
+            .ok_or_else(unavailable)?
+    }
+    /// Publishes a built-in delete that committed in `secrets.db` but stopped
+    /// at RESERVED because its directory sync failed (#1469), as
+    /// [`Node::initialize_secret_versions`] does at the next start: the
+    /// directory is synced again, then the deletion is the active version
+    /// and, with several shards, the next epoch. Only the newest version of
+    /// a name: one behind a newer version is left to the next start, which
+    /// marks it superseded.
+    async fn publish_committed_deletions(
+        &self,
+        rows: &[pb::SecretVersion],
+        original: &AuthLease,
+    ) -> Result<(), ApiError> {
+        let runtime = self.runtime()?;
+        let newest = |row: &pb::SecretVersion, rows: &[pb::SecretVersion]| {
+            row.phase == Phase::Reserved as i32
+                && row.deleted
+                && row.backend == "file"
+                && !rows
+                    .iter()
+                    .any(|other| other.name == row.name && other.version > row.version)
+        };
+        for row in rows.iter().filter(|row| newest(row, rows)) {
+            let deploy = self.secret_epoch_lock(original).await?;
+            let _guard = runtime.name_lock(&row.name).lock_owned().await;
+            // Under the name's lock no delete of it is under way: a row
+            // still RESERVED is one whose command returned.
+            let current = self.secret_rows(Some(&row.name)).await?;
+            let Some(mut pending) = current
+                .iter()
+                .find(|pending| pending.version == row.version && newest(pending, &current))
+                .cloned()
+            else {
+                continue;
+            };
+            if !self.reserved_deletion_landed(&pending).await? {
+                continue;
+            }
+            pending.phase = Phase::Active as i32;
+            self.secret_publish_epoch(&mut pending, deploy).await?;
+            // When this fails, the certification settles the write against
+            // the deletion just published.
+            let _ = runtime.finish_owned_file_change(&pending).await;
+        }
+        Ok(())
+    }
 
     /// Local-only format migration and reconciliation; never contacts a provider.
     pub async fn initialize_secret_versions(
@@ -2213,28 +2288,7 @@ impl Node {
             let matching = if pending.backend != "file" {
                 false
             } else if pending.deleted {
-                let through = pending
-                    .source_version
-                    .parse::<u64>()
-                    .map_err(|_| unavailable())?;
-                if through == 0 || through.to_string() != pending.source_version {
-                    return Err(unavailable());
-                }
-                let file = runtime.file.clone();
-                let name = pending.name.clone();
-                self.env
-                    .blocking("native-pending-deletion-floor", move || {
-                        let matched = file
-                            .stored_deletion_floor(&name)
-                            .map_err(|_| unavailable())?
-                            .is_some_and(|floor| floor.through_version >= through);
-                        if matched {
-                            file.sync_parent_directory().map_err(|_| unavailable())?;
-                        }
-                        Ok::<_, ApiError>(matched)
-                    })
-                    .await
-                    .ok_or_else(unavailable)??
+                self.reserved_deletion_landed(&pending).await?
             } else {
                 match runtime
                     .fetched(
@@ -4477,11 +4531,18 @@ impl Node {
                 if !registry_wake || !runtime.cache.complete(node.epoch()) {
                     runtime.cycle.begin();
                     let attempt = lock(&runtime.cache.state).revision;
+                    let rows = node.secret_rows(None).await.unwrap_or_default();
+                    // Before the certification, which refuses while one is
+                    // unpublished.
+                    if let Err(error) = node.publish_committed_deletions(&rows, &original).await {
+                        tracing::warn!(
+                            code = %error.code,
+                            message = %error.message,
+                            "a committed secret deletion was not published"
+                        );
+                    }
                     let config = node.config_now();
-                    let mut names: BTreeSet<_> = match node.secret_rows(None).await {
-                        Ok(rows) => rows.into_iter().map(|row| row.name).collect(),
-                        Err(_) => BTreeSet::new(),
-                    };
+                    let mut names: BTreeSet<_> = rows.into_iter().map(|row| row.name).collect();
                     names.extend(config.secret_links().map(|link| link.name.clone()));
                     for name in names {
                         let _guard = runtime.name_lock(&name).lock_owned().await;

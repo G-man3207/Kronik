@@ -557,6 +557,25 @@ impl SecretRuntime {
             if !committed_write_landed(physical, current.as_ref(), floor.as_ref(), present) {
                 return Err(unavailable());
             }
+            // A committed delete still RESERVED leaves the previous version
+            // active in the ledger, which the store no longer reads. The
+            // secret cycle publishes it (#1469); until then, no certificate.
+            let mut deletions = required
+                .values()
+                .filter(|row| row.deleted && row.backend == "file" && row.canonical_ref == *name);
+            let unpublished = deletions.clone().any(|row| {
+                row.phase == Phase::Reserved as i32 && row.source_version == physical.to_string()
+            });
+            let published = deletions.any(|row| {
+                active(row)
+                    && row
+                        .source_version
+                        .parse::<u64>()
+                        .is_ok_and(|through| through >= physical)
+            });
+            if unpublished && !published {
+                return Err(unavailable());
+            }
             let mut state = lock(&self.cache.state);
             let pending = state
                 .names

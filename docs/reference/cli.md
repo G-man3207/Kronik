@@ -1486,7 +1486,10 @@ Next     kronik grant <kind> secret:stripe-key --reason "..."
 
 Deletes every version of a secret; an unknown name gives
 `SECRET_NOT_FOUND`. An effect that needs a deleted secret, also when a turn
-runs again after a crash, is denied.
+runs again after a crash, is denied. A delete that answers
+`SECRET_UNAVAILABLE` after the store has deleted the value (its directory
+sync failed) still takes effect: the node records it at its next
+certification of the secret inventory, without a restart.
 
 ```text
 $ kronik secret delete stripe-key --reason "rotated out" --dry-run

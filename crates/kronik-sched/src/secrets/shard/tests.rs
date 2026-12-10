@@ -388,6 +388,37 @@ async fn a_set_finished_at_start_is_an_epoch() {
     assert_eq!(s.both("token", None).await, some("second-value"));
 }
 
+/// A delete that committed but failed its directory sync is published by
+/// shard 0's secret cycle, as an epoch, without a restart (#1469): once shard
+/// 1 copies it, neither shard serves the value.
+#[tokio::test]
+#[cfg(debug_assertions)]
+async fn a_delete_whose_directory_sync_fails_is_an_epoch() {
+    let s = Shards::start().await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    s.set("token", "first-value").await;
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("first-value"));
+    let runtime = s.zero.secret_runtime.clone().unwrap();
+    runtime.file.fail_next_directory_sync();
+    let authority = s.zero.local_operator_authority().unwrap();
+    let audit = system_audit(&s.zero.env, "test");
+    let error = s
+        .zero
+        .secret_delete("token", &audit, false, authority)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::SecretUnavailable);
+    s.zero
+        .env
+        .timeout(Duration::from_secs(30), s.zero.secret_cycle_settled())
+        .await
+        .expect("the deletion was not published");
+    assert_eq!(s.zero.epoch(), 2, "the deletion is an epoch");
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, Ok(None));
+}
+
 /// A delete that failed half-way and was made again is finished at the next
 /// start behind the newer one: it is not in force, so it is no epoch, and the
 /// other shards, which have the newer one, are not sent it.
