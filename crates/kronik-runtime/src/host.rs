@@ -231,6 +231,10 @@ pub enum CallOutcome {
     Erased(String),
     Reentrant,
     Timeout,
+    /// The gate refused the call before it was enqueued (a policy denial,
+    /// the turn's effect bytes): the guest sees [`CallOutcome::Failed`],
+    /// and the request pins nothing to the sender (#1480).
+    NotSent(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1032,7 +1036,7 @@ impl messaging::Host for TurnHost {
         // with the compensation before enqueue; one hash counts once.
         let mut on_edge = msg_blobs.clone();
         on_edge.extend_from_slice(&compensate_blobs);
-        self.charge_edge(&on_edge)?;
+        let added = self.charge_edge(&on_edge)?;
         let gate = self.gate("messaging.call")?;
         let ordinal = self.ordinal();
         let subject = self.subject.clone();
@@ -1040,6 +1044,15 @@ impl messaging::Host for TurnHost {
         let compensate = compensate.map(|c| message_to_pb(c, subject, compensate_blobs));
         let res = gate.call(ordinal, to, msg, compensate).await;
         let out = res.map_err(|e| self.gate_failure(e))?;
+        // A call that was never enqueued pins nothing: what it added to the
+        // turn's edges stops counting at once (#1480). Every other outcome
+        // stays charged until the sender's next turn (ADR 0119).
+        if matches!(
+            out,
+            CallOutcome::NotFound | CallOutcome::Reentrant | CallOutcome::NotSent(_)
+        ) {
+            self.uncharge_edge(&added);
+        }
         Ok(match out {
             CallOutcome::Ok(reply) => {
                 // The reply's references are the caller's to use (M26 §2).
@@ -1057,7 +1070,9 @@ impl messaging::Host for TurnHost {
             }
             CallOutcome::NotFound => Err(messaging::CallError::NotFound),
             CallOutcome::Rejected(m) => Err(messaging::CallError::Rejected(m)),
-            CallOutcome::Failed(m) => Err(messaging::CallError::Failed(m)),
+            CallOutcome::Failed(m) | CallOutcome::NotSent(m) => {
+                Err(messaging::CallError::Failed(m))
+            }
             // The callee committed, but the answer is the erasure's
             // tombstone: the guest still sees a failed call (ADR 0123).
             CallOutcome::Erased(m) => Err(messaging::CallError::Failed(m)),

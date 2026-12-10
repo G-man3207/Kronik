@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `call` that is never enqueued no longer keeps its blobs in the
+  turn's quota (#1480).** A `call` charges its request and compensation
+  blobs against `blob_bytes_per_actor` before it is enqueued (#1311), and
+  they stayed charged for the rest of the turn even when the call answered
+  `not-found` or `reentrant`, or `failed` because policy denied it or it did
+  not fit the turn's effect bytes. None of these leaves a row that keeps the
+  blobs, yet a later `send`, `schedule` or `retain` could trap or answer
+  `quota-exceeded`, and releasing a hold of such a blob made no room. Those
+  blobs now stop counting when the call returns, unless a hold or another
+  edge of the turn keeps them. A call that was enqueued (it timed out,
+  answered, was rejected, or its callee failed) stays charged until the
+  sender's next turn, as before.
+
 - **A refused writer `finish` no longer spends the turn's blob budgets
   (#1481).** A writer's `write` counts each chunk the store accepts against
   `blob_bytes_per_actor` and the turn's I/O budget (fuel × 64). When the

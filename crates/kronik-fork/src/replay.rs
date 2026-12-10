@@ -3432,7 +3432,7 @@ impl ReplayGate {
                     format!("actor:{to}"),
                     error.clone(),
                 ))?;
-                return Ok(CallOutcome::Failed(error));
+                return Ok(CallOutcome::NotSent(error));
             }
             Err(kronik_sched::scrub::CallRequestError::Redaction(_)) => {
                 return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
@@ -3480,7 +3480,7 @@ impl ReplayGate {
                 sealer.effect_fingerprint(msg_subject.as_deref(), plain),
                 pb::EffectStatus::Failed,
             )?;
-            return Ok(CallOutcome::Failed(error));
+            return Ok(CallOutcome::NotSent(error));
         }
         // The same request that timed out in production: the fork's own call
         // never times out, so it serves the recorded outcome instead.

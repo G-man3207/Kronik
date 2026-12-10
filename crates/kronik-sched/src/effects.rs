@@ -455,6 +455,13 @@ pub fn prepare_call_outcome(
             record.error = "CALL_TIMEOUT".into();
             return Ok(CallOutcome::Timeout);
         }
+        // The gate refuses a call before it is performed: a callee's
+        // outcome is never one.
+        CallOutcome::NotSent(_) => {
+            return Err(GateError::Host(
+                "A call that was not sent has no callee outcome".into(),
+            ));
+        }
     };
     if let Err(error) = prepared {
         if let Some(response) = &mut response
@@ -2431,7 +2438,7 @@ impl TurnFx {
                 }
                 let error = ErrorCode::PolicyDenied.as_str().to_owned();
                 self.note(self.denied(ordinal, kind, target, error.clone()))?;
-                return Ok(CallOutcome::Failed(error));
+                return Ok(CallOutcome::NotSent(error));
             }
             Err(crate::scrub::CallRequestError::Redaction(error)) => {
                 return Err(if error == ScrubError::InvalidText {
@@ -2504,7 +2511,7 @@ impl TurnFx {
                 fingerprint,
                 pb::EffectStatus::Failed,
             )?;
-            return Ok(CallOutcome::Failed(error));
+            return Ok(CallOutcome::NotSent(error));
         }
         self.begin().await?;
         let mut record = self.base(ordinal, kind, target, fingerprint);
