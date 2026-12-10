@@ -2,6 +2,9 @@
 // Every configuration record carries the configuration epoch it creates and
 // an Audit. In v0.1 an epoch corresponds to one LSN; from v0.4 the cluster
 // maps an epoch to one LSN per shard. See common.proto for the format rules.
+// The epoch is at least 1, and a record with 0 does not decode (#1443): a
+// shard copies only epochs above its own, which starts at 0. SecretVersion
+// is the exception, where 0 means the version is not an epoch.
 // Deployment fields 1-5 follow the brief exactly.
 syntax = "proto3";
 

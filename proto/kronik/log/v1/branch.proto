@@ -27,7 +27,7 @@ message BranchCreated {
 // `_subject` column (recorded as this operation, not as a changeset, because
 // the changeset's old values would be the erased data).
 message Erasure {
-  uint64 epoch = 1;
+  uint64 epoch = 1;  // configuration epoch, at least 1 (#1443)
   string subject = 2;
   // The last key version that existed for the subject.
   uint32 key_version = 3;

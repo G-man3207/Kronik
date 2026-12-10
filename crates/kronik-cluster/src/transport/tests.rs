@@ -898,6 +898,7 @@ async fn a_record_of_about_100_mib_commits_on_three_members() {
     .expect("no ready leader");
 
     let record = kronik_proto::Record::Policy(kronik_proto::log::v1::Policy {
+        epoch: 1,
         rules_toml: "x".repeat(ABOUT_100_MIB),
         ..Default::default()
     });

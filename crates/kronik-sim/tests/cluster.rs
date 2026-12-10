@@ -420,6 +420,7 @@ async fn client(w: Arc<World>) {
             n += 1;
             let text = format!("w{n}");
             let record = Record::Policy(pb::Policy {
+                epoch: 1,
                 rules_toml: text.clone(),
                 ..Default::default()
             });

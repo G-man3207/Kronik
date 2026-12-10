@@ -218,7 +218,10 @@ impl Sim {
 }
 
 fn record() -> Record {
-    Record::Policy(pb::Policy::default())
+    Record::Policy(pb::Policy {
+        epoch: 1,
+        ..Default::default()
+    })
 }
 
 fn segment(n: Lsn) -> PathBuf {

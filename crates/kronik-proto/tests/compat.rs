@@ -605,6 +605,68 @@ fn privacy_mode_and_explicit_reseal_request_formats() {
     }
 }
 
+/// A record that creates a configuration epoch needs one of at least 1: the
+/// other shards copy only epochs above their own, which starts at 0 (#1443).
+/// `SecretVersion` keeps 0 as "not an epoch" (`secret-version-legacy-v1`).
+#[test]
+fn configuration_records_need_a_positive_epoch() {
+    let records = |epoch| {
+        [
+            Record::Deployment(pb::Deployment {
+                epoch,
+                cause: pb::DeploymentCause::Deploy as i32,
+                ..Default::default()
+            }),
+            Record::Grant(pb::Grant {
+                epoch,
+                op: pb::GrantOp::Grant as i32,
+                ..Default::default()
+            }),
+            Record::Limits(pb::Limits {
+                epoch,
+                ..Default::default()
+            }),
+            Record::Policy(pb::Policy {
+                epoch,
+                ..Default::default()
+            }),
+            Record::ForeignActor(pb::ForeignActor {
+                epoch,
+                op: pb::ForeignOp::Remove as i32,
+                ..Default::default()
+            }),
+            Record::SimulatorConfig(pb::SimulatorConfig {
+                epoch,
+                target: "http:api.example.com".into(),
+                ..Default::default()
+            }),
+            Record::PrivacyMode(pb::PrivacyMode {
+                epoch,
+                mode: pb::PrivacyState::On as i32,
+                ..Default::default()
+            }),
+            Record::Erasure(pb::Erasure {
+                epoch,
+                subject: "user:1".into(),
+                ..Default::default()
+            }),
+        ]
+    };
+    for record in records(1) {
+        assert_eq!(
+            Record::decode(record.kind(), &record.encode()).unwrap(),
+            record
+        );
+    }
+    for record in records(0) {
+        let err = Record::decode(record.kind(), &record.encode()).unwrap_err();
+        assert!(
+            matches!(err, kronik_proto::DecodeError::Invalid { .. }),
+            "{record:?}: {err}"
+        );
+    }
+}
+
 #[test]
 fn portable_metadata_history_validators_read_real_record_bytes_in_their_own_namespace() {
     use kronik_proto::control;

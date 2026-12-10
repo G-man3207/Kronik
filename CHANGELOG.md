@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A configuration record with epoch 0 does not decode (#1443).** A
+  `Deployment`, `Grant`, `Limits`, `Policy`, `ForeignActor`,
+  `SimulatorConfig`, `PrivacyMode` or `Erasure` record whose epoch was 0
+  decoded and was applied on shard 0, but no other shard copied it, because a
+  shard copies only epochs above its own, which starts at 0. An erasure or a
+  privacy mode change in such a record held on shard 0 only. Kronik never
+  writes one; a restored or otherwise written log that holds one is now
+  `STORAGE_CORRUPT`. A `SecretVersion` with epoch 0 still decodes: there 0
+  means the version is not an epoch.
+
 - **A timer that gives up on a full blob store stays ahead of its actor's
   later inputs (#1429).** A timer turn that filled the blob store by itself
   before any effect was given up after five attempts, as a message is, but

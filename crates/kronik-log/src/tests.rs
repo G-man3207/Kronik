@@ -99,7 +99,10 @@ fn samples() -> Vec<Record> {
             fuel: Some(1),
             ..Default::default()
         }),
-        Record::Policy(pb::Policy::default()),
+        Record::Policy(pb::Policy {
+            epoch: 8,
+            ..Default::default()
+        }),
         Record::Approval(pb::Approval::default()),
         Record::PrivacyMode(pb::PrivacyMode {
             epoch: 4,
@@ -108,11 +111,15 @@ fn samples() -> Vec<Record> {
             reseal_requested: false,
         }),
         Record::ForeignActor(pb::ForeignActor {
+            epoch: 6,
             op: pb::ForeignOp::Remove as i32,
             ..Default::default()
         }),
         Record::BranchCreated(pb::BranchCreated::default()),
-        Record::Erasure(pb::Erasure::default()),
+        Record::Erasure(pb::Erasure {
+            epoch: 7,
+            ..Default::default()
+        }),
         Record::EngineUpgrade(pb::EngineUpgrade::default()),
         Record::SnapshotMarker(pb::SnapshotMarker::default()),
         Record::SimulatorConfig(pb::SimulatorConfig {
@@ -247,7 +254,10 @@ async fn native_positional_read_binds_the_actual_header_and_record() {
     let mut h = harness();
     h.cfg.branch = "retained-native".into();
     let (log, _, mut committed) = h.open().await.unwrap();
-    let expected = Record::Policy(pb::Policy::default());
+    let expected = Record::Policy(pb::Policy {
+        epoch: 1,
+        ..Default::default()
+    });
     log.append(expected.clone()).await.unwrap();
     let committed = committed.recv().await.unwrap();
     let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), h.cfg.branch.clone());
@@ -799,9 +809,12 @@ async fn a_nonzero_group_commit_window_batches_concurrent_appends_correctly() {
     // One append on its own: the writer holds every batch for the window.
     let started = h.env.clock.monotonic();
     assert_eq!(
-        log.append(Record::Policy(pb::Policy::default()))
-            .await
-            .unwrap(),
+        log.append(Record::Policy(pb::Policy {
+            epoch: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap(),
         1
     );
     assert!(

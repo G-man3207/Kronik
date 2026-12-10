@@ -182,6 +182,7 @@ fn erasing_one_subject_of_a_turn_keeps_the_other_subjects_rows_live_and_rebuilt(
     log.push(committed(
         3,
         Record::Erasure(pb::Erasure {
+            epoch: 1,
             subject: "user:2".into(),
             key_version,
             ..Default::default()
@@ -280,6 +281,7 @@ fn a_cross_subject_reference_is_not_a_corrupt_erasure() {
         committed(
             3,
             Record::Erasure(pb::Erasure {
+                epoch: 1,
                 subject: "user:1".into(),
                 ..Default::default()
             }),
@@ -452,6 +454,7 @@ fn a_cross_subject_parent_insert_commits_and_survives_restart() {
     log.push(committed(
         3,
         Record::Erasure(pb::Erasure {
+            epoch: 1,
             subject: "a".into(),
             key_version,
             ..Default::default()
@@ -615,6 +618,7 @@ fn erasure_of(lsn: u64, subject: &str, key_version: u32) -> Committed {
     committed(
         lsn,
         Record::Erasure(pb::Erasure {
+            epoch: 1,
             subject: subject.into(),
             key_version,
             ..Default::default()
