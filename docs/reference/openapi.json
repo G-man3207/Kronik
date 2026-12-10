@@ -9547,7 +9547,7 @@
             "type": "array"
           },
           "subject": {
-            "description": "The connection's subject from now on; null: the request's.",
+            "description": "The connection's subject from now on; null: the request's, and for a caller without `pii:read`.",
             "type": [
               "string",
               "null"

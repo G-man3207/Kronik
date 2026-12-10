@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A turn no longer shows a connection's subject to a caller without
+  `pii:read` (#1517).** `GET /v1/turns/{id}` copied the subject an open
+  turn's accept set into `output.accept.subject` for every reader, so a
+  default token (`read`, `fork`, `propose`) learned the id that
+  `GET /v1/connections` hides. The turn view, a fork's turn and what MCP
+  and the CLI show for them now leave it null without `pii:read`, as every
+  other subject id in the turn already was (m8-privacy §5). With `pii:read`
+  the subject is still shown. The log and the connections table are
+  unchanged.
+
 - **A proposal that goes stale on promote no longer leaves its foreign
   sandbox copies running (#1510).** A promote that found main's state
   rebased past the proposal's fork point, or a pinned kind running other
