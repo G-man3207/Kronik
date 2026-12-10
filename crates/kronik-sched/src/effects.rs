@@ -39,8 +39,8 @@ fn not_granted(cap: &str) -> String {
 /// (#269): an explicit port names a service the host-only capability cannot
 /// express, and a secret header never transits cleartext `http`. Loopback is
 /// excepted: sidecars and test servers live there, and the bytes never leave
-/// the host.
-fn scheme_or_port_refusal(
+/// the host. A fork applies it to a fetch it answers without a recording.
+pub fn scheme_or_port_refusal(
     scheme: &str,
     host: &str,
     port: Option<u16>,

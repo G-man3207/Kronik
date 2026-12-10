@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A fork's live GET no longer reaches a port the fetch gate refuses, and
+  the live allowlist matches a host as its grant spells it (#1508).** A fork
+  admitted an unrecorded `GET` to a `[fork] live_allowlist` host on the host
+  string alone and sent the guest's URL, port included:
+  `https://api.example.com:8443/` reached a service the host-only grant does
+  not cover, and the diff showed a live success where production answers
+  `HTTP_PORT_REFUSED` (#269). An HTTP effect that a fork answers without a
+  recording now passes that check first. Beyond loopback, an explicit port is
+  `HTTP_PORT_REFUSED` and a secret header over cleartext `http` is
+  `SECRET_CLEARTEXT_REFUSED`, in production's words, and no stub, simulator or
+  live GET answers it. Loopback keeps every port, and a recorded effect is
+  still answered from its recording. The allowlist also compared hosts as
+  written, so `::1` never admitted `http://[::1]/` and `API.Example.com`
+  never matched `api.example.com`. It now matches a host as an `http:` grant
+  does, and `options.live_allowlist` records the hosts in that spelling.
+
 - **One leftover microVM that cannot be reclaimed no longer leaves the others
   running (#1499).** At startup, the first instance under `run/microvm` that
   the daemon could not kill and remove (an ownership state it rejects, or a

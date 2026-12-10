@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
+use kronik_core::authority::AuthLease;
+use kronik_core::env::{BoxFuture, HttpRequest, HttpResponse, Net, NetError};
 use kronik_fork::diff::{DiffOptions, Mode};
 use kronik_fork::replay::Progress;
 use kronik_fork::{ForkKind, ProductionIndex, ReplayOutput, ReplaySetup, config_at, fork_kinds};
@@ -765,6 +767,140 @@ fn a_replay_safe_granted_get_is_live_when_its_host_is_allowlisted() {
     assert_eq!((row.method.as_str(), row.live), ("GET", 3));
 }
 
+/// A network that answers every request `200 ok` and keeps its URLs: it
+/// stands for hosts beyond loopback, which no local test server can be.
+#[derive(Default)]
+struct Answering(std::sync::Mutex<Vec<String>>);
+
+impl Net for Answering {
+    fn http(&self, req: HttpRequest) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
+        self.0.lock().unwrap().push(req.url);
+        Box::pin(async {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: "ok".into(),
+            })
+        })
+    }
+
+    fn http_authorized(
+        &self,
+        req: HttpRequest,
+        _original: AuthLease,
+    ) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
+        self.http(req)
+    }
+}
+
+/// One production POST per URL on a node whose network is an [`Answering`],
+/// then an isolated replay with `allowlist` in force, whose fetch-extra
+/// build also GETs each `<url>/extra`. The URLs the network saw.
+fn extra_gets(grants: &[&str], urls: &[&str], allowlist: &[&str]) -> (ReplayOutput, Vec<String>) {
+    let net = Arc::new(Answering::default());
+    let dir = tempdir();
+    let node_net = net.clone();
+    let p = Proc::start_env(
+        dir.path(),
+        kronik_sched::NodeConfig {
+            concurrency: 8,
+            ..Default::default()
+        },
+        |env| env.net = node_net,
+    );
+    for grant in grants {
+        p.grant(grant);
+    }
+    let fork_lsn = p.settle();
+    for url in urls {
+        p.http("pay", "fetch-ok", &format!("POST {url}\n\namount=10"));
+    }
+    let options = DiffOptions {
+        mode: Mode::Isolated,
+        live_allowlist: allowlist.iter().map(|host| (*host).to_owned()).collect(),
+        ..DiffOptions::default()
+    };
+    let out = replay(&p, Some("counter-fetch-extra"), fork_lsn, &options, 2);
+    let seen = net.0.lock().unwrap().clone();
+    (out, seen)
+}
+
+/// #1508: a live GET passes production's fetch gate first. Beyond loopback
+/// an explicit port is `HTTP_PORT_REFUSED` (#269), on an allowlisted host
+/// with a replay-safe grant too: the fork denies it in production's words
+/// and connects nowhere, and the same GET without the port still goes out.
+#[test]
+fn a_live_allowlisted_get_with_an_explicit_port_beyond_loopback_is_refused() {
+    let (out, seen) = extra_gets(
+        &["http:api.example.test"],
+        &[
+            "http://api.example.test:8443/v1/charges/0",
+            "http://api.example.test/v1/charges/1",
+        ],
+        &["api.example.test"],
+    );
+    let diff = String::from_utf8_lossy(&out.bytes);
+    // Production refused the first POST and sent the second; the fork sent
+    // the second's GET and nothing to the port.
+    assert_eq!(
+        seen,
+        [
+            "http://api.example.test/v1/charges/1",
+            "http://api.example.test/v1/charges/1/extra"
+        ],
+        "{diff}"
+    );
+    // The refusals are denials, neither live nor synthetic.
+    let s = &out.diff.summary;
+    assert_eq!((s.exact, s.synthetic, s.live), (1, 0, 1), "{diff}");
+    // The guest sees production's refusal of the POST and of the GET.
+    let fork = out
+        .diff
+        .responses
+        .items
+        .iter()
+        .flat_map(|item| &item.body)
+        .map(|op| op.fork.to_string())
+        .find(|fork| fork.contains("HTTP_PORT_REFUSED"))
+        .unwrap_or_else(|| panic!("{diff}"));
+    assert_eq!(
+        fork.matches("HTTP_PORT_REFUSED: api.example.test:8443")
+            .count(),
+        2,
+        "{fork}"
+    );
+    assert!(!fork.contains("replay: no recording"), "{fork}");
+}
+
+/// #1508: the allowlist names a host as an `http:` grant does, without an
+/// IPv6 literal's brackets and in any letter case: `::1` admits a GET of
+/// `http://[::1]/`, and `Example.COM` one of `http://example.com/`.
+#[test]
+fn the_live_allowlist_matches_a_host_as_its_grant_spells_it() {
+    let (out, seen) = extra_gets(
+        &["http:[::1]", "http:example.com"],
+        &[
+            "http://[::1]/v1/charges/0",
+            "http://example.com/v1/charges/1",
+        ],
+        &["::1", "Example.COM"],
+    );
+    let diff = String::from_utf8_lossy(&out.bytes);
+    let s = &out.diff.summary;
+    assert_eq!((s.exact, s.synthetic, s.live), (2, 0, 2), "{diff}");
+    // Production's two POSTs, then the fork's GETs in either order.
+    let mut live = seen[2..].to_vec();
+    live.sort();
+    assert_eq!(
+        live,
+        [
+            "http://[::1]/v1/charges/0/extra",
+            "http://example.com/v1/charges/1/extra"
+        ],
+        "{diff}"
+    );
+}
+
 /// A fork denies a call to a foreign actor that is not declared in
 /// production's words (review of the integration branch, item 6): the guest
 /// sees the same error, so the identity replay is empty, and the effect
@@ -779,6 +915,24 @@ fn identity_replay_over_a_call_to_an_undeclared_foreign_actor_is_empty() {
     let r = p.http("f", "fetch-ok", "GET foreign://ghost/x");
     let body = http_body(&r);
     assert!(body.contains("FOREIGN_NOT_FOUND"), "{body} {:?}", r.outcome);
+    let out = replay(&p, None, fork_lsn, &opts(Mode::Both), 1);
+    let s = &out.diff.summary;
+    assert!(!s.changed, "{}", String::from_utf8_lossy(&out.bytes));
+    assert_eq!(s.divergent_turns, 0);
+}
+
+/// The same for a fetch production's gate refused (#269): its denial has no
+/// request to match, and the fork refuses it in production's words, not as
+/// `replay: no recording` (#1508).
+#[test]
+fn identity_replay_over_a_fetch_to_a_refused_port_is_empty() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    p.grant("http:example.com");
+    let fork_lsn = p.settle();
+    let r = p.http("f", "fetch-ok", "GET https://example.com:8443/x");
+    let body = http_body(&r);
+    assert!(body.contains("HTTP_PORT_REFUSED"), "{body} {:?}", r.outcome);
     let out = replay(&p, None, fork_lsn, &opts(Mode::Both), 1);
     let s = &out.diff.summary;
     assert!(!s.changed, "{}", String::from_utf8_lossy(&out.bytes));
