@@ -88,7 +88,9 @@
 //! 65536), `reads` (comma-separated read lengths used in turn, default
 //! `1,4096,70000,65536,777,100000`), `stop` (after that many body bytes,
 //! drop the stream) and `trailers=no` (do not wait for the trailers once the
-//! stream is dropped). `write=block` sends the whole body in one
+//! stream is dropped), `length=yes` (set `content-length` to `size`, as
+//! StarlingMonkey does) and `reveal` (a secret revealed first, whose value
+//! replaces the body's first bytes). `write=block` sends the whole body in one
 //! `blocking-write-and-flush`; otherwise it writes the body
 //! through `check-write`, `write` and `poll`, then reads the response with
 //! non-blocking reads (every fifth a blocking one) and a `poll` whenever a
@@ -1014,6 +1016,7 @@ mod wasi_http_ops {
         let (mut size, mut chunk, mut stop) = (0u64, 65536u64, None::<u64>);
         let mut wait_trailers = true;
         let mut block = false;
+        let (mut length, mut reveal) = (false, None::<String>);
         let mut reads: Vec<u64> = vec![1, 4096, 70000, 65536, 777, 100000];
         for line in lines {
             let Some((key, value)) = line.split_once('=') else {
@@ -1026,6 +1029,8 @@ mod wasi_http_ops {
                 "stop" => stop = value.parse().ok(),
                 "trailers" => wait_trailers = value != "no",
                 "write" => block = value == "block",
+                "length" => length = value == "yes",
+                "reveal" => reveal = Some(value.to_string()),
                 _ => {}
             }
         }
@@ -1034,7 +1039,18 @@ mod wasi_http_ops {
         }
         let mut transcript = String::new();
         let mut sent = Fnv::new();
-        let s = match start(request) {
+        let secret = match reveal.map(|name| super::secrets::reveal(&name)) {
+            Some(Ok(value)) => value.into_bytes(),
+            Some(Err(e)) => return format!("guest error reveal: {e}"),
+            None => Vec::new(),
+        };
+        let byte = |i: u64| secret.get(i as usize).copied().unwrap_or_else(|| pattern(i));
+        let head = if length {
+            format!("{request}\ncontent-length: {size}")
+        } else {
+            request.to_string()
+        };
+        let s = match start(&head) {
             Ok(s) => s,
             Err(e) => return format!("guest error {e}"),
         };
@@ -1044,7 +1060,7 @@ mod wasi_http_ops {
                 return "guest error body stream".into();
             };
             if block {
-                let buf: Vec<u8> = (0..size).map(pattern).collect();
+                let buf: Vec<u8> = (0..size).map(byte).collect();
                 sent.add(&buf);
                 if let Err(e) = stream.blocking_write_and_flush(&buf) {
                     let _ = write!(transcript, "x{e:?} ");
@@ -1070,7 +1086,7 @@ mod wasi_http_ops {
                     }
                     let n = permit.min(size - at).min(chunk);
                     buf.clear();
-                    buf.extend((at..at + n).map(pattern));
+                    buf.extend((at..at + n).map(byte));
                     sent.add(&buf);
                     if let Err(e) = stream.write(&buf) {
                         let _ = write!(transcript, "x{e:?} ");
