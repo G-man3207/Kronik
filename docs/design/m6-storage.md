@@ -295,7 +295,13 @@ before anything moves into place.
 - **Index compaction.** Rows of `turn_index` and `trees` for deleted LSNs
   are deleted; `history` and `trace` end at the oldest retained LSN.
   Dead letters keep their input (they don't need the segment); ingress
-  keys past their TTL are deleted in the same pass. Saved call outcomes
+  keys past their TTL are deleted in the same pass. That delete is not a
+  log record, and a replay inserts the keys and the pins of their saved
+  bodies again, so the start deletes the keys past the TTL at the replayed
+  time mark before the node serves, and a snapshot pass deletes them
+  before it copies the state, not after: a rebuild has the live rows and
+  state hash, and a snapshot keeps no response the live state has deleted
+  (#1563). Saved call outcomes
   (`deliveries`) below the history floor are deleted in the same pass,
   except a row an open turn began before (ADR 0120, ADR 0157).
   `DELETE FROM ingress_keys WHERE logical_time_ms < ?` and

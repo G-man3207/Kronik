@@ -947,6 +947,94 @@ fn hourly_retention_deletes_an_ingress_key_past_ttl_without_a_segment() {
     assert_eq!(roots, ["gone", "kept"]);
 }
 
+/// A node whose `[gateway] idempotency_ttl` is `ttl`, with the counter
+/// deployed, and the time mark after an idempotent increment under `old`,
+/// then `ttl` later one under `new`: `old` is past the TTL, `new` is not.
+fn old_and_new_responses(dir: &Path, ttl: Duration) -> Proc {
+    let p = common::start_proc(
+        dir,
+        NodeConfig {
+            concurrency: 8,
+            storage: Some(StorageConfig::new(dir.to_path_buf())),
+            ingress_ttl: ttl,
+            ..NodeConfig::default()
+        },
+    );
+    p.deploy("counter");
+    assert!(keyed_increment(&p, "old").unwrap().committed());
+    let old = p.node.store().db().ingress("counter", "a", "old").unwrap();
+    std::thread::sleep(ttl * 2);
+    assert!(keyed_increment(&p, "new").unwrap().committed());
+    let hwm = p.node.store().db().time_hwm().unwrap();
+    assert!(old.unwrap().logical_time_ms + (ttl.as_millis() as u64) < hwm);
+    p
+}
+
+/// The idempotency keys `store` holds, in order.
+fn idempotency_keys(store: &Store) -> Vec<String> {
+    let db = store.db();
+    let mut st = db
+        .conn()
+        .prepare("SELECT idem_key FROM ingress_keys ORDER BY idem_key")
+        .unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Retention deletes a saved response past the TTL without a log record. A
+/// rebuild from the retained log inserts it again, and the start deletes it
+/// before the node serves: the rebuilt state has the live rows and the live
+/// state hash (#1563). The response inside the TTL is kept by both.
+#[test]
+fn a_rebuild_from_the_log_drops_the_responses_retention_deleted() {
+    let dir = tempdir();
+    let live = {
+        let p = old_and_new_responses(dir.path(), Duration::from_millis(200));
+        let storage = p.node.storage_config().unwrap().clone();
+        p.node.compact(&storage).unwrap();
+        assert_eq!(idempotency_keys(p.node.store()), ["new"]);
+        p.node.store().state_hash().unwrap()
+    };
+    let branch = dir.path().join("branches/main");
+    std::fs::remove_file(branch.join("state.db")).unwrap();
+    let _ = std::fs::remove_file(branch.join("state.db-wal"));
+    let _ = std::fs::remove_file(branch.join("state.db-shm"));
+    let p = common::start_proc(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            storage: Some(StorageConfig::new(dir.path().to_path_buf())),
+            ingress_ttl: Duration::from_millis(200),
+            ..NodeConfig::default()
+        },
+    );
+    assert_eq!(idempotency_keys(p.node.store()), ["new"]);
+    assert_eq!(p.node.store().state_hash().unwrap(), live);
+}
+
+/// A snapshot pass deletes the saved responses past the TTL before it copies
+/// the state, not after: the snapshot it publishes does not keep an outcome
+/// the live node no longer has, and its hash is the live one (#1563).
+#[test]
+fn a_snapshot_holds_no_response_its_pass_deletes() {
+    let dir = tempdir();
+    let p = old_and_new_responses(dir.path(), Duration::from_millis(200));
+    assert_eq!(idempotency_keys(p.node.store()), ["new", "old"]);
+    let m = p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
+    assert_eq!(idempotency_keys(p.node.store()), ["new"]);
+    assert_eq!(m.state_hash, p.node.store().state_hash().unwrap());
+    let snapshot = Store::open_snapshot_in_memory(
+        &dir.path()
+            .join("snapshots/main")
+            .join(format!("{:020}", m.lsn)),
+    )
+    .unwrap();
+    assert_eq!(idempotency_keys(&snapshot), ["new"]);
+    assert_eq!(snapshot.state_hash().unwrap(), m.state_hash);
+}
+
 /// A rewind during delivery holds its cut until matching durable completion.
 #[test]
 fn a_rewind_holds_retention_past_a_batch_in_flight() {

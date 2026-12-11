@@ -922,6 +922,15 @@ impl Node {
                 store.applied.get()
             )));
         }
+        // Retention deleted the saved responses past `[gateway]
+        // idempotency_ttl` without a record, and a replay inserts them and
+        // their pins again: they go before the node serves (#1563).
+        if let Err(e) = store
+            .db()
+            .expire_ingress(config.ingress_ttl.as_millis() as u64)
+        {
+            tracing::warn!(error = %e, "deleting the saved responses past the TTL failed");
+        }
         // Data written by another engine needs a passing `kronik upgrade
         // check` first (docs/design/m6-storage.md §7).
         let upgrade = Self::upgrade_at_start(&env, &config, &store)?;
