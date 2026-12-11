@@ -82,9 +82,19 @@ fn install(
     branch: &Path,
     fault: &dyn Fn(&str) -> std::io::Result<()>,
 ) -> Result<super::RestoreReport, super::ShipError> {
+    install_with(data, stage, branch, staged(), fault)
+}
+
+fn install_with(
+    data: &Path,
+    stage: &Path,
+    branch: &Path,
+    s: Staged,
+    fault: &dyn Fn(&str) -> std::io::Result<()>,
+) -> Result<super::RestoreReport, super::ShipError> {
     let ownership = kronik_privacy::key_source::lock_data(data).unwrap();
     let restore = ownership.begin_keystore_restore().unwrap();
-    install_staged(data, stage, "main", branch, staged(), restore, fault)
+    install_staged(data, stage, "main", branch, s, restore, fault)
 }
 
 fn at(syncs: &[PathBuf], path: &Path) -> usize {
@@ -250,4 +260,86 @@ fn put_back_refuses_a_name_outside_the_data_directory() {
     let err = super::put_back(dir.path(), &stage).unwrap_err();
     assert!(err.to_string().contains("escaped"), "{err}");
     assert!(!dir.path().parent().unwrap().join("escaped").exists());
+}
+
+/// A WAL-mode database at `path` that holds `value`, checkpointed and
+/// closed, or with `hot` that row only in a `-wal` no checkpoint has moved
+/// into the file: what a process killed before it closed leaves.
+fn store(path: &Path, value: &str, hot: bool) {
+    let src = tempfile::tempdir().unwrap();
+    let db = src.path().join("db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(v TEXT);")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (?1)", [value]).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if hot {
+        std::fs::copy(src.path().join("db-wal"), wal(path)).unwrap();
+    } else {
+        drop(conn);
+    }
+    std::fs::copy(&db, path).unwrap();
+}
+
+fn wal(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-wal", path.display()))
+}
+
+fn rows(path: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn.prepare("SELECT v FROM t").unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Issue #1529: the previous `-wal` of `secrets.db` and `keystore.db` is
+/// durably gone before the staged store takes the name, so a stop right
+/// after that rename does not replay the previous log into the restored
+/// file.
+#[test]
+fn a_stop_after_a_key_store_takes_its_name_does_not_replay_the_previous_wal() {
+    for name in ["secrets.db", "keystore.db"] {
+        let (dir, branch, stage) = layout();
+        let live = dir.path().join("keys").join(name);
+        store(&live, "previous", true);
+        store(&stage.join(name), "restored", false);
+        let mut s = staged();
+        if name == "keystore.db" {
+            s.keystore = "installed";
+        }
+        let err = install_with(dir.path(), &stage, &branch, s, &|step| {
+            if step == name {
+                Err(std::io::Error::other("injected after the rename"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected"), "{name}: {err}");
+        assert!(!wal(&live).exists(), "{name}: the previous WAL is left");
+        let keys = dir.path().join("keys");
+        assert!(install_syncs().contains(&keys), "{name}: keys/ not fsynced");
+        assert_eq!(rows(&live), ["restored"], "{name}");
+    }
+}
+
+/// A finished install leaves no previous WAL beside a restored store, and no
+/// previous store the stage does not hold (#1374).
+#[test]
+fn a_finished_install_leaves_no_previous_key_store_or_wal() {
+    let (dir, branch, stage) = layout();
+    let keys = dir.path().join("keys");
+    store(&keys.join("secrets.db"), "previous", true);
+    store(&keys.join("keystore.db"), "previous", true);
+    store(&stage.join("secrets.db"), "restored", false);
+    let mut s = staged();
+    s.without_keystore = true;
+    install_with(dir.path(), &stage, &branch, s, &|_| Ok(())).unwrap();
+    assert!(!wal(&keys.join("secrets.db")).exists());
+    assert_eq!(rows(&keys.join("secrets.db")), ["restored"]);
+    for name in ["keystore.db", "keystore.db-wal", "keystore.db-shm"] {
+        assert!(!keys.join(name).exists(), "{name}");
+    }
 }
