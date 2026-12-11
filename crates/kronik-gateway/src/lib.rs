@@ -846,7 +846,8 @@ fn turn_response_with(r: &TurnResult, blob_erased: impl Fn(&pb::BlobRef) -> bool
             // spill into the next response on the connection, or spoof one.
             // The contract is 200 to 599: an informational status is no final
             // response, and 600 and above are no HTTP status a client or a
-            // proxy in front of Kronik knows.
+            // proxy in front of Kronik knows. The runtime fails such a turn
+            // (#1576); this is for a record an older binary committed.
             let status = u16::try_from(h.status).unwrap_or(1000);
             if !(200..=599).contains(&status) {
                 // The actor's mistake, so not INTERNAL, which hides the message.

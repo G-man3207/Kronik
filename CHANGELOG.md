@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An HTTP response with a bad status or header fails the turn (#1576).**
+  `handle` could answer with a status outside 200 to 599, or a header whose
+  name or value the HTTP stack rejects (a value with a newline, say), and
+  the turn committed: its state writes, messages and timers were kept, while
+  the gateway told the client that the turn failed (`TURN_FAILED`, or 500
+  `INTERNAL` without the turn id for a header). A client that retried ran
+  the turn twice. The runtime now checks the status and the headers before
+  the turn is recorded, as it already did for an open's refusal and accept,
+  and fails the turn with `TURN_FAILED` and a message that names the status
+  or the header; nothing it buffered is kept. An open's refusal with such a
+  header fails the same way. A valid response is unchanged.
+
 - **A reseal wipes the plaintext it replaces (#1570).** `privacy reseal`
   replaced an erased subject's plain value with a tombstone, and a live
   subject's plain value with ciphertext, by dropping the plain buffer

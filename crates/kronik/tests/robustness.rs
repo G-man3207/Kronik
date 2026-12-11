@@ -323,10 +323,32 @@ fn an_actor_cannot_set_connection_headers_or_the_turn_id() {
         assert_eq!(status, 500, "{answered}");
         let body = String::from_utf8_lossy(&body);
         assert!(
-            body.contains("\"TURN_FAILED\"") && body.contains(&format!("status {answered},")),
+            body.contains("\"TURN_FAILED\"") && body.contains(&format!("status {answered};")),
             "{body}"
         );
     }
+    // A header the gateway cannot send fails the turn the same way, with the
+    // turn id, not as INTERNAL (#1576). `respond` makes `\n` a newline.
+    let (status, headers, body) = request(
+        &s.http,
+        "POST",
+        "/counter/b/respond",
+        "",
+        "200\nx-room: a\\nb\n\n",
+    );
+    assert_eq!(status, 500);
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("\"TURN_FAILED\"") && body.contains("invalid header \\\"x-room\\\""),
+        "{body}"
+    );
+    assert_eq!(header(&headers, "kronik-turn-id").len(), 1, "{headers:?}");
+    // Each of those turns incremented the counter; none committed it.
+    let (status, _, body) = request(&s.http, "GET", "/counter/b", "", "");
+    assert_eq!(
+        (status, String::from_utf8_lossy(&body).as_ref()),
+        (200, "0")
+    );
 }
 
 /// Over TCP the token is checked before the body is read: a bogus token with

@@ -500,15 +500,8 @@ fn open_outcome(
                     accept.headers.len()
                 ));
             }
-            for h in &accept.headers {
-                if http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
-                    || http::HeaderValue::from_str(&h.value).is_err()
-                {
-                    return bad(format!(
-                        "the open's accept has an invalid header {:?}",
-                        h.name
-                    ));
-                }
+            if let Some(name) = invalid_header(&accept.headers) {
+                return bad(format!("the open's accept has an invalid header {name:?}"));
             }
             if let Some(s) = &accept.subject
                 && !kronik_proto::blobs::valid_subject(s)
@@ -539,6 +532,19 @@ fn open_outcome(
     }
 }
 
+/// The name of the first header the gateway could not send: one whose name
+/// `HeaderName` or whose value `HeaderValue::from_str` rejects, such as a
+/// value with a newline.
+fn invalid_header(headers: &[types::Header]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|h| {
+            http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
+                || http::HeaderValue::from_str(&h.value).is_err()
+        })
+        .map(|h| h.name.as_str())
+}
+
 fn failed(kind: pb::OutcomeKind, code: &str, message: String) -> pb::Outcome {
     pb::Outcome {
         kind: kind as i32,
@@ -549,9 +555,9 @@ fn failed(kind: pb::OutcomeKind, code: &str, message: String) -> pb::Outcome {
 }
 
 /// The outcome of a turn that returned `output`. A blob body must be one of
-/// the turn's references (`refs`; None: blobs are off). A response's headers
-/// are capped like an open accept, and each is charged for the subject
-/// copied onto it.
+/// the turn's references (`refs`; None: blobs are off). A response's status
+/// is from 200 to 599, its headers are valid and capped like an open accept,
+/// and each is charged for the subject copied onto it.
 fn committed(
     output: types::Output,
     subject: Option<String>,
@@ -604,6 +610,19 @@ fn committed(
             Some(pb::outcome::Output::Reply(message_to_pb(m, subject, blobs)))
         }
         types::Output::Http(r) => {
+            // Checked before the turn is recorded, as for an open refusal or
+            // accept: the gateway could not send it, and a client told the
+            // turn failed must not find its writes committed (#1576).
+            if !(200..=599).contains(&r.status) {
+                return failed(
+                    pb::OutcomeKind::Trap,
+                    "TURN_FAILED",
+                    format!(
+                        "the response has status {}; answer with a status from 200 to 599",
+                        r.status
+                    ),
+                );
+            }
             let header_bytes: usize = r.headers.iter().map(|h| h.name.len() + h.value.len()).sum();
             if r.headers.len() > MAX_ACCEPT_HEADERS || header_bytes > MAX_ACCEPT_HEADER_BYTES {
                 return failed(
@@ -614,6 +633,13 @@ fn committed(
                          {MAX_ACCEPT_HEADERS} headers of {MAX_ACCEPT_HEADER_BYTES} bytes",
                         r.headers.len()
                     ),
+                );
+            }
+            if let Some(name) = invalid_header(&r.headers) {
+                return failed(
+                    pb::OutcomeKind::Trap,
+                    "TURN_FAILED",
+                    format!("the response has an invalid header {name:?}"),
                 );
             }
             let body = match r.body {
@@ -1125,5 +1151,98 @@ mod tests {
         // No subject: the header copies cost nothing, even on an empty budget.
         let plain = response(vec![hdr("a", "b")], None, 0);
         assert_eq!(plain.kind, pb::OutcomeKind::Committed as i32, "{plain:?}");
+    }
+
+    fn answer(status: u16, headers: Vec<types::Header>) -> pb::Outcome {
+        committed(
+            types::Output::Http(types::HttpResponse {
+                status,
+                headers,
+                body: types::HttpBody::Inline(Vec::new()),
+            }),
+            None,
+            1 << 20,
+            None,
+            &budget(),
+        )
+    }
+
+    fn refuse(status: u16, headers: Vec<types::Header>) -> pb::Outcome {
+        open_outcome(
+            conn_wit::OpenReply::Refuse(types::HttpResponse {
+                status,
+                headers,
+                body: types::HttpBody::Inline(Vec::new()),
+            }),
+            &[],
+            conn_wit::Protocol::Websocket,
+            None,
+            1 << 20,
+            None,
+            &budget(),
+        )
+    }
+
+    fn turn_failed(outcome: &pb::Outcome, text: &str) {
+        assert_eq!(outcome.kind, pb::OutcomeKind::Trap as i32, "{outcome:?}");
+        assert_eq!(outcome.error_code, "TURN_FAILED", "{outcome:?}");
+        assert!(outcome.output.is_none(), "{outcome:?}");
+        assert!(
+            outcome.message.contains(text),
+            "{text}: {}",
+            outcome.message
+        );
+    }
+
+    /// #1576: a response the gateway could not send fails the turn before it
+    /// is recorded, as an open's refusal or accept does.
+    #[test]
+    fn a_response_with_a_bad_status_or_header_fails_the_turn() {
+        for status in [0, 100, 101, 199, 600, 999, u16::MAX] {
+            turn_failed(
+                &answer(status, Vec::new()),
+                &format!("the response has status {status}; answer with a status from 200 to 599"),
+            );
+        }
+        for (name, value) in [
+            ("x-room", "a\nb"),
+            ("x-room", "a\rb"),
+            ("x-room", "a\u{7f}"),
+            ("bad name", "v"),
+            ("x:room", "v"),
+            ("", "v"),
+        ] {
+            turn_failed(
+                &answer(200, vec![hdr("x-ok", "1"), hdr(name, value)]),
+                &format!("the response has an invalid header {name:?}"),
+            );
+            // A refusal is a response too.
+            turn_failed(
+                &refuse(403, vec![hdr(name, value)]),
+                &format!("the response has an invalid header {name:?}"),
+            );
+        }
+        // A tab and bytes above ASCII are values the gateway can send.
+        for status in [200, 404, 599] {
+            let ok = answer(
+                status,
+                vec![
+                    hdr("x-room", "ok"),
+                    hdr("x-tab", "a\tb"),
+                    hdr("x-name", "é"),
+                ],
+            );
+            assert_eq!(ok.kind, pb::OutcomeKind::Committed as i32, "{ok:?}");
+            let Some(pb::outcome::Output::Http(http)) = &ok.output else {
+                panic!("{ok:?}");
+            };
+            assert_eq!(http.status, u32::from(status));
+            assert_eq!(http.headers[0].name, "x-room");
+        }
+        // A refusal keeps its own wording for a status.
+        turn_failed(
+            &refuse(100, Vec::new()),
+            "the open's refusal has status 100; refuse with a status from 200 to 599",
+        );
     }
 }

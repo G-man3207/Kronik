@@ -745,11 +745,23 @@ export!(TestActor);
 
 // `respond` (feature `respond`) answers with the HTTP response its request
 // body spells out, `<status>\n<name>: <value>\n...\n\n<body>`, for the
-// gateway's tests of what an actor may not set. Its hook in `handle` shares
-// a line, and this code is below `export!` and compiled only with the
+// gateway's tests of what an actor may not set; a `\n` written in a value is
+// a newline. It also increments the counter and sends itself a `note`, which
+// a response the host refuses must not commit (#1576). Its hook in `handle`
+// shares a line, and this code is below `export!` and compiled only with the
 // feature, so the other guests keep their bytes.
 #[cfg(feature = "respond")]
 fn respond(body: &[u8]) -> HttpResponse {
+    let n = increment();
+    messaging::send(
+        &context::self_ref(),
+        &Message {
+            name: "note".to_string(),
+            content_type: "text/plain".to_string(),
+            body: n.to_string().into_bytes(),
+            blobs: Vec::new(),
+        },
+    );
     let text = String::from_utf8_lossy(body);
     let (head, rest) = text.split_once("\n\n").unwrap_or((text.as_ref(), ""));
     let mut lines = head.lines();
@@ -758,7 +770,7 @@ fn respond(body: &[u8]) -> HttpResponse {
         .filter_map(|l| l.split_once(": "))
         .map(|(name, value)| kronik::actor::types::Header {
             name: name.to_string(),
-            value: value.to_string(),
+            value: value.replace("\\n", "\n"),
         })
         .collect();
     HttpResponse {
