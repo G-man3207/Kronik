@@ -670,12 +670,9 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config.config)?;
     let dry_run = args.mutation.dry_run;
     // Nothing here needs root: as root over the nonroot service's directory,
-    // everything is written as its owner. A dry run checks the owner and
-    // writes nothing.
-    let owner = data_owner(&config)?;
-    if !dry_run {
-        become_owner(owner)?;
-    }
+    // everything is read and written as its owner. A dry run gives up root
+    // too, before it locks or reads that tree, and writes nothing (#1534).
+    become_owner(data_owner(&config)?)?;
     // No daemon runs on a data directory that does not exist, and a dry run
     // does not make it.
     let _lock = if dry_run && !config.server.data_dir.exists() {
@@ -690,7 +687,7 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
     let gateway = gateway_of(&config, &args.advertise, args.gateway)?;
     // The actors the node has so far, which stay on shard 0 with their
     // history: committed records of the log's term 0.
-    let pinned = runtime()?.block_on(pinned_actors(&config, args.shards))?;
+    let pinned = runtime()?.block_on(pinned_actors(&config, args.shards, dry_run))?;
     if dry_run {
         print!(
             "{}",
@@ -804,7 +801,15 @@ const PINNED_PER_RECORD: usize = 10_000;
 
 /// The actors the node's log names, which stay on shard 0 in a cluster of
 /// several shards; none for one shard, which holds every actor. Reads only.
-async fn pinned_actors(config: &Config, shards: u32) -> anyhow::Result<Vec<pb::ActorRef>> {
+///
+/// A dry run reads the segments as `audit verify` does: a link, a FIFO, a
+/// second hard link or an oversized file in a segment's place fails the read
+/// at once, so a plan cannot hang while it holds the data lock (#1534).
+async fn pinned_actors(
+    config: &Config,
+    shards: u32,
+    dry_run: bool,
+) -> anyhow::Result<Vec<pb::ActorRef>> {
     let dir = config.server.data_dir.join("branches/main/log");
     let mut actors = BTreeSet::new();
     if shards > 1 && dir.exists() {
@@ -818,7 +823,15 @@ async fn pinned_actors(config: &Config, shards: u32) -> anyhow::Result<Vec<pb::A
                 actors.insert((a.kind.clone(), a.key.clone()));
             }
         };
-        let env = Env::real(tokio::runtime::Handle::current());
+        let real = Env::real(tokio::runtime::Handle::current());
+        let env = if dry_run {
+            Env {
+                fs: Arc::new(crate::cli::audit::RegularFiles(real.clone())),
+                ..real
+            }
+        } else {
+            real
+        };
         kronik_log::LogReader::new(env, dir, "main")
             .read(1, u64::MAX, |c| {
                 match &c.record {
@@ -5544,7 +5557,7 @@ mod tests {
         let dir = data.path().join("branches/main/log");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(kronik_log::segment_name(41)), b"").unwrap();
-        let err = pinned_actors(&config, 4).await.unwrap_err();
+        let err = pinned_actors(&config, 4, false).await.unwrap_err();
         assert!(err.to_string().contains("starts at lsn 41"), "{err}");
         assert_eq!(cluster_error(err).code, ErrorCode::BadRequest);
     }
@@ -6110,6 +6123,52 @@ mod tests {
                 .message
                 .contains("already a cluster member")
         );
+    }
+
+    /// #1534: a dry run reads the log as `audit verify` does. A link, a FIFO
+    /// or a second hard link in a segment's place fails the plan at once,
+    /// without reading what it names, and the data lock goes with it. The
+    /// root tests in `crates/kronik/tests/restore_drop.rs` rehearse it over
+    /// another user's directory.
+    #[test]
+    fn init_dry_run_reads_no_link_fifo_or_second_link_in_the_log() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let log = data.join("branches/main/log");
+        std::fs::create_dir_all(&log).unwrap();
+        let config = config_at(root.path(), &data, "");
+        let plain = root.path().join("plain");
+        std::fs::write(&plain, b"not a segment").unwrap();
+        let segment = log.join(kronik_log::segment_name(1));
+        for why in ["symbolic link", "FIFO", "2 hard links"] {
+            match why {
+                "symbolic link" => std::os::unix::fs::symlink(&plain, &segment).unwrap(),
+                "FIFO" => rustix::fs::mkfifoat(
+                    rustix::fs::CWD,
+                    &segment,
+                    rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                )
+                .unwrap(),
+                _ => std::fs::hard_link(&plain, &segment).unwrap(),
+            }
+            let args = init_args(
+                &config,
+                4,
+                Mutation {
+                    reason: Some("plan".into()),
+                    dry_run: true,
+                },
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(init(args).map_err(|e| chain_line(&e))));
+            let err = rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("the dry run waits on a {why}"))
+                .expect_err(why);
+            assert!(err.contains(why), "{why}: {err}");
+            drop(kronik_privacy::key_source::lock_data(&data).expect("the lock is free"));
+            std::fs::remove_file(&segment).unwrap();
+        }
     }
 
     /// #1196: the plan names the shards, member 1's addresses, the actors

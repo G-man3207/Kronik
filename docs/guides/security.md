@@ -625,6 +625,12 @@ a regular file with one link and at most 4 GiB, without following a link or
 waiting on a FIFO, so a link to a file that only root may read, or a FIFO in a
 segment's place, fails the command.
 
+`sudo kronik cluster init` gives up root for the data directory's owner before
+it locks or reads that directory, also with `--dry-run`. The dry run reads the
+log's segments as `kronik audit verify` does, so a link, a FIFO or a second
+hard link in a segment's place fails the plan at once instead of reading a
+file of root's or hanging with the data directory's lock held.
+
 On a nonroot installation, check the host with `sudo kronik doctor --rootless`.
 Plain `kronik doctor` run as root checks the host as root, by path, also in the
 service user's directories (the run directory, the data directory's key

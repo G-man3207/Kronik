@@ -1217,3 +1217,156 @@ fn audit_verify_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_user
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     assert_eq!(json(&output)["complete"], false, "{}", text(&output));
 }
+
+/// The world of `kronik cluster init --dry-run` as root: the data directory of
+/// a node that served, given to the service user, and a configuration of
+/// root's that names it. Returns the command's arguments.
+fn init_world(world: &World) -> Vec<String> {
+    let (source, _) = bucket::node_directory();
+    let copied = Command::new("cp")
+        .args(["-a", &format!("{}/.", source.path().display())])
+        .arg(&world.data)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    mkdir(&world.data, 0o700);
+    give_to_the_owner(&world.data);
+    let config = world.dir.path().join("kronik.toml");
+    std::fs::write(
+        &config,
+        format!("[server]\ndata_dir = \"{}\"\n", world.data.display()),
+    )
+    .unwrap();
+    [
+        "cluster",
+        "init",
+        "--config",
+        &config.display().to_string(),
+        "--advertise",
+        "192.0.2.1:7480",
+        "--reason",
+        "plan",
+        "--dry-run",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// `kronik cluster init --dry-run` with the default 256 shards, which reads
+/// the log for the actors that stay on shard 0.
+fn init_dry_run(world: &World, args: &[String]) -> Command {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    world.kronik(&args, &[])
+}
+
+/// The plan of a dry run that succeeded.
+fn plan(output: &Output) -> String {
+    assert!(output.status.success(), "{}", text(output));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The error text of a dry run that failed.
+fn init_refusal(output: &Output) -> String {
+    assert!(!output.status.success(), "{}", text(output));
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// #1534: run as root over the nonroot service's directory, the dry run gives
+/// up root before it locks or reads that tree, as `init` does. A segment only
+/// root may read is not read; an ordinary log still gives the plan, and
+/// nothing is written.
+#[test]
+fn cluster_init_dry_run_as_root_reads_the_service_users_log_as_its_owner() {
+    let Some(world) = World::bare() else { return };
+    let args = init_world(&world);
+    let before = world.listing();
+    let shown = plan(&run(init_dry_run(&world, &args)));
+    assert!(shown.contains("cluster of 256 shards"), "{shown}");
+    assert!(
+        !shown.contains("actors    0 "),
+        "the log was not read: {shown}"
+    );
+    assert_eq!(world.listing(), before, "{shown}");
+
+    let first = segments(&world.data)[0].clone();
+    let mode = std::fs::metadata(&first).unwrap().permissions();
+    chown(&first, 0, 0);
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let message = init_refusal(&run(init_dry_run(&world, &args)));
+    assert!(message.contains("Permission denied"), "{message}");
+    chown(&first, OWNER, OWNER);
+    std::fs::set_permissions(&first, mode).unwrap();
+    assert_eq!(plan(&run(init_dry_run(&world, &args))), shown);
+    assert_eq!(world.listing(), before);
+}
+
+/// #1534: a link, a FIFO or a second hard link in a segment's place fails the
+/// dry run without reading what it names and without waiting, and the data
+/// lock is not held afterwards: the same plan runs again once the segment is
+/// back.
+#[test]
+fn cluster_init_dry_run_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_users_log() {
+    let Some(world) = World::bare() else { return };
+    let args = init_world(&world);
+    let shown = plan(&run(init_dry_run(&world, &args)));
+    let first = segments(&world.data)[0].clone();
+    let saved = world.dir.path().join("saved.seg");
+    std::fs::rename(&first, &saved).unwrap();
+
+    // A link to a file of root's in a directory only root enters: neither
+    // root nor the owner opens it.
+    let closed = world.dir.path().join("closed");
+    mkdir(&closed, 0o700);
+    let target = closed.join("secret");
+    std::fs::write(&target, b"bytes of root's own").unwrap();
+    symlink(&target, &first).unwrap();
+    std::os::unix::fs::lchown(&first, Some(OWNER), Some(OWNER)).unwrap();
+    let watch = Watch::on(&target);
+    let output = run(init_dry_run(&world, &args));
+    let message = init_refusal(&output);
+    assert!(message.contains("symbolic link"), "{message}");
+    assert_eq!(
+        watch.events(),
+        0,
+        "the file was opened through the link: {}",
+        text(&output)
+    );
+    std::fs::read(&target).unwrap();
+    assert!(watch.events() > 0, "the watch sees no open at all");
+
+    // A FIFO there fails the dry run at once; it does not wait for a writer
+    // while it holds the data lock.
+    std::fs::remove_file(&first).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &first,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    chown(&first, OWNER, OWNER);
+    let mut child = init_dry_run(&world, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("cluster init --dry-run waits on a FIFO in the place of a segment");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let message = init_refusal(&child.wait_with_output().unwrap());
+    assert!(message.contains("FIFO"), "{message}");
+
+    // A second link to the segment is refused, too.
+    std::fs::remove_file(&first).unwrap();
+    std::fs::hard_link(&saved, &first).unwrap();
+    let message = init_refusal(&run(init_dry_run(&world, &args)));
+    assert!(message.contains("2 hard links"), "{message}");
+
+    // With the segment back, the same plan: no lock was left behind.
+    std::fs::remove_file(&saved).unwrap();
+    assert_eq!(plan(&run(init_dry_run(&world, &args))), shown);
+}
