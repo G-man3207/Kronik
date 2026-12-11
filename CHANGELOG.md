@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A reseal wipes the plaintext it replaces (#1570).** `privacy reseal`
+  replaced an erased subject's plain value with a tombstone, and a live
+  subject's plain value with ciphertext, by dropping the plain buffer
+  without zeroizing it, and the seal path encrypted an ordinary clone of the
+  bytes that was dropped the same way. Both paths now zeroize the plain value
+  they take out, as sealing a value at record time already did, and the
+  seal path encrypts the value it holds instead of a clone. What a reseal
+  writes is unchanged: an erased subject's value is still a tombstone and a
+  live subject's still opens as its bytes.
+
 - **A scrub-only copy that does not open is replaced once the backend
   serves the version again (#1569).** When a recorded external version's
   copy in `keys/secrets.db` did not open (a damaged store), the inventory
