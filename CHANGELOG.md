@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`scripts/cluster-leave.py` ends when the stop of the member that left
+  times out (#1537).** A `systemctl stop kronik` that took longer than 60
+  seconds raised in the leave thread before it ended the load, so the
+  script kept sending increments and never printed its summary, and the
+  nightly `cluster` job ran until its own timeout. The stop now has 300
+  seconds, past systemd's default stop timeout, and a stop that times out
+  or fails still ends the load and fails the run, with the leave's result
+  and the stop's outcome in the summary.
+
 - **`audit verify` no longer follows a link, waits on a FIFO or copies a
   sparse file in the service user's `keys` or `file://` sink (#1536).** Run
   as root over the nonroot service's data directory, the command gives up
