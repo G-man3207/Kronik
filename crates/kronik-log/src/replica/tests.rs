@@ -161,7 +161,7 @@ async fn a_follower_holds_the_leaders_entries_byte_for_byte() {
         .unwrap();
     while replica.next_lsn() <= 40 {
         let from = replica.next_lsn();
-        let (bytes, n) = reader.read(from, 40, 100).await.unwrap().unwrap();
+        let (bytes, n) = reader.read(from, 40, 100, true).await.unwrap().unwrap();
         assert!(n >= 1);
         assert_eq!(replica.append(from, bytes).await.unwrap(), from + n - 1);
     }
@@ -233,7 +233,7 @@ async fn a_reader_serves_what_a_segment_gained_after_it_read_it_active() {
         replica.append_record(&policy(n)).await.unwrap();
     }
     // The active segment, read while it holds three entries.
-    let (_, read) = reader.read(1, 3, usize::MAX).await.unwrap().unwrap();
+    let (_, read) = reader.read(1, 3, usize::MAX, true).await.unwrap().unwrap();
     assert_eq!(read, 3);
     // It gains entries, then closes: the next segment starts.
     let mut n = 3;
@@ -244,12 +244,48 @@ async fn a_reader_serves_what_a_segment_gained_after_it_read_it_active() {
     let end = crate::segment_starts(&c.dir).unwrap()[1] - 1;
     assert!(end > 3, "the first segment ends at {end}");
     // What it gained is in the log, as a reader that never read it finds.
-    let got = reader.read(4, end, usize::MAX).await.unwrap();
+    let got = reader.read(4, end, usize::MAX, true).await.unwrap();
     let (bytes, count) = got.expect("entries 4 on are in the log");
     assert_eq!(count, end - 3);
     let mut fresh = EnvelopeReader::new(env.clone(), c.dir.clone());
-    let want = fresh.read(4, end, usize::MAX).await.unwrap().unwrap();
+    let want = fresh.read(4, end, usize::MAX, true).await.unwrap().unwrap();
     assert_eq!((bytes, count), want);
+}
+
+/// A read leaves the entry that would take it past its byte cap, uncopied,
+/// and the first one too when it may not come alone (#1541).
+#[tokio::test]
+async fn a_byte_cap_leaves_the_entry_that_crosses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 1 << 20);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    let mut sizes = Vec::new();
+    for n in 1..=3 {
+        sizes.push(replica.append_record(&policy(n)).await.unwrap().1.len());
+    }
+    let mut reader = EnvelopeReader::new(env, c.dir.clone());
+    let two = sizes[0] + sizes[1];
+    for at_least_one in [true, false] {
+        let (bytes, n) = reader
+            .read(1, 3, two + sizes[2] - 1, at_least_one)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((n, bytes.len()), (2, two));
+    }
+    let (bytes, n) = reader
+        .read(1, 3, sizes[0] - 1, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((n, bytes.len()), (1, sizes[0]));
+    let (bytes, n) = reader
+        .read(1, 3, sizes[0] - 1, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((n, bytes.len()), (0, 0));
 }
 
 /// A privacy reseal rewrites a closed segment in place. The reader keeps
@@ -269,7 +305,11 @@ async fn a_rewritten_closed_segment_is_served_only_after_its_cache_is_dropped() 
     let starts = crate::segment_starts(&c.dir).unwrap();
     let (start, end) = (starts[0], starts[1] - 1);
     let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
-    let cached = reader.read(start, end, usize::MAX).await.unwrap().unwrap();
+    let cached = reader
+        .read(start, end, usize::MAX, true)
+        .await
+        .unwrap()
+        .unwrap();
     let path = c.dir.join(crate::segment_name(start));
     let rewrite = |suffix: &'static str| {
         crate::rewrite_segment(&path, move |_lsn, record| {
@@ -283,26 +323,44 @@ async fn a_rewritten_closed_segment_is_served_only_after_its_cache_is_dropped() 
     };
     rewrite("-b");
     assert_eq!(
-        reader.read(start, end, usize::MAX).await.unwrap().unwrap(),
+        reader
+            .read(start, end, usize::MAX, true)
+            .await
+            .unwrap()
+            .unwrap(),
         cached,
         "the cache keeps the pre-rewrite image until it is told"
     );
     reader.forget_segment(start);
-    let fresh = reader.read(start, end, usize::MAX).await.unwrap().unwrap();
+    let fresh = reader
+        .read(start, end, usize::MAX, true)
+        .await
+        .unwrap()
+        .unwrap();
     assert_ne!(fresh, cached);
     let mut disk = EnvelopeReader::new(env.clone(), c.dir.clone());
     assert_eq!(
         fresh,
-        disk.read(start, end, usize::MAX).await.unwrap().unwrap()
+        disk.read(start, end, usize::MAX, true)
+            .await
+            .unwrap()
+            .unwrap()
     );
     // Truncate and snapshot install still drop the reader through forget().
     rewrite("-c");
     reader.forget();
-    let after = reader.read(start, end, usize::MAX).await.unwrap().unwrap();
+    let after = reader
+        .read(start, end, usize::MAX, true)
+        .await
+        .unwrap()
+        .unwrap();
     disk.forget();
     assert_eq!(
         after,
-        disk.read(start, end, usize::MAX).await.unwrap().unwrap()
+        disk.read(start, end, usize::MAX, true)
+            .await
+            .unwrap()
+            .unwrap()
     );
     assert_ne!(after, fresh);
 }
@@ -381,8 +439,8 @@ async fn a_failed_directory_sync_during_trim_is_repaired_by_the_next_listing() {
 
     // The missing LSN is before the log, not a hole in one that still starts there.
     let mut reader = EnvelopeReader::new(env, c.dir.clone());
-    assert!(reader.read(gone, gone, 1024).await.unwrap().is_none());
-    assert!(reader.read(kept, kept, 1024).await.unwrap().is_some());
+    assert!(reader.read(gone, gone, 1024, true).await.unwrap().is_none());
+    assert!(reader.read(kept, kept, 1024, true).await.unwrap().is_some());
 
     // A deletion whose directory sync succeeds still advances one segment.
     let next = crate::segment_starts(&c.dir).unwrap()[1];
@@ -422,19 +480,19 @@ async fn a_damaged_closed_segment_is_not_a_short_envelope_read() {
     let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
     // `upto` past this segment: the read ends on the footer, not on `upto`.
     let (_, across) = reader
-        .read(closed_start, next_start + 5, usize::MAX)
+        .read(closed_start, next_start + 5, usize::MAX, true)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(across, next_start - closed_start);
     let (_, one) = reader
-        .read(closed_start, next_start - 1, 1)
+        .read(closed_start, next_start - 1, 1, true)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(one, 1);
     let (_, rest) = reader
-        .read(closed_start + one, next_start - 1, usize::MAX)
+        .read(closed_start + one, next_start - 1, usize::MAX, true)
         .await
         .unwrap()
         .unwrap();
@@ -445,20 +503,20 @@ async fn a_damaged_closed_segment_is_not_a_short_envelope_read() {
     std::fs::write(&path, &bad).unwrap();
     let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
     let err = reader
-        .read(closed_start, next_start - 1, usize::MAX)
+        .read(closed_start, next_start - 1, usize::MAX, true)
         .await
         .unwrap_err();
     assert!(err.to_string().starts_with("STORAGE_CORRUPT"), "{err}");
     // The cap stops on the undamaged first entry. The resume includes the flip.
     let (_, capped) = reader
-        .read(closed_start, next_start - 1, 1)
+        .read(closed_start, next_start - 1, 1, true)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(capped, 1);
     assert!(matches!(
         reader
-            .read(closed_start + capped, next_start - 1, usize::MAX)
+            .read(closed_start + capped, next_start - 1, usize::MAX, true)
             .await,
         Err(LogError::Corrupt(_))
     ));
@@ -483,13 +541,13 @@ async fn a_damaged_closed_segment_is_not_a_short_envelope_read() {
     std::fs::write(&active_path, &torn).unwrap();
     let mut reader = EnvelopeReader::new(env, c.dir.clone());
     let (_, before) = reader
-        .read(active, last - 1, usize::MAX)
+        .read(active, last - 1, usize::MAX, true)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(before, last - active);
     assert!(matches!(
-        reader.read(active, last, usize::MAX).await,
+        reader.read(active, last, usize::MAX, true).await,
         Err(LogError::Corrupt(_))
     ));
 }

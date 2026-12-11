@@ -63,6 +63,9 @@ struct Sim {
     planted: Option<Planted>,
     /// Leaders change the membership now and then ([`changed`]).
     changes: bool,
+    /// Appends now and then go short of what the core named, as a driver
+    /// sends them when the entries do not fit one message (#1541).
+    short: bool,
 }
 
 fn cfg(id: NodeId, seed: u64) -> Config {
@@ -115,6 +118,7 @@ impl Sim {
             installs: None,
             planted: None,
             changes: false,
+            short: false,
         }
     }
 
@@ -187,7 +191,23 @@ impl Sim {
         let commit = raft.commit();
         let leader_term = (raft.role() == Role::Leader).then(|| raft.term());
         let log = rep.log.clone();
-        for env in out {
+        for mut env in out {
+            if let Msg::Append {
+                prev_index,
+                terms,
+                configs,
+                ..
+            } = &mut env.msg
+                && self.short
+                && terms.len() > 1
+                && self.rng.chance(500)
+            {
+                let named = *prev_index + terms.len() as u64;
+                let sent = *prev_index + 1 + self.rng.below(terms.len() as u64 - 1);
+                terms.truncate((sent - *prev_index) as usize);
+                configs.retain(|(i, _)| *i <= sent);
+                raft.sent_through(env.to, named, sent);
+            }
             let data = match &env.msg {
                 Msg::Append {
                     prev_index, terms, ..
@@ -631,6 +651,17 @@ fn three_replicas_stay_safe_under_faults_and_converge() {
         installs > 0 || std::env::var("KRONIK_RAFT_SEED").is_ok(),
         "no replica installed a snapshot"
     );
+}
+
+/// Appends go short of what the core named and the driver moves the
+/// cursor back to what it sent (#1541): still safe, and still converging.
+#[test]
+fn short_appends_stay_safe_under_faults_and_converge() {
+    for seed in seeds().into_iter().take(243) {
+        let mut sim = Sim::new(seed, &[1, 2, 3]);
+        sim.short = true;
+        faults_then_converge(sim, seed, None);
+    }
 }
 
 #[test]
@@ -1780,4 +1811,93 @@ fn a_timeout_now_held_past_an_aborted_transfer_does_not_depose_the_leader() {
     }
     assert_eq!(sim.leader(), Some(leader));
     assert_eq!(sim.nodes[&leader].raft.as_ref().unwrap().term(), term);
+}
+
+/// Node 1 leading node 2, which holds the leader's first entry: replicating,
+/// not probing.
+fn leader_of_two() -> Raft {
+    let p = Persistent {
+        configs: vec![(0, Membership::voters([1, 2]))],
+        ..Persistent::default()
+    };
+    let mut raft = Raft::new(Config::new(1, 1), p, 0, 0);
+    while raft.role() != Role::PreCandidate {
+        raft.tick();
+    }
+    for msg in [
+        Msg::PreVoteReply { granted: true },
+        Msg::VoteReply { granted: true },
+    ] {
+        raft.step(Envelope {
+            from: 2,
+            to: 1,
+            term: 1,
+            msg,
+        })
+        .unwrap();
+    }
+    assert_eq!(raft.role(), Role::Leader);
+    raft.step(success(1)).unwrap();
+    raft.take_messages();
+    raft
+}
+
+/// Node 2's success through `index`.
+fn success(index: Index) -> Envelope {
+    Envelope {
+        from: 2,
+        to: 1,
+        term: 1,
+        msg: Msg::AppendReply {
+            ok: true,
+            index,
+            hint: 0,
+            probe: 0,
+            matched: 0,
+        },
+    }
+}
+
+/// The ranges `(prev_index, entries)` of the appends `raft` sends.
+fn appends(raft: &mut Raft) -> Vec<(Index, usize)> {
+    raft.take_messages()
+        .into_iter()
+        .filter_map(|env| match env.msg {
+            Msg::Append {
+                prev_index, terms, ..
+            } => Some((prev_index, terms.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn next_of(raft: &Raft, id: NodeId) -> Index {
+    raft.peers().into_iter().find(|p| p.id == id).unwrap().next
+}
+
+/// An append the driver sends short of what the core named, because the
+/// rest did not fit one message, leaves the follower's cursor after what it
+/// sent: the success is followed by the entries after it, not by an append
+/// past the follower's log that it refuses (#1541).
+#[test]
+fn a_short_append_leaves_the_cursor_after_what_was_sent() {
+    let mut raft = leader_of_two();
+    raft.propose(20).unwrap();
+    assert_eq!(appends(&mut raft), [(1, 20)]);
+    raft.sent_through(2, 21, 6);
+    assert_eq!(next_of(&raft, 2), 7);
+    raft.step(success(6)).unwrap();
+    assert_eq!(appends(&mut raft), [(6, 15)]);
+    // A stale success of an older range does not rewind the newer append.
+    raft.step(success(3)).unwrap();
+    assert_eq!(next_of(&raft, 2), 22);
+
+    // A newer append to the follower is queued behind the short one: it
+    // starts past what was named, and the cursor stays with it.
+    let mut raft = leader_of_two();
+    raft.propose(20).unwrap();
+    raft.propose(5).unwrap();
+    assert_eq!(appends(&mut raft), [(1, 20), (21, 5)]);
+    raft.sent_through(2, 21, 6);
+    assert_eq!(next_of(&raft, 2), 27);
 }

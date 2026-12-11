@@ -134,7 +134,7 @@ fn a_follower_starts_from_its_leaders_snapshot_in_its_own_segments() {
         let mut copy = async |upto: Lsn| {
             while replica.next_lsn() <= upto {
                 let next = replica.next_lsn();
-                let (bytes, _) = reader.read(next, upto, 500).await.unwrap().unwrap();
+                let (bytes, _) = reader.read(next, upto, 500, true).await.unwrap().unwrap();
                 replica.append(next, bytes).await.unwrap();
             }
         };
