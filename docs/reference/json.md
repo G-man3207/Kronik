@@ -1318,6 +1318,10 @@ below it was is unknown, and `frames_written` is null.
       "minimum": 0,
       "type": "integer"
     },
+    "configuration_index": {
+      "minimum": 0,
+      "type": "integer"
+    },
     "durable_index": {
       "minimum": 0,
       "type": "integer"
@@ -1371,6 +1375,7 @@ below it was is unknown, and `frames_written` is null.
     "durable_index",
     "voters",
     "learners",
+    "configuration_index",
     "backfilling"
   ],
   "type": "object"

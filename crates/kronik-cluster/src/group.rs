@@ -64,7 +64,12 @@ pub struct GroupStatus {
     pub commit: Index,
     pub last: Index,
     pub persisted: Index,
+    /// The latest configuration in the log, in force here once appended.
     pub membership: Membership,
+    /// The index of [`GroupStatus::membership`]. While `commit` is below it,
+    /// the configuration may not be on a majority, and the one before it is
+    /// still the committed one (#1540).
+    pub membership_index: Index,
     pub peers: Vec<PeerStatus>,
     /// A leader whose first entry of its term committed.
     pub ready: bool,
@@ -1327,6 +1332,7 @@ impl Driver {
             last: self.raft.last_index(),
             persisted: self.raft.persisted(),
             membership: self.raft.membership(),
+            membership_index: self.raft.membership_index(),
             peers: self.raft.peers(),
             ready: self.raft.leader_ready(),
             writer: self.writer.is_some(),

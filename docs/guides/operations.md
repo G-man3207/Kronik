@@ -1381,8 +1381,11 @@ leader may have committed the turn although its answer was lost: run
 message, not a retry of the first.
 
 To take a member out, run `kronik cluster leave --reason <REASON>` on it
-while its daemon runs; it returns once every shard has removed the member,
-and then you stop the daemon. With `--dry-run` it prints the shards that
+while its daemon runs; it returns once every shard's removal of the member
+has committed, and then you stop the daemon. A removal that a leader has
+appended but a majority of the new voters does not hold yet still counts the
+member: stopping it then could leave the shard without a quorum, so the
+command keeps waiting. With `--dry-run` it prints the shards that
 have the member and the ones it leads, which it would hand over first. If that daemon has not answered once, the command fails within
 a few seconds with `UNAVAILABLE` and names the address, instead of waiting
 the three minutes. After a first answer it waits through the restart that

@@ -529,6 +529,54 @@ async fn follower_drops_a_silent_leader() {
     );
 }
 
+/// #1540: a leader's status shows a configuration from when it appends it,
+/// with its index, and its commit stays below that index until a majority of
+/// the new voters holds the entry. `kronik cluster leave` waits for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_configuration_shows_its_index_and_commits_only_on_a_majority() {
+    within(configuration_held_from_a_voter())
+        .await
+        .expect("in time");
+}
+
+async fn configuration_held_from_a_voter() {
+    let c = Cluster::start(3).await;
+    let leader = c.leader().await;
+    let mut followers = (1..=3).filter(|id| *id != leader);
+    let (gone, slow) = (followers.next().unwrap(), followers.next().unwrap());
+    let g = c.group(leader);
+    for id in [gone, slow] {
+        committed_until(&c.group(id), 1).await;
+    }
+    assert_eq!(g.status().membership_index, 0);
+    // Check-quorum would depose a leader whose one other voter is silent:
+    // time stands still while the voter's appends wait.
+    c.net.still.store(true, Ordering::Relaxed);
+    c.net.hold.lock().unwrap().insert(slow);
+    let next = Membership::voters([leader, slow]);
+    // The change answers once it has committed.
+    let change = tokio::spawn({
+        let (g, next) = (g.clone(), next.clone());
+        async move { g.change_membership(next).await.unwrap() }
+    });
+    let s = g.wait_for(|s| s.membership == next).await;
+    assert!(
+        s.commit < s.membership_index,
+        "configuration {} committed ({}) without voter {slow}",
+        s.membership_index,
+        s.commit
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!change.is_finished() && g.status().commit < s.membership_index);
+
+    c.net.release(slow);
+    let at = change.await.unwrap();
+    assert_eq!(at, s.membership_index);
+    let s = g.wait_for(|s| s.commit >= at).await;
+    assert_eq!((&s.membership, s.membership_index), (&next, at));
+    c.net.still.store(false, Ordering::Relaxed);
+}
+
 /// The rules of a policy that a follower cannot write before it fetches
 /// something from the leader, as a deployment's code.
 const MARK: &str = "needs a fetch";

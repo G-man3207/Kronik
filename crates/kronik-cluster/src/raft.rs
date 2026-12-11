@@ -402,6 +402,12 @@ impl Raft {
             .unwrap_or_default()
     }
 
+    /// The index of the latest configuration in the log: it has committed
+    /// once [`Raft::commit`] reaches it.
+    pub fn membership_index(&self) -> Index {
+        self.p.configs.last().map_or(0, |(i, _)| *i)
+    }
+
     /// The voters of the latest configuration in the log.
     pub fn voters(&self) -> BTreeSet<NodeId> {
         self.p
