@@ -230,7 +230,10 @@ without it.
      shared, the erasure takes it from before the key deletion until its
      record is applied: a record lands before the `Erasure` record, sealed
      under the erased version, or is sealed knowing of it, never under a
-     newer key.
+     newer key. The frames, closes and answer are checked again as they are
+     handed over after the fence is dropped, at each try of a shard's
+     delivery to the gateway's hub included: an erasure that begins and
+     returns while they wait still turns them into tombstones (#1549).
    - The deletes in an actor database wait for a turn of the actor that has
      its savepoint open, and run right after the turn's end rolls it back:
      run inside it, they were rolled back with it (and recorded by its

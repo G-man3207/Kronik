@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::erasure::Born;
 use crate::node::cluster::ClusterLink;
 use crate::node::store_err;
 
@@ -445,7 +446,9 @@ impl Edge {
     /// client is not told it is open while the hub has not settled it (#1239).
     /// A refusal or a failed open is tried once: it holds no slot the
     /// gateway keeps for it, and its actor's next inputs do not wait for the
-    /// hub (#1431).
+    /// hub (#1431). Each try sends the tombstone of a value of a subject whose
+    /// erasure began after `born`, the turn's provenance: the erasure can
+    /// finish while the delivery waits (#1549).
     pub async fn deliver(
         &self,
         node: &Node,
@@ -453,17 +456,18 @@ impl Edge {
         lsn: u64,
         open: Option<(&pb::ConnectionInput, &pb::Outcome)>,
         ops: &[pb::ConnectionOp],
+        born: Born,
     ) {
         let accept = open.is_some_and(|(_, o)| {
             o.kind == pb::OutcomeKind::Committed as i32
                 && matches!(o.output, Some(pb::outcome::Output::Accept(_)))
         });
         if accept {
-            while !self.deliver_now(node, owner, lsn, open, ops).await {
+            while !self.deliver_now(node, owner, lsn, open, ops, born).await {
                 self.stepped(node.env(), READY_TIMEOUT).await;
             }
         } else {
-            let _ = self.deliver_now(node, owner, lsn, open, ops).await;
+            let _ = self.deliver_now(node, owner, lsn, open, ops, born).await;
         }
     }
 
@@ -475,13 +479,15 @@ impl Edge {
         lsn: u64,
         open: Option<(&pb::ConnectionInput, &pb::Outcome)>,
         ops: &[pb::ConnectionOp],
+        born: Born,
     ) -> bool {
         let _shared = self.gate.read().await;
         let Some(session) = self.session() else {
             self.want();
             return false;
         };
-        let call = delivery(owner, lsn, open, ops);
+        let mut call = delivery(owner, lsn, open, ops);
+        lock(&node.erasure_marks).tombstone_connection_ops(born, &mut call.ops);
         match self.ask(session, Ask::Deliver(Box::new(call))).await {
             Ok(answer) => {
                 // Nobody waits for an open the hub has given up: its client

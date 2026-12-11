@@ -478,6 +478,82 @@ async fn a_client_that_leaves_during_the_wait_is_not_told_it_is_open() {
     );
 }
 
+/// #1549: an accept whose delivery to the hub waits while its subject is
+/// erased. `privacy erase` returns during the wait, and once the delivery
+/// lands, the accept headers the client is answered with and the welcome
+/// frame are the erasure's tombstones, not the plaintext the turn built
+/// before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accept_held_across_an_erasure_hands_over_its_tombstones() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let audit = || pb::Audit {
+        token_id: "test".into(),
+        reason: "test".into(),
+        wall_time_ms: 0,
+    };
+    let owner = || two.zero.local_operator_authority().unwrap();
+    let on = two
+        .zero
+        .set_privacy_mode(pb::PrivacyState::On, audit(), false, owner());
+    on.await.unwrap();
+    two.copy().await;
+    two.link.deliver_down.store(true, Ordering::SeqCst);
+    let request = pb::HttpInput {
+        method: "GET".into(),
+        path: "/room/one/ws".into(),
+        query: "user=ada".into(),
+        route: "/room/{key}/ws".into(),
+        ..Default::default()
+    };
+    // The open turn's subject is `user:ada`: its welcome frame and its
+    // accept headers are that subject's values.
+    let (id, waiter) = two
+        .zero
+        .connection_open(
+            Two::room_one(),
+            request,
+            pb::ConnectionProtocol::Websocket,
+            Some("user:ada".into()),
+            None,
+            false,
+        )
+        .unwrap();
+    until("the open committed on the owner", || {
+        two.one.store().db().connection_any(&id).unwrap().is_some()
+    })
+    .await;
+    // `privacy erase` returns once every shard copied the erasure (ADR 0181,
+    // point 4): here, after the copy.
+    let erased = two.zero.erase_subject("user:ada", audit(), false, owner());
+    erased.await.unwrap();
+    two.copy().await;
+    let early = tokio::time::timeout(Duration::from_millis(50), waiter.wait()).await;
+    assert!(
+        early.is_err(),
+        "the accept was answered before its delivery"
+    );
+
+    two.link.deliver_down.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the handshake")
+        .unwrap();
+    let Some(pb::outcome::Output::Accept(accept)) = &r.outcome.output else {
+        panic!("{:?}", r.outcome);
+    };
+    assert!(!accept.headers.is_empty());
+    for h in &accept.headers {
+        let value = h.value.as_ref().unwrap();
+        assert!(kronik_privacy::sealer::is_erased(value), "{h:?}");
+    }
+    let client = RecordingTransport::attach(two.zero.hub(), &id).unwrap();
+    let frames = client.recording().frames;
+    assert_eq!(frames.len(), 1, "its welcome");
+    let data = frames[0].1.data.as_ref().unwrap();
+    assert!(kronik_privacy::sealer::is_erased(data), "{data:?}");
+}
+
 /// #1428: an accept whose turn also closes waits for the hub like any
 /// accept, then completes the handshake: the welcome and the actor's close.
 /// A client that leaves during that wait is still not told it is open.
