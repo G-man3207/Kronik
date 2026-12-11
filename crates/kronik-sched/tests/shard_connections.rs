@@ -147,6 +147,85 @@ async fn what_the_gateway_missed_goes_from_the_log_once() {
     assert_eq!(row.frames_written, Some(want.len() as u64 + 1));
 }
 
+/// Runs `command` on `id` while the gateway is out of reach: its turn
+/// commits, and only a catch-up from the log brings the hub its operations.
+async fn missed(two: &Two, id: &str, command: &str) {
+    two.link.gateway_down.store(true, Ordering::SeqCst);
+    let ran = row(two, id).frames_in;
+    two.zero.hub().incoming(id, text(command)).await;
+    until("the frame's turn", || row(two, id).frames_in == ran + 1).await;
+}
+
+/// Whether the last of shard 1's records with connection operations holds
+/// them sealed.
+async fn last_ops_sealed(two: &Two) -> bool {
+    let mut last = None;
+    let read = two.one.reader().read(1, two.one.applied_lsn(), |c| {
+        if let Some(t) = c.record.turn().filter(|t| !t.connection_ops.is_empty()) {
+            last = Some(t.connection_ops.clone());
+        }
+        Ok(())
+    });
+    read.await.unwrap();
+    let mut sealed = false;
+    kronik_proto::sealables::connection_ops_mut(&mut last.unwrap(), &mut |s| {
+        sealed = matches!(s.value, Some(pb::sealable::Value::Sealed(_)));
+    });
+    sealed
+}
+
+/// #1548: with privacy mode on, what the gateway missed is read back from
+/// sealed records. Its client gets the plaintext the live turn would have
+/// handed over, and the actor's close its reason. A frame of a subject
+/// erased since goes out as the erasure's tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_gateway_missed_is_unsealed_from_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let audit = || pb::Audit {
+        token_id: "test".into(),
+        reason: "test".into(),
+        wall_time_ms: 0,
+    };
+    let owner = || two.zero.local_operator_authority().unwrap();
+    let on = two
+        .zero
+        .set_privacy_mode(pb::PrivacyState::On, audit(), false, owner());
+    on.await.unwrap();
+    two.copy().await;
+    assert!(two.one.sealer().is_on());
+    // `user=ada`: the connection's subject is `user:ada`.
+    let (id, client) = open(&two).await;
+    two.zero.hub().incoming(&id, text("echo a")).await;
+    until("the first echo", || got(&client) == ["a"]).await;
+
+    missed(&two, &id, "echo b").await;
+    assert!(last_ops_sealed(&two).await);
+    two.link.gateway_down.store(false, Ordering::SeqCst);
+    until("the missed frame", || got(&client) == ["a", "b"]).await;
+    let stats = two.one.live_stats(std::slice::from_ref(&id)).await;
+    assert_eq!(stats[&id].frames_written, 3);
+
+    missed(&two, &id, "bye").await;
+    assert!(last_ops_sealed(&two).await);
+    two.link.gateway_down.store(false, Ordering::SeqCst);
+    until("the actor's close", || client.recording().closed.is_some()).await;
+    assert_eq!(client.recording().closed, Some((1000, "bye".into())));
+
+    // Another connection of the subject, whose frame waits in the log
+    // while the subject is erased.
+    let (id, client) = open(&two).await;
+    missed(&two, &id, "echo c").await;
+    let erased = two.zero.erase_subject("user:ada", audit(), false, owner());
+    erased.await.unwrap();
+    two.link.gateway_down.store(false, Ordering::SeqCst);
+    until("the tombstone", || client.recording().frames.len() == 2).await;
+    let (seq, frame) = client.recording().frames.pop().unwrap();
+    assert_eq!(seq, 1);
+    let data = frame.data.unwrap();
+    assert!(kronik_privacy::sealer::is_erased(&data), "{data:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_now_goes_out_at_most_once() {
     let dir = tempfile::tempdir().unwrap();

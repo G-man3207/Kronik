@@ -746,6 +746,22 @@ impl Edge {
             for op in &mut call.ops {
                 op.dropped.clear();
             }
+            // The live turn handed the hub its operations before they were
+            // sealed: the hub gets the same plaintext, or the tombstone of a
+            // subject erased since. A value that does not open is not sent
+            // as an empty frame; the catch-up fails and is tried again.
+            let mut unreadable = None;
+            kronik_proto::sealables::connection_ops_mut(&mut call.ops, &mut |s| {
+                if let Err(e) = node.sealer().unseal_sent(s) {
+                    unreadable.get_or_insert(e);
+                }
+            });
+            if let Some(e) = unreadable {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    format!("the operations of the record at LSN {lsn}: {e}"),
+                ));
+            }
             let answer = self
                 .ask(session.to_owned(), Ask::Deliver(Box::new(call)))
                 .await?;

@@ -55,7 +55,10 @@ its turn's record is durable, and then once and in seq order (§4.3); a
    and when a node starts, the node is out of step with the gateway. Getting in
    step, it asks the hub what it has of each open connection, reads what is
    missing from its own records, sends it, and only then lets newer turns
-   deliver. A node in step with connections open asks for the session once a
+   deliver. What it sends is unsealed, as the live turn handed it over before
+   sealing: a value of a subject erased since is the erasure's tombstone, and
+   a value that does not open fails the catch-up rather than going out empty
+   (#1548). A node in step with connections open asks for the session once a
    second.
 5. **`send-now`** is an RPC that is sent once. Not reached within the effect
    timeout: recorded `TIMEOUT`, the guest gets `closed`. Its answer lost:
