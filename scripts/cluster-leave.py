@@ -24,7 +24,8 @@ service is stopped once the command returns. The increments go on
 for --after seconds, then every actor is incremented once more. The test
 fails when
 
-- `kronik cluster leave` fails,
+- `kronik cluster leave` fails, or `systemctl stop kronik` on the member
+  that left fails or has no answer within 300 seconds,
 - an increment still has no answer two minutes after the last was sent,
 - an actor's answers are not 1, 2, ... up to its increments, each once, or
   its counter is not its increments (an acknowledged increment was lost, or
@@ -49,6 +50,11 @@ import threading
 import time
 
 import cluster_member
+
+# `systemctl stop kronik` waits out the unit's stop timeout (systemd's
+# default, 90 s: deploy/systemd/kronik.service sets none), kills the daemon,
+# and then runs the unit's ExecStopPost cleanup.
+STOP_TIMEOUT = 300
 
 
 def ssh(host, cmd, check=True, timeout=60):
@@ -178,9 +184,14 @@ def main():
             leave.update(code=None, output="no answer within 300 s")
         finally:
             leave["took_s"] = round(time.time() - t0, 1)
-            ssh(host, "systemctl stop kronik", check=False)
-            leave["stopped_at"] = time.time()
-            stop.set()
+            try:
+                leave["stop"] = ssh(host, "systemctl stop kronik", check=False,
+                                    timeout=STOP_TIMEOUT).returncode
+            except subprocess.TimeoutExpired:
+                leave["stop"] = f"no answer within {STOP_TIMEOUT} s"
+            finally:
+                leave["stopped_at"] = time.time()
+                stop.set()
 
     start = time.time()
     # Every increment has an answer two minutes after the last was sent.
@@ -210,7 +221,7 @@ def main():
             f.result()
 
     failures = []
-    if leave.get("code") != 0:
+    if leave.get("code") != 0 or leave.get("stop") != 0:
         failures.append({"leave": leave})
     for key, n in sorted(sent.items()):
         got = sorted(acks.get(key, []), key=lambda t: int(t) if t.isdigit() else -1)
