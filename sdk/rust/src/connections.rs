@@ -229,6 +229,10 @@ impl Connections {
     /// made the outcome unknown, and a frame is never sent twice; returned
     /// from the turn, it fails with `EFFECT_OUTCOME_UNKNOWN`. Frames sent now
     /// go out before the turn's buffered frames.
+    ///
+    /// On the connection the current turn opens, the call traps and fails
+    /// that turn instead of answering `Ok(false)`: the connection opens only
+    /// when the turn commits, so use [`send`](Connections::send) there.
     pub fn send_now(&self, connection: &str, frame: &Frame) -> Result<bool, Error> {
         match host::send_now(connection, frame) {
             Ok(()) => Ok(true),

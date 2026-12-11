@@ -545,8 +545,10 @@ every incoming frame and the close are inputs of the owner, delivered to
   closed or closing, or the client did not read for the kind's effect
   timeout, which also closes the connection as a slow consumer. After a crash, a
   re-run never sends it again: the guest gets `outcome-unknown`, and a turn
-  that then fails fails with `EFFECT_OUTCOME_UNKNOWN` (I17). It cannot be
-  used on the connection that the current turn opens. Use it for
+  that then fails fails with `EFFECT_OUTCOME_UNKNOWN` (I17). On the
+  connection that the current turn opens it traps and fails that turn,
+  instead of answering `closed`: the connection opens only when the turn
+  commits, so use `send` there. Use `send-now` for
   intermediate results, such as the tokens of a streamed answer, and `send`
   for final notices, such as "payment complete": a stream can reach the
   client before its turn fails.

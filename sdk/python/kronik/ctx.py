@@ -456,7 +456,9 @@ class ConnectionOps:
         (not that the client received it), False when the connection is closed
         or its client does not keep up. Raises OutcomeUnknown when a crash made
         the outcome unknown: a frame is never sent twice. Frames sent now go out
-        before the turn's send() frames."""
+        before the turn's send() frames. On the connection the current turn
+        opens, the call traps and fails that turn instead of returning False:
+        the connection opens only when the turn commits, so use send() there."""
         c = self._h.connections
         try:
             c.send_now(connection, to_wit_frame(frame, c))
