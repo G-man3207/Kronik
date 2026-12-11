@@ -425,9 +425,11 @@ func Close(conn ConnectionID, code uint16, reason string) {
 // Sends now, before the turn commits: an effect with delivery class
 // unsafe that needs the capability connection:send-now. `ok` means
 // handed to the connection in order, not received. Never sent again
-// after a crash: the re-run gets `outcome-unknown`. An id that is not a
-// live connection of this actor answers `closed` (recorded, no frame
-// sent).
+// after a crash: the re-run gets `outcome-unknown`. On the connection
+// this turn opens it traps and fails the turn: that connection opens
+// when the turn commits, so use `send`, which waits for the commit. Any
+// other id that is not a live connection of this actor answers `closed`
+// (recorded, no frame sent).
 //
 //	send-now: func(conn: connection-id, frame: frame) -> result<_, send-error>
 //
