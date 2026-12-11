@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A dead-letter resend no longer stalls trace export (#1533).** Once the
+  trace exporter had checkpointed in a process, it read the log only from
+  its resume point, so the link of a message or connection resend to an
+  earlier turn failed the batch with `STORAGE_CORRUPT`. The stream retried
+  that batch until a restart and exported no later spans. The exporter's
+  reader now reads a retained record before its resume point, opening only
+  the segments that read needs, so the resend links to the dead-lettered
+  turn and the cursor moves on. A trace re-preparation, which rebuilds its
+  open turns from the first retained record, reads them the same way.
+
 - **A restore's I/O error says whether the directory can be started
   (#1532).** Every I/O error of `kronik restore` told the operator not to
   start the daemon and that the previous tree was kept in
