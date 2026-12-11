@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`GET /v1/integrity` no longer names subjects to a caller without
+  `pii:read` (#1518).** Its `keys_missing`, the subjects whose sealed values
+  have no key in the keystore (after `kronik restore --without-keystore` or
+  `--allow-missing-keys`, or a lost `keystore.db`), listed their ids to any
+  `read` token, which the rest of the API hides (m8-privacy §5). Without
+  `pii:read` the list is now empty, and the new `keys_missing_count` gives
+  every caller how many subjects lack a key. `kronik integrity` still exits
+  1 for such a caller, and prints the count instead of the ids. With
+  `pii:read` the ids are still listed.
+
 - **A record over 64 MiB on a shard that another member leads no longer
   stops that shard's events and webhooks (#1516).** Shard 0's leader reads
   such a shard's records from its leader, and read the answer with the
