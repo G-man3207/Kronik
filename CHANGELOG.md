@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A public authentication request on the admin listener no longer
+  buffers up to 64 MiB (#1522).** `/v1/auth/login`, `/v1/auth/callback`,
+  `/v1/auth/session`, and a logout that is not an authenticated `POST`,
+  need no credential, yet the TLS admin listener read their body up to the
+  API's 64 MiB for up to 120 s before the handler dropped it, so each of
+  its connections could hold that much for anyone who could reach the
+  port. Those operations read no body, and one is now refused with
+  `PAYLOAD_TOO_LARGE` (413) before it is read, at once when
+  `Content-Length` declares it. An authenticated logout and the other API
+  operations keep the 64 MiB limit.
+
 - **The webhook reference names the streams that `kronik events webhooks
   status` lists (#1521).** Every `[[events.webhook]]` target has a stream
   of each source, `<name>:actor-native` on one node and also
