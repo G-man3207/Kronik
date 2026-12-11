@@ -89,9 +89,11 @@ anything is sent. `restore` and `upgrade check` are offline: they write no
 log record, so they take no `--reason`. Both support `--dry-run`, which
 prints the plan or the result and writes nothing. `cluster init`, `cluster
 join` and `cluster leave` check the reason before they write or send
-anything; the record that adds or removes the member keeps it, with
-`unix:uid=<n>` of the user who ran the command, and their dry runs print the
-plan
+anything, and refuse one over 4096 bytes with `BAD_REQUEST`; the record
+that adds or removes the member keeps it, with `unix:uid=<n>` of the user
+who ran the command, and their dry runs print the plan. The leader of shard
+0 refuses a join or leave whose audit has a blank or over-long reason, or a
+token id other than `unix:uid=<n>`, and records nothing for it
 ([ADR 0171](../adr/0171-shards-a-node-per-led-shard.md#amendment-2026-12-08-reason-and-dry-run-of-the-membership-commands)).
 
 ## Exit codes and errors

@@ -429,14 +429,22 @@ fn unix_ms() -> u64 {
 /// The audit a membership record keeps: the reason, as the token id the
 /// user who ran the command (`unix:uid=<n>`, as for a caller of the API
 /// socket), and the time. A missing or blank reason is `REASON_REQUIRED`
-/// before anything is written or sent (I12). Call it before giving up root.
+/// before anything is written or sent (I12), and one that shard 0 would
+/// refuse to record is `BAD_REQUEST` (#1559). Call it before giving up root.
 fn audit_of(m: &Mutation) -> anyhow::Result<pb::Audit> {
     let reason = crate::cli::nonblank_reason(m.reason.as_deref()).map_err(coded)?;
-    Ok(pb::Audit {
+    let audit = pb::Audit {
         token_id: format!("unix:uid={}", rustix::process::getuid().as_raw()),
         reason: reason.to_owned(),
         wall_time_ms: unix_ms(),
-    })
+    };
+    kronik_cluster::member::check_audit(&audit).map_err(|e| {
+        coded(
+            ApiError::new(ErrorCode::BadRequest, e)
+                .with_hint("Shorten the reason and link to the details (a ticket or PR) instead."),
+        )
+    })?;
+    Ok(audit)
 }
 
 /// Shards as ranges: `0-3, 7`.
@@ -6147,6 +6155,35 @@ mod tests {
             }
         }
         assert!(!data.exists(), "a command without a reason wrote");
+    }
+
+    /// #1559: a reason longer than shard 0 keeps in a membership record is
+    /// refused before anything is written or sent, as the API refuses one.
+    #[test]
+    fn membership_commands_refuse_an_overlong_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let config = config_at(root.path(), &data, "");
+        let m = || Mutation {
+            reason: Some("r".repeat(4097)),
+            dry_run: false,
+        };
+        let leave = leave(LeaveArgs {
+            config: ConfigArg {
+                config: config.clone(),
+            },
+            mutation: m(),
+        });
+        for err in [
+            init(init_args(&config, 1, m())).unwrap_err(),
+            join(join_args(&config, "KRONIK-JOIN-1.x.y", m())).unwrap_err(),
+            runtime().unwrap().block_on(leave).unwrap_err(),
+        ] {
+            let api = cluster_error(err);
+            assert_eq!(api.code, ErrorCode::BadRequest, "{api:?}");
+            assert!(api.message.contains("4097 bytes"), "{api:?}");
+        }
+        assert!(!data.exists(), "a command with an overlong reason wrote");
     }
 
     /// The records of the node's log at `data`.
