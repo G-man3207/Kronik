@@ -790,6 +790,26 @@ impl Raft {
         }
     }
 
+    /// The driver sent an append to `to` only through `sent`, short of the
+    /// `named` the core gave it: the entries after `sent` did not fit one
+    /// message (#1413). The follower's cursor and that append's in-flight
+    /// mark move back to `sent`, so its success is followed by the entries
+    /// after it, not by an append past what it holds (#1541). An append to
+    /// `to` named after this one starts past `named` already: then nothing
+    /// changes, and that append's refusal probes back.
+    pub fn sent_through(&mut self, to: NodeId, named: Index, sent: Index) {
+        let Some(pr) = self.progress.get_mut(&to) else {
+            return;
+        };
+        // A probe's success sets the cursor from the match point itself.
+        if pr.probing || sent >= named || pr.inflight.back() != Some(&named) {
+            return;
+        }
+        pr.inflight.pop_back();
+        pr.inflight.push_back(sent);
+        pr.next = sent + 1;
+    }
+
     fn maybe_commit(&mut self) {
         let voters = self.voters();
         let mut matched: Vec<Index> = voters

@@ -417,10 +417,12 @@ impl EnvelopeReader {
         }
     }
 
-    /// Envelopes from `from` through at most `upto`, within one segment and
-    /// about `max_bytes`; at least one entry when `from <= upto`. Returns the
-    /// bytes and the number of entries, or `None` when `from` is no longer
-    /// in the log.
+    /// Envelopes from `from` through at most `upto`, within one segment, of at
+    /// most `max_bytes` together: an entry that would take them past it is
+    /// left for the next read, and not copied. With `at_least_one`, the first
+    /// entry comes even when it alone is larger; without it, such an entry
+    /// is left too and the read has no entries. Returns the bytes and the
+    /// number of entries, or `None` when `from` is no longer in the log.
     ///
     /// An entry that does not parse, or whose LSN does not continue, before
     /// `upto` is [`LogError::Corrupt`]: the prefix is not the range. A read
@@ -433,6 +435,7 @@ impl EnvelopeReader {
         from: Lsn,
         upto: Lsn,
         max_bytes: usize,
+        at_least_one: bool,
     ) -> Result<Option<(Bytes, u64)>, LogError> {
         if from > upto {
             return Ok(Some((Bytes::new(), 0)));
@@ -483,12 +486,13 @@ impl EnvelopeReader {
                 )));
             }
             if e.lsn >= from {
-                if begin.is_none() {
-                    begin = Some(off);
+                let b = *begin.get_or_insert(off);
+                if e.end - b > max_bytes && (count > 0 || !at_least_one) {
+                    break;
                 }
                 count += 1;
                 end = e.end;
-                if end - begin.unwrap_or(off) >= max_bytes {
+                if end - b >= max_bytes {
                     break;
                 }
             }
@@ -497,6 +501,7 @@ impl EnvelopeReader {
         }
         match begin {
             None => Ok(None),
+            Some(_) if count == 0 => Ok(Some((Bytes::new(), 0))),
             Some(b) => Ok(Some((
                 Bytes::copy_from_slice(
                     image

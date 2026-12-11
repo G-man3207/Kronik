@@ -1235,9 +1235,11 @@ impl Driver {
                 out.push(b.clone());
                 lsn += 1;
             } else {
+                // The read leaves, uncopied, an entry that does not fit
+                // (#1541).
                 let Some((bytes, n)) = self
                     .reader
-                    .read(lsn, to, MAX_MESSAGE_BYTES.saturating_sub(size).max(1))
+                    .read(lsn, to, MAX_MESSAGE_BYTES.saturating_sub(size), size == 0)
                     .await
                     .map_err(|e| e.to_string())?
                 else {
@@ -1246,11 +1248,7 @@ impl Driver {
                 if n == 0 {
                     break;
                 }
-                // The read counts the entry that crosses its byte cap.
                 for (_, b) in split_envelopes(lsn, &bytes).map_err(|e| e.to_string())? {
-                    if !fits(size, &b) {
-                        return Ok(out);
-                    }
                     size += b.len();
                     out.push(b);
                 }
@@ -1309,9 +1307,11 @@ impl Driver {
                 }
                 return;
             }
-            // Fewer than the core named: the follower's answer corrects it.
-            terms.truncate(parts.len());
+            // Fewer than the core named: its cursor follows what goes (#1541).
             let end = *prev_index + parts.len() as u64;
+            self.raft
+                .sent_through(env.to, *prev_index + terms.len() as u64, end);
+            terms.truncate(parts.len());
             configs.retain(|(i, _)| *i <= end);
             let mut buf = BytesMut::new();
             for b in parts {

@@ -39,10 +39,16 @@ struct Net {
     /// The policies appends delivered: to whom, at which LSN, their text and
     /// the phase then.
     delivered: StdMutex<Vec<(NodeId, Lsn, String, u8)>>,
+    /// The append replies delivered: from whom, and whether the append was
+    /// taken.
+    replies: StdMutex<Vec<(NodeId, bool)>>,
 }
 
 impl Net {
     fn deliver(&self, env: Envelope, entries: Bytes) {
+        if let Msg::AppendReply { ok, .. } = &env.msg {
+            self.replies.lock().unwrap().push((env.from, *ok));
+        }
         if let Msg::Append { prev_index, .. } = &env.msg {
             let phase = self.phase.load(Ordering::SeqCst);
             let mut delivered = self.delivered.lock().unwrap();
@@ -944,6 +950,67 @@ async fn max_record_behind_others(cache: usize) {
     committed_until(&follower, last).await;
     assert_eq!(c.net.refused.load(Ordering::Relaxed), 0);
     assert_eq!(c.records(behind).await, c.records(leader).await);
+}
+
+/// A follower behind more entries than one append holds catches up without
+/// a refused append after each append that went short: the leader's cursor
+/// follows the entries it sent, not the window it named (#1541).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_past_one_append_is_not_refused_after_each_short_one() {
+    for cache in [SMALL_CACHE, 256 << 20] {
+        within(short_appends_catch_up(cache))
+            .await
+            .expect("in time");
+    }
+}
+
+async fn short_appends_catch_up(cache: usize) {
+    let c = Cluster::start_cached(3, cache, |_| None).await;
+    let leader = c.leader().await;
+    let behind = (1..=3).find(|id| *id != leader).unwrap();
+    let g = c.group(leader);
+    committed_until(&c.group(behind), 1).await;
+
+    c.net.cut.lock().unwrap().insert(behind);
+    // About 1 MiB each: seven go in one append.
+    let mut last = 0;
+    for _ in 0..24 {
+        let record = Record::Policy(pb::Policy {
+            epoch: 1,
+            rules_toml: "x".repeat(1 << 20),
+            ..Default::default()
+        });
+        last = g.propose(record).await.unwrap();
+    }
+    committed_until(&g, last).await;
+    // The replies alone drive the catch-up: no heartbeat sends past them.
+    c.net.still.store(true, Ordering::Relaxed);
+    c.net.replies.lock().unwrap().clear();
+    c.net.cut.lock().unwrap().remove(&behind);
+    g.tick();
+    let follower = c.group(behind);
+    while follower.status().persisted < last {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    c.net.still.store(false, Ordering::Relaxed);
+
+    let replies: Vec<bool> = c
+        .net
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(from, _)| *from == behind)
+        .map(|(_, ok)| *ok)
+        .collect();
+    // The first append after the cut starts past the follower's log, and
+    // its refusal probes back. Every append from there on is taken.
+    assert!(
+        replies.iter().skip_while(|ok| !**ok).all(|ok| *ok),
+        "an append was refused after one the follower took: {replies:?}"
+    );
+    assert_eq!(c.net.refused.load(Ordering::Relaxed), 0);
+    committed_until(&follower, last).await;
 }
 
 /// A privacy reseal replaces a closed segment. A follower that asks after

@@ -328,7 +328,10 @@ size refusal of that message does not cost other groups their heartbeats.
 A group's append holds at most 8 MiB of entries unless it holds one: an
 entry that would take the entries before it past that starts the next
 append, so a record of 128 MiB goes alone and stays under the limit
-(#1413). A `TimeoutNow` goes in a frame of its own (§2, #1416).
+(#1413). That entry is not copied from the log for the append it does not
+fit, and the leader's cursor for the follower stays after the entries the
+append holds, so the follower's success is followed by the entries after
+them, not by an append past its log that it refuses (#1541). A `TimeoutNow` goes in a frame of its own (§2, #1416).
 The answer of `/records/<s>`, a page of a shard's log for the events of
 another member's shard, has the same limit, since the page may be one such
 record (#1516). A larger answer is `PAYLOAD_TOO_LARGE`, not `NOT_LEADER`,
