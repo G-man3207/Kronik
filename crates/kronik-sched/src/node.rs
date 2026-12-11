@@ -3390,13 +3390,7 @@ impl Node {
         self.tombstone_outbound(&mut messages, born);
         let mut compensations = fxs.compensations;
         self.tombstone_outbound(&mut compensations, born);
-        {
-            let marks = lock(&self.erasure_marks);
-            marks.tombstone_connection_ops(born, &mut connection_ops);
-            marks.tombstone(born, |f| {
-                kronik_proto::sealables::outcome_mut(Some(&mut outcome), f);
-            });
-        }
+        self.tombstone_handoff(born, &mut connection_ops, &mut outcome);
         // Mutation testing of the DST harness only (M24 §14): the frames go
         // out before the record is even appended. DST's C3 must catch it.
         let delivered_early =
@@ -3407,6 +3401,9 @@ impl Node {
         let lsn = self.commit_origin(record, completion).await;
         drop(fence);
         let lsn = lsn?;
+        // An erasure may begin as soon as the fence is dropped: what is
+        // handed over from here on is checked again (#1549).
+        self.tombstone_handoff(born, &mut connection_ops, &mut outcome);
         drop(turn_blobs);
         if authorized {
             Self::observe_turn(&actor.kind, Some(&outcome));
@@ -3421,7 +3418,7 @@ impl Node {
             if open.is_some() || !connection_ops.is_empty() {
                 let open = open.map(|c| (c, &outcome));
                 // Boxed: most turns send nothing.
-                Box::pin(edge.deliver(self, actor, lsn, open, &connection_ops)).await;
+                Box::pin(edge.deliver(self, actor, lsn, open, &connection_ops, born)).await;
             }
         } else {
             if let Some(c) = open {
@@ -3476,11 +3473,32 @@ impl Node {
             drop(w);
             self.wheel_notify.notify_one();
         }
+        // The edge's delivery may have waited for the gateway: the answer is
+        // checked again as it is handed over (#1549).
+        self.tombstone_handoff(born, &mut [], &mut outcome);
         Ok(TurnResult {
             turn_id: self.turn_id(lsn),
             outcome,
             scrubbed_with,
         })
+    }
+
+    /// Replaces what a turn hands over of a subject whose erasure began after
+    /// `born` with the erasure's tombstone (ADR 0123): its frames and closes,
+    /// and its answer. Done under the erasure fence and again at each
+    /// handoff after it, because an erasure can begin and finish between the
+    /// two (#1549).
+    fn tombstone_handoff(
+        &self,
+        born: Born,
+        ops: &mut [pb::ConnectionOp],
+        outcome: &mut pb::Outcome,
+    ) {
+        let marks = lock(&self.erasure_marks);
+        marks.tombstone_connection_ops(born, ops);
+        marks.tombstone(born, |f| {
+            kronik_proto::sealables::outcome_mut(Some(outcome), f);
+        });
     }
 
     /// The turn's blob host (M25) when the node runs with blobs: its test
