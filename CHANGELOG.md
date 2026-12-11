@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The webhook reference names the streams that `kronik events webhooks
+  status` lists (#1521).** Every `[[events.webhook]]` target has a stream
+  of each source, `<name>:actor-native` on one node and also
+  `<name>:actor-<s>` for each shard above 0 on a cluster, and `replay`
+  takes one of those names. The operations guide and the CLI reference
+  said both commands used the configured name, and the documented replay
+  of `owned-native` was refused with `BAD_REQUEST` (`unknown event
+  webhook`). The guide, the CLI and API references and `replay --help` now
+  give the `<name>:<source>` form, and the examples replay
+  `billing-events:actor-native`, or `owned%3Aactor-native` in the API's
+  path. A test checks that the CLI reference's example names such a
+  stream.
+
 - **A full last page of connections no longer offers an empty next page
   (#1520).** `GET /v1/connections` set `next` whenever a page was full, as
   actors and dead letters did before #1362, so a list whose length was a
