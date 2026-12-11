@@ -513,6 +513,54 @@ fn a_call_through_three_actors_reaches_an_otlp_receiver_as_one_trace() {
     assert_eq!(roots_sent(&traced), 1);
 }
 
+/// #1533: once the exporter has checkpointed past a failed turn, a
+/// dead-letter resend of it links to its span and does not stall the
+/// stream with `STORAGE_CORRUPT`; later turns are still exported.
+#[test]
+fn a_dead_letter_resend_after_a_checkpoint_links_and_keeps_exporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = receiver();
+    let d = Daemon::start(dir.path(), &r.endpoint);
+    d.json(&["deploy", COUNTER, "--reason", "otel test"]);
+    let word = |out: &std::process::Output, n: usize| {
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .nth(n)
+            .unwrap()
+            .trim_end_matches(',')
+            .to_owned()
+    };
+    let out = d.cli(&["send", "counter/a", "fail", "--reason", "otel test"]);
+    let failed = word(&out, 1);
+    let dead = trace_of(&r.got, &d, &failed);
+    d.wait_exported();
+    // One more checkpointed batch, so the follower resumes after it.
+    let plain = d.three_actors(&[]);
+    trace_of(&r.got, &d, &plain);
+    d.wait_exported();
+
+    let out = d.cli(&["dead-letters", "resend", &failed, "--reason", "otel test"]);
+    let resent = word(&out, 4);
+    assert!(resent.starts_with("main:"), "{out:?}\n{}", d.log());
+    let after = d.three_actors(&[]);
+    trace_of(&r.got, &d, &after);
+    let status = d.wait_exported();
+    assert_ne!(status["last_error"], "STORAGE_CORRUPT", "{status}");
+    let resend = trace_of(&r.got, &d, &resent);
+    let root = resend
+        .iter()
+        .find(|s| attr(s, "kronik.turn_id") == Some(resent.as_str()))
+        .unwrap();
+    let to = dead
+        .iter()
+        .find(|s| attr(s, "kronik.turn_id") == Some(failed.as_str()))
+        .unwrap();
+    assert_eq!(
+        link_of(root),
+        Some((hex(&to.trace_id), hex(&to.span_id), "resend".into()))
+    );
+}
+
 const NEEDLE: &str = "NEEDLE-7f3a";
 
 /// Runs `kronik serve` that must fail at start: its log.

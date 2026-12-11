@@ -28,6 +28,8 @@ pub struct ShardRecordPage {
 /// Held files are source data, never user authority or a complete census.
 pub struct ShardReader {
     readset: CapturedLogReadset,
+    /// Opens what lies before `readset`, which starts at the resume.
+    log: kronik_log::LogReader,
     execution: Arc<crate::native_execution::NativeExecution>,
     epoch: Arc<AtomicU64>,
     expected_epoch: u64,
@@ -282,6 +284,26 @@ impl ShardReader {
             Ok(records.len() < max_records && bytes < max_encoded_bytes)
         };
         let read = async {
+            // A reader captured at a resume holds the segments from there
+            // on. A page before it, as a trace resend link or rewind reads
+            // (#1533), holds only the segments it can reach.
+            // shortcut: each such page lists the log directory again; keep
+            // the held segments across pages if a long rewind below a resume
+            // shows up in a profile.
+            if start < self.readset.from() {
+                let last = through
+                    .min(start.saturating_add(u64::try_from(max_records - 1).unwrap_or(u64::MAX)));
+                let held = self.log.capture_readset(start, last).await?;
+                if held.retained_from().is_none_or(|first| first > start) {
+                    return Err(LogError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("retention deleted lsn {start} after the reader was captured"),
+                    )));
+                }
+                return held
+                    .read_while_with_namespace(start, last, &mut consume)
+                    .await;
+            }
             if let Some(resume) = self.resume
                 && resume.lsn == start
             {
@@ -454,6 +476,7 @@ impl Node {
             };
             let reader = ShardReader {
                 readset,
+                log: node.reader.clone(),
                 execution,
                 epoch,
                 expected_epoch,

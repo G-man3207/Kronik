@@ -189,3 +189,91 @@ async fn a_page_100_000_records_into_a_segment_does_not_read_the_prefix() {
         cursor = last.lsn;
     }
 }
+
+/// #1533: a reader captured at a resume still reads the retained records
+/// before it, as the trace exporter's resend lookup and rewind do, and a
+/// page there opens only the segments it reads.
+#[tokio::test]
+async fn a_page_before_the_resume_reads_and_opens_only_its_segment() {
+    let data = tempfile::tempdir().unwrap();
+    let real = Env::real(tokio::runtime::Handle::current());
+    let armed = Arc::new(AtomicBool::new(false));
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let env = Env {
+        fs: hooked(real.fs.clone(), {
+            let (armed, opens) = (armed.clone(), opens.clone());
+            move |call| {
+                if armed.load(Ordering::SeqCst)
+                    && let FsCall::Open(path, _) = call
+                    && let Some(start) = segment_start(path)
+                {
+                    opens.lock().unwrap().push(start);
+                }
+                Then::Forward
+            }
+        }),
+        ..real
+    };
+    let node = crate::start_local(
+        env,
+        data.path(),
+        NodeConfig {
+            segment_max_bytes: Some(4096),
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    append_n(&node, 200).await;
+    let starts = node.reader().starts().await.unwrap();
+    assert!(starts.len() >= 3, "{starts:?}");
+
+    let full = node.capture_system_export_reader().await.unwrap();
+    let mut all = Vec::new();
+    loop {
+        let after = all.last().map_or(0, |(_, c): &(_, Committed)| c.lsn);
+        let page = full.local_export_page(after, 64, 4 << 20).await.unwrap();
+        if page.records.is_empty() {
+            break;
+        }
+        all.extend(page.records);
+    }
+    let resume = ExportResume::after(&all.last().unwrap().1);
+    let resumed = node.capture_export_reader(Some(resume)).await.unwrap();
+    assert_eq!(resumed.point(), full.point());
+
+    // One record in the second segment: only that segment is opened.
+    let (_, target) = all
+        .iter()
+        .find(|(_, c)| c.pos.segment == starts[1])
+        .unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let page = resumed
+        .local_export_page(target.lsn - 1, 1, 4 << 20)
+        .await
+        .unwrap();
+    armed.store(false, Ordering::SeqCst);
+    assert_eq!(page.retention_gap, None);
+    assert_eq!(page.scanned_through, target.lsn);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].1.record, target.record);
+    assert_eq!(*opens.lock().unwrap(), vec![starts[1]]);
+
+    // Every page from the start reads what the full reader read.
+    let mut again = Vec::new();
+    loop {
+        let after = again.last().map_or(0, |(_, c): &(_, Committed)| c.lsn);
+        let page = resumed.local_export_page(after, 64, 4 << 20).await.unwrap();
+        if page.records.is_empty() {
+            break;
+        }
+        again.extend(page.records);
+    }
+    assert_eq!(again.len(), all.len());
+    for ((source, got), (want_source, want)) in again.iter().zip(&all) {
+        assert_eq!(
+            (source, got.lsn, &got.record),
+            (want_source, want.lsn, &want.record)
+        );
+    }
+}
