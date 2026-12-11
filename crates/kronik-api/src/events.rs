@@ -329,13 +329,22 @@ impl Events {
         Ok(cursor)
     }
 
-    async fn capture(&self, original: AuthLease) -> Result<Arc<ShardReader>> {
+    /// This node's reader. A page of another shard is read from that shard's
+    /// node, and this reader is only its disclosure check, so it holds none
+    /// of this node's segments (#1535).
+    async fn capture(&self, shard: Option<u32>, original: AuthLease) -> Result<Arc<ShardReader>> {
         original.check()?;
+        let capture = async {
+            match shard {
+                Some(_) => self.node.capture_disclosure_reader().await,
+                None => self.node.capture_system_export_reader().await,
+            }
+        };
         let reader = Arc::new(tokio::select! {
             biased;
             () = original.cancelled() => return Err(ApiError::new(ErrorCode::Unauthenticated,
                 "event source authority was revoked before capture")),
-            reader = self.node.capture_system_export_reader() => reader?,
+            reader = capture => reader?,
         });
         original.check()?;
         Ok(reader)
@@ -357,7 +366,7 @@ impl Events {
         let (snapshot, publication) = self.node.native_secret_snapshot_with_publication()?;
         // A shard's page is made here as well: this node's reader, keys and
         // secrets hold its disclosure.
-        let reader = self.capture(original.clone()).await?;
+        let reader = self.capture(shard, original.clone()).await?;
         if events::domain(reader.point().source).as_ref() != NATIVE {
             return Err(bad("captured event reader belongs to another source"));
         }
@@ -430,7 +439,7 @@ impl Events {
             return Err(bad("webhook replay must begin at a record boundary"));
         }
         let point = match shard {
-            None => self.capture(original.clone()).await?.point().clone(),
+            None => self.capture(None, original.clone()).await?.point().clone(),
             // Where another shard's log stands, as its node reads it (M16).
             Some(s) => {
                 let shards = self.shards.as_ref().ok_or_else(unavailable_source)?;

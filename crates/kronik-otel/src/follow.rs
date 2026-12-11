@@ -657,6 +657,7 @@ mod retained_file_tests {
         prepared: Arc<Mutex<Vec<(Lsn, Lsn)>>>,
         delivered: Arc<Mutex<Vec<(Lsn, Lsn)>>>,
         refuse_first: Arc<AtomicBool>,
+        captured: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Sink for Probe {
         type Batch = (Lsn, Lsn);
@@ -686,6 +687,10 @@ mod retained_file_tests {
             }
             lock(&self.delivered).push(*batch);
             Delivery::Delivered
+        }
+
+        fn reader_captured(&mut self) {
+            self.captured.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -870,6 +875,153 @@ mod retained_file_tests {
         asked_for(2).await;
         stream.stop_and_join().await.unwrap();
         assert_eq!(lock(&probe.delivered).clone(), [(1, 1), (1, 1)]);
+    }
+
+    /// Another shard's log, served from records read before the test looks,
+    /// whose group committed one record more than its node serves.
+    struct Served {
+        records: Vec<(pb::ActorSource, Committed)>,
+    }
+
+    impl ShardLog for Served {
+        fn committed(&self) -> Option<Lsn> {
+            self.records.last().map(|(_, record)| record.lsn + 1)
+        }
+
+        fn records(
+            &self,
+            after: Lsn,
+        ) -> BoxFuture<'static, Result<Vec<(pb::ActorSource, Committed)>, ApiError>> {
+            let page = self
+                .records
+                .iter()
+                .filter(|(_, record)| record.lsn > after)
+                .take(1)
+                .cloned()
+                .collect();
+            Box::pin(std::future::ready(Ok(page)))
+        }
+    }
+
+    // #1535: a batch of another shard is checked against this node's reader,
+    // which reads none of this node's log. Its capture opens no segment
+    // before the head: not for the shard's first gap, not for each record,
+    // and not for each empty page while the shard's group has committed more
+    // than its node serves.
+    #[tokio::test]
+    async fn another_shards_batches_open_none_of_this_nodes_earlier_segments() {
+        use kronik_core::env::OpenMode;
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+        let data = tempfile::tempdir().unwrap();
+        let real = Env::real(tokio::runtime::Handle::current());
+        let armed = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let env = Env {
+            fs: hooked(real.fs.clone(), {
+                let (armed, opens) = (armed.clone(), opens.clone());
+                move |call| {
+                    if armed.load(Ordering::SeqCst)
+                        && let FsCall::Open(path, OpenMode::Read) = call
+                        && let Some(start) = path
+                            .extension()
+                            .filter(|extension| *extension == "seg")
+                            .and_then(|_| path.file_stem()?.to_str()?.parse::<Lsn>().ok())
+                    {
+                        lock(&opens).push(start);
+                    }
+                    Then::Forward
+                }
+            }),
+            ..real
+        };
+        let node = kronik_sched::start_local(
+            env.clone(),
+            data.path(),
+            kronik_sched::NodeConfig {
+                segment_max_bytes: Some(4096),
+                ..kronik_sched::NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let original = node.local_operator_authority().unwrap();
+        for n in 0..40 {
+            node.record_audit_event_authorized(
+                "test.export.read",
+                &n.to_string(),
+                [("padding".to_owned(), "x".repeat(512))].into(),
+                pb::Audit {
+                    token_id: "unix:uid=0".into(),
+                    reason: "segments for the reader to hold".into(),
+                    wall_time_ms: env.clock.wall_ms(),
+                },
+                original.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        settled(&node).await;
+        let starts = node.reader().starts().await.unwrap();
+        assert!(starts.len() > 4, "{starts:?}");
+        let head = *starts.last().unwrap();
+        // Shard 1's log keeps records 3 to 8: its first batch is a gap.
+        let records: Vec<_> = node
+            .capture_system_export_reader()
+            .await
+            .unwrap()
+            .local_export_page(2, 6, BATCH_BYTES)
+            .await
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|(mut source, record)| {
+                source.shard = Some(1);
+                (source, record)
+            })
+            .collect();
+        let last = records.last().unwrap().1.lsn;
+        let cursors = Arc::new(Cursors::load(env.clone(), data.path()).await.unwrap());
+        let stream = Stream::new("probe", true, String::new(), 0, cursors);
+        let probe = Probe::default();
+        armed.store(true, Ordering::SeqCst);
+        stream.own_task(env.spawn(
+            "probe-follow",
+            follow_log(
+                node.clone(),
+                Some(Arc::new(Served { records })),
+                stream.clone(),
+                Options {
+                    batch: 1,
+                    interval: Duration::from_millis(10),
+                },
+                probe.clone(),
+                original,
+            ),
+        ));
+        env.timeout(Duration::from_secs(20), async {
+            while stream.progress().cursor < last {
+                env.clock.sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let captured = probe.captured.load(Ordering::SeqCst);
+        env.clock.sleep(MIN_IDLE_TICK * 6).await;
+        stream.stop_and_join().await.unwrap();
+        armed.store(false, Ordering::SeqCst);
+
+        let delivered: Vec<_> = (3..=last).map(|lsn| (lsn, lsn)).collect();
+        assert_eq!(lock(&probe.delivered).clone(), delivered);
+        assert_eq!(stream.progress().gaps, 1);
+        assert!(
+            probe.captured.load(Ordering::SeqCst) >= captured + 3,
+            "the empty pages captured no reader"
+        );
+        let opens = lock(&opens).clone();
+        assert!(
+            opens.iter().all(|start| *start >= head),
+            "segments before the head {head} were opened: {opens:?}"
+        );
     }
 
     // Source fixture for the existing Root Node::secret_hmac(..., OriginalLAST)
@@ -1491,7 +1643,7 @@ async fn follow_log<S: Sink + 'static>(
             };
             let pending = stream.cursors.get(name).and_then(|e| e.pending_rewind());
             if let Some(pending) = pending.filter(|r| r.generation != entry.generation()) {
-                let reader = match node.capture_system_export_reader().await {
+                let reader = match capture(&node, shard, None).await {
                     Ok(reader) => reader,
                     Err(error) => {
                         failure(&stream, error.code.as_str().to_owned());
@@ -1598,7 +1750,7 @@ async fn follow_log<S: Sink + 'static>(
                 continue;
             }
         };
-        let reader = match node.capture_export_reader(resume).await {
+        let reader = match capture(&node, shard, resume).await {
             Ok(reader) => Arc::new(reader),
             Err(error) => {
                 failure(&stream, error.code.as_str().to_owned());
@@ -1894,11 +2046,8 @@ async fn follow_log<S: Sink + 'static>(
             match checkpoint(&node, &stream, &sink, candidate, retained.clone()).await {
                 Ok(saved) => {
                     entry = saved;
-                    // An offset in another shard's log is no place in this
-                    // node's.
                     resume = records
                         .last()
-                        .filter(|_| shard.is_none())
                         .map(|(_, record)| ExportResume::after(record));
                     break;
                 }
@@ -1929,6 +2078,21 @@ async fn wait_applied(node: &Node, shard: Option<&dyn ShardLog>, lsn: Lsn) {
     // of another shard needs to wake sooner than this.
     while log.committed().unwrap_or(0) < lsn {
         node.env().clock.sleep(MIN_IDLE_TICK).await;
+    }
+}
+
+/// This node's reader for a batch of the followed log. Another shard's
+/// records come from that shard's node, and this node's reader is only their
+/// disclosure check, so it holds none of this node's segments (#1535): an
+/// offset in another shard's log is no place in this node's.
+async fn capture(
+    node: &Arc<Node>,
+    shard: Option<&dyn ShardLog>,
+    resume: Option<ExportResume>,
+) -> Result<ShardReader, ApiError> {
+    match shard {
+        Some(_) => node.capture_disclosure_reader().await,
+        None => node.capture_export_reader(resume).await,
     }
 }
 
@@ -2164,12 +2328,9 @@ async fn reprepare<S: Sink>(
     let (snapshot, publication) = node
         .native_secret_snapshot_with_publication()
         .map_err(|error| error.code.as_str().to_owned())?;
-    let resume = records
-        .first()
-        .filter(|_| shard.is_none())
-        .map(|(_, record)| ExportResume::at(record));
+    let resume = records.first().map(|(_, record)| ExportResume::at(record));
     let reader = Arc::new(
-        node.capture_export_reader(resume)
+        capture(node, shard, resume)
             .await
             .map_err(|error| error.code.as_str().to_owned())?,
     );

@@ -28,7 +28,7 @@ url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-kronik-core = { workspace = true, features = ["real"] }
+kronik-core = { workspace = true, features = ["real", "test-util"] }
 kronik-effects = { workspace = true }
 kronik-privacy = { workspace = true }
 prost = { workspace = true }

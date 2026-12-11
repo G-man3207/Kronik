@@ -1557,6 +1557,115 @@ async fn compacted_actor_pending_survives_restart_and_holds_gap_until_ack() {
     assert_eq!(checkpoint.state["secret"]["version"], 8);
 }
 
+/// The `audit.gap` lines of `stream` in `node`'s log.
+async fn gap_lines(node: &Arc<Node>, stream: &str) -> Vec<BTreeMap<String, String>> {
+    let reader = node.capture_system_export_reader().await.unwrap();
+    let mut lines = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = reader
+            .local_export_page(after, 256, kronik_otel::follow::BATCH_BYTES)
+            .await
+            .unwrap();
+        let Some((_, last)) = page.records.last() else {
+            return lines;
+        };
+        after = last.lsn;
+        for (_, record) in &page.records {
+            if let Record::AuditEvent(event) = &record.record
+                && event.action == "audit.gap"
+                && event.target == stream
+            {
+                lines.push(event.details.clone());
+            }
+        }
+    }
+}
+
+// #1535: the first gap of a new stream of another shard writes its
+// `audit.gap` line without reading this node's log, and the same gap again
+// writes no second line.
+#[tokio::test]
+async fn another_shards_gap_reads_none_of_this_nodes_log() {
+    use kronik_core::env::OpenMode;
+    use kronik_core::env::test_fs::{FsCall, Then, hooked};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let real = Env::real(tokio::runtime::Handle::current());
+    let armed = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let env = Env {
+        fs: hooked(real.fs.clone(), {
+            let (armed, reads) = (armed.clone(), reads.clone());
+            move |call| {
+                if armed.load(Ordering::SeqCst)
+                    && let FsCall::Open(path, OpenMode::Read) = call
+                    && path.extension().is_some_and(|extension| extension == "seg")
+                {
+                    reads.lock().unwrap().push(path.clone());
+                }
+                Then::Forward
+            }
+        }),
+        ..real
+    };
+    let node = start_local(
+        env.clone(),
+        directory.path(),
+        NodeConfig {
+            segment_max_bytes: Some(4096),
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let execution = node.local_operator_authority().unwrap();
+    for n in 0..30 {
+        node.record_audit_event_authorized(
+            "proposal.create",
+            &format!("gap-padding-{n}"),
+            BTreeMap::from([("fixture".into(), "x".repeat(512))]),
+            audit().unwrap(),
+            execution.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(node.reader().starts().await.unwrap().len() > 4);
+    let stream = "events-gap:actor-1";
+    let cursors = Arc::new(Cursors::load(env.clone(), directory.path()).await.unwrap());
+    let settings = webhook_settings();
+    let resolver: Arc<webhook::Resolver> = Arc::new(move |_pin, input, _original| {
+        Box::pin(async move { Ok(hmac_sha256(b"gap-key", &input)) })
+    });
+    let mut sink = Webhook::open(
+        node.clone(),
+        Arc::new(Mapper {
+            keys: Keys::Omit,
+            sealer: node.sealer().clone(),
+            branch: node.branch().into(),
+        }),
+        identity(),
+        Some(1),
+        configured_stream(stream, &cursors, &settings),
+        cursors.clone(),
+        settings,
+        resolver,
+        execution.clone(),
+    )
+    .await
+    .unwrap();
+
+    armed.store(true, Ordering::SeqCst);
+    sink.gap(1, 4, execution.clone()).await.unwrap();
+    sink.gap(1, 4, execution.clone()).await.unwrap();
+    armed.store(false, Ordering::SeqCst);
+    assert_eq!(*reads.lock().unwrap(), Vec::<std::path::PathBuf>::new());
+    let range = BTreeMap::from([("from".into(), "1".into()), ("to".into(), "4".into())]);
+    assert_eq!(gap_lines(&node, stream).await, [range]);
+}
+
 #[tokio::test]
 async fn compaction_returns_an_explicit_repeatable_shard_gap_before_later_events() {
     use kronik_sched::snapshots::StorageConfig;

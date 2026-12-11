@@ -149,6 +149,9 @@ pub struct Webhook {
     cursors: Arc<Cursors>,
     resolver: Arc<Resolver>,
     state: State,
+    /// The last gap this sink wrote an `audit.gap` line for, so that a
+    /// rewind that crosses it again does not write a second one.
+    recorded_gap: Option<(u64, u64)>,
 }
 
 struct Host {
@@ -171,6 +174,8 @@ impl Host {
         self.node.native_secret_snapshot_with_publication()
     }
 
+    /// The disclosure check of a pending batch. It reads no record, so it
+    /// holds none of this node's segments (#1535).
     async fn capture_actor(&self, original: &AuthLease) -> Result<Arc<ShardReader>, String> {
         original
             .check()
@@ -178,7 +183,7 @@ impl Host {
         let reader = tokio::select! {
             biased;
             () = original.cancelled() => return Err("execution_revoked".into()),
-            reader = self.node.capture_system_export_reader() => reader,
+            reader = self.node.capture_disclosure_reader() => reader,
         }
         .map(Arc::new)
         .map_err(|error| error.code.as_str().to_owned())?;
@@ -530,6 +535,7 @@ impl Webhook {
             cursors,
             resolver,
             state,
+            recorded_gap: None,
         })
     }
 
@@ -832,57 +838,33 @@ impl Sink for Webhook {
                 Delivery::Retry { code, .. } | Delivery::Dropped { code } => return Err(code),
             }
         }
+        // The follower asks once per gap and again only after a rewind; it
+        // does not read this node's log to find an earlier line (#1535).
+        // shortcut: process-local; a crash between the line and the
+        // checkpoint writes the gap's line again. Persist it on the cursor
+        // state if those duplicates show up.
+        if self.recorded_gap == Some((from, to)) {
+            return Ok(());
+        }
         let node = &self.host.node;
-        let reader = self.host.capture_actor(&original).await?;
-        let mut recorded = false;
-        let mut after = reader.point().retained_from.saturating_sub(1);
-        loop {
-            let page = reader
-                .local_export_page(
-                    after,
-                    events::MAX_SCAN_RECORDS as usize,
-                    follow::BATCH_BYTES,
-                )
-                .await
-                .map_err(|error| error.code.as_str().to_owned())?;
-            for (_, committed) in page.records {
-                if let kronik_proto::Record::AuditEvent(event) = &committed.record {
-                    recorded |= event.action == "audit.gap"
-                        && event.target == self.stream.name.as_ref()
-                        && event.details.get("from") == Some(&from.to_string())
-                        && event.details.get("to") == Some(&to.to_string());
-                }
-            }
-            let SourcePos::Actor { lsn: head, .. } = reader.point().source else {
-                return Err("webhook_source".into());
-            };
-            if page.scanned_through >= head {
-                break;
-            }
-            if page.scanned_through <= after {
-                return Err("webhook_source".into());
-            }
-            after = page.scanned_through;
-        }
-        if !recorded {
-            node.record_audit_event_authorized(
-                "audit.gap",
-                self.stream.name.as_ref(),
-                [
-                    ("from".into(), from.to_string()),
-                    ("to".into(), to.to_string()),
-                ]
-                .into(),
-                pb::Audit {
-                    token_id: "system".into(),
-                    reason: "retention removed webhook source records".into(),
-                    wall_time_ms: node.env().clock.wall_ms(),
-                },
-                original,
-            )
-            .await
-            .map_err(|_| "webhook_gap".to_owned())?;
-        }
+        node.record_audit_event_authorized(
+            "audit.gap",
+            self.stream.name.as_ref(),
+            [
+                ("from".into(), from.to_string()),
+                ("to".into(), to.to_string()),
+            ]
+            .into(),
+            pb::Audit {
+                token_id: "system".into(),
+                reason: "retention removed webhook source records".into(),
+                wall_time_ms: node.env().clock.wall_ms(),
+            },
+            original,
+        )
+        .await
+        .map_err(|_| "webhook_gap".to_owned())?;
+        self.recorded_gap = Some((from, to));
         Ok(())
     }
 }
