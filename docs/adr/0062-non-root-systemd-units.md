@@ -1,6 +1,6 @@
 # 0062. Stable-user systemd units and source-aware credentials
 
-- **Status:** Accepted (2026-11-13). Implemented; the installed fixture passed on 2026-11-14 (see Doctor and proof). Amended by ADR 0150 for the root template's configuration placeholder. Amended on 2026-12-05 with the maintainers' ruling that the nonroot service is the default of `kronik serve --init` from 0.7.0 (see the amendment).
+- **Status:** Accepted (2026-11-13). Implemented; the installed fixture passed on 2026-11-14 (see Doctor and proof). Amended by ADR 0150 for the root template's configuration placeholder. Amended on 2026-12-05 with the maintainers' ruling that the nonroot service is the default of `kronik serve --init` from 0.7.0 (see the amendment). Amended on 2026-12-11: the stores are staged by name in every tree (#1536).
 - **Date:** 2026-11-07
 - **Amends:** ADR 0027 for the stable-user installation; the root service keeps its separate template, which is the unit of v0.4.1 byte for byte (a test pins its digest; v0.4.0's differs in one comment line), and ADR 0027's constraints.
 
@@ -53,3 +53,7 @@ The Decision kept the root service the default of `kronik serve --init` "until t
 - The evidence is still from GitHub-hosted Ubuntu 24.04 virtual machines only: no other distribution and no hardware. The guides keep saying so.
 
 `the_default_service_is_one_switch_and_the_flags_override_it` (`crates/kronik/src/init.rs`) pins the constant, and `the_default_init_plans_the_nonroot_service_and_root_is_explicit` (`crates/kronik/tests/ops.rs`) checks the plans: without a flag, `serve --init` plans the nonroot service where the host can run it and otherwise stops with an error that names `--init --root`; `--root` plans the root service on any host. The CLI reference, the operations and security guides, `SECURITY.md`, the wiki's Quickstart and Introduction (which describe `main` as well as the latest release) and the CHANGELOG name the new default, and the CHANGELOG's entry tells root installations to rerun `serve --init` with `--root`. The wiki's Installing page names no default. The rows of the Project status and the compliance audit that say that the root service stays the default change with the release that ships this.
+
+## Amendment (2026-12-11): the stores are staged by name in every tree
+
+The Decision lets paths work as they always did in a directory of the process's own user. After the drop, `audit verify`, `upgrade check` and `restore` are that user, so their copies of `secrets.db`, `keystore.db` and the WAL files for the check against the key took the path branch: `std::fs::copy` followed a link, waited on a FIFO and copied a sparse file to its full size (#1536). The copy of the stores is now by name in every tree, also the caller's own (`stage_stores_as` in `kronik_privacy::key_source`): a regular file with one link and at most 64 GiB, opened without following a link or waiting on a FIFO, and a missing store is still skipped. A `file://` sink that `audit verify` reads after its drop is read the same way, at most 4 GiB per file, as the log already was. Everything else in the process's own tree is still reached by path.

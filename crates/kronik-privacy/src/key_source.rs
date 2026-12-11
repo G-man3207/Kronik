@@ -558,7 +558,8 @@ const MAX_STORE: u64 = 1 << 36;
 /// every file below it is reached by name through descriptors
 /// ([`owned_tree`]); in the process's own tree (the daemon's, or a root
 /// installation's, where only root can have made a link) paths work as they
-/// always did.
+/// always did, except that [`stage_stores_as`] copies a store by name there
+/// too.
 enum Reach {
     Path,
     Name(Dir, OsString),
@@ -727,12 +728,19 @@ fn stage_stores_as(keys: &Path, who: Caller) -> Result<tempfile::TempDir, KeySou
         "keystore.db",
         "keystore.db-wal",
     ] {
-        // A data directory or `keys` that is not there holds no stores.
-        let copied = reach(data, &keys.join(file), who).and_then(|reached| match reached {
-            Reach::Path => std::fs::copy(keys.join(file), stage.path().join(file)).map(drop),
-            Reach::Name(dir, name) => std::fs::File::create_new(stage.path().join(file))
+        // A data directory or `keys` that is not there holds no stores. A
+        // store is copied by name in every tree, also the caller's own: a
+        // tool that gave up root for the directory's owner is that owner, and
+        // a link, a FIFO, a second link or a file over `MAX_STORE` there must
+        // not be followed, hang it or fill the staging directory (#1536).
+        let copied = reach(data, &keys.join(file), who).and_then(|reached| {
+            let (dir, name) = match reached {
+                Reach::Path => (Dir::open(keys)?, OsString::from(file)),
+                Reach::Name(dir, name) => (dir, name),
+            };
+            std::fs::File::create_new(stage.path().join(file))
                 .and_then(|mut to| dir.copy_regular(&name, &mut to, MAX_STORE))
-                .map(drop),
+                .map(drop)
         });
         match copied {
             Ok(()) => {}
