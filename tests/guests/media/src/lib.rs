@@ -71,10 +71,12 @@
 //! - `schedule` (`delay=` ms, `op=`): schedules a timer whose message, named
 //!   `op`, carries the body's blob, else the stored reference; answers
 //!   `scheduled`.
-//! - `call` (`to=<key>`, `op=`, `keep=1`): calls `media/<to>` with a message
-//!   named `op` carrying the body's blob, else the stored reference, if any;
-//!   answers `reply <blob <hash> <size> | none>`, and with `keep=1` retains
-//!   the reply's blob and stores its reference.
+//! - `call` (`to=<key>`, `op=`, `keep=1`, `read=1`): calls `media/<to>` with a
+//!   message named `op` carrying the body's blob, else the stored reference,
+//!   if any; answers `reply <blob <hash> <size> | none>`, and with `keep=1`
+//!   retains the reply's blob and stores its reference. With `read=1` it
+//!   first reads that blob whole, as `held-sum` does; the error fails the
+//!   turn.
 //! - `reply`: answers a call with a reply carrying the body's blob, else the
 //!   stored reference.
 
@@ -557,6 +559,11 @@ fn run(op: &str, query: &str, body: HttpBody) -> Result<Output, HandlerError> {
                 (HttpBody::Inline(_), Some(_)) => vec![forged()?],
                 (HttpBody::Inline(_), None) => Vec::new(),
             };
+            if query_value(query, "read") == Some("1") {
+                for blob in &blobs {
+                    sum(&HttpBody::Blob(blob.clone()), MIB)?;
+                }
+            }
             match messaging::call(&media(to), &message(op, blobs), None) {
                 Ok(Some(reply)) => match reply.blobs.first() {
                     Some(blob) => {

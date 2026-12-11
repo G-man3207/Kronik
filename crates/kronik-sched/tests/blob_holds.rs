@@ -24,25 +24,26 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{Proc, audit, http_text, msg, start_proc, wait_turn};
+use common::{Proc, audit, http_text, msg, start_proc, wait_parked, wait_turn};
 use kronik_blob::SweepOptions;
 use kronik_core::ids::ActorRef;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::snapshots::StorageConfig;
-use kronik_sched::{BlobsConfig, NodeConfig, TurnResult};
+use kronik_sched::{BlobsConfig, HoldPoint, NodeConfig, TestHold, TurnResult};
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
 
 /// A node with blobs, no history window and no collector loop of its own;
 /// `media` deployed unless `deploy` is false (a restart).
 fn start(dir: &Path, deploy: bool) -> Proc {
-    start_holding(dir, deploy, false)
+    start_holding(dir, deploy, false, None)
 }
 
 /// [`start`]; with `hold_after_call`, a caller's turn stops for good after
-/// its call has its answer, before it records it (a crash there).
-fn start_holding(dir: &Path, deploy: bool, hold_after_call: bool) -> Proc {
+/// its call has its answer, before it records it (a crash there); with
+/// `hold`, every turn waits at its point while it is armed.
+fn start_holding(dir: &Path, deploy: bool, hold_after_call: bool, hold: Option<TestHold>) -> Proc {
     let mut storage = StorageConfig::new(dir.to_path_buf());
     storage.history = Duration::ZERO;
     storage.snapshot_interval = Duration::from_secs(3600);
@@ -58,6 +59,7 @@ fn start_holding(dir: &Path, deploy: bool, hold_after_call: bool) -> Proc {
                 ..BlobsConfig::default()
             }),
             test_hold_after_call: hold_after_call,
+            test_hold: hold,
             ..NodeConfig::default()
         },
     );
@@ -581,7 +583,7 @@ fn a_message_turn_calling_a_blob_writer_finishes() {
 #[test]
 fn a_rerun_message_turn_takes_the_saved_blob_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let p = start_holding(dir.path(), true, true);
+    let p = start_holding(dir.path(), true, true, None);
     p.send_detached("m", "call?to=w&op=write?size=1000&keep=1");
     p.wait_until("the callee's turn", |p| p.turns("w") == 1);
     drop(p);
@@ -595,6 +597,104 @@ fn a_rerun_message_turn_takes_the_saved_blob_answer() {
     assert!(p.held("m", &blob));
     assert_eq!(p.turns("w"), 1, "the callee ran once");
     assert_eq!(http_text(&p.send("m", "held-sum")), pattern_sum(1000));
+}
+
+/// Issue #1551: an open turn whose log has its call's result, and whose
+/// guest reads a blob before it asks for that call again, closes with
+/// BLOB_MISSING once the blob is gone. The close took only the results the
+/// re-run had asked for again, none here, so its record left the call out:
+/// the callee's change was neither an orphan nor compensated. It now closes
+/// with the effects in the log: the call is in the record and an orphan,
+/// and the callee ran once.
+#[test]
+fn a_rerun_that_misses_a_blob_before_its_recorded_call_closes_with_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    // The caller reads the blob it holds and calls; it stops after its
+    // callee answered, before it records the answer (a crash).
+    let p = start_holding(dir.path(), true, true, None);
+    let blob = blob_of(&p.ok("m", "put", "size=1000"));
+    p.send_detached("m", "call?to=w&op=info&read=1");
+    p.wait_until("the callee's turn", |p| p.turns("w") == 1);
+    drop(p);
+    // Its re-run reads the blob, takes the callee's saved answer, records
+    // it, and parks before its record (a crash).
+    let armed = dir.path().join("hold-armed");
+    let reached = dir.path().join("hold-reached");
+    std::fs::write(&armed, b"armed").unwrap();
+    let hold = TestHold {
+        point: HoldPoint::BeforeCommit,
+        armed,
+        reached: reached.clone(),
+    };
+    let p = start_holding(dir.path(), false, false, Some(hold));
+    let open = wait_parked(&p, &reached, "actor.call");
+    let object = p.node.blob_store().unwrap().object_path(
+        &kronik_blob::Space::Main,
+        &kronik_blob::BlobId::parse(&blob.hash).unwrap(),
+    );
+    drop(p);
+    // The blob is gone: the next re-run misses it before it asks for the
+    // call again.
+    std::fs::remove_file(&object).unwrap();
+    let p = start(dir.path(), false);
+    let closing = |p: &Proc| {
+        p.records()
+            .iter()
+            .filter_map(Record::turn)
+            .find(|t| t.execution_id == open.execution_id)
+            .cloned()
+    };
+    p.wait_until("the caller's close", |p| closing(p).is_some());
+    let closed = closing(&p).unwrap();
+    let outcome = closed.outcome.as_ref().unwrap();
+    assert_eq!(outcome.kind, pb::OutcomeKind::Failed as i32, "{outcome:?}");
+    assert_eq!(outcome.error_code, "BLOB_MISSING", "{outcome:?}");
+    assert_eq!(closed.effects.len(), 1, "{closed:?}");
+    assert!(closed.effects[0].successful_call(), "{closed:?}");
+    assert_eq!(p.open_turns(), 0);
+    // The callee's change is an orphan, and the close did not call again.
+    let orphans = p.node.store().db().orphans(true).unwrap();
+    assert!(
+        orphans
+            .iter()
+            .any(|o| o.caller.key == "m" && o.callee.key == "w"),
+        "{orphans:?}"
+    );
+    assert_eq!(p.turns("w"), 1, "the callee ran once");
+}
+
+/// A turn that misses a blob before it wrote its `TurnBegin` fails with
+/// BLOB_MISSING and writes no record (#1551): its call was never made.
+#[test]
+fn a_turn_that_misses_a_blob_before_it_began_writes_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path(), true);
+    let blob = blob_of(&p.ok("m", "put", "size=1000"));
+    let object = p.node.blob_store().unwrap().object_path(
+        &kronik_blob::Space::Main,
+        &kronik_blob::BlobId::parse(&blob.hash).unwrap(),
+    );
+    std::fs::remove_file(&object).unwrap();
+    let input = pb::HttpInput {
+        method: "POST".into(),
+        path: "/media/m/call".into(),
+        query: "to=w&op=info&read=1".into(),
+        ..Default::default()
+    };
+    let error =
+        p.rt.block_on(async {
+            let actor = ActorRef::parse("media/m").unwrap();
+            wait_turn(p.node.ingress(actor, input, None).unwrap()).await
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        kronik_core::error::ErrorCode::BlobMissing,
+        "{error:?}"
+    );
+    assert_eq!(p.turns("m"), 1, "only the put is recorded");
+    assert_eq!(p.turns("w"), 0);
+    assert_eq!(p.open_turns(), 0);
 }
 
 /// The state rebuilt from the log equals the live one, holds and pins

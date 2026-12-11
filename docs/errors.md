@@ -223,9 +223,12 @@ while a record within retention refers to it, so this is never expected. It
 can follow a restore that was told to go on without some blobs
 (`--allow-missing-blobs`), or files removed from the data directory by hand.
 
-The turn that needed the blob is not recorded; an HTTP client gets `500
-BLOB_MISSING`. Nothing else is affected. Restore the blob store from the
-backup the data directory came from.
+A turn that needed the blob before its first effect is not recorded; an HTTP
+client gets `500 BLOB_MISSING`. Nothing else is affected. A turn that already
+made effects, also one a crash left open, is closed as failed with this code
+instead of running again, with every effect in its log: a call whose callee
+committed stays an orphan, and its compensation is delivered. Restore the
+blob store from the backup the data directory came from.
 
 In a cluster (M16) each member has its own copy of the blobs of the shards it
 follows, and a follower fetches a blob from the shard's leader before it
