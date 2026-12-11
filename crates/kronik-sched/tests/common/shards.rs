@@ -43,6 +43,9 @@ pub struct Link {
     pub frames_fail: AtomicBool,
     /// The frames that failed so.
     pub failed_frames: AtomicU32,
+    /// While above 0, a close's turn on shard 1 fails there without a
+    /// record (`NodeConfig::test_fail_closes`).
+    pub fail_closes: Arc<AtomicU32>,
 }
 
 pub enum RunFault {
@@ -258,6 +261,7 @@ impl Two {
                 shard: 1,
                 storage: Some(StorageConfig::new(dir.join("shards/1"))),
                 test_hold: hold,
+                test_fail_closes: Some(link.fail_closes.clone()),
                 ..config.clone()
             },
             Some(Arc::new(Sealer::shared(keystore))),

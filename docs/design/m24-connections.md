@@ -513,6 +513,14 @@ connection. It comes after the connection's admitted frames:
 - The connection's state follows the close input, whatever its turn's
   outcome: a close input whose turn fails still closes the connection in
   `state.db`. The failed turn is a dead letter (§4.9).
+- A close input whose turn returns an error without a record (a blob it
+  needs is missing before its `TurnBegin`, or its output cannot be
+  scrubbed) is followed at once by a host close with the cause
+  `unavailable` (1013), which the owner's node admits from the row in
+  `state.db` (#1550). A close that left its `TurnBegin` open gets none: its
+  re-run at the next start closes the connection. Neither does a host close
+  that fails the same way: the next start, or on a shard above 0 the next
+  catch-up, closes that connection.
 - **After a restart:**
   - `Node::start` admits a host close (reason `restart`, code 1012,
     `frames_written` unknown, `restart_after_lsn` = the log's last LSN at

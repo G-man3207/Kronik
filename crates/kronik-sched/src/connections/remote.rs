@@ -379,8 +379,6 @@ pub(crate) struct Edge {
     wanted: AtomicBool,
     wake: Notify,
     in_step: Notify,
-    /// The connections whose close for a lost gateway has not run yet.
-    pub closing: Mutex<BTreeSet<String>>,
 }
 
 impl Edge {
@@ -392,7 +390,6 @@ impl Edge {
             wanted: AtomicBool::new(false),
             wake: Notify::new(),
             in_step: Notify::new(),
-            closing: Mutex::default(),
         }
     }
 

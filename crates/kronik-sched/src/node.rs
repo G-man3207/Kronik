@@ -578,6 +578,9 @@ pub struct Node {
     /// The way to the gateway's hub, which holds the connections of this
     /// node's actors, on a shard above 0 (M16).
     edge: Option<Arc<crate::connections::remote::Edge>>,
+    /// The connections whose host close from [`Node::close_lost`] has not
+    /// run yet.
+    closing: Mutex<HashSet<String>>,
     /// Messages on their way to other shards (M16).
     outboxes: cluster::Outboxes,
     /// How often retention compacted the index rows (`db.compact`).
@@ -1091,6 +1094,7 @@ impl Node {
             db_compactions: Default::default(),
             hub: crate::connections::Hub::new(env.clone(), config.connections.clone()),
             edge: cluster::edge(&config),
+            closing: Mutex::default(),
             outboxes: cluster::Outboxes::default(),
             me: me.clone(),
             segment_rewritten: Mutex::new(None),
@@ -1769,6 +1773,9 @@ impl Node {
                     )
             );
             let was_rerun = job.rerun.is_some();
+            let close_of = kronik_proto::connection::input(Some(&job.input))
+                .filter(|c| matches!(c.event, Some(pb::connection_input::Event::Close(_))))
+                .map(|c| c.connection.clone());
             // What an unchanged run needs, should the turn meet a full blob
             // store (ADR 0117 §9).
             let blob_retry = self.blobs.as_ref().map(|_| BlobRetry {
@@ -1921,6 +1928,15 @@ impl Node {
             }
             if hold {
                 self.hold_actor(&actor);
+            }
+            // A close that wrote no record still ends its connection, once
+            // (M24 §4.8, #1550). A held turn is open: its re-run closes it.
+            if let Some(conn) = close_of
+                && result.is_err()
+                && !hold
+                && self.fatal().is_none()
+            {
+                Box::pin(self.close_unrecorded(&actor, &conn)).await;
             }
             if let Some(reply) = job.reply {
                 let _ = reply.send(result);
@@ -3202,6 +3218,17 @@ impl Node {
             out.outcome = crate::record_budget::too_large_outcome(record_limit);
         }
         let strict_preparation = disclosure.is_ok() && !closed_host_trap;
+        if let Some(left) = &self.cfg.test_fail_closes
+            && kronik_proto::connection::input(Some(&input))
+                .is_some_and(|c| matches!(c.event, Some(pb::connection_input::Event::Close(_))))
+            && left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(internal(
+                "injected failure of a close turn's output scrubbing",
+            ));
+        }
         if let Err(error) = disclosure
             && !output_too_large
         {

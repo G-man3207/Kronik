@@ -27,11 +27,11 @@ impl Node {
         }
     }
 
-    /// Closes the connections `ids` of this shard that the gateway does not
-    /// hold (ADR 0180): for `Restart` as a start closes those its last
-    /// process held, for `Abandoned` those that never had a client.
+    /// Closes the connections `ids` of this shard that no hub holds (ADR
+    /// 0180): for `Restart` as a start closes those its last process held,
+    /// for `Abandoned` those that never had a client, for `Unavailable`
+    /// one whose close input left no record (#1550).
     pub(crate) fn close_lost(&self, ids: &[String], cause: pb::CloseCause) {
-        let Some(edge) = &self.edge else { return };
         for id in ids {
             let row = match self.store.db().connection(id) {
                 Ok(Some(row)) => row,
@@ -42,20 +42,50 @@ impl Node {
                 }
             };
             // Not again while its close is queued: the turns before it can
-            // name it too.
-            if !lock(&edge.closing).insert(id.clone()) {
+            // name it too, and its own turn can fail.
+            if !lock(&self.closing).insert(id.clone()) {
                 continue;
             }
-            tracing::info!(connection = %id, owner = %row.actor, cause = kronik_proto::connection::cause_name(cause as i32), "closing a connection the gateway does not hold");
+            tracing::info!(connection = %id, owner = %row.actor, cause = kronik_proto::connection::cause_name(cause as i32), "closing a connection no hub holds");
             let done = self.admit_host_close(row, cause, self.applied_lsn());
-            let (edge, id) = (edge.clone(), id.clone());
+            let (node, id) = (self.me.clone(), id.clone());
             drop(self.env.spawn("connection-lost", async move {
                 if let Some(done) = done {
                     let _ = done.await;
                 }
-                lock(&edge.closing).remove(&id);
+                if let Some(node) = node.upgrade() {
+                    lock(&node.closing).remove(&id);
+                }
             }));
         }
+    }
+
+    /// The close input of `conn` ended in an error and wrote no record
+    /// (#1550): the hub dropped the connection when it admitted that input,
+    /// and a shard above 0 that stays in step with its gateway never comes
+    /// back to it, so it gets one host close `unavailable` (1013), as a
+    /// refused frame does (ADR 0180). Not when the turn left its
+    /// `TurnBegin` open, whose re-run at the next start closes it, nor for
+    /// a failed close from [`Node::close_lost`]: the next start or catch-up
+    /// closes that one.
+    pub(crate) async fn close_unrecorded(&self, actor: &ActorRef, conn: &str) {
+        // A `TurnBegin` this attempt appended is open once it is applied.
+        if self
+            .wait_applied_or_fatal(self.committed_head())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        match self.store.db().open_turns() {
+            Ok(open) if open.iter().all(|t| t.actor != *actor) => {}
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(connection = %conn, error = %e, "cannot read the open turns; the next start closes the connection");
+                return;
+            }
+        }
+        self.close_lost(&[conn.to_owned()], pb::CloseCause::Unavailable);
     }
 
     /// Admits the open of a long-lived connection (M24 §5.3, §5.4): a root

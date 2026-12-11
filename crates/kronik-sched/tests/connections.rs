@@ -539,6 +539,69 @@ fn actor_client_and_host_closes_are_admitted_once() {
     assert!(p.node.store().db().dead_letters(0, 10).unwrap().is_empty());
 }
 
+/// The causes of the close inputs of `conn` that the log records.
+fn recorded_closes(p: &Proc, conn: &str) -> Vec<i32> {
+    log(p)
+        .iter()
+        .filter_map(|(_, r)| match r {
+            Record::TurnRecord(t) => kronik_proto::connection::input(t.input.as_ref()),
+            _ => None,
+        })
+        .filter(|c| c.connection == conn)
+        .filter_map(|c| match &c.event {
+            Some(pb::connection_input::Event::Close(close)) => Some(close.cause),
+            _ => None,
+        })
+        .collect()
+}
+
+/// §4.8 (#1550): a close input whose turn fails without a record still
+/// closes its connection, once, with a host close `unavailable` (1013),
+/// without waiting for the next start. When that host close fails too, no
+/// third close is admitted: the next start closes the connection.
+#[test]
+fn a_close_that_fails_without_a_record_closes_as_unavailable_once() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let fail = Arc::new(AtomicU32::new(0));
+    let p = start_proc(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            test_fail_closes: Some(fail.clone()),
+            ..NodeConfig::default()
+        },
+    );
+    p.deploy(ROOM, false).unwrap();
+    let (a, ta) = p.join("lobby", "ada");
+    fail.store(1, Ordering::SeqCst);
+    ta.client_close(Some((1000, "done".into())));
+    p.until("ada's close", || {
+        p.row(&a).is_some_and(|r| r.closed_lsn.is_some())
+    });
+    assert_eq!(fail.load(Ordering::SeqCst), 0, "the client's close failed");
+    let row = p.row(&a).unwrap();
+    assert_eq!(
+        (row.cause, row.code),
+        (Some(pb::CloseCause::Unavailable as i32), Some(1013))
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        recorded_closes(&p, &a),
+        [pb::CloseCause::Unavailable as i32]
+    );
+    let closes = reply(&p.send("room/lobby", "closes", ""));
+    assert!(closes.contains(&format!("{a} host 1013")), "{closes}");
+
+    let (b, tb) = p.join("lobby", "bob");
+    fail.store(2, Ordering::SeqCst);
+    tb.client_close(Some((1000, "done".into())));
+    p.until("both failures", || fail.load(Ordering::SeqCst) == 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(p.live(&b), "a third close ran");
+    assert!(recorded_closes(&p, &b).is_empty());
+}
+
 /// §4.8: after a crash every connection still open in state.db gets a host
 /// close with the reason `restart` (1012), frames written unknown and the
 /// log's last LSN at the start, before the node takes new inputs.

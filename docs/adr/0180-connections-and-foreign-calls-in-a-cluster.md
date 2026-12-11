@@ -36,7 +36,11 @@ its turn's record is durable, and then once and in seq order (§4.3); a
    not run as unavailable, so each runs once and in order whatever is lost,
    doubled or crashed. A frame that the shard refuses for another reason, or
    whose turn fails there without a record (it can have performed effects),
-   closes the connection with the cause `unavailable`.
+   closes the connection with the cause `unavailable`. A close whose turn
+   fails there without a record and without an open `TurnBegin` is followed
+   by the shard's own host close `unavailable` (1013), admitted from its row:
+   the hub let the connection go when it sent the close, and a node in step
+   never catches up on it (#1550).
 3. **An open goes once.** It is not deduplicated at ingress (M24 §4.2), so one
    that may have run is not sent again: its client gets the error. If its turn
    accepts after all, nobody holds the connection, and it closes as
