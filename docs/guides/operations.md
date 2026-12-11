@@ -1335,7 +1335,13 @@ below the type's upload size.
 
 A follower forwards plain HTTP only. A WebSocket upgrade, or a GET of an SSE
 route, is `NOT_LEADER`: connect those clients to the member that leads shard
-0. A forwarded response larger than 64 MiB is `PAYLOAD_TOO_LARGE`. If the
+0. A follower's gateway holds as many connections as the leader's gateway
+does under the same open-file limit, and a connection past that waits until
+another one closes. A request head must arrive within 10 seconds, or the
+connection is closed. The follower reads the request body into memory before
+it forwards it: a body larger than 64 MiB is `PAYLOAD_TOO_LARGE`, and one that
+sends nothing for 30 seconds is `BAD_REQUEST`. A forwarded response larger
+than 64 MiB is `PAYLOAD_TOO_LARGE`. If the
 leader's gateway sends no response headers within `[gateway] timeout` plus 5
 seconds, or its body stalls for 10 seconds, the forward is `NOT_LEADER` even
 while this member still hears the leader on the cluster port.

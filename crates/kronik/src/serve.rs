@@ -853,7 +853,7 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         );
         node_config.replication = Some(tokio::select! {
             biased;
-            replicated = cluster.lead(&config, early.gateway.as_ref()) => replicated?,
+            replicated = cluster.lead(&config, early.gateway.as_ref(), gateway_connections) => replicated?,
             refused = refusing => match refused? {},
         });
     }

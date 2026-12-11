@@ -177,6 +177,10 @@ route of a deployment in the book answers, is `NOT_LEADER` with no hop
 and the rest is not read. Response headers must arrive within the gateway
 timeout plus 5 s, and each body frame within 10 s, or the forward is
 `NOT_LEADER` while the leader may still be heard on the cluster port.
+Before the hop, the follower admits a request as the leader's gateway does
+(#1542): at most the gateway's connection cap for the open-file limit, a
+request head within 10 s, and a body of at most 64 MiB whose frames come
+within the gateway's body idle timeout of 30 s (`BAD_REQUEST` otherwise).
 
 The API socket and the API's listener are the leader's
 alone;
