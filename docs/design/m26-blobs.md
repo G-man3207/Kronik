@@ -591,7 +591,10 @@ the collector (review of the blob DST, as ruled):
   `<data>/blobs/erasures-swept`, so a restart does not count them again. A
   watermark above every erasure the index knows belongs to another history,
   a restore over the directory, and counts for nothing. After a restart, the
-  first pass does the erasures that were not done.
+  first pass does the erasures that were not done. A pass that cannot read a
+  file's header fails and leaves the watermark where it was, so the next pass
+  looks at that file again (#1530); a header that does not decode names no
+  subject and is passed over.
 - With the mode `on`, loose files are sealed with the erased key version and
   unreadable as soon as the keys go. With the mode `off`, they keep the
   subject's bytes in plain text until that pass.

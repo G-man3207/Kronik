@@ -10,10 +10,12 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use common::{Proc, audit, http_blob, http_text, start_proc, wait_turn};
+use common::{Proc, audit, http_blob, http_text, start_proc, start_proc_env, wait_turn};
 use kronik_blob::{BlobId, BlobStore, Space, StoreConfig};
 use kronik_core::env::Env;
+use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_core::ids::ActorRef;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::{BlobsConfig, NodeConfig, TurnResult};
@@ -504,6 +506,70 @@ fn an_erasure_is_pending_until_the_collector_is_done_with_its_subjects_loose_fil
     );
     let pending = p.rt.block_on(p.node.pending_erasures()).unwrap();
     assert_eq!(pending, 0, "remembered over a restart");
+}
+
+/// #1530: a pass after an erasure that cannot read a loose file's header
+/// fails, and the collector is not done with the erasure: its watermark does
+/// not move and it stays pending. The next pass that reads the header
+/// deletes the file and is done with it.
+#[test]
+fn a_failed_header_read_leaves_the_erasure_to_the_next_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    // While set, every header read of this file fails.
+    let fail = Arc::new(Mutex::new(None::<PathBuf>));
+    let p = start_proc_env(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        },
+        |env| {
+            let fail = fail.clone();
+            env.fs = hooked(env.fs.clone(), move |call| match call {
+                FsCall::ReadAt {
+                    path, offset: 0, ..
+                } if fail.lock().unwrap().as_ref() == Some(path) => {
+                    Then::Fail(std::io::Error::other("injected"))
+                }
+                _ => Then::Forward,
+            });
+        },
+    );
+    let store = p.node.blob_store().unwrap().clone();
+    let keys = p
+        .node
+        .sealer()
+        .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(7), 0)
+        .unwrap();
+    let mut writer =
+        p.rt.block_on(store.writer(
+            Space::Main,
+            Some(keys),
+            u64::MAX,
+            store.leases().take("test"),
+        ))
+        .unwrap();
+    p.rt.block_on(writer.write(&[9u8; 70_000])).unwrap();
+    let meta = p.rt.block_on(writer.finish()).unwrap();
+    let path = store.object_path(&Space::Main, &meta.id);
+    *fail.lock().unwrap() = Some(path.clone());
+    let owner = p.node.local_operator_authority().unwrap();
+    p.rt.block_on(p.node.erase_subject("user:1", audit(), false, owner))
+        .unwrap();
+    let pending = || p.rt.block_on(p.node.pending_erasures()).unwrap();
+    let pass = || {
+        p.rt.block_on(p.node.blob_gc(kronik_blob::SweepOptions::default()))
+    };
+    assert!(pass().is_err());
+    assert!(path.exists());
+    assert_eq!(pending(), 1);
+    assert!(!dir.path().join("blobs/erasures-swept").exists());
+    *fail.lock().unwrap() = None;
+    pass().unwrap();
+    assert!(!path.exists());
+    assert_eq!(pending(), 0);
+    assert!(dir.path().join("blobs/erasures-swept").exists());
 }
 
 /// Review of B19 (B14's quota across an erasure; ADR 0119 as amended
