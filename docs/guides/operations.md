@@ -3679,8 +3679,9 @@ committed" (do not repeat them); `kronik secret backends` shows
 failed code=SECRET_UNAVAILABLE` with `failed_version` naming the first such
 version, as `NAME@vN on BACKEND: reason`. If the provider serves the version
 again, the reads come back without a restart, and the node keeps its copy
-then. If you still have the version's value, give it back to the node, with
-an admin token, as for a built-in version:
+then, in place of a copy that did not open. If you still have the version's
+value, give it back to the node, with an admin token, as for a built-in
+version:
 
 ```sh
 printf %s "$VALUE" | kronik secret restore stripe-key --version 4 \
