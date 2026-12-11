@@ -6029,6 +6029,50 @@ mod tests {
         assert_eq!(leaving_audit(&Bytes::new()).unwrap(), None);
     }
 
+    /// #1559: `/join` and `/remove` refuse an audit that `kronik cluster`
+    /// would not have sent, and shard 0 appends nothing for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_and_remove_refuse_an_audit_the_cli_would_not_send() {
+        use prost::Message as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(dir.path()).await;
+        let last = member.status().last;
+        for (token_id, reason) in [("unix:uid=0", ""), ("system", "join")] {
+            let body = serde_json::to_vec(&JoinRequest {
+                token: make_token(dir.path(), &file, Duration::from_secs(60)).unwrap(),
+                advertise: "two.test:7480".into(),
+                gateway: "two.test:80".into(),
+                audit: Some(JoinAudit {
+                    token_id: token_id.into(),
+                    reason: reason.into(),
+                    wall_time_ms: 1,
+                }),
+            })
+            .unwrap();
+            let join = handle_join(
+                &member,
+                dir.path(),
+                &file.cluster_id,
+                None,
+                true,
+                body.into(),
+            );
+            let refused = join.await.unwrap_err().to_string();
+            assert!(refused.contains("audit needs"), "{refused}");
+        }
+        assert_eq!(member.status().last, last, "a refused join was appended");
+
+        let two = ask(&member, dir.path(), &file, "two.test:7480").await;
+        let last = member.status().last;
+        let blank = pb::Audit {
+            token_id: "unix:uid=0".into(),
+            ..Default::default()
+        };
+        let leave = remove(&member, two.node, Bytes::from(blank.encode_to_vec()));
+        assert!(leave.await.is_err());
+        assert_eq!(member.status().last, last, "a refused leave was appended");
+    }
+
     /// `--reason`, as a membership command takes it.
     fn reasoned() -> Mutation {
         Mutation {
