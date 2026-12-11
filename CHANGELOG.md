@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The WIT says that `send-now` on the connection being opened traps
+  (#1577).** The WIT comment of `connections.send-now`, and the Rust,
+  TypeScript, Python and Go SDKs' docs of it, said that an id that is not a
+  live connection of the actor answers `closed` (or `false`). On the
+  connection that the current turn opens, the call traps instead, and the
+  open turn fails with its accept, as ADR 0115 decides: that connection
+  opens only when the turn commits. A guest written from the WIT could
+  expect `closed` and lose the accept. The WIT, the generated Go and TypeScript
+  bindings, `docs/reference/wit.md` and the four SDKs now say that the call
+  traps there and that `send` is the call to use; any other id that is not
+  a live connection still answers `closed`. The behavior is unchanged.
+
 - **An HTTP response with a bad status or header fails the turn (#1576).**
   `handle` could answer with a status outside 200 to 599, or a header whose
   name or value the HTTP stack rejects (a value with a newline, say), and
