@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A webhook stream of another shard no longer opens every segment of
+  shard 0 (#1535).** Each record that a webhook delivered from a shard
+  above 0, and each empty page while that shard's group had committed more
+  than its node had applied (every 100 ms), captured a reader of shard 0's
+  whole retained log for the disclosure check and held a descriptor for
+  every segment until the POST finished, so a few such streams could reach
+  the daemon's file limit. A webhook's gap also read all of shard 0's log
+  to look for an earlier `audit.gap` line. The check now uses a reader of
+  shard 0's applied head that holds no segment, as does a page of
+  `GET /v1/events` for another shard, and a gap writes its line without
+  that search. A crash between a gap's line and the stream's checkpoint can
+  write the line again.
+
 - **`cluster init --dry-run` no longer reads the service user's log as root
   (#1534).** Run as root over the nonroot service's data directory, the dry
   run kept root and read every log segment as root, following a link the
