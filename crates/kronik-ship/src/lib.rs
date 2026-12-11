@@ -2614,13 +2614,27 @@ fn install_staged(
     let keys = data.join("keys");
     // A store is what the stage holds, or none (#1374): a snapshot without a
     // secret store leaves no secrets, and `--without-keystore` no keys, that
-    // a forced restore found here. A WAL or index the stage does not hold
-    // goes too, or the next open would replay it into the file.
+    // a forced restore found here.
     let mut stores = vec!["secrets.db"];
     if s.keystore == "installed" || s.without_keystore {
         stores.push("keystore.db");
     }
     for name in stores {
+        // The previous WAL and index are named for the live store. They must
+        // be durably gone before the replacement takes that name, or the
+        // next open would replay them into the restored file (#1529), as for
+        // state.db below.
+        let mut unlinked = false;
+        for suffix in ["-wal", "-shm"] {
+            let to = keys.join(format!("{name}{suffix}"));
+            if to.exists() {
+                std::fs::remove_file(to)?;
+                unlinked = true;
+            }
+        }
+        if unlinked {
+            sync_path(&keys)?;
+        }
         for suffix in ["", "-wal", "-shm"] {
             let from = stage.join(format!("{name}{suffix}"));
             let to = keys.join(format!("{name}{suffix}"));
@@ -2629,6 +2643,7 @@ fn install_staged(
             } else if to.exists() {
                 std::fs::remove_file(to)?;
             }
+            fault(&format!("{name}{suffix}"))?;
         }
     }
     // Durable before the new state.db is the name: never the restored state

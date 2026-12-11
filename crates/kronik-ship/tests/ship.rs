@@ -338,6 +338,7 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
         "snapshot-aside",
         "code",
         "keys",
+        "secrets.db",
         "commit",
         "committed",
     ] {
