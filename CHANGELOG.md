@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A follower's catch-up no longer has an append refused after each one
+  that went short of 8 MiB (#1541).** The leader named up to 512 entries per
+  append and moved its cursor for the follower past all of them, then sent
+  only those that fit in 8 MiB. The follower's success left the cursor past
+  what it held, so the next append was refused and probed back, and about a
+  third of the bytes of a catch-up of large records went in appends the
+  follower refused. The cursor now stays after the entries the append
+  holds. The entry that starts the next append is no longer copied from the
+  log for the one it does not fit, so a 128 MiB record behind other entries
+  is copied once for the follower instead of twice.
+
 - **`kronik cluster leave` waits until every shard's removal of the member
   has committed (#1540).** The command exited 0 and said to stop the daemon
   as soon as the leader of each shard had appended the configuration that
