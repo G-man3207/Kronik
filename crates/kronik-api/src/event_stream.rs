@@ -290,7 +290,7 @@ pub(crate) async fn serve_captured(
                     ));
                 }
             };
-        let first = match first_page(&feed, &cursor, &authority, source.as_deref()).await {
+        let first = match first_page(&env, &feed, &cursor, &authority, source.as_deref()).await {
             Ok(page) => page,
             Err(error) => return error_response(&error),
         };
@@ -336,7 +336,7 @@ pub(crate) async fn serve_captured(
         }));
         return response;
     }
-    let first = match first_page(&feed, &cursor, &authority, source.as_deref()).await {
+    let first = match first_page(&env, &feed, &cursor, &authority, source.as_deref()).await {
         Ok(page) => page,
         Err(error) => return error_response(&error),
     };
@@ -362,7 +362,12 @@ pub(crate) async fn serve_captured(
     result
 }
 
+/// The page a stream opens with. A refresh retires the publication for the
+/// window a one-shot page waits out, so the stream waits the same bound
+/// before it answers; otherwise `kronik events tail` started during a
+/// refresh ends where `kronik events list` succeeds (#1519).
 async fn first_page(
+    env: &Env,
     feed: &Arc<crate::events::Events>,
     cursor: &ResumeCursor,
     authority: &AuthLease,
@@ -372,11 +377,26 @@ async fn first_page(
     let source = selected_source
         .or_else(|| feed.source_names().next())
         .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "event sources are unavailable"))?;
+    let started = env.clock.monotonic();
+    let bound = feed.secret_page_wait();
+    let page = async {
+        loop {
+            match feed.page(cursor, source, 64, authority.clone()).await {
+                Err(error)
+                    if error.code == ErrorCode::SecretUnavailable
+                        && env.clock.monotonic().saturating_sub(started) < bound =>
+                {
+                    env.clock.sleep(Duration::from_millis(10)).await;
+                }
+                page => return page,
+            }
+        }
+    };
     tokio::select! {
         biased;
         () = authority.cancelled() => Err(authority.check().err().unwrap_or_else(||
             ApiError::new(ErrorCode::Unauthenticated, "event stream authority was cancelled"))),
-        page = feed.page(cursor, source, 64, authority.clone()) => page,
+        page = page => page,
     }
 }
 
@@ -642,8 +662,9 @@ mod tests {
         panic!("the daemon's certified secret inventory never published");
     }
 
-    /// A page opened while the daemon is still publishing its first certified
-    /// secret inventory is retried; every other outcome is returned untouched.
+    /// A stream's first page. It waits out the daemon's first certified
+    /// secret inventory as a stream does (#1519); every other outcome is
+    /// returned untouched.
     async fn page_after_publication(
         node: &std::sync::Arc<kronik_sched::Node>,
         feed: &std::sync::Arc<crate::events::Events>,
@@ -657,18 +678,7 @@ mod tests {
         ),
         kronik_core::error::ApiError,
     > {
-        for _ in 0..400 {
-            match super::first_page(feed, cursor, authority, source).await {
-                Err(error) if error.code == kronik_core::error::ErrorCode::SecretUnavailable => {
-                    node.env()
-                        .clock
-                        .sleep(std::time::Duration::from_millis(5))
-                        .await;
-                }
-                result => return result,
-            }
-        }
-        panic!("the certified secret inventory never published for the stream");
+        super::first_page(node.env(), feed, cursor, authority, source).await
     }
 
     /// An explicit refresh kept from the original test intent, settled against
@@ -1101,6 +1111,152 @@ mod tests {
         env.timeout(std::time::Duration::from_secs(2), running)
             .await
             .expect("the pump ignored its closed body");
+    }
+
+    /// A node with one recorded audit event, its settled inventory, an event
+    /// feed and a captured operator stream request.
+    async fn refresh_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<kronik_sched::Node>,
+        std::sync::Arc<crate::events::Events>,
+        crate::CapturedRequest,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let node = kronik_sched::start_local(env.clone(), data.path(), Default::default())
+            .await
+            .unwrap();
+        let api = crate::Api::new(node.clone());
+        let captured = api
+            .capture(&crate::ApiRequest {
+                method: "GET".into(),
+                path: "/v1/events/stream".into(),
+                query: String::new(),
+                body: Vec::new(),
+                token_id: "unix:uid=0".into(),
+                bearer: None,
+            })
+            .unwrap();
+        published_inventory(&node).await;
+        node.record_audit_event_authorized(
+            "test.before-refresh",
+            "fixture",
+            Default::default(),
+            kronik_proto::log::v1::Audit {
+                token_id: "unix:uid=0".into(),
+                reason: "before the refresh".into(),
+                wall_time_ms: env.clock.wall_ms(),
+            },
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+        let feed = std::sync::Arc::new(
+            crate::events::Events::native(
+                Identity {
+                    installation: "11".repeat(32),
+                    branch: node.branch().to_owned(),
+                },
+                node.clone(),
+            )
+            .unwrap(),
+        );
+        (data, node, feed, captured)
+    }
+
+    /// A stream opened while a refresh has retired the inventory waits for
+    /// it, as `GET /v1/events` does, and then streams; it does not answer
+    /// SECRET_UNAVAILABLE before the pump starts (#1519).
+    #[tokio::test]
+    async fn a_stream_opened_during_a_secrets_refresh_waits_for_it() {
+        let (_data, node, feed, captured) = refresh_fixture().await;
+        let env = node.env().clone();
+        let window = node.hold_secret_rebuild_window().await.unwrap();
+        let cursor = kronik_fleet::events::ResumeCursor::new(feed.identity.clone());
+        let opening = {
+            let (env, feed, cursor) = (env.clone(), feed.clone(), cursor.clone());
+            let authority = captured.authority().clone();
+            tokio::spawn(
+                async move { super::first_page(&env, &feed, &cursor, &authority, None).await },
+            )
+        };
+        env.clock.sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !opening.is_finished(),
+            "the stream answered during the inventory window: {:?}",
+            opening.await.unwrap().err()
+        );
+        drop(window);
+        refresh_settled(&node).await;
+        let (page, disclosure) = env
+            .timeout(std::time::Duration::from_secs(10), opening)
+            .await
+            .expect("the stream never opened after the inventory returned")
+            .unwrap()
+            .expect("the stream opens once the inventory returns");
+        assert!(!page.events.is_empty());
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let running = env.spawn(
+            "events-opened-in-refresh",
+            super::pump(
+                env.clone(),
+                feed,
+                cursor,
+                captured.authority().clone(),
+                None,
+                send,
+                true,
+                (page, disclosure),
+            ),
+        );
+        let mut saw = false;
+        for _ in 0..20 {
+            let frame = env
+                .timeout(std::time::Duration::from_secs(5), receive.recv())
+                .await
+                .expect("the opened stream sent nothing")
+                .expect("the opened stream ended");
+            let bytes = super::admitted_frame(frame).unwrap().into_data().unwrap();
+            if bytes
+                .windows(19)
+                .any(|window| window == b"test.before-refresh")
+            {
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "the opened stream never delivered the recorded event");
+        drop(receive);
+        env.timeout(std::time::Duration::from_secs(2), running)
+            .await
+            .expect("the pump ignored its closed body");
+    }
+
+    /// A refresh that outlasts the bound a page waits still refuses a new
+    /// stream with SECRET_UNAVAILABLE, and only after that bound (#1519).
+    #[tokio::test]
+    async fn a_refresh_past_the_bound_refuses_a_new_stream() {
+        let (_data, node, feed, captured) = refresh_fixture().await;
+        let env = node.env().clone();
+        let window = node.hold_secret_rebuild_window().await.unwrap();
+        let cursor = kronik_fleet::events::ResumeCursor::new(feed.identity.clone());
+        let started = env.clock.monotonic();
+        let error = super::first_page(&env, &feed, &cursor, captured.authority(), None)
+            .await
+            .err()
+            .expect("a stream opened while the inventory stayed retired");
+        let waited = env.clock.monotonic().saturating_sub(started);
+        drop(window);
+        assert_eq!(error.code, kronik_core::error::ErrorCode::SecretUnavailable);
+        assert_eq!(
+            crate::server::error_response(&error).status(),
+            hyper::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            waited >= feed.secret_page_wait(),
+            "the stream answered after {waited:?}, before {:?}",
+            feed.secret_page_wait()
+        );
     }
 
     struct Denied;
