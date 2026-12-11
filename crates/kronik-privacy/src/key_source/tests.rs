@@ -658,45 +658,65 @@ mod another_users_tree {
         );
     }
 
+    /// The stores are copied by name in another user's tree and in the
+    /// caller's own: after `audit verify`, `upgrade check` or `restore` gave
+    /// up root for the directory's owner, that owner is the caller (#1536).
     #[test]
     fn stores_that_are_links_or_special_files_are_not_staged_and_missing_ones_are_skipped() {
         let t = tree();
         let keys = t.data.join("keys");
-        // Nothing there: nothing staged, no error, as before.
-        let stage = stage_stores_as(&keys, t.stranger).unwrap();
-        assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
-        let missing = t.data.join("absent/keys");
-        assert_eq!(
-            std::fs::read_dir(stage_stores_as(&missing, t.stranger).unwrap().path())
+        for (who, caller) in [("another user", t.stranger), ("the owner", t.owner)] {
+            // Nothing there: nothing staged, no error, as before.
+            let stage = stage_stores_as(&keys, caller).unwrap();
+            assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0, "{who}");
+            let missing = t.data.join("absent/keys");
+            assert_eq!(
+                std::fs::read_dir(stage_stores_as(&missing, caller).unwrap().path())
+                    .unwrap()
+                    .count(),
+                0,
+                "{who}"
+            );
+            // A real store is copied, a staging directory is private.
+            std::fs::write(keys.join("secrets.db"), b"db").unwrap();
+            let stage = stage_stores_as(&keys, caller).unwrap();
+            assert_eq!(
+                std::fs::read(stage.path().join("secrets.db")).unwrap(),
+                b"db",
+                "{who}"
+            );
+            assert_eq!(std::fs::metadata(stage.path()).unwrap().mode() & 0o077, 0);
+            std::fs::remove_file(keys.join("secrets.db")).unwrap();
+            // A link in place of a store (not followed), a hard link, a FIFO
+            // (at once, with no writer) and a file over `MAX_STORE` (before a
+            // byte is copied) are each refused.
+            symlink(t.victim.join("secret.conf"), keys.join("secrets.db")).unwrap();
+            let error = stage_stores_as(&keys, caller).unwrap_err().to_string();
+            assert!(error.contains("symbolic link"), "{who}: {error}");
+            std::fs::remove_file(keys.join("secrets.db")).unwrap();
+            std::fs::hard_link(t.victim.join("secret.conf"), keys.join("secrets.db")).unwrap();
+            let error = stage_stores_as(&keys, caller).unwrap_err().to_string();
+            assert!(error.contains("2 hard links"), "{who}: {error}");
+            std::fs::remove_file(keys.join("secrets.db")).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                keys.join("secrets.db"),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let error = stage_stores_as(&keys, caller).unwrap_err().to_string();
+            assert!(error.contains("FIFO"), "{who}: {error}");
+            std::fs::remove_file(keys.join("secrets.db")).unwrap();
+            std::fs::File::create(keys.join("secrets.db"))
                 .unwrap()
-                .count(),
-            0
-        );
-        // A real store is copied, a staging directory is private.
-        std::fs::write(keys.join("secrets.db"), b"db").unwrap();
-        let stage = stage_stores_as(&keys, t.stranger).unwrap();
-        assert_eq!(
-            std::fs::read(stage.path().join("secrets.db")).unwrap(),
-            b"db"
-        );
-        assert_eq!(std::fs::metadata(stage.path()).unwrap().mode() & 0o077, 0);
-        // A link in place of a store, a hard link and a FIFO are each refused.
-        std::fs::remove_file(keys.join("secrets.db")).unwrap();
-        symlink(t.victim.join("secret.conf"), keys.join("secrets.db")).unwrap();
-        assert!(stage_stores_as(&keys, t.stranger).is_err());
-        std::fs::remove_file(keys.join("secrets.db")).unwrap();
-        std::fs::hard_link(t.victim.join("secret.conf"), keys.join("secrets.db")).unwrap();
-        assert!(stage_stores_as(&keys, t.stranger).is_err());
-        std::fs::remove_file(keys.join("secrets.db")).unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            keys.join("secrets.db"),
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
-        assert!(stage_stores_as(&keys, t.stranger).is_err());
+                .set_len(MAX_STORE + 1)
+                .unwrap();
+            let error = stage_stores_as(&keys, caller).unwrap_err().to_string();
+            assert!(error.contains("larger than"), "{who}: {error}");
+            std::fs::remove_file(keys.join("secrets.db")).unwrap();
+        }
     }
 
     #[test]

@@ -623,7 +623,12 @@ root and reads the log, `export.json`, the stores and a `file://` sink as the
 data directory's owner. It opens a log segment or `export.json` only if it is
 a regular file with one link and at most 4 GiB, without following a link or
 waiting on a FIFO, so a link to a file that only root may read, or a FIFO in a
-segment's place, fails the command.
+segment's place, fails the command. It reads a `file://` sink's files the same
+way, and copies a store in `keys` for the check against the key only if it is
+a regular file with one link and at most 64 GiB, so a FIFO, a link or a sparse
+file over the cap planted there fails the command instead of hanging it or
+filling the temporary directory. `upgrade check` and `restore` copy the stores
+the same way after their drop.
 
 `sudo kronik cluster init` gives up root for the data directory's owner before
 it locks or reads that directory, also with `--dry-run`. The dry run reads the

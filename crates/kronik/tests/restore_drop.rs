@@ -1218,6 +1218,120 @@ fn audit_verify_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_user
     assert_eq!(json(&output)["complete"], false, "{}", text(&output));
 }
 
+/// Runs `command` and returns its refusal, failing if it is still running
+/// after a minute: a FIFO in the service user's tree must not hang it.
+fn refusal_in_time(mut command: Command, what: &str) -> String {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("audit verify waits on {what}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    refusal(&child.wait_with_output().unwrap())
+}
+
+/// After the drop the stores in `keys` and the files of a `file://` sink are
+/// read as the log is, although the process is now their directory's owner:
+/// a link is not followed, a FIFO fails the command at once, a second link is
+/// refused, and a sparse file over the cap is refused instead of being copied
+/// to the temporary directory or read into memory (#1536).
+#[test]
+fn audit_verify_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_users_keys_or_sink() {
+    let Some(world) = World::bare() else { return };
+    let args = audit_world(&world);
+    let output = run(audit_verify(&world, &args, &world.data));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let report = json(&output);
+    let store = world.data.join("keys/secrets.db");
+    let saved = world.dir.path().join("saved.db");
+    let had_store = store.exists();
+    if had_store {
+        std::fs::rename(&store, &saved).unwrap();
+    }
+
+    // A link where the store is, to a file of root's in a directory only
+    // root enters: neither root nor the owner opens it.
+    let closed = world.dir.path().join("closed");
+    mkdir(&closed, 0o700);
+    let target = closed.join("secret");
+    std::fs::write(&target, b"bytes of root's own").unwrap();
+    symlink(&target, &store).unwrap();
+    std::os::unix::fs::lchown(&store, Some(OWNER), Some(OWNER)).unwrap();
+    let watch = Watch::on(&target);
+    let message = refusal(&run(audit_verify(&world, &args, &world.data)));
+    assert!(message.contains("symbolic link"), "{message}");
+    assert_eq!(watch.events(), 0, "the file was opened through the link");
+    std::fs::read(&target).unwrap();
+    assert!(watch.events() > 0, "the watch sees no open at all");
+    std::fs::remove_file(&store).unwrap();
+
+    // A second link to another file of the owner's.
+    let other = world.data.join("other");
+    std::fs::write(&other, b"not a store").unwrap();
+    chown(&other, OWNER, OWNER);
+    std::fs::hard_link(&other, &store).unwrap();
+    let message = refusal(&run(audit_verify(&world, &args, &world.data)));
+    assert!(message.contains("2 hard links"), "{message}");
+    std::fs::remove_file(&store).unwrap();
+    std::fs::remove_file(&other).unwrap();
+
+    // A FIFO with no writer fails the command at once.
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &store,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    chown(&store, OWNER, OWNER);
+    let message = refusal_in_time(
+        audit_verify(&world, &args, &world.data),
+        "a FIFO in the place of a store",
+    );
+    assert!(message.contains("FIFO"), "{message}");
+    std::fs::remove_file(&store).unwrap();
+
+    // A sparse store over the 64 GiB that is staged: refused before a byte is
+    // copied, and nothing is left in the temporary directory.
+    std::fs::File::create(&store)
+        .unwrap()
+        .set_len((1 << 36) + 1)
+        .unwrap();
+    chown(&store, OWNER, OWNER);
+    let message = refusal(&run(audit_verify(&world, &args, &world.data)));
+    assert!(message.contains("larger than"), "{message}");
+    assert_eq!(std::fs::read_dir(&world.tmp).unwrap().count(), 0);
+    std::fs::remove_file(&store).unwrap();
+    if had_store {
+        std::fs::rename(&saved, &store).unwrap();
+    }
+
+    // A sparse sink file over 4 GiB is refused, not read into memory.
+    let planted = world
+        .dir
+        .path()
+        .join("audit/audit-v2-00000000000000000001.jsonl");
+    std::fs::File::create(&planted)
+        .unwrap()
+        .set_len((1 << 32) + 1)
+        .unwrap();
+    chown(&planted, OWNER, OWNER);
+    let message = refusal(&run(audit_verify(&world, &args, &world.data)));
+    assert!(message.contains("larger than"), "{message}");
+    std::fs::remove_file(&planted).unwrap();
+
+    // With all of it gone, the same report as before.
+    let output = run(audit_verify(&world, &args, &world.data));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert_eq!(json(&output), report);
+}
+
 /// The world of `kronik cluster init --dry-run` as root: the data directory of
 /// a node that served, given to the service user, and a configuration of
 /// root's that names it. Returns the command's arguments.

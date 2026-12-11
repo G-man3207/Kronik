@@ -3260,9 +3260,10 @@ first retained one, `--to` to the audit cursor in `export.json`. It prints
 the report, and exits 1 unless the sink is complete. Run as root against a
 data directory that the nonroot service owns, it reads the master key and
 the credentials of an `s3://` sink as root, then gives up root and reads the
-log, `export.json`, the stores and a `file://` sink as that user. A segment or
-`export.json` that is not a regular file with one link, or is larger than
-4 GiB, fails the command.
+log, `export.json`, the stores and a `file://` sink as that user. A segment,
+`export.json` or file of a `file://` sink that is not a regular file with one
+link, or is larger than 4 GiB, fails the command, and so does a store in
+`keys` that is not a regular file with one link or is larger than 64 GiB.
 
 ```text
 $ kronik audit verify --sink file:///var/log/kronik/audit/

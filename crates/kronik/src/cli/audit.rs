@@ -319,10 +319,12 @@ async fn compare(
     ))
 }
 
-/// The largest segment or `export.json` that `verify` reads. A segment is
-/// closed once it holds `[log] segment_max_mb` and the batch that crossed
-/// it, far below this with the default of 64 MiB; the cap bounds what a file
-/// planted in a segment's place can make the command read into memory.
+/// The largest segment, `export.json` or `file://` sink file that `verify`
+/// reads. A segment is closed once it holds `[log] segment_max_mb` and the
+/// batch that crossed it, far below this with the default of 64 MiB, and a
+/// sink file once it holds `[audit] file_max_bytes` (at most 1 GiB) and one
+/// batch; the cap bounds what a file planted in their place can make the
+/// command read into memory.
 const MAX_FILE: u64 = 1 << 32;
 
 /// The file system as `verify` and `cluster init --dry-run` read the data
@@ -441,19 +443,24 @@ async fn read_sink(sink: &Sink, credentials: &RemoteCredentials) -> Result<Vec<L
     let mut bodies = Vec::new();
     match sink {
         Sink::File(dir) => {
-            let files = kronik_otel::sink::files(dir).map_err(|e| {
+            let unreadable = |path: &Path, e: io::Error| {
                 ApiError::new(
                     ErrorCode::BadRequest,
-                    format!("reading {}: {e}", dir.display()),
+                    format!("reading {}: {e}", path.display()),
                 )
-            })?;
+            };
+            let files = kronik_otel::sink::files(dir).map_err(|e| unreadable(dir, e))?;
+            // By name, as the log is read: an entry swapped since the listing
+            // for a link or a FIFO is not followed or waited on, and a file
+            // over `MAX_FILE` is refused before it is read (#1536).
+            let opened =
+                kronik_privacy::owned_tree::Dir::open(dir).map_err(|e| unreadable(dir, e))?;
             for f in files {
-                let body = std::fs::read(&f).map_err(|e| {
-                    ApiError::new(
-                        ErrorCode::BadRequest,
-                        format!("reading {}: {e}", f.display()),
-                    )
-                })?;
+                let body = f
+                    .file_name()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+                    .and_then(|name| opened.read_regular(name, MAX_FILE))
+                    .map_err(|e| unreadable(&f, e))?;
                 bodies.push(body);
             }
         }
