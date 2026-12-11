@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A secrets refresh no longer fails a new `kronik events tail` (#1519).**
+  `GET /v1/events` waited out a refresh that retired the certified secret
+  inventory, and an open stream did too, but `GET /v1/events/stream` and
+  `GET /v1/events/ws` read their first page once and answered
+  `SECRET_UNAVAILABLE` (503) at once, so a tail started in that window
+  exited 1. The first page now waits for the next inventory for the same
+  bound, and the stream then opens. A refresh that outlasts the bound still
+  answers `SECRET_UNAVAILABLE`, and other errors are still immediate.
+
 - **`GET /v1/integrity` no longer names subjects to a caller without
   `pii:read` (#1518).** Its `keys_missing`, the subjects whose sealed values
   have no key in the keystore (after `kronik restore --without-keystore` or

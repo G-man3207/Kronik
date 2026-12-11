@@ -3461,8 +3461,9 @@ malformed or oversized frames, disconnects and explicit gaps likewise fail
 visibly. A clean exit therefore means Ctrl-C or the requested `--limit`, never a
 silently truncated catch-up. A secrets refresh does not end the stream: the
 daemon waits for the next certified inventory, for the same bound a mutation
-waits, and continues from its cursor. A lasting `SECRET_UNAVAILABLE` still
-ends it.
+waits, and continues from its cursor. A tail started during a refresh waits the
+same bound before the stream opens. A lasting `SECRET_UNAVAILABLE` still ends
+it, or fails a tail that has not opened yet.
 Startup API failures retain their stable error codes.
 Omitting `--source` follows all configured sources without inventing an order
 between them. Selecting a source preserves the original full typed cursor.
