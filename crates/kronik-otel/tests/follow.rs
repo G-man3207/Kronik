@@ -792,6 +792,124 @@ fn a_connection_resend_links_to_the_dead_lettered_turn() {
     );
 }
 
+/// #1533: after a checkpoint the follower captures its reader from the
+/// resume LSN. A message or connection resend of a turn in an earlier batch
+/// still links to it, and does not fail the batch as `STORAGE_CORRUPT`.
+#[test]
+fn a_resend_of_a_turn_before_the_resume_links_to_it() {
+    let f = Fixture::new(false);
+    f.send("counter/a", "increment", b"");
+    let (snapshot, publication) = f.node.native_secret_snapshot_with_publication().unwrap();
+    let reader = Arc::new(
+        f.rt.block_on(f.node.capture_system_export_reader())
+            .unwrap(),
+    );
+    let retained = kronik_otel::follow::RetainedDisclosure::native(
+        reader.clone(),
+        snapshot.clone(),
+        publication,
+        f.original.clone(),
+    );
+    let all = f.records(&reader, 1);
+    let settings = Settings {
+        endpoint: "http://127.0.0.1:9".into(),
+        headers: Vec::new(),
+        service_name: "kronik".into(),
+        keys: KeyMode::Omit,
+    };
+    let mut sink =
+        f.rt.block_on(TraceSink::open(
+            f.node.clone(),
+            settings,
+            KeyHasher::Local([7; 32]),
+            f._dir.path(),
+            &serde_json::Value::Null,
+            0,
+        ))
+        .unwrap();
+    let dead = decode(
+        f.rt.block_on(sink.prepare(&all, [0; 16], &reader, &snapshot, retained))
+            .unwrap(),
+    );
+    let (source, committed) = all
+        .iter()
+        .rev()
+        .find(|(_, c)| matches!(c.record, Record::TurnRecord(_)))
+        .unwrap();
+    let Record::TurnRecord(turn) = &committed.record else {
+        unreachable!()
+    };
+    // That batch is checkpointed: the next reader starts after it, as the
+    // follower's does, and a later turn is the next batch.
+    f.send("counter/b", "increment", b"");
+    let resumed = Arc::new(
+        f.rt.block_on(
+            f.node
+                .capture_export_reader(Some(kronik_sched::ExportResume::after(
+                    &all.last().unwrap().1,
+                ))),
+        )
+        .unwrap(),
+    );
+    let (snapshot, publication) = f.node.native_secret_snapshot_with_publication().unwrap();
+    let retained = kronik_otel::follow::RetainedDisclosure::native(
+        resumed.clone(),
+        snapshot.clone(),
+        publication,
+        f.original.clone(),
+    );
+    let resend_of = f.node.turn_id(committed.lsn).to_string();
+    let message = pb::input::Kind::Message(pb::MessageInput {
+        source: pb::MessageSource::DeadLetterResend as i32,
+        msg: Some(pb::Message {
+            name: "increment".into(),
+            ..Default::default()
+        }),
+        resend_of: resend_of.clone(),
+        audit: Some(audit()),
+        ..Default::default()
+    });
+    let connection = pb::input::Kind::Connection(pb::ConnectionInput {
+        connection: "c-1".into(),
+        route: "/ws".into(),
+        event: Some(pb::connection_input::Event::Frame(pb::ConnectionFrame {
+            seq: 0,
+            frame: Some(pb::Frame::default()),
+        })),
+        resend_of,
+        audit: Some(audit()),
+        ..Default::default()
+    });
+    let lsn = f.node.applied_lsn() + 1;
+    for kind in [message, connection] {
+        let mut turn = turn.clone();
+        turn.input = Some(pb::Input { kind: Some(kind) });
+        let resend = Committed {
+            lsn,
+            pos: committed.pos,
+            record: Record::TurnRecord(turn),
+        };
+        let source = pb::ActorSource {
+            lsn,
+            ..source.clone()
+        };
+        let spans = decode(
+            f.rt.block_on(sink.prepare(
+                &[(source, resend)],
+                [0; 16],
+                &resumed,
+                &snapshot,
+                retained.clone(),
+            ))
+            .unwrap(),
+        );
+        let links: Vec<_> = spans.values().flat_map(|s| &s.links).collect();
+        assert_eq!(links.len(), 1, "{spans:?}");
+        let to = dead.get(&links[0].span_id).expect("links to the dead turn");
+        assert_eq!(links[0].trace_id, to.trace_id);
+    }
+}
+
 #[test]
 fn a_revoked_native_rewind_cannot_publish_durable_control() {
     let f = Fixture::new(false);
