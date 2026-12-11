@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik cluster leave` waits until every shard's removal of the member
+  has committed (#1540).** The command exited 0 and said to stop the daemon
+  as soon as the leader of each shard had appended the configuration that
+  took the member out, because a leader shows that configuration from the
+  append. With another voter slow or down, the committed configuration still
+  counted the member, and stopping it then could leave the shard without a
+  quorum. Each group in `kronik cluster status` now has
+  `configuration_index`, the index of the configuration its `voters` and
+  `learners` show, and `/leave` keeps answering 202 while a shard's
+  `commit_index` is below it.
+
 - **`scripts/cluster-leave.py` ends when the stop of the member that left
   times out (#1537).** A `systemctl stop kronik` that took longer than 60
   seconds raised in the leave thread before it ended the load, so the
