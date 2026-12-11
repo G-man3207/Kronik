@@ -426,7 +426,10 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
   limit of 1 024. The start-up log line `kronik is serving` names the
   numbers. A failed `accept()` is logged and tried again after a pause of
   up to a second. The admin listener gives a client 10 s for a request
-  head.
+  head. Its public sign-in, callback and session operations take no body:
+  one is refused with `PAYLOAD_TOO_LARGE` before it is buffered, at once
+  when `Content-Length` declares it. A logout with its session and the
+  other API operations, which need a credential, keep the API's 64 MiB.
 
 The MCP server is served at `/mcp` on the Unix socket and, with
 `--api-listen`, on TCP. It makes every tool call as an API request with the
