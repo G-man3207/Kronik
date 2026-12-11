@@ -1086,14 +1086,33 @@ fn send_now_hands_frames_over_during_the_turn() {
     );
     assert_eq!(p.row(&a).unwrap().next_seq, 6);
 
-    // The connection being opened: send-now traps.
-    let (_id, r) = p.open("lobby", "user=eve&now=1");
+    // A connection this actor accepted that has since closed: closed too.
+    let (b, tb) = p.join("lobby", "bob");
+    p.until("bob's joined", || ta.recording().frames.len() == 7);
+    tb.client_close(None);
+    p.until("bob's left", || {
+        p.row(&b).is_some_and(|r| r.closed_lsn.is_some()) && ta.recording().frames.len() == 8
+    });
+    let before = begins(&p);
+    p.frame(&a, &format!("now-to {b} hello"));
+    p.until("the answer", || ta.recording().frames.len() == 9);
+    assert_eq!(frames(&ta.recording())[8].1, "now closed");
+    let t = last_turn(&p, "lobby");
+    assert_eq!(t.effects[0].status, pb::EffectStatus::Closed as i32);
+    assert_eq!(begins(&p), before);
+
+    // The connection being opened: send-now traps and fails the open turn,
+    // where any other id that is not live answers `closed` (#1577).
+    let (eve, r) = p.open("lobby", "user=eve&now=1");
     assert_eq!(r.outcome.kind, pb::OutcomeKind::Trap as i32, "{r:?}");
     assert!(
-        r.outcome.message.contains("this turn opens"),
+        r.outcome
+            .message
+            .contains("send-now on the connection this turn opens"),
         "{:?}",
         r.outcome
     );
+    assert!(!p.live(&eve), "the accept is discarded");
 }
 
 /// §4.4, §5.6: a `send-now` waits up to the effect timeout for room in its
