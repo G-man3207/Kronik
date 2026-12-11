@@ -1,6 +1,7 @@
 //! Rejected OIDC ID tokens mint no browser session, and an accepted one's
 //! session ends at its `exp`, at most an hour after login. A session cookie
-//! opens the event WebSocket only from the configured Origin (#1366).
+//! opens the event WebSocket only from the configured Origin (#1366). A public
+//! authentication request takes no body (#1522).
 //!
 //! `verify` turns off the JWT library's expiry and `nbf` checks and enforces
 //! issuer, audience, `azp`, `nbf`, skew, expiry, nonce, algorithm and a header
@@ -311,6 +312,19 @@ fn browser_session_ends_at_the_id_token_expiry_and_within_an_hour() {
 /// A WebSocket handshake for `/v1/events/ws` over TLS to the admin listener
 /// that `provider`'s origin names, with the extra request `headers`.
 fn event_handshake(provider: &oidc_provider::OwnedOidc, headers: &str) -> common::Answer {
+    admin_raw(
+        provider,
+        "GET /v1/events/ws HTTP/1.1",
+        &format!(
+            "{headers}connection: Upgrade\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        ),
+    )
+}
+
+/// `start`, the `host` header, then `rest` sent as they are over TLS to the
+/// admin listener that `provider`'s origin names.
+fn admin_raw(provider: &oidc_provider::OwnedOidc, start: &str, rest: &str) -> common::Answer {
     use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
     let mut roots = rustls::RootCertStore::empty();
     roots
@@ -333,13 +347,7 @@ fn event_handshake(provider: &oidc_provider::OwnedOidc, headers: &str) -> common
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let mut stream = rustls::Stream::new(&mut connection, &mut socket);
-    write!(
-        stream,
-        "GET /v1/events/ws HTTP/1.1\r\nhost: {host}\r\n{headers}connection: Upgrade\r\n\
-         upgrade: websocket\r\nsec-websocket-version: 13\r\n\
-         sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-    )
-    .unwrap();
+    write!(stream, "{start}\r\nhost: {host}\r\n{rest}").unwrap();
     stream.flush().unwrap();
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
@@ -386,4 +394,51 @@ fn a_cookie_event_websocket_needs_the_configured_origin() {
         .to_owned();
     let bearer = format!("authorization: Bearer {bearer}\r\n");
     assert_eq!(event_handshake(&provider, &bearer).status, 101);
+}
+
+/// Sign-in, callback and session are public and read no body, so the admin
+/// listener refuses one instead of buffering up to the API's 64 MiB: a
+/// declared length before any of it arrives, a chunked body at its first
+/// bytes (#1522).
+#[test]
+fn a_public_authentication_request_takes_no_body() {
+    let (provider, _dir, _daemon) = admitted(&["read"]);
+    let refused = |answer: common::Answer, what: &str| {
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        assert_eq!(answer.status, 413, "{what}: {text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["code"], "PAYLOAD_TOO_LARGE", "{what}: {body}");
+    };
+    for (method, path) in [
+        ("POST", "/v1/auth/login"),
+        ("POST", "/v1/auth/callback"),
+        ("GET", "/v1/auth/session"),
+        ("PUT", "/v1/auth/logout"),
+    ] {
+        let start = format!("{method} {path} HTTP/1.1");
+        refused(
+            admin_raw(&provider, &start, "content-length: 67108864\r\n\r\n"),
+            &start,
+        );
+        refused(
+            admin_raw(
+                &provider,
+                &start,
+                "transfer-encoding: chunked\r\n\r\n4\r\nbody\r\n",
+            ),
+            &start,
+        );
+    }
+    // An empty body still starts the sign-in.
+    let login = admin_raw(
+        &provider,
+        "GET /v1/auth/login HTTP/1.1",
+        "content-length: 0\r\n\r\n",
+    );
+    assert_eq!(
+        login.status,
+        303,
+        "{}",
+        String::from_utf8_lossy(&login.body)
+    );
 }

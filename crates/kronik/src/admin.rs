@@ -9,7 +9,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use http_body_util::{BodyExt as _, Limited};
-use hyper::body::Bytes;
+use hyper::body::{Body as _, Bytes};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -215,19 +215,29 @@ async fn browser_request(
         }
         Some(captured)
     };
+    // Of the authentication operations only logout reads its body, and it
+    // gets here only with a live session. Sign-in, callback and session are
+    // public, so they take no body rather than one of up to 64 MiB (#1522).
+    let (limit, too_large) = if protocol && !(req.method == "POST" && req.path == "/v1/auth/logout")
+    {
+        (0, "authentication request takes no body")
+    } else {
+        (
+            kronik_api::server::MAX_REQUEST,
+            "admin request body exceeds the API limit",
+        )
+    };
+    if body.size_hint().lower() > limit as u64 {
+        return Err(ApiError::new(ErrorCode::PayloadTooLarge, too_large));
+    }
     let read = async {
         tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            Limited::new(body, kronik_api::server::MAX_REQUEST).collect(),
+            Limited::new(body, limit).collect(),
         )
         .await
         .map_err(|_| ApiError::new(ErrorCode::BadRequest, "admin request body timed out"))?
-        .map_err(|_| {
-            ApiError::new(
-                ErrorCode::PayloadTooLarge,
-                "admin request body exceeds the API limit",
-            )
-        })
+        .map_err(|_| ApiError::new(ErrorCode::PayloadTooLarge, too_large))
     };
     let body = if let Some(captured) = &captured {
         tokio::select! {
