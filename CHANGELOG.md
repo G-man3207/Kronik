@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An actor leaves the subject index once its deferred erasure delete
+  commits (#1562).** An erasure applied while a turn of an actor had its
+  SQL savepoint open kept the subject in `sql_subjects` so that a stop
+  could still find the actor (#1277), but nothing removed the row once the
+  delete ran after the turn, and the row was kept for every actor of the
+  subject, also one whose delete had already run. The live `state.db` then
+  differed from one rebuilt from the log, and every later snapshot still
+  named the actors that had held the erased subject. Each actor's row now
+  goes when its own delete commits: an actor whose delete ran at once
+  leaves with the erasure, and one whose delete waits for its turn stays
+  indexed until that turn ends.
+
 - **A join or leave audit is checked before it is recorded (#1559).** The
   leader of shard 0 stored the audit a `/join` or `/remove` request carried
   in the member's record as it came: a blank reason, a token id such as
