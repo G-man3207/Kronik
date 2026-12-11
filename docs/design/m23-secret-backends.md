@@ -992,8 +992,10 @@ design does not claim that the proposed tree or any SoftHSM check passed.
 The CLI, JSON and OpenAPI references are the contract; this section keeps the
 original combined proposal. Differences that matter: `kronik secret backends`
 lists the id, kind, binding, whether the backend is configured and whether the
-inventory is complete, and shows no last success or error; PKCS#11 follows
-§3.4, not the sketch.
+inventory is complete, and what this node last heard from each backend: when
+it last answered (`LAST SUCCESS`), how and when a request to it last failed
+(`LAST ERROR`), and the linked names that have no cached value (`UNCACHED`);
+PKCS#11 follows §3.4, not the sketch.
 
 ```toml
 [keys]
