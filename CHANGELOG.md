@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A turn's frames and answer that wait across an erasure go out as its
+  tombstones (#1549).** A turn that ran across an erasure replaced the
+  subject's values in its frames, closes and answer once, under the
+  erasure's fence, before its record was appended. On a shard above 0, an
+  accept then waits until the gateway's hub has its delivery, retrying every
+  few seconds. An erasure could begin and `kronik privacy erase` return
+  during that wait, and the pre-erasure plaintext still went out afterwards:
+  the accept headers the client was answered with and, on a live retry, the
+  frames and close reasons. These are now checked again when the fence is
+  dropped, at each delivery try and as the answer is returned. A reply
+  already on the wire, and a send-now, are not undone (ADR 0123).
+
 - **A connection's catch-up from the log sends the frames' plaintext
   (#1548).** On a shard above 0 with privacy mode on, a node that fell out of
   step with the gateway, after a lost delivery or under a new leader, read
