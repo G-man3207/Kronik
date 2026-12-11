@@ -1697,6 +1697,24 @@ impl StateDb {
             .is_some())
     }
 
+    /// Deletes the saved ingress responses older than `ttl_ms` before the
+    /// state's time high-water mark, as compaction does, and the pins of
+    /// their blobs (#1563). That delete is not a log record: a rebuild from
+    /// the log inserts the rows and pins again, and the node runs this after
+    /// it, and before it copies a snapshot. At one applied LSN the mark is
+    /// fixed, so the result is the same however often it runs.
+    pub fn expire_ingress(&mut self, ttl_ms: u64) -> Result<(), StoreError> {
+        let before = self.time_hwm()?.saturating_sub(ttl_ms);
+        if !self.has_ingress_before(before)? {
+            return Ok(());
+        }
+        let tx = self.conn.savepoint()?;
+        tx.execute(COMPACT_INGRESS, params![i(before)])?;
+        blobs::prune_orphan_pins(&tx, blobs::source::INGRESS_KEY, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Whether a saved call outcome is below `before`. `deliveries_lsn`
     /// makes this a search, not a scan (#196).
     pub fn has_deliveries_before(&self, before: Lsn) -> Result<bool, StoreError> {

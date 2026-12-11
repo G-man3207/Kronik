@@ -1071,6 +1071,17 @@ impl Node {
         {
             return Ok(newest);
         }
+        // The saved responses past the TTL go before the copy, not in the
+        // retention pass after it: the snapshot must not keep an outcome
+        // the live state has deleted, under a hash that is no longer the
+        // live one (#1563).
+        if let Err(e) = self
+            .store()
+            .db()
+            .expire_ingress(self.cfg.ingress_ttl.as_millis() as u64)
+        {
+            tracing::warn!(error = %e, "deleting the saved responses past the TTL failed");
+        }
         let tmp = root.join(format!(
             ".tmp-{}",
             kronik_core::ids::hex(&self.env.random_bytes::<8>())

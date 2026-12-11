@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A rebuild from the log and a snapshot drop the saved responses
+  retention deleted (#1563).** Retention deletes a saved idempotent
+  response once it is older than `[gateway] idempotency_ttl` (24h by
+  default) before the newest turn, but the turn that saved it stays in the
+  log for `[retention] history` (7 days). A start that replayed that turn,
+  after `state.db` was deleted or an older snapshot was installed, stored
+  the response and pinned its blobs again, and the state hash differed from
+  the live one. A snapshot pass also copied the state before it deleted the
+  responses, so the snapshot it published, which a shipper uploads, kept
+  outcomes the live node no longer had, under a hash that was no longer the
+  live one. A start now deletes the responses past the TTL, and the pins of
+  their blobs, after it replays the log and before the node serves, and a
+  snapshot pass deletes them before it copies the state. A response inside
+  the TTL is still stored, hashed and returned.
+
 - **An actor leaves the subject index once its deferred erasure delete
   commits (#1562).** An erasure applied while a turn of an actor had its
   SQL savepoint open kept the subject in `sql_subjects` so that a stop

@@ -1028,6 +1028,48 @@ fn orphan_pin_pruning_probes_each_source_by_its_owner() {
     assert_eq!(db.blob_pins("h4").unwrap().len(), 1, "the live pin went");
 }
 
+/// A saved response past the TTL at the time mark goes with the pin of its
+/// body, as after a rebuild from the log that inserted both again (#1563).
+/// One inside the TTL keeps both, and a second pass changes nothing.
+#[test]
+fn expiring_ingress_keys_drops_their_pins() {
+    let mut db = db();
+    let (old, new) = (blob(1, 10), blob(2, 10));
+    let at_time = |execution_id: &str, key: &str, answer: &pb::BlobRef, ms: u64| {
+        let mut r = record(execution_id, http(None, key), Some(answer));
+        if let Record::TurnRecord(t) = &mut r {
+            t.logical_time_ms = ms;
+        }
+        r
+    };
+    db.apply(&[
+        at(1, at_time("e1", "old", &old, 1_000)),
+        at(2, at_time("e2", "new", &new, 5_000)),
+    ])
+    .unwrap();
+    assert_eq!(sources(&db, &old.hash).len(), 1);
+    let keys = |db: &StateDb| {
+        let mut st = db
+            .conn
+            .prepare("SELECT idem_key FROM ingress_keys ORDER BY idem_key")
+            .unwrap();
+        st.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    // The mark is 5 000: 1 000 is past a TTL of 3 000, 5 000 is not.
+    for _ in 0..2 {
+        db.expire_ingress(3_000).unwrap();
+        assert_eq!(keys(&db), ["new"]);
+        assert!(sources(&db, &old.hash).is_empty());
+        assert_eq!(
+            sources(&db, &new.hash),
+            [(source::INGRESS_KEY, "media\u{1f}a\u{1f}new".into())]
+        );
+    }
+}
+
 /// The owner columns of the source tables are added to databases of an
 /// earlier development build, filled from their rows, and indexed.
 #[test]
