@@ -1114,7 +1114,8 @@ pub struct SecretRuntime {
     /// Each backend's last answer, for `kronik secret backends` and doctor.
     health: Mutex<BTreeMap<String, BackendHealth>>,
     /// The external versions that have a scrub-only copy in
-    /// `keys/secrets.db` (ADR 0142), so a copy is written once.
+    /// `keys/secrets.db` (ADR 0142), so a copy is written once. A version
+    /// whose copy does not open when it is read is taken out again.
     copies: Mutex<BTreeSet<(String, u64)>>,
     initialized: AtomicBool,
     background: AtomicBool,
@@ -1481,7 +1482,8 @@ impl SecretRuntime {
     /// The scrub-only copy kept for the recorded external version `row`
     /// (ADR 0142), when there is one that opens: for the scrub inventory
     /// only, never an operational value. A copy that does not open is
-    /// treated as missing and logged; the version is then fetched.
+    /// treated as missing and logged, and no longer counts as kept: the
+    /// version is then fetched, and its value replaces the copy.
     async fn scrub_copy(&self, row: &pb::SecretVersion) -> Option<Zeroizing<Vec<u8>>> {
         let copy = scrub_copy_identity(row)?;
         let file = self.file.clone();
@@ -1492,6 +1494,7 @@ impl SecretRuntime {
         match read {
             Ok(value) => value,
             Err(error) => {
+                lock(&self.copies).remove(&(row.name.clone(), row.version));
                 tracing::warn!(
                     target: "kronik::secrets",
                     name = %row.name,
@@ -1507,9 +1510,9 @@ impl SecretRuntime {
     }
 
     /// Keeps `value` as the scrub-only copy of the recorded external version
-    /// `row` (ADR 0142), unless it has one. Failing to keep it fails nothing:
-    /// it is logged, and the next inventory rebuild that fetches the version
-    /// keeps it then.
+    /// `row` (ADR 0142), unless it has one that opens. Failing to keep it
+    /// fails nothing: it is logged, and the next inventory rebuild that
+    /// fetches the version keeps it then.
     async fn keep_scrub_copy(&self, row: &pb::SecretVersion, value: &[u8]) {
         let Some(copy) = scrub_copy_identity(row) else {
             return;
@@ -1547,9 +1550,9 @@ impl SecretRuntime {
 
     /// Deletes the copies that are not of an active external version of
     /// `rows` as it is recorded (one written for a version whose record never
-    /// became active, before a crash), and remembers the rest. A sweep that
-    /// fails is logged and stops nothing: a stray copy is never read for a
-    /// version it does not match, and the next start sweeps again.
+    /// became active, before a crash), and remembers the rest that open. A
+    /// sweep that fails is logged and stops nothing: a stray copy is never
+    /// read for a version it does not match, and the next start sweeps again.
     async fn sweep_scrub_copies(&self, rows: &[pb::SecretVersion]) {
         let wanted: Vec<kronik_privacy::ScrubCopy> = rows
             .iter()
@@ -1562,10 +1565,13 @@ impl SecretRuntime {
             .blocking("secret-scrub-copy-sweep", move || {
                 let mut kept = BTreeSet::new();
                 for copy in file.scrub_copy_identities()? {
-                    if wanted.contains(&copy) {
-                        kept.insert((copy.name, copy.version));
-                    } else {
+                    if !wanted.contains(&copy) {
                         file.delete_scrub_copy(&copy.name, copy.version)?;
+                    } else if matches!(file.scrub_copy(&copy), Ok(Some(_))) {
+                        // Only a copy that opens is known: the next time
+                        // the node holds the version's value, it replaces
+                        // one that does not.
+                        kept.insert((copy.name, copy.version));
                     }
                 }
                 Ok::<_, kronik_privacy::PrivacyError>(kept)

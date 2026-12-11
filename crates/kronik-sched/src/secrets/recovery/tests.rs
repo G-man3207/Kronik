@@ -1588,6 +1588,91 @@ async fn a_certification_takes_a_lost_version_from_its_copy_and_never_uses_it() 
     assert!(!matches!(resolved, Ok(Some(_))), "{resolved:?}");
 }
 
+/// #1569: a scrub-only copy that does not open (a damaged store) is not a
+/// kept copy, neither for the sweep at a start nor once a read finds it so.
+/// The rebuild then fetches the version from the provider, which serves it
+/// again, and its value replaces the copy; a later start whose provider no
+/// longer serves the version scrubs it from that copy.
+#[test]
+fn a_copy_that_does_not_open_is_replaced_once_the_provider_serves_the_version() {
+    let _serial = TESTS.blocking_lock();
+    let data = tempfile::tempdir().unwrap();
+    let bao = new_bao(200);
+    let key = ("token".to_owned(), 1);
+    run(async {
+        let node = provider_node(data.path(), &bao).await;
+        // The provider stops answering: nothing in the background keeps a
+        // copy until it answers again.
+        link_token(&node, &bao, 404).await;
+        let runtime = node.runtime().unwrap();
+        let identities = runtime.file.scrub_copy_identities().unwrap();
+        let [copy] = identities.as_slice() else {
+            panic!("{identities:?}")
+        };
+        rusqlite::Connection::open(data.path().join("keys/secrets.db"))
+            .unwrap()
+            .execute(
+                "UPDATE external_scrub_copies SET ciphertext = zeroblob(length(ciphertext))",
+                [],
+            )
+            .unwrap();
+        assert!(runtime.file.scrub_copy(copy).is_err());
+        let rows = node.secret_rows(None).await.unwrap();
+        runtime.sweep_scrub_copies(&rows).await;
+        assert!(!runtime.copies.lock().unwrap().contains(&key));
+        // Known from before the damage, it is forgotten when read.
+        runtime.copies.lock().unwrap().insert(key.clone());
+        let row = rows
+            .iter()
+            .find(|row| (&row.name, row.version) == (&key.0, key.1))
+            .unwrap();
+        assert!(runtime.scrub_copy(row).await.is_none());
+        assert!(!runtime.copies.lock().unwrap().contains(&key));
+
+        bao.status.store(200, Ordering::Release);
+        let original = node.local_operator_authority().unwrap();
+        node.env
+            .timeout(Duration::from_secs(60), async {
+                while node
+                    .refresh_secret_inventory(original.clone())
+                    .await
+                    .is_err()
+                {
+                    node.env.clock.sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            &**runtime.file.scrub_copy(copy).unwrap().unwrap(),
+            b"immutable-provider-value"
+        );
+        assert!(runtime.copies.lock().unwrap().contains(&key));
+    });
+
+    // The provider no longer serves the version: the next start scrubs it
+    // from the replaced copy.
+    bao.status.store(404, Ordering::Release);
+    run(async {
+        let node = provider_node(data.path(), &bao).await;
+        let values = node
+            .env
+            .timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Ok(values) = node.secret_values() {
+                        return values;
+                    }
+                    node.env.clock.sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        assert!(values.iter().any(
+            |(name, value)| name == "token" && value.as_slice() == b"immutable-provider-value"
+        ));
+    });
+}
+
 /// #1161, ADR 0177: a recorded external version that the provider no longer
 /// serves and that has no scrub-only copy, as on a node restored from a
 /// snapshot older than the version, leaves the inventory uncertified.

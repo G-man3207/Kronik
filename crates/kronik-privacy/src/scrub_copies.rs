@@ -110,10 +110,12 @@ impl SecretStore {
     }
 
     /// Keeps `value` as the scrub-only copy of `copy`, sealed under a fresh
-    /// nonce. `false` when a copy of exactly that version is there already:
-    /// a version's value never changes, so the stored one is kept. A stored
-    /// copy of the same name and version with another identity is replaced.
-    /// The value must be the version's: its keyed hash is checked.
+    /// nonce. `false` when a copy of exactly that identity is there already
+    /// and opens: a version's value never changes, so the stored one is
+    /// kept. A stored copy of the same name and version with another
+    /// identity, or of this identity that does not open (a damaged store),
+    /// is replaced. The value must be the version's: its keyed hash is
+    /// checked.
     pub fn put_scrub_copy(
         &self,
         copy: &ScrubCopy,
@@ -126,6 +128,9 @@ impl SecretStore {
             return Err(PrivacyError::InvalidSecretRow);
         }
         self.copy_writer()?;
+        if matches!(self.scrub_copy(copy), Ok(Some(_))) {
+            return Ok(false);
+        }
         let ciphertext = self
             .copy_cipher()
             .encrypt(
@@ -137,17 +142,15 @@ impl SecretStore {
             )
             .map_err(|_| PrivacyError::Decrypt(copy.name.clone()))?;
         let wall = i64::try_from(wall_ms).map_err(|_| PrivacyError::InvalidTimestamp)?;
-        let inserted = self.conn().execute(
+        // No copy of this identity opens: whatever row there is gets this one.
+        let written = self.conn().execute(
             "INSERT INTO external_scrub_copies (name, version, backend, canonical_ref, \
              source_version, version_hash, nonce, ciphertext, created_wall_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(name, version) DO UPDATE SET \
              backend = excluded.backend, canonical_ref = excluded.canonical_ref, \
              source_version = excluded.source_version, version_hash = excluded.version_hash, \
              nonce = excluded.nonce, ciphertext = excluded.ciphertext, \
-             created_wall_ms = excluded.created_wall_ms \
-             WHERE backend IS NOT excluded.backend OR canonical_ref IS NOT excluded.canonical_ref \
-             OR source_version IS NOT excluded.source_version \
-             OR version_hash IS NOT excluded.version_hash",
+             created_wall_ms = excluded.created_wall_ms",
             params![
                 copy.name,
                 sql_version(copy.version)?,
@@ -160,7 +163,7 @@ impl SecretStore {
                 wall,
             ],
         )?;
-        Ok(inserted == 1)
+        Ok(written == 1)
     }
 
     /// The value kept for `copy`, when a copy of exactly that identity is
@@ -427,6 +430,24 @@ mod tests {
             .unwrap();
         }
         assert!(store.scrub_copy(&meta).is_err());
+        // #1569: the version's value, written again, replaces the copy that
+        // does not open; a copy that opens is then kept as it is.
+        assert!(store.put_scrub_copy(&meta, value, [2; 24], 11).unwrap());
+        assert_eq!(&**store.scrub_copy(&meta).unwrap().unwrap(), value);
+        let sealed = || -> (Vec<u8>, Vec<u8>) {
+            store
+                .conn()
+                .query_row(
+                    "SELECT nonce, ciphertext FROM external_scrub_copies",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        let repaired = sealed();
+        assert_eq!(repaired.0, vec![2; 24]);
+        assert!(!store.put_scrub_copy(&meta, value, [3; 24], 12).unwrap());
+        assert_eq!(sealed(), repaired);
         let other = MasterKey::from_bytes([8; 32]).unwrap();
         let elsewhere =
             SecretStore::open(rusqlite::Connection::open_in_memory().unwrap(), &other).unwrap();
