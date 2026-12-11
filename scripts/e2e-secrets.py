@@ -792,7 +792,7 @@ class Gcp(Service):
         return "DestroySecretVersion: the version is DESTROYED and cannot be accessed"
 
     def backend(self):
-        return {"type": "gcp", "endpoint": self.base, "allowed_refs": [f"projects/{self.project}/secrets/payments-"],
+        return {"type": "gcp", "endpoint": self.base, "allowed_refs": [self.ref],
                 "service_account_file": str(self.root / "service-account.json"),
                 "token_endpoint": self.auth.base + "/gcp-token"}
 
@@ -844,7 +844,7 @@ class Azure(Service):
         return "the version disabled (Key Vault has no per-version destroy)"
 
     def backend(self):
-        return {"type": "azure", "allowed_refs": [self.base + "/secrets/payments-"],
+        return {"type": "azure", "allowed_refs": [self.ref],
                 "tenant_id": "m23-tenant", "client_id": "m23-client",
                 "client_secret_file": str(self.root / "client-secret"),
                 "authority_endpoint": self.auth.base, "ca_file": str(self.root / "certs/ca.pem")}
@@ -958,7 +958,7 @@ class GcpCloud(Cloud):
             command("gcloud", "secrets", "delete", self.secret, "--project", self.project, "--quiet", timeout=180)
 
     def backend(self):
-        return {"type": "gcp", "allowed_refs": [f"projects/{self.project}/secrets/kronik-e2e-"],
+        return {"type": "gcp", "allowed_refs": [self.ref],
                 "service_account_file": self.account}
 
 
@@ -991,7 +991,7 @@ class AzureCloud(Cloud):
                     timeout=180)
 
     def backend(self):
-        return {"type": "azure", "allowed_refs": [f"{self.vault}/secrets/kronik-e2e-"],
+        return {"type": "azure", "allowed_refs": [self.ref],
                 "tenant_id": environment("KRONIK_E2E_AZURE_TENANT_ID"),
                 "client_id": environment("KRONIK_E2E_AZURE_CLIENT_ID"),
                 "client_secret_file": environment("KRONIK_E2E_AZURE_CLIENT_SECRET_FILE")}

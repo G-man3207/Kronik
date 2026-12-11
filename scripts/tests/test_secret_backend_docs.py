@@ -26,14 +26,23 @@ def section(text, heading):
     return rest if end < 0 else rest[:end]
 
 
+def lies_under(ref, prefix):
+    # Same rule as config::lies_under: the prefix itself, or a continuation
+    # after a `/` or `#` that ends the prefix or starts the rest.
+    rest = ref[len(prefix):]
+    return ref.startswith(prefix) and (
+        not rest or prefix.endswith(("/", "#")) or rest.startswith(("/", "#"))
+    )
+
+
 def allows(prefixes, ref):
     # Same rule as Source::allows: a non-empty ref of at most 2048 bytes,
-    # with no control character, that starts with a configured prefix.
+    # with no control character, that lies under a configured prefix.
     return (
         bool(ref)
         and len(ref) <= 2048
         and not any(ord(char) < 32 or ord(char) == 127 for char in ref)
-        and any(ref.startswith(prefix) for prefix in prefixes)
+        and any(lies_under(ref, prefix) for prefix in prefixes)
     )
 
 

@@ -302,8 +302,10 @@ allowed_refs = ["KRONIK_DEMO_API_KEY"]
 Supply a dummy `KRONIK_DEMO_API_KEY` in that fixture daemon's environment
 **before it starts**. The backend captures permitted environment values at
 startup; changing a parent shell later does not update the running daemon's
-snapshot. `allowed_refs` are prefixes, not an exact-name equality check.
-Never use a production credential for this example.
+snapshot. `allowed_refs` are prefixes that match at a `/` or `#` boundary:
+`KRONIK_DEMO_API_KEY` covers that variable, not `KRONIK_DEMO_API_KEY_OLD`,
+and no prefix captures the daemon's own `KRONIK_MASTER_KEY` or
+`KRONIK_TOKEN`. Never use a production credential for this example.
 
 ## GET /v1/secrets/backends
 

@@ -23,7 +23,7 @@ use kronik_core::env::Env;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::sync::lock;
 use kronik_effects::Config;
-use kronik_privacy::secret_backend::config::{Backends, Settings};
+use kronik_privacy::secret_backend::config::{Backends, Settings, lies_under};
 use kronik_privacy::secret_backend::{BackendError, Fetched, SecretBackend, file::FileBackend};
 use kronik_privacy::{SecretMeta, SecretRowMeta, SecretStore, SecretValue};
 use kronik_proto::secret::{LEGACY_SECRET_VERSION_MAX, MAX_SECRET_VERSION};
@@ -575,7 +575,7 @@ impl SecretCache {
                     && source
                         .allowed_refs
                         .iter()
-                        .any(|prefix| scope.reference.starts_with(prefix))
+                        .any(|prefix| lies_under(&scope.reference, prefix))
             })
     }
     fn register(&self, row: pb::SecretVersion) {

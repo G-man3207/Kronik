@@ -483,7 +483,13 @@ As built, `SecretLink` also carries `binding`, `generation`, `epoch` and
   `[secrets.backends.<id>] allowed_refs = ["secret/payments", …]` is
   required for every external backend (an empty list refuses every link),
   a ref outside it is `SECRET_REF_NOT_ALLOWED` (403), and `link`/`unlink`
-  need scope `admin`.
+  need scope `admin`. A ref lies under a prefix when it equals the prefix,
+  when it continues the prefix with `/` or `#`, or when the prefix itself
+  ends in `/` or `#`: `secret/payments` covers `secret/payments#stripe` and
+  `secret/payments/child#field`, not `secret/payments-evil#field` or
+  `secret/payments2#field` (#1568). The `env` backend captures only the
+  variables an `env` prefix covers that way, and never `KRONIK_MASTER_KEY`
+  or `KRONIK_TOKEN`, whatever the prefix.
 - `kronik secret unlink <name> --reason R [--dry-run]`.
 - An **active link**, including `backend = "file"` and a same-name file link,
   has no owned built-in value. Both `secret set` and `secret delete` return

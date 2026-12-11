@@ -1,5 +1,6 @@
 //! Node-local source definitions: credentials never enter the configuration log.
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,8 +185,42 @@ impl Source {
             && self
                 .allowed_refs
                 .iter()
-                .any(|prefix| path.starts_with(prefix))
+                .any(|prefix| lies_under(path, prefix))
     }
+}
+
+/// Whether `reference` lies under an `allowed_refs` prefix: it is the prefix,
+/// it continues the prefix with `/` or `#`, or the prefix ends in one of them.
+/// `secret/payments` covers `secret/payments#stripe` and
+/// `secret/payments/child`, never `secret/payments-evil` (#1568).
+pub fn lies_under(reference: &str, prefix: &str) -> bool {
+    reference.strip_prefix(prefix).is_some_and(|rest| {
+        rest.is_empty() || prefix.ends_with(['/', '#']) || rest.starts_with(['/', '#'])
+    })
+}
+
+/// The daemon's own credentials, which no `env` backend captures (ADR 0026
+/// keeps them out of the DNS-01 hook's environment for the same reason).
+const DAEMON_CREDENTIALS: [&str; 2] = [crate::MASTER_KEY_ENV, "KRONIK_TOKEN"];
+
+/// The `env` backends' snapshot: each variable under one of their prefixes.
+fn env_snapshot(
+    prefixes: &[&str],
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
+    let mut values = BTreeMap::new();
+    for (name, value) in variables {
+        let value = Zeroizing::new(value.into_encoded_bytes());
+        let Ok(name) = name.into_string() else {
+            continue;
+        };
+        if !DAEMON_CREDENTIALS.contains(&name.as_str())
+            && prefixes.iter().any(|prefix| lies_under(&name, prefix))
+        {
+            values.insert(name, value);
+        }
+    }
+    values
 }
 
 #[derive(Default)]
@@ -213,19 +248,9 @@ impl Backends {
         let environment: Option<Arc<dyn SecretBackend>> = if !has_environment {
             None
         } else {
-            let mut values = BTreeMap::new();
-            for (name, value) in std::env::vars_os() {
-                let value = Zeroizing::new(value.into_encoded_bytes());
-                let Ok(name) = name.into_string() else {
-                    continue;
-                };
-                if env_prefixes.iter().any(|prefix| name.starts_with(prefix)) {
-                    values.insert(name, value);
-                }
-            }
             Some(Arc::new(
                 EnvBackend::new(
-                    values,
+                    env_snapshot(&env_prefixes, std::env::vars_os()),
                     master.ok_or("environment secret backend needs the loaded master")?,
                 )
                 .map_err(|_| "environment secret key protection unavailable")?,
@@ -389,5 +414,74 @@ impl Backends {
     }
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.sources.keys().map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(allowed_refs: &[&str]) -> Source {
+        let master = MasterKey::from_bytes([7; 32]).unwrap();
+        Source {
+            kind: "openbao",
+            binding: String::new(),
+            allowed_refs: allowed_refs.iter().map(|&prefix| prefix.into()).collect(),
+            client: Arc::new(EnvBackend::new(BTreeMap::new(), &master).unwrap()),
+        }
+    }
+
+    /// A prefix covers the name itself, its fields and its children, never a
+    /// sibling whose name only continues the prefix's string (#1568).
+    #[test]
+    fn a_prefix_allows_a_ref_only_at_a_boundary() {
+        let payments = source(&["secret/payments"]);
+        for reference in [
+            "secret/payments",
+            "secret/payments#stripe",
+            "secret/payments/child#field",
+        ] {
+            assert!(payments.allows(reference), "{reference}");
+        }
+        for reference in [
+            "secret/payments-evil#field",
+            "secret/payments2#field",
+            "secret/pay",
+            "secret/other#k",
+        ] {
+            assert!(!payments.allows(reference), "{reference}");
+        }
+        assert!(source(&["payments/"]).allows("payments/stripe#key"));
+        assert!(source(&["secret/payments#"]).allows("secret/payments#stripe"));
+        assert!(!source(&["payments"]).allows("payments-evil"));
+        assert!(!source(&["projects/P/secrets/pay"]).allows("projects/P/secrets/payroll"));
+        let azure = source(&["https://vault.vault.azure.net/secrets/pay"]);
+        assert!(azure.allows("https://vault.vault.azure.net/secrets/pay"));
+        assert!(!azure.allows("https://vault.vault.azure.net/secrets/payroll"));
+        assert!(!source(&["KRONIK_DEMO_API_KEY"]).allows("KRONIK_DEMO_API_KEY_OLD"));
+    }
+
+    #[test]
+    fn the_env_snapshot_never_holds_the_daemon_credentials() {
+        let variables = || {
+            [
+                "KRONIK_MASTER_KEY",
+                "KRONIK_TOKEN",
+                "KRONIK_DEMO_API_KEY",
+                "KRONIK_DEMO_API_KEY_OLD",
+            ]
+            .map(|name| (OsString::from(name), OsString::from("value")))
+        };
+        let names = |prefixes: &[&str]| -> Vec<String> {
+            env_snapshot(prefixes, variables()).into_keys().collect()
+        };
+        for prefixes in [
+            &["KRONIK"][..],
+            &["KRONIK_"],
+            &["KRONIK_MASTER_KEY", "KRONIK_TOKEN"],
+        ] {
+            assert!(names(prefixes).is_empty(), "{prefixes:?}");
+        }
+        assert_eq!(names(&["KRONIK_DEMO_API_KEY"]), ["KRONIK_DEMO_API_KEY"]);
     }
 }
