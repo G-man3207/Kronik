@@ -999,13 +999,25 @@ impl Sealer {
     /// is.
     pub fn unseal_answer(&self, outcome: &mut pb::Outcome) {
         kronik_proto::sealables::outcome_mut(Some(outcome), &mut |s| {
-            if let Err(Unreadable::Erased(_)) = self.unseal_value(s)
-                && let Some(pb::sealable::Value::Sealed(x)) = &s.value
-            {
-                let version = x.key_version;
-                s.value = Some(pb::sealable::Value::Sealed(erased_value(version)));
-            }
+            let _ = self.unseal_sent(s);
         });
+    }
+
+    /// Unseals one value in place for whoever it is sent to: a value whose
+    /// subject was erased becomes that erasure's tombstone ([`erased_value`])
+    /// and is not an error. A value unreadable for another reason stays as
+    /// it is and is the error.
+    pub fn unseal_sent(&self, s: &mut pb::Sealable) -> Result<(), Unreadable> {
+        match self.unseal_value(s) {
+            Err(Unreadable::Erased(_)) => {
+                if let Some(pb::sealable::Value::Sealed(x)) = &s.value {
+                    let version = x.key_version;
+                    s.value = Some(pb::sealable::Value::Sealed(erased_value(version)));
+                }
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Unseals every value of a record in place; unreadable values stay as
@@ -1548,6 +1560,43 @@ mod tests {
         assert_eq!(body.subject.as_deref(), Some("user:1"));
         assert_eq!(header, val(Some("user:2"), b"bob"));
         assert!(!is_erased(&header));
+    }
+
+    /// A value sent on from the log (#1548) opens to its plaintext, or is
+    /// the tombstone of its erased subject; a value that does not open for
+    /// another reason stays as it is and is the error.
+    #[test]
+    fn a_sent_value_opens_or_is_a_tombstone_and_a_damaged_one_is_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sealer(dir.path());
+        s.set_on(true);
+        let fill = counter_fill();
+        let mut sealed = val(Some("user:1"), b"hello");
+        s.seal_value(&mut sealed, &fill, 1).unwrap();
+        let mut plain = val(None, b"anyone's");
+        s.unseal_sent(&mut plain).unwrap();
+        assert_eq!(plain, val(None, b"anyone's"));
+        let mut open = sealed.clone();
+        s.unseal_sent(&mut open).unwrap();
+        assert_eq!(open, val(Some("user:1"), b"hello"));
+
+        let mut damaged = sealed.clone();
+        if let Some(pb::sealable::Value::Sealed(x)) = &mut damaged.value {
+            x.ciphertext[0] ^= 1;
+        }
+        let before = damaged.clone();
+        assert!(matches!(
+            s.unseal_sent(&mut damaged),
+            Err(Unreadable::Missing { .. })
+        ));
+        assert_eq!(damaged, before);
+
+        s.erase("user:1", 2).unwrap();
+        let mut gone = sealed;
+        s.unseal_sent(&mut gone).unwrap();
+        assert!(is_erased(&gone), "{gone:?}");
+        assert_eq!(gone.subject.as_deref(), Some("user:1"));
+        assert_eq!(gone.plain(), None);
     }
 }
 

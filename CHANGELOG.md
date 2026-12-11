@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A connection's catch-up from the log sends the frames' plaintext
+  (#1548).** On a shard above 0 with privacy mode on, a node that fell out of
+  step with the gateway, after a lost delivery or under a new leader, read
+  the missing frames and closes from its records and sent them sealed. The
+  client got an empty text or binary frame in place of each frame whose turn
+  had a subject, and an actor's close without its reason. The frame counted
+  as written and was not sent again. Catch-up now unseals them as the live
+  turn hands them over. A frame of a subject erased since still goes out
+  empty, as the erasure's tombstone, and a value that does not open fails
+  the catch-up, which is tried again, instead of going out empty.
+
 - **A follower's gateway admits connections and request bodies as the
   leader's gateway does (#1542).** A member that followed shard 0 accepted
   every connection on the gateway port. Its HTTP/1 server had no timer, so a
