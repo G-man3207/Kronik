@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A scrub-only copy that does not open is replaced once the backend
+  serves the version again (#1569).** When a recorded external version's
+  copy in `keys/secrets.db` did not open (a damaged store), the inventory
+  rebuild fetched the version from the backend, but the write that should
+  keep it left the row as it was: it replaced only a copy of another
+  identity, and the node counted the version as kept, as the sweep at every
+  start did for each copy without opening it. Once the backend no longer
+  served the version, every read that scrubs answered 503
+  `SECRET_UNAVAILABLE` after a restart. The node no longer counts a copy
+  that does not open as kept, and the next time it holds the version's
+  value, that value replaces the copy. A copy that opens is still never
+  rewritten, and `secret restore` of a version that has a copy is still
+  refused.
+
 - **An `allowed_refs` prefix no longer allows a longer name that only
   shares its string (#1568).** `secret link`, the fetches after it and the
   cache matched a ref against `[secrets.backends.<id>] allowed_refs` as a
