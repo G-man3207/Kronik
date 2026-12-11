@@ -326,7 +326,11 @@ A group's append holds at most 8 MiB of entries unless it holds one: an
 entry that would take the entries before it past that starts the next
 append, so a record of 128 MiB goes alone and stays under the limit
 (#1413). A `TimeoutNow` goes in a frame of its own (§2, #1416).
-The other member paths
+The answer of `/records/<s>`, a page of a shard's log for the events of
+another member's shard, has the same limit, since the page may be one such
+record (#1516). A larger answer is `PAYLOAD_TOO_LARGE`, not `NOT_LEADER`,
+and a webhook of that source waits at the record instead of asking for it
+again. The other member paths
 stay at 64 MiB. They
 are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,
 `/blob/<name>`, `/snapshots/<s>` and `/snapshot` (§5), and those of the

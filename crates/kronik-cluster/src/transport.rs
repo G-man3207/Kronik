@@ -29,7 +29,7 @@ use crate::wire::{FRAME_VERSION, Frame, GroupId, RAFT_MAX_BODY, WireMessage};
 /// The name every member's certificate carries and every client checks.
 pub const SERVER_NAME: &str = "kronik-cluster";
 /// The largest body on every path except `POST /raft`, and the largest
-/// response.
+/// answer except `/records/<shard>`'s ([`answer_limit`]).
 pub const MAX_BODY: usize = 64 << 20;
 /// Requests one connection may have open at once, in either direction. A
 /// member's link posts one frame at a time and every call has a connection
@@ -57,6 +57,10 @@ pub enum TransportError {
     /// No connection: the request was not sent.
     #[error("{0}")]
     Connect(String),
+    /// The member answered with more than its path's limit
+    /// ([`answer_limit`]), which was not read further (#1516).
+    #[error("cluster transport: an answer of more than {0} bytes")]
+    TooLarge(usize),
 }
 
 fn tls_err(e: impl std::fmt::Display) -> TransportError {
@@ -350,7 +354,8 @@ async fn request(
     };
     let body = match read_body(req.into_body(), limit).await {
         Ok(b) => b,
-        Err(e) => return (400, Bytes::from(e)),
+        Err(TransportError::TooLarge(_)) => return (400, Bytes::from_static(b"body too large")),
+        Err(e) => return (400, Bytes::from(e.to_string())),
     };
     match (path.as_str(), from) {
         ("/raft", Some(from)) if post => match Frame::decode(body) {
@@ -378,13 +383,24 @@ fn reply(mut respond: h2::server::SendResponse<Bytes>, status: u16, body: Bytes)
     }
 }
 
-async fn read_body(mut body: h2::RecvStream, limit: usize) -> Result<Bytes, String> {
+/// The largest answer to `path`. `/records/<shard>` answers a page of a
+/// shard's log, which may be one record of MAX_RECORD, so it gets `/raft`'s
+/// ceiling (#1516); every other answer stays at [`MAX_BODY`].
+pub fn answer_limit(path: &str) -> usize {
+    if path.starts_with("/records/") {
+        RAFT_MAX_BODY
+    } else {
+        MAX_BODY
+    }
+}
+
+async fn read_body(mut body: h2::RecvStream, limit: usize) -> Result<Bytes, TransportError> {
     let mut buf = BytesMut::new();
     while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
+        let chunk = chunk.map_err(io_err)?;
         let _ = body.flow_control().release_capacity(chunk.len());
         if buf.len() + chunk.len() > limit {
-            return Err("body too large".into());
+            return Err(TransportError::TooLarge(limit));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -444,7 +460,7 @@ async fn post(
     let answer = async {
         let res = res.await.map_err(io_err)?;
         let status = res.status().as_u16();
-        let body = read_body(res.into_body(), MAX_BODY).await.map_err(io_err)?;
+        let body = read_body(res.into_body(), answer_limit(path)).await?;
         Ok::<_, TransportError>((status, body))
     };
     let res = match wait {
