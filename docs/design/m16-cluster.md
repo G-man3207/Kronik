@@ -499,7 +499,9 @@ ADR 0171 records the decisions; this is how they run.
    member's copy has every key granted.
 13. **`kronik cluster leave`** marks the member removed on shard 0. The
     member then hands over every shard it leads, and each shard's leader
-    takes it out of the group; the command returns once no shard has it.
+    takes it out of the group; the command returns once that removal has
+    committed on every shard, not when a leader has only appended it
+    (#1540).
 
 ## 9. Not covered yet
 

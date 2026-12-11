@@ -1419,7 +1419,11 @@ async fn leave(args: LeaveArgs) -> anyhow::Result<()> {
 }
 
 /// The shards whose group has member `me`, and those of them it leads, as
-/// a member's status (`/status`) shows them.
+/// a member's status (`/status`) shows them. A shard whose latest
+/// configuration has not committed still has it: the leader uses that
+/// configuration from when it appends it, but until a majority has it the
+/// committed one counts `me`, and stopping `me` then can leave the group
+/// without a quorum (#1540).
 fn shards_of(status: &serde_json::Value, me: NodeId) -> (Vec<u64>, Vec<u64>) {
     let has_me = |list: &serde_json::Value| {
         list.as_array()
@@ -1435,7 +1439,11 @@ fn shards_of(status: &serde_json::Value, me: NodeId) -> (Vec<u64>, Vec<u64>) {
         let Some(id) = s["shard_id"].as_u64() else {
             continue;
         };
-        if has_me(&s["local"]["voters"]) || has_me(&s["local"]["learners"]) {
+        let local = &s["local"];
+        // A member of an earlier version names no configuration index.
+        let uncommitted = local["configuration_index"].as_u64().unwrap_or(0)
+            > local["commit_index"].as_u64().unwrap_or(0);
+        if uncommitted || has_me(&local["voters"]) || has_me(&local["learners"]) {
             has.push(id);
         }
         if s["leader_member_id"].as_u64() == Some(me) {
@@ -4616,6 +4624,9 @@ fn group_json(s: &GroupStatus) -> serde_json::Value {
         "durable_index": s.persisted,
         "voters": s.membership.voters,
         "learners": s.membership.learners,
+        // The voters and learners are the latest configuration this replica
+        // appended; it has committed once `commit_index` reaches this.
+        "configuration_index": s.membership_index,
         // A member behind what this leader's log holds copies a snapshot.
         "backfilling": s.peers.iter().any(|p| p.needs_snapshot),
     })
@@ -6240,6 +6251,42 @@ mod tests {
         assert!(plan.ends_with("Nothing was written.\n"), "{plan}");
         assert_eq!(ranges(&[]), "none");
         assert_eq!(ranges(&[4]), "4");
+    }
+
+    /// #1540: a leader shows the configuration that takes member 3 out from
+    /// when it appends it. Until that entry commits, the committed
+    /// configuration still counts member 3, so `/leave` must not answer 200
+    /// and tell the operator to stop it.
+    #[test]
+    fn a_member_is_still_in_a_shard_whose_removal_has_not_committed() {
+        let removed = |commit| GroupStatus {
+            role: Some(Role::Leader),
+            leader: Some(1),
+            commit,
+            last: 12,
+            membership: kronik_cluster::raft::Membership::voters([1, 2]),
+            membership_index: 12,
+            ..GroupStatus::default()
+        };
+        let status = |commit| {
+            serde_json::json!({"shards": [{
+                "shard_id": 0,
+                "leader_member_id": 1,
+                "local": group_json(&removed(commit)),
+            }]})
+        };
+        assert_eq!(shards_of(&status(11), 3), (vec![0], vec![]));
+        assert_eq!(shards_of(&status(11), 2), (vec![0], vec![]));
+        assert_eq!(shards_of(&status(12), 3), (vec![], vec![]));
+        assert_eq!(shards_of(&status(12), 2), (vec![0], vec![]));
+        // A member of an earlier version names no configuration index: its
+        // lists are taken as they are.
+        let mut old = status(11);
+        old["shards"][0]["local"]
+            .as_object_mut()
+            .unwrap()
+            .remove("configuration_index");
+        assert_eq!(shards_of(&old, 3), (vec![], vec![]));
     }
 
     /// Counts the requests it is asked; answers none.

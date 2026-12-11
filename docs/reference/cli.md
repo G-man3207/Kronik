@@ -707,7 +707,11 @@ Takes this member out of the cluster. Its daemon must run: the command asks
 it to have the leader of shard 0 mark it removed, then it hands over every
 shard it leads, and each shard's leader takes it out of the group. The
 command waits until no shard has the member (at most three minutes), printing
-what it is waiting for, then tells you to stop the daemon. After the daemon
+what it is waiting for, then tells you to stop the daemon. A shard has the
+member until the configuration that takes it out has committed: a leader
+shows that configuration in `voters` and `learners` once it has appended it,
+and `configuration_index` in `kronik cluster status` is its index, which
+`commit_index` reaches when a majority of the new voters holds it. After the daemon
 has answered once, a restart while it hands over shard 0 does not fail the
 command: it keeps asking and says that it is waiting for the daemon to come
 back. If the daemon has not answered once, the command fails within a few

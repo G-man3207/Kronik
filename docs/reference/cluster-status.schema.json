@@ -11,7 +11,7 @@
     "ClusterNullableBoot": {"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
     "ClusterLocalGroupStatus": {
       "type":"object","additionalProperties":false,
-      "required":["term","role","leader_term","leader_member_id","commit_index","applied_index","persisted_index","durable_index","voters","learners","backfilling"],
+      "required":["term","role","leader_term","leader_member_id","commit_index","applied_index","persisted_index","durable_index","voters","learners","configuration_index","backfilling"],
       "properties":{
         "term":{"type":"integer","minimum":0},
         "role":{"enum":["LEADER","FOLLOWER","CANDIDATE"]},
@@ -23,6 +23,7 @@
         "durable_index":{"type":"integer","minimum":0},
         "voters":{"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1}},
         "learners":{"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1}},
+        "configuration_index":{"type":"integer","minimum":0},
         "backfilling":{"type":"boolean"}
       }
     },
