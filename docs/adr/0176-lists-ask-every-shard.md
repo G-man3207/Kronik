@@ -115,6 +115,13 @@ reads it.
   shard's. When the shard's retention deleted records before the stream read
   them, its leader answers from the oldest record it keeps, and the follower
   records the range as a gap (`audit.gap`) before it goes on, as for shard 0.
+- **This node's log.** A stream of another shard reads none of it (#1535).
+  The reader that holds a batch's disclosure check is captured at this
+  node's applied head and holds none of its segments, as is the reader of
+  a feed page of another shard. A gap's `audit.gap` line is written once per
+  gap the sink sees, without a search of this node's log for an earlier
+  one, so a crash between the line and the stream's checkpoint can write it
+  again.
 
 Consequences: a cluster of `n` shards runs `n` streams per webhook, each
 with an entry in `export.json`, which the registry rewrites whole at every

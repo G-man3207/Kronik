@@ -364,6 +364,26 @@ impl Node {
         self: &Arc<Self>,
         resume: Option<ExportResume>,
     ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
+        self.capture_reader(resume, resume.map_or(1, |point| point.lsn))
+    }
+
+    /// A reader of this node's applied head that holds none of its segments:
+    /// the disclosure check of a batch that another shard's node read, which
+    /// this node does not page (ADR 0176, #1535). A page of this node's log
+    /// still reads, opening only the segments it reaches.
+    pub fn capture_disclosure_reader(
+        self: &Arc<Self>,
+    ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
+        self.capture_reader(None, Lsn::MAX)
+    }
+
+    /// The readset holds the segments from `from`, or none when `from` is
+    /// past the applied head.
+    fn capture_reader(
+        self: &Arc<Self>,
+        resume: Option<ExportResume>,
+        from: Lsn,
+    ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
         let captured = (|| {
             self.native_execution.check()?;
             self.native_execution.native_source_start(self, &self.log)?;
@@ -456,10 +476,7 @@ impl Node {
                 actual
                     .validate()
                     .map_err(|error| ApiError::new(ErrorCode::StorageCorrupt, error.to_string()))?;
-                let from = resume
-                    .map(|point| point.lsn.max(1))
-                    .unwrap_or(1)
-                    .min(through);
+                let from = from.max(1).min(through.saturating_add(1));
                 let starts = node.reader.starts().await.map_err(source_error)?;
                 let retained_from = starts.first().copied().ok_or_else(|| {
                     ApiError::new(

@@ -876,6 +876,8 @@ the events with its own keys and secrets, as it makes the pages of
 target's stream of shard 0 starts at the oldest record the log keeps; its
 stream of another shard starts at that shard's first record, so records the
 shard's retention already deleted count as a gap, with an `audit.gap` line.
+A crash between that line and the stream's checkpoint can write the line
+again.
 
 `kronik events webhooks status` shows each stream's cursor (with its shard),
 last error and gaps. A stream of another shard whose next record is too
