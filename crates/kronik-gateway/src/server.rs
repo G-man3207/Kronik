@@ -31,8 +31,9 @@ use crate::{Gateway, HttpRequest, HttpResponse, IpNet, RequestKind};
 use kronik_core::env::{BodySource, BoxFuture};
 
 /// How long a client may take to send a request head; a body held in
-/// memory has [`crate::BODY_TIMEOUT`].
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// memory has [`crate::BODY_TIMEOUT`]. A cluster follower's gateway uses it
+/// too (#1542).
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 use crate::BODY_TIMEOUT;
 
 fn error(status: u16, code: kronik_core::error::ErrorCode, message: String) -> HttpResponse {

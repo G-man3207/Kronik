@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::{BodyExt as _, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -4192,11 +4192,13 @@ impl Cluster {
     /// log to the node's writer. The follower serves on `early`, the
     /// gateway's listener that `serve --rootless` bound while it could
     /// (ports 80 and 443), which the node's gateway takes over afterwards;
-    /// otherwise it binds the gateway's address until then.
+    /// otherwise it binds the gateway's address until then, with the
+    /// gateway's cap of `max_connections` (#1542).
     pub async fn lead(
         &self,
         config: &Config,
         early: Option<&std::net::TcpListener>,
+        max_connections: usize,
     ) -> anyhow::Result<kronik_log::Replicated> {
         let early = early
             .map(std::net::TcpListener::try_clone)
@@ -4212,6 +4214,8 @@ impl Cluster {
             hop,
             key,
             wait,
+            max_connections,
+            self.ctx.gateway.body_idle_timeout,
         );
         tokio::pin!(front);
         loop {
@@ -4742,7 +4746,11 @@ fn under_replicated(s: &GroupStatus) -> Option<bool> {
 /// A follower's gateway: plain requests go to the leader's gateway. A
 /// WebSocket upgrade or an SSE route is refused (#1230). When the gateway
 /// speaks TLS, the dial checks the leader's member certificate. `wait` is
-/// how long response headers may take.
+/// how long response headers may take. As on the leader's gateway, at most
+/// `max_connections` are open, a request head must come within the
+/// gateway's header timeout, and each frame of a body within `idle` (#1542).
+// The listener, the hop, and the follower's limits.
+#[allow(clippy::too_many_arguments)]
 async fn follow(
     member: Arc<Member>,
     listen: SocketAddr,
@@ -4750,6 +4758,8 @@ async fn follow(
     tls: Option<Arc<rustls::ClientConfig>>,
     key: [u8; 32],
     wait: Duration,
+    max_connections: usize,
+    idle: Duration,
 ) -> anyhow::Result<()> {
     let listener = match early {
         Some(listener) => tokio::net::TcpListener::from_std(listener),
@@ -4761,24 +4771,41 @@ async fn follow(
         tls = tls.is_some(),
         "following: gateway requests go to the leader"
     );
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let mut failures = 0;
     loop {
+        // Never closed: past the cap this waits for a connection to end, as
+        // the leader's gateway does.
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            continue;
+        };
         let (stream, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!(error = %e, "follower gateway accept");
+                kronik_core::http::pause_after_accept_error(&mut failures, &e, "follower gateway")
+                    .await;
                 continue;
             }
         };
+        failures = 0;
         let member = member.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let service = service_fn(move |req| {
                 let member = member.clone();
                 let tls = tls.clone();
                 let key = key;
-                async move { Ok::<_, Infallible>(forward(&member, req, peer, tls, &key, wait).await) }
+                async move {
+                    Ok::<_, Infallible>(forward(&member, req, peer, tls, &key, wait, idle).await)
+                }
             });
-            let _ = http1::Builder::new()
+            // Without a timer hyper has no header timeout at all.
+            let mut builder = http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(kronik_gateway::server::HEADER_TIMEOUT);
+            let _ = builder
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
@@ -4918,6 +4945,7 @@ async fn forward(
     tls: Option<Arc<rustls::ClientConfig>>,
     key: &[u8; 32],
     wait: Duration,
+    idle: Duration,
 ) -> hyper::Response<Full<Bytes>> {
     if refuses_long_lived(
         &member.routes(),
@@ -4941,14 +4969,9 @@ async fn forward(
         return not_leader("no leader is known; retry shortly");
     };
     let (mut parts, body) = req.into_parts();
-    let body = match Limited::new(body, MAX_FORWARD_BYTES).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(_) => {
-            return refused(
-                kronik_core::error::ErrorCode::PayloadTooLarge,
-                "the request is too large to forward",
-            );
-        }
+    let body = match request_body(body, idle).await {
+        Ok(b) => b,
+        Err(e) => return error_response(e),
     };
     for h in [
         "connection",
@@ -4980,6 +5003,30 @@ async fn forward(
              have been carried out; send it again with the same Idempotency-Key",
         ),
     }
+}
+
+/// A request body to forward, up to [`MAX_FORWARD_BYTES`]. Each frame must
+/// come within `idle`, so a client that stops sending does not keep what
+/// it has sent in memory (#1542).
+async fn request_body(body: hyper::body::Incoming, idle: Duration) -> Result<Bytes, ApiError> {
+    take_forward_body(body, MAX_FORWARD_BYTES, idle)
+        .await
+        .map_err(|e| match e {
+            ForwardBody::TooLarge => ApiError::new(
+                ErrorCode::PayloadTooLarge,
+                "the request is too large to forward",
+            ),
+            ForwardBody::Stalled => ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "the request body stopped arriving: nothing for {} s",
+                    idle.as_secs()
+                ),
+            ),
+            ForwardBody::Failed => {
+                ApiError::new(ErrorCode::BadRequest, "the request body could not be read")
+            }
+        })
 }
 
 /// Aborts a task when dropped: the connection of a forward ends with it.
@@ -7085,6 +7132,130 @@ mod tests {
         let started = std::time::Instant::now();
         let stalled = once(Duration::from_secs(5), Duration::from_millis(100)).await;
         assert_eq!(error_code(&stalled), "NOT_LEADER");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #1542: a follower's gateway holds at most its cap of connections, and
+    /// the next is served once one of them ends, as on the leader's gateway.
+    /// A request head that does not come within the header timeout closes
+    /// its connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_followers_gateway_caps_its_connections_and_times_out_a_head() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        // It leads, so it answers each request at once: no leader to forward to.
+        let (member, _) = first_member(dir.path()).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wait = Duration::from_secs(5);
+        let idle = Duration::from_secs(1);
+        let front = tokio::spawn(follow(
+            member,
+            addr,
+            Some(listener),
+            None,
+            [7; 32],
+            wait,
+            2,
+            idle,
+        ));
+        let started = std::time::Instant::now();
+        let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\nhost: t\r\n")
+            .await
+            .unwrap();
+        let held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+        third
+            .write_all(b"GET / HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let early =
+            tokio::time::timeout(Duration::from_millis(500), third.read_to_end(&mut answer));
+        assert!(early.await.is_err(), "served past the cap: {answer:?}");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), third.read_to_end(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains("NOT_LEADER"), "{answer}");
+
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(30), slow.read_to_end(&mut rest));
+        assert!(
+            closed.await.is_ok(),
+            "a slow request head kept its connection"
+        );
+        let waited = started.elapsed();
+        let timeout = kronik_gateway::server::HEADER_TIMEOUT;
+        assert!(
+            waited >= timeout - Duration::from_secs(1) && waited < timeout + Duration::from_secs(5),
+            "{waited:?}"
+        );
+        front.abort();
+    }
+
+    /// #1542: a request body that stops arriving for longer than the idle
+    /// bound is refused instead of held, and one whose frames keep coming
+    /// is read whole.
+    #[tokio::test]
+    async fn a_forwarded_request_body_that_stalls_is_refused() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // `sent` of a declared 4-byte body, a byte each `gap`.
+        async fn post_slowly(sent: &'static [u8], gap: Duration) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async {
+                    let idle = Duration::from_millis(300);
+                    let res = match request_body(req.into_body(), idle).await {
+                        Ok(body) => hyper::Response::new(Full::new(body)),
+                        Err(e) => error_response(e),
+                    };
+                    Ok::<_, Infallible>(res)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"POST / HTTP/1.1\r\nhost: t\r\ncontent-length: 4\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for byte in sent {
+                tokio::time::sleep(gap).await;
+                stream.write_all(&[*byte]).await.unwrap();
+            }
+            let mut answer = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&answer).into_owned()
+        }
+        let kept = post_slowly(b"ping", Duration::from_millis(100)).await;
+        assert!(
+            kept.starts_with("HTTP/1.1 200") && kept.ends_with("ping"),
+            "{kept}"
+        );
+        let started = std::time::Instant::now();
+        let stalled = post_slowly(b"p", Duration::ZERO).await;
+        assert!(stalled.starts_with("HTTP/1.1 400"), "{stalled}");
+        assert!(
+            stalled.contains("BAD_REQUEST") && stalled.contains("stopped arriving"),
+            "{stalled}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
