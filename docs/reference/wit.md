@@ -118,7 +118,11 @@ The output:
 
 A response's headers are limited like an open accept: at most 64, of 16 KiB
 together. More than that fails the turn with `TURN_FAILED` and the headers
-are not copied.
+are not copied. A response the gateway could not send fails the turn the
+same way, before anything is recorded: a status outside 200 to 599, or a
+header whose name is not an HTTP token or whose value holds a control
+character other than a tab, such as a newline. An open's refusal follows the
+same rules.
 
 A failed turn writes a failed turn record and discards its writes, SQL
 changes, messages and timers; there is no automatic retry. A failed message
