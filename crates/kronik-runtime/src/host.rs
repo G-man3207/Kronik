@@ -935,6 +935,7 @@ impl sql::Host for TurnHost {
 
 impl context::Host for TurnHost {
     async fn self_ref(&mut self) -> wasmtime::Result<types::ActorRef> {
+        self.deny_in_describe("context")?;
         Ok(types::ActorRef {
             kind: self.actor.kind.clone(),
             key: self.actor.key.clone(),
@@ -942,14 +943,17 @@ impl context::Host for TurnHost {
     }
 
     async fn causal_id(&mut self) -> wasmtime::Result<String> {
+        self.deny_in_describe("context")?;
         Ok(self.causal_id.clone())
     }
 
     async fn now_ms(&mut self) -> wasmtime::Result<u64> {
+        self.deny_in_describe("context")?;
         Ok(self.now_ms)
     }
 
     async fn random_bytes(&mut self, len: u32) -> wasmtime::Result<Vec<u8>> {
+        self.deny_in_describe("context")?;
         random_vec(&mut self.rng_context, u64::from(len))
     }
 }
@@ -1298,6 +1302,7 @@ impl privacy::Host for TurnHost {
     }
 
     async fn current_subject(&mut self) -> wasmtime::Result<Option<String>> {
+        self.deny_in_describe("privacy")?;
         Ok(self.subject.clone())
     }
 }
@@ -1917,5 +1922,69 @@ mod keys_tests {
             .await
             .unwrap();
         over(&mut host, "").await;
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::bindings::kronik::actor::{context, log, privacy};
+    use super::{ActorRef, HostInit, TurnHost, TurnLimits};
+
+    fn host(describe_only: bool) -> TurnHost {
+        TurnHost::new(HostInit {
+            actor: ActorRef {
+                kind: "counter".into(),
+                key: "a".into(),
+            },
+            causal_key: kronik_core::causal::root("describe".into()),
+            now_ms: 7,
+            seed: [0; 32],
+            limits: TurnLimits::default(),
+            subject: Some("user:1".into()),
+            state: None,
+            sql: None,
+            gate: None,
+            blobs: None,
+            describe_only,
+        })
+    }
+
+    fn denied<T: std::fmt::Debug>(r: wasmtime::Result<T>, what: &str) {
+        let err = r.expect_err("traps in describe");
+        assert!(
+            err.to_string()
+                .contains(&format!("describe must not use {what}")),
+            "{err}"
+        );
+    }
+
+    /// #1578: `context` and `privacy.current-subject` trap in describe like
+    /// every other import but `log`; a normal turn still gets them.
+    #[tokio::test]
+    async fn context_and_current_subject_trap_in_describe_and_log_does_not() {
+        let mut h = host(true);
+        denied(context::Host::self_ref(&mut h).await, "context");
+        denied(context::Host::causal_id(&mut h).await, "context");
+        denied(context::Host::now_ms(&mut h).await, "context");
+        denied(context::Host::random_bytes(&mut h, 8).await, "context");
+        denied(privacy::Host::current_subject(&mut h).await, "privacy");
+        log::Host::emit(&mut h, log::Level::Info, "m".into(), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(h.logs.take().len(), 1);
+
+        let mut h = host(false);
+        let me = context::Host::self_ref(&mut h).await.unwrap();
+        assert_eq!((me.kind.as_str(), me.key.as_str()), ("counter", "a"));
+        assert_eq!(context::Host::now_ms(&mut h).await.unwrap(), 7);
+        assert_eq!(
+            context::Host::random_bytes(&mut h, 8).await.unwrap().len(),
+            8
+        );
+        context::Host::causal_id(&mut h).await.unwrap();
+        assert_eq!(
+            privacy::Host::current_subject(&mut h).await.unwrap(),
+            Some("user:1".into())
+        );
     }
 }

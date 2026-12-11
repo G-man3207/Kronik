@@ -81,9 +81,9 @@ effects, and returns the manifest:
   deploy answers with a warning and the `kronik grant` command for each
   requested capability, and only the operator's grants count (M2).
 
-Only `log` may be used inside `describe`; state, SQL, messaging, timers,
-effects and `privacy.set-subject` trap there. A trap in `describe` fails the
-deploy with `TURN_FAILED`.
+Only `log` may be used inside `describe`; `context`, state, SQL, messaging,
+timers, effects and `privacy` (`set-subject` and `current-subject`) trap
+there. A trap in `describe` fails the deploy with `TURN_FAILED`.
 
 **`handle`** runs once per turn, in a fresh instance of the component, so
 nothing in guest memory survives to the next turn (I3). The input:
