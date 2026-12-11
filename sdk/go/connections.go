@@ -251,7 +251,10 @@ func (ConnectionOps) Close(connection string, code uint16, reason string) {
 // or its client does not keep up. An error for which [IsOutcomeUnknown] is
 // true means a crash made the outcome unknown: a frame is never sent
 // twice; returned from the turn, it fails with EFFECT_OUTCOME_UNKNOWN.
-// Frames sent now go out before the turn's Send frames.
+// Frames sent now go out before the turn's Send frames. On the connection
+// the current turn opens, the call traps and fails that turn instead of
+// returning false: the connection opens only when the turn commits, so use
+// Send there.
 func (ConnectionOps) SendNow(connection string, frame Frame) (bool, error) {
 	return sendNowResult(connections.SendNow(connections.ConnectionID(connection), frame.wit))
 }

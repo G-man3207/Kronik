@@ -218,7 +218,9 @@ export class Connections {
    * when the connection is closed or its client does not keep up. Throws
    * {@link OutcomeUnknown} when a crash made the outcome unknown: the frame
    * is never sent twice. Frames sent now go out before the turn's
-   * {@link send} frames.
+   * {@link send} frames. On the connection the current turn opens, the call
+   * traps and fails that turn instead of returning `false`: the connection
+   * opens only when the turn commits, so use {@link send} there.
    */
   sendNow(connection: string, frame: FrameLike): boolean {
     try {
