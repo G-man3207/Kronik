@@ -137,6 +137,15 @@ async fn connections_are_listed_and_inspected() {
     let second = get(&r.api, &format!("/v1/connections?limit=2&after={next}")).await;
     assert_eq!(ids(&second), all[2..]);
     assert_eq!(second["next"], Value::Null);
+    // A full page that ends the list has no next (#1520).
+    let whole = get(&r.api, "/v1/connections?limit=3").await;
+    assert_eq!((ids(&whole), &whole["next"]), (all.clone(), &Value::Null));
+    let path = format!("/v1/connections?limit=1&after={}", all[1]);
+    let last = get(&r.api, &path).await;
+    assert_eq!(
+        (ids(&last), &last["next"]),
+        (all[2..].to_vec(), &Value::Null)
+    );
 
     // One connection: its owner, route, open turn and counts. The room
     // sent ada its welcome and bob's `joined`; the recording transport

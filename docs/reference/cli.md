@@ -1225,7 +1225,8 @@ Next     kronik explain TURN_FAILED
 Lists long-lived WebSocket and SSE connections (M24) in id order: the open
 ones by default (also those closing), `--state closed` the closed ones,
 until retention passes their close, or `all`. `FRAMES IN/OUT` counts the
-client's frames and the actor's.
+client's frames and the actor's. When another connection follows the page,
+`Next` ends with the `kronik connections list --after <ID>` that lists it.
 
 ```text
 $ kronik connections list --state all --limit 2

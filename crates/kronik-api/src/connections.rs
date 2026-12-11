@@ -180,16 +180,23 @@ impl Api {
         let mut page = self.connections_page(q, pii).await?;
         if let Some(shards) = self.sharded() {
             // Every shard's page after the same id, merged.
+            let mut more = page.next.is_some();
             for answer in self.ask_shards(shards, "/v1/connections", q, pii).await? {
                 match Self::shard_page::<ConnectionsResponse>(answer) {
-                    Ok(other) => page.connections.extend(other.connections),
+                    Ok(other) => {
+                        more |= other.next.is_some();
+                        page.connections.extend(other.connections);
+                    }
                     Err(failed) => return Ok(failed),
                 }
             }
             let limit = q.limit()?;
             page.connections.sort_by(|a, b| a.id.cmp(&b.id));
+            // Another connection follows when the merge leaves one out or a
+            // shard has more than its page (#1520).
+            more |= page.connections.len() > limit;
             page.connections.truncate(limit);
-            page.next = (page.connections.len() == limit)
+            page.next = more
                 .then(|| page.connections.last().map(|c| c.id.clone()))
                 .flatten();
         }
@@ -221,13 +228,18 @@ impl Api {
             Some(a) => connection_id(a)?,
             None => "",
         };
+        // One row past the page says whether another page exists: the
+        // cursor is exclusive, so a full last page would lead to an empty
+        // one (#1520).
         let limit = q.limit()?;
-        let rows = self
+        let mut rows = self
             .node
             .store()
             .db()
-            .connections(owner, state, after, limit)
+            .connections(owner, state, after, limit + 1)
             .map_err(internal)?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
         let live: Vec<String> = rows
             .iter()
             .filter(|r| r.closed_lsn.is_none())
@@ -239,9 +251,7 @@ impl Api {
             let stats = stats.get(&row.id).copied();
             connections.push(self.connection_view(row, stats, pii).await);
         }
-        let next = (rows.len() == limit)
-            .then(|| rows.last().map(|r| r.id.clone()))
-            .flatten();
+        let next = more.then(|| rows.last().map(|r| r.id.clone())).flatten();
         Ok(ConnectionsResponse { connections, next })
     }
 
