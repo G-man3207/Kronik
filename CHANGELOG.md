@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A record over 64 MiB on a shard that another member leads no longer
+  stops that shard's events and webhooks (#1516).** Shard 0's leader reads
+  such a shard's records from its leader, and read the answer with the
+  64 MiB cap of every cluster answer, though one record may be up to the
+  log's 128 MiB limit. `GET /v1/events` of that source failed at the record
+  with `NOT_LEADER`, and its webhook asked for the same cursor forever. That
+  answer now has the ceiling `POST /raft` already has, so the record is
+  listed and delivered. An answer that is still too large is
+  `PAYLOAD_TOO_LARGE`, and the webhook's stream waits at the record with
+  that code as its last error until a replay or a restart.
+
 - **A turn no longer shows a connection's subject to a caller without
   `pii:read` (#1517).** `GET /v1/turns/{id}` copied the subject an open
   turn's accept set into `output.accept.subject` for every reader, so a
