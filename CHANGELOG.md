@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`describe` traps on `context` and `privacy.current-subject` (#1578).**
+  `describe` runs at deploy in an isolated turn where only `log` may be
+  used, but `context.self-ref`, `causal-id`, `now-ms`, `random-bytes` and
+  `privacy.current-subject` answered with the values of that synthetic
+  turn: actor `describe/describe`, time 0, bytes from an all-zero seed and
+  no subject. A component that took its manifest's kind from `self-ref`
+  deployed as kind `describe`. These calls now trap there like every other
+  import but `log`, and the deploy fails with `TURN_FAILED` and a message
+  that names the interface (`describe must not use context`). `log` in
+  `describe`, and these calls in every other turn, are unchanged.
+
 - **The WIT says that `send-now` on the connection being opened traps
   (#1577).** The WIT comment of `connections.send-now`, and the Rust,
   TypeScript, Python and Go SDKs' docs of it, said that an id that is not a
