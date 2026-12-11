@@ -442,7 +442,7 @@ names them. `--without-keystore` installs no backup at all, which drops
 **every** subject's key: every sealed value stays unreadable, and a
 forced restore removes the keystore (`keys/keystore.db`, with its WAL)
 that the directory had. After either, `kronik integrity` lists the
-subjects and exits 1. The JSON's `keystore` says `installed`,
+subjects (a token without `pii:read` gets only how many) and exits 1. The JSON's `keystore` says `installed`,
 `none_in_bucket` or `skipped`. `none_in_bucket` means that `keystore/`
 listed and held no backup: a listing that fails (a permission, I/O or
 store error) fails the restore with that error, in every mode, and nothing
@@ -2993,7 +2993,10 @@ record retention has kept. The window is `[retention] history` back from
 the newest logical time; a fork point before the cutoff is refused.
 While an erasure's deletes wait for an open SQL turn, the state hash is
 not taken: the command answers `UNAVAILABLE` and says to run it again once
-that turn has ended (#1459).
+that turn has ended (#1459). Sealed values whose subject key the keystore
+lacks fail the check with `KEYSTORE_INCOMPLETE` and exit 1:
+`keys_missing_count` says how many subjects for every caller, and
+`keys_missing` names them only for a token with `pii:read` (#1518).
 
 ```text
 $ kronik integrity

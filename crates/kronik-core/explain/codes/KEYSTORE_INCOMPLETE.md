@@ -3,7 +3,7 @@ A sealed value (privacy mode on, a value tagged with a subject) needs its subjec
 Where it shows:
 
 - `kronik restore` checks every sealed value in the restored state and log against the keystore it would install (the bucket's newest keystore backup, with the log's later erasures applied again). If one has no key, the restore fails before it writes, and names the subjects.
-- `kronik integrity` lists such subjects on a running node, for example one restored with `--allow-missing-keys` or `--without-keystore`, and exits 1.
+- `kronik integrity` lists such subjects on a running node, for example one restored with `--allow-missing-keys` or `--without-keystore`, and exits 1. A token without `pii:read` gets only how many (`keys_missing_count`).
 - Replay (a proposal, a fork) that meets such a value fails with this code instead of running the turn without it.
 
 Typical causes:

@@ -133,6 +133,28 @@ impl Daemon {
         v
     }
 
+    /// `GET /v1/integrity` with a new token that has `scopes` (#1518).
+    fn integrity_as(&self, name: &str, scopes: &[&str]) -> Value {
+        let token = self.api(
+            "POST",
+            "/v1/tokens",
+            json!({"name": name, "scopes": scopes, "reason": "integrity scopes"}),
+        );
+        let secret = token["secret"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{token}"));
+        let (s, v) = common::try_api(
+            &self.socket,
+            "GET",
+            "/v1/integrity",
+            &Value::Null,
+            Some(secret),
+        )
+        .unwrap_or_else(|| panic!("GET /v1/integrity as {name}: no answer"));
+        assert_eq!(s, 200, "GET /v1/integrity as {name}: {v}");
+        v
+    }
+
     fn send(&self, actor: &str, name: &str, text: &str) -> Value {
         self.api(
             "POST",
@@ -741,6 +763,10 @@ fn a_restore_installs_the_keystore_that_holds_every_needed_key() {
     );
     let integrity = b.api("GET", "/v1/integrity", Value::Null);
     assert_eq!(integrity["keys_missing"], json!([]), "{integrity}");
+    assert_eq!(integrity["keys_missing_count"], 0, "{integrity}");
+    let reader = b.integrity_as("healthy-reader", &["read"]);
+    assert_eq!(reader["keys_missing"], json!([]), "{reader}");
+    assert_eq!(reader["keys_missing_count"], 0, "{reader}");
     b.stop();
 
     // Issue #1374: --without-keystore over b, which holds the subject's key,
@@ -756,6 +782,15 @@ fn a_restore_installs_the_keystore_that_holds_every_needed_key() {
         json!(["user:1", "user:2"]),
         "{integrity}"
     );
+    assert_eq!(integrity["keys_missing_count"], 2, "{integrity}");
+    // Issue #1518: a token without pii:read learns how many, not which.
+    let reader = b.integrity_as("reader", &["read", "fork", "propose"]);
+    assert_eq!(reader["keys_missing"], json!([]), "{reader}");
+    assert_eq!(reader["keys_missing_count"], 2, "{reader}");
+    assert!(!reader.to_string().contains("user:"), "{reader}");
+    let pii = b.integrity_as("pii-reader", &["read", "pii:read"]);
+    assert_eq!(pii["keys_missing"], json!(["user:1", "user:2"]), "{pii}");
+    assert_eq!(pii["keys_missing_count"], 2, "{pii}");
     drop(b);
 
     // No backup holds the key (the newer one is gone): refused, nothing written.
@@ -805,4 +840,25 @@ fn a_restore_installs_the_keystore_that_holds_every_needed_key() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+    // Without pii:read the check still fails, and names no subject (#1518).
+    let token = c.api(
+        "POST",
+        "/v1/tokens",
+        json!({"name": "cli-reader", "scopes": ["read"], "reason": "integrity scopes"}),
+    );
+    let out = command(key)
+        .args(["--socket", c.socket.to_str().unwrap(), "integrity"])
+        .env("KRONIK_TOKEN", token["secret"].as_str().unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "integrity passed for a reader: {stdout}"
+    );
+    assert!(
+        stdout.contains("KEYSTORE_INCOMPLETE: no key for the sealed values of 2 subjects"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("user:"), "{stdout}");
 }

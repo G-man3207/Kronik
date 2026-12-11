@@ -50,8 +50,11 @@ pub(super) fn integrity(ctx: &Ctx, a: IntegrityArgs) -> Result<ExitCode, Error> 
     };
     let body = ctx.get(&path)?;
     let r: IntegrityResponse = ctx.decode(&body)?;
-    // Sealed values nobody can read are a failed check, not a detail.
-    let status = if r.keys_missing.is_empty() {
+    // Sealed values nobody can read are a failed check, not a detail. A
+    // caller without `pii:read` gets the count and no ids (#1518); an older
+    // daemon sends the ids and no count.
+    let missing = r.keys_missing_count.max(r.keys_missing.len() as u64);
+    let status = if missing == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -80,13 +83,18 @@ pub(super) fn integrity(ctx: &Ctx, a: IntegrityArgs) -> Result<ExitCode, Error> 
         r.newest_logical_time_ms,
         r.retention_cutoff_ms
     );
-    if r.keys_missing.is_empty() {
+    if missing == 0 {
         out.push_str(&next(&["kronik snapshot list".to_owned()]));
     } else {
+        let subjects = if r.keys_missing.is_empty() {
+            let noun = if missing == 1 { "subject" } else { "subjects" };
+            format!("{missing} {noun} (pii:read names them)")
+        } else {
+            r.keys_missing.join(", ")
+        };
         let _ = writeln!(
             out,
-            "Keystore      KEYSTORE_INCOMPLETE: no key for the sealed values of {}",
-            r.keys_missing.join(", ")
+            "Keystore      KEYSTORE_INCOMPLETE: no key for the sealed values of {subjects}"
         );
         out.push_str(&next(&["kronik explain KEYSTORE_INCOMPLETE".to_owned()]));
     }

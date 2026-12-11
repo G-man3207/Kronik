@@ -2421,7 +2421,8 @@ restore again. If it is gone, `kronik restore --allow-missing-keys`
 installs the backup anyway and names the subjects whose sealed values stay
 unreadable; every other subject stays readable. (`--without-keystore`
 drops every key, so use it only without the master key.) `kronik integrity`
-lists subjects whose sealed values have no key, and exits 1.
+lists subjects whose sealed values have no key, and exits 1; a token
+without `pii:read` gets only how many.
 
 ## Shipping to object storage
 

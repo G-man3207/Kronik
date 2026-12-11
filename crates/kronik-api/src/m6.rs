@@ -7,6 +7,7 @@ use std::path::Path;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_sched::snapshots::Manifest;
 
+use crate::auth::Scope;
 use crate::types::*;
 use crate::{Api, ApiResponse, AuthorizedRequest, Result, internal, json, ok, reason};
 
@@ -144,8 +145,15 @@ impl Api {
             keys_missing.extend(needed.keys().map(|(s, _)| s.clone()));
             keys_missing.dedup();
         }
+        // Without `pii:read` a caller sees how many subjects lack a key, not
+        // which (m8-privacy §5, #1518).
+        let keys_missing_count = keys_missing.len() as u64;
+        if !req.caller.has(Scope::PiiRead) {
+            keys_missing.clear();
+        }
         ok(&IntegrityResponse {
             keys_missing,
+            keys_missing_count,
             applied_lsn: applied,
             state_hash,
             log_first_lsn,

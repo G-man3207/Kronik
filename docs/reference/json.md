@@ -22,7 +22,7 @@ print their own object, not `Error`:
   is `failed`;
 - `watch` (when it ends) and `watches show`: the watch, when it is
   `rolled_back` or `failed`, or a guard's rollback was refused or failed;
-- `integrity`: its answer, when `keys_missing` is not empty;
+- `integrity`: its answer, when `keys_missing_count` is above 0;
 - `foreign cleanup`: its counts, when `failed` is above 0;
 - `send` (also with `--fork`) and `dead-letters resend`: the turn, when it
   ran and did not commit.
@@ -6091,11 +6091,18 @@ below it was is unknown, and `frames_written` is null.
     },
     "keys_missing": {
       "default": [],
-      "description": "Subjects with sealed values (in the state or the log) whose key the\nprivacy keystore lacks and that were not erased: those values can't\nbe read (`KEYSTORE_INCOMPLETE`). Empty on a healthy node.",
+      "description": "Subjects with sealed values (in the state or the log) whose key the\nprivacy keystore lacks and that were not erased: those values can't\nbe read (`KEYSTORE_INCOMPLETE`). Empty on a healthy node. Only a\ncaller with `pii:read` gets the ids; for any other caller it is\nempty, and `keys_missing_count` says how many there are (#1518).",
       "items": {
         "type": "string"
       },
       "type": "array"
+    },
+    "keys_missing_count": {
+      "default": 0,
+      "description": "How many subjects lack a key, for every caller: zero on a healthy\nnode. An older response that omits the field decodes as 0.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
     },
     "log_first_lsn": {
       "description": "The first LSN the log still holds (retention deletes older segments).",
