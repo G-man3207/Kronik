@@ -3528,10 +3528,12 @@ kronik events schemas
 
 `kronik events webhooks status`
 
-Reads `GET /v1/events/webhooks`, showing delivery status for configured webhook
-names. It does not expose webhook signing secrets. The names are the
-`[[events.webhook]]` entries configured in the [operations
-guide](../guides/operations.md#events).
+Reads `GET /v1/events/webhooks`, showing the delivery status of each webhook
+stream. It does not expose webhook signing secrets. Each `[[events.webhook]]`
+entry configured in the [operations guide](../guides/operations.md#events)
+has a stream of each source, named `<name>:<source>`: `billing-events:actor-native`
+on one node, and also `billing-events:actor-<s>` for each shard `s` above 0
+on a cluster.
 
 ```sh
 kronik events webhooks status
@@ -3542,9 +3544,15 @@ kronik events webhooks status
 `kronik events webhooks replay <NAME> --cursor <CURSOR> --reason <REASON> [--dry-run]`
 
 ```sh
-kronik events webhooks replay owned-native --cursor "$CHECKPOINT_CURSOR" \
+kronik events webhooks replay billing-events:actor-native --cursor "$CHECKPOINT_CURSOR" \
   --reason "replay the retained boundary" --dry-run
 ```
+
+`<NAME>` is a stream name that `status` lists, `<name>:<source>`, such as
+`billing-events:actor-native`, or `billing-events:actor-1` for shard 1's
+stream on a cluster. The bare configured name is refused with `BAD_REQUEST`
+(`unknown event webhook`). The cursor holds a position of that stream's
+source.
 
 As with list and tail, `--cursor -` reads and validates the bounded cursor JSON
 from stdin; file input uses shell redirection.

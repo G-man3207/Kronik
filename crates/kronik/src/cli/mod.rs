@@ -2312,6 +2312,40 @@ mod tests {
         );
     }
 
+    /// #1521: the daemon registers each webhook once per source, as
+    /// `<name>:<source>` (crate::events), and replay looks that name up,
+    /// so the documented replay names such a stream, not the bare
+    /// configured name the API refuses with "unknown event webhook".
+    #[test]
+    fn webhook_docs_name_the_streams_that_status_lists() {
+        let text = repo_doc("docs/reference/cli.md");
+        let status = flat(section(&text, "kronik events webhooks status"));
+        let replay = section(&text, "kronik events webhooks replay");
+        for body in [status.as_str(), &flat(replay)] {
+            assert!(body.contains("`<name>:<source>`"), "{body}");
+        }
+        let name = replay
+            .lines()
+            .find_map(|line| line.strip_prefix("kronik events webhooks replay "))
+            .and_then(|args| args.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no replay example: {replay}"));
+        let (configured, source) = name
+            .split_once(':')
+            .unwrap_or_else(|| panic!("{name} is not <name>:<source>"));
+        assert!(kronik_api::tokens::valid_name(configured), "{name}");
+        // The streams' sources: shard 0, then each shard above it.
+        let shard = (source != "actor-native").then(|| {
+            source
+                .strip_prefix("actor-")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&s| s > 0)
+                .unwrap_or_else(|| panic!("{name} names no stream source"))
+        });
+        let domain =
+            kronik_fleet::events::domain(kronik_core::ids::SourcePos::Actor { shard, lsn: 1 });
+        assert_eq!(source, domain, "{name}");
+    }
+
     /// `keys wrap` and `keys enroll` name the same sources the parser
     /// accepts.
     #[test]
