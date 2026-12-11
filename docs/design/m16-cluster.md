@@ -290,7 +290,10 @@ asks for `/snapshots/<s>`, per shard
 - `kronik cluster status` prints what `GET /v1/cluster/status` answers.
 - Run as root over the nonroot service's data directory, `init` and `join`
   give up root for its owner before they write in it; `join` writes the
-  master key, which is outside it, first.
+  master key, which is outside it, first. `init --dry-run` gives up root too,
+  before it locks or reads that directory, and reads the log's segments as
+  `audit verify` does: regular files with one link, at most 4 GiB, no link
+  followed and no FIFO waited on (#1534).
 - `kronik cluster leave` marks the member removed, hands over every shard it
   leads and takes it out of every shard's group (§8, item 13).
 - `init`, `join` and `leave` require `--reason` and support `--dry-run` (I12;

@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`cluster init --dry-run` no longer reads the service user's log as root
+  (#1534).** Run as root over the nonroot service's data directory, the dry
+  run kept root and read every log segment as root, following a link the
+  service user had put in a segment's place, or waiting on a FIFO there with
+  the data directory's lock held, so the daemon could not start. It now gives
+  up root for the directory's owner before it locks or reads that directory,
+  as `cluster init` does, and opens a segment only if it is a regular file
+  with one link and at most 4 GiB, as `kronik audit verify` does. Anything
+  else fails the plan at once.
+
 - **A dead-letter resend no longer stalls trace export (#1533).** Once the
   trace exporter had checkpointed in a process, it read the log only from
   its resume point, so the link of a message or connection resend to an

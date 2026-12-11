@@ -5,7 +5,7 @@
 //! the API's response body unchanged. With `$KRONIK_TOKEN` set, every
 //! request carries that token and acts as it, with its scopes.
 
-mod audit;
+pub(crate) mod audit;
 mod blobs;
 mod events;
 mod export;

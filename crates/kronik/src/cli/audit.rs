@@ -325,12 +325,12 @@ async fn compare(
 /// planted in a segment's place can make the command read into memory.
 const MAX_FILE: u64 = 1 << 32;
 
-/// The file system as `verify` reads the data directory: a file is opened for
-/// reading only if it is a regular file with one link, at most [`MAX_FILE`]
-/// bytes, without following a symbolic link or waiting on a FIFO
-/// ([`kronik_privacy::owned_tree::Dir::open_regular`]). The service user can
-/// put anything in a segment's place (#1391).
-struct RegularFiles(Env);
+/// The file system as `verify` and `cluster init --dry-run` read the data
+/// directory: a file is opened for reading only if it is a regular file with
+/// one link, at most [`MAX_FILE`] bytes, without following a symbolic link or
+/// waiting on a FIFO ([`kronik_privacy::owned_tree::Dir::open_regular`]). The
+/// service user can put anything in a segment's place (#1391, #1534).
+pub(crate) struct RegularFiles(pub(crate) Env);
 
 impl Fs for RegularFiles {
     fn open(&self, path: PathBuf, mode: OpenMode) -> BoxFuture<'static, io::Result<Arc<dyn File>>> {

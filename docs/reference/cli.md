@@ -597,7 +597,11 @@ daemon is stopped, the node is not a member yet, the addresses, and with
 more than one shard the start of the log) and prints the plan: the shards,
 member 1's addresses, how many actors stay on shard 0, the files it would
 write and the records it would append. It writes nothing, not even the data
-directory:
+directory. Run as root over the nonroot service's data directory, the dry run
+gives up root for its owner before it locks or reads that directory, as the
+command does, and it opens a log segment only if it is a regular file with one
+link and at most 4 GiB, without following a link or waiting on a FIFO, as
+`kronik audit verify` does; anything else in a segment's place fails it:
 
 ```text
 Dry run: would make /var/lib/kronik the first member of a new cluster of 256 shards
