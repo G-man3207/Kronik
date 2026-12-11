@@ -433,7 +433,11 @@ moved and before that replacement leaves the previous `state.db` beside
 the new log: do not start the daemon on that directory; run the restore
 again with `--force`. A directory that had no `state.db`, interrupted
 before the new file is in place, still has none: run it again without
-`--force`.
+`--force`. An I/O error's hint says whether the restore had replaced
+anything: before the new log takes its name, the directory can be started
+as it was; after it, do not start it; and when a tree it moved aside could
+not be put back, that tree is in `<data-dir>/.restore/previous`, which the
+next restore puts back first.
 
 When the source node is gone and its newest backup lacks a subject's key
 (it ships within a minute of a new subject's first value),

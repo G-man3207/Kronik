@@ -94,7 +94,16 @@ fn install_with(
 ) -> Result<super::RestoreReport, super::ShipError> {
     let ownership = kronik_privacy::key_source::lock_data(data).unwrap();
     let restore = ownership.begin_keystore_restore().unwrap();
-    install_staged(data, stage, "main", branch, s, restore, fault)
+    install_staged(
+        data,
+        stage,
+        "main",
+        branch,
+        s,
+        restore,
+        &Default::default(),
+        fault,
+    )
 }
 
 fn at(syncs: &[PathBuf], path: &Path) -> usize {

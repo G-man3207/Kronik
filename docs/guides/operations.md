@@ -2570,7 +2570,12 @@ before the staged one takes its name, and is deleted with `.restore` only
 after that: a failure puts it back, and after a kill the next restore puts it
 back before it deletes `.restore`. An interrupt after the log has moved
 and before the new `state.db` is in place leaves that previous file beside the new log: do
-not start the daemon, and run the restore again with `--force`. `--dry-run`
+not start the daemon, and run the restore again with `--force`. The hint of
+a failed restore's I/O error says which case it is: before the new log has
+its name, nothing was replaced and a node that served the directory can be
+started again; after it, the previous copy of each replaced tree went with
+`.restore`, so do not start the daemon and run the restore again; only when
+a tree could not be put back does it name `.restore/previous`. `--dry-run`
 checks that the bucket can be listed and writes nothing, not even a missing
 `file://` directory. It reads no manifest, so it does not say which snapshot
 the restore would install: the newest one the bucket's log reaches. Restore writes no log record, so it takes no

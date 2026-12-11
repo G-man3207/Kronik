@@ -508,6 +508,63 @@ fn a_damaged_bucket_object_leaves_the_previous_directory_servable() {
     assert!(!f.data.join(".restore").exists());
 }
 
+/// A write under `.restore` that fails while the restore stages leaves the
+/// directory as it was: the hint does not tell the operator to keep it
+/// stopped, nor that a tree is kept in `.restore/previous` (#1532).
+#[test]
+fn an_io_error_while_staging_leaves_the_previous_directory_servable() {
+    let f = fixture();
+    let url = format!("file://{}", f.bucket.display());
+    let keys = Default::default();
+    let job = file_job(&f, &url, &keys);
+    let first = run(&job, &f.data, owner_of(&f.data), &|| Ok(()), &unique_name());
+    first.result.unwrap();
+    let state = f.data.join("branches/main/state.db");
+    let previous = std::fs::read(&state).unwrap();
+    // Nothing can be created below a dangling link.
+    std::os::unix::fs::symlink(f.data.join("gone"), f.data.join(".restore")).unwrap();
+    let forced = Job { force: true, ..job };
+    let ran = run(
+        &forced,
+        &f.data,
+        owner_of(&f.data),
+        &|| Ok(()),
+        &unique_name(),
+    );
+    let error = ran.result.unwrap_err();
+    assert!(error.message.starts_with("restore I/O"), "{error:?}");
+    let hint = error.hint.unwrap();
+    assert!(!hint.contains("Do not start"), "{hint}");
+    assert!(!hint.contains(".restore/previous"), "{hint}");
+    assert!(hint.contains("can be started again"), "{hint}");
+    assert_eq!(std::fs::read(&state).unwrap(), previous);
+}
+
+/// Each I/O failure of a restore has the hint of where it stopped (#1532).
+#[test]
+fn a_restore_io_error_says_whether_the_directory_can_be_started() {
+    let io = || std::io::Error::other("disk full");
+    let staging = ship_error(ShipError::Io(io())).hint.unwrap();
+    assert!(!staging.contains("Do not start"), "{staging}");
+    assert!(!staging.contains(".restore/previous"), "{staging}");
+    let replaced = ship_error(ShipError::Replaced(io())).hint.unwrap();
+    assert!(replaced.contains("Do not start"), "{replaced}");
+    assert!(!replaced.contains(".restore/previous"), "{replaced}");
+    assert!(replaced.contains("removed"), "{replaced}");
+    let kept = ship_error(ShipError::KeptAside(io())).hint.unwrap();
+    assert!(kept.contains("Do not start"), "{kept}");
+    assert!(
+        kept.contains("kept in <data-dir>/.restore/previous"),
+        "{kept}"
+    );
+    assert!(kept.contains("the next restore puts back first"), "{kept}");
+    for e in [ShipError::Replaced(io()), ShipError::KeptAside(io())] {
+        let error = ship_error(e);
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert_eq!(error.message, "restore I/O: disk full");
+    }
+}
+
 #[test]
 fn a_directory_whose_owner_is_not_the_one_expected_is_refused_before_root_is_given_up() {
     let f = fixture();
