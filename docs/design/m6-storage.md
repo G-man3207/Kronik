@@ -272,7 +272,13 @@ before anything moves into place.
   applied (a record's SQL is applied before `state.db` takes it), which is
   what makes the raise true; only databases idle for longer than `history`
   are written, one row each. A crash before the delete loses nothing; a crash
-  after a delete leaves a log that every database reaches. A database a turn
+  after a delete leaves a log that every database reaches. A delete is done
+  once the log directory is fsynced: when the directory does not open or
+  its fsync fails, the pass stops there and the log's first LSN does not
+  move. The index rows follow the directory listing, which may then lack a
+  name that is not durable yet: when `segments` still has a segment the
+  listing lacks, the pass fsyncs the directory before it deletes the rows
+  (#1558). A database a turn
   has open (its savepoint would roll the stamp back) is retried briefly and
   then stops the pass, as does a missing file. So does a database whose
   deferred erasure failed: `state.db` has the erasure and the file still has

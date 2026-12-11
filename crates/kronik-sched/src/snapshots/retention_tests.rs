@@ -193,6 +193,69 @@ fn a_crash_after_a_delete_leaves_a_log_every_database_reaches() {
     assert_hello_survives(dir.path());
 }
 
+/// A pass after a delete whose directory fsync failed (#1558) lists the log
+/// without that segment, and an expired ingress key still makes it compact
+/// the index. It fsyncs the log directory before the segment's index rows
+/// go: a power loss could otherwise bring the segment back without them.
+#[test]
+fn a_pass_after_an_unsynced_delete_syncs_the_log_before_the_index_follows() {
+    use crate::durable::test_ops::{Op, watch};
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        history(&node).await;
+        let storage = node.storage_config().unwrap().clone();
+        let log = dir.path().join("branches/main/log");
+        let starts = kronik_log::segment_starts(&log).unwrap();
+        // What such a delete leaves: the name gone, not durably, and the
+        // segment's index rows still there.
+        std::fs::remove_file(log.join(kronik_log::segment_name(starts[0]))).unwrap();
+        // A thousand days past the default 24h TTL: the key is expired, and
+        // no segment goes without a snapshot.
+        const HWM: i64 = 1_000 * 24 * 3600 * 1000;
+        {
+            let db = node.store().db();
+            db.conn()
+                .execute("UPDATE meta SET v = ?1 WHERE k = 'time_hwm'", [HWM])
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO ingress_keys
+                       (kind, key, idem_key, request_hash, lsn, logical_time_ms, outcome)
+                     VALUES ('counter', 'a', 'old', x'', 1, 1, x'')",
+                    [],
+                )
+                .unwrap();
+        }
+        let indexed = |node: &Node| {
+            let segments = node.store().db().segments().unwrap();
+            segments.iter().any(|&(start, _, _)| start == starts[0])
+        };
+        assert!(indexed(&node));
+
+        let failing = watch(&log, {
+            let log = log.clone();
+            move |op| *op == Op::Sync(log.clone())
+        });
+        let compactions = node.db_compactions();
+        let refused = node.compact(&storage);
+        drop(failing);
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(node.db_compactions(), compactions);
+        assert!(
+            indexed(&node),
+            "the index dropped a segment that may come back"
+        );
+
+        let watching = watch(&log, |_| false);
+        assert_eq!(node.compact(&storage).unwrap(), starts[1]);
+        assert_eq!(watching.ops(), [Op::Sync(log.clone())]);
+        drop(watching);
+        assert_eq!(node.db_compactions(), compactions + 1);
+        assert!(!indexed(&node));
+    });
+}
+
 /// The snapshot markers among the records after `after`.
 async fn markers_after(node: &Node, after: Lsn) -> usize {
     let mut markers = 0;

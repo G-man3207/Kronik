@@ -1953,6 +1953,15 @@ impl Node {
                 .map_err(store_err)?
             || deliveries_before
         {
+            // A segment the index has and the listing lacks went in an
+            // earlier pass, whose directory fsync may have failed after the
+            // unlink: its rows go only once the delete is durable (#1558).
+            if ranges
+                .first()
+                .is_some_and(|&(start, _, _)| start < was_first)
+            {
+                crate::durable::sync(&dir).map_err(|e| io_err("log", e))?;
+            }
             self.db_compactions
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.store()

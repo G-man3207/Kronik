@@ -1451,6 +1451,23 @@ async fn a_rewrite_fails_when_its_rename_is_not_made_durable() {
     );
 }
 
+/// A retention delete whose directory cannot be opened and fsynced fails
+/// (#1558): the name is gone, but a power loss could still bring it back,
+/// so retention must not move the log's first LSN past it. v0.6.5 returned
+/// `Ok` when the directory did not open.
+#[test]
+fn a_segment_delete_fails_when_its_directory_is_not_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    for start in [1, 5] {
+        std::fs::write(dir.path().join(segment_name(start)), b"").unwrap();
+    }
+    FAIL_DIR_SYNC.with(|f| f.set(true));
+    let deleted = delete_segment(dir.path(), 1);
+    FAIL_DIR_SYNC.with(|f| f.set(false));
+    assert!(deleted.is_err(), "{deleted:?}");
+    assert_eq!(segment_starts(dir.path()).unwrap(), [5]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rewrite_rebuilds_offsets_and_a_noop_leaves_a_missing_footer() {
     let h = harness();

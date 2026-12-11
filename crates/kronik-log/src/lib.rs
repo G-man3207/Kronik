@@ -261,13 +261,13 @@ pub fn segment_starts(dir: &Path) -> io::Result<Vec<Lsn>> {
 }
 
 /// Deletes a closed segment (retention). Never the active one: the caller
-/// passes only segments older than the newest.
+/// passes only segments older than the newest. `Ok` only once the
+/// directory is fsynced: after an error the name may be gone but not
+/// durably, and a power loss can bring the segment back (#1558).
 pub fn delete_segment(dir: &Path, start: Lsn) -> io::Result<()> {
-    std::fs::remove_file(dir.join(segment_name(start)))?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        d.sync_all()?;
-    }
-    Ok(())
+    let path = dir.join(segment_name(start));
+    std::fs::remove_file(&path)?;
+    sync_dir_of(&path)
 }
 
 fn parse_segment_name(name: &str) -> Option<Lsn> {

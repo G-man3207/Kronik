@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A retention delete is done only once the log directory is fsynced
+  (#1558).** Deleting a closed segment unlinked it and fsynced the log
+  directory, but when the directory did not open (the process out of file
+  descriptors, for example) it skipped the fsync and still reported
+  success. Retention then moved the log's first LSN past the segment and
+  deleted its index rows, and a power loss could bring the segment back
+  without them. The delete now fails, and the pass stops before the index
+  changes. A later pass whose index still has a segment the directory no
+  longer lists fsyncs the directory before it deletes that segment's rows.
+
 - **A `BLOB_MISSING` close keeps the effects already in the log (#1551).**
   An open turn that misses a blob is closed as failed with `BLOB_MISSING`
   instead of running again. Its re-run only holds a recorded result once its
