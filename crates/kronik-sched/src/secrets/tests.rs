@@ -1874,6 +1874,65 @@ async fn a_ref_outside_allowed_refs_is_refused_without_a_fetch() {
     assert_ref_not_fetched(&empty, &empty_bao, "pay", "secret/payments/first#token").await;
 }
 
+/// A prefix without a trailing `/` covers its fields and children, not a
+/// sibling whose name only continues the prefix's string (#1568).
+#[tokio::test]
+async fn a_ref_that_continues_a_prefix_is_refused_without_a_fetch() {
+    let (_data, node, bao) = bao_node_allowing(
+        Settings::default().fetch_timeout,
+        vec!["secret/payments".into()],
+    )
+    .await;
+    assert_ref_not_fetched(&node, &bao, "evil", "secret/payments-evil#token").await;
+    assert_ref_not_fetched(&node, &bao, "two", "secret/payments2#token").await;
+    for (name, reference) in [
+        ("field", "secret/payments#token"),
+        ("child", "secret/payments/child#token"),
+    ] {
+        let calls = bao.calls.load(Ordering::SeqCst);
+        let (linked, _) = node
+            .secret_link(name, "bao", reference, &audit(), false, revocable::lease())
+            .await
+            .unwrap();
+        assert_eq!(linked.r#ref, reference);
+        assert!(bao.calls.load(Ordering::SeqCst) > calls, "{reference}");
+    }
+}
+
+/// The cache serves a recorded link only under the same boundary, so a link
+/// recorded past it fails closed (#1568).
+#[tokio::test]
+async fn the_cache_trusts_a_link_only_under_a_prefix_boundary() {
+    let mut cache = SecretCache::new(
+        env(),
+        Settings::default(),
+        &Backends::default(),
+        Arc::new(Mutex::new(())),
+        &SecretCacheData::new(),
+    );
+    cache.authorities.insert(
+        "bao".into(),
+        Authority {
+            binding: "trusted".into(),
+            allowed_refs: vec!["secret/payments".into()],
+        },
+    );
+    let trusted = |reference: &str| {
+        cache.trusted(&Scope {
+            name: "token".into(),
+            backend: "bao".into(),
+            binding: "trusted".into(),
+            reference: reference.into(),
+            canonical: reference.into(),
+            generation: 1,
+        })
+    };
+    assert!(trusted("secret/payments#token"));
+    assert!(trusted("secret/payments/child#token"));
+    assert!(!trusted("secret/payments-evil#token"));
+    assert!(!trusted("secret/payments2#token"));
+}
+
 #[tokio::test]
 async fn metadata_list_has_no_provider_or_ledger_effect_and_preserves_unobserved_bindings() {
     let (_data, node, bao) = bao_node().await;

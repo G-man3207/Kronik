@@ -682,7 +682,14 @@ External backends are defined in `[secrets.backends.<id>]` tables; see the
 [M23 design](../design/m23-secret-backends.md). Each
 `[secrets.backends.<id>]` table needs a non-empty `allowed_refs` prefix
 list. The field defaults to an empty list, and an empty list denies every
-link (`SECRET_REF_NOT_ALLOWED`). Effects, foreign actors'
+link (`SECRET_REF_NOT_ALLOWED`). A prefix covers a ref that equals it or
+continues it with `/` or `#`, and everything after a prefix that ends in
+`/` or `#`: `secret/payments` admits `secret/payments#stripe` and
+`secret/payments/child#field`, not `secret/payments-evil#field`. GCP and
+Azure secret names and environment variable names cannot contain `/`, so
+list each name; a GCP or Azure prefix that ends in `/secrets/` admits every
+secret in that project or vault. An `env` backend never captures
+`KRONIK_MASTER_KEY` or `KRONIK_TOKEN`. Effects, foreign actors'
 starts and `foreign add --secret` all read a linked name through the same
 in-memory cache, and a fork uses only a value the cache already holds for
 the fork point's link. `kronik secret backends` shows each backend's last
