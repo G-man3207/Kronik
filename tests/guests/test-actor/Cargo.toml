@@ -57,6 +57,10 @@ wasi-http = ["dep:wasip2"]
 # Blob bodies through wasi:http (M25 §7.6): `wbig`, and `bprobe`, which
 # makes the component import kronik:actor/blobs (it reads blobs).
 wasi-http-blobs = ["wasi-http"]
+# Describe (#1578): `describe` logs, then calls context.self-ref (for the
+# manifest's kind) or context.random-bytes, which trap there.
+describe-self-ref = []
+describe-random = []
 
 [profile.release]
 opt-level = "s"

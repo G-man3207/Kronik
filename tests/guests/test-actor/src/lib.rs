@@ -99,6 +99,10 @@
 //! read returns nothing. It replies the status, the byte counts and FNV-1a
 //! digests of the bytes sent, the bytes read and the transcript of every
 //! write permit, read length and ready list.
+//!
+//! Describe (#1578): feature `describe-self-ref` logs in `describe`, then
+//! takes the manifest's kind from `context.self-ref`; `describe-random`
+//! logs, then calls `context.random-bytes`. Both trap there.
 
 // The notes build does not use the counter helpers.
 #![cfg_attr(feature = "notes", allow(unused_imports, dead_code))]
@@ -666,11 +670,18 @@ fn migrate(from: u32) -> Result<(), HandlerError> {
 
 impl Guest for TestActor {
     fn describe() -> Manifest {
+        #[cfg(any(feature = "describe-self-ref", feature = "describe-random"))]
+        log::emit(log::Level::Info, "describing", &[]);
+        #[cfg(feature = "describe-random")]
+        let _ = context::random_bytes(8);
         // route-tally (M9): either kind also claims GET /tally/{key}, for the
         // route checks of a set.
         let tally = cfg!(feature = "route-tally").then(|| route("GET", "/tally/{key}"));
         #[cfg(not(feature = "notes"))]
         return Manifest {
+            #[cfg(feature = "describe-self-ref")]
+            kind: context::self_ref().kind,
+            #[cfg(not(feature = "describe-self-ref"))]
             kind: "counter".to_string(),
             schema_version: if cfg!(feature = "schema1") { 1 } else { 0 },
             routes: [
