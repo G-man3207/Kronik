@@ -453,15 +453,16 @@ pub(crate) async fn delete_gone(
     Ok(deleted)
 }
 
-/// The blob references of a segment's records.
+/// The blob references of a segment's records. A closed segment must decode
+/// to its end; only the active one may end in a record being written.
 pub(crate) fn segment_refs(
     bytes: &[u8],
     branch: &str,
     start: Lsn,
+    closed: bool,
     out: &mut BTreeMap<String, pb::BlobRef>,
 ) -> Result<(), ShipError> {
-    // The active segment may end in a record being written.
-    kronik_log::scan_segment_image(bytes, branch, start, 0, Lsn::MAX, true, |c| {
+    kronik_log::scan_segment_image(bytes, branch, start, 0, Lsn::MAX, !closed, |c| {
         for r in kronik_proto::blobs::refs(&c.record) {
             out.entry(r.hash.clone()).or_insert_with(|| r.clone());
         }

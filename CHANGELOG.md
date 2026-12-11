@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A restore no longer installs a closed segment with a torn tail (#1531).**
+  `kronik restore` accepted bytes after the last record of every segment in
+  the bucket, so a closed segment with such a tail was installed, and
+  `kronik serve` then refused to open the log; with `--force`, the previous
+  log had already been replaced. Only the highest segment, the active one,
+  may now end in a torn tail, which startup truncates. Any earlier one
+  fails the restore with `STORAGE_CORRUPT` before anything in the data
+  directory is replaced. A shipping round likewise no longer uploads a
+  closed segment that does not decode to its end.
+
 - **An erasure is no longer marked done when the collector cannot read a
   blob file's header (#1530).** The pass after an erasure deletes every
   loose file whose header names the erased subject, in main's store and in
