@@ -285,6 +285,28 @@ pub fn config_epoch(record: &Record) -> Option<u64> {
     }
 }
 
+/// Refuses a membership record's audit that `kronik cluster join` or `leave`
+/// would not have sent: a blank reason, a token id other than
+/// `unix:uid=<n>`, or either longer than an `AuditEvent`'s (4096 and 1024
+/// bytes). A durable record is not checked again, so this runs before one is
+/// proposed (#1559).
+pub fn check_audit(audit: &pb::Audit) -> Result<(), String> {
+    if audit.reason.trim().is_empty() {
+        return Err("the command's audit needs a reason".into());
+    }
+    if audit.reason.len() > 4096 {
+        return Err(format!(
+            "the reason is {} bytes; at most 4096 are allowed",
+            audit.reason.len()
+        ));
+    }
+    let uid = audit.token_id.strip_prefix("unix:uid=").unwrap_or_default();
+    if audit.token_id.len() > 1024 || uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("the command's audit needs the token id unix:uid=<n>".into());
+    }
+    Ok(())
+}
+
 /// Routes of the latest deployment of each kind, in kind order.
 fn routes_of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<(String, String)> {
     let mut kinds: BTreeMap<&str, &[pb::Route]> = BTreeMap::new();
@@ -626,6 +648,7 @@ impl Member {
         gateway: String,
         audit: Option<pb::Audit>,
     ) -> Result<NodeId, String> {
+        audit.as_ref().map_or(Ok(()), check_audit)?;
         // One at a time, from the choice of the id to its record and the
         // learner: joins that overlap do not choose the same id (#1172).
         let _one = self.changes.lock().await;
@@ -704,6 +727,7 @@ impl Member {
     /// `kronik cluster leave` asks until its own book has read the removal,
     /// and each record would be a `cluster.leave` line of the audit (#1196).
     pub async fn remove(&self, node: NodeId, audit: Option<pb::Audit>) -> Result<(), String> {
+        audit.as_ref().map_or(Ok(()), check_audit)?;
         let _one = self.changes.lock().await;
         // The book has read every member recorded so far, as for `add`.
         self.read_through(self.meta().commit()).await;
@@ -1712,6 +1736,7 @@ mod tests {
         let (leader, behind) = with_its_book_behind(dir.path()).await;
         let audit = |reason: &str| {
             Some(pb::Audit {
+                token_id: "unix:uid=1000".into(),
                 reason: reason.into(),
                 ..Default::default()
             })
@@ -1740,6 +1765,81 @@ mod tests {
             records,
             [(false, audit("join")), (true, audit("leave"))],
             "one record adds the member and one removes it"
+        );
+    }
+
+    /// #1559: a join or leave whose audit `kronik cluster` would not have
+    /// sent is refused before shard 0 records anything. One with no audit,
+    /// from a member of an earlier version, is still recorded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_membership_audit_the_cli_would_not_send_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader = alone(dir.path(), &[1]).await;
+        leader.meta().wait_for(|s| s.ready).await;
+        let audit = |token_id: &str, reason: &str| {
+            Some(pb::Audit {
+                token_id: token_id.into(),
+                reason: reason.into(),
+                wall_time_ms: 1,
+            })
+        };
+        let uid = "unix:uid=1000";
+        let bad = [
+            audit(uid, ""),
+            audit(uid, " \n"),
+            audit(uid, &"r".repeat(4097)),
+            audit("system", "join"),
+            audit("unix:uid=", "join"),
+            audit("unix:uid=+1", "join"),
+            audit("unix:uid=10 ", "join"),
+            audit(&format!("unix:uid={}", "1".repeat(1016)), "join"),
+        ];
+        let before = leader.status().last;
+        for a in &bad {
+            let join = leader.add("two:7480".to_owned(), String::new(), a.clone());
+            assert!(join.await.is_err(), "a join with {a:?}");
+        }
+        assert_eq!(leader.status().last, before, "no refused join is recorded");
+        assert!(leader.members().is_empty());
+
+        assert_eq!(
+            leader.add("two:7480".into(), String::new(), None).await,
+            Ok(2)
+        );
+        let longest = audit(uid, &"r".repeat(4096));
+        let joined = leader.add("three:7480".into(), String::new(), longest.clone());
+        assert_eq!(joined.await, Ok(3));
+        let before = leader.status().last;
+        for a in &bad {
+            assert!(
+                leader.remove(2, a.clone()).await.is_err(),
+                "a leave with {a:?}"
+            );
+        }
+        assert_eq!(leader.status().last, before, "no refused leave is recorded");
+        leader.remove(2, audit(uid, "leave")).await.unwrap();
+        settled(&leader, dir.path()).await;
+        let env = Env::real(tokio::runtime::Handle::current());
+        let mut records = Vec::new();
+        kronik_log::LogReader::new(env, dir.path().join("log"), "main")
+            .read(1, u64::MAX, |c| {
+                if let Record::ClusterMeta(pb::ClusterMeta {
+                    change: Some(pb::cluster_meta::Change::Member(m)),
+                }) = &c.record
+                {
+                    records.push((m.node, m.removed, m.audit.clone()));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            records,
+            [
+                (2, false, None),
+                (3, false, longest),
+                (2, true, audit(uid, "leave"))
+            ]
         );
     }
 

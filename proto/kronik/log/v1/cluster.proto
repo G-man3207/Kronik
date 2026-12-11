@@ -42,7 +42,10 @@ message ClusterMember {
   // The audit of the command this record is for: `kronik cluster init` or
   // `join` when it adds the member, `leave` when it marks it removed. The
   // token id is `unix:uid=<n>` of the user who ran the command (ADR 0171,
-  // amendment of 2026-12-08). A record written before has none.
+  // amendment of 2026-12-08). A record written before has none. The leader
+  // of shard 0 appends no record whose audit has a blank reason or one over
+  // 4096 bytes, or a token id other than `unix:uid=<n>` or over 1024 bytes
+  // (#1559).
   Audit audit = 6;
 }
 
