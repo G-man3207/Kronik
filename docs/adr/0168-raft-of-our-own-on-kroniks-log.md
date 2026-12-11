@@ -213,8 +213,13 @@ processes: `scripts/ci.sh dst` runs seeds 0..200 of each, and the
 `nightly` workflow's `cluster-sim` job 0..1000. `cargo test` still runs the
 16, 8 and 8. The first run of 1,000 seeds each found one failure, which
 fails without this change too: in seed 715 of `tests/shard_connections.rs`
-a connection's client sent 13 frames and 10 ran (#1408). The job fails on it
-until that is fixed.
+a connection's client sent 13 frames and 10 ran (#1408). The eleventh
+frame's turn failed on its shard without a record, and the client's close,
+already queued behind it, reached the actor as a `client` close, which says
+that every frame ran. Since #1408 that close is `unavailable` (ADR 0180,
+amendment of 2026-12-09), the simulation allows an `unavailable` close
+after fewer frames than the client sent, and the job no longer fails on
+seed 715.
 
 The group simulation has a planted bug as the core's has: with
 `kronik_log::Mutation::AckBeforeFsync`, a replica's append returns before
