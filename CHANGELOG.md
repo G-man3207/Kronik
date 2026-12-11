@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `BLOB_MISSING` close keeps the effects already in the log (#1551).**
+  An open turn that misses a blob is closed as failed with `BLOB_MISSING`
+  instead of running again. Its re-run only holds a recorded result once its
+  guest asks for it again, and the close took only those: a guest that read
+  the blob before it repeated a call closed without that call, so the
+  callee's committed change was neither an orphan nor compensated. The close
+  now reads the turn's effects from the log, as the secret-loss close does:
+  a call among them is an orphan, and its compensation is delivered. A turn
+  that had not begun still fails without a record.
+
 - **A close that fails before a record still closes its connection
   (#1550).** The hub drops a connection when it admits the close input. If
   that close's turn returned an error without writing a record (a blob it

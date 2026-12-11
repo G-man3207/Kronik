@@ -3147,14 +3147,16 @@ impl Node {
                 return Err(ApiError::new(ErrorCode::Unavailable, message));
             }
             // A blob the turn needs is gone (never expected): running the
-            // turn again cannot help, so a turn that recorded effects is
-            // closed as failed under its execution id, and one that did not
-            // fails without a record.
+            // turn again cannot help, so a turn that wrote its TurnBegin is
+            // closed as failed under its execution id with the effects in
+            // its log, and one that did not fails without a record. A re-run
+            // that missed the blob before its guest asked for a recorded
+            // call again still closes with that call (#1551).
             Err(kronik_runtime::RunError::BlobMissing(message)) => {
                 let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
                 let begun = lock(&fx.state).begun;
                 if begun {
-                    let effects = std::mem::take(&mut lock(&fx.state).records);
+                    let effects = self.logged_effects(&fx, &execution_id).await?;
                     return Box::pin(self.close_open_turn(
                         fx.admitted_begin().clone(),
                         effects,
@@ -3612,12 +3614,29 @@ impl Node {
                 "An immutable recorded effect prerequisite is temporarily unavailable",
             ));
         }
+        let canonical = self.logged_effects(fx, execution_id).await?;
+        Box::pin(self.fail_recorded_secret(
+            fx.admitted_begin().clone(),
+            canonical,
+            ErrorCode::SecretVersionGone,
+            born,
+        ))
+        .await
+    }
+
+    /// The effects to close the open turn of `fx` with: those in the log
+    /// (`open_effects`), read once the last result this attempt appended is
+    /// applied, and any result the attempt holds that is not there yet. A
+    /// re-run holds a recorded result only once its guest asked for it again,
+    /// so the log is the whole list (#1551). A fatal node does not wait: the
+    /// turn stays open.
+    async fn logged_effects(
+        &self,
+        fx: &TurnFx,
+        execution_id: &str,
+    ) -> Result<Vec<pb::EffectRecord>, ApiError> {
         let last = lock(&fx.state).last_result_lsn;
-        tokio::select! {
-            biased;
-            () = self.store.applied.wait(last) => {},
-            message = self.fatal.wait() => return Err(ApiError::new(ErrorCode::Unavailable, message)),
-        }
+        self.wait_applied_or_fatal(last).await?;
         let mut canonical = self
             .store
             .db()
@@ -3633,13 +3652,7 @@ impl Node {
             }
         }
         canonical.sort_by_key(|effect| effect.ordinal);
-        Box::pin(self.fail_recorded_secret(
-            fx.admitted_begin().clone(),
-            canonical,
-            ErrorCode::SecretVersionGone,
-            born,
-        ))
-        .await
+        Ok(canonical)
     }
 
     /// Ends the turn's SQL: its schema changes and changesets when it
