@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`audit verify` no longer follows a link, waits on a FIFO or copies a
+  sparse file in the service user's `keys` or `file://` sink (#1536).** Run
+  as root over the nonroot service's data directory, the command gives up
+  root for the directory's owner and then copied the stores for the check
+  against the key by path, because the directory was now its own: a link was
+  followed, a FIFO hung the command with no output, and a sparse store was
+  copied to its full size into the temporary directory. The files of a
+  `file://` sink were read whole with no size cap. The stores are now copied
+  only if each is a regular file with one link and at most 64 GiB, in every
+  tree, which `upgrade check` and `restore` use too, and a sink file only if
+  it is a regular file with one link and at most 4 GiB, without following a
+  link or waiting on a FIFO.
+
 - **A webhook stream of another shard no longer opens every segment of
   shard 0 (#1535).** Each record that a webhook delivered from a shard
   above 0, and each empty page while that shard's group had committed more
