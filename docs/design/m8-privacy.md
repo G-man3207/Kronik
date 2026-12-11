@@ -242,7 +242,9 @@ without it.
      snapshot is not published in that window, and a state hash is not
      returned from it: the actor file still holds the rows (#1277). The
      subject index keeps the actor until the delete commits, so a stop in
-     between finds it again, also after a failed `Erasure` commit (#1425).
+     between finds it again, also after a failed `Erasure` commit (#1425),
+     and drops that actor once it commits, as a rebuild from the log does
+     (#1562).
      A delete that fails when the turn ends stays queued and runs again
      before the actor's next turn and in retention's idle raise, which does
      not stamp the file past it meanwhile (#1452).

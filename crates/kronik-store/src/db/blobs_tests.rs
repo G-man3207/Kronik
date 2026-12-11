@@ -1208,7 +1208,7 @@ fn a_fork_erasure_keeps_a_dead_letter_charge_until_the_senders_next_turn() {
     let blob = subject_blob(0x51, 40);
 
     let mut fork = dead_letter_only_charge(&blob);
-    fork.erase_subject_rows(SUBJECT, 1, 4, true).unwrap();
+    fork.erase_subject_rows(SUBJECT, 1, 4, &[]).unwrap();
     assert_held(&fork, &blob, 4);
     fork.apply(&[at(4, turn("e4", operator(), true, vec![], vec![], vec![]))])
         .unwrap();
@@ -1254,7 +1254,7 @@ fn erase_again_after_a_staged_dead_letter_keeps_the_charge() {
     assert_eq!(release_count(&db), 0, "the pin is the only charge");
 
     let place = db.applied_lsn().unwrap() + 1;
-    db.erase_subject_rows(SUBJECT, 1, place, true).unwrap();
+    db.erase_subject_rows(SUBJECT, 1, place, &[]).unwrap();
     assert_held(&db, &blob, place as i64);
 
     db.apply(&[at(

@@ -110,7 +110,10 @@ running turns: it must not depend on how long other work takes.
    The subject index keeps the actor until that delete commits, also when a
    failed commit hides the rows (point 6): a stop before the turn ends
    then still finds the actor, and the next start's record deletes the rows
-   (amended 2026-12-09, #1425).
+   (amended 2026-12-09, #1425). When that delete commits, the actor, and
+   only that actor, leaves the index for the subject, as a rebuild from the
+   log with no turn open leaves it; an actor whose delete ran at once
+   leaves with the erasure (amended 2026-12-11, #1562).
 
 A value that arrives after the erasure began (a new request of the subject)
 is new data: it is sealed under a new key version, as before.

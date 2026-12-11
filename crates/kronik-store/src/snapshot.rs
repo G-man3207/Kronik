@@ -2366,7 +2366,16 @@ mod tests {
 
     /// `end_turn` rolls the insert back; applying its changeset is what commits it.
     fn commit_row(store: &Store, lsn: u64, body: &str) {
-        let db = store.sql.get("notes/n").unwrap();
+        commit_row_of(store, "n", lsn, body);
+    }
+
+    fn commit_row_of(store: &Store, key: &str, lsn: u64, body: &str) {
+        store.apply(&[row_turn(store, key, lsn, body)]).unwrap();
+    }
+
+    /// The record of a turn of `notes/{key}` that inserts a row of `user:1`.
+    fn row_turn(store: &Store, key: &str, lsn: u64, body: &str) -> kronik_log::Committed {
+        let db = store.sql.get(&format!("notes/{key}")).unwrap();
         let bytes = {
             let mut actor = db.lock().unwrap();
             actor.begin_turn(&erasure_opts(lsn as u8)).unwrap();
@@ -2385,29 +2394,27 @@ mod tests {
                 .unwrap()
                 .1
         };
-        store
-            .apply(&[crate::committed(
-                lsn,
-                kronik_proto::Record::TurnRecord(pb::TurnRecord {
-                    actor: Some(pb::ActorRef {
-                        kind: "notes".into(),
-                        key: "n".into(),
-                    }),
-                    causal_key: Some(kronik_core::causal::root(format!("r{lsn}"))),
-                    input: Some(pb::Input {
-                        kind: Some(pb::input::Kind::Http(pb::HttpInput::default())),
-                    }),
-                    outcome: Some(pb::Outcome {
-                        kind: pb::OutcomeKind::Committed as i32,
-                        ..Default::default()
-                    }),
-                    sql_changes: vec![pb::SqlChangeset {
-                        changeset: Some(pb::Sealable::new_plain(Some("user:1".into()), bytes)),
-                    }],
+        crate::committed(
+            lsn,
+            kronik_proto::Record::TurnRecord(pb::TurnRecord {
+                actor: Some(pb::ActorRef {
+                    kind: "notes".into(),
+                    key: key.into(),
+                }),
+                causal_key: Some(kronik_core::causal::root(format!("r{lsn}"))),
+                input: Some(pb::Input {
+                    kind: Some(pb::input::Kind::Http(pb::HttpInput::default())),
+                }),
+                outcome: Some(pb::Outcome {
+                    kind: pb::OutcomeKind::Committed as i32,
                     ..Default::default()
                 }),
-            )])
-            .unwrap();
+                sql_changes: vec![pb::SqlChangeset {
+                    changeset: Some(pb::Sealable::new_plain(Some("user:1".into()), bytes)),
+                }],
+                ..Default::default()
+            }),
+        )
     }
 
     fn note_rows(file: &Path) -> i64 {
@@ -2508,6 +2515,103 @@ mod tests {
             note_rows(&actor_file(&crash.path().join("sql"), "notes/n")),
             0
         );
+    }
+
+    /// The actors `sql_subjects` names for `user:1`, sorted.
+    fn indexed(state: &Connection) -> Vec<String> {
+        let mut st = state
+            .prepare(
+                "SELECT kind || '/' || key FROM sql_subjects WHERE subject = 'user:1' ORDER BY 1",
+            )
+            .unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn begin_on(store: &Store, actor: &str, n: u8) {
+        let db = store.sql.get(actor).unwrap();
+        db.lock().unwrap().begin_turn(&erasure_opts(n)).unwrap();
+    }
+
+    fn end_on(store: &Store, actor: &str) {
+        let db = store.sql.get(actor).unwrap();
+        db.lock().unwrap().end_turn(false).unwrap();
+    }
+
+    /// Issue #1562: the index keeps the actor while its delete waits for the
+    /// turn, and loses it when the delete commits, as a replay of the same
+    /// log with no turn open does. The next snapshot does not name it.
+    #[test]
+    fn a_deferred_erasure_leaves_the_index_when_its_delete_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        begin_on(&store, "notes/n", 3);
+        store.apply(&[erasure_of(3)]).unwrap();
+        assert_eq!(indexed(store.db().conn()), ["notes/n"]);
+        end_on(&store, "notes/n");
+        assert!(indexed(store.db().conn()).is_empty());
+        let snap = dir.path().join("snap");
+        store.snapshot_to(&snap).unwrap();
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 0);
+        assert!(indexed(&Connection::open(snap.join("state.db")).unwrap()).is_empty());
+
+        let replay = tempfile::tempdir().unwrap();
+        let rebuilt = crate::file_store(replay.path(), 4);
+        notes(&rebuilt);
+        commit_row(&rebuilt, 2, "secret");
+        rebuilt.apply(&[erasure_of(3)]).unwrap();
+        assert_eq!(indexed(rebuilt.db().conn()), indexed(store.db().conn()));
+    }
+
+    /// Issue #1562: with two actors and a turn open on one, the actor whose
+    /// delete ran at once leaves the index with the erasure, and the other
+    /// when its turn ends.
+    #[test]
+    fn each_actor_leaves_the_index_when_its_own_delete_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        store
+            .apply(&[crate::sql_turn(
+                2,
+                "m",
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, _subject TEXT)",
+            )])
+            .unwrap();
+        commit_row_of(&store, "n", 3, "secret");
+        commit_row_of(&store, "m", 4, "secret");
+        assert_eq!(indexed(store.db().conn()), ["notes/m", "notes/n"]);
+        begin_on(&store, "notes/n", 5);
+        store.apply(&[erasure_of(5)]).unwrap();
+        assert_eq!(indexed(store.db().conn()), ["notes/n"]);
+        end_on(&store, "notes/n");
+        assert!(indexed(store.db().conn()).is_empty());
+    }
+
+    /// Issue #1562: the delete can commit before `state.db` applies the
+    /// erasure, and a turn in that batch can index the actor again. The
+    /// erasure drops it anyway: the actor's delete has already run.
+    #[test]
+    fn a_delete_that_commits_before_state_db_applies_the_erasure_leaves_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        let turn = row_turn(&store, "n", 3, "again");
+        let mut db = store.db();
+        db.forget_sql_subject("user:1", "notes/n", 4).unwrap();
+        let keep = [("user:1".to_string(), "notes/n".to_string())];
+        db.apply_keeping(&[turn, erasure_of(4)], &keep).unwrap();
+        assert!(indexed(db.conn()).is_empty());
+        // A delete that has not committed keeps its actor.
+        drop(db);
+        commit_row(&store, 5, "later");
+        store.db().apply_keeping(&[erasure_of(6)], &keep).unwrap();
+        assert_eq!(indexed(store.db().conn()), ["notes/n"]);
     }
 
     /// Issue #1459: retry once the turn has ended. Not a corrupt store.

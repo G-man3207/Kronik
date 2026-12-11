@@ -540,6 +540,8 @@ pub struct SqlActor {
     session: Option<ffi::Session>,
     pub conn: Connection,
     vfs: ffi::TimeVfs,
+    /// "kind/key", as the store's subject index names this actor.
+    name: String,
     shared: Arc<Mutex<Shared>>,
     ddl: Vec<String>,
     steps: u64,
@@ -752,6 +754,7 @@ impl SqlActor {
             session: None,
             conn,
             vfs,
+            name: actor.to_owned(),
             shared,
             ddl: Vec::new(),
             steps: 0,
@@ -1067,7 +1070,9 @@ impl SqlActor {
     /// mutex.
     ///
     /// A delete that fails stays queued, with the ones after it: `state.db`
-    /// already has the erasure, so the rows still have to go (#1452).
+    /// already has the erasure, so the rows still have to go (#1452). Once
+    /// the last queued delete of a subject commits, `state.db`'s subject
+    /// index drops this actor for it (#1562).
     fn run_deferred_erasures(&mut self) -> Result<(), String> {
         if self.deferred_erasures.is_empty() || self.session.is_some() {
             return Ok(());
@@ -1075,6 +1080,15 @@ impl SqlActor {
         let _cut = self.sql_cut.as_ref().map(crate::SqlCut::begin);
         while let Some((subject, lsn)) = self.deferred_erasures.first().cloned() {
             self.erase_subject(&subject, lsn)?;
+            // A later delete of the subject still queued keeps the actor
+            // indexed until it commits too.
+            if let Some(cut) = &self.sql_cut
+                && !self.deferred_erasures[1..]
+                    .iter()
+                    .any(|(s, _)| *s == subject)
+            {
+                cut.erasure_committed(&self.name, &subject, lsn);
+            }
             self.deferred_erasures.remove(0);
         }
         Ok(())
@@ -2213,6 +2227,11 @@ impl SqlActor {
     /// An erasure is queued for the open turn and has not been applied.
     pub(crate) fn erasure_deferred(&self) -> bool {
         !self.deferred_erasures.is_empty()
+    }
+
+    /// A delete of `subject` is queued and has not committed.
+    pub(crate) fn erasure_queued(&self, subject: &str) -> bool {
+        self.deferred_erasures.iter().any(|(s, _)| s == subject)
     }
 
     /// Distinct non-empty `_subject` values. One scan on open, for databases
