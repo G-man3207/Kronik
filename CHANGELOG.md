@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A restore's I/O error says whether the directory can be started
+  (#1532).** Every I/O error of `kronik restore` told the operator not to
+  start the daemon and that the previous tree was kept in
+  `<data-dir>/.restore/previous`. A failure while staging, before anything
+  in the data directory is replaced, now says that a node that served the
+  directory can be started again. A failure after the new log has taken its
+  name says not to start it and that the previous copy of each replaced
+  tree was removed with `.restore`. Only a tree that could not be put back
+  is still named in `.restore/previous`.
+
 - **A restore no longer installs a closed segment with a torn tail (#1531).**
   `kronik restore` accepted bytes after the last record of every segment in
   the bucket, so a closed segment with such a tail was installed, and

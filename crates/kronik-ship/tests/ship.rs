@@ -348,6 +348,13 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
         let trees = live_trees(dst.path());
         let err = run(true, Some(step)).unwrap_err();
         assert!(err.to_string().contains("injected"), "{step}: {err}");
+        // Until the staged log has taken its name, the directory is the one
+        // that served; after it, it is not (#1532).
+        if matches!(step, "sync" | "state" | "log" | "log-aside") {
+            assert!(matches!(err, ShipError::Io(_)), "{step}: {err:?}");
+        } else {
+            assert!(matches!(err, ShipError::Replaced(_)), "{step}: {err:?}");
+        }
         // A tree moved aside and not replaced is put back (#1372), and a
         // retry that cannot reach the bucket does not lose it.
         if step.ends_with("-aside") {
@@ -371,6 +378,38 @@ fn an_interrupted_restore_leaves_a_consistent_directory() {
         assert!(state.exists(), "{step}");
         through(step);
     }
+    // A tree that cannot be put back stays in the stage, the only copy, and
+    // the error says so; so does the next restore while it still cannot
+    // (#1532). Once it can, that restore puts the tree back first.
+    let trees = live_trees(dst.path());
+    let blocked = dst.path().join(".restore/previous/..%2Fblocked");
+    let block = |step: &str| -> std::io::Result<()> {
+        if step == "sql-aside" {
+            std::fs::create_dir_all(&blocked)?;
+            return Err(std::io::Error::other("injected at sql-aside"));
+        }
+        Ok(())
+    };
+    let err = rt
+        .block_on(kronik_ship::restore(
+            &remote,
+            dst.path(),
+            "main",
+            true,
+            &Env::real(rt.handle().clone()),
+            &Default::default(),
+            KeystoreMode::Require,
+            false,
+            &block,
+        ))
+        .unwrap_err();
+    assert!(matches!(err, ShipError::KeptAside(_)), "{err:?}");
+    assert!(err.to_string().contains(".restore/previous"), "{err}");
+    let err = run(true, None).unwrap_err();
+    assert!(matches!(err, ShipError::KeptAside(_)), "{err:?}");
+    std::fs::remove_dir(&blocked).unwrap();
+    run(true, None).unwrap();
+    assert_eq!(live_trees(dst.path()), trees);
     // A kill between moving the log aside and replacing it leaves the only
     // copy in the stage: the next restore puts it back before it deletes the
     // stage.

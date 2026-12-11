@@ -48,6 +48,16 @@ pub enum ShipError {
     Store(#[from] object_store::Error),
     #[error("ship I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// A restore's I/O error after a staged tree took a live name: what it
+    /// moved aside and had not replaced is back, and the previous copy of a
+    /// tree it replaced went with `.restore` (#1532).
+    #[error("restore I/O: {0}")]
+    Replaced(std::io::Error),
+    /// A restore's I/O error that left a live tree it moved aside in
+    /// `.restore/previous`, the only copy, which the next restore puts back
+    /// first (#1532).
+    #[error("restore I/O: {0}")]
+    KeptAside(std::io::Error),
     #[error("restore: {0}")]
     Restore(String),
     /// The destination already holds state and the restore was not forced.
@@ -109,7 +119,7 @@ impl ShipError {
         use object_store::Error as E;
         match self {
             ShipError::Config(_) => "s3_config",
-            ShipError::Io(_) => "io",
+            ShipError::Io(_) | ShipError::Replaced(_) | ShipError::KeptAside(_) => "io",
             ShipError::Restore(_)
             | ShipError::NotEmpty(_)
             | ShipError::Damaged(_)
@@ -1816,14 +1826,28 @@ async fn restore_staged(
     // One DATA phase retains the real root owner and stage readset until install.
     let keystore_restore = ownership.begin_keystore_restore().map_err(ShipError::Key)?;
     let stage = data.join(".restore");
+    // The stage holds the only copy of a live tree: it stays, and the next
+    // restore puts that tree back before it deletes anything.
+    let kept_aside = |what: String, kind| {
+        ShipError::KeptAside(std::io::Error::new(
+            kind,
+            format!(
+                "{what}: the previous tree is kept in {}",
+                stage.join(PREVIOUS).display()
+            ),
+        ))
+    };
     if stage.exists() {
         // An earlier restore killed between moving a live tree aside and
         // replacing it left the only copy of that tree here.
-        put_back(data, &stage)?;
+        put_back(data, &stage).map_err(|back| kept_aside(back.to_string(), back.kind()))?;
         std::fs::remove_dir_all(&stage)?;
     }
     let staged =
         stage_after_keys(remote, data, &stage, branch, env, phase, &keystore_restore).await;
+    // Whether a staged tree has taken a live name: a failure after that
+    // leaves a directory that is no longer the one that served (#1532).
+    let replaced = std::cell::Cell::new(false);
     let result = match staged {
         Ok(s) => install_staged(
             data,
@@ -1832,6 +1856,7 @@ async fn restore_staged(
             &branch_dir,
             s,
             keystore_restore,
+            &replaced,
             fault,
         ),
         Err(e) => {
@@ -1846,18 +1871,13 @@ async fn restore_staged(
     if let Err(e) = &result
         && let Err(back) = put_back(data, &stage)
     {
-        // The stage holds the only copy of a live tree: it stays, and the
-        // next restore puts that tree back before it deletes anything.
-        return Err(ShipError::Io(std::io::Error::new(
-            back.kind(),
-            format!(
-                "{e}; {back}: the previous tree is kept in {}",
-                stage.join(PREVIOUS).display()
-            ),
-        )));
+        return Err(kept_aside(format!("{e}; {back}"), back.kind()));
     }
     let _ = std::fs::remove_dir_all(&stage);
-    result
+    match result {
+        Err(ShipError::Io(e)) if replaced.get() => Err(ShipError::Replaced(e)),
+        result => result,
+    }
 }
 
 /// Where in the stage an install moves a live directory before the staged
@@ -2540,7 +2560,10 @@ impl Drop for FailInstallSync {
 /// directory is fsynced after, so a power loss after this returns keeps
 /// the bytes. The previous `state.db` stays until the new file's bytes and
 /// name are durable (m6-storage §6). The restore marker is durable before
-/// that name is what a reader opens.
+/// that name is what a reader opens. `replaced` is set once the first staged
+/// tree, the log, has taken its live name.
+// The install's inputs plus the replaced witness and the fault seam.
+#[allow(clippy::too_many_arguments)]
 fn install_staged(
     data: &Path,
     stage: &Path,
@@ -2548,6 +2571,7 @@ fn install_staged(
     branch_dir: &Path,
     s: Staged,
     keystore_restore: kronik_privacy::keystore::KeystoreRestore,
+    replaced: &std::cell::Cell<bool>,
     fault: &dyn Fn(&str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, ShipError> {
     #[cfg(test)]
@@ -2589,6 +2613,7 @@ fn install_staged(
     fault("log")?;
     let log_dir = branch_dir.join("log");
     replace_dir("log", &stage.join("log"), &log_dir)?;
+    replaced.set(true);
     sync_path(&log_dir)?;
     fault("sql")?;
     let sql_dir = branch_dir.join("sql");

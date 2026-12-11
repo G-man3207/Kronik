@@ -835,8 +835,26 @@ fn ship_error(e: ShipError) -> ApiError {
              --allow-missing-keys installs the backup anyway: only the listed subjects' sealed \
              values stay unreadable. (--without-keystore drops every key.) Nothing was written.",
         ),
+        // Where the restore stopped chooses the hint (#1532): before a staged
+        // tree took a live name, after it, or with a tree left aside.
         ShipError::Io(e) => ApiError::new(ErrorCode::BadRequest, format!("restore I/O: {e}"))
             .with_hint(
+                "Check that the data directory is writable and has room, and that the bucket is \
+                 readable. Nothing in the data directory was replaced, so a node that served it \
+                 before can be started again. To retry, run the restore again (with --force when \
+                 the directory holds a state.db).",
+            ),
+        ShipError::Replaced(e) => {
+            ApiError::new(ErrorCode::BadRequest, format!("restore I/O: {e}")).with_hint(
+                "Check that the data directory is writable and has room. The restore had begun \
+                 to replace the data directory's trees: it put back each one it had moved aside \
+                 and not replaced, and the previous copy of each one it had replaced was removed \
+                 with <data-dir>/.restore. Do not start the daemon: run the restore again (with \
+                 --force when the directory holds a state.db), which needs the bucket to finish.",
+            )
+        }
+        ShipError::KeptAside(e) => {
+            ApiError::new(ErrorCode::BadRequest, format!("restore I/O: {e}")).with_hint(
                 "Check that the data directory is writable and the bucket is readable. A restore \
                  that fails while it moves trees into place puts back each live tree it moved \
                  aside; one it could not put back (the log, the actor databases, a snapshot or \
@@ -844,7 +862,8 @@ fn ship_error(e: ShipError) -> ApiError {
                  <data-dir>/.restore/previous, which the next restore puts back first. Do not \
                  start the daemon: run the restore again with --force, which needs the bucket \
                  to finish.",
-            ),
+            )
+        }
     }
 }
 

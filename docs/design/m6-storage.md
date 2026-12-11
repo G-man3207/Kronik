@@ -348,7 +348,10 @@ durable before the new `state.db` is the name a reader opens. A live
 directory (`log/`, `sql/`, a snapshot, `blobs/`) is renamed aside into
 `.restore/previous` before the staged one takes its name, never deleted
 first: a failure renames it back, and so does the next restore after a kill,
-before it deletes `.restore` (#1372).
+before it deletes `.restore` (#1372). An I/O error is `ShipError::Io` before
+the staged log takes its name (nothing was replaced), `Replaced` after it,
+and `KeptAside` when a tree could not be renamed back, and the CLI's hint
+follows the variant (#1532).
 
 `kronik restore` needs the master key file in place (or `--master-key-file`)
 only for the secrets to be usable; restore itself does not decrypt.
