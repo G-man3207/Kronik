@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An erasure is no longer marked done when the collector cannot read a
+  blob file's header (#1530).** The pass after an erasure deletes every
+  loose file whose header names the erased subject, in main's store and in
+  every fork space. A failed read of that header was taken for a file
+  without a subject: the pass skipped the file, returned success and moved
+  `<data>/blobs/erasures-swept` past the erasure, so `privacy status`
+  counted it done and no later pass looked at the file again. With privacy
+  mode off, its bytes stayed in plain text. The read error now fails the
+  pass, the watermark stays, and the next pass deletes the file. A header
+  that does not decode still names no subject.
+
 - **A restore stopped while it installs the key stores no longer serves
   the previous secrets (#1529).** `kronik restore` renamed the staged
   `keys/secrets.db`, and `keys/keystore.db` when it installed a backup or
