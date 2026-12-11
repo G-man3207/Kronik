@@ -6,6 +6,27 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An `allowed_refs` prefix no longer allows a longer name that only
+  shares its string (#1568).** `secret link`, the fetches after it and the
+  cache matched a ref against `[secrets.backends.<id>] allowed_refs` as a
+  raw string prefix, so `secret/payments` also allowed
+  `secret/payments-evil#field`, `payments` allowed `payments-evil`, and an
+  Azure or GCP prefix allowed every secret whose name continued it. An `env`
+  backend captured every variable whose name started with a prefix at
+  start, so `KRONIK_` captured the daemon's own `KRONIK_MASTER_KEY` and
+  `KRONIK_TOKEN`. A ref now lies under a prefix only when it equals the
+  prefix, continues it with `/` or `#`, or the prefix ends in `/` or `#`:
+  `secret/payments` still allows `secret/payments#stripe` and
+  `secret/payments/child#field`, and `payments/` still allows
+  `payments/stripe`. Any other ref is `SECRET_REF_NOT_ALLOWED` before the
+  provider is called, and an `env` backend captures only the variables its
+  prefixes name that way, never `KRONIK_MASTER_KEY` or `KRONIK_TOKEN`. A
+  link recorded past the boundary fails closed at its next fetch: unlink
+  it, or list the secret's own name. A prefix that ends in another
+  character, such as `projects/P/secrets/payments-`, now covers only that
+  exact name; list each GCP, Azure or environment name, or end the prefix
+  in `/`.
+
 - **A rebuild from the log and a snapshot drop the saved responses
   retention deleted (#1563).** Retention deletes a saved idempotent
   response once it is older than `[gateway] idempotency_ttl` (24h by
