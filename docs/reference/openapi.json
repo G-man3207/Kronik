@@ -5633,11 +5633,18 @@
           },
           "keys_missing": {
             "default": [],
-            "description": "Subjects with sealed values (in the state or the log) whose key the\nprivacy keystore lacks and that were not erased: those values can't\nbe read (`KEYSTORE_INCOMPLETE`). Empty on a healthy node.",
+            "description": "Subjects with sealed values (in the state or the log) whose key the\nprivacy keystore lacks and that were not erased: those values can't\nbe read (`KEYSTORE_INCOMPLETE`). Empty on a healthy node. Only a\ncaller with `pii:read` gets the ids; for any other caller it is\nempty, and `keys_missing_count` says how many there are (#1518).",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "keys_missing_count": {
+            "default": 0,
+            "description": "How many subjects lack a key, for every caller: zero on a healthy\nnode. An older response that omits the field decodes as 0.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "log_first_lsn": {
             "description": "The first LSN the log still holds (retention deletes older segments).",

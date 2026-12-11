@@ -568,7 +568,7 @@ pub(crate) fn page() -> String {
          is `failed`;\n\
          - `watch` (when it ends) and `watches show`: the watch, when it is\n  \
          `rolled_back` or `failed`, or a guard's rollback was refused or failed;\n\
-         - `integrity`: its answer, when `keys_missing` is not empty;\n\
+         - `integrity`: its answer, when `keys_missing_count` is above 0;\n\
          - `foreign cleanup`: its counts, when `failed` is above 0;\n\
          - `send` (also with `--fork`) and `dead-letters resend`: the turn, when it\n  \
          ran and did not commit.\n\n\

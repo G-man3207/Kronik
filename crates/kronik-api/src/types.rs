@@ -1759,9 +1759,15 @@ pub struct IntegrityResponse {
     pub retention_cutoff_ms: u64,
     /// Subjects with sealed values (in the state or the log) whose key the
     /// privacy keystore lacks and that were not erased: those values can't
-    /// be read (`KEYSTORE_INCOMPLETE`). Empty on a healthy node.
+    /// be read (`KEYSTORE_INCOMPLETE`). Empty on a healthy node. Only a
+    /// caller with `pii:read` gets the ids; for any other caller it is
+    /// empty, and `keys_missing_count` says how many there are (#1518).
     #[serde(default)]
     pub keys_missing: Vec<String>,
+    /// How many subjects lack a key, for every caller: zero on a healthy
+    /// node. An older response that omits the field decodes as 0.
+    #[serde(default)]
+    pub keys_missing_count: u64,
 }
 
 /// `GET /v1/audit`: native log positions or the actual metadata audit cut.

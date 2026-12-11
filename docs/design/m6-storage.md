@@ -419,7 +419,9 @@ read:
 "newest_logical_time_ms", "retention_cutoff_ms"}`; `?through=<lsn>` hashes
 the log only through that LSN (M28: a restored node's first start appends
 its `restore` audit event after the source's last record). The three retention
-fields are 0 when the node has no storage config.
+fields are 0 when the node has no storage config. `keys_missing` names the
+subjects whose sealed values have no key in the keystore, for a caller with
+`pii:read` only; `keys_missing_count` gives every caller how many (#1518).
 
 - `state_hash` = BLAKE3 over, in key order: `actors` (kind, key, schema
   version), `kv` (kind, key, k, value, subject), `timers`, `mailbox`,
