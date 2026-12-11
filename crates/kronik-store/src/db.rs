@@ -295,6 +295,10 @@ pub struct StateDb {
     /// A rebase shadow (ADR 0017) applies main's records with gaps: only
     /// one rebase's turns and the erasures.
     allow_gaps: bool,
+    /// (subject, actor, LSN) of deferred deletes that committed before this
+    /// database applied the erasure at that LSN: the erasure drops the
+    /// actor from `sql_subjects` instead of keeping it (#1562).
+    erased_early: Vec<(String, String, Lsn)>,
 }
 
 mod blobs;
@@ -438,6 +442,7 @@ impl StateDb {
             catchup_lsn: None,
             overlay: std::cell::Cell::new(false),
             allow_gaps: false,
+            erased_early: Vec::new(),
         };
         if !db.file_path().is_empty() {
             // Actor history (`history`) on every node; in-memory replay
@@ -488,6 +493,7 @@ impl StateDb {
             catchup_lsn: None,
             overlay: std::cell::Cell::new(false),
             allow_gaps: false,
+            erased_early: Vec::new(),
         })
     }
 
@@ -765,12 +771,13 @@ impl StateDb {
         self.apply_keeping(batch, &[])
     }
 
-    /// [`Self::apply`], keeping `sql_subjects` for subjects whose actor
-    /// delete has not committed. A crash then still finds the actor (#1277).
+    /// [`Self::apply`], keeping the `sql_subjects` row of each (subject,
+    /// actor) in `keep` whose actor delete has not committed. A crash then
+    /// still finds the actor (#1277).
     pub(crate) fn apply_keeping(
         &mut self,
         batch: &[Committed],
-        keep_subjects: &[String],
+        keep: &[(String, String)],
     ) -> Result<(), StoreError> {
         if self.bulk
             && let Some(rows) = CatchupRows::of(batch, self.catchup_applied()?)?
@@ -941,13 +948,20 @@ impl StateDb {
                     // subject's state values and saved responses and dead
                     // letters go with its keys; its queued bodies become
                     // tombstones.
-                    erase_rows(
-                        &tx,
-                        &e.subject,
-                        e.key_version,
-                        Some(c.lsn),
-                        !keep_subjects.iter().any(|s| s == &e.subject),
-                    )?;
+                    // An actor whose delete committed before this apply is
+                    // not kept: nothing else would drop it (#1562).
+                    let kept: Vec<&str> = keep
+                        .iter()
+                        .filter(|(s, a)| {
+                            *s == e.subject
+                                && !self
+                                    .erased_early
+                                    .iter()
+                                    .any(|(es, ea, l)| es == s && ea == a && *l == c.lsn)
+                        })
+                        .map(|(_, a)| a.as_str())
+                        .collect();
+                    erase_rows(&tx, &e.subject, e.key_version, Some(c.lsn), &kept)?;
                     // Its blobs are erased too; the node deletes their files
                     // (M26 §9.3).
                     blobs::erase_blobs(&tx, &e.subject, e.key_version, c.lsn)?;
@@ -1025,6 +1039,7 @@ impl StateDb {
                 .execute([e])?;
         }
         tx.commit()?;
+        self.erased_early.retain(|(_, _, lsn)| *lsn > applied);
         if self.bulk {
             // A bulk window mixes this path with the counter-style
             // catch-up path, which advances `catchup_lsn`. This path
@@ -1043,16 +1058,18 @@ impl StateDb {
     /// a fork's continuous replay at the erasure's place. `lsn` is that
     /// place: a dead letter's blob keeps counting against its sender until
     /// the sender's next turn, as an `Erasure` record does (ADR 0119).
-    /// `clear_index`: drop the subject from `sql_subjects`; false while an
-    /// actor's delete waits for an open turn, so a stop still finds it.
+    /// `keep`: actors ("kind/key") that stay in `sql_subjects` for the
+    /// subject because their delete waits for an open turn, so a stop
+    /// still finds them.
     pub fn erase_subject_rows(
         &self,
         subject: &str,
         key_version: u32,
         lsn: Lsn,
-        clear_index: bool,
+        keep: &[String],
     ) -> Result<(), StoreError> {
-        erase_rows(&self.conn, subject, key_version, Some(lsn), clear_index)?;
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        erase_rows(&self.conn, subject, key_version, Some(lsn), &keep)?;
         blobs::erase_blobs(&self.conn, subject, key_version, lsn)?;
         Ok(())
     }
@@ -2218,6 +2235,28 @@ impl StateDb {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// `actor`'s queued deletes of `subject` committed, the last at `lsn`:
+    /// the actor ("kind/key") leaves `sql_subjects` for that subject. If
+    /// this database has not applied that erasure yet, the erasure drops
+    /// the actor instead, after any turn of its batch indexed it again
+    /// (#1562).
+    pub(crate) fn forget_sql_subject(
+        &mut self,
+        subject: &str,
+        actor: &str,
+        lsn: Lsn,
+    ) -> Result<(), StoreError> {
+        if self.applied_lsn()? < lsn {
+            self.erased_early
+                .push((subject.to_owned(), actor.to_owned(), lsn));
+            return Ok(());
+        }
+        self.conn
+            .prepare_cached(SQL_SUBJECT_FORGET)?
+            .execute(params![subject, actor])?;
+        Ok(())
+    }
+
     /// Actors recorded as having rows of `subject` ("kind/key"). A search
     /// on `sql_subjects`, not a scan of every SQL actor (#196).
     pub(crate) fn sql_actors_for_subject(&self, subject: &str) -> Result<Vec<String>, StoreError> {
@@ -3174,7 +3213,7 @@ fn erase_rows(
     subject: &str,
     key_version: u32,
     lsn: Option<Lsn>,
-    clear_index: bool,
+    keep: &[&str],
 ) -> Result<(), StoreError> {
     for sql in SUBJECT_DELETES {
         tx.prepare_cached(sql)?.execute([subject])?;
@@ -3249,8 +3288,25 @@ fn erase_rows(
             .execute(params![id, ordinal, effect.encode_to_vec()])?;
         }
     }
-    if clear_index {
+    // Every actor leaves the index but one in `keep`, whose delete waits
+    // for an open turn. That one leaves once its delete commits (#1562).
+    if keep.is_empty() {
         tx.prepare_cached(SQL_SUBJECT_CLEAR)?.execute([subject])?;
+    } else {
+        let indexed: Vec<String> = tx
+            .prepare_cached(SQL_SUBJECT_ACTORS)?
+            .query_map([subject], |r| {
+                Ok(format!(
+                    "{}/{}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for actor in indexed.iter().filter(|a| !keep.contains(&a.as_str())) {
+            tx.prepare_cached(SQL_SUBJECT_FORGET)?
+                .execute(params![subject, actor])?;
+        }
     }
     Ok(())
 }
@@ -3306,7 +3362,7 @@ fn add_subject_columns(conn: &Connection) -> Result<(), StoreError> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (s, v) in &erased {
-        erase_rows(&tx, s, *v, None, true)?;
+        erase_rows(&tx, s, *v, None, &[])?;
     }
     tx.commit()?;
     Ok(())
@@ -3330,6 +3386,9 @@ const DELIVERIES_SUBJECT: &str =
 const SQL_SUBJECT_ACTORS: &str = "SELECT kind, key FROM sql_subjects WHERE subject = ?1";
 
 const SQL_SUBJECT_CLEAR: &str = "DELETE FROM sql_subjects WHERE subject = ?1";
+
+const SQL_SUBJECT_FORGET: &str =
+    "DELETE FROM sql_subjects WHERE subject = ?1 AND kind || '/' || key = ?2";
 
 /// `timers.subject` and `mailbox.subject` name the queued body's subject so
 /// an erasure tombstones that subject's rows. Added on open to a database

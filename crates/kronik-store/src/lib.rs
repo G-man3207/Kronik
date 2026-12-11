@@ -10,7 +10,7 @@ pub mod sql;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use kronik_core::ids::Lsn;
 use kronik_core::sync::lock;
@@ -178,16 +178,39 @@ impl Drop for ApplyLock<'_> {
 pub(crate) struct SqlCut {
     inflight: AtomicU64,
     generation: AtomicU64,
+    /// `state.db`, whose subject index loses an actor once that actor's
+    /// deferred delete commits (#1562).
+    state: Weak<Mutex<StateDb>>,
 }
 
 pub(crate) struct SqlCutGuard(Arc<SqlCut>);
 
 impl SqlCut {
-    fn new() -> Arc<Self> {
+    fn new(state: Weak<Mutex<StateDb>>) -> Arc<Self> {
         Arc::new(Self {
             inflight: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            state,
         })
+    }
+
+    /// The deletes of `subject` queued on `actor` have committed, the last
+    /// at `lsn`: the actor leaves the subject index, as it would have had
+    /// no turn been open (#1562). Called under the actor's mutex, before
+    /// its queue empties, so a snapshot that sees the queue empty copies a
+    /// `state.db` without the row. A failure keeps the row, which only
+    /// sends a later erasure of the subject to an actor with nothing of it.
+    pub(crate) fn erasure_committed(&self, actor: &str, subject: &str, lsn: Lsn) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        if let Err(e) = lock(&state).forget_sql_subject(subject, actor, lsn) {
+            tracing::warn!(
+                actor,
+                error = %e,
+                "the subject index keeps an actor whose erasure delete committed"
+            );
+        }
     }
 
     /// `None` while a deferred delete is committing, else the generation a
@@ -304,7 +327,7 @@ type SqlCellRewrite = Arc<dyn Fn(&str, &[u8]) -> Vec<u8> + Send + Sync>;
 
 /// `state.db` plus the SQL pool of one branch.
 pub struct Store {
-    db: Mutex<StateDb>,
+    db: Arc<Mutex<StateDb>>,
     pub sql: sql::SqlPool,
     pub applied: AppliedLsn,
     /// Held for a whole `apply` batch, and briefly by snapshots per database
@@ -339,13 +362,14 @@ impl Store {
         sql: sql::SqlPool,
         cow: Option<Arc<sql::CowShare>>,
     ) -> Result<Arc<Store>, StoreError> {
-        let sql_cut = SqlCut::new();
-        sql.set_sql_cut(Arc::clone(&sql_cut));
         let db = StateDb::open(state)?;
         let applied = AppliedLsn::default();
         applied.set(db.applied_lsn()?);
+        let db = Arc::new(Mutex::new(db));
+        let sql_cut = SqlCut::new(Arc::downgrade(&db));
+        sql.set_sql_cut(Arc::clone(&sql_cut));
         let store = Arc::new(Store {
-            db: Mutex::new(db),
+            db,
             sql,
             applied,
             apply_lock: Mutex::new(()),
@@ -466,7 +490,7 @@ impl Store {
                     continue;
                 }
                 let mut actors = Vec::new();
-                let mut keep_subjects = Vec::new();
+                let mut keep = Vec::new();
                 for (i, c) in batch.iter().enumerate() {
                     match &c.record {
                         Record::TurnRecord(t) => self.apply_sql(c.lsn, t)?,
@@ -474,14 +498,12 @@ impl Store {
                             let (names, deferred) =
                                 self.erase_sql(c.lsn, &e.subject, &batch[..i])?;
                             actors.extend(names);
-                            if deferred {
-                                keep_subjects.push(e.subject.clone());
-                            }
+                            keep.extend(deferred.into_iter().map(|a| (e.subject.clone(), a)));
                         }
                         _ => {}
                     }
                 }
-                self.db().apply_keeping(batch, &keep_subjects)?;
+                self.db().apply_keeping(batch, &keep)?;
                 let checkpoint_state = batch.iter().any(|c| matches!(c.record, Record::Erasure(_)));
                 self.applied.set(self.applied.get().max(last.lsn));
                 (actors, checkpoint_state)
@@ -903,16 +925,17 @@ impl Store {
     /// live one. `earlier` is the batch before the record: state.db, which
     /// records those actors, is applied after them.
     ///
-    /// Names whose deletes ran and whose WAL still needs a checkpoint. The
-    /// checkpoint itself runs after the apply lock is released.
+    /// Names whose deletes ran and whose WAL still needs a checkpoint (the
+    /// checkpoint itself runs after the apply lock is released), and names
+    /// whose delete waits for an open turn.
     fn erase_sql(
         &self,
         lsn: Lsn,
         subject: &str,
         earlier: &[Committed],
-    ) -> Result<(Vec<String>, bool), StoreError> {
+    ) -> Result<(Vec<String>, Vec<String>), StoreError> {
         let mut checkpoint = Vec::new();
-        let mut deferred = false;
+        let mut deferred = Vec::new();
         for name in self.actors_for_erasure(subject, earlier)? {
             let db = self.sql.get(&name)?;
             let mut db = lock(&db);
@@ -922,10 +945,10 @@ impl Store {
             let (_n, needs) = db
                 .erase_subject_at(subject, lsn)
                 .map_err(|e| erasure_store_error(&format!("erasure in {name} at lsn {lsn}"), e))?;
-            // The index stays until this delete commits, so a crash replays
-            // the record onto the actor (#1277).
-            if db.erasure_deferred() {
-                deferred = true;
+            // This actor's index row stays until its delete commits, so a
+            // crash replays the record onto the actor (#1277, #1562).
+            if db.erasure_queued(subject) {
+                deferred.push(name);
             } else if needs {
                 checkpoint.push(name);
             }
@@ -1030,7 +1053,7 @@ impl Store {
                     continue;
                 }
                 let mut checkpoint = Vec::new();
-                let mut deferred = false;
+                let mut deferred = Vec::new();
                 for name in &names {
                     let db = self.sql.get(name)?;
                     let mut db = lock(&db);
@@ -1038,11 +1061,11 @@ impl Store {
                     let (_n, needs) = db
                         .erase_subject_at(subject, applied)
                         .map_err(|e| erasure_store_error(&format!("erasure in {name}"), e))?;
-                    // As in `erase_sql`: the index stays until this delete
-                    // commits, so a stop before the open turn ends still
-                    // finds the actor (#1425).
-                    if db.erasure_deferred() {
-                        deferred = true;
+                    // As in `erase_sql`: the actor stays indexed until this
+                    // delete commits, so a stop before the open turn ends
+                    // still finds it (#1425, #1562).
+                    if db.erasure_queued(subject) {
+                        deferred.push(name.clone());
                     } else if needs {
                         checkpoint.push(name.clone());
                     }
@@ -1053,7 +1076,7 @@ impl Store {
                     subject,
                     key_version,
                     self.applied.get() + 1,
-                    !deferred,
+                    &deferred,
                 )?;
                 checkpoint
             };
