@@ -244,6 +244,12 @@ fn the_cli_lists_inspects_and_closes_connections() {
         ok && table.contains(&id) && table.contains("open"),
         "{table}"
     );
+    // A full page that ends the list offers no next page (#1520).
+    let (ok, table) = cli(&["connections", "list", "--limit", "1"]);
+    assert!(
+        ok && table.contains(&id) && !table.contains("--after"),
+        "{table}"
+    );
     let (ok, shown) = cli(&["connections", "inspect", &id]);
     assert!(
         ok && shown.contains("Frames     1 in; 2 out: 2 written"),

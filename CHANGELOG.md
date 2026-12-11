@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A full last page of connections no longer offers an empty next page
+  (#1520).** `GET /v1/connections` set `next` whenever a page was full, as
+  actors and dead letters did before #1362, so a list whose length was a
+  multiple of the page ended with an empty page, and `kronik connections
+  list` printed a `Next` command that said `No connections.` The page now
+  reads one row past itself, and `next` is set only when another connection
+  follows, on a node and across a cluster's shards.
+
 - **A secrets refresh no longer fails a new `kronik events tail` (#1519).**
   `GET /v1/events` waited out a refresh that retired the certified secret
   inventory, and an open stream did too, but `GET /v1/events/stream` and

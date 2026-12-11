@@ -739,9 +739,14 @@ async fn connections_of_every_shard_are_listed_and_closed() {
     }
     let (_, v) = call(&api, "GET", "/v1/connections?limit=1", Value::Null).await;
     assert_eq!(v["next"], want[0].as_str(), "{v}");
-    let next = format!("/v1/connections?after={}", want[0]);
+    let next = format!("/v1/connections?limit=1&after={}", want[0]);
     let (_, v) = call(&api, "GET", &next, Value::Null).await;
     assert_eq!(ids(&v["connections"], "id"), [want[1].as_str()], "{v}");
+    // The shards' connections fill the last page exactly: no next (#1520).
+    assert_eq!(v["next"], Value::Null, "{v}");
+    let (_, v) = call(&api, "GET", "/v1/connections?limit=2", Value::Null).await;
+    assert_eq!(ids(&v["connections"], "id"), want.to_vec(), "{v}");
+    assert_eq!(v["next"], Value::Null, "{v}");
     let path = "/v1/connections?actor=room/one";
     let (_, v) = call(&api, "GET", path, Value::Null).await;
     assert_eq!(ids(&v["connections"], "id"), [there.as_str()], "{v}");
