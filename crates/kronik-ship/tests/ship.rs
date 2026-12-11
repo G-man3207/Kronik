@@ -881,6 +881,53 @@ fn a_closed_segment_whose_put_did_not_succeed_is_uploaded_on_the_next_round() {
     assert_eq!(q.node.store().state_hash().unwrap(), hash);
 }
 
+/// Bytes after the last record of a closed segment are damage, not a record
+/// being written: the round fails before it puts that segment (#1531).
+#[test]
+fn a_closed_segment_with_a_tail_is_not_uploaded() {
+    let src = tempdir("ship-tail-");
+    let bucket = tempdir("ship-tail-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    for i in 0..40 {
+        p.send(&format!("counter/k{}", i % 5), "increment", "");
+    }
+    let log = src.path().join("branches/main/log");
+    let starts = kronik_log::segment_starts(&log).unwrap();
+    assert!(starts.len() > 1, "{starts:?}");
+    let torn = starts[0];
+    let path = log.join(kronik_log::segment_name(torn));
+    let mut image = std::fs::read(&path).unwrap();
+    image.push(0);
+    std::fs::write(&path, image).unwrap();
+
+    let mut st = ShipState::load(src.path()).unwrap();
+    let failed = p.rt.block_on(kronik_ship::ship_once(
+        &Env::real(p.rt.handle().clone()),
+        &remote,
+        src.path(),
+        "main",
+        &mut st,
+    ));
+    let error = failed.unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("closed segment {torn} is invalid at offset")),
+        "{error}"
+    );
+    let object = bucket.path().join(format!(
+        "main/segments/{}.zst",
+        kronik_log::segment_name(torn)
+    ));
+    assert!(!object.exists(), "{} was uploaded", object.display());
+    assert!(
+        !ShipState::load(src.path())
+            .unwrap()
+            .segments
+            .contains(&torn)
+    );
+}
+
 // -------------------------------------------------------------------------
 // The retention hold (ADR 0084, amended): retention keeps what the bucket
 // lacks.

@@ -2488,7 +2488,11 @@ does.
   marked the segment to be uploaded again, and it opens the active segment
   only when the file has grown. A segment that is gone by the time the
   round reads it (retention removed it after the listing) is skipped; the
-  round still uploads the rest.
+  round still uploads the rest. A closed segment that does not decode to
+  its end is not uploaded: the round fails with `closed segment … is
+  invalid at offset …`. Only the active segment may end in a record being
+  written, and `restore` accepts such a tail only on the bucket's highest
+  segment, which `kronik serve` truncates when it starts.
 - **What is never uploaded:** the plaintext master key or its bootstrap
   credentials. File/env keys need a separate backup; KMS sources ship
   their ciphertext envelope with the encrypted keystore backup (see

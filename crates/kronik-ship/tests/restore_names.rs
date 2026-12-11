@@ -410,6 +410,81 @@ fn a_segment_that_does_not_decode_is_refused_as_damaged(flow: Flow) {
     assert_eq!(tree(area.path()), before, "the area changed");
 }
 
+impl Shipped {
+    /// The segment objects in `bucket`, the lowest start first.
+    fn segments(&self, bucket: &Bucket) -> Vec<String> {
+        let (mut names, _) = self
+            .rt
+            .block_on(bucket.remote.list("main/segments"))
+            .unwrap();
+        names.sort();
+        names
+    }
+
+    /// Puts segment object `name` back into `bucket` with one byte after its
+    /// last entry, and returns the image it had.
+    fn add_a_byte(&self, bucket: &Bucket, name: &str) -> Vec<u8> {
+        let object = format!("main/segments/{name}");
+        let packed = self.rt.block_on(bucket.remote.get(&object)).unwrap();
+        let image = zstd::stream::decode_all(packed.as_slice()).unwrap();
+        let mut torn = image.clone();
+        torn.push(0);
+        let packed = zstd::stream::encode_all(torn.as_slice(), 3).unwrap();
+        self.rt
+            .block_on(bucket.remote.put(&object, packed))
+            .unwrap();
+        image
+    }
+}
+
+/// Bytes after the last record of a closed segment are damage, not a torn
+/// tail: `kronik serve` refuses such a log. The restore refuses the bucket
+/// before it replaces anything, even when the later segments reach the
+/// snapshot (#1531).
+fn a_closed_segment_with_a_tail_is_refused_as_damaged(flow: Flow) {
+    let shipped = shipped(flow);
+    let (area, data) = shipped.destination();
+    shipped.restore(&shipped.copy(), &data, false).unwrap();
+    let before = tree(area.path());
+    let bucket = shipped.copy();
+    let segments = shipped.segments(&bucket);
+    assert!(segments.len() > 1, "{segments:?}");
+    let first = &segments[0];
+    shipped.add_a_byte(&bucket, first);
+
+    let error = damaged(shipped.restore(&bucket, &data, true), first);
+    assert!(error.contains("closed segment"), "{error}");
+    assert!(error.contains("is invalid at offset"), "{error}");
+    assert_eq!(tree(area.path()), before, "the area changed");
+}
+
+/// The highest segment is the active one, whose torn tail startup
+/// truncates: the restore installs it as it is, and the restored node
+/// starts, truncates it and appends after its last record (#1531).
+fn the_active_segment_is_restored_with_its_torn_tail(flow: Flow) {
+    let shipped = shipped(flow);
+    let bucket = shipped.copy();
+    let segments = shipped.segments(&bucket);
+    let last = segments.last().expect("a shipped segment");
+    let image = shipped.add_a_byte(&bucket, last);
+    let (_area, data) = shipped.destination();
+    shipped.restore(&bucket, &data, false).unwrap();
+    let name = last.strip_suffix(".zst").unwrap();
+    let start_lsn: u64 = name.strip_suffix(".seg").unwrap().parse().unwrap();
+    let installed = data.join("branches/main/log").join(name);
+    let staged = std::fs::read(&installed).unwrap();
+    assert_eq!(staged.len(), image.len() + 1);
+    assert!(staged.starts_with(&image));
+
+    let node = start(&data, None);
+    node.send("counter/c0", "increment", "");
+    drop(node);
+    let served = std::fs::read(&installed).unwrap();
+    assert!(served.starts_with(&image));
+    let decoded = kronik_log::decode_segment_image(&served, "main", start_lsn, 0, u64::MAX, false);
+    assert!(decoded.is_ok(), "{decoded:?}");
+}
+
 fn the_files_a_node_writes_are_restored(flow: Flow) {
     let shipped = shipped(flow);
     let (_area, data) = shipped.destination();
@@ -780,6 +855,8 @@ in_both_flows!(
     a_refused_restore_leaves_existing_state_as_it_was,
     a_snapshot_file_that_does_not_match_the_manifest_is_refused,
     a_segment_that_does_not_decode_is_refused_as_damaged,
+    a_closed_segment_with_a_tail_is_refused_as_damaged,
+    the_active_segment_is_restored_with_its_torn_tail,
     the_files_a_node_writes_are_restored,
     a_code_object_that_is_not_a_component_named_by_its_hash_is_refused,
     a_restore_installs_the_components_and_no_precompiled_artifact,

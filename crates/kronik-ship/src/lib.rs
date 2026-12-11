@@ -777,7 +777,7 @@ fn read_segment_for_upload(
         return Ok(SegmentToUpload::Current);
     }
     let mut refs = BTreeMap::new();
-    blobs::segment_refs(&bytes, branch, start, &mut refs)?;
+    blobs::segment_refs(&bytes, branch, start, closed, &mut refs)?;
     let ids = refs
         .keys()
         .filter_map(|hash| kronik_blob::BlobId::parse(hash).ok())
@@ -2048,16 +2048,25 @@ async fn stage_after_keys(
     let mut through_lsn: Lsn = 0;
     // Every blob the staged log references (ADR 0122 §5).
     let mut blob_refs: BTreeMap<String, kronik_proto::log::v1::BlobRef> = BTreeMap::new();
+    let mut objects = Vec::new();
     for n in &names {
         let Some(seg) = n.strip_suffix(".zst") else {
             continue;
         };
-        let bytes = decompress(&remote.get(&format!("{branch}/segments/{n}")).await?)?;
         let start: Lsn = seg
             .strip_suffix(".seg")
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| ShipError::Restore(format!("{n} is not a segment name")))?;
-        kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, true, |mut c| {
+        objects.push((n, seg, start));
+    }
+    // Only the highest segment is the active one, whose torn tail `kronik
+    // serve` truncates. Bytes after the last record of any earlier, closed
+    // segment are damage: startup would refuse the log (#1531).
+    let active = objects.iter().map(|&(_, _, start)| start).max();
+    for (n, seg, start) in objects {
+        let bytes = decompress(&remote.get(&format!("{branch}/segments/{n}")).await?)?;
+        let allow_tail = Some(start) == active;
+        kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, allow_tail, |mut c| {
             through_lsn = through_lsn.max(c.lsn);
             match &c.record {
                 kronik_proto::Record::Erasure(e) => {
