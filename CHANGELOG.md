@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A restore stopped while it installs the key stores no longer serves
+  the previous secrets (#1529).** `kronik restore` renamed the staged
+  `keys/secrets.db`, and `keys/keystore.db` when it installed a backup or
+  ran with `--without-keystore`, into place before it removed the previous
+  store's `-wal` and `-shm`. A kill or power loss between the two left the
+  restored file beside the previous write-ahead log, and the next open
+  replayed it: the node read the previous secret store, or keystore,
+  instead of the restored one. Each store's previous `-wal` and `-shm` are
+  now unlinked and `keys/` fsynced before the staged file takes the name,
+  the order `state.db` already used.
+
 - **A public authentication request on the admin listener no longer
   buffers up to 64 MiB (#1522).** `/v1/auth/login`, `/v1/auth/callback`,
   `/v1/auth/session`, and a logout that is not an authenticated `POST`,
