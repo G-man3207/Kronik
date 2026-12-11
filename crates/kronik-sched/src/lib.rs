@@ -186,6 +186,12 @@ pub struct NodeConfig {
     /// fixture reach the cross-start bound without the in-start backoff.
     #[doc(hidden)]
     pub test_rerun_unavailable_attempts: Option<u32>,
+    /// Test hook: while above 0, the turn of a connection's close input
+    /// fails with INTERNAL after its guest and before anything of it is
+    /// appended, as when its output cannot be scrubbed; each failure counts
+    /// it down (#1550).
+    #[doc(hidden)]
+    pub test_fail_closes: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// `[connections]` (M24): the hub's caps and transport settings.
     pub connections: connections::ConnectionsConfig,
     /// Deliberate bug for testing the simulator.
@@ -356,6 +362,7 @@ impl Default for NodeConfig {
             startup_decode_width: None,
             test_max_record_bytes: None,
             test_rerun_unavailable_attempts: None,
+            test_fail_closes: None,
             connections: connections::ConnectionsConfig::default(),
             mutation: None,
             replication: None,

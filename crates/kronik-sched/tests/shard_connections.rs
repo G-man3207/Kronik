@@ -386,6 +386,55 @@ async fn a_client_close_behind_a_failed_frame_closes_as_unavailable() {
     assert_eq!(row.frames_in, 0);
 }
 
+/// The causes of the close inputs of `id` that shard 1's log records.
+async fn recorded_closes(two: &Two, id: &str) -> Vec<i32> {
+    let mut causes = Vec::new();
+    let read = two.one.reader().read(1, two.one.applied_lsn(), |c| {
+        if let Some(t) = c.record.turn()
+            && let Some(c) = kronik_proto::connection::input(t.input.as_ref())
+            && c.connection == id
+            && let Some(pb::connection_input::Event::Close(close)) = &c.event
+        {
+            causes.push(close.cause);
+        }
+        Ok(())
+    });
+    read.await.unwrap();
+    causes
+}
+
+/// A close whose turn fails inside shard 1 without a record still closes
+/// its connection there, once, as `unavailable` (#1550): the gateway's hub
+/// let it go when it sent the close, and shard 1 stays in step with it, so
+/// no catch-up comes back to it. A host close that fails too gets no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_that_fails_without_a_record_closes_as_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    two.link.fail_closes.store(1, Ordering::SeqCst);
+    client.client_close(Some((1000, "done".into())));
+    until("the close", || row(&two, &id).closed_lsn.is_some()).await;
+    assert_eq!(two.link.fail_closes.load(Ordering::SeqCst), 0);
+    let closed = row(&two, &id);
+    assert_eq!(closed.cause, Some(pb::CloseCause::Unavailable as i32));
+    assert_eq!(closed.code, Some(1013));
+    pause(200).await;
+    let unavailable = pb::CloseCause::Unavailable as i32;
+    assert_eq!(recorded_closes(&two, &id).await, [unavailable]);
+
+    let (id, client) = open(&two).await;
+    two.link.fail_closes.store(2, Ordering::SeqCst);
+    client.client_close(Some((1000, "done".into())));
+    until("both failures", || {
+        two.link.fail_closes.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    pause(300).await;
+    assert!(row(&two, &id).closed_lsn.is_none(), "a third close ran");
+    assert!(recorded_closes(&two, &id).await.is_empty());
+}
+
 /// An open's answer waits until the hub has it, or its client would be told
 /// that it is open, and find it gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

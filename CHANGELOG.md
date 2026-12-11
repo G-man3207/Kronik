@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A close that fails before a record still closes its connection
+  (#1550).** The hub drops a connection when it admits the close input. If
+  that close's turn returned an error without writing a record (a blob it
+  needed was missing before its `TurnBegin`, or its output could not be
+  scrubbed), nothing set `closed_lsn`: the actor's connection list showed it
+  open, and a later send named a connection the hub no longer held. A node
+  without an edge closed it at its next start. A shard above 0 that stayed
+  in step with its gateway never did. The owner's node now admits one host
+  close `unavailable` (1013) from the row in `state.db`. It admits none when
+  the turn left its `TurnBegin` open, because the re-run closes the
+  connection, and none for a host close that fails the same way.
+
 - **A turn's frames and answer that wait across an erasure go out as its
   tombstones (#1549).** A turn that ran across an erasure replaced the
   subject's values in its frames, closes and answer once, under the
