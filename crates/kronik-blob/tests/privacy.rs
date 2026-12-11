@@ -6,13 +6,15 @@
 
 mod common;
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use common::{TestKeys, content, object, open, put};
+use common::{TestKeys, content, object, open, put, put_in};
 use kronik_blob::format::{FRAME_SIZE, HEADER_LEN, Header};
-use kronik_blob::{BlobError, BlobMeta, BlobStore, Resealed, Space};
+use kronik_blob::{BlobError, BlobMeta, BlobStore, Resealed, Space, StoreConfig};
+use kronik_core::env::Env;
+use kronik_core::env::test_fs::{FsCall, Then, hooked};
 
 fn header(path: &Path) -> Header {
     let bytes = std::fs::read(path).unwrap();
@@ -328,6 +330,85 @@ async fn a_forks_files_of_an_erased_subject_go_by_their_header() {
     assert!(bytes > 10_000);
     assert!(!path(&metas[0]).exists() && !path(&metas[1]).exists());
     assert!(path(&metas[2]).exists(), "another subject's file stays");
+}
+
+/// #1530: a header that could not be read fails an erasure's pass, in
+/// main's sweep and in a fork space, instead of passing the file over as one
+/// without a subject: the file stays, and the next pass deletes it. A header
+/// that does not decode still names no subject.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_header_read_fails_an_erasures_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = Env::real(tokio::runtime::Handle::current());
+    // While set, every header read of this file fails.
+    let fail = Arc::new(Mutex::new(None::<PathBuf>));
+    let fs = hooked(real.fs.clone(), {
+        let fail = fail.clone();
+        move |call| match call {
+            FsCall::ReadAt {
+                path, offset: 0, ..
+            } if fail.lock().unwrap().as_ref() == Some(path) => {
+                Then::Fail(std::io::Error::other("injected"))
+            }
+            _ => Then::Forward,
+        }
+    });
+    let store = BlobStore::open(Env { fs, ..real }, dir.path(), StoreConfig::default())
+        .await
+        .unwrap();
+    let keys = TestKeys::default();
+    let fork = Space::Fork("p-1".into());
+    let forked = put_in(
+        &store,
+        &fork,
+        Some(keys.plain("user:1")),
+        &content(1, 5000),
+        usize::MAX,
+    )
+    .await;
+    let undecodable = put_in(&store, &fork, None, &content(2, 5000), usize::MAX).await;
+    std::fs::write(store.object_path(&fork, &undecodable.id), b"not a header").unwrap();
+    let erased = |subject: &str, version: u32| subject == "user:1" && version <= 1;
+    *fail.lock().unwrap() = Some(store.object_path(&fork, &forked.id));
+    assert!(matches!(
+        store.delete_erased_subjects(&fork, &erased).await,
+        Err(BlobError::Io(_))
+    ));
+    assert!(store.object_path(&fork, &forked.id).exists());
+    *fail.lock().unwrap() = None;
+    let (files, _) = store.delete_erased_subjects(&fork, &erased).await.unwrap();
+    assert_eq!(files, 1);
+    assert!(!store.object_path(&fork, &forked.id).exists());
+    assert!(store.object_path(&fork, &undecodable.id).exists());
+
+    let loose = put(
+        &store,
+        Some(keys.plain("user:1")),
+        &content(3, 5000),
+        usize::MAX,
+    )
+    .await;
+    let mut roots = TestRoots {
+        kept: std::collections::BTreeSet::new(),
+        erased: vec!["user:1".into()],
+    };
+    let options = kronik_blob::SweepOptions {
+        erased_now: true,
+        ..Default::default()
+    };
+    *fail.lock().unwrap() = Some(object(dir.path(), &loose));
+    assert!(matches!(
+        store.sweep(&Space::Main, &mut roots, options).await,
+        Err(BlobError::Io(_))
+    ));
+    assert!(object(dir.path(), &loose).exists());
+    *fail.lock().unwrap() = None;
+    let report = store
+        .sweep(&Space::Main, &mut roots, options)
+        .await
+        .unwrap();
+    assert_eq!(report.erased_deleted, 1, "{report:?}");
+    assert!(!object(dir.path(), &loose).exists());
 }
 
 /// The store knows its writers until they are done with their files: one

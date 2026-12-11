@@ -71,7 +71,8 @@ impl BlobStore {
     /// for a fork's space, which no collector sweeps, and where a blob the
     /// fork wrote has no row of main's index (M26 §9.3). Under each shard's
     /// claim lock, each changed directory made durable. Returns the files
-    /// deleted and their bytes.
+    /// deleted and their bytes. A header it cannot read fails the call: the
+    /// file stays for the next one (#1530).
     pub async fn delete_erased_subjects(
         &self,
         space: &Space,
@@ -98,7 +99,7 @@ impl BlobStore {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(BlobError::io("opening a blob", e)),
                 };
-                let Some((subject, version)) = crate::sweep::header_subject(&*file).await else {
+                let Some((subject, version)) = crate::sweep::header_subject(&*file).await? else {
                     continue;
                 };
                 if erased(&subject, version) {

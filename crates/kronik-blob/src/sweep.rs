@@ -51,11 +51,17 @@ pub trait Roots: Send {
 }
 
 /// The subject and key version a blob file's header names; none for a
-/// blob without a subject or a header that does not decode.
-pub(crate) async fn header_subject(file: &dyn File) -> Option<(String, u32)> {
-    let bytes = file.read_at(0, HEADER_LEN).await.ok()?;
-    let header = Header::decode(&bytes).ok()?;
-    Some((header.subject?, header.key_version))
+/// blob without a subject or a header that does not decode. A failed read
+/// is an error, not a file without a subject: an erasure's pass must not
+/// pass over a file it could not read (#1530).
+pub(crate) async fn header_subject(file: &dyn File) -> Result<Option<(String, u32)>, BlobError> {
+    let bytes = file
+        .read_at(0, HEADER_LEN)
+        .await
+        .map_err(|e| BlobError::io("reading a blob header", e))?;
+    Ok(Header::decode(&bytes)
+        .ok()
+        .and_then(|header| Some((header.subject?, header.key_version))))
 }
 
 /// How a pass deletes.
@@ -174,7 +180,7 @@ impl BlobStore {
                     && self.mutation != Some(Mutation::SweepIgnoresErasures)
                     && !options.dry_run
                     && header_subject(&*file)
-                        .await
+                        .await?
                         .is_some_and(|(subject, version)| roots.erased(&subject, version));
                 if erased {
                     drop(file);
