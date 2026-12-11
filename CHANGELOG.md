@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A join or leave audit is checked before it is recorded (#1559).** The
+  leader of shard 0 stored the audit a `/join` or `/remove` request carried
+  in the member's record as it came: a blank reason, a token id such as
+  `system`, or a multi-megabyte string, and the audit export copied it into
+  the `cluster.join` or `cluster.leave` line. The leader now refuses an
+  audit with a blank reason or one over 4096 bytes, or a token id other
+  than `unix:uid=<n>` or over 1024 bytes, and appends nothing. A request
+  without an audit, from a member of an earlier version, is still
+  recorded. `kronik cluster init`, `join` and `leave` refuse a reason over
+  4096 bytes with `BAD_REQUEST` before they write or send anything.
+
 - **A retention delete is done only once the log directory is fsynced
   (#1558).** Deleting a closed segment unlinked it and fsynced the log
   directory, but when the directory did not open (the process out of file
