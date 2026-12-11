@@ -101,6 +101,7 @@ pub enum WebhooksCommand {
     Status,
     /// Replay to a configured webhook from an opaque cursor.
     Replay {
+        /// A stream name that status lists, `<name>:<source>`, such as billing-events:actor-native.
         name: String,
         /// Resume cursor JSON, or `-` to read its bounded JSON from stdin.
         #[arg(long)]

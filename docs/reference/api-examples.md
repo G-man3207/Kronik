@@ -262,10 +262,12 @@ Host: kronik
 
 ## POST /v1/events/webhooks/{name}/replay
 
-For a configured `owned-native` fixture webhook whose actual source is
-`actor-native`, obtain a real same-installation cursor and preview that
-retained boundary. The page is bounded; this does not accumulate the entire
-journal in memory. No delivery is asserted by this preview.
+For a configured `owned` fixture webhook, whose stream of the source
+`actor-native` is `owned:actor-native` (the name `GET /v1/events/webhooks`
+lists, with the colon encoded as `%3A` in the path), obtain a real
+same-installation cursor and preview that retained boundary. The page is
+bounded; this does not accumulate the entire journal in memory. No delivery
+is asserted by this preview.
 
 ```bash
 set -euo pipefail
@@ -273,7 +275,7 @@ curl --fail --silent --show-error --unix-socket /owned/fixture/api.sock \
   --request GET --url 'http://kronik/v1/events?source=actor-native&limit=1' |
   python3 -c 'import json,sys; page=json.load(sys.stdin); print(json.dumps({"cursor":page["cursor"],"reason":"preview owned retained webhook boundary","dry_run":True}))' |
   curl --fail --silent --show-error --unix-socket /owned/fixture/api.sock \
-    --request POST --url http://kronik/v1/events/webhooks/owned-native/replay \
+    --request POST --url http://kronik/v1/events/webhooks/owned%3Aactor-native/replay \
     --header 'Content-Type: application/json' --data-binary @-
 ```
 

@@ -841,7 +841,7 @@ Each `[[events.webhook]]` entry has these keys:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `name` | required | The target's name: a lowercase letter, then up to 62 lowercase letters, digits and dashes, unique in the file. `kronik events webhooks status` and `replay` use it |
+| `name` | required | The target's name: a lowercase letter, then up to 62 lowercase letters, digits and dashes, unique in the file. The target has a stream of each source, named `<name>:<source>`: `billing-events:actor-native` for shard 0, the only source on one node, and on a cluster also `billing-events:actor-<s>` for each shard `s` above 0. `kronik events webhooks status` lists those names, and `replay` takes one of them |
 | `url` | required | Where each event is POSTed: `https://…`, or `http://…` only on a loopback address. User info (`user@`) and fragments (`#…`) are refused |
 | `secret` | required | The M23 secret's name, whose value is the HMAC-SHA256 key; never the value itself. It may live in the built-in store or an external backend |
 | `version` | required | The secret's immutable version to pin, a positive integer. `kronik secret list` shows the current version. To rotate the signing key, set the new version here and restart; an event already prepared for a retry keeps the old version until it is acknowledged |
