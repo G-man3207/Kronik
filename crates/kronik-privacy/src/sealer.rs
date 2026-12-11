@@ -893,7 +893,12 @@ impl Sealer {
             if is_tombstone(s, version) {
                 return Ok(ResealOp::Unchanged);
             }
-            s.value = Some(pb::sealable::Value::Sealed(tombstone(version)));
+            let previous = s
+                .value
+                .replace(pb::sealable::Value::Sealed(tombstone(version)));
+            if let Some(pb::sealable::Value::Plain(mut plain)) = previous {
+                plain.zeroize();
+            }
             return Ok(ResealOp::Tombstone);
         }
         if !matches!(s.value, Some(pb::sealable::Value::Plain(_))) {
@@ -902,19 +907,23 @@ impl Sealer {
         let Some(ks) = self.reading(&subject)? else {
             return Err(PrivacyError::Decrypt("reseal needs a keystore".into()));
         };
+        // Borrowed, not cloned: the only plain copy is the one wiped below.
         let plain = match &s.value {
-            Some(pb::sealable::Value::Plain(b)) => b.clone(),
+            Some(pb::sealable::Value::Plain(b)) => b,
             _ => return Ok(ResealOp::Unchanged),
         };
         let key = self.sealing_key(&ks, &subject, fill, wall_ms)?;
         let mut nonce = [0u8; 24];
         fill(&mut nonce);
-        let sealed = seal(&subject, &key, nonce, &plain)?;
-        s.value = Some(pb::sealable::Value::Sealed(pb::Sealed {
+        let sealed = seal(&subject, &key, nonce, plain)?;
+        let previous = s.value.replace(pb::sealable::Value::Sealed(pb::Sealed {
             key_version: sealed.key_version,
             nonce: sealed.nonce.to_vec(),
             ciphertext: sealed.ciphertext,
         }));
+        if let Some(pb::sealable::Value::Plain(mut plain)) = previous {
+            plain.zeroize();
+        }
         Ok(ResealOp::Sealed)
     }
 
@@ -1510,6 +1519,35 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    /// #1570: a reseal wipes the plain bytes it replaces, as `seal_value`
+    /// does. The wipe itself is not observable once the buffer is dropped;
+    /// this pins what each path still produces.
+    #[test]
+    fn a_reseal_of_a_plain_value_tombstones_an_erased_subject_and_seals_a_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sealer(dir.path());
+        s.set_on(true);
+        let secret = b"a plain value written in mode off";
+        assert_eq!(s.erase("user:11", 1).unwrap(), 0);
+        let mut erased = val(Some("user:11"), secret);
+        assert_eq!(
+            s.reseal_value(&mut erased, Some(0), &counter_fill(), 1)
+                .unwrap(),
+            ResealOp::Tombstone
+        );
+        assert!(
+            matches!(s.open(&erased), Opened::Erased { .. }),
+            "{erased:?}"
+        );
+        let mut live = val(Some("user:12"), secret);
+        assert_eq!(
+            s.reseal_value(&mut live, None, &counter_fill(), 2).unwrap(),
+            ResealOp::Sealed
+        );
+        assert!(matches!(live.value, Some(pb::sealable::Value::Sealed(_))));
+        assert_eq!(s.open(&live).bytes(), Some(&secret[..]));
     }
 
     #[test]
