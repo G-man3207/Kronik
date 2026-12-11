@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A follower's gateway admits connections and request bodies as the
+  leader's gateway does (#1542).** A member that followed shard 0 accepted
+  every connection on the gateway port. Its HTTP/1 server had no timer, so a
+  request head never timed out, and it read each request body into memory,
+  up to 64 MiB, for as long as the client took. Slow clients could fill the
+  memory or the descriptor table of the followers, which are Raft voters.
+  A follower now holds at most as many connections as the leader's gateway
+  under the same open-file limit, and a connection past that waits until
+  another one closes. It closes a connection whose request head does not
+  arrive within 10 seconds, and answers `BAD_REQUEST` when a body sends
+  nothing for 30 seconds. A body that cannot be read is `BAD_REQUEST`, no
+  longer `PAYLOAD_TOO_LARGE`.
+
 - **A follower's catch-up no longer has an append refused after each one
   that went short of 8 MiB (#1541).** The leader named up to 512 entries per
   append and moved its cursor for the follower past all of them, then sent
