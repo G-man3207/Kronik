@@ -1,6 +1,7 @@
 //! #228: a fire already taken must not run, or delete, a later schedule of
 //! the same timer id. Cancel still suppresses the taken fire. Also what a
-//! start does with the timers `state.db` holds (#1243, #1653).
+//! start and a rebase reload do with the timers `state.db` holds (#1243,
+//! #1653, #1654).
 
 use std::time::Duration;
 
@@ -487,5 +488,181 @@ fn a_start_orders_an_overdue_timer_by_when_a_message_was_released() {
                 );
             }
         });
+    }
+}
+
+/// A job's input as a queue or the log shows it: a timer by its due time,
+/// a message another turn sent by its sent time, else by its causal root.
+fn label(input: Option<&pb::Input>, key: Option<&pb::CausalKey>) -> String {
+    match input.and_then(|i| i.kind.as_ref()) {
+        Some(pb::input::Kind::Timer(t)) => format!("timer@{}", t.due_ms),
+        Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Actor as i32 => {
+            format!("message@{}", m.sent_logical_time_ms)
+        }
+        _ => key.map(|k| k.root.clone()).unwrap_or_default(),
+    }
+}
+
+fn queued(node: &Node, actor: &ActorRef) -> Vec<String> {
+    super::lock(&node.actors)
+        .get(actor)
+        .map_or_else(Vec::new, |slot| {
+            slot.queue
+                .iter()
+                .map(|job| label(Some(&job.input), Some(&job.causal_key)))
+                .collect()
+        })
+}
+
+/// What `counter/<key>` ran from `from` on, as [`label`] names its inputs.
+async fn ran_since(node: &Node, from: u64, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    node.reader()
+        .read(from, node.applied_lsn(), |c| {
+            if let Record::TurnRecord(t) = &c.record
+                && t.actor.as_ref().is_some_and(|a| a.key == key)
+            {
+                out.push(label(t.input.as_ref(), t.causal_key.as_ref()));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    out
+}
+
+/// #1654: a rebase reload queues the rebased mailbox and the timers already
+/// due as a start does (#1653), among the root inputs that wait in the
+/// queues. `counter/a`'s timers run behind a message released before their
+/// due times and ahead of one released after them, whose sender started
+/// before them; `counter/b`'s is due after every message was released;
+/// `counter/c`'s queued fire is stale, as the rebased state has that timer
+/// at another due time. A root input that waited behind a timer stays
+/// behind it, one that waited ahead of it stays ahead, and the timer loop
+/// does not queue the timers again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebase_reload_queues_an_overdue_timer_where_it_was_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        dir.path(),
+        NodeConfig::default(),
+    )
+    .await
+    .unwrap();
+    node.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    let a = ActorRef::parse("counter/a").unwrap();
+    let b = ActorRef::parse("counter/b").unwrap();
+    let c = ActorRef::parse("counter/c").unwrap();
+    // The rebased state: timers 7 and 8 of `counter/a` due at 200 and 230,
+    // timer 7 of `counter/b` due at 300; to `counter/a`, a message sent at
+    // 100 and released at 120, and one sent at 150 and released at 250.
+    // Timer 7 of `counter/c`, due at 200, is moved to 260 below.
+    for (key, id, due) in [("a", 7, 200), ("a", 8, 230), ("b", 7, 300), ("c", 7, 200)] {
+        let timer = vec![schedule(id, due, "increment", "")];
+        node.commit(turn(&format!("{key}-timer-{id}"), key, 1, timer))
+            .await
+            .unwrap();
+    }
+    node.commit(sending("a-early", "a", 100, 120))
+        .await
+        .unwrap();
+    node.commit(sending("a-late", "a", 150, 250)).await.unwrap();
+    // The queues: root inputs ahead of, between and behind the timers.
+    let root = |actor: &ActorRef, id: &str| {
+        let get = pb::MessageInput {
+            source: pb::MessageSource::Operator as i32,
+            msg: Some(pb::Message {
+                name: "get".into(),
+                body: plain(b""),
+                ..Default::default()
+            }),
+            message_id: id.into(),
+            audit: Some(audit()),
+            ..Default::default()
+        };
+        let input = pb::Input {
+            kind: Some(pb::input::Kind::Message(get)),
+        };
+        let origin = super::OperationOrigin::Internal;
+        node.start_root(actor.clone(), id.into(), input, None, origin)
+    };
+    let mut replies = vec![root(&a, "ahead")];
+    arm(&node, &a, 7, 200);
+    arm(&node, &b, 7, 300);
+    arm(&node, &c, 7, 200);
+    until(&node, "the timers queued", || {
+        node.queued_jobs(&a) == 2 && node.queued_jobs(&b) == 1 && node.queued_jobs(&c) == 1
+    })
+    .await;
+    replies.extend([
+        root(&a, "behind"),
+        root(&b, "b-behind"),
+        root(&c, "c-behind"),
+    ]);
+    arm(&node, &a, 8, 230);
+    until(&node, "the second timer queued", || {
+        node.queued_jobs(&a) == 4
+    })
+    .await;
+    replies.push(root(&a, "behind2"));
+    let later = vec![schedule(7, 260, "increment", "")];
+    node.commit(turn("c-reschedule", "c", 2, later))
+        .await
+        .unwrap();
+    assert_eq!(
+        queued(&node, &a),
+        ["ahead", "timer@200", "behind", "timer@230", "behind2"]
+    );
+    assert_eq!(queued(&node, &b), ["timer@300", "b-behind"]);
+    assert_eq!(queued(&node, &c), ["timer@200", "c-behind"]);
+
+    node.reload_after_rebase().unwrap();
+    let expected: [(&ActorRef, &[&str]); 3] = [
+        (
+            &a,
+            &[
+                "ahead",
+                "message@100",
+                "timer@200",
+                "behind",
+                "timer@230",
+                "behind2",
+                "message@150",
+            ],
+        ),
+        (&b, &["timer@300", "b-behind"]),
+        (&c, &["c-behind", "timer@260"]),
+    ];
+    for (actor, order) in expected {
+        assert_eq!(queued(&node, actor), order, "{actor}");
+    }
+    // The timer loop runs, and queues none of the timers again.
+    node.env().clock.sleep(Duration::from_millis(50)).await;
+    for (actor, order) in expected {
+        assert_eq!(queued(&node, actor), order, "{actor}");
+    }
+
+    let from = node.applied_lsn() + 1;
+    drop(drain);
+    for reply in replies {
+        reply.await.unwrap().unwrap();
+    }
+    until(&node, "the restored queues", || {
+        node.store().db().mailbox().unwrap().is_empty()
+            && node.store().db().timers(None).unwrap().is_empty()
+            && node.actors_idle()
+    })
+    .await;
+    for (actor, order) in expected {
+        assert_eq!(ran_since(&node, from, &actor.key).await, order, "{actor}");
     }
 }
