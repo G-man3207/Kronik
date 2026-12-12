@@ -113,7 +113,9 @@ pub(crate) struct GcState {
     pub(crate) erasing: tokio::sync::Mutex<()>,
 }
 
-fn blob_error(e: BlobError) -> ApiError {
+/// A blob store error as the API reports it: `STORAGE_CORRUPT` for a file
+/// that fails a check, `BLOB_STORE_FULL` for a full store, else internal.
+pub fn blob_error(e: BlobError) -> ApiError {
     match e {
         BlobError::Corrupt { .. } => ApiError::new(ErrorCode::StorageCorrupt, e.to_string()),
         BlobError::StoreFull { .. } => ApiError::new(ErrorCode::BlobStoreFull, e.to_string()),

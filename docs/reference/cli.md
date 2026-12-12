@@ -3095,6 +3095,8 @@ silent for an hour, while it counts or between two parts of the body.
 `--json` prints the hash, path and bytes written, with `-o` only. Only
 blobs that a record within retention or the state references can be read:
 `BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an erased subject's blob.
+A blob file that fails its check is `STORAGE_CORRUPT`; one the daemon
+cannot read is `INTERNAL`, with the I/O error.
 
 ```text
 $ kronik blobs get b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9 -o report.pdf

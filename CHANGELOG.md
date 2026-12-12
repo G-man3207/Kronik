@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A blob download reports a read error as `INTERNAL`, not
+  `STORAGE_CORRUPT` (#1620).** `GET /v1/blobs/{hash}/content`
+  (`kronik blobs get`) counts the blob before it sends a byte, and answered
+  every failure to read a frame in that pass with `STORAGE_CORRUPT` and the
+  hint to stop the daemon and keep the data directory. That included a
+  blob file that could not be read. The pass now maps the error as the
+  blob endpoints do before the file is open: a frame that fails its check
+  is still `STORAGE_CORRUPT`, a full blob store is `BLOB_STORE_FULL`, and
+  any other error is `INTERNAL` with the blob store's message, e.g.
+  `blob store I/O failed: reading a blob: …`. A normal download is
+  unchanged.
+
 - **Actor history reports a log I/O error as `INTERNAL`, not
   `STORAGE_CORRUPT` (#1619).** `GET /v1/actors/{kind}/{key}/history`
   (`kronik history`) answered every failure to read a turn's record with
