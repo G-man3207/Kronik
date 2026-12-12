@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): an actor's blobs are listed on every shard (#1621).**
+  `GET /v1/actors/{kind}/{key}/blobs` (`kronik blobs list --actor`) for an
+  actor on a shard above 0 answered `NOT_IMPLEMENTED`, though
+  `kronik actors inspect` of the same actor showed how many blobs it holds.
+  Shard 0's API now sends the list to the node that leads the actor's shard,
+  as it does the actor's state, history and timers: the answer is that
+  shard's holds, a page at a time with `--after` and `--limit`, and the
+  subject only with `pii:read`. An actor on shard 0 is unchanged.
+
 - **A blob download reports a read error as `INTERNAL`, not
   `STORAGE_CORRUPT` (#1620).** `GET /v1/blobs/{hash}/content`
   (`kronik blobs get`) counts the blob before it sends a byte, and answered

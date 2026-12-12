@@ -1,9 +1,10 @@
 //! The API's lists on a cluster of several shards (M16, #1074): every
 //! shard's actors, dead letters and events, and a resend on the dead
-//! letter's own shard; and the connections of every shard, with an
-//! operator's close (#1075). Two local nodes stand in for the nodes of shards 0
-//! and 1; `Shards` sends shard 0's requests to shard 1's node as the
-//! cluster's members do over the cluster port.
+//! letter's own shard; the connections of every shard, with an operator's
+//! close (#1075); and the blobs an actor of another shard holds (#1621).
+//! Two local nodes stand in for the nodes of shards 0 and 1; `Shards` sends
+//! shard 0's requests to shard 1's node as the cluster's members do over the
+//! cluster port.
 
 // Test helpers outside #[test] functions may unwrap too, and tests poll
 // with tokio's sleep.
@@ -20,7 +21,7 @@ use kronik_core::ids::ActorRef;
 use kronik_fleet::events::Identity;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::connections::RecordingTransport;
-use kronik_sched::{Node, NodeConfig, start_local};
+use kronik_sched::{BlobsConfig, Node, NodeConfig, start_local};
 use serde_json::{Value, json};
 
 mod common;
@@ -681,6 +682,105 @@ async fn a_resend_on_another_shard_answers_scrubbed() {
         "{v}"
     );
     assert!(!v.to_string().contains(SECRET), "{v}");
+}
+
+/// #1621: the blobs an actor of another shard holds are listed by that
+/// shard's node, a page at a time, with the subject only for `pii:read`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_of_another_shard_lists_its_blobs() {
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut nodes = Vec::new();
+    for (shard, dir) in [(0, &dir0), (1, &dir1)] {
+        let config = NodeConfig {
+            shard,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        };
+        let env = Env::real(tokio::runtime::Handle::current());
+        let node = start_local(env, dir.path(), config).await.unwrap();
+        let local = Api::new(node.clone());
+        let deploy = json!({"wasm_base64": wasm("media"), "reason": "deploy"});
+        let (s, v) = call(&local, "POST", "/v1/deployments", deploy).await;
+        assert_eq!(s, 200, "{v}");
+        nodes.push((node, local));
+    }
+    // media/one-a holds two blobs on shard 1 and media/a one on shard 0.
+    let put = |size: u32| {
+        let name = format!("put?size={size}");
+        json!({"name": name, "subject": "user:1", "reason": "put"})
+    };
+    let messages = "/v1/actors/media/one-a/messages";
+    for size in [3000, 2000] {
+        let (s, v) = call(&nodes[1].1, "POST", messages, put(size)).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    let (s, v) = call(
+        &nodes[0].1,
+        "POST",
+        "/v1/actors/media/a/messages",
+        put(1000),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let shards = Arc::new(Shards {
+        nodes: nodes.iter().map(|(node, _)| node.clone()).collect(),
+        records: AtomicUsize::new(0),
+    });
+    let node0 = nodes[0].0.clone();
+    let api = Api::new(node0.clone()).with_shards(shards.clone());
+
+    let (s, v) = settled(&api, "GET", "/v1/actors/media/one-a", Value::Null).await;
+    assert_eq!((s, &v["blobs"]["held"]), (200, &json!(2)), "{v}");
+    let list = "/v1/actors/media/one-a/blobs";
+    let (s, all) = call(&api, "GET", list, Value::Null).await;
+    assert_eq!(s, 200, "{all}");
+    let (_, local) = call(&nodes[1].1, "GET", list, Value::Null).await;
+    assert_eq!(all, local);
+    assert_eq!(all["blobs"].as_array().unwrap().len(), 2, "{all}");
+    assert_eq!(all["next"], Value::Null, "{all}");
+    for b in all["blobs"].as_array().unwrap() {
+        assert!(b["hash"].as_str().unwrap().starts_with("b3s:"), "{all}");
+        assert_eq!(b["subject"], "user:1", "{all}");
+    }
+    let mut sizes: Vec<u64> = all["blobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["size"].as_u64().unwrap())
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, [2000, 3000], "{all}");
+    // A page of one, then the rest after its `next`.
+    let (s, page) = call(&api, "GET", &format!("{list}?limit=1"), Value::Null).await;
+    assert_eq!(s, 200, "{page}");
+    let next = page["next"].as_str().unwrap();
+    assert_eq!(ids(&page["blobs"], "hash"), [next], "{page}");
+    let (_, rest) = call(&api, "GET", &format!("{list}?after={next}"), Value::Null).await;
+    assert_eq!(rest["blobs"], json!([all["blobs"][1].clone()]), "{rest}");
+    assert_eq!(rest["next"], Value::Null, "{rest}");
+
+    // Without `pii:read` the holds come without their subject.
+    let reader = Api::new(node0.clone())
+        .with_shards(shards)
+        .with_authenticator(Arc::new(common::Reader(node0.clone())));
+    let (s, v) = call(&reader, "GET", list, Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(ids(&v["blobs"], "hash"), ids(&all["blobs"], "hash"), "{v}");
+    assert!(
+        v["blobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["subject"].is_null()),
+        "{v}"
+    );
+
+    // Shard 0's actor is listed by shard 0's node, as before.
+    let (s, v) = call(&api, "GET", "/v1/actors/media/a/blobs", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let (_, local) = call(&nodes[0].1, "GET", "/v1/actors/media/a/blobs", Value::Null).await;
+    assert_eq!(v, local);
+    assert_eq!(v["blobs"][0]["size"], 1000, "{v}");
 }
 
 /// Opens a connection to `room/<key>` and attaches a client to it.

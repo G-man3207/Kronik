@@ -1054,8 +1054,8 @@ impl Api {
 
     /// A read shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::read`]), already authorized there: an actor's state,
-    /// history or timers, a turn, a connection, or a page of the shard's
-    /// actors, dead letters or connections, scrubbed of `secrets`.
+    /// history, timers or blob holds, a turn, a connection, or a page of the
+    /// shard's actors, dead letters or connections, scrubbed of `secrets`.
     pub async fn read_shard(
         node: Arc<Node>,
         path: &str,
@@ -1081,6 +1081,7 @@ impl Api {
                 ["v1", "actors", kind, key] => self.inspect(kind, key, pii),
                 ["v1", "actors", kind, key, "history"] => self.history(kind, key, &q, pii).await,
                 ["v1", "actors", kind, key, "timers"] => self.timers(kind, key),
+                ["v1", "actors", kind, key, "blobs"] => self.actor_blobs(kind, key, &q, pii),
                 ["v1", "turns", id] => self.main_turn(id, pii).await,
                 ["v1", "actors"] => self.actors(&q),
                 ["v1", "dead-letters"] => self.dead_letters(&q, pii),
