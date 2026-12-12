@@ -2350,53 +2350,71 @@ impl Node {
             Timer((ActorRef, u64, u64)),
             Message(Box<kronik_store::db::MailboxRow>),
         }
-        // One hold of the wheel resets it and takes every timer due, so the
-        // timer loop, which keeps running, queues none of them after the
-        // messages.
-        let mut order = Vec::new();
+        let mut gone = Vec::new();
         {
+            // The wheel stays locked until the restored timers and messages
+            // are queued (wheel, then actors): the timer loop, which keeps
+            // running, takes none of the timers due now, and queues one that
+            // comes due meanwhile behind them, as at a start. The timers are
+            // queued from the rows read above: `fire_timer` would read each
+            // again and can lock the wheel.
             let now = self.timer_now();
             let mut w = lock(&self.wheel);
             *w = Wheel::default();
-            for t in &timers {
+            let mut rows = HashMap::new();
+            for t in timers {
                 w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
+                rows.insert((t.actor.clone(), t.timer_id), t);
             }
+            let mut order = Vec::new();
             for row in mailbox {
                 let due = w.take_due_by(release_time(&row).min(now.logical_ms));
                 order.extend(due.into_iter().map(Restored::Timer));
                 order.push(Restored::Message(Box::new(row)));
             }
             order.extend(w.take_due(now).into_iter().map(Restored::Timer));
-        }
-        let fires: HashMap<(ActorRef, u64, u64), usize> = order
-            .iter()
-            .enumerate()
-            .filter_map(|(i, restored)| match restored {
-                Restored::Timer(timer) => Some((timer.clone(), i)),
-                Restored::Message(_) => None,
-            })
-            .collect();
-        // Root inputs to queue right after the item of `order` they follow.
-        let mut behind: HashMap<usize, Vec<(ActorRef, Job)>> = HashMap::new();
-        let mut gone = Vec::new();
-        for (actor, slot) in lock(&self.actors).iter_mut() {
-            // The last in `order` of the timers queued ahead of this job.
-            let mut after = None;
-            for job in std::mem::take(&mut slot.queue) {
-                if let Some(pb::input::Kind::Timer(t)) = &job.input.kind
-                    && job.is_state_job()
-                {
-                    let fire = fires.get(&(actor.clone(), t.timer_id, t.due_ms));
-                    after = after.max(fire.copied());
-                    continue;
+            let fires: HashMap<(ActorRef, u64, u64), usize> = order
+                .iter()
+                .enumerate()
+                .filter_map(|(i, restored)| match restored {
+                    Restored::Timer(timer) => Some((timer.clone(), i)),
+                    Restored::Message(_) => None,
+                })
+                .collect();
+            // Root inputs to queue right after the item of `order` they follow.
+            let mut behind: HashMap<usize, Vec<(ActorRef, Job)>> = HashMap::new();
+            for (actor, slot) in lock(&self.actors).iter_mut() {
+                // The last in `order` of the timers queued ahead of this job.
+                let mut after = None;
+                for job in std::mem::take(&mut slot.queue) {
+                    if let Some(pb::input::Kind::Timer(t)) = &job.input.kind
+                        && job.is_state_job()
+                    {
+                        let fire = fires.get(&(actor.clone(), t.timer_id, t.due_ms));
+                        after = after.max(fire.copied());
+                        continue;
+                    }
+                    match job.resend_of() {
+                        _ if job.is_state_job() => {}
+                        Some(lsn) if gone_letters.contains(&lsn) => gone.push((lsn, job)),
+                        _ => match after {
+                            Some(i) => behind.entry(i).or_default().push((actor.clone(), job)),
+                            None => slot.queue.push_back(job),
+                        },
+                    }
                 }
-                match job.resend_of() {
-                    _ if job.is_state_job() => {}
-                    Some(lsn) if gone_letters.contains(&lsn) => gone.push((lsn, job)),
-                    _ => match after {
-                        Some(i) => behind.entry(i).or_default().push((actor.clone(), job)),
-                        None => slot.queue.push_back(job),
-                    },
+            }
+            for (i, restored) in order.into_iter().enumerate() {
+                match restored {
+                    Restored::Timer((actor, id, _)) => {
+                        if let Some(row) = rows.remove(&(actor.clone(), id)) {
+                            self.enqueue(actor, self.timer_job(row));
+                        }
+                    }
+                    Restored::Message(row) => self.enqueue_mailbox(*row),
+                }
+                for (actor, job) in behind.remove(&i).into_iter().flatten() {
+                    self.enqueue(actor, job);
                 }
             }
         }
@@ -2404,15 +2422,6 @@ impl Node {
             lock(&self.resending).remove(&lsn);
             if let Some(reply) = job.reply {
                 let _ = reply.send(Err(dead_letter_gone(lsn)));
-            }
-        }
-        for (i, restored) in order.into_iter().enumerate() {
-            match restored {
-                Restored::Timer((actor, id, due_ms)) => self.fire_timer(actor, id, due_ms),
-                Restored::Message(row) => self.enqueue_mailbox(*row),
-            }
-            for (actor, job) in behind.remove(&i).into_iter().flatten() {
-                self.enqueue(actor, job);
             }
         }
         self.wheel_notify.notify_one();
@@ -4896,28 +4905,30 @@ impl Node {
             self.timer_done(&actor, id);
             return;
         }
+        self.enqueue(actor, self.timer_job(row));
+    }
+
+    /// The turn that fires the timer `row`.
+    fn timer_job(&self, row: kronik_store::db::TimerRow) -> Job {
         let subject = body_subject(Some(&row.msg));
         let input = pb::Input {
             kind: Some(pb::input::Kind::Timer(pb::TimerInput {
-                timer_id: id,
+                timer_id: row.timer_id,
                 msg: Some(row.msg),
-                due_ms,
+                due_ms: row.due_ms,
                 scheduled_by: self.turn_id(row.lsn).to_string(),
             })),
         };
-        self.enqueue(
-            actor,
-            Job {
-                input,
-                causal_key: row.causal_key,
-                parent_time: due_ms,
-                subject,
-                reply: None,
-                rerun: None,
-                origin: OperationOrigin::Internal,
-                born: Born::Lsn(row.lsn),
-            },
-        );
+        Job {
+            input,
+            causal_key: row.causal_key,
+            parent_time: row.due_ms,
+            subject,
+            reply: None,
+            rerun: None,
+            origin: OperationOrigin::Internal,
+            born: Born::Lsn(row.lsn),
+        }
     }
 
     /// The configuration of the current epoch.
