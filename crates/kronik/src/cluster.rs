@@ -2037,6 +2037,26 @@ fn as_run_error(unanswered: Unanswered) -> kronik_core::error::ApiError {
     }
 }
 
+/// The body of `/run/<shard>`. The cluster port reads at most
+/// [`transport::MAX_BODY`] of it and refuses a larger one every time, so
+/// such jobs are `PAYLOAD_TOO_LARGE`, neither encoded nor sent (#1646).
+fn run_body(jobs: Jobs, shard: u32) -> Result<Bytes, kronik_core::error::ApiError> {
+    use kronik_core::error::{ApiError, ErrorCode};
+    use prost::Message as _;
+    let len = jobs.encoded_len();
+    if len > transport::MAX_BODY {
+        return Err(ApiError::new(
+            ErrorCode::PayloadTooLarge,
+            format!(
+                "inputs of {len} bytes for shard {shard} are more than the {} bytes the \
+                 cluster port takes",
+                transport::MAX_BODY
+            ),
+        ));
+    }
+    Ok(Bytes::from(jobs.encode_to_vec()))
+}
+
 /// [`call_leader`] of `shard`, for what its node answers: `NOT_LEADER` when
 /// the request did not get there, another error when it may have.
 async fn call_shard(
@@ -2123,14 +2143,14 @@ impl kronik_sched::ClusterLink for Link {
         let (member, tls) = (self.member.clone(), self.links.client_config());
         let slot = self.prerequisites.slot.clone();
         Box::pin(async move {
+            let keys = member.meta().commit();
+            let body = run_body(Jobs { jobs, keys }, shard)?;
             let leader = leader.ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotLeader,
                     format!("shard {shard} has no leader now"),
                 )
             })?;
-            let keys = member.meta().commit();
-            let body = Bytes::from(Jobs { jobs, keys }.encode_to_vec());
             let path = format!("/run/{shard}");
             // No answer timeout: the inputs wait for their turns to commit,
             // as on the caller's own shard. A call is bounded by its effect
@@ -6638,6 +6658,29 @@ mod tests {
         let n = page.encoded_len();
         assert!(n > transport::MAX_BODY, "{n}");
         assert!(n <= transport::answer_limit("/records/1"), "{n}");
+    }
+
+    /// #1646: the cluster port reads at most `MAX_BODY` of a `/run` body,
+    /// and refuses a larger one every time. Such a batch is
+    /// `PAYLOAD_TOO_LARGE`, which the scheduler does not send again, rather
+    /// than the port's `body too large`, which arrived as `INTERNAL`. A
+    /// body at the limit is sent.
+    #[test]
+    fn a_run_body_over_the_port_limit_is_payload_too_large() {
+        // One job whose `gateway` holds `n` bytes: the body is n + 10
+        // bytes, a tag and a 4-byte length for the field and for the job.
+        let jobs = |n: usize| Jobs {
+            jobs: vec![kronik_sched::RemoteJob {
+                gateway: "g".repeat(n),
+                ..Default::default()
+            }],
+            keys: 0,
+        };
+        let body = run_body(jobs(transport::MAX_BODY - 10), 1).unwrap();
+        assert_eq!(body.len(), transport::MAX_BODY);
+        let refused = run_body(jobs(transport::MAX_BODY - 9), 1).map(|b| b.len());
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::PayloadTooLarge, "{refused:?}");
     }
 
     /// #1415: a blob of an input that cannot be brought before `run_remote`

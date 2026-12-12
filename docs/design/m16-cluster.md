@@ -442,7 +442,15 @@ ADR 0171 records the decisions; this is how they run.
    `OutboxDelivered`, which removes the rows and their pins. The sender's
    charge lasts until its next turn, as a delivery on this shard does
    (ADR 0119). A crash on either side, a lost answer or a leader change
-   leaves the rows; they go again and are answered as delivered. Messages
+   leaves the rows; they go again and are answered as delivered. The
+   cluster port reads at most 64 MiB of a `/run` body (§7), so a batch
+   holds at most 16 MiB of messages unless it holds one: a message that
+   would take the messages before it past that starts the next batch
+   (#1646). A message that alone is larger than the port takes is not
+   sent. The member answers `PAYLOAD_TOO_LARGE`, and the outbox treats that
+   as a refusal by the receiving shard, such as a kind it does not have: it
+   logs the message as refused and keeps its row, which the sender's next
+   start sends again, and the messages behind it go. Messages
    carry the sender's logical time, and the receiver's turn does not go
    below it (I15). The blobs a message, a call
    or a call's answer references are brought into the receiving node's

@@ -2,6 +2,8 @@
 //! sent that it dequeues and then stops at `run_job`'s entry did not begin:
 //! it is answered as not queued, so its sender sends it to the next leader.
 //! A re-run's turn began before: its answer leaves `not_queued` unset.
+//!
+//! #1646: an outbox's batches fit the cluster port.
 
 use kronik_core::env::Env;
 
@@ -59,4 +61,156 @@ async fn a_turn_the_halt_kept_from_beginning_is_answered_not_queued() {
         .await;
     assert!(!done.not_queued, "{done:?}");
     assert_eq!(done.error_code, "UNAVAILABLE", "{done:?}");
+}
+
+/// Shard 1's leader behind the cluster port, which refuses a `/run` body
+/// over 64 MiB with `PAYLOAD_TOO_LARGE`, as `kronik`'s link does, and runs
+/// the rest. It keeps the message ids of each batch it was given, and
+/// fails the test when one comes again: it answers nothing that is worth
+/// another try.
+#[derive(Default)]
+struct Port {
+    batches: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl ClusterLink for Port {
+    fn shards(&self) -> u32 {
+        2
+    }
+
+    fn shard_of(&self, _actor: &ActorRef) -> u32 {
+        1
+    }
+
+    fn barrier_epoch(&self) -> u64 {
+        0
+    }
+
+    fn run(
+        &self,
+        _shard: u32,
+        jobs: Vec<RemoteJob>,
+    ) -> BoxFuture<'static, Result<Vec<RemoteDone>, ApiError>> {
+        // `/run`'s body: each job's tag, length and bytes.
+        let body: usize = jobs
+            .iter()
+            .map(|j| 1 + prost::length_delimiter_len(j.encoded_len()) + j.encoded_len())
+            .sum();
+        let ids: Vec<String> = jobs
+            .iter()
+            .filter_map(|j| j.input.as_ref().and_then(mailbox_message))
+            .collect();
+        let mut batches = lock(&self.batches);
+        let again = ids
+            .iter()
+            .find(|id| batches.iter().flatten().any(|s| s == *id));
+        assert!(again.is_none(), "{again:?} was sent again");
+        batches.push(ids);
+        let n = jobs.len();
+        Box::pin(async move {
+            if body > 64 << 20 {
+                return Err(ApiError::new(
+                    ErrorCode::PayloadTooLarge,
+                    format!("a body of {body} bytes"),
+                ));
+            }
+            Ok(vec![RemoteDone::default(); n])
+        })
+    }
+
+    fn pace(&self, _key: String, _rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+
+    fn secrets(&self) -> BoxFuture<'static, Result<Arc<SecretStore>, ApiError>> {
+        Box::pin(async { Err(internal("no secrets here")) })
+    }
+
+    fn secret(
+        &self,
+        _query: crate::secrets::SecretQuery,
+    ) -> BoxFuture<'static, Result<crate::secrets::SecretAnswer, ApiError>> {
+        Box::pin(async { Err(internal("no secrets here")) })
+    }
+
+    fn privacy(
+        &self,
+        _shard: u32,
+        _query: PrivacyQuery,
+    ) -> BoxFuture<'static, Result<PrivacyAnswer, ApiError>> {
+        Box::pin(async { Err(internal("no privacy here")) })
+    }
+
+    fn gateway(&self, _call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
+        Box::pin(async { Err(internal("no gateway here")) })
+    }
+}
+
+/// A message of `bytes` bytes to `counter/sink` on shard 1, as the outbox
+/// takes it.
+fn message(id: &str, bytes: usize) -> (RemoteJob, String) {
+    let input = pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: pb::MessageSource::Actor as i32,
+            message_id: id.into(),
+            msg: Some(pb::Message {
+                name: "store".into(),
+                body: Some(pb::Sealable::new_plain(None, vec![7; bytes])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    let job = RemoteJob {
+        to: Some(ActorRef::parse("counter/sink").unwrap().to_pb()),
+        input: Some(input),
+        ..RemoteJob::default()
+    };
+    (job, id.to_owned())
+}
+
+/// #1646: the cluster port takes a `/run` body of at most 64 MiB. Seventy
+/// messages of the default 1 MiB limit go in batches it takes, each once
+/// and in order, and one message the port cannot take alone is refused
+/// without holding back the message behind it. The deliveries are recorded
+/// for every message but that one, whose row stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_for_another_shard_goes_in_batches_the_port_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let node = start_local(env.clone(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let mut sent: Vec<String> = (0..70).map(|i| format!("m{i}")).collect();
+    sent.extend(["huge".to_owned(), "last".to_owned()]);
+    let (tx, rx) = mpsc::unbounded_channel();
+    for id in &sent {
+        let bytes = match id.as_str() {
+            "huge" => 64 << 20,
+            "last" => 1,
+            _ => 1 << 20,
+        };
+        tx.send(message(id, bytes)).unwrap();
+    }
+    drop(tx);
+
+    let port = Arc::new(Port::default());
+    let outbox = node.clone().outbox(port.clone(), 1, rx);
+    env.timeout(Duration::from_secs(30), outbox)
+        .await
+        .expect("the outbox stalled");
+
+    let batches = lock(&port.batches).clone();
+    assert_eq!(batches.concat(), sent, "{batches:?}");
+    let mut delivered = Vec::new();
+    let read = node.reader().read(1, node.applied_lsn(), |c| {
+        if let Record::OutboxDelivered(o) = c.record {
+            assert_eq!(o.shard, 1);
+            delivered.extend(o.message_ids);
+        }
+        Ok(())
+    });
+    read.await.unwrap();
+    sent.retain(|id| id != "huge");
+    assert_eq!(delivered, sent);
 }

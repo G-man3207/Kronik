@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: a burst of messages to another shard no longer stalls that
+  shard's outbox (#1646).** A node sent up to 256 messages to another
+  shard in one `/run`, with no byte cap, and the cluster port reads at
+  most 64 MiB of it: 65 messages at the default 1 MiB `message_bytes` were
+  already past that. The port refused the batch, and the outbox sent the
+  same batch again forever, so every later message to that shard waited
+  behind it. A batch now holds at most 16 MiB of messages unless it holds
+  one, so a burst goes in several. A message that alone is more than the
+  port takes, which only a `message_bytes` limit raised to about 64 MiB or
+  more allows, is `PAYLOAD_TOO_LARGE` and is not sent: the sender logs it
+  as refused, keeps its row as for a message the other shard refuses, and
+  delivers the messages behind it. A call or `kronik send` of that size
+  gets `PAYLOAD_TOO_LARGE` at once, where a call was retried until its
+  effect timeout and `kronik send` said the message may have run.
+
 - **Ship: a keystore backup is never named below one in the bucket
   (#1638).** Keystore backups were named by the shipper's clock
   (`keystore/<wall_ms>.bin`), and restore opens the largest name. Once the
