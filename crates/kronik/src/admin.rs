@@ -237,7 +237,7 @@ async fn browser_request(
         )
         .await
         .map_err(|_| ApiError::new(ErrorCode::BadRequest, "admin request body timed out"))?
-        .map_err(|_| ApiError::new(ErrorCode::PayloadTooLarge, too_large))
+        .map_err(|e| kronik_api::server::body_error(&*e, too_large))
     };
     let body = if let Some(captured) = &captured {
         tokio::select! {

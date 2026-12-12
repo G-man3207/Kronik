@@ -312,6 +312,26 @@ pub fn is_blob_content(request: &ApiRequest) -> bool {
 /// The streamed answer for [`is_blob_content`].
 pub use crate::blobs::serve_content as serve_blob_content;
 
+/// A request body's read error from [`Limited`]: a body over the limit is
+/// `PAYLOAD_TOO_LARGE` with `too_large`. One that ends before its length or
+/// its last chunk, or fails to read, is `BAD_REQUEST` with the reason, so a
+/// client does not retry it with less data (#1618).
+pub fn body_error(error: &(dyn std::error::Error + 'static), too_large: &str) -> ApiError {
+    if error.is::<http_body_util::LengthLimitError>() {
+        return ApiError::new(ErrorCode::PayloadTooLarge, too_large);
+    }
+    // hyper names the reason, e.g. a body that ended early, as the source.
+    let mut message = format!("request body could not be read: {error}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    ApiError::new(ErrorCode::BadRequest, message).with_hint(
+        "Send the whole body that the request's Content-Length or chunked encoding announces.",
+    )
+}
+
 /// One connection: HTTP/1.1 requests to the JSON API or to `mount`.
 async fn serve_connection<S>(
     stream: S,
@@ -399,27 +419,16 @@ async fn serve_connection<S>(
             }
             let read = async {
                 let read = Limited::new(body, MAX_REQUEST).collect();
-                if tcp {
-                    match tokio::time::timeout(BODY_TIMEOUT, read).await {
-                        Ok(read) => read.map_err(|_| {
-                            ApiError::new(
-                                ErrorCode::PayloadTooLarge,
-                                "API request body exceeds its limit",
-                            )
-                        }),
-                        Err(_) => Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "API request body timed out",
-                        )),
-                    }
+                let read = if tcp {
+                    tokio::time::timeout(BODY_TIMEOUT, read)
+                        .await
+                        .map_err(|_| {
+                            ApiError::new(ErrorCode::BadRequest, "API request body timed out")
+                        })?
                 } else {
-                    read.await.map_err(|_| {
-                        ApiError::new(
-                            ErrorCode::PayloadTooLarge,
-                            "API request body exceeds its limit",
-                        )
-                    })
-                }
+                    read.await
+                };
+                read.map_err(|e| body_error(&*e, "API request body exceeds its limit"))
             };
             let read = tokio::select! {
                 biased;
@@ -573,5 +582,107 @@ mod acceptor_tests {
             stopped.is_err(),
             "acceptor death cannot leave a serving daemon"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod body_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    type Conns = tokio::sync::mpsc::Sender<(std::os::unix::net::UnixStream, u32)>;
+
+    /// `request` on a new connection, its write half then shut down if
+    /// `shut`, and the answer's status and JSON body. Only a body that ends
+    /// early needs the shutdown: hyper, without half-close, drops the answer
+    /// to a whole request when the shutdown arrives before it.
+    async fn send(conns: &Conns, request: Vec<u8>, shut: bool) -> (u16, serde_json::Value) {
+        let (client, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
+        conns.send((accepted, 0)).await.unwrap();
+        client.set_nonblocking(true).unwrap();
+        let (mut read, mut write) = tokio::net::UnixStream::from_std(client)
+            .unwrap()
+            .into_split();
+        // Written while the answer is read, since a large body does not fit
+        // the socket's buffer; the half is returned because dropping it shuts
+        // it down.
+        let writer = tokio::spawn(async move {
+            let _ = write.write_all(&request).await;
+            if shut {
+                let _ = write.shutdown().await;
+            }
+            write
+        });
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), read.read_to_end(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        let text = String::from_utf8(answer).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (
+            head[9..12].parse().unwrap(),
+            serde_json::from_str(body).unwrap(),
+        )
+    }
+
+    /// A body that ends before its length or its last chunk is a bad request
+    /// with hyper's reason, not "send less data"; one over the limit is still
+    /// too large, and a whole one still arrives (#1618).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_that_ends_early_is_a_bad_request_not_too_large() {
+        let data = tempfile::tempdir().unwrap();
+        let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let node = kronik_sched::start_local(env, data.path(), Default::default())
+            .await
+            .unwrap();
+        let api = Arc::new(Api::new(node));
+        let echo: Mount = Arc::new(|_, request| {
+            Box::pin(async move {
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                response(200, "application/json", body.to_vec())
+            })
+        });
+        let (conns, rx) = tokio::sync::mpsc::channel(1);
+        let _server = tokio::spawn(serve_accepted(rx, api, Some(("/echo", echo))));
+
+        let head = "POST /v1/actors/notes/n/messages HTTP/1.1\r\nHost: local\r\n\
+                    Connection: close\r\n";
+        for (request, reason) in [
+            (
+                format!("{head}Content-Length: 100\r\n\r\nbody"),
+                "end of file before message length reached",
+            ),
+            (
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n"),
+                "unexpected EOF during chunk size line",
+            ),
+        ] {
+            let (status, answer) = send(&conns, request.into_bytes(), true).await;
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(answer["error"]["code"], "BAD_REQUEST", "{answer}");
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert!(message.ends_with(reason), "{answer}");
+            let hint = answer["error"]["hint"].as_str().unwrap();
+            assert!(!hint.contains("Send less data"), "{answer}");
+        }
+
+        let mut oversized =
+            format!("{head}Content-Length: {}\r\n\r\n", MAX_REQUEST + 1).into_bytes();
+        oversized.resize(oversized.len() + MAX_REQUEST + 1, b'x');
+        let (status, answer) = send(&conns, oversized, false).await;
+        assert_eq!(status, 413, "{answer}");
+        assert_eq!(answer["error"]["code"], "PAYLOAD_TOO_LARGE", "{answer}");
+
+        let whole = r#"{"whole":true}"#;
+        let request = format!(
+            "POST /echo HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{whole}",
+            whole.len()
+        );
+        let (status, answer) = send(&conns, request.into_bytes(), false).await;
+        assert_eq!((status, answer), (200, serde_json::json!({"whole": true})));
     }
 }
