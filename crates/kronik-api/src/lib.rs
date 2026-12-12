@@ -2217,7 +2217,7 @@ impl Api {
                     .reader()
                     .read_at(r.pos)
                     .await
-                    .map_err(|e| ApiError::new(ErrorCode::StorageCorrupt, e.to_string()))?;
+                    .map_err(kronik_sched::log_err)?;
                 // A rebased turn (M13) is a turn of the history too.
                 let Some(t) = c.record.turn() else {
                     continue;

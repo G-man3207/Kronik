@@ -62,7 +62,7 @@ pub use node::cluster::{Cluster, ClusterLink, RemoteDone, RemoteJob, copied_epoc
 pub use node::{
     BodyPolicy, CodeSwitch, DeployResult, ExportResume, Ingress, IngressExtras, METHODS, Node,
     NodeParts, Probe, ReplaceSegment, RouteEntry, ShardReadPoint, ShardReader, ShardRecordPage,
-    StartError, SystemAudit, Waiter, body_subject,
+    StartError, SystemAudit, Waiter, body_subject, log_err,
 };
 pub use privacy::shard::{PrivacyAnswer, PrivacyQuery};
 pub use privacy::{ErasureDone, PrivacyModeChange};

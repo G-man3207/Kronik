@@ -246,6 +246,82 @@ async fn next_is_set_only_when_another_row_follows() {
     assert_eq!(v["next"], Value::Null, "{v}");
 }
 
+/// A log read that fails with an I/O error is `INTERNAL` with the log's
+/// message, not `STORAGE_CORRUPT` and its hint to stop the daemon; a record
+/// that fails its check is still `STORAGE_CORRUPT`. History and the turn
+/// route make the same split (#1619).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_read_is_corrupt_only_when_the_record_is() {
+    fn segments(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                segments(&path, out);
+            } else if path.extension().is_some_and(|x| x == "seg") {
+                out.push(path);
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(Api::new(start_node(dir.path()).await));
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("counter"), "reason": "deploy"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/actors/counter/a/messages",
+        json!({"name": "increment", "reason": "t"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let history = "/v1/actors/counter/a/history".to_owned();
+    let (s, v) = call(&api, "GET", &history, Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let turn = format!("/v1/turns/{}", v["turns"][0]["turn_id"].as_str().unwrap());
+    let mut segs = Vec::new();
+    segments(dir.path(), &mut segs);
+    assert!(!segs.is_empty());
+
+    // The segments are gone under the daemon: opening one fails.
+    for seg in &segs {
+        std::fs::rename(seg, seg.with_extension("moved")).unwrap();
+    }
+    for path in [&history, &turn] {
+        let (s, v) = call(&api, "GET", path, Value::Null).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (500, Some("INTERNAL")),
+            "{path}: {v}"
+        );
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("log I/O failed"), "{path}: {v}");
+        assert!(!v.to_string().contains("Stop the daemon"), "{path}: {v}");
+    }
+
+    // Back, with every byte inverted: the entry fails its check.
+    for seg in &segs {
+        let mut bytes = std::fs::read(seg.with_extension("moved")).unwrap();
+        bytes.iter_mut().for_each(|b| *b = !*b);
+        std::fs::write(seg, bytes).unwrap();
+    }
+    for path in [&history, &turn] {
+        let (s, v) = call(&api, "GET", path, Value::Null).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (500, Some("STORAGE_CORRUPT")),
+            "{path}: {v}"
+        );
+        let hint = v["error"]["hint"].as_str().unwrap();
+        assert!(hint.starts_with("Stop the daemon"), "{path}: {v}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m2_endpoints() {
     let dir = tempfile::tempdir().unwrap();

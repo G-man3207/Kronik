@@ -73,7 +73,7 @@ pub(crate) fn store_err(e: StoreError) -> ApiError {
 }
 
 /// A log read's error: `STORAGE_CORRUPT` for a corrupt record, else internal.
-pub(crate) fn log_err(e: LogError) -> ApiError {
+pub fn log_err(e: LogError) -> ApiError {
     match e {
         LogError::Corrupt(m) => ApiError::new(ErrorCode::StorageCorrupt, m),
         other => internal(other),
