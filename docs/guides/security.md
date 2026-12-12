@@ -41,17 +41,17 @@ repository root says how to report a vulnerability.
   buffers shares one budget: guest logs and stdout/stderr, state writes,
   messages and timers. The budget is the kind's memory limit (64 MiB by
   default, at most 1 GiB), counted with 128 bytes of bookkeeping per
-  buffered entry and the subject copied onto each message, timer and
-  response header. A turn that passes it fails with `TURN_TOO_LARGE` before
-  the daemon's memory grows further, and commits none of its writes,
-  messages or timers (the entries logged up to the budget remain for
-  diagnosis). A response is also limited to 64 headers of 16 KiB together,
-  and one `state.keys` call to 100,000 keys of 16 MiB together, which the
-  host stops reading past.
+  buffered entry and the subject copied onto each message, timer,
+  response header and open accept header. A turn that passes it fails with
+  `TURN_TOO_LARGE` before the daemon's memory grows further, and commits
+  none of its writes, messages or timers (the entries logged up to the
+  budget remain for diagnosis). A response is also limited to 64 headers
+  of 16 KiB together, and one `state.keys` call to 100,000 keys of 16 MiB
+  together, which the host stops reading past.
   A hostile actor therefore cannot make one turn allocate gigabytes of host
   memory through `log.emit`, `state.set`, `messaging.send`,
-  `timers.schedule` or a subject copied onto every response header; see
-  [ADR 0149](../adr/0149-bounded-host-buffers-per-turn.md).
+  `timers.schedule` or a subject copied onto every response or accept
+  header; see [ADR 0149](../adr/0149-bounded-host-buffers-per-turn.md).
 - **Default deny (I6, M2).** An actor can do nothing beyond its own state,
   its messages and its timers until the operator grants a capability:
   `http:<host>` or `http:*.<suffix>` for outgoing HTTP (an IPv6 literal may

@@ -438,9 +438,9 @@ fn within_key_caps(keys: &[String]) -> wasmtime::Result<()> {
 }
 
 /// The bytes one turn has copied into host-side buffers (logs, state writes,
-/// messages, timers and the subject on each response header). Refused growth
-/// traps the turn with `TURN_TOO_LARGE` before it can grow the daemon's RSS
-/// without bound.
+/// messages, timers and the subject on each response or accept header).
+/// Refused growth traps the turn with `TURN_TOO_LARGE` before it can grow the
+/// daemon's RSS without bound.
 #[derive(Clone)]
 pub(crate) struct HostBudget {
     used: Arc<AtomicUsize>,

@@ -134,3 +134,14 @@ the turn's own deletions, so the outcome depends only on the state at turn
 start and the turn's calls, as in a replay. The cap is not a setting: it
 is the same for every kind and every replay. A per-actor limit on the keys
 stored, and SQL results (ADR 0005), are outside it.
+
+## Amendment (2026-12-11): an open accept's headers are charged too
+
+An open accept seals each handshake header's value with the turn's subject,
+as a response does, but the first amendment charged only response headers
+(#1579). A budget that rejected a response committed an accept with the
+same headers and subject. An accept is now charged one copy of the turn's
+subject per header, after its other checks and before the outcome is
+built, and fails with `TURN_TOO_LARGE` past the budget; the connection does
+not open. An accept without a subject charges nothing. The 64-header and
+16 KiB caps, and frames and closes, are unchanged.

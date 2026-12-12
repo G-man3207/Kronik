@@ -444,8 +444,9 @@ enum Answer {
 
 /// The outcome of an open turn that answered (M24 §4.2). An accept is
 /// checked before the turn is recorded: its subprotocol is one the client
-/// offered (none for SSE), its headers are valid and its subject is one. A
-/// refusal is an HTTP response with a final status.
+/// offered (none for SSE), its headers are valid, its subject is one, and
+/// each header is charged for the turn subject copied onto it. A refusal is
+/// an HTTP response with a final status.
 fn open_outcome(
     reply: conn_wit::OpenReply,
     offered: &[String],
@@ -507,6 +508,15 @@ fn open_outcome(
                 && !kronik_proto::blobs::valid_subject(s)
             {
                 return bad(kronik_proto::blobs::invalid_subject("the open's accept", s));
+            }
+            // Each header's value is sealed with the turn's subject, as a
+            // response header's is, and charged the same way (#1579).
+            let copies = subject
+                .as_ref()
+                .map_or(0, String::len)
+                .saturating_mul(accept.headers.len());
+            if let Err(e) = budget.charge(copies, "accept headers") {
+                return classify_error(&e, false);
             }
             pb::Outcome {
                 kind: pb::OutcomeKind::Committed as i32,
@@ -1150,6 +1160,77 @@ mod tests {
 
         // No subject: the header copies cost nothing, even on an empty budget.
         let plain = response(vec![hdr("a", "b")], None, 0);
+        assert_eq!(plain.kind, pb::OutcomeKind::Committed as i32, "{plain:?}");
+    }
+
+    fn accept_headers(
+        headers: Vec<types::Header>,
+        subject: Option<String>,
+        bytes: usize,
+    ) -> pb::Outcome {
+        let budget = HostBudget::new(bytes);
+        open_outcome(
+            conn_wit::OpenReply::Accept(conn_wit::Accept {
+                subprotocol: None,
+                headers,
+                subject: None,
+            }),
+            &[],
+            conn_wit::Protocol::Websocket,
+            subject,
+            1 << 20,
+            None,
+            &budget,
+        )
+    }
+
+    /// #1579: an open accept charges each handshake header for the turn
+    /// subject copied onto it, as a response does.
+    #[test]
+    fn an_accept_charges_its_subject_like_a_response() {
+        let subject = "a".repeat(kronik_proto::blobs::MAX_SUBJECT_BYTES);
+        let headers = || vec![hdr("a", "b"), hdr("c", "d")];
+        let over_budget = accept_headers(
+            headers(),
+            Some(subject.clone()),
+            kronik_proto::blobs::MAX_SUBJECT_BYTES,
+        );
+        assert_eq!(over_budget.kind, pb::OutcomeKind::Trap as i32);
+        assert_eq!(over_budget.error_code, "TURN_TOO_LARGE");
+        assert!(over_budget.output.is_none(), "{over_budget:?}");
+        assert!(
+            over_budget.message.contains("accept headers"),
+            "{}",
+            over_budget.message
+        );
+        // The response with the same headers, subject and budget agrees.
+        let response = response(
+            headers(),
+            Some(subject.clone()),
+            kronik_proto::blobs::MAX_SUBJECT_BYTES,
+        );
+        assert_eq!(response.error_code, "TURN_TOO_LARGE");
+
+        // Exactly two copies fit.
+        let ok = accept_headers(
+            headers(),
+            Some(subject.clone()),
+            2 * kronik_proto::blobs::MAX_SUBJECT_BYTES,
+        );
+        assert_eq!(ok.kind, pb::OutcomeKind::Committed as i32, "{ok:?}");
+        let Some(pb::outcome::Output::Accept(got)) = &ok.output else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(
+            got.headers[1]
+                .value
+                .as_ref()
+                .and_then(|v| v.subject.as_deref()),
+            Some(subject.as_str())
+        );
+
+        // No subject: the header copies cost nothing, even on an empty budget.
+        let plain = accept_headers(headers(), None, 0);
         assert_eq!(plain.kind, pb::OutcomeKind::Committed as i32, "{plain:?}");
     }
 
