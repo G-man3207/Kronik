@@ -2986,7 +2986,9 @@ required, as for every mutation; the snapshot record itself is marked
 `manual`. `--dry-run` reports the LSN it would capture and writes nothing.
 Nothing is taken when nothing has been applied since the last snapshot,
 unless that snapshot still holds SQL rows an erasure deletes: a new one then
-replaces it once the erasure's deletes have committed (#1457).
+replaces it once the erasure's deletes have committed (#1457). Such a
+snapshot with only its own marker after it is deleted once the new one is
+published (#1661).
 While an erasure's deletes wait for an open SQL turn, no snapshot is taken:
 the command answers `UNAVAILABLE` and says to run it again once that turn
 has ended (#1459).

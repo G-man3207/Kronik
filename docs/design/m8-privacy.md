@@ -683,7 +683,11 @@ Where the code differs from the sections above:
   the job has returned a power loss cannot bring it back (retention deletes
   the same way). A newest snapshot at the applied LSN is reused only
   when its actor files hold no rows an erasure deletes; one that still
-  does is replaced with a new cut before the older ones go (#1457).
+  does is replaced with a new cut before the older ones go (#1457). The
+  interval and the shutdown snapshot do not take one that still does for
+  "nothing changed" either, also when only its own marker follows it:
+  that cut is past the marker, and the old snapshot is deleted once the
+  cut is published (#1661).
   `pick_base` will not use a snapshot
   from before an erasure. A fork the log itself still holds (the log
   starts at LSN 1) replays that log and is not outside retention. A fork

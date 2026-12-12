@@ -1088,11 +1088,20 @@ impl Node {
         // again would keep it forever when nothing more is applied. A new
         // cut replaces it; `snapshot_to` refuses one until the delete has
         // committed (#1457). One that cannot be checked is replaced too.
+        // One with only its own marker after it, which the interval and a
+        // shutdown cut for as well (#1661), cannot be replaced in place: the
+        // cut is past the marker. It goes once the cut is published, so
+        // that `list` does not return it.
+        let applied = self.store().applied.get();
+        let mut stale = None;
         if let Some((dir, newest)) = list(&storage.data_dir, &branch).pop()
-            && newest.lsn == self.store().applied.get()
-            && matches!(kronik_store::snapshot::holds_erased_sql(&dir), Ok(false))
+            && (newest.lsn == applied || newest.lsn + 1 == applied)
         {
-            return Ok(newest);
+            match kronik_store::snapshot::holds_erased_sql(&dir) {
+                Ok(false) if newest.lsn == applied => return Ok(newest),
+                Ok(true) if newest.lsn < applied => stale = Some((dir, newest.lsn)),
+                _ => {}
+            }
         }
         // The saved responses past the TTL go before the copy, not in the
         // retention pass after it: the snapshot must not keep an outcome
@@ -1133,6 +1142,14 @@ impl Node {
             reason,
             "snapshot taken"
         );
+        if let Some((dir, lsn)) = stale {
+            match discard(&dir) {
+                Ok(()) => tracing::info!(lsn, "deleted a snapshot that held erased SQL rows"),
+                Err(e) => {
+                    tracing::warn!(lsn, error = %e, "could not delete a snapshot that holds erased SQL rows")
+                }
+            }
+        }
         self.retain(&storage);
         // Foreign actors for forks, in step with snapshots (M14).
         self.checkpoint_foreign().await;
@@ -1280,10 +1297,13 @@ impl Node {
     /// A snapshot for `reason`, or None when nothing but the newest
     /// snapshot's marker follows it. A snapshot appends only its own
     /// marker, so a longer tail holds a change; reading one record keeps
-    /// the check cheap on a busy node.
+    /// the check cheap on a busy node. A newest snapshot that still holds
+    /// rows an erasure deletes, or that cannot be checked, is not "nothing
+    /// changed": a new cut replaces it, as in [`Node::take_snapshot`]
+    /// (#1661).
     async fn snapshot_if_changed(&self, reason: &str) -> Result<Option<Manifest>, ApiError> {
         let storage = self.storage()?;
-        if let Some((_, newest)) = list(&storage.data_dir, self.branch()).pop() {
+        if let Some((dir, newest)) = list(&storage.data_dir, self.branch()).pop() {
             let applied = self.store().applied.get();
             let mut idle = applied <= newest.lsn;
             if applied == newest.lsn + 1 {
@@ -1294,6 +1314,11 @@ impl Node {
                     })
                     .await
                     .map_err(|e| ApiError::new(ErrorCode::Internal, format!("log: {e}")))?;
+            }
+            // A head past the applied LSN (a forced restore can leave one,
+            // #1630) is not checked: a cut would not replace it.
+            if idle && newest.lsn <= applied {
+                idle = matches!(kronik_store::snapshot::holds_erased_sql(&dir), Ok(false));
             }
             if idle {
                 return Ok(None);

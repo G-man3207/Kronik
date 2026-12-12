@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Snapshots: the interval and a stop replace a newest snapshot that still
+  holds erased SQL (#1661).** Since #1457 a snapshot request replaces a
+  newest snapshot whose actor files still hold rows an erasure deletes, as
+  v0.6.1 and v0.6.5 took one while those deletes waited for an open turn.
+  The snapshot every `snapshot_interval` and the one at a stop still took
+  such a snapshot for "nothing changed" when no record but its own marker
+  followed it, so on a node that stayed idle it remained the newest one:
+  `kronik snapshot list` and the shipper kept using it, and a start that
+  needed it could not install it. Both now take a new cut of the live
+  databases instead, once the deferred deletes have committed; one that
+  cannot be checked is replaced too, and a clean one is still not copied
+  again. When its own marker follows the old snapshot, the new cut is past
+  that marker and gets another name, so the old snapshot is deleted once
+  the cut is published, as durably as retention deletes one.
+
 - **Scheduler: a rebase switch keeps a timer that was already due ahead of
   what was queued behind it (#1654).** After a `kronik rollback --by-replay`
   switch, the node replaces its queued messages and timers with the rebased
