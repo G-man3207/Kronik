@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Filtering actors in the admin UI closes the open actor's history
+  (#1623).** "Filter actors" reloaded the actor table and left the turns of
+  the actor that was open, so the history view could show an actor that the
+  filtered table no longer listed, and "Older turns" kept paging it. A
+  history load still in flight when the filter was submitted filled the
+  section when it returned. A filter now returns the section to "Select an
+  actor to read its turns." and drops that load. Next actors and First
+  actors keep the open history.
+
 - **Cluster (M16): `kronik blobs inspect` and `kronik blobs get` find a
   blob that only another shard stores (#1622).** A blob that an actor of a
   shard above 0 writes is in that shard's store, and the API, which runs on
