@@ -67,8 +67,8 @@ pub enum ShipError {
     )]
     NotEmpty(PathBuf),
     /// The bucket's copy is damaged: an object is not what its manifest or
-    /// its name says, a manifest names an unsound path, or a segment does
-    /// not decode.
+    /// its name says, a manifest names an unsound path, an object's zstd
+    /// frame does not decode (#1636), or a segment does not decode.
     #[error("restore: {0}")]
     Damaged(String),
     /// The bucket lists no snapshot.
@@ -514,8 +514,15 @@ fn compress(bytes: &[u8]) -> Result<Vec<u8>, ShipError> {
     Ok(zstd::stream::encode_all(bytes, LEVEL)?)
 }
 
-fn decompress(bytes: &[u8]) -> Result<Vec<u8>, ShipError> {
-    Ok(zstd::stream::decode_all(bytes)?)
+/// The bucket object `rel`, decompressed from `bytes`. Reading a slice and
+/// writing a `Vec` do no I/O, so an error is the frame's: a damaged object,
+/// not an I/O error of the data directory (#1636).
+fn decompress(rel: &str, bytes: &[u8]) -> Result<Vec<u8>, ShipError> {
+    zstd::stream::decode_all(bytes).map_err(|e| {
+        ShipError::Damaged(format!(
+            "the bucket object {rel:?} does not decode as zstd: {e}"
+        ))
+    })
 }
 
 /// Semantic database revision, bound to the supported persistent file lineage.
@@ -2080,7 +2087,8 @@ async fn stage_after_keys(
     // segment are damage: startup would refuse the log (#1531).
     let active = objects.iter().map(|&(_, _, start)| start).max();
     for (n, seg, start) in objects {
-        let bytes = decompress(&remote.get(&format!("{branch}/segments/{n}")).await?)?;
+        let rel = format!("{branch}/segments/{n}");
+        let bytes = decompress(&rel, &remote.get(&rel).await?)?;
         let allow_tail = Some(start) == active;
         kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, allow_tail, |mut c| {
             through_lsn = through_lsn.max(c.lsn);
@@ -2256,7 +2264,8 @@ async fn stage_after_keys(
                 "the bucket's code/ holds no {hash}.wasm, which a deployment names"
             )));
         }
-        let bytes = decompress(&remote.get(&format!("code/{hash}.wasm.zst")).await?)?;
+        let rel = format!("code/{hash}.wasm.zst");
+        let bytes = decompress(&rel, &remote.get(&rel).await?)?;
         names::component_content(hash, &bytes)?;
         write_new(&code.join(format!("{hash}.wasm")), &bytes)?;
         components.push(format!("{hash}.wasm"));
@@ -2762,7 +2771,8 @@ async fn download_snapshot(
     let destinations = names::snapshot_destinations(snap_dir, &m.files)?;
     let base = format!("{branch}/snapshots/{:020}", m.lsn);
     for (f, dest) in m.files.iter().zip(&destinations) {
-        let bytes = decompress(&remote.get(&format!("{base}/{}.zst", f.path)).await?)?;
+        let rel = format!("{base}/{}.zst", f.path);
+        let bytes = decompress(&rel, &remote.get(&rel).await?)?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         if bytes.len() as u64 != f.size || hash != f.blake3 {
             return Err(ShipError::Damaged(format!(

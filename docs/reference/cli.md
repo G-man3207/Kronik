@@ -391,13 +391,14 @@ that fails leaves the directory as it was:
   installs anyway and lists them (`blobs.missing` in the JSON); the node
   then reads them as `BLOB_MISSING`. A blob of an erased subject is not
   downloaded;
-- a damaged bucket copy: a snapshot file that does not match the manifest,
-  a manifest that names a path that is not a plain relative path below the
-  snapshot, a component whose content does not match its name, a segment
-  object whose name is not the log's `<20 digits>.seg.zst`, or a segment
-  that does not decode, among them a segment below the highest one with
-  bytes after its last record: `STORAGE_CORRUPT`. The data directory was not
-  touched, so a node that served it before can be started again.
+- a damaged bucket copy: an object whose zstd frame does not decode, a
+  snapshot file that does not match the manifest, a manifest that names a
+  path that is not a plain relative path below the snapshot, a component
+  whose content does not match its name, a segment object whose name is not
+  the log's `<20 digits>.seg.zst`, or a segment that does not decode, among
+  them a segment below the highest one with bytes after its last record:
+  `STORAGE_CORRUPT`. The data directory was not touched, so a node that
+  served it before can be started again.
 
 Run as root against a nonroot installation (a data directory owned by the
 `kronik` user, M21), restore first does what only root can do, since only

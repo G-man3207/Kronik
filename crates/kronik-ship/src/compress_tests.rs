@@ -73,7 +73,7 @@ fn the_compressor_reads_fixed_chunks_and_yields_bounded_parts() {
     assert!(full.len() >= 2, "{} parts", parts.len());
     assert!(full.iter().all(|p| p.len() as u64 == PART_BYTES));
     assert!(!last.is_empty() && last.len() as u64 <= PART_BYTES);
-    assert_eq!(decompress(&parts.concat()).unwrap(), file);
+    assert_eq!(decompress("the parts", &parts.concat()).unwrap(), file);
 }
 
 #[test]
@@ -103,6 +103,6 @@ fn put_compressed_stores_what_decompresses_to_the_file() {
         let object = rt.block_on(remote.get(&rel)).unwrap();
         assert_eq!(object.len() as u64, size, "{name}");
         assert_eq!(size > PART_BYTES, name == "large", "{name}: {size}");
-        assert_eq!(decompress(&object).unwrap(), bytes, "{name}");
+        assert_eq!(decompress(&rel, &object).unwrap(), bytes, "{name}");
     }
 }

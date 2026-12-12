@@ -508,6 +508,48 @@ fn a_damaged_bucket_object_leaves_the_previous_directory_servable() {
     assert!(!f.data.join(".restore").exists());
 }
 
+/// A bucket object whose zstd frame does not decode is damaged, not a disk
+/// error: `STORAGE_CORRUPT` naming the object, with the hint of a damaged
+/// object, and the directory that was there is left servable (#1636).
+#[test]
+fn a_frame_that_does_not_decode_is_a_damaged_object() {
+    let f = fixture();
+    let url = format!("file://{}", f.bucket.display());
+    let keys = Default::default();
+    let job = file_job(&f, &url, &keys);
+    let first = run(&job, &f.data, owner_of(&f.data), &|| Ok(()), &unique_name());
+    first.result.unwrap();
+    let state = f.data.join("branches/main/state.db");
+    let previous = std::fs::read(&state).unwrap();
+    let before = listing(&f.data);
+    // The first byte of a segment object's magic number.
+    let segment = listing(&f.bucket.join("main/segments")).remove(0);
+    let object = f.bucket.join("main/segments").join(&segment);
+    let mut packed = std::fs::read(&object).unwrap();
+    packed[0] ^= 0xff;
+    std::fs::write(&object, packed).unwrap();
+    let forced = Job { force: true, ..job };
+    let ran = run(
+        &forced,
+        &f.data,
+        owner_of(&f.data),
+        &|| Ok(()),
+        &unique_name(),
+    );
+    let error = ran.result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageCorrupt, "{error:?}");
+    assert!(
+        error.message.contains(&format!("main/segments/{segment}")),
+        "{error:?}"
+    );
+    let hint = error.hint.unwrap();
+    assert!(hint.contains("is damaged"), "{hint}");
+    assert!(!hint.contains("has room"), "{hint}");
+    assert!(!hint.contains(".restore/previous"), "{hint}");
+    assert_eq!(std::fs::read(&state).unwrap(), previous);
+    assert_eq!(listing(&f.data), before);
+}
+
 /// A write under `.restore` that fails while the restore stages leaves the
 /// directory as it was: the hint does not tell the operator to keep it
 /// stopped, nor that a tree is kept in `.restore/previous` (#1532).

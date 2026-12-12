@@ -410,6 +410,39 @@ fn a_segment_that_does_not_decode_is_refused_as_damaged(flow: Flow) {
     assert_eq!(tree(area.path()), before, "the area changed");
 }
 
+/// An object whose zstd frame does not decode is a damaged copy, not an I/O
+/// error of the data directory: whichever object it is, the restore refuses
+/// it as damage that names it, and the forced restore leaves the node
+/// already in the data directory as it was (#1636).
+fn an_object_whose_frame_does_not_decode_is_refused_as_damaged(flow: Flow) {
+    let shipped = shipped(flow);
+    let (area, data) = shipped.destination();
+    shipped.restore(&shipped.copy(), &data, false).unwrap();
+    let before = tree(area.path());
+    let segment = shipped.segments(&shipped.copy()).remove(0);
+    for object in [
+        format!("main/segments/{segment}"),
+        format!("{}/state.db.zst", shipped.base),
+        format!("code/{}.zst", shipped.components()[0]),
+    ] {
+        let bucket = shipped.copy();
+        let mut packed = shipped.rt.block_on(bucket.remote.get(&object)).unwrap();
+        // The first byte of the frame's magic number.
+        packed[0] ^= 0xff;
+        shipped
+            .rt
+            .block_on(bucket.remote.put(&object, packed))
+            .unwrap();
+
+        let error = damaged(shipped.restore(&bucket, &data, true), &object);
+        assert!(
+            error.contains(&object) && error.contains("does not decode"),
+            "{object}: {error}"
+        );
+        assert_eq!(tree(area.path()), before, "{object}: the area changed");
+    }
+}
+
 impl Shipped {
     /// The segment objects in `bucket`, the lowest start first.
     fn segments(&self, bucket: &Bucket) -> Vec<String> {
@@ -925,6 +958,7 @@ in_both_flows!(
     a_refused_restore_leaves_existing_state_as_it_was,
     a_snapshot_file_that_does_not_match_the_manifest_is_refused,
     a_segment_that_does_not_decode_is_refused_as_damaged,
+    an_object_whose_frame_does_not_decode_is_refused_as_damaged,
     a_closed_segment_with_a_tail_is_refused_as_damaged,
     the_active_segment_is_restored_with_its_torn_tail,
     the_files_a_node_writes_are_restored,
