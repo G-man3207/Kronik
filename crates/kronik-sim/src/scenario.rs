@@ -574,8 +574,10 @@ impl World {
             }),
             entropy: Arc::new(SimEntropy(self.entropy.clone())),
             fs: Arc::new({
-                // A crash point the node's I/O reaches crashes the node.
+                // A crash point the node's I/O reaches crashes the node: it
+                // stops there, and the supervisor takes the disk as it was.
                 let fatal = self.fatal_tx.clone();
+                let exec = self.exec.clone();
                 SimFs::new(
                     self.disk.clone(),
                     self.clock.clone(),
@@ -586,6 +588,7 @@ impl World {
                     },
                 )
                 .with_crash_hook(Arc::new(move || {
+                    exec.halt_node(node);
                     let _ = fatal.send(node);
                 }))
             }),

@@ -447,7 +447,10 @@ impl SimFs {
     }
 
     /// Calls `hook` when an operation reaches a crash point; the operation
-    /// then never returns, so nothing after it runs before the crash.
+    /// then never returns, so nothing after it runs before the crash. The
+    /// hook halts the node ([`crate::exec::Handle::halt_node`]): its other
+    /// tasks would otherwise run on, and a `sync_dir` of theirs could make
+    /// the crashed operation durable before the crash.
     pub fn with_crash_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.crash_hook = Some(hook);
         self
