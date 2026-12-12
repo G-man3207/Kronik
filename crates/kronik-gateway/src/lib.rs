@@ -1356,12 +1356,16 @@ impl Gateway {
             }
             return Ok(ReadBody::Hashed(*hasher.finalize().as_bytes()));
         }
-        // Up to the threshold, held.
+        // Up to the threshold, held; never past `upload_bytes`, which can be
+        // the lower of the two (#1587).
         let mut held = Vec::new();
         while held.len() as u64 <= threshold {
             match self.next_chunk(&mut source, &mut pace).await? {
                 Some(chunk) => held.extend_from_slice(&chunk),
                 None => return Ok(ReadBody::Inline(held)),
+            }
+            if held.len() as u64 > upload_bytes {
+                return Err(too_large(format!("over {upload_bytes} bytes")));
             }
         }
         // Larger: a blob, written as the body arrives. Only now is there

@@ -255,6 +255,59 @@ async fn uploads_too_large_or_stalled_are_refused_and_leave_nothing() {
     assert!(files(&dir.path().join("blobs/objects")).is_empty());
 }
 
+/// #1587: with `upload_bytes` below the threshold, a body between the two
+/// is 413 whether or not it declares its length, and never reaches a turn
+/// or a saved answer; a body within both stays inline, and its retry gets
+/// the saved answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_over_the_upload_size_under_the_threshold_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = media_node(dir.path()).await;
+    set_limits(
+        &node,
+        pb::Limits {
+            upload_bytes: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+    let gw = Gateway::new(node.clone(), GatewayConfig::default());
+    let refused = |r: &HttpResponse| {
+        assert_eq!(r.status, 413, "{}", text(r));
+        assert_eq!(code(r), "PAYLOAD_TOO_LARGE");
+        assert!(text(r).contains("--upload-size"), "{}", text(r));
+    };
+    let r = send(&gw, request("info", &[]), chunks(data(2048), 256)).await;
+    refused(&r);
+    let r = send(
+        &gw,
+        request("info", &[("content-length", "2048")]),
+        chunks(data(2048), 256),
+    )
+    .await;
+    refused(&r);
+    let key = [("Idempotency-Key", "over")];
+    for _ in 0..2 {
+        let r = send(&gw, request("info", &key), chunks(data(2048), 256)).await;
+        refused(&r);
+    }
+    let r = send(&gw, request("info", &[]), chunks(data(1024), 256)).await;
+    assert_eq!(text(&r), "inline 1024");
+    let key = [("Idempotency-Key", "within")];
+    let first = send(&gw, request("info", &key), chunks(data(512), 128)).await;
+    assert_eq!(text(&first), "inline 512");
+    let retry = send(&gw, request("info", &key), chunks(data(512), 128)).await;
+    assert_eq!((retry.status, text(&retry)), (first.status, text(&first)));
+    let turn = |r: &HttpResponse| {
+        r.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("kronik-turn-id"))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(turn(&retry), turn(&first));
+    assert!(files(&dir.path().join("blobs/objects")).is_empty());
+}
+
 /// M25 §6.2: a retry of an answered request is only hashed: no new blob,
 /// the saved answer; another body under the same key is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
