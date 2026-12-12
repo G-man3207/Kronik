@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Shipping: a `file://` delete is on disk before the round forgets the
+  name (#1633).** The local store unlinked an object and returned without
+  syncing its directory, even with `with_fsync`, and the round then dropped
+  the name from `ship.json`. A power loss after that could bring the object
+  back with no record to delete it again. Restore lists the bucket, so it
+  downloaded a resurrected segment, and a partial active segment that does
+  not chain to the next one left a log `kronik serve` refuses to start. A
+  delete from a `file://` target now returns only once its directory is
+  synced, also when the object was gone already, as an S3 delete has
+  completed when it returns. S3 targets are unchanged.
+
 - **Shipping: a blob's delete mark and upload record are on disk before the
   round acts on them (#1632).** `ship-blobs.db` ran in WAL mode with
   `synchronous = NORMAL`, under which SQLite does not sync a commit. A round

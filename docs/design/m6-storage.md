@@ -201,7 +201,10 @@ before anything moves into place.
   failed round is retried at the next; uploads never block turns. Remote
   segments and snapshots are deleted with the local ones by retention
   (§5; a snapshot's manifest goes first, so a half-deleted snapshot is
-  never complete).
+  never complete). A `file://` delete returns once its directory is synced,
+  before `ship.json` forgets the name, as an S3 delete has completed when it
+  returns (#1633): a power loss cannot bring back an object no later round
+  deletes.
 - **The hold (ADR 0084, amended 2026-12-04).** Retention keeps a closed
   segment until the bucket has it: the shipper sets the node's `ship_hold`
   from `ship.json` before its first round, moves it after every round to what

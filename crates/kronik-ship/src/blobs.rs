@@ -775,12 +775,27 @@ pub fn check_file(
 }
 
 impl Remote {
-    /// Deletes the object under `rel`; one that is gone already is fine.
+    /// Deletes the object under `rel`; one that is gone already is fine. A
+    /// `file://` delete returns once its directory is synced, as an S3
+    /// delete has completed when it returns: the caller then forgets the
+    /// name, and a power loss must not bring the object back (#1633).
+    /// `object_store` syncs no standalone delete, even `with_fsync`. One gone
+    /// already syncs too, which forces out an earlier unsynced unlink.
     pub async fn delete_object(&self, rel: &str) -> Result<(), ShipError> {
         match self.store.delete(&self.key(rel)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(self.store_error(e)),
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(self.store_error(e)),
         }
+        if let Some(root) = &self.local {
+            let path = root.join(rel);
+            match crate::sync_path(path.parent().unwrap_or(root)) {
+                Ok(()) => {}
+                // No directory, no entry to sync.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     /// Uploads `len` bytes of `file` under `rel`: one put up to
@@ -904,5 +919,33 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert_eq!(synchronous, 2, "synchronous = FULL");
+    }
+
+    /// `object_store`'s local delete does not sync the directory, so a power
+    /// loss after the round forgot the name in `ship.json` could bring the
+    /// object back for good (#1633). A `file://` delete returns once the
+    /// directory is synced, also when the object was gone already.
+    #[tokio::test]
+    async fn a_file_remote_syncs_the_directory_of_each_delete_before_it_returns() {
+        let bucket = tempfile::tempdir().unwrap();
+        let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+        let rel = "main/segments/00000000000000000001.seg.zst";
+        let dir = bucket.path().join("main/segments");
+        remote.put(rel, b"segment".to_vec()).await.unwrap();
+        // Present, then gone already.
+        for _ in 0..2 {
+            let before = crate::install_syncs().len();
+            remote.delete_object(rel).await.unwrap();
+            assert!(!bucket.path().join(rel).exists());
+            assert_eq!(crate::install_syncs()[before..], [dir.as_path()]);
+        }
+        // A directory that is gone has no entry to sync.
+        remote
+            .delete_object("main/snapshots/00000000000000000001/manifest.json")
+            .await
+            .unwrap();
+        // A failed sync fails the delete: the caller keeps the name.
+        let _fail = crate::FailInstallSync::arm();
+        assert!(remote.delete_object(rel).await.is_err());
     }
 }
