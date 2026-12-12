@@ -143,7 +143,9 @@ systemd and stays.
 - **Bounds.** An image whose layers add up to more than 8 GiB is refused
   before any layer is fetched, and so is one whose layers not yet in the
   store would not fit in the free space above `[log] disk_reserve`
-  (`UNAVAILABLE`). A pull or layout import is abandoned after `[foreign]
+  (`UNAVAILABLE`); a start that fetches a lost or damaged layer again is
+  held to the same room, read when it fetches, and fails without keeping
+  the layer. A pull or layout import is abandoned after `[foreign]
   pull_timeout` (default 10 minutes); an abandoned layout import stops at
   its next read. A blob being written lives in a `.tmp-*` file that goes
   when its fetch fails or is abandoned; the ones a killed daemon left go at

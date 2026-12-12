@@ -1105,17 +1105,18 @@ async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<(), Str
     tracing::info!(image = %decl.image, "fetching the image of a foreign actor");
     // The image is declared, so garbage collection keeps it once fetched.
     let _fetching = ctx.fetch_shared().await;
+    let budget = refetch_budget(ctx).await?;
     let resolved = match image {
         ImageRef::Registry {
             registry,
             repository,
             digest,
         } => ctx
-            .pull(&registry, &repository, &digest, None)
+            .pull(&registry, &repository, &digest, budget)
             .await
             .map_err(|e| e.to_string())?,
         ImageRef::Layout { dir, digest, .. } => ctx
-            .import_layout(dir, digest, None, None)
+            .import_layout(dir, digest, None, budget)
             .await
             .map_err(|e| e.to_string())?,
     };
@@ -1126,6 +1127,28 @@ async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<(), Str
         ));
     }
     Ok(())
+}
+
+/// The room a refetch has, as an add has: the free space on the blob
+/// store's file system above `[log] disk_reserve`, read now (#1595). None
+/// without a reserve, as `Node::disk_budget`.
+async fn refetch_budget(ctx: &Ctx) -> Result<Option<u64>, String> {
+    if ctx.disk_reserve == 0 {
+        return Ok(None);
+    }
+    let dir = ctx.paths.blobs();
+    let free = async {
+        ctx.env.fs.create_dir_all(dir.clone()).await?;
+        ctx.env.fs.available(dir.clone()).await
+    }
+    .await
+    .map_err(|e| {
+        format!(
+            "reading the free space of {} for [log] disk_reserve: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(Some(free.saturating_sub(ctx.disk_reserve)))
 }
 
 /// Overrides for one start. Only `trusted` gets the host-kernel seccomp
@@ -1266,6 +1289,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::test_support::resolver;
+    use kronik_core::env::test_fs::{FsCall, Then, hooked};
 
     /// A guest whose data drive did not flush keeps the VM up past the stop
     /// grace (#1483), so its stop is logged as forced, not as a clean stop
@@ -1636,6 +1660,66 @@ mod tests {
         let e = ensure_image(ctx, &decl).await.unwrap_err();
         assert!(e.contains("not an OCI image layout"), "{e}");
         assert!(!path.exists());
+    }
+
+    /// A start that fetches a lost layer again is held to the free space
+    /// above `[log] disk_reserve`, as an add is, and keeps nothing it
+    /// refused; without a reserve, or with room, it fetches (#1595).
+    #[tokio::test]
+    async fn a_refetch_is_bounded_by_the_space_above_the_reserve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("file"), "content").unwrap();
+        let layout = tmp.path().join("layout");
+        let digest = oci::pack(
+            &layout,
+            &[oci::LayerSource {
+                dir: src,
+                gzip: true,
+            }],
+            &oci::ImageSpec::default(),
+        )
+        .unwrap();
+        let decl = pb::ForeignActor {
+            name: "echo".into(),
+            image: format!("oci-layout:{}@{digest}", layout.display()),
+            ..pb::ForeignActor::default()
+        };
+        let manager = |reserve: u64, env: Env| {
+            let mut cfg = crate::test_support::config(tmp.path());
+            cfg.disk_reserve = reserve;
+            crate::manager::Foreign::new(env, cfg)
+        };
+        let real = || Env::real(tokio::runtime::Handle::current());
+        let f = manager(0, real());
+        ensure_image(&f.ctx, &decl).await.unwrap();
+        let layer = oci::Image::open(&f.ctx.blobs, &digest).unwrap().layers[0].clone();
+        let path = f.ctx.blobs.path(&layer.digest).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        let e = ensure_image(&manager(u64::MAX, real()).ctx, &decl)
+            .await
+            .unwrap_err();
+        assert!(e.contains("disk_reserve"), "{e}");
+        assert!(!path.exists(), "a refused refetch keeps no layer");
+
+        let mut unreadable = real();
+        unreadable.fs = hooked(unreadable.fs.clone(), |call| match call {
+            FsCall::Available(_) => Then::Fail(std::io::Error::from_raw_os_error(libc::EIO)),
+            _ => Then::Forward,
+        });
+        let e = ensure_image(&manager(1, unreadable).ctx, &decl)
+            .await
+            .unwrap_err();
+        assert!(e.contains("disk_reserve"), "{e}");
+        assert!(!path.exists(), "no free-space reading, no refetch");
+
+        ensure_image(&manager(1, real()).ctx, &decl).await.unwrap();
+        f.ctx.blobs.verify(&layer).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        ensure_image(&f.ctx, &decl).await.unwrap();
+        f.ctx.blobs.verify(&layer).unwrap();
     }
 
     /// `memory.events` counts for the cgroup's life, which a failed delete
