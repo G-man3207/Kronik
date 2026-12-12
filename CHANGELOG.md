@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A failed catch-up call to a fork's sandbox copy fails the replay
+  (#1606).** A fork brings each copy of a `fork_mode = "sandbox"` foreign
+  actor up to the fork point by sending it main's recorded calls. A call
+  that got no answer (a connection or I/O error, a response above 10 MiB,
+  or none within 30 s) was dropped like an answer and counted in
+  `replayed_calls`, and the copy was reported as `sandbox`: later calls
+  went to a copy that had missed a change, and a timed-out call could still
+  be running when the next was sent. Such a call now stops every copy the
+  replay started, sends no later call, and fails the replay or proposal
+  with `FOREIGN_UNAVAILABLE`, naming the call's LSN. `replayed_calls`
+  counts the answered calls. An answer of any status is still dropped.
+
 - **A gVisor checkpoint measures the data directory once the sandbox is
   paused (#1597).** A checkpoint compared the actor's data directory with
   the room above `[log] disk_reserve` before `runsc pause`, while the
