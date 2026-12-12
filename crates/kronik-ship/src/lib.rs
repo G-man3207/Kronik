@@ -1946,8 +1946,6 @@ struct Staged {
     keystore_backup_ms: Option<u64>,
     keystore_master: Option<kronik_privacy::MasterKey>,
     keys_missing: Vec<String>,
-    /// The snapshot at or before a later rebase switch's base (M13).
-    older: Option<Manifest>,
     /// The last LSN of the staged log (0 when the bucket has no segments).
     through_lsn: Lsn,
     /// Snapshots newer than `through_lsn`; their records are not in the bucket.
@@ -2155,7 +2153,8 @@ async fn stage_after_keys(
             m.lsn
         )));
     }
-    let snap = stage.join("snapshot");
+    // Staged as the whole snapshot tree that the install puts in place (#1630).
+    let snap = stage.join("snapshots").join(format!("{:020}", m.lsn));
     download_snapshot(remote, &snap, branch, &m).await?;
     if mode != KeystoreMode::Without && snap.join("secrets.db").exists() {
         // The snapshot holds a secret store, so the key is needed after all.
@@ -2231,7 +2230,8 @@ async fn stage_after_keys(
         None => None,
     };
     if let Some(o) = &older {
-        download_snapshot(remote, &stage.join("older-snapshot"), branch, o).await?;
+        let dir = stage.join("snapshots").join(format!("{:020}", o.lsn));
+        download_snapshot(remote, &dir, branch, o).await?;
     }
     // 4. Components: the ones the snapshot's deployments and the segments'
     //    deployments name, and no others (m6-storage §6 step 3). An object
@@ -2281,7 +2281,6 @@ async fn stage_after_keys(
         keystore_backup_ms,
         keystore_master,
         keys_missing,
-        older,
         through_lsn,
         snapshots_skipped: skipped,
         wrapped_path,
@@ -2620,14 +2619,13 @@ fn install_staged(
     replace_dir("sql", &stage.join("branch").join("sql"), &sql_dir)?;
     sync_path(&sql_dir)?;
     fault("snapshot")?;
+    // The branch's snapshots are replaced as a whole, as the log and sql/
+    // are: one this restore did not write (a later one the node took) would
+    // be the newest, and the next start would install it over the restored
+    // state (#1630).
     let snap_root = snapshots::snapshots_dir(data, branch);
-    let snap_dir = snap_root.join(format!("{:020}", s.m.lsn));
-    replace_dir("snapshot", &stage.join("snapshot"), &snap_dir)?;
-    if let Some(o) = &s.older {
-        let dir = snap_root.join(format!("{:020}", o.lsn));
-        replace_dir("snapshot", &stage.join("older-snapshot"), &dir)?;
-    }
-    sync_path(&snap_root)?;
+    replace_dir("snapshot", &stage.join("snapshots"), &snap_root)?;
+    sync_path(snap_root.parent().unwrap_or(data))?;
     fault("code")?;
     let code = data.join("code");
     std::fs::create_dir_all(&code)?;

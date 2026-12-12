@@ -258,8 +258,8 @@ fn damaged(result: Result<RestoreReport, ShipError>, what: &str) -> String {
 }
 
 /// The path a manifest names in each case. The snapshot directory is
-/// `<data>/.restore/snapshot`, three levels below the area that holds the
-/// data directory, so a path that leaves it lands inside the area, where
+/// `<data>/.restore/snapshots/<lsn>`, four levels below the area that holds
+/// the data directory, so a path that leaves it lands inside the area, where
 /// the comparison of the trees sees it. The last four are SQLite sidecars.
 const UNSOUND: [&str; 17] = [
     "absolute",

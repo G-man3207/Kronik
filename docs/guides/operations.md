@@ -2584,8 +2584,10 @@ unless another copy of it has the missing segments.
 `--endpoint` is the same URL as `[ship] endpoint` when the bucket is not
 AWS. An existing `state.db` is refused unless `--force`. Each staged file
 is fsynced before it is renamed into place; a failure before that leaves
-the previous file. A live directory (the log, the actor databases, a
-snapshot, the blob store) is moved aside into `<data-dir>/.restore/previous`
+the previous file. The branch's snapshots are replaced as a whole, so a
+forced restore keeps none that the directory held, older or newer, beside the
+ones it downloaded. A live directory (the log, the actor databases, the
+branch's snapshots, the blob store) is moved aside into `<data-dir>/.restore/previous`
 before the staged one takes its name, and is deleted with `.restore` only
 after that: a failure puts it back, and after a kill the next restore puts it
 back before it deletes `.restore`. An interrupt after the log has moved

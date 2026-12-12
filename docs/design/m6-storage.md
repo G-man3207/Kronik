@@ -357,8 +357,12 @@ destination directory is fsynced after. The previous `state.db` is not
 removed until the new file's bytes and its directory entry are durable. A
 failure before those fsyncs leaves that previous file, not a short
 replacement. The restore marker (`branches/<branch>/restored.json`) is
-durable before the new `state.db` is the name a reader opens. A live
-directory (`log/`, `sql/`, a snapshot, `blobs/`) is renamed aside into
+durable before the new `state.db` is the name a reader opens. The
+branch's snapshot directory (`snapshots/<branch>/`) is replaced as a whole,
+as `log/` and `sql/` are: a `--force` restore leaves no snapshot it did not
+download, so the next start cannot install one the restored log does not
+reach (#1630). A live
+directory (`log/`, `sql/`, `snapshots/<branch>/`, `blobs/`) is renamed aside into
 `.restore/previous` before the staged one takes its name, never deleted
 first: a failure renames it back, and so does the next restore after a kill,
 before it deletes `.restore` (#1372). An I/O error is `ShipError::Io` before
