@@ -984,16 +984,16 @@ What the host buffers for a turn besides its record is bounded too: its
 guest logs and stdout/stderr, state writes, messages and timers share one
 per-turn budget, the kind's memory limit (64 MiB by default, at most 1 GiB),
 counting 128 bytes of bookkeeping for each buffered entry, plus the subject
-copied onto each message, timer and response header. A handle response is
-also limited to 64 headers of 16 KiB together, the same bound as an open
-accept; past that the turn fails with `TURN_FAILED`. One `state.keys` call
-returns at most 100,000 keys of 16 MiB together, whatever the memory limit;
-a prefix that matches more fails the turn with `TURN_TOO_LARGE`. A turn that
-passes that budget fails with `TURN_TOO_LARGE` and commits none of its writes,
-messages or timers; the entries logged up to the budget remain for
-diagnosis. Raise the kind's memory limit to raise both budgets, or split
-the work over several turns ([ADR
-0149](../adr/0149-bounded-host-buffers-per-turn.md)).
+copied onto each message, timer, response header and open accept header.
+A handle response is also limited to 64 headers of 16 KiB together, the
+same bound as an open accept; past that the turn fails with `TURN_FAILED`.
+One `state.keys` call returns at most 100,000 keys of 16 MiB together,
+whatever the memory limit; a prefix that matches more fails the turn with
+`TURN_TOO_LARGE`. A turn that passes that budget fails with
+`TURN_TOO_LARGE` and commits none of its writes, messages or timers; the
+entries logged up to the budget remain for diagnosis. Raise the kind's
+memory limit to raise both budgets, or split the work over several turns
+([ADR 0149](../adr/0149-bounded-host-buffers-per-turn.md)).
 
 What a turn's effects record as they happen is bounded per actor type by
 `effect_bytes_per_turn`, 32 MiB by default ([ADR

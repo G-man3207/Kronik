@@ -698,7 +698,7 @@ host either records it or derives it from what it recorded (I1, I2):
 | --- | --- | --- |
 | Fuel per turn | 50,000,000 | The turn fails with `FUEL_EXHAUSTED` |
 | Memory per instance (all linear memories together) | 64 MiB, at most 1 GiB | `memory.grow` returns -1; a trap that follows fails the turn with `TURN_FAILED` |
-| Host buffers per turn (guest logs and stdout/stderr, state writes, messages, timers), 128 bytes of bookkeeping per entry, plus the subject copied onto each message, timer and response header | the memory limit, 64 MiB by default, at most 1 GiB | Traps; the turn fails with `TURN_TOO_LARGE` and commits none of its writes, messages or timers (ADR 0149) |
+| Host buffers per turn (guest logs and stdout/stderr, state writes, messages, timers), 128 bytes of bookkeeping per entry, plus the subject copied onto each message, timer, response header and open accept header | the memory limit, 64 MiB by default, at most 1 GiB | Traps; the turn fails with `TURN_TOO_LARGE` and commits none of its writes, messages or timers (ADR 0149) |
 | HTTP response headers | 64 headers, 16 KiB together | The turn fails with `TURN_FAILED` |
 | Message body | 1 MiB | Traps in a turn; `PAYLOAD_TOO_LARGE` at the API |
 | Gateway request body | 1 MiB, or the kind's upload size (64 MiB) when its code imports `blobs` | `PAYLOAD_TOO_LARGE` |
