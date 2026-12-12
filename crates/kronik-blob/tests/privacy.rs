@@ -7,7 +7,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{TestKeys, content, object, open, put, put_in};
@@ -462,4 +462,94 @@ async fn the_store_lists_the_writers_that_have_not_ended() {
     assert_eq!(live[0].key_version, 1);
     assert_eq!(tmp_files(dir.path()), 1, "the open writer's part file only");
     drop(open_one);
+}
+
+/// #1637: a writer ends with its part file. One whose part file cannot be
+/// deleted (a finish that claims an existing object, an abort, a drop)
+/// stays live with its subject, and a retry that fails again changes
+/// nothing. The retry that deletes the file ends the writer, as does one
+/// that finds the file gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_whose_part_file_cannot_be_deleted_stays_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = Env::real(tokio::runtime::Handle::current());
+    let tmp = dir.path().join("blobs/tmp");
+    // While set, every delete of a part file fails; the failures are counted.
+    let fail = Arc::new(AtomicBool::new(true));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let fs = hooked(real.fs.clone(), {
+        let (fail, failed, tmp) = (fail.clone(), failed.clone(), tmp.clone());
+        move |call| match call {
+            FsCall::RemoveFile(path)
+                if path.parent() == Some(tmp.as_path()) && fail.load(Ordering::SeqCst) =>
+            {
+                failed.fetch_add(1, Ordering::SeqCst);
+                Then::Fail(std::io::Error::other("injected"))
+            }
+            _ => Then::Forward,
+        }
+    });
+    let store = BlobStore::open(Env { fs, ..real }, dir.path(), StoreConfig::default())
+        .await
+        .unwrap();
+    let keys = TestKeys::default();
+    let writer = |subject: &'static str| {
+        let store = store.clone();
+        let keys = keys.plain(subject);
+        async move {
+            store
+                .writer(
+                    Space::Main,
+                    Some(keys),
+                    u64::MAX,
+                    store.leases().take("test"),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let data = content(1, FRAME_SIZE + 10);
+    let existing = put(&store, Some(keys.plain("user:1")), &data, usize::MAX).await;
+    let mut claims = writer("user:1").await;
+    claims.write(&data).await.unwrap();
+    assert_eq!(claims.finish().await.unwrap(), existing);
+    let mut aborted = writer("user:2").await;
+    aborted.write(&content(2, FRAME_SIZE + 10)).await.unwrap();
+    aborted.abort().await;
+    let mut dropped = writer("user:3").await;
+    dropped.write(&content(3, FRAME_SIZE + 10)).await.unwrap();
+    drop(dropped);
+    // The drop deletes in a task of its own.
+    for _ in 0..200 {
+        if failed.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        store
+            .env()
+            .clock
+            .sleep(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let subjects = || {
+        let mut subjects: Vec<String> = store
+            .live_writers()
+            .into_iter()
+            .filter_map(|w| w.subject)
+            .collect();
+        subjects.sort();
+        subjects
+    };
+    assert_eq!(failed.load(Ordering::SeqCst), 3);
+    assert_eq!(subjects(), ["user:1", "user:2", "user:3"]);
+    assert_eq!(tmp_files(dir.path()), 3);
+    store.retry_part_deletes().await;
+    assert_eq!(failed.load(Ordering::SeqCst), 6);
+    assert_eq!(subjects(), ["user:1", "user:2", "user:3"]);
+    // One file is gone before the next retry, which deletes the others.
+    let gone = std::fs::read_dir(&tmp).unwrap().next().unwrap().unwrap();
+    std::fs::remove_file(gone.path()).unwrap();
+    fail.store(false, Ordering::SeqCst);
+    store.retry_part_deletes().await;
+    assert_eq!(subjects(), Vec::<String>::new());
+    assert_eq!(tmp_files(dir.path()), 0);
 }
