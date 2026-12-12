@@ -455,7 +455,14 @@
       if (data.next) actors.append(button("Next actors", () => loadActors(data.next), { id: "actors-next" }));
       restore();
     }
-    form.addEventListener("submit", (event) => { event.preventDefault(); perform(() => loadActors()); });
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      // A filter closes the open actor, and its load in flight no longer fills the section (#1623).
+      // Next and First keep it.
+      selection += 1;
+      selected.replaceChildren(element("h2", "Actor history"), element("p", "Select an actor to read its turns."));
+      perform(() => loadActors());
+    });
     await loadActors();
   }
 
