@@ -3497,3 +3497,315 @@ fn actor_branch_identity_uses_canonical_utf8_bytes_not_feed_label_rules() {
         .is_ok()
     );
 }
+
+/// The webhook state a v2 binary wrote when it opened a stream
+/// (`golden/webhook-state-v2.json`, before #1634) opens as a state at a
+/// record boundary, unchanged on disk, and its next checkpoint is v3. A v2
+/// state that claims a subindex is refused.
+#[tokio::test]
+async fn a_v2_webhook_state_opens_at_a_record_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let node = start_local(env.clone(), directory.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let execution = node.local_operator_authority().unwrap();
+    let fixture = include_bytes!("golden/webhook-state-v2.json");
+    let path = directory.path().join(Cursors::FILE);
+    let name = "events-v2:actor-native";
+    let settings = webhook_settings();
+    let resolver: Arc<webhook::Resolver> = Arc::new(|_, _, _original| {
+        Box::pin(async { panic!("opening a stream must not resolve a key") })
+    });
+    let open = |cursors: Arc<Cursors>| {
+        Webhook::open(
+            node.clone(),
+            Arc::new(mapper()),
+            identity(),
+            None,
+            configured_stream(name, &cursors, &settings),
+            cursors,
+            settings.clone(),
+            resolver.clone(),
+            execution.clone(),
+        )
+    };
+
+    std::fs::write(&path, fixture).unwrap();
+    let cursors = Arc::new(Cursors::load(env.clone(), directory.path()).await.unwrap());
+    let mut sink = open(cursors.clone()).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), fixture);
+    let entry = cursors.get(name).unwrap();
+    assert_eq!(webhook::cursor_source(&entry).unwrap(), native(0));
+    let state = sink.checkpoint(0).await.unwrap();
+    assert_eq!(state["schema"], "kronik.webhook-state/v3");
+    assert_eq!(state["subindex"], 0);
+    assert_eq!(state["pending"], serde_json::Value::Null);
+
+    let mut claimed: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+    claimed[name]["state"]["subindex"] = json!(3);
+    std::fs::write(&path, serde_json::to_vec(&claimed).unwrap()).unwrap();
+    let cursors = Arc::new(Cursors::load(env, directory.path()).await.unwrap());
+    assert_eq!(open(cursors).await.err().as_deref(), Some("webhook_state"));
+}
+
+/// A guest turn whose `reveals` secret reveals were all denied, an event
+/// each, as a guest loop over a secret it was not granted records them.
+fn denied_reveals(reveals: u32) -> Record {
+    Record::TurnRecord(pb::TurnRecord {
+        actor: Some(pb::ActorRef {
+            kind: "counter".into(),
+            key: "paged".into(),
+        }),
+        logical_time_ms: 123,
+        execution_id: "paged-execution".into(),
+        outcome: Some(pb::Outcome {
+            kind: pb::OutcomeKind::Committed as i32,
+            ..Default::default()
+        }),
+        effects: (0..reveals)
+            .map(|ordinal| pb::EffectRecord {
+                ordinal,
+                kind: "secret.reveal".into(),
+                target: "secret-reveal:not-granted".into(),
+                status: pb::EffectStatus::Denied as i32,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+/// Shard 1's log, served from records the test made, one record a page as
+/// that shard's leader answers.
+struct ServedShard(Vec<(pb::ActorSource, kronik_log::Committed)>);
+
+impl kronik_otel::follow::ShardLog for ServedShard {
+    fn committed(&self) -> Option<u64> {
+        self.0.last().map(|(_, record)| record.lsn)
+    }
+
+    fn records(
+        &self,
+        after: u64,
+    ) -> kronik_core::env::BoxFuture<
+        'static,
+        Result<Vec<(pb::ActorSource, kronik_log::Committed)>, kronik_core::error::ApiError>,
+    > {
+        let page = self
+            .0
+            .iter()
+            .filter(|(_, record)| record.lsn > after)
+            .take(1)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(page) })
+    }
+}
+
+fn shard_frame(lsn: u64, record: Record) -> (pb::ActorSource, kronik_log::Committed) {
+    (
+        pb::ActorSource {
+            shard: Some(1),
+            lsn,
+            branch: "main".into(),
+        },
+        kronik_log::Committed {
+            lsn,
+            pos: kronik_log::Position {
+                segment: 1,
+                offset: 0,
+            },
+            record,
+        },
+    )
+}
+
+/// A webhook receiver that answers 200 to each event, or 503 to an event of
+/// the record at LSN 1 from subindex `refuse_from` on while that is set. It
+/// keeps `(lsn, subindex, status)` of each answer.
+#[derive(Clone, Default)]
+struct PagedReceiver {
+    answered: Arc<std::sync::Mutex<Vec<(u64, u32, u16)>>>,
+    refuse_from: Arc<std::sync::Mutex<Option<u32>>>,
+}
+
+impl kronik_core::env::Net for PagedReceiver {
+    fn http_authorized(
+        &self,
+        request: kronik_core::env::HttpRequest,
+        original: AuthLease,
+    ) -> kronik_core::env::BoxFuture<
+        'static,
+        Result<kronik_core::env::HttpResponse, kronik_core::env::NetError>,
+    > {
+        let receiver = self.clone();
+        Box::pin(async move {
+            let event: events::Event = serde_json::from_slice(&request.body).unwrap();
+            let lsn = events::coordinate(event.source);
+            let refused = lsn == 1
+                && receiver
+                    .refuse_from
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|from| event.subindex >= from);
+            let status = if refused { 503 } else { 200 };
+            original
+                .admit(&mut || {
+                    let answer = (lsn, event.subindex, status);
+                    receiver.answered.lock().unwrap().push(answer);
+                    Ok(())
+                })
+                .map_err(|error| kronik_core::env::NetError::Connect(error.code.as_str().into()))?;
+            Ok(kronik_core::env::HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: bytes::Bytes::new(),
+            })
+        })
+    }
+
+    fn http(
+        &self,
+        _request: kronik_core::env::HttpRequest,
+    ) -> kronik_core::env::BoxFuture<
+        'static,
+        Result<kronik_core::env::HttpResponse, kronik_core::env::NetError>,
+    > {
+        Box::pin(async {
+            Err(kronik_core::env::NetError::Connect(
+                "unscoped HTTP is forbidden".into(),
+            ))
+        })
+    }
+}
+
+// #1634: a record whose events exceed `MAX_PAGE_BYTES` is delivered in the
+// pages a `GET /v1/events` page ends at, each acknowledged on its own. The
+// cursor keeps how far the record went, a restart resumes there, and the
+// record after it is delivered too. Before, the webhook refused to prepare
+// such a record with `webhook_limit`, again on every backoff.
+#[tokio::test]
+async fn a_record_over_a_page_of_events_is_delivered_in_pages_across_a_restart() {
+    const REVEALS: u32 = 6000;
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = PagedReceiver::default();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    env.net = Arc::new(receiver.clone());
+    let node = start_local(env.clone(), directory.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let execution = node.local_operator_authority().unwrap();
+    certified_catalogue(&node).await;
+    let mapper = Arc::new(Mapper {
+        keys: Keys::Omit,
+        sealer: node.sealer().clone(),
+        branch: node.branch().into(),
+    });
+    let big = shard_frame(1, denied_reveals(REVEALS));
+    let projected = events::project(&mapper, &identity(), &big.0, &big.1.record, &[]).unwrap();
+    assert_eq!(projected.len(), REVEALS as usize);
+    let bytes: usize = projected.iter().map(|e| e.body().unwrap().len()).sum();
+    assert!(bytes > 2 * events::MAX_PAGE_BYTES, "{bytes}");
+    let log: Arc<dyn kronik_otel::follow::ShardLog> =
+        Arc::new(ServedShard(vec![big, shard_frame(2, denied_reveals(1))]));
+    let name = "events-paged:actor-1";
+    let settings = webhook_settings();
+    let resolver: Arc<webhook::Resolver> = Arc::new(|_pin, input, _original| {
+        Box::pin(async move { Ok(hmac_sha256(b"paged-key", &input)) })
+    });
+    let follow = |cursors: Arc<Cursors>| {
+        let stream = configured_stream(name, &cursors, &settings);
+        let (host, mapper, resolver) = (node.clone(), mapper.clone(), resolver.clone());
+        let (opened, settings, lease) = (stream.clone(), settings.clone(), execution.clone());
+        let make = move |_entry| {
+            Webhook::open(
+                host.clone(),
+                mapper.clone(),
+                identity(),
+                Some(1),
+                opened.clone(),
+                cursors.clone(),
+                settings.clone(),
+                resolver.clone(),
+                lease.clone(),
+            )
+        };
+        stream.own_task(node.env().spawn(
+            "events-paged",
+            kronik_otel::follow::supervise(
+                node.clone(),
+                Some(log.clone()),
+                stream.clone(),
+                kronik_otel::follow::Options {
+                    batch: 1,
+                    interval: std::time::Duration::from_millis(1),
+                },
+                make,
+                execution.clone(),
+            ),
+        ));
+        stream
+    };
+    async fn until(done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+    let refused = |answered: &[(u64, u32, u16)]| answered.contains(&(1, REVEALS - 1, 503));
+
+    // The receiver refuses the record's last event: the pages before the
+    // last one are acknowledged, and the stream stops there.
+    *receiver.refuse_from.lock().unwrap() = Some(REVEALS - 1);
+    let cursors = Arc::new(Cursors::load(env.clone(), directory.path()).await.unwrap());
+    let stream = follow(cursors);
+    until(|| refused(&receiver.answered.lock().unwrap())).await;
+    stream.stop_and_join().await.unwrap();
+    assert_eq!(stream.progress().last_error.as_deref(), Some("http_503"));
+    let durable: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join(Cursors::FILE)).unwrap())
+            .unwrap();
+    let entry = &durable[name];
+    assert_eq!(entry["lsn"], 0);
+    assert_eq!(entry["state"]["schema"], "kronik.webhook-state/v3");
+    let start = u32::try_from(entry["state"]["subindex"].as_u64().unwrap()).unwrap();
+    assert!(start > 0 && start < REVEALS - 1, "{start}");
+    let pending = entry["state"]["pending"]["events"].as_array().unwrap();
+    let bodies: Vec<&str> = pending
+        .iter()
+        .map(|e| e["body"].as_str().unwrap())
+        .collect();
+    assert!(bodies.iter().map(|body| body.len()).sum::<usize>() <= events::MAX_PAGE_BYTES);
+    let first: events::Event = serde_json::from_str(bodies[0]).unwrap();
+    assert_eq!(first.subindex, start);
+    let answered = std::mem::take(&mut *receiver.answered.lock().unwrap());
+    let acknowledged: Vec<u32> = answered
+        .iter()
+        .filter(|(_, subindex, status)| *status == 200 && *subindex < start)
+        .map(|(_, subindex, _)| *subindex)
+        .collect();
+    assert_eq!(acknowledged, (0..start).collect::<Vec<_>>());
+
+    // After a restart, the stream resumes at the page it had not finished,
+    // not at the record's first event, and goes on past the record.
+    *receiver.refuse_from.lock().unwrap() = None;
+    let cursors = Arc::new(Cursors::load(env, directory.path()).await.unwrap());
+    let stream = follow(cursors.clone());
+    until(|| {
+        cursors
+            .get(name)
+            .is_some_and(|entry| entry.lsn == 2 && entry.state["pending"].is_null())
+    })
+    .await;
+    stream.stop_and_join().await.unwrap();
+    assert_eq!(stream.progress().last_error, None);
+    let answered = receiver.answered.lock().unwrap().clone();
+    let mut expected: Vec<(u64, u32, u16)> = (start..REVEALS).map(|i| (1, i, 200)).collect();
+    expected.push((2, 0, 200));
+    assert_eq!(answered, expected);
+    let state = cursors.get(name).unwrap().state;
+    assert_eq!(state["subindex"], 0);
+    assert_eq!(state["source"]["lsn"], 2);
+}

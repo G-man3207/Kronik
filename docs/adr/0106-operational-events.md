@@ -2,7 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Updated:** 2026-12-04 (the native proof's runs, and #1004)
+- **Updated:** 2026-12-04 (the native proof's runs, and #1004), 2026-12-12
+  (a record over a page of events, #1634)
 
 ## Context
 
@@ -218,3 +219,29 @@ unified IO path.
   so that cohort is not what ships. The binary's `Events` has the native
   source only, and that is what the v0.6.1 run exercised. Member, registered
   source, zero-actor metadata and the unified IO path are still unproven.
+
+## Amendment (2026-12-12): a record over a page of events (#1634)
+
+- **What was wrong.** A webhook prepared all of a record's events as one
+  batch and refused a batch over 1 MiB with `webhook_limit`. The follower
+  retried that on its preparation backoff without end, so the record, and
+  every later event of its source, waited until retention deleted it.
+  `GET /v1/events` pages the same record with its cursor's subindex. A turn
+  holds that many events with a few thousand denied `secret.reveal`
+  effects.
+- **Pages.** A webhook now delivers a record in pages of at most 1 MiB,
+  the byte limit of a `GET /v1/events` page. A page is the prepared batch
+  the decision above persists before its first send. When a page is
+  acknowledged and more of its record follows, the sink answers
+  `Delivery::Partial`. The follower then checkpoints at the same LSN, and
+  the webhook's cursor state keeps the next event's subindex
+  (`kronik.webhook-state/v3`; a v2 state is one at a record boundary). The
+  follower then prepares the record again for its next page. The cursor's
+  LSN still moves only past a record whose every event was acknowledged.
+  If retention deletes the record before its last page, the gap the
+  follower records starts at that record, even when a gap after it was
+  recorded while a page was retried.
+- **One event over a page.** An event larger than 1 MiB fits no page.
+  The follower shows `webhook_limit` and waits at that record until a
+  replay or a restart, as it waits at a page another shard cannot send
+  (#1516), and does not prepare it again on a timer.

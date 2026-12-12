@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Events: a webhook delivers a record whose events exceed 1 MiB in pages
+  (#1634).** A webhook prepared all of a record's events as one batch and
+  refused a batch over 1 MiB with `webhook_limit`. It retried that on
+  every backoff without advancing, so a turn with a few thousand denied
+  `secret.reveal` effects stalled its stream, and every later event of
+  that source, until retention deleted the record. `GET /v1/events` pages
+  through that record. A webhook now delivers such a record in pages of at
+  most 1 MiB, the byte limit of a `GET /v1/events` page. Each page is
+  persisted before its first POST, as a batch was. When a page is acknowledged, the durable cursor keeps the
+  record's next event, so a restart resumes at the page not yet
+  acknowledged, and the records after it follow. An event that alone is
+  larger than 1 MiB shows `webhook_limit` and waits at its record until a
+  replay or a restart, instead of being prepared again on a timer. A
+  webhook's cursor state is now `kronik.webhook-state/v3`. A v2 state
+  still opens, but an earlier version does not open a v3 one.
+
 - **Restore: a snapshot file is written as it decodes, and what a bucket
   object decodes to is capped (#1631).** Restore read each snapshot file's
   object and each segment object whole and decoded it whole in memory, with

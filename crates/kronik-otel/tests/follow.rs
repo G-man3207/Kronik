@@ -253,6 +253,9 @@ struct Seen {
     batches: Mutex<Vec<(usize, usize)>>,
     /// Retry every delivery while set.
     down: AtomicBool,
+    /// Answer this many deliveries, once not `down`, as a page of their
+    /// batch (`Delivery::Partial`).
+    partials: AtomicU32,
     /// Refuse preparation while complete secret coverage is unavailable.
     preparation_down: AtomicBool,
     /// Fail this many gap records.
@@ -322,6 +325,9 @@ impl Sink for Fake {
                 code: "down".into(),
                 after: Some(Duration::from_millis(20)),
             }
+        } else if self.seen.partials.load(Ordering::SeqCst) > 0 {
+            self.seen.partials.fetch_sub(1, Ordering::SeqCst);
+            Delivery::Partial
         } else {
             Delivery::Delivered
         }
@@ -412,6 +418,41 @@ fn a_failed_gap_record_keeps_the_cursor_before_the_gap_and_is_retried() {
     assert_eq!(to, first - 1);
     assert!(saved.unwrap() < from, "{gaps:?}");
     assert_eq!(stream.progress().gaps, 1);
+}
+
+/// #1634: a delivery that was a page of its batch leaves the batch to do. A
+/// gap the follower found after the batch while the page was retried does
+/// not cover the batch: retention deleted its records before their next
+/// page, and that gap is recorded from the cursor, not passed over.
+#[test]
+fn a_gap_after_a_page_of_a_batch_is_recorded_from_the_cursor() {
+    let f = Fixture::new(true);
+    for _ in 0..80 {
+        f.send("counter/a", "increment", b"");
+    }
+    let seen = Arc::new(Seen::default());
+    seen.down.store(true, Ordering::SeqCst);
+    seen.partials.store(1, Ordering::SeqCst);
+    let stream = f.follow("paged-gap", 0, fake(&f, "paged-gap", &seen));
+    f.wait("a pending batch", || {
+        !seen.batches.lock().unwrap().is_empty()
+    });
+    f.rt.block_on(f.node.snapshot("manual", f.original.clone()))
+        .unwrap();
+    f.age_and_compact();
+    f.wait("the gap after the batch", || {
+        !seen.gaps.lock().unwrap().is_empty()
+    });
+    let (after, ..) = seen.gaps.lock().unwrap()[0];
+    assert!(after > 1, "{after}");
+    seen.down.store(false, Ordering::SeqCst);
+    f.wait("the rest", || f.caught_up(&stream));
+    assert_eq!(seen.partials.load(Ordering::SeqCst), 0);
+    // The page was checkpointed at cursor 0, and the gap after it starts at
+    // the batch's first record.
+    let gaps = seen.gaps.lock().unwrap().clone();
+    let (from, _, saved) = *gaps.last().unwrap();
+    assert_eq!((from, saved), (1, Some(0)), "{gaps:?}");
 }
 
 #[test]

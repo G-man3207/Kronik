@@ -25,7 +25,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::{self, Event, Identity, Position, ResumeCursor};
 
-const STATE_SCHEMA: &str = "kronik.webhook-state/v2";
+/// v3 adds `subindex`, how far a record's delivery went in pages (#1634).
+const STATE_SCHEMA: &str = "kronik.webhook-state/v3";
+/// Still loaded, as a state at a record boundary.
+const STATE_SCHEMA_V2: &str = "kronik.webhook-state/v2";
 pub const SIGNATURE_VERSION: &str = "v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -107,10 +110,28 @@ struct State {
     identity: Identity,
     /// Typed acknowledged coordinate. The same tag governs Entry's opaque u64.
     source: SourcePos,
+    /// The acknowledged events of the record after `source`: its pages
+    /// before the next one (#1634). Zero at a record boundary, and in v2.
+    #[serde(default)]
+    subindex: u32,
     url: String,
     secret: SecretVersion,
     #[serde(with = "pending")]
     pending: Option<Arc<Batch>>,
+}
+
+/// A prepared page of one record's events, and whether the record has
+/// events after it (#1634). Only the batch is persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    batch: Arc<Batch>,
+    more: bool,
+}
+
+impl AsRef<Batch> for Prepared {
+    fn as_ref(&self) -> &Batch {
+        &self.batch
+    }
 }
 
 mod wire_body {
@@ -241,7 +262,7 @@ pub fn cursor_source(entry: &Entry) -> Result<SourcePos, ApiError> {
             .state
             .get("schema")
             .and_then(serde_json::Value::as_str)
-            == Some(STATE_SCHEMA)
+            .is_some_and(|schema| schema == STATE_SCHEMA || schema == STATE_SCHEMA_V2)
         {
             return Err(ApiError::new(
                 ErrorCode::StorageCorrupt,
@@ -269,7 +290,7 @@ fn validate_state(state: &State, entry: &Entry) -> Result<(), String> {
     if !valid_pin(&state.secret, &state.identity) {
         return Err("webhook_state".into());
     }
-    if state.schema != STATE_SCHEMA
+    if !(state.schema == STATE_SCHEMA || (state.schema == STATE_SCHEMA_V2 && state.subindex == 0))
         || events::coordinate(state.source) != entry.lsn
         || matches!(state.source, SourcePos::Actor { shard: Some(shard), .. } if shard >= kronik_proto::MAX_SHARD_COUNT)
     {
@@ -288,7 +309,8 @@ fn validate_state(state: &State, entry: &Entry) -> Result<(), String> {
         {
             return Err("webhook_state".into());
         }
-        for prepared in &batch.events {
+        // A pending page starts where the acknowledged ones ended (#1634).
+        for (index, prepared) in batch.events.iter().enumerate() {
             let event: Event =
                 serde_json::from_slice(&prepared.body).map_err(|_| "webhook_state".to_owned())?;
             let branch_matches = match event.source {
@@ -301,6 +323,7 @@ fn validate_state(state: &State, entry: &Entry) -> Result<(), String> {
                 || event.installation != state.identity.installation
                 || !branch_matches
                 || event.source != batch.source
+                || u64::from(event.subindex) != u64::from(state.subindex) + index as u64
                 || event.id != prepared.id
                 || event.id
                     != events::event_id(
@@ -461,6 +484,7 @@ impl Webhook {
             schema: STATE_SCHEMA.into(),
             identity,
             source: at(binding, entry.lsn),
+            subindex: 0,
             url: settings.url,
             secret: settings.secret,
             pending: None,
@@ -491,8 +515,9 @@ impl Webhook {
             let mut state =
                 State::deserialize(&entry.state).map_err(|_| "webhook_state".to_owned())?;
             validate_state(&state, &entry)?;
-            if state.schema != expected.schema
-                || state.identity != expected.identity
+            // A v2 state is at a record boundary; the next save writes v3.
+            state.schema = STATE_SCHEMA.into();
+            if state.identity != expected.identity
                 || state.source != expected.source
                 || state.url != expected.url
             {
@@ -539,13 +564,16 @@ impl Webhook {
         })
     }
 
+    /// The record's next page after its acknowledged events: the pending one
+    /// again, or the events up to [`events::MAX_PAGE_BYTES`], the byte limit
+    /// of a page of `GET /v1/events` too (#1634).
     async fn prepare_events(
         &mut self,
         projected: Vec<Event>,
         source: SourcePos,
         through: SourcePos,
         generation: Generation,
-    ) -> Result<Arc<Batch>, String> {
+    ) -> Result<Prepared, String> {
         if events::domain(self.state.source) != events::domain(source)
             || events::domain(source) != events::domain(through)
             || events::coordinate(through) < events::coordinate(source)
@@ -557,27 +585,39 @@ impl Webhook {
         {
             return Err("webhook_source".into());
         }
+        let start = self.state.subindex as usize;
         if let Some(batch) = &self.state.pending {
             if batch.source != source || batch.through != through || batch.generation != generation
             {
                 return Err("webhook_state".into());
             }
-            verify_prepared(batch, &projected)?;
-            return Ok(batch.clone());
+            let end = start.saturating_add(batch.events.len());
+            let page = projected.get(start..end).ok_or("disclosure_conflict")?;
+            verify_prepared(batch, page)?;
+            return Ok(Prepared {
+                batch: batch.clone(),
+                more: end < projected.len(),
+            });
         }
+        let rest = projected.get(start..).ok_or("webhook_state")?;
         let mut prepared = Vec::new();
         let mut bytes = 0;
-        for event in projected {
+        for event in rest {
             let body = event.body()?;
-            bytes += body.len();
-            if bytes > events::MAX_PAGE_BYTES {
-                return Err("webhook_limit".into());
+            if bytes + body.len() > events::MAX_PAGE_BYTES {
+                // One event no page can carry waits for a replay.
+                if prepared.is_empty() {
+                    return Err(follow::TOO_LARGE.into());
+                }
+                break;
             }
+            bytes += body.len();
             prepared.push(PreparedEvent {
-                id: event.id,
+                id: event.id.clone(),
                 body: Bytes::from(body),
             });
         }
+        let more = prepared.len() < rest.len();
         let batch = Arc::new(Batch {
             schema: BatchSchema::V1,
             pin: self.state.secret.clone(),
@@ -587,7 +627,7 @@ impl Webhook {
             timestamp_ms: self.host.env().clock.wall_ms(),
             events: prepared,
         });
-        Ok(batch)
+        Ok(Prepared { batch, more })
     }
 
     async fn persist_pending(
@@ -643,19 +683,36 @@ impl Webhook {
             return Err("webhook_source".into());
         }
         let mut state = self.state.clone();
+        state.subindex = self.subindex_at(source);
         state.source = source;
         state.pending = None;
         serde_json::to_value(state).map_err(|_| "webhook_state".into())
     }
 
     fn accept_checkpoint(&mut self, source: SourcePos) {
+        self.state.subindex = self.subindex_at(source);
         self.state.source = source;
         self.state.pending = None;
+    }
+
+    /// The acknowledged events of the record after a checkpoint at
+    /// `source`. The follower checkpoints at its cursor only after a page
+    /// (`Delivery::Partial`) or a rewind, which drops the pending batch; a
+    /// page is pending until its checkpoint, so the cursor stays past it
+    /// (#1634). A checkpoint that moves is at a record boundary.
+    fn subindex_at(&self, source: SourcePos) -> u32 {
+        match &self.state.pending {
+            Some(page) if source == self.state.source => self
+                .state
+                .subindex
+                .saturating_add(u32::try_from(page.events.len()).unwrap_or(u32::MAX)),
+            _ => 0,
+        }
     }
 }
 
 impl Sink for Webhook {
-    type Batch = Arc<Batch>;
+    type Batch = Prepared;
 
     async fn prepare(
         &mut self,
@@ -664,7 +721,7 @@ impl Sink for Webhook {
         reader: &ShardReader,
         snapshot: &CertifiedSecretSnapshot,
         original: AuthLease,
-    ) -> Result<Arc<Batch>, String> {
+    ) -> Result<Prepared, String> {
         original
             .check()
             .map_err(|error| error.code.as_str().to_owned())?;
@@ -702,7 +759,8 @@ impl Sink for Webhook {
             .await
     }
 
-    async fn deliver(&mut self, batch: &Arc<Batch>, original: AuthLease) -> Delivery {
+    async fn deliver(&mut self, prepared: &Prepared, original: AuthLease) -> Delivery {
+        let batch = &prepared.batch;
         if let Err(code) = self.persist_pending(batch, &original).await {
             return Delivery::Retry { code, after: None };
         }
@@ -778,7 +836,11 @@ impl Sink for Webhook {
                 }
             }
         }
-        Delivery::Delivered
+        if prepared.more {
+            Delivery::Partial
+        } else {
+            Delivery::Delivered
+        }
     }
 
     async fn checkpoint(&mut self, lsn: u64) -> Result<serde_json::Value, String> {
@@ -833,8 +895,11 @@ impl Sink for Webhook {
                 publication,
                 original.clone(),
             );
-            match self.deliver(&batch, disclosure).await {
-                Delivery::Delivered => {}
+            // Only the page itself is sent here: the follower takes care of
+            // the rest of its record (#1634).
+            let page = Prepared { batch, more: false };
+            match self.deliver(&page, disclosure).await {
+                Delivery::Delivered | Delivery::Partial => {}
                 Delivery::Retry { code, .. } | Delivery::Dropped { code } => return Err(code),
             }
         }
