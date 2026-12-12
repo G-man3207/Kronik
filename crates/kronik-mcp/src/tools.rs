@@ -467,9 +467,10 @@ const TOOLS: &[Spec] = &[
         scope: "promote",
         description: "Switch back to the code that ran before a deployment. With `by_replay` \
             (a deployment that migrated state), instead create a rollback via replay: a rebase \
-            proposal `r-...` whose diff shows the old code's state and the irreversible effects \
-            (needs the `propose` and `pii:read` scopes: it replays on full data); a human \
-            approves it, then `promote` switches main.",
+            proposal `r-...` whose diff shows the old code's state and the irreversible effects; \
+            a human approves it, then `promote` switches main. A switch back requires the \
+            `promote` scope. `by_replay` requires the `propose` and `pii:read` scopes instead: it \
+            replays on full data.",
         mutates: true,
         dry_run: true,
         destructive: true,
@@ -592,15 +593,17 @@ pub(crate) fn list() -> Vec<Tool> {
                 .destructive(spec.destructive)
                 .idempotent(!spec.mutates)
                 .open_world(false);
-            Tool::new(
-                spec.name,
-                format!("{} Requires the `{}` scope.", spec.description, spec.scope),
-                json_object(input),
-            )
-            .with_title(spec.title)
-            .with_raw_output_schema(json_object((spec.output)()))
-            .with_annotations(annotations)
-            .with_meta(MetaObject(meta))
+            let description = match spec.name {
+                // #1625: `kronik/scope` is the switch back's; `by_replay`
+                // needs other scopes, which the description names.
+                "rollback" => spec.description.to_owned(),
+                _ => format!("{} Requires the `{}` scope.", spec.description, spec.scope),
+            };
+            Tool::new(spec.name, description, json_object(input))
+                .with_title(spec.title)
+                .with_raw_output_schema(json_object((spec.output)()))
+                .with_annotations(annotations)
+                .with_meta(MetaObject(meta))
         })
         .collect()
 }
@@ -1024,6 +1027,38 @@ mod tests {
             assert_eq!(error["error"]["code"], "BAD_REQUEST", "{value}");
             let message = error["error"]["message"].as_str().unwrap();
             assert!(message.contains(&format!("`{key}`")), "{value}: {message}");
+        }
+    }
+
+    /// #1625: `by_replay` is the rebase route, which needs `propose` and
+    /// `pii:read`, not `promote`: the tool text names the scopes of both
+    /// branches and does not say that `promote` covers the tool.
+    #[test]
+    fn rollback_names_the_scopes_of_both_branches() {
+        let tools = list();
+        let tool = tools.iter().find(|t| t.name == "rollback").unwrap();
+        let text = tool.description.as_deref().unwrap();
+        assert!(!text.contains("Requires the `promote` scope."), "{text}");
+        assert!(
+            text.contains("A switch back requires the `promote` scope."),
+            "{text}"
+        );
+        assert!(
+            text.contains("`by_replay` requires the `propose` and `pii:read` scopes"),
+            "{text}"
+        );
+        assert_eq!(tool.meta.as_ref().unwrap().0["kronik/scope"], "promote");
+        // Every other tool still ends with its one scope.
+        for tool in tools.iter().filter(|t| t.name != "rollback") {
+            let scope = tool.meta.as_ref().unwrap().0["kronik/scope"]
+                .as_str()
+                .unwrap();
+            let text = tool.description.as_deref().unwrap();
+            assert!(
+                text.ends_with(&format!(" Requires the `{scope}` scope.")),
+                "{}: {text}",
+                tool.name
+            );
         }
     }
 }
