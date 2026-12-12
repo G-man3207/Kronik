@@ -1351,7 +1351,11 @@ shard that the leader of shard 0 also leads, the body streams to that
 shard's node, as on one node. For a shard another member leads, the leader
 of shard 0 reads the body into memory and sends it over the cluster port,
 which carries at most 63 MiB: a larger body is `PAYLOAD_TOO_LARGE`, even
-below the type's upload size.
+below the type's upload size. The response comes back the same way, under
+64 MiB with its headers: a larger one, such as a blob that the actor answers
+with, is `PAYLOAD_TOO_LARGE` with the turn's id in `kronik-turn-id`. The
+request ran there, and sending it again with the same `Idempotency-Key` gets
+the same answer.
 
 A follower forwards plain HTTP only. A WebSocket upgrade, or a GET of an SSE
 route, is `NOT_LEADER`: connect those clients to the member that leads shard

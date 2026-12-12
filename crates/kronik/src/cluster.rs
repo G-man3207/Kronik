@@ -1930,12 +1930,31 @@ fn headers_from_wire(h: Vec<WireHeader>) -> Vec<(String, String)> {
 }
 
 fn not_leader_response(msg: &str) -> kronik_gateway::HttpResponse {
-    let e = kronik_core::error::ApiError::new(kronik_core::error::ErrorCode::NotLeader, msg);
+    gateway_error(&ApiError::new(ErrorCode::NotLeader, msg))
+}
+
+/// `e` as shard 0's gateway answers it.
+fn gateway_error(e: &ApiError) -> kronik_gateway::HttpResponse {
     kronik_gateway::HttpResponse {
-        status: 503,
+        status: e.code.http_status(),
         headers: vec![("content-type".into(), "application/json".into())],
         body: e.to_json().to_string().into_bytes(),
     }
+}
+
+/// `PAYLOAD_TOO_LARGE` for an answer of the leader of `shard` that the
+/// cluster port does not carry back (`why`): the leader did what it was
+/// asked, and asking again gets the same answer, so it is not a leader to
+/// wait for (#1647).
+fn too_large_to_cross(shard: u32, why: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::PayloadTooLarge,
+        format!("the answer of shard {shard}'s leader is too large for the cluster port: {why}"),
+    )
+    .with_hint(
+        "The leader did what was asked, and asking again gets the same answer. An answer from \
+         a shard that another member leads must be under 64 MiB.",
+    )
 }
 
 /// Why a request to a shard's leader got no answer ([`call_leader`]).
@@ -2026,14 +2045,15 @@ fn records_answer(
 /// A request that was not sent is the link's own `NOT_LEADER`, which says
 /// no job was dispatched: the scheduler sends it again, as when no leader
 /// was known. One the leader may have had is `UNAVAILABLE`: for an
-/// operator's message, it says the message may have run.
-fn as_run_error(unanswered: Unanswered) -> kronik_core::error::ApiError {
+/// operator's message, it says the message may have run. An answer too
+/// large to read is `PAYLOAD_TOO_LARGE`, which the scheduler does not send
+/// again (#1647).
+fn as_run_error(shard: u32, unanswered: Unanswered) -> kronik_core::error::ApiError {
     use kronik_core::error::ErrorCode;
     match unanswered {
         Unanswered::NotSent(why) => kronik_core::error::ApiError::new(ErrorCode::NotLeader, why),
-        Unanswered::Lost(why) | Unanswered::TooLarge(why) => {
-            kronik_core::error::ApiError::new(ErrorCode::Unavailable, why)
-        }
+        Unanswered::Lost(why) => kronik_core::error::ApiError::new(ErrorCode::Unavailable, why),
+        Unanswered::TooLarge(why) => too_large_to_cross(shard, &why),
     }
 }
 
@@ -2159,7 +2179,7 @@ impl kronik_sched::ClusterLink for Link {
             let (status, reply) =
                 call_leader(&member, tls.clone(), shard, &leader, &path, body, None)
                     .await
-                    .map_err(as_run_error)?;
+                    .map_err(|unanswered| as_run_error(shard, unanswered))?;
             match status {
                 200 => {
                     let Dones { mut dones, keys } = Dones::decode(reply)
@@ -2490,11 +2510,31 @@ impl ForeignHost for Link {
 
 /// `NOT_LEADER` with `msg`, as the API answers it.
 fn api_not_leader(msg: String) -> kronik_api::ApiResponse {
-    let e = kronik_core::error::ApiError::new(kronik_core::error::ErrorCode::NotLeader, msg);
+    api_error(&ApiError::new(ErrorCode::NotLeader, msg))
+}
+
+/// `e` as the API answers it.
+fn api_error(e: &ApiError) -> kronik_api::ApiResponse {
     kronik_api::ApiResponse {
         status: e.code.http_status(),
         content_type: "application/json",
         body: e.to_json().to_string().into_bytes(),
+    }
+}
+
+/// What the API answers for `answer` of the leader of `shard` to a read or
+/// a resend it sent there (`/api/<shard>`, `/resend/<shard>`): one too large
+/// for the cluster port is `PAYLOAD_TOO_LARGE` (#1647), and none at all is
+/// `NOT_LEADER` with `lost`.
+fn api_reply(
+    shard: u32,
+    answer: Result<(u16, Bytes), Unanswered>,
+    lost: String,
+) -> kronik_api::ApiResponse {
+    match answer {
+        Ok((200, reply)) => api_answer(reply),
+        Err(Unanswered::TooLarge(why)) => api_error(&too_large_to_cross(shard, &why)),
+        _ => api_not_leader(lost),
     }
 }
 
@@ -2611,13 +2651,15 @@ impl kronik_api::ApiShards for Router {
             // No answer timeout: the resend waits for its turn, as an input
             // for another shard does (ADR 0173).
             let body = Bytes::from(body.encode_to_vec());
-            match call_leader(&member, tls, shard, &leader, &path, body, None).await {
-                Ok((200, reply)) => api_answer(reply),
-                _ => api_not_leader(format!(
+            let answer = call_leader(&member, tls, shard, &leader, &path, body, None).await;
+            api_reply(
+                shard,
+                answer,
+                format!(
                     "the leader of shard {shard} did not answer, and the resend may have \
                      run; `kronik dead-letters list` shows whether it did"
-                )),
-            }
+                ),
+            )
         })
     }
 
@@ -2695,22 +2737,10 @@ impl kronik_api::ApiShards for Router {
             };
             let body = Bytes::from(read.encode_to_vec());
             let path = format!("/api/{shard}");
-            match call_leader(
-                &member,
-                tls,
-                shard,
-                &leader,
-                &path,
-                body,
-                Some(REQUEST_TIMEOUT),
-            )
-            .await
-            {
-                Ok((200, reply)) => api_answer(reply),
-                _ => api_not_leader(format!(
-                    "the leader of shard {shard} did not answer; retry shortly"
-                )),
-            }
+            let wait = Some(REQUEST_TIMEOUT);
+            let answer = call_leader(&member, tls, shard, &leader, &path, body, wait).await;
+            let lost = format!("the leader of shard {shard} did not answer; retry shortly");
+            api_reply(shard, answer, lost)
         })
     }
 }
@@ -2776,24 +2806,38 @@ impl kronik_gateway::ShardRouter for Router {
                 .encode_to_vec(),
             );
             let path = format!("/gateway/{shard}");
-            match call_leader(&member, tls, shard, &leader, &path, body, Some(wait)).await {
-                Ok((200, reply)) => match WireResponse::decode(reply) {
-                    Ok(r) => kronik_gateway::HttpResponse {
-                        status: r.status as u16,
-                        headers: headers_from_wire(r.headers),
-                        body: r.body,
-                    },
-                    Err(_) => not_leader_response("a shard's leader answered badly; retry shortly"),
-                },
-                Ok(_) => not_leader_response(&format!(
-                    "member {} does not lead shard {shard} now; retry shortly",
-                    leader.address
-                )),
-                Err(_) => not_leader_response(&format!(
-                    "the leader of shard {shard} is unreachable or no longer leads it; retry shortly"
-                )),
-            }
+            let answer = call_leader(&member, tls, shard, &leader, &path, body, Some(wait)).await;
+            forward_answer(shard, &leader.address, answer)
         })
+    }
+}
+
+/// What shard 0's gateway answers for `answer` of member `leader`, as the
+/// leader of `shard`, to a request it forwarded there (`/gateway/<shard>`).
+/// An answer too large for the cluster port is `PAYLOAD_TOO_LARGE`: the
+/// leader ran the request, so it is not a leader to retry (#1647).
+fn forward_answer(
+    shard: u32,
+    leader: &str,
+    answer: Result<(u16, Bytes), Unanswered>,
+) -> kronik_gateway::HttpResponse {
+    use prost::Message as _;
+    match answer {
+        Ok((200, reply)) => match WireResponse::decode(reply) {
+            Ok(r) => kronik_gateway::HttpResponse {
+                status: r.status as u16,
+                headers: headers_from_wire(r.headers),
+                body: r.body,
+            },
+            Err(_) => not_leader_response("a shard's leader answered badly; retry shortly"),
+        },
+        Ok(_) => not_leader_response(&format!(
+            "member {leader} does not lead shard {shard} now; retry shortly"
+        )),
+        Err(Unanswered::TooLarge(why)) => gateway_error(&too_large_to_cross(shard, &why)),
+        Err(_) => not_leader_response(&format!(
+            "the leader of shard {shard} is unreachable or no longer leads it; retry shortly"
+        )),
     }
 }
 
@@ -3264,31 +3308,79 @@ async fn serve_forwarded(
     body: Bytes,
 ) -> anyhow::Result<(u16, Bytes)> {
     use prost::Message as _;
-    let Some(gw) = shard.parse().ok().and_then(|s| running.gateway(s)) else {
+    let Some((shard, gw)) = shard
+        .parse()
+        .ok()
+        .and_then(|s| running.gateway(s).map(|gw| (s, gw)))
+    else {
         return Ok((503, Bytes::from_static(b"not the shard's leader")));
     };
     let r = WireRequest::decode(body).context("request")?;
-    let res = gw
-        .handle(kronik_gateway::HttpRequest {
-            method: r.method,
-            path: r.path,
-            query: r.query,
-            headers: headers_from_wire(r.headers),
-            body: r.body,
-            peer: r.peer.parse().ok(),
-        })
+    let req = kronik_gateway::HttpRequest {
+        method: r.method,
+        path: r.path,
+        query: r.query,
+        headers: headers_from_wire(r.headers),
+        body: Vec::new(),
+        peer: r.peer.parse().ok(),
+    };
+    let answer = gw
+        .respond(req, kronik_gateway::RequestBody::Inline(r.body))
         .await;
-    Ok((
-        200,
-        Bytes::from(
-            WireResponse {
-                status: u32::from(res.status),
-                headers: headers_to_wire(&res.headers),
-                body: res.body,
-            }
-            .encode_to_vec(),
-        ),
-    ))
+    let res = forwarded_response(shard, answer).await;
+    Ok((200, Bytes::from(res.encode_to_vec())))
+}
+
+/// `answer` as the cluster port carries it back to shard 0's gateway. One
+/// larger than the port reads of an answer to `/gateway/<shard>` would be
+/// refused there: it is a small 413 `PAYLOAD_TOO_LARGE` with the turn's id
+/// instead, and its body is neither encoded nor, for a blob, read. A
+/// response that an `Idempotency-Key` replays is the same size (#1647).
+async fn forwarded_response(shard: u32, answer: kronik_gateway::Answer) -> WireResponse {
+    use kronik_gateway::ResponseBody;
+    use prost::Message as _;
+    let size = match &answer.body {
+        ResponseBody::Inline(body) => body.len(),
+        ResponseBody::Blob(blob) => usize::try_from(blob.size()).unwrap_or(usize::MAX),
+        ResponseBody::Events(_) => 0,
+    };
+    let head = WireResponse {
+        status: u32::from(answer.status),
+        headers: headers_to_wire(&answer.headers),
+        body: Vec::new(),
+    };
+    // prost writes a body that is not empty as the field's one-byte key, the
+    // length and the bytes.
+    let body = match size {
+        0 => 0,
+        n => (1 + prost::length_delimiter_len(n)).saturating_add(n),
+    };
+    let len = head.encoded_len().saturating_add(body);
+    let limit = transport::answer_limit(&format!("/gateway/{shard}"));
+    if len > limit {
+        let why = format!("a response of {len} bytes, and it carries {limit}");
+        let e = too_large_to_cross(shard, &why);
+        let mut headers: Vec<WireHeader> = head
+            .headers
+            .into_iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(kronik_gateway::TURN_ID_HEADER))
+            .collect();
+        headers.push(WireHeader {
+            name: "content-type".into(),
+            value: "application/json".into(),
+        });
+        return WireResponse {
+            status: u32::from(e.code.http_status()),
+            headers,
+            body: e.to_json().to_string().into_bytes(),
+        };
+    }
+    let res = answer.into_response().await;
+    WireResponse {
+        status: u32::from(res.status),
+        headers: headers_to_wire(&res.headers),
+        body: res.body,
+    }
 }
 
 /// `/pace`: one send of a rate-limited grant, admitted by the leader of
@@ -6595,8 +6687,8 @@ mod tests {
             panic!("a port nobody listens at answered");
         };
         assert!(matches!(unanswered, Unanswered::NotSent(_)), "{unanswered}");
-        assert_eq!(as_run_error(unanswered).code, ErrorCode::NotLeader);
-        let lost = as_run_error(Unanswered::Lost("the answer was lost".into()));
+        assert_eq!(as_run_error(0, unanswered).code, ErrorCode::NotLeader);
+        let lost = as_run_error(0, Unanswered::Lost("the answer was lost".into()));
         assert_eq!(lost.code, ErrorCode::Unavailable);
     }
 
@@ -6681,6 +6773,131 @@ mod tests {
         let refused = run_body(jobs(transport::MAX_BODY - 9), 1).map(|b| b.len());
         let refused = refused.unwrap_err();
         assert_eq!(refused.code, ErrorCode::PayloadTooLarge, "{refused:?}");
+    }
+
+    /// #1647: a leader that answers a forwarded request with a response of
+    /// `MAX_BODY` bytes sends more than the cluster port reads, so the
+    /// answer is `TooLarge`. The leader ran the request: shard 0's gateway
+    /// and API answer `PAYLOAD_TOO_LARGE` without "retry shortly", and
+    /// `/run`'s error is no longer `UNAVAILABLE`, which the scheduler sends
+    /// again. A lost answer stays `NOT_LEADER`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_too_large_to_forward_is_not_not_leader() {
+        use prost::Message as _;
+        struct Blob;
+        impl Handler for Blob {
+            fn raft(&self, _from: NodeId, _messages: Vec<WireMessage>) {}
+            fn call(
+                &self,
+                _from: Option<NodeId>,
+                _path: String,
+                _body: Bytes,
+            ) -> BoxFuture<'static, (u16, Bytes)> {
+                let res = WireResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: vec![7; transport::MAX_BODY],
+                };
+                Box::pin(async move { (200, Bytes::from(res.encode_to_vec())) })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(root.path()).await;
+        let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
+        let (cert, key) = issue(&file.cluster_id, &ca_key, file.node).unwrap();
+        let identity = transport::Identity { ca, cert, key };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leader = pb::ClusterMember {
+            node: file.node,
+            address: listener.local_addr().unwrap().to_string(),
+            ..Default::default()
+        };
+        let serving = identity.clone();
+        tokio::spawn(async move { transport::serve(listener, &serving, Arc::new(Blob)).await });
+        let tls = transport::client_config(&identity).unwrap();
+        let call = call_leader(&member, tls, 0, &leader, "/gateway/1", Bytes::new(), None).await;
+        let Err(Unanswered::TooLarge(why)) = call else {
+            panic!("an answer over the limit was read: {call:?}");
+        };
+        let too_large = || Err(Unanswered::TooLarge(why.clone()));
+        let lost = || Err(Unanswered::Lost("lost".into()));
+        // The status, and the error's code and message.
+        let error = |status: u16, body: &[u8]| {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let text = |field: &str| v["error"][field].as_str().unwrap().to_owned();
+            (status, text("code"), text("message"))
+        };
+
+        let res = forward_answer(1, &leader.address, too_large());
+        let (status, code, message) = error(res.status, &res.body);
+        assert_eq!((status, code.as_str()), (413, "PAYLOAD_TOO_LARGE"));
+        assert!(!message.contains("retry"), "{message}");
+        let res = forward_answer(1, &leader.address, lost());
+        assert_eq!(error(res.status, &res.body).1, "NOT_LEADER");
+
+        let res = api_reply(1, too_large(), "did not answer".into());
+        let (status, code, _) = error(res.status, &res.body);
+        assert_eq!((status, code.as_str()), (413, "PAYLOAD_TOO_LARGE"));
+        let res = api_reply(1, lost(), "did not answer".into());
+        let (status, code, message) = error(res.status, &res.body);
+        assert_eq!((status, code.as_str()), (503, "NOT_LEADER"));
+        assert_eq!(message, "did not answer");
+
+        let run = as_run_error(1, Unanswered::TooLarge(why));
+        assert_eq!(run.code, ErrorCode::PayloadTooLarge, "{run:?}");
+    }
+
+    /// #1647: the member that leads a shard answers a forwarded request
+    /// whose response would be over the cluster port's limit, once encoded,
+    /// with a small 413 `PAYLOAD_TOO_LARGE` that keeps the turn's id, and
+    /// does not encode the body. One that fits exactly crosses as it is.
+    #[tokio::test]
+    async fn a_forwarded_response_over_the_port_limit_is_a_small_413() {
+        use prost::Message as _;
+        let headers = vec![
+            (
+                kronik_gateway::TURN_ID_HEADER.to_owned(),
+                "main:1:7".to_owned(),
+            ),
+            (
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            ),
+        ];
+        let answer = |n: usize| kronik_gateway::Answer {
+            status: 200,
+            headers: headers.clone(),
+            body: kronik_gateway::ResponseBody::Inline(vec![7; n]),
+        };
+        // The status and headers, then the body's key and 4-byte length.
+        let head = WireResponse {
+            status: 200,
+            headers: headers_to_wire(&headers),
+            body: Vec::new(),
+        }
+        .encoded_len()
+            + 5;
+        let fits = forwarded_response(1, answer(transport::MAX_BODY - head)).await;
+        assert_eq!(fits.status, 200);
+        assert_eq!(fits.encoded_len(), transport::MAX_BODY);
+
+        let res = forwarded_response(1, answer(transport::MAX_BODY - head + 1)).await;
+        let v: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+        let code = v["error"]["code"].as_str();
+        assert_eq!((res.status, code), (413, Some("PAYLOAD_TOO_LARGE")), "{v}");
+        assert!(res.encoded_len() < 1024, "{v}");
+        let headers: Vec<_> = res
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                (kronik_gateway::TURN_ID_HEADER, "main:1:7"),
+                ("content-type", "application/json")
+            ]
+        );
     }
 
     /// #1415: a blob of an input that cannot be brought before `run_remote`

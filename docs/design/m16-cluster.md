@@ -387,7 +387,15 @@ ADR 0171 records the decisions; this is how they run.
    (M25 §6.2, #1327): the local node's gateway reads it as it arrives; for
    another member, shard 0's gateway reads it whole first, up to the kind's
    upload size and at most 63 MiB (the cluster port's 64 MiB less the
-   request's head), under the upload's idle timeout and pace. Followers of shard 0 forward their gateway to its
+   request's head), under the upload's idle timeout and pace. The response
+   comes back whole over the port, which reads at most 64 MiB of an answer.
+   The shard's leader replaces a response that would not fit, such as a
+   blob of the upload size that the actor returns, with a small 413
+   `PAYLOAD_TOO_LARGE` that names the turn, without reading the blob or
+   encoding the response, also when an `Idempotency-Key` replays it. An
+   answer to `/gateway/<s>`, `/api/<s>` or `/resend/<s>` that shard 0
+   cannot read is that code as well, not `NOT_LEADER`: the leader did what
+   was asked, and asking again gets the same answer (#1647). Followers of shard 0 forward their gateway to its
    leader (§5). WebSocket and SSE connections are shard 0's gateway's
    (item 10). The API is the leader of shard 0's: reads of another
    shard's actor (state, history, timers) or turn go to that shard's leader
@@ -450,7 +458,10 @@ ADR 0171 records the decisions; this is how they run.
    sent. The member answers `PAYLOAD_TOO_LARGE`, and the outbox treats that
    as a refusal by the receiving shard, such as a kind it does not have: it
    logs the message as refused and keeps its row, which the sender's next
-   start sends again, and the messages behind it go. Messages
+   start sends again, and the messages behind it go. An answer to a batch
+   that the port does not read is `PAYLOAD_TOO_LARGE` too, and is taken
+   the same way: the rows stay, and the next start's resend is answered as
+   delivered (#1647). Messages
    carry the sender's logical time, and the receiver's turn does not go
    below it (I15). The blobs a message, a call
    or a call's answer references are brought into the receiving node's
@@ -462,7 +473,8 @@ ADR 0171 records the decisions; this is how they run.
    recorded outcome of the call's message id. It waits for the callee's
    turn as a call on its own shard does, however long the turn queues,
    until the call's effect timeout. Unreachable or leaderless shards are
-   retried until then.
+   retried until then. An answer that the cluster port does not read is
+   `PAYLOAD_TOO_LARGE`, which is not retried (#1647).
 8. **Rate limits.** With several shards, a grant's `--rate` is paced by the
    leader of shard 0 for the whole cluster (`/pace`). Its limiter starts
    full in each term it leads; its sliding bound has a 250 ms margin, and a
