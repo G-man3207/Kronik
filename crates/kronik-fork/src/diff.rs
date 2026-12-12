@@ -93,7 +93,7 @@ pub struct ForeignFork {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_lsn: Option<Lsn>,
-    /// Main's recorded calls sent to the copy to bring it to the fork point.
+    /// Main's recorded calls the copy answered on its way to the fork point.
     #[serde(default)]
     pub replayed_calls: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]

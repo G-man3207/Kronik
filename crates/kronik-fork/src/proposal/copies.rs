@@ -3,7 +3,7 @@
 //! nearest checkpoint, brought to the fork point with main's recorded
 //! calls, stopped with the fork's live state.
 
-use kronik_core::env::Env;
+use kronik_core::env::{Env, NetError};
 use kronik_effects::foreign::{CopySpec, ForeignCopy};
 
 use super::*;
@@ -167,7 +167,9 @@ impl Proposals {
     /// Sends main's recorded calls to `name` in `(from, to]` to the copy, in
     /// log order; answers are dropped. Calls of turns under `roots` (which
     /// the fork re-runs) and calls denied before they left are skipped;
-    /// secret headers are not in the log and are not sent.
+    /// secret headers are not in the log and are not sent. A call that gets
+    /// no answer fails it (`FOREIGN_UNAVAILABLE`, issue #1606); the count is
+    /// of the answered calls.
     async fn bring_to(
         &self,
         copy: &dyn ForeignCopy,
@@ -198,7 +200,7 @@ impl Proposals {
                                 && e.target == target
                                 && e.status != pb::EffectStatus::Denied as i32
                             {
-                                calls.push(e);
+                                calls.push((c.lsn, e));
                             }
                         }
                         _ => {}
@@ -210,19 +212,39 @@ impl Proposals {
         }
         let privacy = self.privacy(false);
         let mut sent = 0;
-        for mut e in calls {
+        for (lsn, mut e) in calls {
             privacy.reveal_effect(&mut e);
             let Some(req) = recorded_request(&e) else {
                 continue;
             };
             // Answers do not matter: the copy only has to do what
-            // production's actor did.
-            let _ = self
+            // production's actor did. A call without one may not have
+            // reached the copy, or may still run there: the copy is not at
+            // the fork point, and the next call must not overtake it.
+            let limit = req.max_response_bytes;
+            let why = match self
                 .node
                 .env()
                 .timeout(std::time::Duration::from_secs(30), copy.http(req))
-                .await;
-            sent += 1;
+                .await
+            {
+                Ok(Ok(_)) => {
+                    sent += 1;
+                    continue;
+                }
+                Ok(Err(NetError::Connect(m) | NetError::Io(m))) => m,
+                Ok(Err(NetError::TooLarge)) => {
+                    format!("the response was larger than {limit} bytes")
+                }
+                Err(_) => "no response within 30 s".into(),
+            };
+            return Err(ApiError::new(
+                ErrorCode::ForeignUnavailable,
+                format!(
+                    "the copy of {name} could not be brought to the fork point {to}: \
+                     main's call at LSN {lsn} got no answer: {why}"
+                ),
+            ));
         }
         Ok(sent)
     }

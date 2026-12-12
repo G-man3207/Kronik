@@ -53,6 +53,18 @@ struct Host {
     ck_bytes: Mutex<Option<u64>>,
     /// While set, calls to copies wait.
     hold_copies: Arc<std::sync::atomic::AtomicBool>,
+    /// Copies started from now on answer a request with this body so.
+    copy_fails: Mutex<Option<(String, Fail)>>,
+    /// While set, the node's 30 s timeouts fire after 50 ms.
+    fast_timeouts: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// How a copy answers the request `Host::copy_fails` names.
+#[derive(Clone)]
+enum Fail {
+    Net(NetError),
+    Status(u16),
+    Hang,
 }
 
 struct Copy {
@@ -60,17 +72,31 @@ struct Copy {
     service: Service,
     stopped: Mutex<bool>,
     hold: Arc<std::sync::atomic::AtomicBool>,
+    fails: Option<(String, Fail)>,
 }
 
 impl ForeignCopy for Copy {
     fn http(&self, req: HttpRequest) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
-        let r = self.service.answer(&req);
+        let mut r = self.service.answer(&req);
+        let fail = self
+            .fails
+            .clone()
+            .filter(|(body, _)| body.as_bytes() == &req.body[..])
+            .map(|(_, f)| f);
         let hold = self.hold.clone();
         Box::pin(async move {
             while hold.load(std::sync::atomic::Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            Ok(r)
+            match fail {
+                None => Ok(r),
+                Some(Fail::Net(e)) => Err(e),
+                Some(Fail::Status(s)) => {
+                    r.status = s;
+                    Ok(r)
+                }
+                Some(Fail::Hang) => std::future::pending().await,
+            }
         })
     }
     fn stop(&self) -> BoxFuture<'static, ()> {
@@ -141,6 +167,7 @@ impl ForeignHost for Host {
             service: Service(Mutex::new(state)),
             stopped: Mutex::new(false),
             hold: self.hold_copies.clone(),
+            fails: self.copy_fails.lock().unwrap().clone(),
         });
         let mut copies = self.copies.lock().unwrap();
         let clean = copies
@@ -150,6 +177,29 @@ impl ForeignHost for Host {
         self.clean_starts.lock().unwrap().push(clean);
         copies.push(copy.clone());
         Box::pin(async move { Ok(copy as Arc<dyn ForeignCopy>) })
+    }
+}
+
+/// The real clock, but while `fast` is set a 30 s sleep ends after 50 ms.
+struct FastTimeouts {
+    inner: Arc<dyn kronik_core::env::Clock>,
+    fast: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl kronik_core::env::Clock for FastTimeouts {
+    fn wall_ms(&self) -> u64 {
+        self.inner.wall_ms()
+    }
+    fn monotonic(&self) -> std::time::Duration {
+        self.inner.monotonic()
+    }
+    fn sleep(&self, d: std::time::Duration) -> BoxFuture<'static, ()> {
+        if d == std::time::Duration::from_secs(30)
+            && self.fast.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self.inner.sleep(std::time::Duration::from_millis(50));
+        }
+        self.inner.sleep(d)
     }
 }
 
@@ -290,7 +340,8 @@ fn a_continuous_fork_talks_to_a_copy_from_the_nearest_checkpoint() {
 /// called before the checkpoint, `b` and `c` after. Returns the fork point
 /// (the turn of `b`).
 fn pg_node(dir: &std::path::Path, host: &Arc<Host>) -> (Proc, Arc<Proposals>, u64) {
-    let p = Proc::start_with(
+    let fast = host.fast_timeouts.clone();
+    let p = Proc::start_env(
         dir,
         NodeConfig {
             concurrency: 8,
@@ -298,6 +349,12 @@ fn pg_node(dir: &std::path::Path, host: &Arc<Host>) -> (Proc, Arc<Proposals>, u6
             // A reserve, so the disk budget is known (review N14-2).
             disk_reserve: 1,
             ..NodeConfig::default()
+        },
+        |env| {
+            env.clock = Arc::new(FastTimeouts {
+                inner: env.clock.clone(),
+                fast,
+            });
         },
     );
     p.grant("foreign:pg");
@@ -353,6 +410,88 @@ fn propose_at(
     ))
     .unwrap()
     .0
+}
+
+/// Issue #1606: a call on the way to the fork point that gets no answer (a
+/// connection or I/O error, a response too large, none within 30 s) fails
+/// the replay, stops the copy, and is not counted; no later call is sent.
+/// An answer of any status is dropped, and the copy is `sandbox`.
+#[test]
+fn a_failed_catch_up_call_fails_the_replay_and_stops_the_copy() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    let (p, props, _) = pg_node(dir.path(), &host);
+    // `b`, `c` and `d` are after the checkpoint; `c` fails.
+    let fork_lsn = call(&p, "d");
+    let continuous = DiffOptions {
+        mode: kronik_fork::diff::Mode::Continuous,
+        ..DiffOptions::default()
+    };
+    let cases = [
+        (
+            "connect",
+            Fail::Net(kronik_effects::foreign::unavailable("pg", "refused")),
+            "FOREIGN_UNAVAILABLE: pg: refused",
+        ),
+        ("io", Fail::Net(NetError::Io("reset".into())), "reset"),
+        ("large", Fail::Net(NetError::TooLarge), "larger than"),
+        ("hang", Fail::Hang, "no response within 30 s"),
+    ];
+    for (name, fail, why) in cases {
+        *host.copy_fails.lock().unwrap() = Some(("c".into(), fail));
+        new_fork(&p, &props, name, fork_lsn, false, Some("counter-body-v2"));
+        host.fast_timeouts
+            .store(name == "hang", std::sync::atomic::Ordering::SeqCst);
+        let err =
+            p.rt.block_on(props.fork_replay(name, None, continuous.clone(), None, p.owner()))
+                .unwrap_err();
+        host.fast_timeouts
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(err.code, ErrorCode::ForeignUnavailable, "{name}: {err}");
+        assert!(err.message.contains("fork point"), "{name}: {err}");
+        assert!(err.message.contains(why), "{name}: {err}");
+        let copy = host.copies.lock().unwrap().last().unwrap().clone();
+        assert_eq!(copy.fork, name);
+        assert!(*copy.stopped.lock().unwrap(), "{name}");
+        // `d` was never sent: the failed call is the last one.
+        assert_eq!(*copy.service.0.lock().unwrap(), ["a", "b", "c"], "{name}");
+    }
+
+    // A proposal fails the same way, and its copy is stopped.
+    *host.copy_fails.lock().unwrap() = Some((
+        "c".into(),
+        Fail::Net(kronik_effects::foreign::unavailable("pg", "refused")),
+    ));
+    let err =
+        p.rt.block_on(props.propose(
+            ProposeRequest {
+                at: Some(fork_lsn),
+                ..propose_request(vec![std::fs::read(guest("counter-body-v2")).unwrap()])
+            },
+            p.owner(),
+        ))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ForeignUnavailable, "{err}");
+    let copy = host.copies.lock().unwrap().last().unwrap().clone();
+    assert!(*copy.stopped.lock().unwrap());
+
+    // An error status is an answer: dropped, and every call counts.
+    *host.copy_fails.lock().unwrap() = Some(("c".into(), Fail::Status(500)));
+    new_fork(
+        &p,
+        &props,
+        "status",
+        fork_lsn,
+        false,
+        Some("counter-body-v2"),
+    );
+    p.rt.block_on(props.fork_replay("status", None, continuous, None, p.owner()))
+        .unwrap();
+    let d = diff_json(&p, &props, "status");
+    assert_eq!(d["options"]["foreign"][0]["mode"], "sandbox", "{d}");
+    assert_eq!(d["options"]["foreign"][0]["replayed_calls"], 3, "{d}");
+    let copy = host.copies.lock().unwrap().last().unwrap().clone();
+    assert!(!*copy.stopped.lock().unwrap());
 }
 
 /// Review H11: a second replay stops the fork's old copy before it starts
