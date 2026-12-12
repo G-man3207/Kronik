@@ -1048,7 +1048,10 @@ pub struct BlobReader {
 }
 
 impl BlobReader {
-    async fn open(
+    /// A reader of `meta`'s blob from `file`, which [`BlobStore::reader`]
+    /// opens in a store, or which holds a whole copy fetched from another
+    /// cluster member's store (#1622).
+    pub async fn open(
         file: Arc<dyn File>,
         meta: &BlobMeta,
         keys: &dyn KeyAccess,
