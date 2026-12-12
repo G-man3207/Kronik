@@ -199,6 +199,30 @@ fn state_rebase_switch_v1() {
     );
 }
 
+/// `TurnRecord.released_logical_time_ms` (field 35, #1653): when the turn
+/// released the message it sends, after it started. A record from before
+/// the field decodes with 0 (`turn-record-v1`, in the crate's unit tests).
+#[test]
+fn turn_record_released_v1() {
+    let mut t = turn();
+    t.logical_time_ms = 1_793_000_000_000;
+    t.messages = vec![pb::OutboundMessage {
+        to: Some(pb::ActorRef {
+            kind: "billing".into(),
+            key: "b".into(),
+        }),
+        msg: Some(pb::Message {
+            name: "credit".into(),
+            body: Some(pb::Sealable::new_plain(None, b"3")),
+            ..Default::default()
+        }),
+        ordinal: 1,
+        message_id: "00112233445566778899aabbccddeeff".into(),
+    }];
+    t.released_logical_time_ms = 1_793_000_000_250;
+    decoded("turn-record-released-v1", &Record::TurnRecord(t));
+}
+
 /// `Grant.in_forks` (field 8, ADR 0112). A record that writes `recorded`
 /// keeps that value. An older record without the field decodes with it
 /// empty, which is compute.

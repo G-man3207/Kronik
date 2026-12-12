@@ -25,9 +25,10 @@ use prost::Message as _;
 pub const SEAL_ALLOWANCE: usize = 64;
 
 /// What every turn keeps free besides what it is charged for: its execution
-/// id, engine version and duration (which differ between a run and its
-/// replay, so they are not charged), the outcome of a failed record, and the
-/// `StateRebase` record a rollback by replay wraps a fork turn in (M13).
+/// id, engine version, duration and release time (which differ between a run
+/// and its replay, so they are not charged), the outcome of a failed record,
+/// and the `StateRebase` record a rollback by replay wraps a fork turn in
+/// (M13).
 pub const TURN_RESERVE: usize = 4 << 10;
 
 /// What an effect needs besides its request before it may happen: a result
@@ -116,15 +117,17 @@ pub fn message_cost(m: &mut pb::OutboundMessage) -> usize {
 }
 
 /// What a whole turn record costs: its body without the execution id,
-/// engine version and duration ([`TURN_RESERVE`] covers them) and without
-/// its effects' timing fields (allowed for), plus the sealing allowance for
-/// every value. Its input is charged `input_cost` ([`input_cost`] of the
-/// plaintext input), whatever form the record holds it in.
+/// engine version, duration and release time ([`TURN_RESERVE`] covers them)
+/// and without its effects' timing fields (allowed for), plus the sealing
+/// allowance for every value. Its input is charged `input_cost`
+/// ([`input_cost`] of the plaintext input), whatever form the record holds
+/// it in.
 pub fn turn_cost(t: &mut pb::TurnRecord, input_cost: usize) -> usize {
     let input = t.input.take();
     let execution_id = std::mem::take(&mut t.execution_id);
     let engine_version = std::mem::take(&mut t.engine_version);
     let duration = std::mem::take(&mut t.duration_us);
+    let released = std::mem::take(&mut t.released_logical_time_ms);
     let timing: Vec<(u64, u64)> = t
         .effects
         .iter_mut()
@@ -145,6 +148,7 @@ pub fn turn_cost(t: &mut pb::TurnRecord, input_cost: usize) -> usize {
     t.execution_id = execution_id;
     t.engine_version = engine_version;
     t.duration_us = duration;
+    t.released_logical_time_ms = released;
     t.input = input;
     len + input_cost + t.effects.len() * TIMING_ALLOWANCE + values * SEAL_ALLOWANCE
 }

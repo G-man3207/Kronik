@@ -1317,7 +1317,8 @@ mod tests {
         let old = unhex(include_str!("../tests/fixtures/http-input-v1.hex").trim()).unwrap();
         decode(<pb::HttpInput as prost::Message>::decode(old.as_slice()).unwrap()).unwrap();
     }
-    /// A TurnRecord written before `duration_us` existed decodes with 0.
+    /// A TurnRecord written before `duration_us` existed decodes with 0, and
+    /// so does its release time (#1653).
     /// Fixture: `tests/fixtures/turn-record-v1.hex`.
     #[test]
     fn turn_records_from_before_duration_decode_with_zero() {
@@ -1327,6 +1328,7 @@ mod tests {
         };
         assert_eq!(t, turn_record());
         assert_eq!(t.duration_us, 0);
+        assert_eq!(t.released_logical_time_ms, 0);
     }
 
     fn guard_triggered() -> pb::GuardTriggered {

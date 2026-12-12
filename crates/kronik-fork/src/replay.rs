@@ -1456,6 +1456,9 @@ impl Runner {
             },
             // A recomputed turn's wall time says nothing about production.
             duration_us: 0,
+            // Nor its release time (#1653): what it leaves queued is
+            // ordered by its sent time.
+            released_logical_time_ms: 0,
         };
         // The record budget, decided as production decides it.
         if output_too_large {

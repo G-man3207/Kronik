@@ -754,6 +754,12 @@ fn terminal_compensation_is_durable_before_dispatch_and_survives_restart_exactly
             let mailbox = node.store().db().mailbox().unwrap();
             assert_eq!(mailbox.len(), 1);
             assert_eq!(mailbox[0].message_id, expected.message_id);
+            // The close released the compensation, and says when (#1653).
+            assert!(terminal.released_logical_time_ms >= terminal.logical_time_ms);
+            assert_eq!(
+                mailbox[0].released_ms,
+                Some(terminal.released_logical_time_ms)
+            );
             assert_eq!(node.probe.turns_run.load(Ordering::Relaxed), 0);
             assert_eq!(held.held.lock().unwrap().len(), 1);
             held.held.lock().unwrap().clear();

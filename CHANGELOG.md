@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Scheduler: a timer that came due while a turn ran stays ahead of that
+  turn's messages after a restart (#1653).** At start, a timer that was
+  already due when a queued message was sent runs before that message, as
+  in the process that queued both (#1429). The comparison used the time the
+  sending turn started, but a turn's messages go out when it commits, which
+  can be much later: a timer that came due while the turn ran was queued
+  ahead of its messages, and ran after them at the next start. A turn
+  record now keeps the logical time at which it released its messages and
+  compensations (`TurnRecord.released_logical_time_ms`, field 35, an
+  additive change to log format v1), and a start runs an overdue timer
+  ahead of a message released at or after its due time, and behind one
+  released before it. `state.db` keeps that time with each queued message
+  (`mailbox.released_ms`, added on open), so a rebuild from the log orders
+  them the same way. A message of a record from before the field is
+  ordered by its sent time, as before.
+
 - **Cluster: a response too large for the cluster port is
   `PAYLOAD_TOO_LARGE`, not a missing leader (#1647).** A request for an
   actor whose shard another member leads gets its response back over the

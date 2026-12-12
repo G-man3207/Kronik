@@ -1,5 +1,6 @@
 //! #228: a fire already taken must not run, or delete, a later schedule of
-//! the same timer id. Cancel still suppresses the taken fire.
+//! the same timer id. Cancel still suppresses the taken fire. Also what a
+//! start does with the timers `state.db` holds (#1243, #1653).
 
 use std::time::Duration;
 
@@ -355,4 +356,136 @@ fn a_recovered_reschedule_is_not_replaced_by_the_startup_snapshot() {
             vec![("a".into(), "store".into(), due_new)]
         );
     });
+}
+
+/// A turn of `counter/<key>` that started at logical time `sent` and sends
+/// its actor an `increment`, released at logical time `released` (0: a
+/// record from before the release time).
+fn sending(exec: &str, key: &str, sent: u64, released: u64) -> Record {
+    let Record::TurnRecord(mut t) = turn(exec, key, sent, Vec::new()) else {
+        unreachable!("turn builds a TurnRecord");
+    };
+    let parent = t.causal_key.clone().unwrap_or_default();
+    t.messages.push(pb::OutboundMessage {
+        to: t.actor.clone(),
+        msg: Some(pb::Message {
+            name: "increment".into(),
+            body: plain(b""),
+            ..Default::default()
+        }),
+        ordinal: 1,
+        message_id: kronik_core::causal::message_id(&parent, 1),
+    });
+    t.released_logical_time_ms = released;
+    Record::TurnRecord(t)
+}
+
+/// What `counter/<key>` ran, in log order: "timer" for a timer turn,
+/// "message" for one of a message another turn sent.
+async fn ran(node: &Node, key: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    node.reader()
+        .read(1, node.applied_lsn(), |c| {
+            if let Record::TurnRecord(t) = &c.record
+                && t.actor.as_ref().is_some_and(|a| a.key == key)
+            {
+                match t.input.as_ref().and_then(|i| i.kind.as_ref()) {
+                    Some(pb::input::Kind::Timer(_)) => out.push("timer"),
+                    Some(pb::input::Kind::Message(m))
+                        if m.source == pb::MessageSource::Actor as i32 =>
+                    {
+                        out.push("message")
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    out
+}
+
+/// #1653: a start queues an actor's overdue timer ahead of a message that
+/// was released at or after the timer's due time, and behind one released
+/// before it, whenever the sending turn started. A message of a record
+/// without a release time is ordered by its sent time, as before. The
+/// release time is in the log, so a `state.db` rebuilt from it orders them
+/// the same way.
+#[test]
+fn a_start_orders_an_overdue_timer_by_when_a_message_was_released() {
+    // Per actor: its timer's due time, its message's sent and release
+    // times (0: none), and which of the two runs first. In the order of
+    // their release (else sent) times, as a log holds them: before each
+    // message a start fires every timer due by that message's time.
+    let cases = [
+        // Released before the timer was due: the message stays ahead.
+        ("b", 1_000, 800, 900, "message"),
+        ("d", 2_000, 1_900, 0, "message"),
+        // The timer came due while the sending turn ran, after the turn
+        // started and before it released its message: the timer was ahead.
+        ("a", 3_000, 2_800, 3_100, "timer"),
+        ("c", 4_000, 4_100, 0, "timer"),
+    ];
+    for rebuild in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::run(async {
+            let node = start_local(
+                Env::real(tokio::runtime::Handle::current()),
+                dir.path(),
+                NodeConfig::default(),
+            )
+            .await
+            .unwrap();
+            node.deploy(
+                &std::fs::read(COUNTER).unwrap(),
+                audit(),
+                false,
+                node.local_operator_authority().unwrap(),
+            )
+            .await
+            .unwrap();
+            for (key, due, ..) in cases {
+                let timer = vec![schedule(7, due, "increment", "")];
+                node.commit(turn(&format!("{key}-timer"), key, 1, timer))
+                    .await
+                    .unwrap();
+            }
+            for (key, _, sent, released, _) in cases {
+                node.commit(sending(&format!("{key}-send"), key, sent, released))
+                    .await
+                    .unwrap();
+            }
+            // Neither ran: the process stops with both queued.
+            assert_eq!(node.store().db().mailbox().unwrap().len(), cases.len());
+            assert_eq!(node.store().db().timers(None).unwrap().len(), cases.len());
+        });
+        if rebuild {
+            std::fs::remove_file(dir.path().join("branches/main/state.db")).unwrap();
+            let _ = std::fs::remove_file(dir.path().join("branches/main/state.db-wal"));
+        }
+        crate::test_support::run(async {
+            let node = start_local(
+                Env::real(tokio::runtime::Handle::current()),
+                dir.path(),
+                NodeConfig::default(),
+            )
+            .await
+            .unwrap();
+            until(&node, "the timers and messages", || {
+                node.store().db().mailbox().unwrap().is_empty()
+                    && node.store().db().timers(None).unwrap().is_empty()
+                    && node.actors_idle()
+            })
+            .await;
+            for (key, .., first) in cases {
+                let then = if first == "timer" { "message" } else { "timer" };
+                assert_eq!(
+                    ran(&node, key).await,
+                    [first, then],
+                    "counter/{key} (state.db rebuilt: {rebuild})"
+                );
+            }
+        });
+    }
 }
