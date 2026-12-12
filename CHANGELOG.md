@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A simulated crash point stops its node before another task runs
+  (#1610).** In the deterministic simulation, an operation that reaches a
+  crash point takes effect and never returns, and the node is crashed.
+  Until the supervisor ran, the executor still polled the node's other
+  ready tasks, so a `sync_dir` of the same blob shard could make the
+  crashed rename or unlink durable first, and the crash could no longer
+  lose it. The crash hook now halts the node (`Handle::halt_node`): none
+  of its tasks runs again, and the crash takes the disk as it was at the
+  crash point. A new test polls a ready `sync_dir` beside a rename and an
+  unlink crash point and checks that the crashed name is not synced
+  before the crash. The behavior of the daemon is unchanged.
+
 - **A not-held blob body sent to a fork's sandbox copy is a denial, not a
   failed replay (#1609).** A `foreign.http` request whose body is a blob
   the turn neither holds nor received is a denied effect in production
