@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An open accept charges the subject on its handshake headers (#1579).**
+  The host budget of a turn (ADR 0149) counts the subject copied onto each
+  HTTP response header, and a response over it fails with `TURN_TOO_LARGE`.
+  An open accept seals each handshake header with the same subject but was
+  not charged, so a budget that rejected a response committed an accept
+  with the same headers and subject. An accept is now charged one copy of
+  the turn's subject per header and fails with `TURN_TOO_LARGE` past the
+  budget, without opening the connection. An accept with no subject
+  charges nothing; the 64-header and 16 KiB caps are unchanged.
+
 - **`describe` traps on `context` and `privacy.current-subject` (#1578).**
   `describe` runs at deploy in an isolated turn where only `log` may be
   used, but `context.self-ref`, `causal-id`, `now-ms`, `random-bytes` and
