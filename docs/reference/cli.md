@@ -395,13 +395,20 @@ that fails leaves the directory as it was:
   then reads them as `BLOB_MISSING`. A blob of an erased subject is not
   downloaded;
 - a damaged bucket copy: an object whose zstd frame does not decode, a
-  snapshot file that does not match the manifest, a manifest that names a
-  path that is not a plain relative path below the snapshot, a component
-  whose content does not match its name, a segment object whose name is not
-  the log's `<20 digits>.seg.zst`, or a segment that does not decode, among
-  them a segment below the highest one with bytes after its last record:
-  `STORAGE_CORRUPT`. The data directory was not touched, so a node that
-  served it before can be started again.
+  snapshot file that does not match the manifest or decodes to more than
+  the size it gives, a manifest that names a path that is not a plain
+  relative path below the snapshot, a component whose content does not
+  match its name, a segment object whose name is not the log's
+  `<20 digits>.seg.zst`, a segment that decodes to more than 4 GiB, or a
+  segment that does not decode, among them a segment below the highest one
+  with bytes after its last record: `STORAGE_CORRUPT`. The data directory
+  was not touched, so a node that served it before can be started again.
+
+A snapshot file is written into `.restore` as its object decodes, and never
+past the size its manifest gives, so a `state.db` larger than memory
+restores. A segment is held in memory while its records are checked: a
+segment closes at `[log] segment_max_mb` and the batch that crossed it, far
+below the 4 GiB cap with the default of 64 MiB.
 
 Run as root against a nonroot installation (a data directory owned by the
 `kronik` user, M21), restore first does what only root can do, since only

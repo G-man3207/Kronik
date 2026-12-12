@@ -386,6 +386,39 @@ fn a_snapshot_file_that_does_not_match_the_manifest_is_refused(flow: Flow) {
     }
 }
 
+/// A snapshot file whose object decodes to more than the manifest's size is
+/// refused while it decodes, whichever file it is: restore writes it as it
+/// decodes and never past that size, and the forced restore leaves the node
+/// already in the data directory as it was (#1631).
+fn a_snapshot_file_that_decodes_past_its_manifest_size_is_refused(flow: Flow) {
+    let shipped = shipped(flow);
+    let (area, data) = shipped.destination();
+    shipped.restore(&shipped.copy(), &data, false).unwrap();
+    let before = tree(area.path());
+    for file in &shipped.manifest.files {
+        let bucket = shipped.copy();
+        let object = format!("{}/{}.zst", shipped.base, file.path);
+        let packed = shipped.rt.block_on(bucket.remote.get(&object)).unwrap();
+        let mut content = zstd::stream::decode_all(packed.as_slice()).unwrap();
+        // One byte more than the manifest gives.
+        content.push(0);
+        let packed = zstd::stream::encode_all(content.as_slice(), 3).unwrap();
+        shipped
+            .rt
+            .block_on(bucket.remote.put(&object, packed))
+            .unwrap();
+
+        let error = damaged(shipped.restore(&bucket, &data, true), &file.path);
+        assert!(
+            error.contains(&object)
+                && error.contains(&format!("decodes to more than {} bytes", file.size)),
+            "{}: {error}",
+            file.path
+        );
+        assert_eq!(tree(area.path()), before, "{}: the area changed", file.path);
+    }
+}
+
 /// A segment in the bucket that does not decode is a damaged copy, as a
 /// snapshot file that does not match the manifest is: refused, and nothing
 /// is written.
@@ -957,6 +990,7 @@ in_both_flows!(
     a_manifest_with_unsound_paths_is_refused_and_nothing_is_written,
     a_refused_restore_leaves_existing_state_as_it_was,
     a_snapshot_file_that_does_not_match_the_manifest_is_refused,
+    a_snapshot_file_that_decodes_past_its_manifest_size_is_refused,
     a_segment_that_does_not_decode_is_refused_as_damaged,
     an_object_whose_frame_does_not_decode_is_refused_as_damaged,
     a_closed_segment_with_a_tail_is_refused_as_damaged,
