@@ -747,8 +747,9 @@ windows below `[blobs] disk_reserve` (`SimFs::available`), slow opens under
 `blobs/objects` on some seeds, and the simulated service streaming both ways
 in seeded chunks with responses cut in their body. The targeted crashes are
 `SimFs` crash points (`fs::CrashPoint`: an operation that takes effect and
-never returns, then the node crashes): a blob's rename into place, a log
-fsync, a blob directory's sync, a sweep's deletion (also an erasure's).
+never returns, then the node crashes, and no other task of it runs before
+the crash): a blob's rename into place, a log fsync, a blob directory's
+sync, a sweep's deletion (also an erasure's).
 
 Erasure (B15) on 70 % of the seeds: up to three subjects, privacy mode on
 half of them (sealed blobs) and off on the others (keyed, plain), a keystore

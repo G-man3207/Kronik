@@ -8,7 +8,9 @@
 //! - Tasks belong to a node. Killing a node drops all of its futures at once,
 //!   which is how a crash looks to the code: it just stops. A killed node
 //!   starts nothing new: a task its destructors spawn is dropped at once,
-//!   as a dead process runs no code (and must not write to the disk).
+//!   as a dead process runs no code (and must not write to the disk). A
+//!   halted node ([`Handle::halt_node`]) is dead the same way while its
+//!   futures wait to be dropped.
 //! - Internals sit behind a `Mutex` only because `Waker` must be
 //!   `Send + Sync`; there is never contention.
 
@@ -115,6 +117,10 @@ impl Executor {
                 }
                 let i = (g.rng.next_u64() % g.ready.len() as u64) as usize;
                 let id = g.ready.swap_remove(i);
+                // A halted node's tasks wait for `kill_node` to drop them.
+                if g.tasks.get(&id).is_some_and(|s| g.dead.contains(&s.node)) {
+                    continue;
+                }
                 let Some(slot) = g.tasks.get_mut(&id) else {
                     continue;
                 };
@@ -216,6 +222,16 @@ impl Handle {
         let n = dropped.len();
         drop(dropped);
         n
+    }
+
+    /// Stops `node` where it is: none of its tasks is polled again and it
+    /// starts nothing new, as if it were killed, but its futures stay until
+    /// [`Handle::kill_node`] drops them. A crash point's hook calls it from
+    /// the task that reached the point, so that no other task of the node
+    /// runs (a `sync_dir` that makes the crashed operation durable) before
+    /// the supervisor takes the disk.
+    pub fn halt_node(&self, node: NodeId) {
+        self.lock().dead.insert(node);
     }
 
     pub fn now(&self) -> Duration {
