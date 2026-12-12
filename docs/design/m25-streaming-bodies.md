@@ -443,7 +443,9 @@ For a kind that reads blobs (`RouteEntry.blobs = Some(limits)`):
    body is only hashed, never spooled, and admission continues with that hash
    (§6.3).
 3. Up to `threshold + 1` bytes are read into memory. A body that ends there
-   is inline.
+   is inline. Once more than `upload_bytes` have been read, which can happen
+   here when `upload_bytes` is the lower of the two, the request is 413 as
+   in step 1, whether or not it declared its length (#1587).
 4. Otherwise, below the blob reserve the request is 503 `BLOB_STORE_FULL`.
    Else the gateway opens a writer in main's space (a preview's space for a
    preview request) with the request's subject (`privacy.subject_from`,
