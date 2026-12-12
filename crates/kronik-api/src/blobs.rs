@@ -373,7 +373,7 @@ mod content {
             let plain = reader
                 .frame(index)
                 .await
-                .map_err(|e| ApiError::new(ErrorCode::StorageCorrupt, e.to_string()))?;
+                .map_err(kronik_sched::blob_gc::blob_error)?;
             let chunk = scrubber
                 .push(&plain)
                 .map_err(crate::output_scrub::scrub_error)?;
