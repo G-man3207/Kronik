@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A runtime test reads `wasi:clocks` and `wasi:random` (#1580, ADR
+  0001).** No turn in the runtime tests called them, so a wall clock that
+  read the host clock, a monotonic sleep that waited, or a WASI random
+  interface that drew from `context.random-bytes`'s stream would have
+  passed. A new determinism test runs a guest that reads both clocks, a
+  60 s `subscribe-duration` and all three `wasi:random` interfaces, then
+  `context.random-bytes`, on two fresh instances: the outcomes must match,
+  the clocks must read the turn's logical time without advancing, the sleep
+  must be ready at once, and drawing more WASI bytes must not change the
+  context bytes. The behavior is unchanged.
+
 - **An open accept charges the subject on its handshake headers (#1579).**
   The host budget of a turn (ADR 0149) counts the subject copied onto each
   HTTP response header, and a response over it fails with `TURN_TOO_LARGE`.
