@@ -297,6 +297,11 @@ pub struct UnpackLimits {
     pub max_entries: u64,
     /// Apply owners from the tar headers (needs root; true in production).
     pub preserve_owners: bool,
+    /// The free bytes above `[log] disk_reserve` on the rootfs's file
+    /// system when the unpack starts (#1596). The bytes unpacked are
+    /// charged to it as to `max_bytes`, and one that does not fit fails
+    /// with [`ImageError::NoSpace`]. None without a reserve.
+    pub room: Option<u64>,
 }
 
 impl Default for UnpackLimits {
@@ -305,6 +310,28 @@ impl Default for UnpackLimits {
             max_bytes: 8 << 30,
             max_entries: 1_000_000,
             preserve_owners: true,
+            room: None,
+        }
+    }
+}
+
+impl UnpackLimits {
+    /// The bytes an unpack may write: `max_bytes`, or `room` when less.
+    fn bytes(&self) -> u64 {
+        self.room
+            .map_or(self.max_bytes, |room| room.min(self.max_bytes))
+    }
+
+    /// The error of an image that unpacks to more than [`Self::bytes`].
+    fn too_large(&self) -> ImageError {
+        match self.room {
+            Some(room) if room < self.max_bytes => ImageError::NoSpace(format!(
+                "the image unpacks to more than the {room} bytes free above [log] disk_reserve"
+            )),
+            _ => invalid(format!(
+                "the image unpacks to more than {} bytes",
+                self.max_bytes
+            )),
         }
     }
 }
@@ -429,7 +456,7 @@ pub fn unpack(
         .map_err(|e| io_error(format!("chmod {}", rootfs.display()), e))?;
     let mut stats = UnpackStats::default();
     let mut directories = HashMap::new();
-    let budget = Cell::new(limits.max_bytes);
+    let budget = Cell::new(limits.bytes());
     for (i, (layer, diff_id)) in image.layers.iter().zip(&image.diff_ids).enumerate() {
         let what = || format!("layer {i} ({})", layer.digest);
         let codec = layer_codec(&layer.media_type)?;
@@ -462,11 +489,7 @@ pub fn unpack(
         }
         stats.bytes += reader.inner.count();
         if reader.exceeded {
-            return Err(invalid(format!(
-                "{}: the image unpacks to more than {} bytes",
-                what(),
-                limits.max_bytes
-            )));
+            result = Err(limits.too_large());
         }
         result.map_err(|e| match e {
             ImageError::Invalid(m) => invalid(format!("{}: {m}", what())),
@@ -707,7 +730,7 @@ fn apply_layer(
     limits: &UnpackLimits,
 ) -> Result<(), ImageError> {
     let mut directories = HashMap::new();
-    let budget = Cell::new(limits.max_bytes);
+    let budget = Cell::new(limits.bytes());
     apply_layer_inner(root, reader, &budget, stats, limits, &mut directories)?;
     finish_directories(root, &directories)
 }
@@ -884,10 +907,7 @@ fn apply_layer_inner(
                 let size = entry.size();
                 let left = budget.get();
                 if size > left {
-                    return Err(invalid(format!(
-                        "the image unpacks to more than {} bytes",
-                        limits.max_bytes
-                    )));
+                    return Err(limits.too_large());
                 }
                 if remove_any(&dest)? {
                     directories.retain(|path, _| !path.starts_with(&dest_rel));
@@ -2209,6 +2229,53 @@ mod tests {
         let stats = unpack(&store, &image, &tmp.path().join("r3"), &no_owners()).unwrap();
         assert_eq!(stats.entries, 3);
         assert!(stats.bytes > 10_000);
+    }
+
+    /// The room above `[log] disk_reserve` caps the bytes an unpack writes,
+    /// not the layer's compressed size: a gzip layer far inside the room
+    /// that unpacks to more fails with `NoSpace` before its file is
+    /// written. With more room, or none, it unpacks, and the 8 GiB cap keeps
+    /// its own error when it is the smaller (#1596).
+    #[test]
+    fn the_room_above_the_reserve_caps_the_unpacked_bytes() {
+        const MIB: u64 = 1 << 20;
+        let tmp = temp_dir();
+        let store = new_store(&tmp);
+        let zeros = "\0".repeat(MIB as usize);
+        let digest = store_image(
+            &store,
+            &[TestLayer {
+                media_type: MEDIA_LAYER_GZIP,
+                tar: layer(&[E::File("zeros", &zeros)]),
+            }],
+            None,
+        );
+        let image = Image::open(&store, &digest).unwrap();
+        let room = 64 << 10;
+        assert!(image.layers[0].size < room / 8, "{:?}", image.layers[0]);
+        let limits = |room| UnpackLimits {
+            room,
+            ..no_owners()
+        };
+
+        let root = tmp.path().join("r1");
+        let err = unpack(&store, &image, &root, &limits(Some(room))).unwrap_err();
+        assert!(matches!(err, ImageError::NoSpace(_)), "{err:?}");
+        assert!(err.to_string().contains("disk_reserve"), "{err}");
+        assert!(!root.join("zeros").exists());
+
+        let root = tmp.path().join("r2");
+        unpack(&store, &image, &root, &limits(Some(2 * MIB))).unwrap();
+        assert_eq!(fs::metadata(root.join("zeros")).unwrap().len(), MIB);
+        unpack(&store, &image, &tmp.path().join("r3"), &limits(None)).unwrap();
+
+        let capped = UnpackLimits {
+            max_bytes: 4096,
+            ..limits(Some(2 * MIB))
+        };
+        let err = unpack(&store, &image, &tmp.path().join("r4"), &capped).unwrap_err();
+        assert!(matches!(err, ImageError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("more than 4096 bytes"), "{err}");
     }
 
     /// `tar` fills a GNU sparse member's holes with zeros the layer does not
