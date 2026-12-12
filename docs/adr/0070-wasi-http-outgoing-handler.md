@@ -4,7 +4,9 @@
   gate of §5 has not opened (amendment 2026-12-04)
 - **Date:** 2026-10-27, amended 2026-11-07 (the gate of §5), 2026-11-26
   (the gate is checked by hand), 2026-12-03 (a turn under `kronik-sim`, and
-  `pollable.ready`) and 2026-12-04 (what is implemented)
+  `pollable.ready`), 2026-12-04 (what is implemented), 2026-12-08 (a
+  blocking body write) and 2026-12-12 (a request body above the blob
+  threshold)
 
 ## Current decision
 
@@ -34,10 +36,16 @@
   the same `FetchRequest` → `HttpEffectRequest`, fingerprint, `EffectRecord`,
   delivery class (default by method), idempotency key, rate limit and
   `kronik-sim` simulators (§3).
-- A request body is collected up to the kind's `message_bytes` (1 MiB by
-  default), and one over it gets `HTTP-request-body-size(some(limit))`
-  without an effect; `request-options` timeouts are ignored and the effect
-  timeout applies; and request trailers are refused with
+- A request body is collected in memory up to the kind's `message_bytes`
+  (1 MiB by default), and one over it gets
+  `HTTP-request-body-size(some(limit))` without an effect. For a component
+  that imports `kronik:actor/blobs`, on a node with a blob store, a body
+  that passes the kind's blob threshold is spooled into a blob instead, and
+  `message_bytes` does not apply to it: its bytes count against the bytes a
+  turn may write into blobs (`blob_bytes_per_actor`), past which the guest
+  gets `HTTP-request-body-size(some(quota))` without an effect (ADR 0121 §6;
+  amendment 2026-12-12). `request-options` timeouts are ignored and the
+  effect timeout applies; and request trailers are refused with
   `HTTP-request-denied` (§3).
 - A header value containing exactly one `{{secret:NAME}}` becomes a
   `FetchHeader::Secret`, to which the existing gate applies unchanged (the
@@ -233,10 +241,15 @@ or `component-model-async`. `kronik-runtime` keeps no network code.
   class (default by method), idempotency key, rate limit and `kronik-sim`
   simulators. No second kind and no second HTTP stack.
 - **Request:** method, absolute URI as `url`, every header value as one
-  `(name, FetchHeader)` entry, body collected up to the kind's
+  `(name, FetchHeader)` entry, body collected in memory up to the kind's
   `message_bytes` (1 MiB by default), the limit `http-client.fetch` applies
-  to request bodies. `request-options` timeouts are ignored; the effect
-  timeout applies. Request trailers are refused (`HTTP-request-denied`).
+  to request bodies. For a component that imports `kronik:actor/blobs`, on
+  a node with a blob store, a body that passes the kind's blob threshold is
+  spooled into a blob, which the effect's request carries, and counts
+  against `blob_bytes_per_actor` instead of `message_bytes` (ADR 0121 §6;
+  [amendment 2026-12-12](#amendment-2026-12-12-a-request-body-above-the-blob-threshold-is-a-blob)).
+  `request-options` timeouts are ignored; the effect timeout applies.
+  Request trailers are refused (`HTTP-request-denied`).
 - **Secrets:** a header value containing exactly one
   `{{secret:NAME}}` (NAME matching `[a-z0-9][a-z0-9_.-]{0,63}`) becomes
   `FetchHeader::Secret { name: NAME, template: value with the placeholder
@@ -639,3 +652,28 @@ effect order and fuel of the existing waits are unchanged.
 `one_blocking_write_above_the_channel_is_spooled` writes 3 MiB in one call
 and checks the spool. `a_wait_that_can_never_finish_fails_the_turn` is the
 wait that still traps.
+
+## Amendment (2026-12-12): a request body above the blob threshold is a blob
+
+The current decision and §3 said that every request body is collected up
+to the kind's `message_bytes`. Since M25 that holds only while the body
+stays in memory. For a component that imports `kronik:actor/blobs`, on a
+node with a blob store, drive spools a body that passes the kind's blob
+threshold into a blob of the turn's subject, and the effect's request
+carries the blob (ADR 0121 §6). The threshold is the smaller of
+`blob_threshold_bytes` (1 MiB by default) and `message_bytes`, so a spooled
+body does not meet the inline cap: its bytes count against
+`blob_bytes_per_actor`, and past them the request is not sent and the
+guest gets `HTTP-request-body-size(some(quota))`. Without the import, or on
+a node without a blob store, the body stays in memory and one over
+`message_bytes` gets `HTTP-request-body-size(some(limit))`, as before. A
+multi-megabyte body from a component that imports blobs is the spool, not a
+bug.
+
+The Context of 2026-10-27 is unchanged: it describes the baseline the
+decision was written for. `take_data` in
+`crates/kronik-runtime/src/host/wasi_http.rs` applies the rule, and
+`a_request_body_above_the_threshold_becomes_a_blob`,
+`a_request_body_past_the_turns_blob_quota_is_not_sent` and
+`one_blocking_write_above_the_channel_is_spooled` in
+`crates/kronik-runtime/tests/wasi_http.rs` test it.
