@@ -304,7 +304,7 @@ deletes what nothing keeps, and the bytes are for an operator
 | `propose_change` | `propose` | Replays recent traffic through new code; returns the proposal and its diff summary |
 | `get_diff` | `read` | The whole behavior diff of a proposal or a fork |
 | `request_approval` | `propose` | A pending request with the exact command for a human |
-| `promote`, `rollback` | `promote` | Switch code; promote runs catch-up first; `rollback` with `by_replay` creates a rebase proposal (`propose` and `pii:read`) |
+| `promote`, `rollback` | `promote` | Switch code; promote runs catch-up first; `rollback` with `by_replay` creates a rebase proposal and needs `propose` and `pii:read` instead of `promote` |
 | `explain` | `read` | Concepts and error codes |
 
 Resources: `kronik://agent-guide` (this page), `kronik://concepts`,

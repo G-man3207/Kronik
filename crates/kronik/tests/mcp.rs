@@ -747,6 +747,7 @@ fn tools_and_resources_take_the_tokens_scopes() {
     let agent = token(&daemon, "agent-1", "read,fork,propose");
     let approver = token(&daemon, "approver", "approve");
     let operator = token(&daemon, "operator", "promote");
+    let replayer = token(&daemon, "replayer", "propose,pii:read");
     let deployments = api_get(&daemon.socket(), "/v1/deployments");
     let epoch = deployments["deployments"][0]["epoch"].as_u64().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -836,6 +837,40 @@ fn tools_and_resources_take_the_tokens_scopes() {
                 "{refused}"
             );
         }
+        // #1625: `promote` is the scope of a switch back. The first
+        // deployment has no code before it: the call got past the scope
+        // check.
+        let back = call(
+            &client,
+            "rollback",
+            json!({"deployment": epoch, "reason": "mcp test", "dry_run": true}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(back["error"]["code"], "BAD_REQUEST", "{back}");
+        assert!(
+            back.to_string().contains("nothing to roll back to"),
+            "{back}"
+        );
+        client.cancel().await.unwrap();
+
+        // #1625: and `propose` with `pii:read`, without `promote`, the
+        // scopes of a rollback via replay, as the tool text says. The first
+        // deployment has no code before it to replay: the call got past
+        // every scope check.
+        let client = connect_as(&daemon.socket(), Some(&replayer)).await.unwrap();
+        let rebase = call(
+            &client,
+            "rollback",
+            json!({"deployment": epoch, "by_replay": true, "reason": "mcp test", "dry_run": true}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rebase["error"]["code"], "BAD_REQUEST", "{rebase}");
+        assert!(
+            rebase.to_string().contains("a deployment cannot remove it"),
+            "{rebase}"
+        );
         assert_eq!(api_get(&daemon.socket(), "/v1/deployments"), deployments);
         client.cancel().await.unwrap();
 

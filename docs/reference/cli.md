@@ -3639,7 +3639,7 @@ route needs:
 | `propose_change` | `propose` | Replays recent traffic through new code; the proposal, its diff summary and the next commands |
 | `get_diff` | `read` | The whole behavior diff of a proposal or a fork |
 | `request_approval` | `propose` | A pending request, with the exact `kronik approve` command for a human |
-| `promote`, `rollback` | `promote` | Switch code; promote runs catch-up first |
+| `promote`, `rollback` | `promote` | Switch code; promote runs catch-up first; `rollback` with `by_replay` creates a rebase proposal and needs `propose` and `pii:read` instead of `promote` |
 | `explain` | `read` | `kronik explain`: concepts, error codes and the agent guide |
 
 Tools that change something require `reason`. All of them but

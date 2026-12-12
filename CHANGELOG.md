@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **MCP: the `rollback` tool names the scopes of both of its branches
+  (#1625).** Its text ended with "Requires the `promote` scope.", while
+  `by_replay: true` calls the rebase route, which needs `propose` and
+  `pii:read` and not `promote`. A token minted from the tool text could
+  switch production back and got `SCOPE_MISSING` for the replay. The text
+  now says that a switch back requires `promote` and that `by_replay`
+  requires `propose` and `pii:read` instead. `_meta["kronik/scope"]` stays
+  `promote`, the switch back's scope, and the API's scope checks are
+  unchanged.
+
 - **The admin UI no longer offers Approve on a running or failed proposal
   (#1624).** The proposal view hid Promote while replay was running or had
   failed, and still rendered the Approve form below the notice, with no diff

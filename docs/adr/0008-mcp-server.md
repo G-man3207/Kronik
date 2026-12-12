@@ -4,7 +4,7 @@
 - **Date:** 2026-10-25
 - **Updated:** 2026-12-04 (rmcp at 3.10.0; the four deferred tools and the
   guide resource exist), 2026-12-05 (what `/mcp` checks of `Host` and
-  `Origin` over TCP)
+  `Origin` over TCP), 2026-12-12 (the scopes of `rollback`'s two branches)
 
 ## Context
 
@@ -63,9 +63,10 @@ and `time` features and spawns tasks internally.
 - **Schemas and scopes.** Every tool has a hand-written input schema
   (mutations require `reason` and accept `dry_run`) and an output schema
   that admits the stable error object. Every tool records the scope it needs
-  in `_meta["kronik/scope"]` and in its description. Enforcement comes with
-  M5 tokens: the API checks the scope of every route, and MCP calls go
-  through the API as the caller.
+  in `_meta["kronik/scope"]` and in its description (`rollback`: see the
+  [amendment of 2026-12-12](#amendment-2026-12-12-the-scopes-of-rollbacks-two-branches)).
+  Enforcement comes with M5 tokens: the API checks the scope of every route,
+  and MCP calls go through the API as the caller.
 - **Shell, not core.** `kronik-mcp` serves HTTP like `kronik-api`'s server
   module (ADR 0004 §3). rmcp's tasks and timers run on the daemon's tokio
   runtime; nothing in the deterministic core or the simulator uses them.
@@ -159,3 +160,25 @@ on 2026-12-05 (#1100), and this replaces that sentence for TCP:
 serves a request that carries `Origin`, or if the socket serves a `Host`
 that is not loopback. The security guide's API access section says what the
 TCP listener checks, and why.
+
+## Amendment (2026-12-12): the scopes of `rollback`'s two branches
+
+`rollback` is two API routes. A switch back is
+`POST /v1/deployments/{epoch}/rollback`, which needs `promote`. With
+`by_replay: true` it is `POST /v1/deployments/{epoch}/rebase`, which needs
+`propose`, and `pii:read` because the rebase replays on full data; it does
+not need `promote`. The generated sentence "Requires the `promote` scope."
+told a host that `promote` covered both, so a token minted from the tool
+metadata could switch production back and could not start the replay
+(#1625).
+
+`_meta["kronik/scope"]` stays one string, `promote`, the switch back's
+scope: hosts read it as a single scope, and the switch back is the call
+without options. `rollback`'s description does not get the generated
+sentence. It states both: "A switch back requires the `promote` scope.
+`by_replay` requires the `propose` and `pii:read` scopes instead". Every
+other tool is one route and keeps the generated sentence.
+`rollback_names_the_scopes_of_both_branches` (`crates/kronik-mcp`) fails
+if the rollback text ends with the generated sentence again, and
+`tools_and_resources_take_the_tokens_scopes` (`crates/kronik/tests/mcp.rs`)
+calls each branch with exactly the scopes the text names.
