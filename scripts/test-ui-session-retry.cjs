@@ -5,7 +5,8 @@
  * policy 403 on promote (issue 190), a real promote that is not
  * Enter in the reason field (issue 191), and a real promote that
  * outlives Refresh or a view change (issue 250). Approve and resend
- * use the same mutation submit.
+ * use the same mutation submit. A running or failed proposal offers
+ * neither approve nor promote (issue 1624).
  * Run: node scripts/test-ui-session-retry.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -66,6 +67,7 @@ function proposal(status) {
     body: {
       id: 'p-1', status, fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1,
       diff_hash: 'abc', kinds: [], unchanged: false, policy: 'open', approvals: [], approval_requests: [],
+      error: status === 'failed' ? 'Synthetic replay failure.' : undefined,
     },
   };
 }
@@ -118,8 +120,8 @@ const cases = [
   { name: 'promote-unauthenticated', recipe: 'clear-policy', hash: '#proposals/p-1', code: 'UNAUTHENTICATED', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(401, 'UNAUTHENTICATED', 'No valid token.', 'Send a token.') },
   { name: 'promote-scope-missing', recipe: 'clear-policy', hash: '#proposals/p-1', code: 'SCOPE_MISSING', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(403, 'SCOPE_MISSING', 'Missing scope.', 'Use another token.') },
   { name: 'promote-bearer-approval', recipe: 'keep-policy-bearer', hash: '#proposals/p-1', code: 'APPROVAL_REQUIRED', session: (n) => n === 1 ? anonSession() : okSession(), proposal: () => okProposal(), promote: () => policy('APPROVAL_REQUIRED') },
-  { name: 'promote-hidden-running', recipe: 'hide-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => proposal('running') },
-  { name: 'promote-hidden-failed', recipe: 'hide-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => proposal('failed') },
+  { name: 'forms-hidden-running', recipe: 'hide-forms', hash: '#proposals/p-1', session: () => okSession(), proposal: () => proposal('running') },
+  { name: 'forms-hidden-failed', recipe: 'hide-forms', hash: '#proposals/p-1', session: () => okSession(), proposal: () => proposal('failed') },
   { name: 'promote-enter-reason', recipe: 'enter-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
   { name: 'promote-real-control', recipe: 'real-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
   { name: 'promote-refresh-completed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'completed', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
@@ -279,12 +281,16 @@ async function run() {
     await shownError();
     assert(field().value === '' && document.getElementById('view-content').childElementCount === 0, 'auth failure did not clear');
     assert(errorBox().textContent.includes(expected), 'auth code missing');
-  } else if (recipe === 'hide-promote') {
+  } else if (recipe === 'hide-forms') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
     await waitFor(() => document.getElementById('proposal-detail') && document.getElementById('view-content').getAttribute('aria-busy') === 'false', 'detail');
+    // No diff to approve, and the daemon refuses both forms (#1624).
     assert(!document.getElementById('promote-form') && !document.getElementById('promote-button'), 'promote offered');
-    assert(document.getElementById('view-content').textContent.includes('Promotion is not available'), 'notice missing');
-    assert(document.getElementById('approve-form'), 'approve form missing');
+    assert(!document.getElementById('approve-form') && !document.getElementById('approve-button'), 'approve offered');
+    assert(!document.getElementById('diff-responses'), 'diff rendered');
+    const text = document.getElementById('view-content').textContent;
+    assert(text.includes(CASE === 'forms-hidden-running' ? 'Replay is running.' : 'Replay failed.') && text.includes('Promotion is not available'), 'notice missing');
+    if (CASE === 'forms-hidden-failed') assert(text.includes('Synthetic replay failure.'), 'recorded error missing');
   } else if (recipe === 'enter-promote' || recipe === 'real-promote') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
     await waitFor(() => {
@@ -293,6 +299,7 @@ async function run() {
     }, 'promote');
     const dry = document.getElementById('promote-dry-run');
     assert(dry.checked, 'dry-run not default on');
+    assert(document.getElementById('approve-form') && document.getElementById('diff-responses'), 'finished proposal lost approve or its diff');
     dry.checked = false;
     dry.dispatchEvent(new Event('change'));
     const button = document.getElementById('promote-button');
@@ -415,7 +422,7 @@ function expects(item, seen) {
     return seen.session === 2 && bearer(seen.authorization[1]) && seen.promote === 1 && bearer(seen.promoteAuth[0])
       && seen.proposal === 2 && seen.proposalAuth.every(bearer) && seen.pages === 1;
   }
-  if (item.recipe === 'hide-promote' || item.recipe === 'enter-promote') {
+  if (item.recipe === 'hide-forms' || item.recipe === 'enter-promote') {
     return none && seen.proposal === 1 && seen.promote === 0 && seen.pages === 1 && seen.session >= 1;
   }
   if (item.recipe === 'real-promote') {
