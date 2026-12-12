@@ -3294,6 +3294,21 @@ impl ReplayGate {
                 self.config().limits(&self.actor.kind).effect_bytes_per_turn,
             )));
         }
+        // A body the turn may not use is a denial (M25 §7.2) that production
+        // never sent, so the copy does not get it either: production's
+        // recording of the same request is served, else the fork denies it
+        // in production's words.
+        if let FetchBody::NotHeld { hash, size } = &req.body {
+            if let Some(mut rec) = prod.filter(|_| exact) {
+                rec.grounding = pb::Grounding::Exact as i32;
+                let out = outcome_of_fetch(&rec);
+                self.push(rec)?;
+                return out;
+            }
+            let error = kronik_sched::effects::not_held_error(hash, *size);
+            self.push(self.denied(ordinal, "foreign.http", cap, error.clone()))?;
+            return Ok(FetchOutcome::Denied(error));
+        }
         let headers = text_headers(&req.headers);
         let call = copy.http(kronik_core::env::HttpRequest {
             method: req.method,

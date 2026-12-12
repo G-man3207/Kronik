@@ -165,7 +165,11 @@ history. If production made the same call (exact match), the fork keeps
 production's recorded answer (grounding `exact`); otherwise the copy's
 answer is the result, with grounding `forked` (ADR 0020). Approximate
 matching does not apply to such an actor: a changed query gets a real
-answer, not production's answer to another query. A copy that cannot be
+answer, not production's answer to another query. A request whose body is
+a blob the turn does not hold is never sent to the copy, as production
+never sent it (M25 §7.2): it gets production's recorded denial when
+production made the same call, and otherwise the fork records the
+`BLOB_NOT_HELD` denial and the turn continues. A copy that cannot be
 reached gives the guest `network("FOREIGN_UNAVAILABLE: ...")`, graded
 `forked` as well.
 
