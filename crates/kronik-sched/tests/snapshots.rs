@@ -1769,6 +1769,48 @@ fn a_directory_an_older_binary_compacted_is_repaired_by_the_next_start() {
     assert!(p.node.store().replay_from().unwrap() + 1 >= first);
 }
 
+/// Issue #1630: a snapshot past the log's last record is not this log's
+/// history (a forced restore of an older backup once left the node's later
+/// snapshot beside the restored log). The start installs the newest one
+/// within the log, not that one and then refuses the state it installed.
+#[test]
+fn a_snapshot_past_the_logs_last_record_is_not_installed() {
+    let dir = tempdir();
+    let (note, first) = compacted_past_an_idle_actor(dir.path());
+    made_stuck(dir.path(), note);
+    let (within, m) = kronik_sched::snapshots::list(dir.path(), "main")
+        .pop()
+        .unwrap();
+    // A copy of it as a later snapshot: its manifest and its state.db say an
+    // LSN far past the log's end.
+    let far = m.lsn + 1_000_000;
+    let past = dir.path().join(format!("snapshots/main/{far:020}"));
+    std::fs::create_dir_all(&past).unwrap();
+    kronik_store::snapshot::copy_tree(&within, &past).unwrap();
+    let mut manifest = m.clone();
+    manifest.lsn = far;
+    std::fs::write(
+        past.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    rusqlite::Connection::open(past.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET v = ?1 WHERE k = 'applied_lsn'",
+            [far as i64],
+        )
+        .unwrap();
+
+    let plan = kronik_sched::snapshots::plan_state(dir.path(), "main", true).unwrap();
+    assert_eq!(plan.install.map(|(_, s)| s.lsn), Some(m.lsn));
+    let p = compacting(dir.path());
+    assert!(p.node.applied_lsn() < far);
+    let list = reply(&p, "notes/n", "list");
+    assert_eq!(list.matches("hello").count(), 1, "{list}");
+    assert!(p.node.store().replay_from().unwrap() + 1 >= first);
+}
+
 #[test]
 fn a_stuck_directory_no_snapshot_reaches_says_so_before_and_at_the_start() {
     let dir = tempdir();

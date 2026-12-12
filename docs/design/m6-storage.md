@@ -101,9 +101,10 @@ bytes; a manifest without it (v0.4) reads as none.
 its `applied_lsn + 1`. New: when `branches/main/state.db` is missing (a
 restore, a lost disk) or the log no longer holds the records after
 `applied_lsn` (compacted), the newest snapshot whose LSN is within the log
-(first retained LSN - 1 ≤ L) is installed (copied into `branches/main/`),
-then the log is applied from `L + 1`. Without one: `STORAGE_CORRUPT`
-naming the gap.
+(first retained LSN - 1 ≤ L ≤ last LSN) is installed (copied into
+`branches/main/`), then the log is applied from `L + 1`. A snapshot past
+the log's last record is not this log's history and is not installed
+(#1630). Without one: `STORAGE_CORRUPT` naming the gap.
 
 The install stages `state.db` and the actor databases, fsyncs each file and
 its directory, and only then replaces the live tree. A failure before that

@@ -575,10 +575,21 @@ pub fn plan_state(data: &Path, branch: &str, read_only: bool) -> Result<StatePla
             unread,
         });
     }
-    let usable = list(data, branch)
-        .into_iter()
-        .rev()
-        .find(|(_, m)| log_first.is_none_or(|f| m.lsn + 1 >= f));
+    // Within the log: one past its last record is not this log's history
+    // (a later snapshot a forced restore once left beside an older log,
+    // #1630), and the start would refuse the state it installs.
+    let next = log_next(&branch_dir.join("log"), branch, &starts);
+    let usable = list(data, branch).into_iter().rev().find(|(_, m)| {
+        let past = next.is_some_and(|n| m.lsn >= n);
+        if past {
+            tracing::warn!(
+                snapshot = m.lsn,
+                log_last = next.map(|n| n - 1),
+                "not installing a snapshot past the log's last record"
+            );
+        }
+        !past && log_first.is_none_or(|f| m.lsn + 1 >= f)
+    });
     let Some(found) = usable else {
         let first = log_first.unwrap_or(1);
         return Err(match state {
@@ -597,6 +608,18 @@ pub fn plan_state(data: &Path, branch: &str, read_only: bool) -> Result<StatePla
         state,
         unread,
     })
+}
+
+/// The LSN the log's next record takes, as its open finds it: after the
+/// newest segment's last whole record. `None` without a segment, or when
+/// that segment cannot be read or scanned, which the open reports itself.
+fn log_next(log: &Path, branch: &str, starts: &[Lsn]) -> Option<Lsn> {
+    let start = *starts.last()?;
+    let image = std::fs::read(log.join(kronik_log::segment_name(start))).ok()?;
+    kronik_log::scan_segment_image(&image, branch, start, Lsn::MAX, Lsn::MAX, true, |_| {
+        Ok::<_, kronik_log::LogError>(())
+    })
+    .ok()
 }
 
 /// Why a read-only plan cannot answer the start's question.
