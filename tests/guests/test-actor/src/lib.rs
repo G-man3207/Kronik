@@ -737,7 +737,7 @@ impl Guest for TestActor {
                 }))
             }
             Input::Message(incoming) => {
-                let reply = run(&incoming.msg.name, &incoming.msg.body)?;
+                #[cfg(feature = "wasi-probe")] if incoming.msg.name == "wprobe" { return Ok(Output::Reply(text(wasi_probe(&incoming.msg.body)))); } let reply = run(&incoming.msg.name, &incoming.msg.body)?;
                 Ok(Output::Reply(text(reply)))
             }
             Input::Timer(t) => {
@@ -1200,4 +1200,43 @@ mod wasi_http_ops {
             sent.0, got.0
         )
     }
+}
+
+// `wprobe` (feature `wasi-probe`, #1580) reads what ADR 0001 §7 makes
+// deterministic: the wall clock and its resolution, the monotonic clock
+// before and after a 60 s `subscribe-duration` and whether that pollable is
+// ready, then draws <body> bytes (default 8) and a u64 from `wasi:random`
+// `random` and `insecure`, reads `insecure-seed`, and last draws 8 bytes
+// from `context.random-bytes`. It replies one `name=value` line for each.
+// Like `respond`, its hook shares a line in `handle` and this code is below
+// `export!`, so the other guests keep their bytes.
+#[cfg(feature = "wasi-probe")]
+fn wasi_probe(body: &[u8]) -> String {
+    use wasip2::clocks::{monotonic_clock, wall_clock};
+    use wasip2::random::{insecure, insecure_seed, random};
+    let len = String::from_utf8_lossy(body).trim().parse().unwrap_or(8);
+    let wall = wall_clock::now();
+    let res = wall_clock::resolution();
+    let before = monotonic_clock::now();
+    let ready = monotonic_clock::subscribe_duration(60_000_000_000).ready();
+    let after = monotonic_clock::now();
+    let random = (random::get_random_bytes(len), random::get_random_u64());
+    let insecure = (
+        insecure::get_insecure_random_bytes(len),
+        insecure::get_insecure_random_u64(),
+    );
+    let (s0, s1) = insecure_seed::insecure_seed();
+    format!(
+        "wall={}.{:09}\nresolution={}.{:09}\nmonotonic={before} {after}\nready={ready}\n\
+         random={} {}\ninsecure={} {}\nseed={s0} {s1}\ncontext={}",
+        wall.seconds,
+        wall.nanoseconds,
+        res.seconds,
+        res.nanoseconds,
+        hex(&random.0),
+        random.1,
+        hex(&insecure.0),
+        insecure.1,
+        hex(&context::random_bytes(8)),
+    )
 }

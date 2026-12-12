@@ -11,7 +11,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use common::{Map, store};
+use common::{Map, request, store};
 use kronik_core::env::BoxFuture;
 use kronik_core::ids::ActorRef;
 use kronik_proto::log::v1 as pb;
@@ -22,6 +22,7 @@ use kronik_runtime::{
 use prost::Message as _;
 
 const COUNTER: &[u8] = include_bytes!("../../../tests/guests/counter.wasm");
+const WASI_PROBE: &[u8] = include_bytes!("../../../tests/guests/counter-wasi-probe.wasm");
 
 fn message(name: &str, body: &[u8]) -> pb::Input {
     pb::Input {
@@ -98,6 +99,82 @@ async fn same_input_twice_gives_byte_identical_outcomes() {
         assert_eq!(a, b, "input {i} differs between runs: {rec:?}");
         assert_eq!(la, lb, "input {i} logs differ");
     }
+}
+
+/// ADR 0001 §7 (#1580): the WASI clocks read the turn's logical time and
+/// stand still, a WASI sleep is ready at once, and `wasi:random`,
+/// `insecure` and `insecure-seed` draw from streams of their own, so what a
+/// language runtime draws does not move `context.random-bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_clocks_and_random_follow_the_turn() {
+    const NOW_MS: u64 = 1_761_300_000_123;
+    let (_, program) = store().add(WASI_PROBE).unwrap();
+    // `wprobe` draws <len> bytes from each WASI random interface, then 8
+    // from `context.random-bytes`.
+    let probe = |len: &'static str| {
+        let program = program.clone();
+        async move {
+            let out = program
+                .run(
+                    TurnRequest {
+                        logical_time_ms: NOW_MS,
+                        ..request("counter/a", message("wprobe", len.as_bytes()))
+                    },
+                    Arc::new(Map::default()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let record = pb::TurnRecord {
+                outcome: Some(out.outcome.clone()),
+                fuel_used: out.fuel_used,
+                memory_peak_bytes: out.memory_peak_bytes,
+                ..Default::default()
+            };
+            let Some(pb::outcome::Output::Reply(m)) = out.outcome.output else {
+                panic!("no reply: {:?}", out.outcome);
+            };
+            let Some(pb::sealable::Value::Plain(body)) = m.body.and_then(|b| b.value) else {
+                panic!("no plain reply body");
+            };
+            let reply: BTreeMap<String, String> = String::from_utf8(body)
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let (k, v) = l.split_once('=').unwrap();
+                    (k.to_string(), v.to_string())
+                })
+                .collect();
+            (record.encode_to_vec(), format!("{:?}", out.logs), reply)
+        }
+    };
+    let mut replies = BTreeMap::new();
+    for len in ["8", "16"] {
+        let (a, la, reply) = probe(len).await;
+        assert_eq!(reply["wall"], "1761300000.123000000", "{reply:?}");
+        assert_eq!(reply["resolution"], "0.001000000", "{reply:?}");
+        let mono = NOW_MS * 1_000_000;
+        assert_eq!(reply["monotonic"], format!("{mono} {mono}"), "{reply:?}");
+        assert_eq!(reply["ready"], "true", "{reply:?}");
+        let (b, lb, _) = probe(len).await;
+        assert_eq!(
+            a, b,
+            "draw length {len} differs between instances: {reply:?}"
+        );
+        assert_eq!(la, lb, "draw length {len}: logs differ");
+        replies.insert(len, reply);
+    }
+    let (short, long) = (&replies["8"], &replies["16"]);
+    for k in ["random", "insecure"] {
+        assert_eq!(short[k].split(' ').next().unwrap().len(), 16, "{short:?}");
+        assert_eq!(long[k].split(' ').next().unwrap().len(), 32, "{long:?}");
+    }
+    assert_eq!(short["context"].len(), 16, "{short:?}");
+    assert_eq!(
+        short["context"], long["context"],
+        "the WASI draws moved context.random-bytes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
