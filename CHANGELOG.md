@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI no longer offers Approve on a running or failed proposal
+  (#1624).** The proposal view hid Promote while replay was running or had
+  failed, and still rendered the Approve form below the notice, with no diff
+  on the page. The daemon refuses an approval in both states, so a reviewer
+  who filled in a reason was told the proposal was not ready, and the form
+  stayed. Approve is now shown only with Promote, on a proposal whose diff
+  is on the page.
+
 - **Filtering actors in the admin UI closes the open actor's history
   (#1623).** "Filter actors" reloaded the actor table and left the turns of
   the actor that was open, so the history view could show an actor that the

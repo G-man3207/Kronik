@@ -477,9 +477,11 @@ submit it; it moves focus to the button, and the button submits. When the
 result is shown, focus is back on the button, so the next Enter acts on the
 form, or on the result's heading once the form is done, as after a resend. A real
 promotion's button names the proposal and says production will change, and
-that warning is part of the button's description. Promote is not offered while the proposal is running or has
-failed. A dry-run promote that policy denies still returns `POLICY_DENIED`
-and leaves the proposal and its fork as they were.
+that warning is part of the button's description. Neither Approve nor Promote
+is offered while the proposal is running or has failed: there is no diff to
+approve, and the daemon refuses both. A dry-run promote that policy denies
+still returns `POLICY_DENIED` and leaves the proposal and its fork as they
+were.
 
 A real approve, promote, or resend is not cancelled by Refresh or a view
 change. The status line says Working… while that POST is in flight. If the

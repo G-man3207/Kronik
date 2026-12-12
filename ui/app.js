@@ -703,18 +703,20 @@
     raw(detail, "Approval requests", proposal.approval_requests);
     table(detail, "Completed approvals", [["Authenticated principal", (approval) => approval.token_id], ["Historical verified OIDC identity (pii:read)", (approval) => approval.verified_identity || "Not disclosed or not recorded"], ["Reason", (approval) => approval.reason], ["Diff hash", (approval) => approval.diff_hash], ["Verified through LSN", (approval) => approval.verified_through_lsn], ["Approval LSN", (approval) => approval.lsn], ["Time", (approval) => new Date(approval.wall_time_ms).toLocaleString()]], proposal.approvals || []);
     if (!has("pii:read")) notice(detail, "No pii:read scope: values are displayed exactly as redacted by the server. Redacted does not mean verified.");
-    if (proposal.status !== "running" && proposal.status !== "failed") {
+    // A running or failed proposal has no diff to approve or promote, and
+    // the daemon refuses both: neither form is offered (#1624).
+    if (proposal.status === "running" || proposal.status === "failed") {
+      notice(content, proposal.status === "running" ? "Replay is running. Refresh to read progress and the completed diff. Promotion is not available until replay finishes." : "Replay failed. Read the recorded error; no completed diff is available. Promotion is not available.");
+    } else {
       const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal });
       renderDiff(content, diff);
-    } else notice(content, proposal.status === "running" ? "Replay is running. Refresh to read progress and the completed diff. Promotion is not available until replay finishes." : "Replay failed. Read the recorded error; no completed diff is available. Promotion is not available.");
-    // An approval is for the diff this page rendered (#1187). The proposal
-    // that names it is read before the diff, so the name cannot belong to a
-    // later diff: refused then, and the page reloads to the current one.
-    mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, undefined, {
-      fields: { diff_hash: proposal.diff_hash },
-      onError: (error) => { if (error.code === "APPROVAL_DIFF_MISMATCH") return reloadProposal(); },
-    });
-    if (proposal.status !== "running" && proposal.status !== "failed") {
+      // An approval is for the diff this page rendered (#1187). The proposal
+      // that names it is read before the diff, so the name cannot belong to a
+      // later diff: refused then, and the page reloads to the current one.
+      mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, undefined, {
+        fields: { diff_hash: proposal.diff_hash },
+        onError: (error) => { if (error.code === "APPROVAL_DIFF_MISMATCH") return reloadProposal(); },
+      });
       mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
         // Catch-up saves the diff it built before either refusal, so the
         // diff on screen is no longer the proposal's: show the one it holds.
