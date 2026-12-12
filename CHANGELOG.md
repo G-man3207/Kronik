@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A promote stopped after its switch takes its verified LSN from the
+  deployment (#1608).** A process that stopped after a promote's or a
+  rollback via replay's switch was applied, and before the proposal was
+  saved, came back with the proposal marked promoted but still on its
+  earlier `verified_through_lsn`, while `deployments list` showed the
+  later one the switch recorded. The diff file it kept (the diff before
+  catch-up, as a release before #1607 saved it, or a rollback via replay's
+  diff from before its last round) was presented as the diff that was
+  promoted. The proposal now takes `verified_through_lsn` from the
+  deployment. When its diff file covers less, `proposal show` warns that
+  the saved diff covers main only through that file's own LSN.
+
 - **A proposal describes the diff file it saved after a promote's switch
   gives up (#1607).** A promote that the policy allowed kept its catch-up
   diff's hash, summary, sample and verified LSN in memory only, until the
