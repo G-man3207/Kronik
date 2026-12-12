@@ -429,6 +429,8 @@ after, so a power loss after restore returns keeps the bytes. The previous
 entry are durable. A failure before those fsyncs leaves that previous
 file, not a short replacement. The secret store is the snapshot's: a
 snapshot without one removes the directory's `keys/secrets.db`. The
+branch's snapshots are the ones restore downloaded: `--force` removes every
+snapshot the directory held before (#1630). The
 `keys/` directory and the restore marker are durable before the new
 `state.db` is the name a reader opens. An interrupt after the log has
 moved and before that replacement leaves the previous `state.db` beside

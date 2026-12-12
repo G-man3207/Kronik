@@ -649,6 +649,80 @@ fn restore_onto_a_log_the_remote_compacted_along_keeps_an_idle_sql_actor() {
     restore_compacted_log_with_an_idle_sql_actor(true);
 }
 
+/// Issue #1630: a forced restore of an older backup into the directory of the
+/// node that went on to take a later snapshot leaves no snapshot it did not
+/// download. The start installs the restored snapshot, not the later one
+/// over it, and a restored log that grows past the later snapshot's LSN keeps
+/// its own turns.
+#[test]
+fn a_forced_restore_leaves_no_later_snapshot_the_restored_log_does_not_reach() {
+    let bucket = tempdir("ship-later-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let src = tempdir("ship-later-src-");
+    let (_, first, applied, hash, _) = compacted_node_shipped(src.path(), &remote, false);
+    // The node goes on without shipping and takes a snapshot past the backup.
+    let p = start(src.path(), Some(Duration::ZERO));
+    for i in 0..10 {
+        p.send(&format!("counter/k{}", i % 5), "increment", "");
+    }
+    let later = p.snapshot();
+    drop(p);
+    assert!(later.lsn > applied, "{} {applied}", later.lsn);
+    let later_dir = src.path().join(format!("snapshots/main/{:020}", later.lsn));
+    assert!(later_dir.join("manifest.json").exists());
+
+    let rt = rt();
+    let report = rt
+        .block_on(kronik_ship::restore(
+            &remote,
+            src.path(),
+            "main",
+            true,
+            &Env::real(rt.handle().clone()),
+            &Default::default(),
+            KeystoreMode::Require,
+            false,
+            &|_| Ok(()),
+        ))
+        .unwrap();
+    drop(rt);
+    assert_eq!(report.log_last_lsn, applied);
+    assert!(!later_dir.exists(), "the later snapshot was left");
+    let left: Vec<u64> = kronik_sched::snapshots::list(src.path(), "main")
+        .iter()
+        .map(|(_, m)| m.lsn)
+        .collect();
+    assert_eq!(left, [report.snapshot_lsn]);
+
+    // The start installs the restored snapshot (the idle actor is behind the
+    // restored log's first LSN) and replays the restored log.
+    let q = start(src.path(), None);
+    assert_eq!(q.node.applied_lsn(), applied);
+    assert_eq!(q.node.store().state_hash().unwrap(), hash);
+    assert!(q.node.store().replay_from().unwrap() + 1 >= first);
+    while q.node.applied_lsn() <= later.lsn {
+        q.send("counter/k0", "increment", "");
+    }
+    q.send("notes/n", "add", "after the restore");
+    let after = (q.node.applied_lsn(), q.node.store().state_hash().unwrap());
+    drop(q);
+    // A second start installs nothing and keeps the restored log's turns.
+    assert!(
+        kronik_sched::snapshots::plan_state(src.path(), "main", false)
+            .unwrap()
+            .install
+            .is_none()
+    );
+    let q = start(src.path(), None);
+    assert_eq!(
+        (q.node.applied_lsn(), q.node.store().state_hash().unwrap()),
+        after
+    );
+    let list = q.send("notes/n", "list", "");
+    assert_eq!(list.matches("hello").count(), 1, "{list}");
+    assert_eq!(list.matches("after the restore").count(), 1, "{list}");
+}
+
 // -------------------------------------------------------------------------
 // A round uploads the active segment while it grows and records it in
 // `ShipState.active`; only a segment uploaded as a closed one is in

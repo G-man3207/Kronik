@@ -10,6 +10,7 @@ use kronik_sched::snapshots::{BlobTotals, Manifest};
 use super::{FailInstallSync, Staged, dir_state_at_sync, install_staged, install_syncs};
 
 const SEGMENT_NAME: &str = "00000000000000000001.seg";
+const SNAPSHOT_NAME: &str = "00000000000000000001";
 const CODE_NAME: &str = "component.wasm";
 const GOOD: &[u8] = b"good-state-db-not-short";
 const RESTORED: &[u8] = b"short";
@@ -44,7 +45,6 @@ fn staged() -> Staged {
         keystore_backup_ms: None,
         keystore_master: None,
         keys_missing: Vec::new(),
-        older: None,
         through_lsn: 7,
         snapshots_skipped: Vec::new(),
         wrapped_path: None,
@@ -71,8 +71,9 @@ fn layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::write(stage.join("log").join(SEGMENT_NAME), SEGMENT).unwrap();
     std::fs::create_dir_all(stage.join("code")).unwrap();
     std::fs::write(stage.join("code").join(CODE_NAME), CODE).unwrap();
-    std::fs::create_dir_all(stage.join("snapshot")).unwrap();
-    std::fs::write(stage.join("snapshot/state.db"), RESTORED).unwrap();
+    let snapshot = stage.join("snapshots").join(SNAPSHOT_NAME);
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(snapshot.join("state.db"), RESTORED).unwrap();
     (dir, branch, stage)
 }
 
@@ -259,6 +260,75 @@ fn a_failure_between_moving_a_live_tree_aside_and_replacing_it_keeps_both() {
             PREVIOUS_ACTOR
         );
         assert_eq!(std::fs::read(branch.join("state.db")).unwrap(), GOOD);
+    }
+}
+
+/// Issue #1630: the branch's snapshots are replaced as a whole. A snapshot
+/// the directory held and the restore did not download, newer or older, is
+/// gone after the install, and is put back with the rest of the previous set
+/// when the install fails between the two renames.
+#[test]
+fn the_snapshots_are_replaced_as_a_whole_and_put_back_as_a_whole() {
+    const PREVIOUS: [&str; 3] = [
+        "00000000000000000001",
+        "00000000000000000000",
+        "00000000000000000900",
+    ];
+    let plant = |data: &Path| {
+        let root = data.join("snapshots/main");
+        for name in PREVIOUS {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("state.db"), name).unwrap();
+        }
+        root
+    };
+    let names = |root: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let (dir, branch, stage) = layout();
+    let root = plant(dir.path());
+    // The older snapshot a later rebase switch needs is staged beside it.
+    const OLDER: &str = "00000000000000000000";
+    std::fs::create_dir_all(stage.join("snapshots").join(OLDER)).unwrap();
+    install(dir.path(), &stage, &branch, &|_| Ok(())).unwrap();
+    assert_eq!(names(&root), [OLDER, SNAPSHOT_NAME]);
+    assert!(
+        !root.join(OLDER).join("state.db").exists(),
+        "the previous one"
+    );
+    assert_eq!(
+        std::fs::read(root.join(SNAPSHOT_NAME).join("state.db")).unwrap(),
+        RESTORED
+    );
+    assert!(install_syncs().contains(&dir.path().join("snapshots")));
+
+    let (dir, branch, stage) = layout();
+    let root = plant(dir.path());
+    let err = install(dir.path(), &stage, &branch, &|step| {
+        if step == "snapshot-aside" {
+            Err(std::io::Error::other("injected between the renames"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err}");
+    assert!(!root.exists());
+    super::put_back(dir.path(), &stage).unwrap();
+    let mut previous = PREVIOUS.map(String::from).to_vec();
+    previous.sort();
+    assert_eq!(names(&root), previous);
+    for name in PREVIOUS {
+        assert_eq!(
+            std::fs::read(root.join(name).join("state.db")).unwrap(),
+            name.as_bytes()
+        );
     }
 }
 

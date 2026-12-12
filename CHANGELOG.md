@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `--force` restore no longer leaves a later snapshot that the next
+  start installs over the restored state (#1630).** Restore replaced the
+  log, the actor databases and the blob store as whole trees, but only the
+  snapshot directories it installed. A snapshot the node had taken past the
+  backup stayed, and the first start installed it, deleted the restored
+  `state.db`, and exited with "state.db has applied lsn N, but the log ends
+  at M", as did every start after it. Restore now replaces
+  `snapshots/<branch>/` as a whole, as it does `log/` and `sql/`, and a
+  failure before the staged tree takes its name puts the previous set back.
+  The start also no longer installs a snapshot past the log's last record.
+
 - **MCP: the `rollback` tool names the scopes of both of its branches
   (#1625).** Its text ended with "Requires the `promote` scope.", while
   `by_replay: true` calls the rebase route, which needs `propose` and
