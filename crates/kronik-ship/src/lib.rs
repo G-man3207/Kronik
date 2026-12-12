@@ -717,7 +717,8 @@ pub struct ShipState {
     pub active: Option<(Lsn, u64)>,
     pub snapshots: BTreeSet<Lsn>,
     pub code: BTreeSet<String>,
-    /// Wall time of the last uploaded keystore backup.
+    /// Wall time of the last uploaded keystore backup, by the shipper's
+    /// clock; its name can be larger (see [`ship_keystore`]).
     #[serde(default)]
     pub keystore_backup_ms: Option<u64>,
     /// Unknown for legacy weak stamps, which must force a new semantic backup.
@@ -1313,9 +1314,16 @@ pub const KEYSTORE_BACKUP_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// The daily backup, independent of changes.
 pub const KEYSTORE_BACKUP_DAILY: Duration = Duration::from_secs(86_400);
 
-/// Uploads `keystore/<wall_ms>.bin` (the export bytes, not zstd) and deletes
+/// Uploads `keystore/<name>.bin` (the export bytes, not zstd) and deletes
 /// backups older than `retention`. The newest is always kept. The master
 /// key is never uploaded.
+///
+/// The name is `wall_ms`, or one more than the largest name in `keystore/`
+/// when the clock reads earlier (#1638): restore opens the largest name, so
+/// a clock that stepped back must not file a later keyset under a smaller
+/// one. Such a clock may also read before the last backup, and then cannot
+/// tell how long ago that was: a backup is due at once, and the intervals
+/// after it are measured from this clock.
 // Keep the loaded source and keystore explicit; no per-backup key loader.
 #[allow(clippy::too_many_arguments)]
 pub async fn ship_keystore(
@@ -1342,12 +1350,24 @@ pub async fn ship_keystore(
         }
     }
     let revision = current_keystore_revision(env, data, keystore).await?;
-    let since = state.keystore_backup_ms.map(|t| wall_ms.saturating_sub(t));
+    let (listed, _) = remote.list("keystore").await?;
+    let mut names: Vec<u64> = listed
+        .iter()
+        .filter_map(|n| n.strip_suffix(".bin")?.parse().ok())
+        .collect();
+    // A clock that reads before the last backup is as good as a day past it.
+    let since = state
+        .keystore_backup_ms
+        .map(|t| wall_ms.checked_sub(t).unwrap_or(u64::MAX));
     let changed = state.keystore_revision != Some(revision);
     let interval_ok = state.keystore_revision.is_none()
         || since.is_none_or(|s| s >= KEYSTORE_BACKUP_MIN_INTERVAL.as_millis() as u64);
     let daily_due = since.is_some_and(|s| s >= KEYSTORE_BACKUP_DAILY.as_millis() as u64);
     if (changed && interval_ok) || daily_due {
+        let name = names
+            .iter()
+            .max()
+            .map_or(wall_ms, |&newest| wall_ms.max(newest.saturating_add(1)));
         let store = keystore.clone();
         let blob = env
             .blocking("keystore-backup-export", move || {
@@ -1363,28 +1383,27 @@ pub async fn ship_keystore(
         // publish a backup without the ciphertext needed to open it.
         if let Some(bytes) = &wrapped {
             remote
-                .put(&format!("keystore/{wall_ms}.wrapped"), bytes.clone())
+                .put(&format!("keystore/{name}.wrapped"), bytes.clone())
                 .await?;
             report.objects += 1;
             report.bytes += bytes.len() as u64;
         }
-        remote.put(&format!("keystore/{wall_ms}.bin"), blob).await?;
+        remote.put(&format!("keystore/{name}.bin"), blob).await?;
+        names.push(name);
         state.keystore_backup_ms = Some(wall_ms);
         state.keystore_revision = Some(revision);
         state.save(data)?;
-        tracing::info!(wall_ms, "shipped a keystore backup");
+        tracing::info!(wall_ms, backup = name, "shipped a keystore backup");
     }
-    let (names, _) = remote.list("keystore").await?;
-    let mut walls: Vec<u64> = names
-        .iter()
-        .filter_map(|n| n.strip_suffix(".bin")?.parse().ok())
-        .collect();
-    walls.sort_unstable();
-    let Some(&newest) = walls.last() else {
+    names.sort_unstable();
+    let Some(&newest) = names.last() else {
         return Ok(report);
     };
     let cutoff = wall_ms.saturating_sub(retention.as_millis() as u64);
-    for w in walls {
+    // ponytail: a backup's age is its name, so one named ahead of a clock
+    // that stepped back stays until the clock is `retention` past its name;
+    // age backups by the store's last-modified time if that wait matters.
+    for w in names {
         if w < cutoff && w != newest {
             // An object gone already (a lifecycle rule) is the state wanted.
             remote.delete_object(&format!("keystore/{w}.bin")).await?;
@@ -1535,7 +1554,9 @@ pub struct RestoreReport {
     /// the newest snapshot was restored.
     pub snapshots_skipped: Vec<Lsn>,
     pub components: usize,
-    /// Wall time of the keystore backup installed into `keys/keystore.db`.
+    /// The name of the keystore backup installed into `keys/keystore.db`
+    /// (`keystore/<name>.bin`): the wall time it was shipped at, or larger
+    /// when the shipper's clock had stepped back (see [`ship_keystore`]).
     /// `None` when the bucket had no backup, or with `--without-keystore`. A backup that is there but can't be
     /// installed fails the restore.
     #[serde(default)]
@@ -2548,9 +2569,23 @@ fn stage_keystore(
                     .iter()
                     .map(|(s, v)| format!("{s} (key {v})"))
                     .collect();
+                let smaller: Vec<String> = k
+                    .smaller
+                    .iter()
+                    .map(|n| format!("keystore/{n}.bin"))
+                    .collect();
+                let others = if smaller.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; the bucket also holds backups with smaller names, which a shipper \
+                         whose clock had stepped back may have written later: {}",
+                        list_some(&smaller)
+                    )
+                };
                 return Err(ShipError::KeystoreIncomplete(format!(
-                    "the bucket's newest keystore backup ({}) lacks the keys of {}: their sealed \
-                     values and blobs would be unreadable",
+                    "the bucket's newest keystore backup (keystore/{}.bin) lacks the keys of {}: \
+                     their sealed values and blobs would be unreadable{others}",
                     k.wall,
                     list_some(&shown)
                 )));
@@ -2991,6 +3026,10 @@ struct KeystoreBackup {
     wall: u64,
     blob: Vec<u8>,
     master: kronik_privacy::MasterKey,
+    /// The names of the bucket's other backups, largest first. A refusal
+    /// names them: a shipper of an earlier release could have filed a later
+    /// keyset under a smaller name once its clock stepped back (#1638).
+    smaller: Vec<u64>,
 }
 
 /// The newest `keystore/<wall>.bin`, checked against
@@ -3008,12 +3047,16 @@ async fn check_keystore_backup(
     let names = bucket.list("keystore").await?;
     // The newest backup, not the newest before the snapshot: keys are only
     // ever added, a backup shipped after the snapshot holds the keys of its
-    // values too, and erasures after it are applied again from the log.
-    let best = names
+    // values too, and erasures after it are applied again from the log. The
+    // shipper never names a backup below one in the bucket, so the newest
+    // has the largest name.
+    let mut walls: Vec<u64> = names
         .iter()
         .filter_map(|n| n.strip_suffix(".bin")?.parse::<u64>().ok())
-        .max();
-    let Some(wall) = best else {
+        .collect();
+    walls.sort_unstable_by(|a, b| b.cmp(a));
+    walls.dedup();
+    let Some(wall) = walls.first().copied() else {
         tracing::info!("restore: no keystore backup in the bucket");
         return Ok(Err("none_in_bucket"));
     };
@@ -3038,6 +3081,7 @@ async fn check_keystore_backup(
             wall,
             blob,
             master: master.clone(),
+            smaller: walls.split_off(1),
         })),
         Err(kronik_privacy::PrivacyError::Decrypt(_)) => Err(ShipError::Key(
             kronik_privacy::PrivacyError::KeyMismatch(format!(

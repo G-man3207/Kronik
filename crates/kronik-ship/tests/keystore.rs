@@ -181,6 +181,186 @@ fn a_keystore_change_is_shipped_pruned_and_restored() {
     ));
 }
 
+/// The names of the bucket's keystore backups (`keystore/<name>.bin`), in
+/// order.
+fn backup_names(bucket: &Path) -> Vec<u64> {
+    let mut names: Vec<u64> = std::fs::read_dir(bucket.join("keystore"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".bin")?.parse().ok())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// Issue #1638: the clock jumps past the retention window and steps back. A
+/// key made after the step is shipped in the next round, not once the clock
+/// has passed the jumped time, and under a name larger than the jumped one:
+/// restore opens the largest name, and that backup holds the key. Retention
+/// keeps the backups that hold the later keysets.
+#[test]
+fn a_backup_after_the_clock_stepped_back_has_a_larger_name_and_is_restored() {
+    let src = tempfile::tempdir().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let runtime = rt();
+    let environment = Env::real(runtime.handle().clone());
+    let node = runtime
+        .block_on(start_local(
+            environment.clone(),
+            src.path(),
+            NodeConfig::default(),
+        ))
+        .unwrap();
+    let keystore = node.sealer().keystore().unwrap().clone();
+    let (master, _) = MasterKey::open(
+        &src.path().join("keys/master.key"),
+        &src.path().join("keys"),
+        None,
+    )
+    .unwrap();
+    let day = 86_400_000;
+    let mut state = ShipState::load(src.path()).unwrap();
+    let mut ship = |wall: u64, nonce: u8| {
+        runtime
+            .block_on(ship_keystore(
+                &environment,
+                &remote,
+                src.path(),
+                &mut state,
+                wall,
+                Duration::from_secs(30 * 86_400),
+                [nonce; 24],
+                node.key_source().unwrap(),
+                &keystore,
+            ))
+            .unwrap()
+    };
+
+    let t = 1_700_000_000_000u64;
+    keystore
+        .key_for_sealing("user:1", [1; 32], [1; 24], t)
+        .unwrap();
+    assert_eq!(ship(t, 1).objects, 1);
+    // A day's backup under the jumped time; retention, by that clock, deletes
+    // the one before it.
+    let jumped = t + 31 * day;
+    assert_eq!(ship(jumped, 2).objects, 1);
+    assert_eq!(backup_names(bucket.path()), [jumped]);
+
+    let back = t + day;
+    keystore
+        .key_for_sealing("user:2", [2; 32], [2; 24], back)
+        .unwrap();
+    let report = ship(back, 3);
+    assert_eq!(report.objects, 1, "the backup was held back: {report:?}");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    let names = backup_names(bucket.path());
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(
+        names[1] > jumped,
+        "a smaller name than the jumped one: {names:?}"
+    );
+
+    // From there on, the stepped-back clock debounces again: a change waits
+    // out its minute, then ships, under a larger name still.
+    keystore
+        .key_for_sealing("user:3", [3; 32], [3; 24], back + 1_000)
+        .unwrap();
+    assert_eq!(ship(back + 1_000, 4).objects, 0, "not debounced");
+    assert_eq!(ship(back + 60_000, 5).objects, 1);
+    let names = backup_names(bucket.path());
+    assert_eq!(names.len(), 3, "{names:?}");
+    let newest = names[2];
+    assert!(newest > names[1], "{names:?}");
+    let bytes = std::fs::read(bucket.path().join(format!("keystore/{newest}.bin"))).unwrap();
+    {
+        let (_dir, _restore, restored) = staged_backup(&master, &bytes);
+        for subject in ["user:1", "user:2", "user:3"] {
+            assert!(
+                matches!(restored.key(subject, 1).unwrap(), KeyLookup::Found(_)),
+                "{subject}"
+            );
+        }
+    }
+
+    runtime
+        .block_on(node.snapshot("manual", node.local_operator_authority().unwrap()))
+        .unwrap();
+    let mut shipped = ShipState::load(src.path()).unwrap();
+    runtime
+        .block_on(ship_once(
+            &environment,
+            &remote,
+            src.path(),
+            "main",
+            &mut shipped,
+        ))
+        .unwrap();
+    drop(keystore);
+    drop(node);
+    drop(runtime);
+    let dst = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dst.path().join("keys")).unwrap();
+    std::fs::copy(
+        src.path().join("keys/master.key"),
+        dst.path().join("keys/master.key"),
+    )
+    .unwrap();
+    let report = restore_main(&remote, dst.path()).unwrap();
+    assert_eq!(report.keystore_backup_ms, Some(newest));
+    let owner = kronik_privacy::key_source::lock_data(dst.path()).unwrap();
+    let installed = Keystore::open_owned(&owner, &master).unwrap();
+    for subject in ["user:1", "user:2", "user:3"] {
+        assert!(
+            matches!(installed.key(subject, 1).unwrap(), KeyLookup::Found(_)),
+            "{subject}"
+        );
+    }
+}
+
+/// Issue #1638: a node with a new shipping state (a restored one) whose clock
+/// is behind the bucket's newest backup ships above that name, so that its
+/// backup, not the older one, is what a restore opens.
+#[test]
+fn a_new_shipping_state_ships_above_a_larger_name_in_the_bucket() {
+    let src = tempfile::tempdir().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let runtime = rt();
+    let environment = Env::real(runtime.handle().clone());
+    let node = runtime
+        .block_on(start_local(
+            environment.clone(),
+            src.path(),
+            NodeConfig::default(),
+        ))
+        .unwrap();
+    let ahead = 1_800_000_000_000u64;
+    std::fs::create_dir_all(bucket.path().join("keystore")).unwrap();
+    std::fs::write(
+        bucket.path().join(format!("keystore/{ahead}.bin")),
+        b"a backup shipped while the clock was ahead",
+    )
+    .unwrap();
+    let mut state = ShipState::load(src.path()).unwrap();
+    let report = runtime
+        .block_on(ship_keystore(
+            &environment,
+            &remote,
+            src.path(),
+            &mut state,
+            1_700_000_000_000,
+            Duration::from_secs(30 * 86_400),
+            [7; 24],
+            node.key_source().unwrap(),
+            node.sealer().keystore().unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(report.objects, 1, "{report:?}");
+    assert_eq!(backup_names(bucket.path()), [ahead, ahead + 1]);
+}
+
 /// A settled view of the keystore's semantic content: export it, stage it in
 /// a fresh owned directory, close that database's only connection (checkpointing
 /// and removing the WAL), then freeze and measure the database and WAL files.

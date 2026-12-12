@@ -501,6 +501,42 @@ fn a_backup_that_lacks_a_key_is_refused_in_both_flows_and_nothing_is_installed()
     }
 }
 
+/// Issue #1638: a refusal names the backup the restore opened, and when the
+/// bucket also holds backups under smaller names, names them too: a shipper
+/// whose clock had stepped back may have written the keys there.
+#[test]
+fn a_refusal_names_the_backup_it_opened_and_those_under_smaller_names() {
+    let shipped = shipped_with(true, true);
+    let opened = "keystore/1700000000000.bin";
+    let (one, two, _) = both_flows(&shipped, KeystoreMode::Require);
+    for result in [one, two] {
+        let Err(ShipError::KeystoreIncomplete(message)) = result else {
+            panic!("expected KEYSTORE_INCOMPLETE, got {result:?}");
+        };
+        assert!(message.contains(opened), "{message}");
+        assert!(!message.contains("smaller"), "{message}");
+    }
+    let keystore = shipped.bucket.path().join("keystore");
+    for smaller in ["1600000000000", "1699999999999"] {
+        std::fs::copy(
+            keystore.join("1700000000000.bin"),
+            keystore.join(format!("{smaller}.bin")),
+        )
+        .unwrap();
+    }
+    let (one, two, _) = both_flows(&shipped, KeystoreMode::Require);
+    for result in [one, two] {
+        let Err(ShipError::KeystoreIncomplete(message)) = result else {
+            panic!("expected KEYSTORE_INCOMPLETE, got {result:?}");
+        };
+        assert!(message.contains(opened), "{message}");
+        assert!(
+            message.contains("keystore/1699999999999.bin, keystore/1600000000000.bin"),
+            "{message}"
+        );
+    }
+}
+
 #[test]
 fn allow_missing_keys_installs_the_backup_and_names_the_subjects_in_both_flows() {
     let shipped = shipped_with(true, true);

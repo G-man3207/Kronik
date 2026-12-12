@@ -784,6 +784,7 @@ Where it shows:
 Typical causes:
 
 - The keystore backup in the bucket is older than the subject's first sealed value: the shipper uploads one within a minute of a keystore change, so restoring right after a new subject appeared can come too early.
+- The backup with the largest name, which the restore opens, is not the newest one. The shipper names each backup above every one already in the bucket, but that of an earlier release named them by its clock alone: after its clock had jumped ahead and stepped back, it could upload a later backup under a smaller name. The refusal then names the backups with smaller names. Copy the backup it opened out of the bucket, remove it there and restore again: the restore opens the next largest name.
 - The restore ran with `--allow-missing-keys` (some keys) or `--without-keystore` (every key).
 - `keys/keystore.db` was deleted or replaced on this node.
 

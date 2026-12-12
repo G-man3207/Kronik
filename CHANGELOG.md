@@ -6,6 +6,26 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Ship: a keystore backup is never named below one in the bucket
+  (#1638).** Keystore backups were named by the shipper's clock
+  (`keystore/<wall_ms>.bin`), and restore opens the largest name. Once the
+  clock had jumped ahead and a backup was shipped at the jumped time, a
+  clock that stepped back held every later backup back until it passed that
+  time again, and a shipper with a new state, such as a restored node's,
+  named its backups below it. A restore then opened the older keyset: it
+  refused with `KEYSTORE_INCOMPLETE`, or with `--allow-missing-keys` left
+  unreadable, subjects whose keys the node held. A jump past
+  `privacy.keystore_backup_retention` also left that backup the only one.
+  A backup is now named by the clock, or one more than the largest name in
+  the bucket when the clock reads earlier, so the largest name holds the
+  latest keyset, and retention, which keeps the newest, keeps it. A clock
+  that reads before the last backup ships one at once and measures the
+  next intervals from it. A backup named ahead of a clock that stepped back
+  is kept until the clock has passed its name by the retention window.
+  When a restore refuses with `KEYSTORE_INCOMPLETE` and the bucket also
+  holds backups with smaller names, as one an earlier release shipped into
+  can, the message names the backup it opened and those.
+
 - **Blobs: a writer whose part file cannot be deleted stays live until it
   is (#1637).** An aborted or dropped blob writer, and a finish that claimed
   an existing object, ignored a failed delete of its part file under
