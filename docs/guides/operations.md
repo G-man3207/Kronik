@@ -875,6 +875,14 @@ and retries it with bounded backoff, and only an acknowledged delivery
 advances the durable cursor. A lost acknowledgement can therefore produce a
 duplicate with the same `Kronik-Event-Id` and `Idempotency-Key`.
 
+A record's events are prepared at most 1 MiB at a time, the byte limit of
+a `GET /v1/events` page. A record with more events than that, such as a
+turn with a few thousand `secret.reveal` effects, is delivered in those
+pages. When a page is acknowledged, the durable cursor keeps the record's
+next event, so a restart resumes at the first page not yet acknowledged,
+not at the record's first event. Until the last page is acknowledged, the
+stream's cursor stays at the record before it.
+
 On a cluster of more than one shard (M16), each target has a stream of each
 source the feed lists, with a cursor of its own: `<name>:actor-native` for
 shard 0, and `<name>:actor-<s>` for each shard `s` above 0. A stream that
@@ -891,7 +899,10 @@ again.
 `kronik events webhooks status` shows each stream's cursor (with its shard),
 last error and gaps. A stream of another shard whose next record is too
 large to cross the cluster port shows `PAYLOAD_TOO_LARGE` and waits at that
-record until a replay or a restart, instead of asking for it again. `kronik export status`, which measures lag against
+record until a replay or a restart, instead of asking for it again. A
+stream whose next record holds one event larger than 1 MiB, which no page
+can carry, shows `webhook_limit` and waits at that record the same way.
+`kronik export status`, which measures lag against
 shard 0's log, lists a target's stream of shard 0 only. `kronik events webhooks replay` rewinds one stream with
 a reason and the ordinary audit and authorization; its cursor holds a
 position of that stream's own source (`actor-native` or `actor-<s>`).
