@@ -792,6 +792,11 @@ impl Drop for Connection {
 
 fn proxy(stream: OwnedFd, port: u16, connections: &Arc<AtomicUsize>) -> io::Result<()> {
     if connections.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+        // The host sees only a closed stream, the same as a guest that is
+        // not ready; the log says why (#1581).
+        eprintln!(
+            "kronik-guest-init: refused a proxied connection: {MAX_CONNECTIONS} are already open"
+        );
         return Ok(());
     }
     connections.fetch_add(1, Ordering::AcqRel);
@@ -1713,16 +1718,52 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A dial past 64 open connections is closed without READY, does not
+    /// reach the application or take a slot, and closing one of the 64 lets
+    /// the next dial through (#1581).
     #[test]
-    fn full_connection_budget_closes_new_stream_without_connecting() {
-        let slots = Arc::new(AtomicUsize::new(MAX_CONNECTIONS));
-        let (mut client, incoming) = UnixStream::pair().unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        proxy(incoming.into(), 1, &slots).unwrap();
+    fn a_dial_past_the_full_table_is_closed_until_a_connection_ends() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let slots = Arc::new(AtomicUsize::new(0));
+        let dial = || {
+            let (client, incoming) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            proxy(incoming.into(), port, &slots).unwrap();
+            client
+        };
+        // One dial at a time, so the n-th accept is the n-th dial's.
+        let ready = |mut client: UnixStream| {
+            let mut ready = [0u8; READY.len()];
+            client.read_exact(&mut ready).unwrap();
+            assert_eq!(ready, READY);
+            (client, listener.accept().unwrap().0)
+        };
+        let mut open: Vec<_> = (0..MAX_CONNECTIONS).map(|_| ready(dial())).collect();
+        assert_eq!(slots.load(Ordering::Acquire), MAX_CONNECTIONS);
+
         let mut byte = [0];
-        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        assert_eq!(dial().read(&mut byte).unwrap(), 0);
+        assert_eq!(slots.load(Ordering::Acquire), MAX_CONNECTIONS);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        listener.set_nonblocking(false).unwrap();
+
+        drop(open.pop());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while slots.load(Ordering::Acquire) == MAX_CONNECTIONS {
+            assert!(
+                Instant::now() < deadline,
+                "a closed connection kept its slot"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        open.push(ready(dial()));
         assert_eq!(slots.load(Ordering::Acquire), MAX_CONNECTIONS);
     }
 

@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A dial past 64 proxied connections is logged (#1581).** A microVM's
+  guest init proxies at most 64 host connections at a time. It accepted a
+  65th and closed it without writing anything to the guest log, so the
+  host saw a stream that closed before `KRONIK/1 READY`, which looks the
+  same as a guest whose application is not listening. The guest log now
+  says `refused a proxied connection: 64 are already open`. The
+  connection is still closed without reaching the application and takes
+  no slot, the supervisor keeps accepting, and the cap is unchanged.
+
 - **A runtime test reads `wasi:clocks` and `wasi:random` (#1580, ADR
   0001).** No turn in the runtime tests called them, so a wall clock that
   read the host clock, a monotonic sleep that waited, or a WASI random
