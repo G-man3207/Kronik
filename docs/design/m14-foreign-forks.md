@@ -75,8 +75,9 @@ at its own LSN:
 3. The actor's call gate is closed: from now on main's calls to it wait in
    the daemon (not inside the paused sandbox), and main's turns resume.
    Main is held only for this, not for the copy and the runsc steps.
-4. The bridge's idle connections are closed, `runsc pause`, the data
-   directory is copied to `foreign/actors/<name>/checkpoints/<lsn:020>/data`,
+4. The bridge's idle connections are closed, `runsc pause`, the paused
+   data directory is measured and, when it fits above `[log]
+   disk_reserve`, copied to `foreign/actors/<name>/checkpoints/<lsn:020>/data`,
    `runsc checkpoint --leave-running --image-path .../image`, `runsc
    resume`, and `meta.json` (`lsn`, image digest, platform, `runsc` release,
    bytes, time) and the sandbox's `config.json` are written. A failure is
@@ -102,7 +103,13 @@ as production's sandbox does, and `kronik foreign cleanup` removes copy
 bundles' `config.json` and partial (`.tmp-`) checkpoints a stopped daemon
 left. A checkpoint is not written while the disk is below `[log]
 disk_reserve` or when its data would not fit above it, and a fork gets no
-copy that would not fit (the actor is `recorded`, with the reason).
+copy that would not fit (the actor is `recorded`, with the reason). The
+data and the sandbox's memory limit are compared with the room before the
+pause, as a first refusal, and again once `runsc pause` has succeeded,
+since until then the guest can still grow its data: only the paused size
+decides the copy, and a tree that grew past the room is not copied and the
+sandbox is resumed. A data directory that cannot be read fails the
+checkpoint (#1597).
 
 ## 4. Copies in forks
 

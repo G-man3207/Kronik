@@ -67,20 +67,41 @@ pub(crate) async fn resume(env: &Env, rt: &Runtime, id: &str, log: &Path) -> Res
     Err(format!("{last}; the sandbox was killed and restarts"))
 }
 
-/// The bytes of the files under `dir` (0 when it cannot be read).
-fn dir_bytes(dir: &Path) -> u64 {
-    let mut total = 0;
+/// The bytes of the files under `dir`. An entry that cannot be read fails
+/// it, never counts as 0 (#1597); one a running sandbox removed while it
+/// was walked is gone and counts nothing.
+fn dir_bytes(dir: &Path) -> io::Result<u64> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+        let entries = match std::fs::read_dir(&d) {
+            Err(e) if d != dir && gone(&e) => continue,
+            r => r?,
+        };
+        for e in entries {
+            let e = e?;
             match e.metadata() {
                 Ok(m) if m.is_dir() => stack.push(e.path()),
-                Ok(m) => total += m.len(),
-                Err(_) => {}
+                Ok(m) => total = total.saturating_add(m.len()),
+                Err(e) if gone(&e) => {}
+                Err(e) => return Err(e),
             }
         }
     }
-    total
+    Ok(total)
+}
+
+/// Refuses a checkpoint that takes up to `bytes` when `budget` is the room
+/// above `[log] disk_reserve`.
+fn within(name: &str, bytes: u64, budget: Option<u64>) -> Result<(), String> {
+    match budget {
+        Some(room) if bytes > room => Err(format!(
+            "{name}'s data and memory take up to {bytes} bytes, more than the {room} \
+             bytes free above [log] disk_reserve: no checkpoint"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Copies `from` to `to` (which must not exist) with modes, owners,
@@ -217,8 +238,10 @@ impl Foreign {
         };
         // Measured with main running again (review M14 M1). The checkpoint
         // holds the data and the sandbox's memory, which its limit bounds
-        // (review M14 M2).
-        if let Some(room) = budget {
+        // (review M14 M2). A gVisor sandbox still writes its data directory
+        // here, so this is only a first refusal: what is copied is measured
+        // again once it is paused (#1597).
+        if budget.is_some() {
             let bytes = if a.runtime.engine == Engine::Firecracker {
                 let rootfs = self.ctx.paths.bundle(name).join("root.ext4");
                 let root_bytes = std::fs::metadata(rootfs).map_err(|e| e.to_string())?.len();
@@ -226,25 +249,14 @@ impl Foreign {
                     .saturating_add(a.decl.memory_bytes)
                     .saturating_add(root_bytes)
             } else {
-                let data = self.ctx.paths.data_dir(name);
-                self.ctx
-                    .env
-                    .blocking("foreign-checkpoint-size", move || dir_bytes(&data))
-                    .await
-                    .unwrap_or(0)
-                    .saturating_add(a.decl.memory_bytes)
+                self.checkpoint_bytes(&a, name).await?
             };
-            if bytes > room {
-                return Err(format!(
-                    "{name}'s data and memory take up to {bytes} bytes, more than the {room} \
-                     bytes free above [log] disk_reserve: no checkpoint"
-                ));
-            }
+            within(name, bytes, budget)?;
         }
         let env = &self.ctx.env;
         let root = self.checkpoints_dir(name);
         let tmp = root.join(format!(".tmp-{}", dir_name(lsn)));
-        let r = self.checkpoint_into(&a, name, lsn, &tmp).await;
+        let r = self.checkpoint_into(&a, name, lsn, &tmp, budget).await;
         if r.is_err() {
             let tmp = tmp.clone();
             let _ = env
@@ -256,12 +268,31 @@ impl Foreign {
         r
     }
 
+    /// What a gVisor checkpoint of `name` takes up to: its data directory
+    /// and the sandbox's memory limit.
+    async fn checkpoint_bytes(
+        &self,
+        a: &crate::supervisor::Actor,
+        name: &str,
+    ) -> Result<u64, String> {
+        let data = self.ctx.paths.data_dir(name);
+        let bytes = self
+            .ctx
+            .env
+            .blocking("foreign-checkpoint-size", move || dir_bytes(&data))
+            .await
+            .ok_or("checkpoint size task dropped")?
+            .map_err(|e| err("measuring the data directory", e))?;
+        Ok(bytes.saturating_add(a.decl.memory_bytes))
+    }
+
     async fn checkpoint_into(
         &self,
         a: &crate::supervisor::Actor,
         name: &str,
         lsn: u64,
         tmp: &Path,
+        budget: Option<u64>,
     ) -> Result<Checkpoint, String> {
         if a.runtime.engine == Engine::Firecracker {
             return self.checkpoint_microvm(a, name, lsn, tmp).await;
@@ -310,7 +341,16 @@ impl Foreign {
             wait_quick(env, pause.as_ref(), "pause", QUICK).await,
             "pause",
         );
-        let copied = match paused {
+        // Measured again now that the guest cannot write it: the copy is
+        // what is compared with the room (#1597).
+        let fits = match paused {
+            Ok(()) if budget.is_some() => self
+                .checkpoint_bytes(a, name)
+                .await
+                .and_then(|bytes| within(name, bytes, budget)),
+            r => r,
+        };
+        let copied = match fits {
             Ok(()) => {
                 let (data, to) = (data.clone(), tmp.join("data"));
                 env.blocking("foreign-checkpoint-copy", move || copy_tree(&data, &to))
@@ -849,7 +889,10 @@ mod tests {
         let id = container_id("echo");
 
         std::fs::write(&resumed, "0").unwrap();
-        let e = f.checkpoint_into(&a, "echo", 5, &tmp).await.unwrap_err();
+        let e = f
+            .checkpoint_into(&a, "echo", 5, &tmp, None)
+            .await
+            .unwrap_err();
         assert!(e.contains("runsc pause exited with Some(1)"), "{e}");
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
@@ -858,7 +901,10 @@ mod tests {
 
         std::fs::remove_file(&calls).unwrap();
         std::fs::write(&resumed, "1").unwrap();
-        let e = f.checkpoint_into(&a, "echo", 5, &tmp).await.unwrap_err();
+        let e = f
+            .checkpoint_into(&a, "echo", 5, &tmp, None)
+            .await
+            .unwrap_err();
         assert!(e.contains("the sandbox was killed"), "{e}");
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
@@ -867,6 +913,97 @@ mod tests {
                 format!("resume {id}\n").repeat(3)
             )
         );
+    }
+
+    /// The data directory compared with the room is the paused one: a guest
+    /// that grew it until `runsc pause` returned gets no checkpoint and is
+    /// resumed, a paused tree that fits is copied, and one that cannot be
+    /// read is not (#1597).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_data_compared_with_the_room_is_the_paused_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = Foreign::new(env, crate::test_support::config(dir.path()));
+        let data = f.ctx.paths.data_dir("echo");
+        std::fs::create_dir_all(data.join("sub")).unwrap();
+        std::fs::write(data.join("sub/small"), [1; 10]).unwrap();
+        let calls = dir.path().join("calls");
+        let program = dir.path().join("runsc");
+        // The guest writes 4 KiB more before the pause takes effect.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nshift 2\necho \"$*\" >> {}\n\
+                 [ \"$1\" = pause ] && head -c 4096 /dev/zero > {}\nexit 0\n",
+                calls.display(),
+                data.join("grown").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = Runtime {
+            engine: Engine::Runsc {
+                platform: "systrap".into(),
+            },
+            program,
+            root: dir.path().join("root"),
+        };
+        let decl = kronik_proto::log::v1::ForeignActor {
+            name: "echo".into(),
+            memory_bytes: 100,
+            ..Default::default()
+        };
+        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None);
+        *lock(&a.spec) = b"{}".to_vec();
+        let tmp = f.checkpoints_dir("echo").join(".tmp-x");
+        let id = container_id("echo");
+
+        // Before the pause the data and memory take 110 bytes, which fit.
+        assert_eq!(f.checkpoint_bytes(&a, "echo").await.unwrap(), 110);
+        let e = f
+            .checkpoint_into(&a, "echo", 5, &tmp, Some(1000))
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("take up to 4206 bytes") && e.contains("disk_reserve"),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            format!("--version\npause {id}\nresume {id}\n")
+        );
+        assert!(!tmp.join("data").exists(), "nothing was copied");
+
+        // A paused tree that fits is copied.
+        std::fs::remove_file(&calls).unwrap();
+        let c = f
+            .checkpoint_into(&a, "echo", 5, &tmp, Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(c.bytes, 4106);
+        assert_eq!(
+            std::fs::read(c.dir.join("data/sub/small")).unwrap(),
+            [1; 10]
+        );
+        assert!(
+            std::fs::read_to_string(&calls)
+                .unwrap()
+                .contains("checkpoint --image-path=")
+        );
+
+        // A data directory that cannot be read is not copied.
+        std::fs::remove_dir_all(&data).unwrap();
+        std::fs::remove_file(&calls).unwrap();
+        let e = f
+            .checkpoint_into(&a, "echo", 6, &tmp, Some(u64::MAX))
+            .await
+            .unwrap_err();
+        assert!(e.contains("measuring the data directory"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            format!("--version\npause {id}\nresume {id}\n")
+        );
+        assert!(!tmp.join("data").exists(), "nothing was copied");
     }
 
     #[test]
