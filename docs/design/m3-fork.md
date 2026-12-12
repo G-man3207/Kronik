@@ -608,7 +608,14 @@ This section is the contract for `kronik-policy`.
      catch-up moves outside the deploy lock; or main already runs the
      proposed code); else another promote or rollback changed it since, and promote
      refuses with `PROPOSAL_STALE` instead of overwriting it (also on
-     `--dry-run`).
+     `--dry-run`). A process that stops after the Deployment is applied and
+     before promote saves the proposal leaves it to the next `get`,
+     `approve` or `promote`, which marks it promoted from the Deployment:
+     its epoch, its LSN and its `verified_through_lsn`. A diff file older
+     than that LSN (one a release before #1608 saved only after the switch,
+     or a rollback via replay's diff from before its last round,
+     m13-rebase §5) is kept as it is, and the proposal's `warnings` say that
+     it covers main only through its own `summary.verified_through_lsn`.
   4. Migrations run as each actor's first turn under the new code (as
      replayed in the fork).
 - **`rollback <epoch>`**: a new `Deployment` (cause `ROLLBACK`,
