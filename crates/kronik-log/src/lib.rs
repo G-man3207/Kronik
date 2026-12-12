@@ -270,7 +270,10 @@ pub fn delete_segment(dir: &Path, start: Lsn) -> io::Result<()> {
     sync_dir_of(&path)
 }
 
-fn parse_segment_name(name: &str) -> Option<Lsn> {
+/// The start LSN of the segment file `name`, or `None` when `name` is not
+/// one the log opens: [`segment_name`]'s 20 digits and `.seg`, nothing else.
+/// Restore holds a bucket's segment objects to the same rule (#1635).
+pub fn parse_segment_name(name: &str) -> Option<Lsn> {
     let digits = name.strip_suffix(".seg")?;
     (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
         .then(|| digits.parse().ok())

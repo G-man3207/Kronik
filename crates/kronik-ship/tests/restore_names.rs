@@ -836,6 +836,76 @@ fn a_deployment_after_the_snapshot_names_its_component_from_the_segment(flow: Fl
     assert_eq!(tree(area.path()), before, "the area changed");
 }
 
+/// A segment object whose name the log does not open (`<lsn>.seg.zst`
+/// without the 20 digits) is not part of the restored log, so it cannot
+/// cover a snapshot the canonical log does not reach. The restore refuses
+/// the bucket as damaged before it scans a segment and writes nothing;
+/// without the object, it installs the snapshot the canonical log reaches
+/// (#1635).
+fn a_segment_object_not_named_by_20_digits_is_refused(flow: Flow) {
+    let src = tempdir("names-short-src-");
+    let shipping = tempdir("names-short-ship-");
+    let remote = Remote::open(&format!("file://{}", shipping.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    for _ in 0..3 {
+        p.send("counter/a", "increment", "");
+    }
+    let covered = p.snapshot();
+    p.ship(&remote, src.path());
+    // The bucket as the first round left it: its log ends before the next
+    // snapshot.
+    let bucket = tempdir("names-short-bucket-");
+    copy_dir(shipping.path(), bucket.path());
+    for _ in 0..3 {
+        p.send("counter/a", "increment", "");
+    }
+    let past = p.snapshot();
+    p.ship(&remote, src.path());
+    drop(p);
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+
+    // The later snapshot beside it, which that log does not reach.
+    let snapshot = format!("main/snapshots/{:020}", past.lsn);
+    copy_dir(
+        &shipping.path().join(&snapshot),
+        &bucket.path().join(&snapshot),
+    );
+    let rt = rt();
+    let restored = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let (_area, data) = destination_of(&key);
+    let report = restore_in(flow, &rt, &restored, &data, false).unwrap();
+    assert_eq!(report.snapshot_lsn, covered.lsn, "{report:?}");
+    assert_eq!(report.snapshots_skipped, vec![past.lsn], "{report:?}");
+
+    // The second round's segment that holds the later snapshot's LSN, under
+    // a name that parses as that start but is not 20 digits.
+    let segments = shipping.path().join("main/segments");
+    let start = std::fs::read_dir(&segments)
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().to_string_lossy().into_owned();
+            kronik_log::parse_segment_name(name.strip_suffix(".zst")?)
+        })
+        .filter(|&start| start <= past.lsn)
+        .max()
+        .unwrap();
+    let short = format!("{start}.seg.zst");
+    std::fs::copy(
+        segments.join(format!("{}.zst", kronik_log::segment_name(start))),
+        bucket.path().join("main/segments").join(&short),
+    )
+    .unwrap();
+    let (area, data) = destination_of(&key);
+    let before = tree(area.path());
+    let error = damaged(restore_in(flow, &rt, &restored, &data, false), &short);
+    assert!(
+        error.contains(&short) && error.contains("not a segment name"),
+        "{error}"
+    );
+    assert_eq!(tree(area.path()), before, "the area changed");
+}
+
 /// Every test that restores runs through both flows.
 macro_rules! in_both_flows {
     ($($name:ident),* $(,)?) => {
@@ -863,4 +933,5 @@ in_both_flows!(
     a_component_no_deployment_names_is_not_installed,
     a_deployment_component_the_bucket_lacks_is_refused,
     a_deployment_after_the_snapshot_names_its_component_from_the_segment,
+    a_segment_object_not_named_by_20_digits_is_refused,
 );

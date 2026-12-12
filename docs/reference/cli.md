@@ -393,7 +393,8 @@ that fails leaves the directory as it was:
   downloaded;
 - a damaged bucket copy: a snapshot file that does not match the manifest,
   a manifest that names a path that is not a plain relative path below the
-  snapshot, a component whose content does not match its name, or a segment
+  snapshot, a component whose content does not match its name, a segment
+  object whose name is not the log's `<20 digits>.seg.zst`, or a segment
   that does not decode, among them a segment below the highest one with
   bytes after its last record: `STORAGE_CORRUPT`. The data directory was not
   touched, so a node that served it before can be started again.

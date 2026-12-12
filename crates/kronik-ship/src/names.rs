@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use kronik_core::ids::CodeHash;
+use kronik_core::ids::{CodeHash, Lsn};
 use kronik_sched::snapshots::SnapshotFile;
 
 use crate::ShipError;
@@ -140,6 +140,20 @@ pub(crate) fn component_hash(name: &str) -> Result<&str, ShipError> {
                 shown(name)
             ))
         })
+}
+
+/// The start LSN in the name of a segment object (without its `.zst`): the
+/// log's own rule, `<20 digits>.seg`, which is what `ship_once` uploads. A
+/// name the log would not open is not part of the restored log, so it is
+/// refused as damage rather than counted toward the snapshot it reaches
+/// (#1635).
+pub(crate) fn segment_start(name: &str) -> Result<Lsn, ShipError> {
+    kronik_log::parse_segment_name(name).ok_or_else(|| {
+        ShipError::Damaged(format!(
+            "the bucket's segments/ holds {}, which is not a segment name (<20 digits>.seg.zst)",
+            shown(&format!("{name}.zst"))
+        ))
+    })
 }
 
 /// Checks that a downloaded component is the content its name says.
@@ -344,6 +358,34 @@ mod tests {
             assert!(
                 matches!(component_hash(name), Err(ShipError::Restore(_))),
                 "{name:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_segment_is_named_as_the_log_names_it() {
+        let canonical = kronik_log::segment_name(8);
+        assert_eq!(segment_start(&canonical).unwrap(), 8);
+        let largest = kronik_log::segment_name(Lsn::MAX);
+        assert_eq!(segment_start(&largest).unwrap(), Lsn::MAX);
+        // The log opens none of them, though the first four end in `.seg`
+        // after a stem that `u64::from_str` reads.
+        for name in [
+            "8.seg",
+            "0000000000000000008.seg",
+            "000000000000000000008.seg",
+            "+0000000000000000008.seg",
+            " 0000000000000000008.seg",
+            "99999999999999999999.seg",
+            "00000000000000000008",
+            "00000000000000000008.seg.seg",
+            ".seg",
+            "",
+        ] {
+            let refused = segment_start(name);
+            assert!(
+                matches!(&refused, Err(ShipError::Damaged(m)) if m.contains("not a segment name")),
+                "{name:?}: {refused:?}"
             );
         }
     }
