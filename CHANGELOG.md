@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A start that fetches an image again is held to `[log] disk_reserve`
+  (#1595).** When a foreign actor's layer was missing from the blob store
+  or failed verification, its start fetched the image again with no room
+  limit: only the 8 GiB cap applied, so it could write layers into the
+  reserve. The refetch now gets the room an add gets, the free space on
+  the blob store's file system above `[log] disk_reserve`, read when it
+  fetches. New layers that do not fit fail the start with an error that
+  names `disk_reserve` before any of them is kept. Without a reserve, or
+  with room, the start fetches as before.
+
 - **A body under the blob threshold is held to `--upload-size` (#1587).**
   For a kind whose code reads blobs, the gateway refused a body larger than
   `upload_bytes` only when it declared a `Content-Length` or was past the
