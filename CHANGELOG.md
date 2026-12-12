@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A body under the blob threshold is held to `--upload-size` (#1587).**
+  For a kind whose code reads blobs, the gateway refused a body larger than
+  `upload_bytes` only when it declared a `Content-Length` or was past the
+  blob threshold. With `--upload-size` below the threshold (1 MiB by
+  default), a chunked body between the two was admitted inline and its turn
+  ran, while a retry under the same `Idempotency-Key` was 413. Such a body
+  is now 413 `PAYLOAD_TOO_LARGE` with the `--upload-size` hint as soon as
+  the bytes read pass the limit, for main's actors and previews alike, and
+  no turn runs. Bodies within both limits are unchanged.
+
 - **A dial past 64 proxied connections is logged (#1581).** A microVM's
   guest init proxies at most 64 host connections at a time. It accepted a
   65th and closed it without writing anything to the guest log, so the
