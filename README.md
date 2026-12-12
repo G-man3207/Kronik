@@ -2,11 +2,26 @@
 
 ![Kronik: infrastructure that remembers. A recorded booking timeline forks at change #128; of 1,482 requests from yesterday replayed through it, 1,445 get the same answer and 37 a new one, and the change waits for a human's approval.](docs/media/kronik-hero.png)
 
+Kronik is the runtime that replaces Kubernetes and the stack around it. One
+`kronik` binary runs your services, their state, their messages and their
+deploys on Linux servers you control. It remembers everything they do, so
+every change meets yesterday's traffic before it meets your customers.
+
 Kronik is a source-available runtime in which a system is a deterministic
 function of its history. Every input, every effect result and every state
 change is written to an append-only log before a turn is applied, delivered or
 answered. A proposed change can be replayed against that recorded traffic and
 reviewed as a behavior diff before it goes live.
+
+What Kronik replaces ([compared in detail](https://www.kronik.se/compare)):
+
+- Kubernetes: scheduling, restarts and deploys
+- Ingress and certificates: the gateway answers HTTPS and gets its own
+  certificates over ACME
+- A message queue
+- Redis
+- A staging environment
+- Canary and rollback tooling
 
 The runtime is one `kronik` binary. It runs actors: Wasm components with
 key-value state and their own SQLite database, written in TypeScript, Rust,
@@ -122,9 +137,11 @@ maps each one, and the
 [project status](https://github.com/G-man3207/Kronik/wiki/Project-status)
 page tracks the milestones and the known gaps.
 
-Kronik's cluster is partial: since `v0.6.5`, M16 replicates a node's log to
-other members over Raft, fails over to one of them and spreads the actors over
-shards; it is not accepted yet, and M17–M19 are not implemented. The admin
+Kronik replaces Kubernetes on one server today. Running it on several
+servers is a 1.0 goal, and the cluster is partial: since `v0.6.5`, M16
+replicates a node's log to other members over Raft, fails over to one of them
+and spreads the actors over shards; it is not accepted yet, and M17–M19 are
+not implemented. The admin
 web interface (M27) is accepted on a single node; its browser acceptance runs
 in the manual nightly workflow on a single node, up to the cluster gate, which
 needs a cluster of three members. The
