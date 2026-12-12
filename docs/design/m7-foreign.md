@@ -584,7 +584,11 @@ ADR 0003's list, with what M7 fixes:
   system it narrows the risk and does not remove it.
 - `trusted` is not a security boundary (§6), and its root file system
   writes go to the host disk without a limit.
-- v0.1 runs the daemon and the sandboxes as root (rootless is M21).
+- The root service (`kronik serve --init --root`) runs the daemon and the
+  sandboxes as host root. The default service, the nonroot unit that
+  `kronik serve --init` installs from 0.7.0 (ADR 0062), does not: its daemon
+  runs as the service user, and the daemon and `runsc` are root only inside
+  the pinned user namespace (ADR 0060 and ADR 0061).
 
 ## 17. Seams in other crates
 
