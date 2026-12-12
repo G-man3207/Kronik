@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A start that unpacks an image is held to `[log] disk_reserve`
+  (#1596).** `foreign add` checks the reserve against the image's
+  compressed layers, and a start then unpacked the rootfs with no room
+  limit: a small gzip or zstd layer could unpack to up to 8 GiB and fill
+  the data file system, reserve included. A start that unpacks now reads
+  the free space above `[log] disk_reserve` on the bundle's file system
+  first and counts the bytes it unpacks against it. An image that does not
+  fit fails the start with an error that names `disk_reserve`, and the
+  partial bundle is removed. Without a reserve, or with room, the start
+  unpacks as before.
+
 - **A start that fetches an image again is held to `[log] disk_reserve`
   (#1595).** When a foreign actor's layer was missing from the blob store
   or failed verification, its start fetched the image again with no room

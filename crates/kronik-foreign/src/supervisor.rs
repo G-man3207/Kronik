@@ -1217,12 +1217,18 @@ fn prepare(
         if bundle.exists() {
             std::fs::remove_dir_all(&bundle).map_err(|e| io("removing", &bundle, e))?;
         }
-        std::fs::create_dir_all(&bundle).map_err(|e| io("creating", &bundle, e))?;
         let limits = oci::UnpackLimits {
             preserve_owners: crate::sys::is_root(),
+            room: unpack_room(ctx.disk_reserve, &p.actor(name))?,
             ..oci::UnpackLimits::default()
         };
-        let stats = oci::unpack(&ctx.blobs, &img, &rootfs, &limits).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&bundle).map_err(|e| io("creating", &bundle, e))?;
+        let stats = oci::unpack(&ctx.blobs, &img, &rootfs, &limits).map_err(|e| {
+            // A partial rootfs is not left to hold the disk (#1596); the
+            // next start unpacks again, as it would without a marker.
+            let _ = std::fs::remove_dir_all(&bundle);
+            e.to_string()
+        })?;
         tracing::info!(foreign = %name, ?stats, "unpacked the image");
         std::fs::write(&marker_path, bundle_marker(&digest))
             .map_err(|e| io("writing", &marker_path, e))?;
@@ -1257,6 +1263,27 @@ fn prepare(
     let bytes = serde_json::to_vec_pretty(&spec.json).map_err(|e| e.to_string())?;
     write_private(&config, &bytes).map_err(|e| io("writing", &config, e))?;
     Ok(bytes)
+}
+
+/// The bytes a rootfs unpacked on `dir`'s file system may take: its free
+/// space above `[log] disk_reserve`, read now, once a stale bundle is gone
+/// (#1596). The add counted compressed layers; this counts what the unpack
+/// writes. None without a reserve, as `Node::disk_budget`.
+fn unpack_room(reserve: u64, dir: &Path) -> Result<Option<u64>, String> {
+    if reserve == 0 {
+        return Ok(None);
+    }
+    let s = rustix::fs::statvfs(dir).map_err(|e| {
+        format!(
+            "reading the free space of {} for [log] disk_reserve: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(Some(
+        s.f_bavail
+            .saturating_mul(s.f_frsize)
+            .saturating_sub(reserve),
+    ))
 }
 
 /// Only root may enter an actor's directory: its bundle holds the image and
@@ -1660,6 +1687,52 @@ mod tests {
         let e = ensure_image(ctx, &decl).await.unwrap_err();
         assert!(e.contains("not an OCI image layout"), "{e}");
         assert!(!path.exists());
+    }
+
+    /// A start that unpacks the rootfs is held to the free space above
+    /// `[log] disk_reserve`, read before the unpack, and removes the partial
+    /// bundle it refused; without a reserve, or with room, it unpacks
+    /// (#1596). A microVM needs no network namespace for `prepare`.
+    #[tokio::test]
+    async fn an_unpack_is_bounded_by_the_space_above_the_reserve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("file"), "content").unwrap();
+        let layout = tmp.path().join("layout");
+        let spec = oci::ImageSpec {
+            cmd: vec!["/file".into()],
+            ..oci::ImageSpec::default()
+        };
+        let source = oci::LayerSource {
+            dir: src,
+            gzip: true,
+        };
+        let digest = oci::pack(&layout, &[source], &spec).unwrap();
+        let decl = pb::ForeignActor {
+            name: "echo".into(),
+            image: format!("oci-layout:{}@{digest}", layout.display()),
+            isolation: pb::Isolation::Microvm as i32,
+            ..pb::ForeignActor::default()
+        };
+        let manager = |reserve: u64| {
+            let mut cfg = crate::test_support::config(tmp.path());
+            cfg.disk_reserve = reserve;
+            crate::manager::Foreign::new(Env::real(tokio::runtime::Handle::current()), cfg)
+        };
+        let prepared = |reserve| prepare(&manager(reserve).ctx, &decl, Vec::new(), "c".into());
+        ensure_image(&manager(0).ctx, &decl).await.unwrap();
+        let bundle = manager(0).ctx.paths.bundle("echo");
+
+        let e = prepared(u64::MAX).unwrap_err();
+        assert!(e.contains("disk_reserve"), "{e}");
+        assert!(!bundle.exists(), "a refused unpack keeps no partial bundle");
+
+        for reserve in [0, 1] {
+            prepared(reserve).unwrap();
+            assert!(bundle.join("rootfs/file").exists());
+            std::fs::remove_dir_all(&bundle).unwrap();
+        }
     }
 
     /// A start that fetches a lost layer again is held to the free space

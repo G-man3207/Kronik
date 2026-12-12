@@ -173,7 +173,12 @@ systemd and stays.
   rootfs. Device nodes and FIFOs are skipped. An image that unpacks to more
   than 8 GiB or 1 000 000 entries is rejected; a file counts its logical
   size, so the holes of a GNU sparse file, which the layer does not hold,
-  count too, and a file over what is left fails before it is written.
+  count too, and a file over what is left fails before it is written. The
+  same count is held to the free space above `[log] disk_reserve` on the
+  bundle's file system, read just before the unpack: the add counted
+  compressed layers, so a layer that fits there can still unpack to more.
+  An unpack that does not fit fails the start with an error that names
+  `disk_reserve`, and a failed unpack removes its partial bundle.
   Owners and modes come from the tar headers, without setuid and setgid
   (the sticky bit stays): a foreign actor needs neither, and no setid file
   comes from an image (ADR 0027).
