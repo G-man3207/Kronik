@@ -1,7 +1,8 @@
 //! The API's lists on a cluster of several shards (M16, #1074): every
 //! shard's actors, dead letters and events, and a resend on the dead
 //! letter's own shard; the connections of every shard, with an operator's
-//! close (#1075); and the blobs an actor of another shard holds (#1621).
+//! close (#1075); the blobs an actor of another shard holds (#1621); and a
+//! blob that only another shard stores, inspected and read (#1622).
 //! Two local nodes stand in for the nodes of shards 0 and 1; `Shards` sends
 //! shard 0's requests to shard 1's node as the cluster's members do over the
 //! cluster port.
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kronik_api::events::{Events, ShardRecords, shard_records};
-use kronik_api::{Api, ApiResponse, ApiShards, SecretInventory};
+use kronik_api::{Api, ApiResponse, ApiShards, BlobReader, BlobRow, SecretInventory};
 use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::ApiError;
 use kronik_core::ids::ActorRef;
@@ -81,6 +82,15 @@ impl ApiShards for Shards {
 
     fn committed(&self, shard: u32) -> Option<u64> {
         self.nodes[shard as usize].store().db().applied_lsn().ok()
+    }
+
+    fn blob(
+        &self,
+        shard: u32,
+        row: BlobRow,
+    ) -> BoxFuture<'static, Result<(BlobRow, BlobReader), ApiError>> {
+        let node = self.nodes[shard as usize].clone();
+        Box::pin(async move { node.blob_content(&row.hash).await })
     }
 }
 
@@ -781,6 +791,157 @@ async fn an_actor_of_another_shard_lists_its_blobs() {
     let (_, local) = call(&nodes[0].1, "GET", "/v1/actors/media/a/blobs", Value::Null).await;
     assert_eq!(v, local);
     assert_eq!(v["blobs"][0]["size"], 1000, "{v}");
+}
+
+/// #1622: a blob that only shard 1's store has is inspected and read
+/// through shard 0's API, from shard 1's node; a subject's blob still needs
+/// `pii:read` for its subject and bytes, a hash no shard knows is still
+/// `BLOB_NOT_FOUND`, and shard 0's own blobs are read as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut nodes = Vec::new();
+    for (shard, dir) in [(0, &dir0), (1, &dir1)] {
+        let config = NodeConfig {
+            shard,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        };
+        let env = Env::real(tokio::runtime::Handle::current());
+        let node = start_local(env, dir.path(), config).await.unwrap();
+        let local = Arc::new(Api::new(node.clone()));
+        let deploy = json!({"wasm_base64": wasm("media"), "reason": "deploy"});
+        let (s, v) = call(&local, "POST", "/v1/deployments", deploy).await;
+        assert_eq!(s, 200, "{v}");
+        nodes.push((node, local));
+    }
+    // media/one-a puts a subject's blob on shard 1, media/a one on shard 0.
+    for (i, actor, size) in [(1, "one-a", 3000), (0, "a", 1000)] {
+        let name = format!("put?size={size}");
+        let put = json!({"name": name, "subject": "user:1", "reason": "put"});
+        let path = format!("/v1/actors/media/{actor}/messages");
+        let (s, v) = call(&nodes[i].1, "POST", &path, put).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    let shards = Arc::new(Shards {
+        nodes: nodes.iter().map(|(node, _)| node.clone()).collect(),
+        records: AtomicUsize::new(0),
+    });
+    let node0 = nodes[0].0.clone();
+    let api = Arc::new(Api::new(node0.clone()).with_shards(shards.clone()));
+    let hash_of = |v: &Value| v["blobs"][0]["hash"].as_str().unwrap().to_owned();
+    let (_, held) = settled(&api, "GET", "/v1/actors/media/one-a/blobs", Value::Null).await;
+    let (hash, inspect) = (hash_of(&held), format!("/v1/blobs/{}", hash_of(&held)));
+
+    // Shard 0's node alone does not know it; through the API, shard 1's
+    // node answers.
+    let (s, v) = call(&nodes[0].1, "GET", &inspect, Value::Null).await;
+    assert_eq!(
+        (s, &v["error"]["code"]),
+        (404, &json!("BLOB_NOT_FOUND")),
+        "{v}"
+    );
+    let (s, v) = call(&api, "GET", &inspect, Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let (_, local) = call(&nodes[1].1, "GET", &inspect, Value::Null).await;
+    assert_eq!(v, local);
+    assert_eq!(
+        (&v["state"], &v["size"], &v["subject"]),
+        (&json!("live"), &json!(3000), &json!("user:1")),
+        "{v}"
+    );
+    assert!(
+        v["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "held" && r["actor"] == "media/one-a"),
+        "{v}"
+    );
+    let (s, v) = call(&api, "GET", &format!("{inspect}?verify=true"), Value::Null).await;
+    assert_eq!((s, &v["verified"]), (200, &json!(true)), "{v}");
+
+    // A hash no shard knows.
+    let unknown = format!("b3:{}", "ab".repeat(32));
+    let (s, v) = call(&api, "GET", &format!("/v1/blobs/{unknown}"), Value::Null).await;
+    assert_eq!(
+        (s, &v["error"]["code"]),
+        (404, &json!("BLOB_NOT_FOUND")),
+        "{v}"
+    );
+
+    // Shard 0's own blob, as shard 0's node answers it.
+    let (_, mine) = call(&api, "GET", "/v1/actors/media/a/blobs", Value::Null).await;
+    let own = hash_of(&mine);
+    let (s, v) = call(&api, "GET", &format!("/v1/blobs/{own}"), Value::Null).await;
+    let (_, local) = call(&nodes[0].1, "GET", &format!("/v1/blobs/{own}"), Value::Null).await;
+    assert_eq!((s, &v), (200, &local));
+    assert_eq!(v["size"], 1000, "{v}");
+
+    // Without `pii:read` the subject stays null.
+    let reader = Arc::new(
+        Api::new(node0.clone())
+            .with_shards(shards)
+            .with_authenticator(Arc::new(common::Reader(node0.clone()))),
+    );
+    let (s, v) = call(&reader, "GET", &inspect, Value::Null).await;
+    assert_eq!(
+        (s, &v["subject"], &v["size"]),
+        (200, &Value::Null, &json!(3000)),
+        "{v}"
+    );
+
+    #[cfg(feature = "server")]
+    {
+        // The bytes are shard 1's.
+        let (s, bytes) = download(&api, &hash).await;
+        assert_eq!(s, 200, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(bytes.len(), 3000);
+        assert_eq!(bytes, download(&nodes[1].1, &hash).await.1);
+        // A subject's bytes need `pii:read`.
+        let (s, body) = download(&reader, &hash).await;
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (s, &v["error"]["code"]),
+            (403, &json!("SCOPE_MISSING")),
+            "{v}"
+        );
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("pii:read"),
+            "{v}"
+        );
+        let (s, body) = download(&api, &unknown).await;
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (s, &v["error"]["code"]),
+            (404, &json!("BLOB_NOT_FOUND")),
+            "{v}"
+        );
+        let (s, bytes) = download(&api, &own).await;
+        assert_eq!((s, bytes.len()), (200, 1000));
+        assert_eq!(bytes, download(&nodes[0].1, &own).await.1);
+    }
+    #[cfg(not(feature = "server"))]
+    let _ = hash;
+}
+
+/// The status and the body of `kronik blobs get <hash>` through `api`.
+#[cfg(feature = "server")]
+async fn download(api: &Arc<Api>, hash: &str) -> (u16, Vec<u8>) {
+    use http_body_util::BodyExt as _;
+    let request = kronik_api::ApiRequest {
+        method: "GET".into(),
+        path: format!("/v1/blobs/{hash}/content"),
+        query: String::new(),
+        body: vec![],
+        token_id: "unix:uid=0".into(),
+        bearer: None,
+    };
+    let captured = api.capture(&request).unwrap();
+    let response = kronik_api::server::serve_blob_content(api.clone(), request, captured).await;
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, body.to_vec())
 }
 
 /// Opens a connection to `room/<key>` and attaches a client to it.

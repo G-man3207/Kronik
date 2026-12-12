@@ -177,6 +177,32 @@ where
     Ok(true)
 }
 
+/// A copy of blob `meta`'s file, fetched with `get(offset)` (`/blob/<name>`)
+/// to `part` and checked as [`download`] does, open for reading: its name
+/// is gone before this returns, so the copy lasts while it is read and
+/// leaves nothing behind (`kronik blobs get` of another shard's blob,
+/// #1622). `None` when the member has no such blob.
+pub(super) async fn fetch_open<G, F>(
+    fs: &dyn kronik_core::env::Fs,
+    get: G,
+    meta: &BlobMeta,
+    part: PathBuf,
+) -> Result<Option<Arc<dyn kronik_core::env::File>>, String>
+where
+    G: Fn(u64) -> F,
+    F: Future<Output = Result<(u16, Bytes), String>>,
+{
+    let part = Part(Some(part));
+    if !download(get, meta, part.path()).await? {
+        return Ok(None);
+    }
+    let file = fs
+        .open(part.path().to_path_buf(), kronik_core::env::OpenMode::Read)
+        .await
+        .map_err(|e| format!("blob {}: {e}", meta.id))?;
+    Ok(Some(file))
+}
+
 /// Names a checked part file as its blob's object in the store at `root`,
 /// durably: a follower's copy, on a store no node runs on.
 fn install(root: &Path, part: &Path, id: &BlobId) -> std::io::Result<()> {
@@ -493,6 +519,53 @@ mod tests {
         .unwrap();
         assert!(two.leases().is_leased(&elsewhere.id));
         drop(again);
+    }
+
+    /// A copy fetched to be read (#1622) is checked, reads as the blob, and
+    /// leaves no file behind; a blob the member lacks is `None`, and a
+    /// damaged copy fails and leaves nothing either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fetched_copy_is_read_and_leaves_no_file() {
+        let leader = tempfile::tempdir().unwrap();
+        let here = tempfile::tempdir().unwrap();
+        let s = store(leader.path()).await;
+        let big: Vec<u8> = (0..CHUNK as usize + 5).map(|i| (i * 3) as u8).collect();
+        let meta = put(&s, &big).await;
+        let env = Env::real(tokio::runtime::Handle::current());
+        let tmp = here.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let get = |at| std::future::ready(served(leader.path(), &meta, at));
+        let file = fetch_open(&*env.fs, get, &meta, tmp.join("a.part"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        let reader = kronik_blob::BlobReader::open(file, &meta, &NoKeys)
+            .await
+            .unwrap();
+        assert_eq!(reader.read_at(0, big.len()).await.unwrap(), big[..]);
+
+        let gone = BlobMeta {
+            id: BlobId::parse(&format!("b3:{}", "11".repeat(32))).unwrap(),
+            size: 4,
+            subject: None,
+            key_version: 0,
+        };
+        let get = |at| std::future::ready(served(leader.path(), &gone, at));
+        let none = fetch_open(&*env.fs, get, &gone, tmp.join("b.part"));
+        assert!(none.await.unwrap().is_none());
+        let damaged = |at| {
+            let mut answer = served(leader.path(), &meta, at);
+            if let Ok((_, b)) = &mut answer {
+                let mut v = b.to_vec();
+                v[HEADER_LEN] ^= 1;
+                *b = Bytes::from(v);
+            }
+            std::future::ready(answer)
+        };
+        let e = fetch_open(&*env.fs, damaged, &meta, tmp.join("c.part"));
+        assert!(e.await.is_err());
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
 
     /// A follower's erasure deletes its copies of the subject's blobs

@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster (M16): `kronik blobs inspect` and `kronik blobs get` find a
+  blob that only another shard stores (#1622).** A blob that an actor of a
+  shard above 0 writes is in that shard's store, and the API, which runs on
+  the leader of shard 0, read shard 0's store only: a hash that the turn
+  view of another shard showed was `BLOB_NOT_FOUND`. When shard 0's node
+  does not know a hash, the API now asks every other shard's node, and the
+  first that has the blob's index row (else its file) answers `inspect`.
+  `get` reads its bytes from that shard's node when this member leads it,
+  else from a copy of the file that the shard's leader sends, checked,
+  opened with this member's keys and deleted once read, so shard 0's store
+  keeps nothing. A subject's bytes still need `pii:read`, a hash that no
+  shard knows is still `BLOB_NOT_FOUND`, and a shard without a leader fails
+  the search with `NOT_LEADER`. Shard 0's own blobs are read as before.
+
 - **Cluster (M16): an actor's blobs are listed on every shard (#1621).**
   `GET /v1/actors/{kind}/{key}/blobs` (`kronik blobs list --actor`) for an
   actor on a shard above 0 answered `NOT_IMPLEMENTED`, though

@@ -288,8 +288,21 @@ impl Api {
         ok(&answer)
     }
 
-    async fn blob_inspect(&self, hash: &str, q: &Query, pii: bool) -> Result<ApiResponse> {
-        let i = self.node.blob_inspect(hash, verify_flag(q)?).await?;
+    pub(crate) async fn blob_inspect(
+        &self,
+        hash: &str,
+        q: &Query,
+        pii: bool,
+    ) -> Result<ApiResponse> {
+        let i = match self.node.blob_inspect(hash, verify_flag(q)?).await {
+            Err(e) if e.code == ErrorCode::BlobNotFound => {
+                return match self.other_shard_blob(hash, q, pii).await? {
+                    Some((_, found)) => self.ok_scrubbed(found),
+                    None => Err(e),
+                };
+            }
+            other => other?,
+        };
         let row = i.row.as_ref();
         let (verified, verify_error) = match &i.verified {
             None => (None, None),
@@ -311,6 +324,48 @@ impl Api {
             verify_error,
         })
     }
+
+    /// Blob `hash` as the first other shard's node that knows it inspects
+    /// it, on a cluster of several shards (#1622): a blob an actor of that
+    /// shard wrote is in its store, not shard 0's. A shard that has its
+    /// index row comes before one that has a loose file only. `None` when
+    /// no shard knows it; a shard that cannot answer (no leader now, say)
+    /// fails the search, since the blob may be its.
+    pub(crate) async fn other_shard_blob(
+        &self,
+        hash: &str,
+        q: &Query,
+        pii: bool,
+    ) -> Result<Option<(u32, BlobInspectResponse)>> {
+        let Some(shards) = self.sharded() else {
+            return Ok(None);
+        };
+        let path = format!("/v1/blobs/{hash}");
+        let others = (0..shards.count()).filter(|s| *s != self.node.shard());
+        let answers = self.ask_shards(shards, &path, q, pii).await?;
+        let mut found = Vec::new();
+        let mut failed = None;
+        for (shard, answer) in others.zip(answers) {
+            if answer.status == 200 {
+                let i: BlobInspectResponse = serde_json::from_slice(&answer.body)
+                    .map_err(|e| crate::internal(format!("shard {shard}'s blob: {e}")))?;
+                found.push((shard, i));
+                continue;
+            }
+            let e = serde_json::from_slice::<ApiError>(&answer.body).unwrap_or_else(|_| {
+                crate::internal(format!("shard {shard} answered {}", answer.status))
+            });
+            if e.code != ErrorCode::BlobNotFound {
+                failed.get_or_insert(e);
+            }
+        }
+        // Stable: in shard order within each.
+        found.sort_by_key(|(_, i)| i.state == "loose");
+        match (found.into_iter().next(), failed) {
+            (None, Some(e)) => Err(e),
+            (found, _) => Ok(found),
+        }
+    }
 }
 
 #[cfg(feature = "server")]
@@ -326,7 +381,7 @@ mod content {
     use kronik_sched::scrub::MAX_SECRET_PATTERN_BYTES;
 
     use crate::auth::Scope;
-    use crate::{Api, ApiRequest, CapturedRequest, Query};
+    use crate::{Api, ApiRequest, BlobRow, CapturedRequest, Query};
 
     type Body = crate::server::Body;
     type Sender = tokio::sync::mpsc::Sender<Frame<Bytes>>;
@@ -396,6 +451,37 @@ mod content {
         Ok(produced)
     }
 
+    /// Blob `hash`'s index row and a reader of its bytes from another shard,
+    /// on a cluster of several shards, when shard 0's node does not know it
+    /// (#1622); `missing` when no shard has its row. The row comes with its
+    /// subject: the caller's `pii:read` is checked against it after.
+    async fn other_shard(
+        api: &Api,
+        hash: &str,
+        missing: ApiError,
+    ) -> Result<(BlobRow, BlobReader), ApiError> {
+        let (Some(shards), Some((shard, i))) = (
+            api.sharded(),
+            api.other_shard_blob(hash, &Query(Vec::new()), true).await?,
+        ) else {
+            return Err(missing);
+        };
+        // A loose file has no metadata to serve it with.
+        if i.state == "loose" {
+            return Err(missing);
+        }
+        let row = BlobRow {
+            hash: i.hash,
+            size: i.size.unwrap_or_default(),
+            subject: i.subject,
+            key_version: i.key_version.unwrap_or_default(),
+            first_lsn: i.first_ref_lsn.unwrap_or_default(),
+            last_ref_lsn: i.last_ref_lsn.unwrap_or_default(),
+            erased: i.state == "erased",
+        };
+        shards.blob(shard, row).await
+    }
+
     /// `GET /v1/blobs/{hash}/content?offset=&len=` (`kronik blobs get`):
     /// the blob's bytes through the secret output matcher of the moment,
     /// streamed. `offset` and `len` are positions in that output (the
@@ -417,7 +503,10 @@ mod content {
             let query = Query::parse(&request.query)?;
             let offset = query.num("offset")?.unwrap_or(0);
             let len = query.num("len")?.unwrap_or(u64::MAX);
-            let (row, reader) = api.node.blob_content(&hash).await?;
+            let (row, reader) = match api.node.blob_content(&hash).await {
+                Err(e) if e.code == ErrorCode::BlobNotFound => other_shard(&api, &hash, e).await?,
+                other => other?,
+            };
             if row.subject.is_some() {
                 captured.require_scope(Scope::PiiRead)?;
             }

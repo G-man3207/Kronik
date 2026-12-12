@@ -2509,6 +2509,57 @@ impl kronik_api::ApiShards for Router {
         self.member.group(shard).map(|g| g.status().commit)
     }
 
+    /// Read here from the shard's node when this member leads it; else from
+    /// a copy of the file that the shard's leader sends (`/blob/<name>`),
+    /// opened with shard 0's node, whose keystore is the member's (#1622).
+    fn blob(
+        &self,
+        shard: u32,
+        row: kronik_api::BlobRow,
+    ) -> BoxFuture<'static, Result<(kronik_api::BlobRow, kronik_api::BlobReader), ApiError>> {
+        if let Some(node) = self.running.node(shard) {
+            return Box::pin(async move { node.blob_content(&row.hash).await });
+        }
+        let here = self.running.node(0);
+        let leader = self
+            .member
+            .leader_of(shard)
+            .filter(|m| m.node != self.member.id);
+        let tls = self.links.client_config();
+        Box::pin(async move {
+            let not_leader = |msg: String| ApiError::new(ErrorCode::NotLeader, msg);
+            let here = here.ok_or_else(|| {
+                not_leader("this member does not lead shard 0 now; retry shortly".into())
+            })?;
+            let leader = leader.ok_or_else(|| {
+                not_leader(format!("shard {shard} has no leader now; retry shortly"))
+            })?;
+            let meta = kronik_sched::Node::blob_meta(&row)?;
+            let store = here.blob_store().ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::BlobNotFound,
+                    format!("this node has no blob store to read blob {} with", row.hash),
+                )
+            })?;
+            let get = blob_from(leader.address, tls);
+            let fetched = async {
+                store
+                    .prepare(&kronik_blob::Space::Main)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let part = store.part_path();
+                blobs::fetch_open(&*here.env().fs, |at| get(&meta, at), &meta, part).await
+            };
+            let file = fetched.await.map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("fetching a blob from the leader of shard {shard}: {e}"),
+                )
+            })?;
+            here.blob_copy(row, file).await
+        })
+    }
+
     fn resend(
         &self,
         shard: u32,

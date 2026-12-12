@@ -46,6 +46,10 @@ use serde::de::DeserializeOwned;
 use output_scrub::{ScrubbedOutput, TurnJson};
 use types::*;
 
+/// A blob's index row and a reader of its bytes, for [`ApiShards::blob`].
+pub use kronik_sched::blob_gc::BlobReader;
+pub use kronik_store::db::BlobRow;
+
 /// A request as the service function sees it.
 #[derive(Clone)]
 pub struct ApiRequest {
@@ -153,6 +157,14 @@ pub trait ApiShards: Send + Sync + 'static {
     /// The last LSN this member knows `shard`'s group committed: a source
     /// read up to it has nothing new to read until it moves.
     fn committed(&self, shard: u32) -> Option<u64>;
+    /// A reader of the blob that `row`, `shard`'s index row, names, with
+    /// that row: `kronik blobs get` of a blob shard 0's node does not know
+    /// (#1622). Errors as [`Node::blob_content`]'s.
+    fn blob(
+        &self,
+        shard: u32,
+        row: BlobRow,
+    ) -> kronik_core::env::BoxFuture<'static, Result<(BlobRow, BlobReader)>>;
 }
 
 /// Secret names and values, to scrub output of.
@@ -1054,8 +1066,9 @@ impl Api {
 
     /// A read shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::read`]), already authorized there: an actor's state,
-    /// history, timers or blob holds, a turn, a connection, or a page of the
-    /// shard's actors, dead letters or connections, scrubbed of `secrets`.
+    /// history, timers or blob holds, a turn, a blob, a connection, or a page
+    /// of the shard's actors, dead letters or connections, scrubbed of
+    /// `secrets`.
     pub async fn read_shard(
         node: Arc<Node>,
         path: &str,
@@ -1082,6 +1095,7 @@ impl Api {
                 ["v1", "actors", kind, key, "history"] => self.history(kind, key, &q, pii).await,
                 ["v1", "actors", kind, key, "timers"] => self.timers(kind, key),
                 ["v1", "actors", kind, key, "blobs"] => self.actor_blobs(kind, key, &q, pii),
+                ["v1", "blobs", hash] => self.blob_inspect(hash, &q, pii).await,
                 ["v1", "turns", id] => self.main_turn(id, pii).await,
                 ["v1", "actors"] => self.actors(&q),
                 ["v1", "dead-letters"] => self.dead_letters(&q, pii),

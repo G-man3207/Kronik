@@ -815,19 +815,7 @@ impl Node {
             .blob(&hash)
             .map_err(internal)?
             .ok_or_else(|| Self::blob_not_found(&hash))?;
-        if row.erased {
-            return Err(ApiError::new(
-                ErrorCode::SubjectErased,
-                format!("blob {hash} belonged to a subject that was erased"),
-            ));
-        }
-        let meta = kronik_blob::BlobMeta::from_pb(&kronik_proto::log::v1::BlobRef {
-            hash: row.hash.clone(),
-            size: row.size,
-            subject: row.subject.clone(),
-            key_version: row.key_version,
-        })
-        .map_err(blob_error)?;
+        let meta = Self::blob_meta(&row)?;
         // Before the file is opened: from here on no pass deletes it.
         let lease = store.leases().take("download");
         lease.add(id);
@@ -836,24 +824,67 @@ impl Node {
         let reader = store
             .reader(&Space::Main, &meta, &access)
             .await
-            .map_err(|e| match e {
-                BlobError::NotFound(_) => {
-                    kronik_metrics::inc("kronik_blob_missing_total", &[]);
-                    ApiError::new(
-                        ErrorCode::BlobMissing,
-                        format!("blob {hash} is in the index but not in the blob store"),
-                    )
-                }
-                BlobError::Erased => ApiError::new(
-                    ErrorCode::SubjectErased,
-                    format!("blob {hash} belonged to a subject that was erased"),
-                ),
-                BlobError::KeyMissing(_) => {
-                    ApiError::new(ErrorCode::KeystoreIncomplete, e.to_string())
-                }
-                other => blob_error(other),
-            })?;
+            .map_err(|e| Self::read_error(&hash, e))?;
         Ok((row, reader.under(lease)))
+    }
+
+    /// A reader of the blob that `row`, another shard's index row, names,
+    /// for `kronik blobs get` of a blob this node does not know (#1622):
+    /// from `file`, a whole copy fetched from that shard's store, opened
+    /// with this node's keys (the member's keystore). `None` when that
+    /// store has no file. Errors as for [`Node::blob_content`].
+    pub async fn blob_copy(
+        &self,
+        row: kronik_store::db::BlobRow,
+        file: Option<Arc<dyn kronik_core::env::File>>,
+    ) -> Result<(kronik_store::db::BlobRow, BlobReader), ApiError> {
+        let meta = Self::blob_meta(&row)?;
+        let opened = match file {
+            Some(file) => {
+                let access = self.sealer().blob_key_access();
+                BlobReader::open(file, &meta, &access).await
+            }
+            None => Err(BlobError::NotFound(meta.id)),
+        };
+        let reader = opened.map_err(|e| Self::read_error(&row.hash, e))?;
+        Ok((row, reader))
+    }
+
+    /// The blob an index row names, to read it: `SUBJECT_ERASED` once its
+    /// subject was erased.
+    pub fn blob_meta(row: &kronik_store::db::BlobRow) -> Result<kronik_blob::BlobMeta, ApiError> {
+        if row.erased {
+            return Err(ApiError::new(
+                ErrorCode::SubjectErased,
+                format!("blob {} belonged to a subject that was erased", row.hash),
+            ));
+        }
+        kronik_blob::BlobMeta::from_pb(&kronik_proto::log::v1::BlobRef {
+            hash: row.hash.clone(),
+            size: row.size,
+            subject: row.subject.clone(),
+            key_version: row.key_version,
+        })
+        .map_err(blob_error)
+    }
+
+    /// What a failure to open indexed blob `hash` for reading is.
+    fn read_error(hash: &str, e: BlobError) -> ApiError {
+        match e {
+            BlobError::NotFound(_) => {
+                kronik_metrics::inc("kronik_blob_missing_total", &[]);
+                ApiError::new(
+                    ErrorCode::BlobMissing,
+                    format!("blob {hash} is in the index but not in the blob store"),
+                )
+            }
+            BlobError::Erased => ApiError::new(
+                ErrorCode::SubjectErased,
+                format!("blob {hash} belonged to a subject that was erased"),
+            ),
+            BlobError::KeyMissing(_) => ApiError::new(ErrorCode::KeystoreIncomplete, e.to_string()),
+            other => blob_error(other),
+        }
     }
 }
 
