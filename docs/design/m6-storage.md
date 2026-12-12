@@ -70,7 +70,9 @@ bytes; a manifest without it (v0.4) reads as none.
   create` (`POST /v1/snapshots`, scope `operate`). The interval and the
   shutdown snapshots are not taken when nothing was applied since the
   newest snapshot but its own marker, so an idle node writes no copy of
-  the state and appends no marker.
+  the state and appends no marker. A newest snapshot whose actor files
+  still hold rows an erasure deletes, or that cannot be checked, does not
+  count: they replace it (#1661, m8-privacy.md §14).
 - **Kept.** The newest `retention.snapshots_kept` (48); the window's
   **base**, the newest snapshot whose state is older than the start of
   the history window (§5: its `logical_time_ms` is strictly before the

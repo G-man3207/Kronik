@@ -553,3 +553,163 @@ fn a_head_snapshot_that_holds_erased_sql_is_replaced() {
         assert_eq!(user_rows(&live.lock().unwrap().conn), 0);
     });
 }
+
+/// `user:1`'s note in `notes/n`, then `user:1`'s erasure, whose job leaves
+/// one clean snapshot with only its marker after it. Returns that
+/// snapshot's directory and manifest, and a copy of the notes database from
+/// before the erasure, which still has the note: what v0.6.1 and v0.6.5
+/// could leave in the erasure's snapshot while the delete waited for an
+/// open turn (#1277).
+async fn erased_note(node: &Node, data: &Path) -> (PathBuf, Manifest, PathBuf) {
+    history(node).await;
+    let owner = || node.local_operator_authority().unwrap();
+    let mut note = message("add", "");
+    note.body = Some(pb::Sealable::new_plain(
+        Some("user:1".into()),
+        b"of user:1".to_vec(),
+    ));
+    let to = ActorRef::parse("notes/n").unwrap();
+    let r = node.send(to, note, audit(), false, owner()).await.unwrap();
+    assert!(r.expect("a turn").committed());
+    let branch = node.branch().to_owned();
+    let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+    let before = node.snapshot_configured("manual").await.unwrap();
+    let older = data.join("older.db");
+    let at = snapshots_dir(data, &branch).join(dir_name(before.lsn));
+    std::fs::copy(at.join(&notes), &older).unwrap();
+    assert_eq!(user_rows_at(&older), 1);
+
+    let erasure = node
+        .erase_subject("user:1", audit(), false, owner())
+        .await
+        .unwrap()
+        .lsn
+        .unwrap();
+    node.wait_applied_or_fatal(node.committed_head())
+        .await
+        .unwrap();
+    let mut all = list(data, &branch);
+    assert_eq!(all.len(), 1, "{all:?}");
+    let (clean, m) = all.pop().unwrap();
+    assert!(m.lsn >= erasure, "{} {erasure}", m.lsn);
+    assert_eq!(m.lsn + 1, node.applied_lsn(), "only its marker follows it");
+    (clean, m, older)
+}
+
+/// The interval does not take a head at the applied LSN that still holds
+/// rows an erasure deletes for "nothing changed" (#1661): it replaces it
+/// with a cut of the live databases, as `take_snapshot_locked` does
+/// (#1457). A clean head stays, with no copy and no marker, and so does one
+/// past the applied LSN.
+#[test]
+fn the_interval_replaces_a_head_that_holds_erased_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        let (clean, _, older) = erased_note(&node, dir.path()).await;
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+        let listed = || -> Vec<Lsn> {
+            list(dir.path(), &branch)
+                .into_iter()
+                .map(|(_, m)| m.lsn)
+                .collect()
+        };
+
+        // A clean head at the applied LSN, with no record after it.
+        let applied = node.applied_lsn();
+        let head = root.join(dir_name(applied));
+        std::fs::rename(&clean, &head).unwrap();
+        relabel(&head, applied);
+        assert!(
+            node.snapshot_if_changed("interval")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(node.committed_head(), applied, "a marker was appended");
+
+        // The same head as an older release left it.
+        std::fs::copy(&older, head.join(&notes)).unwrap();
+        relabel(&head, applied);
+        assert!(kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+
+        // Past the applied LSN, as a forced restore can leave one (#1630),
+        // it is still left alone: a cut would not replace it.
+        let ahead = root.join(dir_name(applied + 5));
+        std::fs::rename(&head, &ahead).unwrap();
+        relabel(&ahead, applied + 5);
+        assert!(
+            node.snapshot_if_changed("interval")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(node.committed_head(), applied, "a marker was appended");
+        std::fs::rename(&ahead, &head).unwrap();
+        relabel(&head, applied);
+
+        let taken = node.snapshot_if_changed("interval").await.unwrap();
+        assert_eq!(taken.map(|m| m.lsn), Some(applied));
+        assert_eq!(listed(), vec![applied]);
+        assert!(!kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+        assert_eq!(user_rows_at(&head.join(&notes)), 0);
+
+        // Clean now, and only its marker follows it: not copied again.
+        assert!(
+            node.snapshot_if_changed("interval")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(node.committed_head(), applied + 1);
+        assert_eq!(listed(), vec![applied]);
+    });
+}
+
+/// The same at a shutdown, for a head with only its own marker after it, as
+/// a snapshot leaves one (#1661). The cut is past that marker, so it does
+/// not take the head's name: the head goes, durably, once the cut is
+/// published, and `list` does not return it.
+#[test]
+fn a_shutdown_replaces_a_head_behind_its_marker_that_holds_erased_sql() {
+    use crate::durable::test_ops::watch;
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        let (head, m, older) = erased_note(&node, dir.path()).await;
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+        let listed = || -> Vec<Lsn> {
+            list(dir.path(), &branch)
+                .into_iter()
+                .map(|(_, m)| m.lsn)
+                .collect()
+        };
+
+        // Clean, behind its marker: nothing changed.
+        let applied = node.applied_lsn();
+        assert!(node.shutdown_snapshot().await.unwrap().is_none());
+        assert_eq!(node.committed_head(), applied, "a marker was appended");
+
+        // The same head as an older release left it.
+        std::fs::copy(&older, head.join(&notes)).unwrap();
+        relabel(&head, m.lsn);
+        assert!(kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+        let watching = watch(&root, |_| false);
+        let taken = node.shutdown_snapshot().await.unwrap();
+        let ops = watching.ops();
+        drop(watching);
+        assert_eq!(taken.map(|m| m.lsn), Some(applied));
+        assert_eq!(listed(), vec![applied]);
+        assert_discarded(&ops, &root, &head);
+        let cut = root.join(dir_name(applied));
+        assert!(!kronik_store::snapshot::holds_erased_sql(&cut).unwrap());
+        assert_eq!(user_rows_at(&cut.join(&notes)), 0);
+
+        assert!(node.shutdown_snapshot().await.unwrap().is_none());
+        assert_eq!(listed(), vec![applied]);
+    });
+}

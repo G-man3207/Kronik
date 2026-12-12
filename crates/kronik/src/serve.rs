@@ -1229,8 +1229,9 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
             .await;
     }
     // A controlled shutdown leaves a snapshot when something happened since
-    // the newest one (the listeners are closed: their futures were dropped
-    // with the select).
+    // the newest one, or when that one still holds rows an erasure deletes
+    // (#1661; the listeners are closed: their futures were dropped with the
+    // select).
     if stopping {
         match node.shutdown_snapshot().await {
             Ok(Some(m)) => tracing::info!(lsn = m.lsn, "shutdown snapshot taken"),
