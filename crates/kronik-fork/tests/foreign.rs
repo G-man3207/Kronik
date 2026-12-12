@@ -543,6 +543,129 @@ fn both_mode_takes_copied_answers_from_the_continuous_view() {
     assert!(items.iter().all(|i| i["grounding"] == "forked"), "{d}");
 }
 
+/// Issue #1609: a request body the turn does not hold, sent to a sandbox
+/// copy, is never sent. Replaying production's denial in `both` mode serves
+/// it `exact`. A new turn in the fork records `BLOB_NOT_HELD` and commits.
+/// The copy gets no request.
+#[test]
+fn a_not_held_body_to_a_copy_is_a_denial_and_never_sent() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    let p = Proc::start_with(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            foreign: ForeignSlot(Some(host.clone())),
+            blobs: Some(kronik_sched::BlobsConfig::default()),
+            ..NodeConfig::default()
+        },
+    );
+    p.deploy("media");
+    p.rt.block_on(p.node.grant(
+        "media",
+        "foreign:pg",
+        None,
+        None,
+        kronik_effects::InForks::Recorded,
+        audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    p.rt.block_on(p.node.foreign_add(
+        pb::ForeignActor {
+            name: "pg".into(),
+            image: "oci-layout:/x@sha256:00".into(),
+            port: 8080,
+            isolation: pb::Isolation::Gvisor as i32,
+            fork_mode: "sandbox".into(),
+            ..Default::default()
+        },
+        audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    // A hash learned as text: no turn holds a blob by it.
+    let stored = format!("b3:{} 10", "ab".repeat(32));
+    p.send("media/a", "remember-text", &stored);
+    p.rt.block_on(p.node.checkpoint_foreign())[0]
+        .1
+        .as_ref()
+        .unwrap();
+    let fork_lsn = p.settle();
+    let post = "forged-post?url=foreign://pg/sql";
+    let denied = p.send("media/a", post, "");
+    assert!(
+        http_body(&denied).starts_with("denied(BLOB_NOT_HELD"),
+        "{denied:?}"
+    );
+    assert!(host.prod.0.lock().unwrap().is_empty());
+
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    new_fork(&p, &props, "f", fork_lsn, false, None);
+    let d: serde_json::Value =
+        serde_json::from_slice(&replay_fork(&p, &props, "f", DiffOptions::default(), None))
+            .unwrap();
+    assert_eq!(d["options"]["mode"], "both", "{d}");
+    assert_eq!(d["options"]["foreign"][0]["mode"], "sandbox", "{d}");
+    assert_eq!(
+        (
+            &d["summary"]["exact"],
+            &d["summary"]["forked"],
+            &d["summary"]["divergent_turns"]
+        ),
+        (&1.into(), &0.into(), &0.into()),
+        "{d}"
+    );
+    let copy = host.copies.lock().unwrap()[0].clone();
+    assert!(copy.service.0.lock().unwrap().is_empty());
+
+    // Without production's recording the fork denies in production's words.
+    let t =
+        p.rt.block_on(props.fork_send(
+            "f",
+            kronik_core::ids::ActorRef::parse("media/a").unwrap(),
+            msg(post, ""),
+            p.owner(),
+        ))
+        .unwrap();
+    let effect = &t.record.effects[0];
+    assert_eq!(
+        (effect.kind.as_str(), effect.status),
+        ("foreign.http", pb::EffectStatus::Denied as i32),
+        "{effect:?}"
+    );
+    assert!(effect.error.starts_with("BLOB_NOT_HELD"), "{effect:?}");
+    assert!(effect.blobs.is_empty(), "{effect:?}");
+    assert!(copy.service.0.lock().unwrap().is_empty());
+
+    // A held blob body to a foreign actor still fails the turn, in
+    // production and in the fork alike.
+    let held = "write-post?size=10&url=foreign://pg/sql";
+    let prod =
+        p.rt.block_on(p.node.send(
+            kronik_core::ids::ActorRef::parse("media/a").unwrap(),
+            msg(held, ""),
+            audit(),
+            false,
+            p.owner(),
+        ))
+        .unwrap_err();
+    assert!(prod.message.contains("NOT_IMPLEMENTED"), "{prod}");
+    let fork =
+        p.rt.block_on(props.fork_send(
+            "f",
+            kronik_core::ids::ActorRef::parse("media/a").unwrap(),
+            msg(held, ""),
+            p.owner(),
+        ))
+        .unwrap_err();
+    assert!(fork.message.contains("NOT_IMPLEMENTED"), "{fork}");
+    assert!(host.prod.0.lock().unwrap().is_empty());
+    assert!(copy.service.0.lock().unwrap().is_empty());
+}
+
 /// Review H13: a fork without personal data gets no copies.
 #[test]
 fn a_fork_without_personal_data_gets_no_copies() {
