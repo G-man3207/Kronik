@@ -157,6 +157,10 @@ pub struct BlobStore {
     pub(crate) sweep: crate::sweep::SweepState,
     /// The writers that have not ended ([`BlobStore::live_writers`]).
     writers: Arc<Writers>,
+    /// Part files being deleted or whose delete failed, each with the
+    /// registration that keeps its writer live until the file is gone
+    /// ([`BlobStore::delete_part`]).
+    undeleted: Mutex<BTreeMap<PathBuf, WriterRegistration>>,
     /// The harness's mutation ([`StoreConfig::mutation`]).
     pub(crate) mutation: Option<Mutation>,
 }
@@ -187,6 +191,7 @@ impl BlobStore {
             touch_seq: AtomicU64::new(0),
             sweep: crate::sweep::SweepState::default(),
             writers: Arc::new(Writers::default()),
+            undeleted: Mutex::new(BTreeMap::new()),
             mutation: cfg.mutation,
         });
         store.prepare(&Space::Main).await?;
@@ -209,9 +214,49 @@ impl BlobStore {
     /// The writers that have not ended: created, and neither finished,
     /// aborted nor dropped with their part file deleted. A writer of an
     /// erased subject that began before the erasure may still name a blob
-    /// no record references (M26 §9.3), so the erasure waits for it.
+    /// no record references (M26 §9.3), so the erasure waits for it. A
+    /// writer whose part file could not be deleted has not ended either: with
+    /// privacy mode off the file is the subject's plaintext (#1637).
     pub fn live_writers(&self) -> Vec<LiveWriter> {
         lock(&self.writers.live).values().cloned().collect()
+    }
+
+    /// Deletes `part`, a writer's part file, and ends the writer (`writer`)
+    /// once the file is gone, deleted or not there. Until then the writer
+    /// stays live; a delete that fails is tried again by
+    /// [`BlobStore::retry_part_deletes`] (#1637).
+    async fn delete_part(&self, part: PathBuf, writer: WriterRegistration) {
+        lock(&self.undeleted).insert(part.clone(), writer);
+        self.delete_held_part(part).await;
+    }
+
+    /// Tries again to delete the part files whose delete failed, ending the
+    /// writer of each one that is gone. The collector calls it before a pass
+    /// reads [`BlobStore::live_writers`].
+    pub async fn retry_part_deletes(&self) {
+        let parts: Vec<PathBuf> = lock(&self.undeleted).keys().cloned().collect();
+        for part in parts {
+            self.delete_held_part(part).await;
+        }
+    }
+
+    /// One delete of a part file [`BlobStore::delete_part`] holds.
+    async fn delete_held_part(&self, part: PathBuf) {
+        match self.env.fs.remove_file(part.clone()).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    part = %part.display(),
+                    "could not delete a blob part file; its writer stays live until it is deleted"
+                );
+                return;
+            }
+        }
+        let writer = lock(&self.undeleted).remove(&part);
+        // The writer ends with its part file.
+        drop(writer);
     }
 
     /// `[blobs] lease_ttl`: how long a lease lives without renewal.
@@ -437,11 +482,16 @@ impl BlobStore {
             Err(e) => return Err(BlobError::io("opening a blob", e)),
         };
         match (claimable, part) {
-            (true, Some(part)) => match fs.remove_file(part.to_path_buf()).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!(error = %e, "could not delete a duplicate blob write"),
-            },
+            // The duplicate write's part file holds what the object does: a
+            // writer of its subject is live until it is gone (#1637).
+            (true, Some(part)) => {
+                let writer = self.writers.register(LiveWriter {
+                    space: space.clone(),
+                    subject: meta.subject.clone(),
+                    key_version: meta.key_version,
+                });
+                self.delete_part(part.to_path_buf(), writer).await;
+            }
             (true, None) => {}
             (false, Some(part)) => {
                 fs.rename(part.to_path_buf(), object.clone())
@@ -758,8 +808,9 @@ async fn existing_matches(
 
 /// Writes one blob. Dropping it before [`BlobWriter::finish`] discards it.
 pub struct BlobWriter {
-    /// Ends when the writer is done with its files: after the blob is named
-    /// or claimed, or after its part file is deleted.
+    /// Ends when the writer is done with its files: after the blob is named,
+    /// or once its part file is gone, which a claim of an existing object
+    /// deletes too ([`BlobStore::delete_part`]).
     registration: Option<WriterRegistration>,
     store: Arc<BlobStore>,
     space: Space,
@@ -974,11 +1025,13 @@ impl BlobWriter {
         Ok(meta)
     }
 
-    /// Discards the blob and deletes its part file now.
+    /// Discards the blob and deletes its part file now. The writer ends
+    /// once the file is gone: a delete that fails keeps it live until
+    /// [`BlobStore::retry_part_deletes`] deletes the file (#1637).
     pub async fn abort(mut self) {
         self.refund();
-        if let Some(part) = self.part.take() {
-            let _ = self.store.env.fs.remove_file(part).await;
+        if let (Some(part), Some(writer)) = (self.part.take(), self.registration.take()) {
+            self.store.delete_part(part, writer).await;
         }
     }
 }
@@ -987,13 +1040,11 @@ impl Drop for BlobWriter {
     fn drop(&mut self) {
         // Unfinished (or finished with an error): nothing new is named.
         self.refund();
-        let registration = self.registration.take();
-        if let Some(part) = self.part.take() {
-            let fs = self.store.env.fs.clone();
+        // The writer ends with its part file (`BlobStore::delete_part`).
+        if let (Some(part), Some(writer)) = (self.part.take(), self.registration.take()) {
+            let store = self.store.clone();
             drop(self.store.env.spawn("blob part cleanup", async move {
-                let _ = fs.remove_file(part).await;
-                // The writer ends with its part file.
-                drop(registration);
+                store.delete_part(part, writer).await;
             }));
         }
     }

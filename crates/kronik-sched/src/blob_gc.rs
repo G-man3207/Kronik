@@ -332,6 +332,11 @@ impl Node {
         let node = self.arc()?;
         let started = self.env.clock.monotonic();
         let floor = self.blob_floor()?;
+        // A writer whose part file could not be deleted is live until it is
+        // (#1637): the delete is tried again before the writers are read.
+        if !options.dry_run {
+            store.retry_part_deletes().await;
+        }
         // The erasures this pass is for (M26 §9.3): it deletes their
         // subjects' files without a root at once, and every such file of a
         // fork space. The writers at the start may still name more.

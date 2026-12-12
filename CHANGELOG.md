@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Blobs: a writer whose part file cannot be deleted stays live until it
+  is (#1637).** An aborted or dropped blob writer, and a finish that claimed
+  an existing object, ignored a failed delete of its part file under
+  `blobs/tmp/` and ended the writer anyway. With privacy mode off that file
+  is the subject's plaintext, and a claim's file names the subject in its
+  header. An erasure waits only for its subject's live writers, and the
+  collector does not look in `tmp/`, so a pass could mark the erasure done
+  (`blobs/erasures-swept`) while the file stayed until the next start. Such
+  a writer now stays live, so `privacy status` keeps counting its subject's
+  erasure as pending. Every collector pass tries the delete again before it
+  reads the writers, and the writer ends once the file is deleted or no
+  longer there.
+
 - **Events: a webhook delivers a record whose events exceed 1 MiB in pages
   (#1634).** A webhook prepared all of a record's events as one batch and
   refused a batch over 1 MiB with `webhook_limit`. It retried that on

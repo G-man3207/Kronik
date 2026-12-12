@@ -589,6 +589,12 @@ the collector (review of the blob DST, as ruled):
   (`BlobStore::live_writers`). Its erasure waits for a pass after the writer
   ended. The collector looks again every 30 seconds, or every quarter of
   `[blobs] lease_ttl` if that is shorter.
+- A writer ends with its part file, which is the subject's plaintext with
+  the mode `off`. A delete of the part file that fails, after an abort, a
+  drop, or a finish that claims an existing object, keeps the writer live,
+  and so its subject's erasure pending. Every pass tries the delete again
+  before it reads the writers (`BlobStore::retry_part_deletes`); the writer
+  ends once the file is deleted or not there (#1637).
 - The erasures a pass is done with are a watermark,
   `<data>/blobs/erasures-swept`, so a restart does not count them again. A
   watermark above every erasure the index knows belongs to another history,

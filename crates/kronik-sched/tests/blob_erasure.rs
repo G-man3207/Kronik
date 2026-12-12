@@ -10,6 +10,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{Proc, audit, http_blob, http_text, start_proc, start_proc_env, wait_turn};
@@ -570,6 +571,106 @@ fn a_failed_header_read_leaves_the_erasure_to_the_next_pass() {
     assert!(!path.exists());
     assert_eq!(pending(), 0);
     assert!(dir.path().join("blobs/erasures-swept").exists());
+}
+
+/// #1637: a writer of the subject whose part file cannot be deleted (one
+/// that claimed an existing object, one dropped past its first frame) stays
+/// live. A pass after the erasure is not done with the erasure while those
+/// plain files are there: its watermark stays below the erasure, which stays
+/// pending. The next pass deletes them first, and is done with it.
+#[test]
+fn a_part_file_that_cannot_be_deleted_holds_the_erasure_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("blobs/tmp");
+    // While set, every delete of a part file fails; the failures are counted.
+    let fail = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let p = start_proc_env(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        },
+        |env| {
+            let (fail, failed, tmp) = (fail.clone(), failed.clone(), tmp.clone());
+            env.fs = hooked(env.fs.clone(), move |call| match call {
+                FsCall::RemoveFile(path)
+                    if path.parent() == Some(tmp.as_path()) && fail.load(Ordering::SeqCst) =>
+                {
+                    failed.fetch_add(1, Ordering::SeqCst);
+                    Then::Fail(std::io::Error::other("injected"))
+                }
+                _ => Then::Forward,
+            });
+        },
+    );
+    let store = p.node.blob_store().unwrap().clone();
+    let writer = || {
+        let keys = p
+            .node
+            .sealer()
+            .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(7), 0)
+            .unwrap();
+        p.rt.block_on(store.writer(
+            Space::Main,
+            Some(keys),
+            u64::MAX,
+            store.leases().take("test"),
+        ))
+        .unwrap()
+    };
+    let mut first = writer();
+    p.rt.block_on(first.write(&[9u8; 70_000])).unwrap();
+    p.rt.block_on(first.finish()).unwrap();
+    fail.store(true, Ordering::SeqCst);
+    let mut claims = writer();
+    p.rt.block_on(claims.write(&[9u8; 70_000])).unwrap();
+    p.rt.block_on(claims.finish()).unwrap();
+    let mut dropped = writer();
+    p.rt.block_on(dropped.write(&[8u8; 70_000])).unwrap();
+    drop(dropped);
+    // The drop deletes in a task of its own.
+    for _ in 0..200 {
+        if failed.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let parts = || std::fs::read_dir(&tmp).unwrap().count();
+    let live = || {
+        store
+            .live_writers()
+            .iter()
+            .filter(|w| w.subject.as_deref() == Some("user:1"))
+            .count()
+    };
+    assert_eq!(parts(), 2);
+    assert_eq!(live(), 2);
+    let owner = p.node.local_operator_authority().unwrap();
+    p.rt.block_on(p.node.erase_subject("user:1", audit(), false, owner))
+        .unwrap();
+    let (_, _, erased_at, _) = p.node.store().db().erasure_records().unwrap()[0];
+    let swept = || {
+        std::fs::read_to_string(dir.path().join("blobs/erasures-swept"))
+            .map_or(0, |text| text.trim().parse::<u64>().unwrap())
+    };
+    let pending = || p.rt.block_on(p.node.pending_erasures()).unwrap();
+    let pass = || {
+        p.rt.block_on(p.node.blob_gc(kronik_blob::SweepOptions::default()))
+            .unwrap()
+    };
+    pass();
+    assert_eq!(parts(), 2, "the deletes still fail");
+    assert_eq!(live(), 2);
+    assert_eq!(pending(), 1);
+    assert!(swept() < erased_at, "the watermark passed the erasure");
+    fail.store(false, Ordering::SeqCst);
+    pass();
+    assert_eq!(parts(), 0);
+    assert_eq!(live(), 0);
+    assert_eq!(pending(), 0);
+    assert!(swept() >= erased_at);
 }
 
 /// Review of B19 (B14's quota across an erasure; ADR 0119 as amended
