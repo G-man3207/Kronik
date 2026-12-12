@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Scheduler: a rebase switch keeps a timer that was already due ahead of
+  what was queued behind it (#1654).** After a `kronik rollback --by-replay`
+  switch, the node replaces its queued messages and timers with the rebased
+  state's. It queued every rebased message and left the overdue timers to
+  the timer loop, which put them at the tail of their actors' queues:
+  behind restored messages released after they were due, and behind root
+  inputs (requests, operator messages, connection inputs) that had waited
+  behind them. The reload now queues the rebased mailbox and the timers
+  already due in the order a start uses (#1653): ahead of each message, the
+  timers due by the time it was released. A root input that waited behind
+  a timer the rebased state still has stays behind it. The timer loop
+  waits until the reload has queued them: an overdue timer it queued
+  before the reload rebuilt the queues was dropped from them and did not
+  fire until the next start, and one that comes due during the reload now
+  goes behind the restored messages, as at a start.
+
 - **Scheduler: a timer that came due while a turn ran stays ahead of that
   turn's messages after a restart (#1653).** At start, a timer that was
   already due when a queued message was sent runs before that message, as

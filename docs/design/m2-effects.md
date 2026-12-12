@@ -409,15 +409,16 @@ start.
   monotonic clock, whichever is first (ADR 0006). So a host clock that
   steps back, which holds logical time still at its high-water mark until
   the wall clock catches up, delays no timer; one that steps forward fires
-  the timers logical time passes. At start, a timer that was due when a
-  queued message was released fires before that message is queued, as in
-  the process that queued both (#1429, #1653). A turn releases its
-  messages and compensations when it commits, and its record keeps that
-  logical time (`released_logical_time_ms`, read just before the append);
-  a timed-out call's held compensation is released by the record that
-  releases it. So a timer that came due while the sending turn ran stays
-  ahead of that turn's messages. A message of a record from before the
-  field is ordered by its sent time.
+  the timers logical time passes. At start, and when a rebase switch
+  replaces the queued messages and timers (m13-rebase §4), a timer that
+  was due when a queued message was released fires before that message is
+  queued, as in the process that queued both (#1429, #1653, #1654). A
+  turn releases its messages and compensations when it commits, and its
+  record keeps that logical time (`released_logical_time_ms`, read just
+  before the append); a timed-out call's held compensation is released by
+  the record that releases it. So a timer that came due while the sending
+  turn ran stays ahead of that turn's messages. A message of a record from
+  before the field is ordered by its sent time.
 
 ## 8. API additions (`/v1`, same conventions as m1-core §4)
 
