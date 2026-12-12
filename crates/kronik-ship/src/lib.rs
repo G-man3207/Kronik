@@ -2071,11 +2071,9 @@ async fn stage_after_keys(
         let Some(seg) = n.strip_suffix(".zst") else {
             continue;
         };
-        let start: Lsn = seg
-            .strip_suffix(".seg")
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| ShipError::Restore(format!("{n} is not a segment name")))?;
-        objects.push((n, seg, start));
+        // Every name is checked before any segment is scanned, so a refused
+        // one never moves `through_lsn` (#1635).
+        objects.push((n, seg, names::segment_start(seg)?));
     }
     // Only the highest segment is the active one, whose torn tail `kronik
     // serve` truncates. Bytes after the last record of any earlier, closed

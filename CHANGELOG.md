@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore: a segment object whose name is not 20 digits is refused
+  (#1635).** Restore accepted any `segments/<n>.seg.zst` whose `<n>` parsed
+  as an integer, counted its records toward the log's last LSN and wrote it
+  into the log, but the log opens only `<20 digits>.seg`. Such an object,
+  which the shipper never writes, could make a snapshot past the canonical
+  log look covered: restore installed it, and `kronik serve` then exited
+  with "state.db has applied lsn N, but the log ends at M". Restore now holds
+  every segment object to the log's own name rule and refuses any other with
+  `STORAGE_CORRUPT`, before it scans a segment, so nothing is written. An
+  object in `segments/` that ends in `.zst` but not `.seg.zst` was refused
+  as `BAD_REQUEST` and is now `STORAGE_CORRUPT` too.
+
 - **Shipping: a `file://` delete is on disk before the round forgets the
   name (#1633).** The local store unlinked an object and returned without
   syncing its directory, even with `with_fsync`, and the round then dropped
