@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A not-held blob body sent to a fork's sandbox copy is a denial, not a
+  failed replay (#1609).** A `foreign.http` request whose body is a blob
+  the turn neither holds nor received is a denied effect in production
+  (`BLOB_NOT_HELD`), and the turn continues. In continuous replay, and so
+  in the default `both` mode, a call to an actor with a sandbox copy
+  failed the turn with `NOT_IMPLEMENTED: blob request bodies are not
+  supported in forks yet` before production's recorded denial was served.
+  The fork now serves that recording (grounding `exact`) when production
+  made the same request, and otherwise records the `BLOB_NOT_HELD` denial
+  in production's words. The copy never gets the request. A held blob
+  body to a foreign actor still fails the turn, as in production.
+
 - **A promote stopped after its switch takes its verified LSN from the
   deployment (#1608).** A process that stopped after a promote's or a
   rollback via replay's switch was applied, and before the proposal was
