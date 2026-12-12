@@ -491,8 +491,10 @@ implementation specifics:
   only under the ADR's three conditions (file gone, index row absent or
   erased, in no local `blobs.idx`), read in one `state.db` transaction.
 - `<data>/ship-blobs.db`: `shipped (name TEXT PRIMARY KEY, body_digest BLOB
-  NOT NULL)`. A blob whose body digest changed (resealed) is uploaded again;
-  so is one with a `blobs/reupload/<name>` marker, which the upload clears.
+  NOT NULL)`, in WAL mode with `synchronous = FULL`, so a commit is on disk
+  before the round acts on it. A blob whose body digest changed (resealed) is
+  uploaded again; so is one with a `blobs/reupload/<name>` marker, which the
+  upload clears.
 - Uploads stream from the local file: one `put` up to 8 MiB, otherwise a
   multipart upload of 8 MiB parts (`object_store`'s `put_multipart`).
 - `kronik_blob_ship_pending` (gauge): referenced blobs not yet uploaded.

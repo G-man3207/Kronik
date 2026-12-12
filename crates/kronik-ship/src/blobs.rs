@@ -61,8 +61,12 @@ impl Shipped {
         let conn = rusqlite::Connection::open(Self::path(data)).map_err(sqlite)?;
         // `missing`: referenced blobs whose file this node no longer has; their
         // references shipped without them (ADR 0122, amended 2026-11-14).
+        // `FULL`: a WAL commit under `NORMAL` is not synced, and a round acts
+        // on each one at once (a remote delete after `mark_deleting`, a skipped
+        // upload after `put`). Unlike `state.db`, nothing rebuilds this
+        // database after a power loss (#1632).
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS shipped (
                name TEXT PRIMARY KEY, body_digest BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS missing (name TEXT PRIMARY KEY) WITHOUT ROWID;",
@@ -875,5 +879,30 @@ impl Remote {
         }
         file.sync_all()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A WAL commit under `synchronous = NORMAL` is not synced, so a power
+    /// loss after `mark_deleting` returned could bring the previous digest
+    /// back once the remote object is gone (#1632). `FULL` syncs each commit.
+    #[test]
+    fn ship_blobs_db_syncs_each_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let shipped = Shipped::open(dir.path()).unwrap();
+        let conn = lock(&shipped.conn);
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(synchronous, 2, "synchronous = FULL");
     }
 }

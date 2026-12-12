@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Shipping: a blob's delete mark and upload record are on disk before the
+  round acts on them (#1632).** `ship-blobs.db` ran in WAL mode with
+  `synchronous = NORMAL`, under which SQLite does not sync a commit. A round
+  marks a blob's row before it deletes the remote object, and a power loss
+  after the delete could roll the mark back to the previous digest. If the
+  same bytes came back, the next round then skipped the upload and shipped
+  the segment that references the blob, so the bucket held a reference
+  without its object. The database now uses `synchronous = FULL`, which syncs
+  each commit, as `ship.json` is synced. Each change to it now costs an
+  fsync: one per blob a round uploads, two per blob it deletes.
+
 - **A `--force` restore no longer leaves a later snapshot that the next
   start installs over the restored state (#1630).** Restore replaced the
   log, the actor databases and the blob store as whole trees, but only the
