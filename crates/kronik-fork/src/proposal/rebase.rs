@@ -563,6 +563,10 @@ impl Proposals {
                 warnings: Vec::new(),
             });
         }
+        // What is approved and shown is the diff just built, also when the
+        // disk check or the switch below gives up (#1607).
+        self.save(meta, Some(&bytes))?;
+        self.save_samples(id, live, &d).await?;
         // Staging appends up to a window of turns to main's log: not on a
         // disk below `[log] disk_reserve`, and not more than the room above
         // it (N13-2). `kronik rollback` (code only) stays the incident action.
@@ -594,10 +598,6 @@ impl Proposals {
                 info.rolled_back_epoch
             )));
         }
-        // What is approved and shown is the diff just built, also when the
-        // switch below gives up.
-        self.save(meta, Some(&bytes))?;
-        self.save_samples(id, live, &d).await?;
         // 3. Staging while main runs, then the pause and the last round.
         self.node
             .rebase_prepare(id, fork_lsn, authority.clone())

@@ -1817,7 +1817,8 @@ fn a_rebase_promote_dry_run_writes_and_changes_nothing() {
 /// Review N13-2: below `[log] disk_reserve` a rollback via replay is not
 /// created (it replays a window and writes its own log), and an approved
 /// one is not promoted (staging appends a window of turns to main's log);
-/// nothing is staged.
+/// nothing is staged. The proposal then describes the diff file the refused
+/// promote saved, not an unsaved catch-up diff (#1607).
 #[test]
 fn a_rebase_is_refused_below_the_disk_reserve() {
     let dir = tempdir();
@@ -1829,6 +1830,9 @@ fn a_rebase_is_refused_below_the_disk_reserve() {
                 .approve(&r.id, audit(), false, None, None, s.p.owner()),
         )
         .unwrap();
+    // Main moves on, so the promote's catch-up builds another diff.
+    s.p.http("a", "increment", "");
+    s.p.settle();
     let epoch = s.epoch;
     let Setup { p, props, .. } = s;
     drop(props);
@@ -1871,6 +1875,19 @@ fn a_rebase_is_refused_below_the_disk_reserve() {
     assert!(err.message.contains("disk_reserve"), "{err}");
     assert!(rebased_turns(&p, &r.id).is_empty(), "nothing staged");
     assert_eq!(p.node.last_rebase().unwrap(), None);
+    let after = p.rt.block_on(props.get(&r.id)).unwrap();
+    let bytes = std::fs::read(dir.path().join("branches").join(&r.id).join("diff.json")).unwrap();
+    let d: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(after.diff_hash, kronik_fork::diff::diff_hash(&bytes));
+    assert_eq!(after.summary, d["summary"]);
+    assert_eq!(
+        after.verified_through_lsn,
+        d["summary"]["verified_through_lsn"]
+    );
+    assert!(
+        after.verified_through_lsn > r.verified_through_lsn,
+        "catch-up did not move the verified LSN: {after:?}"
+    );
 }
 
 /// Review M13-2: a fork at a rebase switch R (or after it) does not start

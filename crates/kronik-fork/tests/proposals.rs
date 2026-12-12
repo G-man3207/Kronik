@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 mod common;
+#[path = "../../kronik-sched/tests/common/revocable.rs"]
+mod revocable;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -1311,4 +1313,91 @@ fn an_approve_that_names_no_diff_approves_the_current_one() {
             .unwrap();
     assert_eq!(approved.diff_hash, prop.diff_hash);
     assert_eq!(p.node.store().db().approvals(&prop.id).unwrap().len(), 1);
+}
+
+/// Issue #1607: a promote whose switch gives up after catch-up (here its
+/// request is revoked while it waits for the deploy lock) leaves the
+/// proposal describing the diff file it saved. An approve that names no
+/// diff then records that file, its hash and its verified LSN, in the log
+/// and on the proposal, and a promote that needs an approval uses it.
+#[test]
+fn a_promote_whose_switch_gives_up_leaves_the_proposal_on_the_saved_diff() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    for _ in 0..3 {
+        p.http("a", "increment", "");
+    }
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let prop = propose(&p, &props, "counter-step2", DiffOptions::default());
+    assert_eq!(prop.policy["outcome"], "allow", "{}", prop.policy);
+    let file = dir.path().join("branches").join(&prop.id).join("diff.json");
+    let before = std::fs::read(&file).unwrap();
+    // Main moves on, so catch-up builds another diff.
+    p.http("a", "increment", "");
+    p.settle();
+    // A rebase pause holds the deploy lock: the switch waits for it.
+    let lock =
+        p.rt.block_on(p.node.rebase_pause(Duration::from_secs(10), p.owner()))
+            .unwrap();
+    let request = revocable::Revocable::new();
+    let promote = p.rt.spawn({
+        let (props, id, lease) = (props.clone(), prop.id.clone(), request.lease());
+        async move { props.promote(&id, audit(), false, lease).await }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::fs::read(&file).unwrap() == before
+        && !promote.is_finished()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    request.revoke();
+    let err = p.rt.block_on(promote).unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unauthenticated, "{err}");
+    drop(lock);
+
+    let after = props_get(&p, &props, &prop.id);
+    let bytes = std::fs::read(&file).unwrap();
+    let d: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(after.diff_hash, kronik_fork::diff::diff_hash(&bytes));
+    assert_eq!(after.summary, d["summary"]);
+    assert_eq!(
+        after.verified_through_lsn,
+        d["summary"]["verified_through_lsn"]
+    );
+    assert!(
+        after.verified_through_lsn > prop.verified_through_lsn,
+        "catch-up did not move the verified LSN: {after:?}"
+    );
+
+    // The policy now wants an approval, and the approve names no diff.
+    p.rt.block_on(
+        p.node
+            .set_policy(REVIEW_EVERY_CHANGE, audit(), false, p.owner()),
+    )
+    .unwrap();
+    let (approved, verified) =
+        p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
+            .unwrap();
+    assert_eq!(
+        (approved.diff_hash.as_str(), verified),
+        (after.diff_hash.as_str(), after.verified_through_lsn)
+    );
+    let approvals = p.node.store().db().approvals(&prop.id).unwrap();
+    assert_eq!(approvals.len(), 1);
+    let logged = &approvals[0].1;
+    assert_eq!(
+        format!("b3:{}", kronik_core::ids::hex(&logged.diff_hash)),
+        after.diff_hash
+    );
+    assert_eq!(logged.verified_through_lsn, after.verified_through_lsn);
+    assert_eq!(
+        props_get(&p, &props, &prop.id).approved.unwrap().diff_hash,
+        after.diff_hash
+    );
+
+    let r =
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+            .unwrap();
+    assert!(r.epoch > 0);
 }
