@@ -3063,7 +3063,10 @@ effects), `snapshot`, `fork` or `lease`. The state is `live`, `erased`
 `BLOB_MISSING`) or `loose` (in the store, never referenced: the collector
 deletes it). `--verify` also reads the whole file and checks every frame
 and its identity; a file that does not check out exits 1. A blob this node
-does not know is `BLOB_NOT_FOUND`.
+does not know is `BLOB_NOT_FOUND`. On a cluster of several shards, a blob
+that shard 0's node does not know is looked up on every other shard's node,
+and the first that has its index row (else its file) answers: a blob an
+actor of another shard wrote is in that shard's store.
 
 ```text
 $ kronik blobs inspect b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9
@@ -3096,7 +3099,13 @@ silent for an hour, while it counts or between two parts of the body.
 blobs that a record within retention or the state references can be read:
 `BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an erased subject's blob.
 A blob file that fails its check is `STORAGE_CORRUPT`; one the daemon
-cannot read is `INTERNAL`, with the I/O error.
+cannot read is `INTERNAL`, with the I/O error. On a cluster of several
+shards, a blob that shard 0's node does not know is read from the shard
+whose node has it, as `inspect` finds it: from that shard's node when this
+member leads the shard, else from a copy of the file that the shard's
+leader sends, checked and deleted once it is read. A shard that has no
+leader at the moment fails the search with `NOT_LEADER`, and a copy that
+cannot be fetched with `UNAVAILABLE`; both can be retried.
 
 ```text
 $ kronik blobs get b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9 -o report.pdf

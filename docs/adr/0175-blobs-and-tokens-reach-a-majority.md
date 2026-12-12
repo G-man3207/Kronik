@@ -3,7 +3,7 @@
 - **Status:** Accepted (decided under the [maintainers' delegation of the
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-02)
-- **Date:** 2026-12-02
+- **Date:** 2026-12-02, amended 2026-12-12 (operator reads, #1622)
 
 ## Context
 
@@ -109,3 +109,40 @@ that record would always copy it without the change.
   a token made through the leader of shard 0, the leader killed, the blob
   read and the token used through the new leader, and a token revoked
   before the failover refused after it.
+
+## Amendment (2026-12-12): an operator's read finds another shard's blob (#1622)
+
+Point 3 keeps a blob in the stores of the shard whose actor wrote it, but
+`kronik blobs inspect` and `kronik blobs get` read shard 0's store only. A
+hash that a turn of another shard showed was `BLOB_NOT_FOUND` there.
+
+Decision: when shard 0's node does not know a hash, the API asks every
+other shard's node to inspect it, at once (`/api/<s>`, as the lists of
+ADR 0176 do), and takes the first that has its index row, else the first
+that has a loose file. `inspect` answers with that shard's inspection.
+`get` reads the bytes on the member that serves the API: from the shard's
+node when this member leads it; else it fetches the file from the shard's
+leader as a follower does (`/blob/<name>`, checked as in point 1) into
+shard 0's `tmp`, opens it, and deletes its name before a byte is sent, so
+the copy lasts while it is read and no store keeps it. It is opened with
+shard 0's node, whose keystore is the member's, so a sealed file reads as
+on its own shard. The subject comes with the row whatever the caller's
+scopes, and shard 0 requires `pii:read` for it before any byte is sent. A
+shard without a leader fails the search with `NOT_LEADER` rather than
+reading as not found, since the blob may be its.
+
+Alternatives: bringing the blob into shard 0's store as an input's blob is
+brought would leave a loose file there until the collector deletes it, and
+`inspect` would then answer with shard 0's loose file; streaming each frame
+from the shard's leader would cost a call per 64 KiB frame, twice, since
+the download counts the blob before it sends it.
+
+Consequences: a `get` of another shard's blob that this member does not
+lead costs a transfer of the whole file and as much free space in shard 0's
+`tmp` while it is read. Verified by
+`a_blob_only_another_shard_stores_is_inspected_and_read`
+(`crates/kronik-api/tests/shards.rs`), `a_fetched_copy_is_read_and_leaves_no_file`
+(`crates/kronik/src/cluster/blobs.rs`), and
+`a_blob_of_a_shard_another_member_leads_is_inspected_and_read`
+(`crates/kronik/tests/cluster_blobs.rs`): two members of the real binary,
+privacy mode on, a sealed blob of the shard the other member leads.
