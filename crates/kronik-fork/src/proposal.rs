@@ -1868,6 +1868,14 @@ impl Proposals {
         let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
         let targets = changed_targets(&d).into_iter().collect();
         let hash_bytes = blake3::hash(&bytes).as_bytes().to_vec();
+        // The log record and the proposal name the file just read: its hash
+        // and its verified LSN (#1607). Its sample is the proposal's only
+        // when the proposal describes that file; otherwise it is unknown,
+        // and the approval holds for this exact diff alone.
+        let verified = d.summary.verified_through_lsn;
+        let sampled = (meta.diff_hash == current)
+            .then(|| meta.sampled.clone())
+            .flatten();
         // The bar this approval answers is the policy in force now, not the
         // one the proposal was evaluated under: a policy set since then
         // (stricter, say) is what `promote` evaluates, and what the
@@ -1875,13 +1883,13 @@ impl Proposals {
         let policy = self.evaluate(&bytes)?;
         let mut approved = Approved {
             lsn: 0,
-            diff_hash: meta.diff_hash.clone(),
+            diff_hash: current,
             outcome: policy["outcome"].as_str().unwrap_or("deny").to_owned(),
             targets,
-            sampled: meta.sampled.clone(),
+            sampled,
         };
         if dry_run {
-            return Ok((approved, meta.verified_through_lsn));
+            return Ok((approved, verified));
         }
         let lsn = self
             .node
@@ -1889,7 +1897,7 @@ impl Proposals {
                 pb::Approval {
                     proposal_id: id.to_owned(),
                     diff_hash: hash_bytes,
-                    verified_through_lsn: meta.verified_through_lsn,
+                    verified_through_lsn: verified,
                     audit: Some(audit),
                     request: false,
                     command: String::new(),
@@ -1905,7 +1913,7 @@ impl Proposals {
             meta.status = "approved".into();
         }
         self.save(meta, None)?;
-        Ok((approved, meta.verified_through_lsn))
+        Ok((approved, verified))
     }
 
     /// Builds the diff and runs the policy on it, stamps `meta` with what
@@ -2158,6 +2166,13 @@ impl Proposals {
                 return Err(e);
             }
         };
+        // What is approved and shown is the diff just judged, also when the
+        // switch below gives up (a revoked request, a failed barrier) or the
+        // process stops after the Deployment is appended (#1607).
+        if !dry_run {
+            self.save(meta, Some(&bytes))?;
+            self.save_samples(id, live, &d).await?;
+        }
         // 3. The switch. The node counts the root inputs in
         // `(verified, lsn]` under its gate: the ones that commit while the
         // switch waits are unverified too, and no earlier count sees them.
@@ -2183,7 +2198,7 @@ impl Proposals {
             Err(e) => {
                 if e.code == ErrorCode::ProposalStale && !dry_run {
                     meta.status = "stale".into();
-                    self.save(meta, Some(&bytes))?;
+                    self.save(meta, None)?;
                     copies::retire(entry.live.take()).await;
                 }
                 return Err(e);
@@ -2192,8 +2207,7 @@ impl Proposals {
         if !dry_run {
             meta.status = "promoted".into();
             meta.promoted = Some(Promoted { epoch, lsn });
-            self.save(meta, Some(&bytes))?;
-            self.save_samples(id, live, &d).await?;
+            self.save(meta, None)?;
             copies::retire(entry.live.take()).await;
         }
         let mut warnings = connection_warnings(&self.node, &kinds);

@@ -567,7 +567,9 @@ This section is the contract for `kronik-policy`.
   `diff_hash`: another hash than the proposal's current diff's is refused
   with `APPROVAL_DIFF_MISMATCH` and records nothing, a dry run too (#1187).
   A request without it, as a released client sends, approves the current
-  diff.
+  diff. The approval names the diff file it read: the log's `Approval`
+  carries that file's hash and `verified_through_lsn`, and the proposal's
+  `approved` the same hash (#1607).
 - **`promote`** (refused with `BAD_REQUEST` for a proposal replayed in
   isolated mode alone with a sample below 100%, §6):
   1. Catch-up: continuous replay continues from `verified_through_lsn` to
@@ -581,6 +583,11 @@ This section is the contract for `kronik-policy`.
      it is `require_approval` and there is no approval for this diff's
      hash, or the outcome is stricter than when approved, or targets changed
      that were unchanged when approved: refused with `APPROVAL_REQUIRED`.
+     Otherwise the diff is saved before the switch, with the proposal's
+     hash, summary, sample and `verified_through_lsn`: a switch that gives
+     up (a revoked request, a failed log barrier) leaves the proposal
+     describing the diff file on disk (#1607). A rollback via replay saves
+     it before its disk check (m13-rebase).
   3. The switch: a `Deployment {epoch: next, kinds: the fork's code,
      effective_lsn: 0 (= its own LSN), verified_through_lsn,
      unverified_inputs: root inputs in (verified_through_lsn,
