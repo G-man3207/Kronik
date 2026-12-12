@@ -30,8 +30,9 @@ mod tests;
 
 /// The most messages one delivery to a shard carries.
 const BATCH: usize = 256;
-/// No frame is added to a connection's batch past this: the cluster port
-/// takes 64 MiB.
+/// No frame is added to a connection's batch past this, nor a message to an
+/// outbox's batch that would take it past this unless it is the batch's
+/// first: the cluster port takes 64 MiB (#1646).
 const BATCH_BYTES: usize = 16 << 20;
 
 /// What the node of a shard needs from its cluster member.
@@ -47,6 +48,8 @@ pub trait ClusterLink: Send + Sync + 'static {
     /// Runs `jobs` on the node that leads `shard`, in order; resolves with
     /// one result per input. A link-level `NotLeader` means no job was
     /// dispatched; a lost answer after dispatch is `Unavailable` instead.
+    /// A link-level `PayloadTooLarge` means the jobs are more than the
+    /// cluster port takes: none was dispatched, and none would be again.
     /// A result with [`RemoteDone::not_queued`] was refused before its turn
     /// was queued.
     fn run(
@@ -641,8 +644,8 @@ impl Node {
         }));
     }
 
-    /// Takes the messages for `shard` there in order, in batches, and
-    /// records each delivered batch.
+    /// Takes the messages for `shard` there in order, in batches the
+    /// cluster port takes, and records each delivered batch.
     async fn outbox(
         self: Arc<Self>,
         link: Arc<dyn ClusterLink>,
@@ -651,16 +654,24 @@ impl Node {
     ) {
         let mut wait = Duration::from_millis(20);
         let mut batch: Vec<(RemoteJob, String)> = Vec::new();
+        // The message that would have taken the batch before it past
+        // BATCH_BYTES: the next batch starts with it.
+        let mut held = None;
         loop {
-            if batch.is_empty() {
+            if batch.is_empty() && held.is_none() {
                 let Some(first) = rx.recv().await else { return };
-                batch.push(first);
+                held = Some(first);
             }
-            while batch.len() < BATCH {
-                match rx.try_recv() {
-                    Ok(next) => batch.push(next),
-                    Err(_) => break,
+            let mut bytes: usize = batch.iter().map(|(j, _)| j.encoded_len()).sum();
+            while batch.len() < BATCH
+                && let Some(next) = held.take().or_else(|| rx.try_recv().ok())
+            {
+                bytes += next.0.encoded_len();
+                if bytes > BATCH_BYTES && !batch.is_empty() {
+                    held = Some(next);
+                    break;
                 }
+                batch.push(next);
             }
             let jobs = batch.iter().map(|(j, _)| j.clone()).collect();
             let answers = match link.run(shard, jobs).await {
@@ -673,6 +684,10 @@ impl Node {
                     self.env.clock.sleep(wait).await;
                     continue;
                 }
+                // Asking again gets the same answer, as for a message the
+                // cluster port does not take (#1646): each message of the
+                // batch is refused below, and the ones behind it go.
+                Err(e) if !transient(&e) => vec![RemoteDone::failed(&e); batch.len()],
                 Err(e) => {
                     tracing::debug!(shard, error = %e.message, "delivery to a shard failed; retrying");
                     self.env.clock.sleep(wait).await;
