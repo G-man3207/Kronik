@@ -47,7 +47,10 @@ the shipper's memory stays bounded.
 `<data>/ship-blobs.db`, a small SQLite database the shipper owns:
 `shipped (name PRIMARY KEY, body_digest)`. It is node-local like `ship.json`
 and never shipped or restored; when it is lost, the shipper asks the bucket
-(a `HEAD`) before it uploads again.
+(a `HEAD`) before it uploads again. Like `ship.json`, each change is on disk
+before the round acts on it (`synchronous = FULL`): nothing rebuilds the
+database from the log, and a power loss must not bring back a digest whose
+object the round has since deleted (#1632).
 
 ### 3. The order of a round
 
