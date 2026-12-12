@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An API request body that ends early is `BAD_REQUEST`, not
+  `PAYLOAD_TOO_LARGE` (#1618).** The API's Unix socket and TCP listener,
+  and the admin listener, answered every failure to read a request body
+  with 413 `PAYLOAD_TOO_LARGE` and the hint to send less data. That
+  included a body that ended before its `Content-Length` or its last
+  chunk, so a client that retries a 413 with less data retried the wrong
+  failure. Only a body over the limit (64 MiB) is now 413. A body that
+  ends early, or fails to read, is 400 `BAD_REQUEST` with hyper's reason,
+  e.g. `end of file before message length reached`, and the hint to send
+  the whole body. The body timeout and a complete body are unchanged.
+
 - **A simulated crash point stops its node before another task runs
   (#1610).** In the deterministic simulation, an operation that reaches a
   crash point takes effect and never returns, and the node is crashed.
