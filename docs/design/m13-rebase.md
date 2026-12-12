@@ -214,6 +214,10 @@ rebased state includes their recorded results. Items are capped at 200;
 `count` covers all. The diff is rebuilt once after the switch, so the
 saved diff covers main's turns up to `R` (the root inputs of the last
 round, at most `promote.max_gap` of traffic, are added after the approval).
+A process that stops after the switch and before that rebuild keeps the
+diff saved before the pause: the proposal comes back promoted with the
+switch's `verified_through_lsn`, and when the last round moved it, its
+`warnings` say the diff covers main only through its own (#1608).
 
 ## 6. Recovery, snapshots, shipping and restore, retention
 
@@ -301,7 +305,7 @@ No new error codes: refusals are `BAD_REQUEST`, `PROPOSAL_STALE`,
 | A rollback via replay after a migration gives the old code's state and a list of irreversible effects | `kronik-fork` `rollback_by_replay_after_a_migration_restores_the_old_state` (counter → a schema-1 build that migrates and makes an extra GET; the diff's state, `irreversible`, approval required, the switch: old code, old schema, no migrated key, state as the old code computes it, history kept). |
 | Recovery from the log after a `StateRebase` gives the same state as before the restart | `kronik-fork` `the_rebased_state_is_rebuilt_from_the_log` (state hash after the switch = after a restart = after a rebuild from a snapshot before the switch, which crosses the switch and builds the shadow from the log). |
 | No root input is lost or duplicated during the switch | `kronik-fork` `no_root_input_is_lost_or_duplicated_during_the_switch` (requests with idempotency keys sent from threads during promote: each key in exactly one root turn of main's effective history, the counter equals the number of answered requests), and `a_switch_that_cannot_pause_in_time_writes_nothing` (a turn hanging on an effect: `PROPOSAL_STALE`, no switch record, held requests answered). |
-| Hardening | `kronik-fork` `tests/rebase.rs`: `a_deployment_after_the_rebase_makes_its_promote_stale`, `a_proposal_from_before_a_rebase_switch_is_stale` (§1, §6); `a_timer_fired_during_catch_up_is_replayed_in_its_place`, `a_resume_that_cannot_prove_its_staged_turns_is_refused` (§4 step 2); `consequences_in_flight_at_the_pause_run_on_main_after_the_switch` (§4); `the_pause_holds_requests_at_most_max_pause` (step 6); `a_rebase_scrubs_revealed_secrets_like_production`, `a_rebase_uses_recordings_only_and_its_dry_run_writes_nothing` (§8, I8, I12); `a_message_pending_at_the_fork_point_is_replayed`, `a_resend_of_a_message_the_old_code_ran_is_skipped` (§4); `a_rebase_replaces_and_clears_sql_actor_databases` (§3, SQL actors). |
+| Hardening | `kronik-fork` `tests/rebase.rs`: `a_deployment_after_the_rebase_makes_its_promote_stale`, `a_proposal_from_before_a_rebase_switch_is_stale` (§1, §6); `a_timer_fired_during_catch_up_is_replayed_in_its_place`, `a_resume_that_cannot_prove_its_staged_turns_is_refused` (§4 step 2); `consequences_in_flight_at_the_pause_run_on_main_after_the_switch` (§4); `the_pause_holds_requests_at_most_max_pause` (step 6); `a_rebase_scrubs_revealed_secrets_like_production`, `a_rebase_uses_recordings_only_and_its_dry_run_writes_nothing` (§8, I8, I12); `a_message_pending_at_the_fork_point_is_replayed`, `a_resend_of_a_message_the_old_code_ran_is_skipped` (§4); `a_rebase_replaces_and_clears_sql_actor_databases` (§3, SQL actors); `a_rebase_stopped_after_its_switch_says_its_saved_diff_is_older` (§5, #1608). |
 | A failed shadow feed is retried, and a switch does not install turns the shadow has not applied | `kronik-store` `a_failed_feed_keeps_the_records_and_a_retry_installs_them`, `a_switch_refuses_a_shadow_whose_actor_database_lacks_the_turn` (#1279). |
 
 Plus `kronik-proto` compatibility fixtures for both parts of

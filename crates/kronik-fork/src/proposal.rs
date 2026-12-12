@@ -204,10 +204,12 @@ impl Proposal {
         self.decode(&self.unchanged)
     }
 
-    /// What retention kept the replay from covering
-    /// ([`Proposals::warnings`] has every warning).
+    /// What retention kept the replay from covering, and a saved diff that
+    /// covers less than the switch verified ([`Proposals::warnings`] has
+    /// every warning).
     fn warnings(&self) -> Vec<String> {
-        self.window_cut
+        let mut warnings: Vec<String> = self
+            .window_cut
             .iter()
             .map(|c| {
                 format!(
@@ -218,7 +220,19 @@ impl Proposal {
                     c.kept_from_lsn
                 )
             })
-            .collect()
+            .collect();
+        // A switch whose process stopped before it saved its diff (#1608).
+        if self.promoted.is_some()
+            && let Some(saved) = self.summary["verified_through_lsn"].as_u64()
+            && saved < self.verified_through_lsn
+        {
+            warnings.push(format!(
+                "the saved diff covers main through lsn {saved} only: the switch verified \
+                 through lsn {}, and the process stopped before it saved that diff",
+                self.verified_through_lsn
+            ));
+        }
+        warnings
     }
 }
 
@@ -1703,6 +1717,10 @@ impl Proposals {
                 epoch: d.epoch,
                 lsn,
             });
+            // The switch verified through what its record says (#1608). A
+            // process that stopped before it saved the diff it switched on
+            // left an older diff file, which the warnings name.
+            meta.verified_through_lsn = d.verified_through_lsn;
             if let Some(r) = meta.rebase.as_mut() {
                 r.switch_lsn = Some(lsn);
                 // The snapshot the cut-short promote did not take.

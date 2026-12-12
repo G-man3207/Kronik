@@ -1401,3 +1401,98 @@ fn a_promote_whose_switch_gives_up_leaves_the_proposal_on_the_saved_diff() {
             .unwrap();
     assert!(r.epoch > 0);
 }
+
+/// Issue #1608: a promote whose process stops once its Deployment is
+/// applied, before the promote returns, comes back promoted on the diff it
+/// switched on, with the deployment's verified LSN. On the older order the
+/// diff was saved after the switch, so a process stopped there left the
+/// diff promote started from: the proposal then takes the deployment's
+/// verified LSN and says the diff file is older.
+#[test]
+fn a_promote_stopped_after_its_switch_is_checked_against_the_deployment() {
+    let dir = tempdir();
+    let hold = Arc::new(kronik_sched::SwitchHold::default());
+    let p = Proc::start_with(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            test_hold_switch: Some(hold.clone()),
+            ..NodeConfig::default()
+        },
+    );
+    for _ in 0..3 {
+        p.http("a", "increment", "");
+    }
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let prop = propose(&p, &props, "counter-step2", DiffOptions::default());
+    let branch = dir.path().join("branches").join(&prop.id);
+    let started = |name: &str| std::fs::read(branch.join(name)).unwrap();
+    let (meta_before, diff_before) = (started("proposal.json"), started("diff.json"));
+    // Main moves on, so catch-up builds another diff.
+    p.http("a", "increment", "");
+    p.settle();
+    // The process stops while the applied switch is parked.
+    p.rt.block_on(async {
+        let parked = async {
+            while hold.parked.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = parked => {}
+            r = props.promote(&prop.id, audit(), false, p.owner()) => panic!("finished: {r:?}"),
+        }
+    });
+    drop(props);
+    drop(p);
+
+    let restart = || {
+        let p = Proc::reopen(dir.path());
+        let props = Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap();
+        let (lsn, d) = last_deployment(&p);
+        assert_eq!(
+            (d.proposal_id.as_str(), d.cause),
+            (prop.id.as_str(), pb::DeploymentCause::Promote as i32)
+        );
+        let got = props_get(&p, &props, &prop.id);
+        assert_eq!(got.status, "promoted", "{got:?}");
+        let promoted = got.promoted.clone().unwrap();
+        assert_eq!((promoted.epoch, promoted.lsn), (d.epoch, lsn));
+        assert_eq!(got.verified_through_lsn, d.verified_through_lsn);
+        let bytes = std::fs::read(branch.join("diff.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(got.diff_hash, kronik_fork::diff::diff_hash(&bytes));
+        assert_eq!(got.summary, file["summary"]);
+        let warnings = props.warnings(&got);
+        (got, d, warnings)
+    };
+    // The diff saved before the switch is the one the deployment names.
+    let (got, d, warnings) = restart();
+    assert!(
+        d.verified_through_lsn > prop.verified_through_lsn,
+        "catch-up did not move the verified LSN: {d:?}"
+    );
+    assert_eq!(got.summary["verified_through_lsn"], d.verified_through_lsn);
+    assert!(
+        !warnings.iter().any(|w| w.contains("saved diff")),
+        "{warnings:?}"
+    );
+
+    // The older order: the files promote started from.
+    std::fs::write(branch.join("proposal.json"), meta_before).unwrap();
+    std::fs::write(branch.join("diff.json"), diff_before).unwrap();
+    let (got, d, warnings) = restart();
+    assert_eq!(got.diff_hash, prop.diff_hash);
+    assert_eq!(
+        got.summary["verified_through_lsn"],
+        prop.verified_through_lsn
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains(&format!(
+            "covers main through lsn {} only: the switch verified through lsn {}",
+            prop.verified_through_lsn, d.verified_through_lsn
+        ))),
+        "{warnings:?}"
+    );
+}

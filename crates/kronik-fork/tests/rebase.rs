@@ -1617,6 +1617,92 @@ fn a_rebase_promote_cut_short_after_its_switch_is_recorded() {
     );
 }
 
+/// Issue #1608: a rebase whose process stops once its switch is applied,
+/// before it rebuilds and saves the diff, comes back promoted with the
+/// switch's verified LSN. A main turn committed after the diff saved before
+/// the switch was built, and the last round caught it up: that diff does not
+/// cover main through the switch, and the proposal says so.
+#[test]
+fn a_rebase_stopped_after_its_switch_says_its_saved_diff_is_older() {
+    let dir = tempdir();
+    let (s, hold) = held(dir.path());
+    let r = rebase(&s);
+    s.p.rt
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
+        .unwrap();
+    // A main turn parks before its record is appended: the promote's
+    // catch-up does not see it.
+    hold.park_turn_commit.store(true, Ordering::SeqCst);
+    s.p.http_detached("a", "increment", "");
+    wait_until("the turn parks", || {
+        hold.turn_commit_parked.load(Ordering::SeqCst) == 1
+    });
+    hold.park_turn_commit.store(false, Ordering::SeqCst);
+    let meta = dir
+        .path()
+        .join("branches")
+        .join(&r.id)
+        .join("proposal.json");
+    let before = std::fs::read(&meta).unwrap();
+    // Once the diff is saved before the switch, the turn commits; the
+    // process stops while the applied switch is parked.
+    s.p.rt.block_on(async {
+        let parked = async {
+            while std::fs::read(&meta).unwrap() == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            hold.turn_commit_release.add_permits(1);
+            while hold.parked.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = parked => {}
+            r = s.props.promote(&r.id, audit(), false, s.p.owner()) => panic!("finished: {r:?}"),
+        }
+    });
+    let (switch_lsn, _) = s.p.node.last_rebase().unwrap().unwrap();
+    let Setup { p, props, .. } = s;
+    drop(props);
+    drop(p);
+
+    let p = Proc::reopen(dir.path());
+    let props = Proposals::open(p.node.clone(), dir.path().to_path_buf())
+        .unwrap()
+        .with_rebase(Duration::from_secs(5));
+    let (lsn, d) = p.node.store().db().deployments().unwrap().pop().unwrap();
+    assert_eq!(lsn, switch_lsn);
+    assert_eq!(
+        (d.proposal_id.as_str(), d.cause),
+        (r.id.as_str(), pb::DeploymentCause::Rollback as i32)
+    );
+    let got = p.rt.block_on(props.get(&r.id)).unwrap();
+    assert_eq!(got.status, "promoted", "{got:?}");
+    assert_eq!(got.rebase.as_ref().unwrap().switch_lsn, Some(switch_lsn));
+    assert_eq!(got.verified_through_lsn, d.verified_through_lsn);
+    let bytes = std::fs::read(dir.path().join("branches").join(&r.id).join("diff.json")).unwrap();
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(got.diff_hash, kronik_fork::diff::diff_hash(&bytes));
+    assert_eq!(got.summary, file["summary"]);
+    let saved = file["summary"]["verified_through_lsn"].as_u64().unwrap();
+    assert!(
+        saved < d.verified_through_lsn,
+        "the last round did not move the verified LSN: {saved} {d:?}"
+    );
+    let warnings = props.warnings(&got);
+    assert!(
+        warnings.iter().any(|w| w.contains(&format!(
+            "covers main through lsn {saved} only: the switch verified through lsn {}",
+            d.verified_through_lsn
+        ))),
+        "{warnings:?}"
+    );
+}
+
 /// Review N13-1, H3: with privacy mode on, a rebase whose promote gave up
 /// after staging (the pause bound) resumes after a restart: the fork log's
 /// sealed turns are compared with the fresh replay as plaintext.
