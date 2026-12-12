@@ -151,8 +151,13 @@ fork's configuration with `fork_mode = "sandbox"`):
    copy in log order (status `denied` never left and is skipped; other
    failures may have reached the actor and are sent), except calls of
    turns whose root input the fork runs again (a turn across the fork
-   point), which reach the copy from the fork's run. Answers are dropped.
-   If this fails, every copy already started for the fork is stopped.
+   point), which reach the copy from the fork's run. Answers are dropped,
+   whatever their status. A call that gets none (a connection or I/O
+   error, a response above 10 MiB, or none within 30 s) may not have
+   reached the copy, or may still be running there: the next call is not
+   sent, every copy already started for the fork is stopped, and the
+   replay fails with `FOREIGN_UNAVAILABLE`. `replayed_calls` counts the
+   answered calls.
 
 **Answers.** In continuous replay a `foreign.http` call to an actor with a
 copy is sent to the copy in fork order, so the copy follows the fork's
