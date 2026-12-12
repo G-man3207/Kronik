@@ -61,6 +61,8 @@ wasi-http-blobs = ["wasi-http"]
 # manifest's kind) or context.random-bytes, which trap there.
 describe-self-ref = []
 describe-random = []
+# Deterministic WASI (#1580): `wprobe` reads wasi:clocks and wasi:random.
+wasi-probe = ["dep:wasip2"]
 
 [profile.release]
 opt-level = "s"
