@@ -1,9 +1,10 @@
-//! `kronik blobs inspect` and `kronik blobs get` on a cluster of two shards
-//! (#1622): two members of the real binary, shard 1 led by the member that
-//! does not serve the API, privacy mode on. A subject's blob that an actor
-//! of shard 1 writes is in shard 1's stores only. Shard 0's API inspects it
-//! as shard 1's leader does and reads its bytes from a copy that leader
-//! sends, which leaves nothing in shard 0's store.
+//! Blobs on a cluster of two shards: two members of the real binary, shard 1
+//! led by the member that does not serve the API and the gateway.
+//! `kronik blobs inspect` and `kronik blobs get` (#1622), privacy mode on: a
+//! subject's blob that an actor of shard 1 writes is in shard 1's stores
+//! only. Shard 0's API inspects it as shard 1's leader does and reads its
+//! bytes from a copy that leader sends, which leaves nothing in shard 0's
+//! store. And a blob response too large to cross the cluster port (#1647).
 
 // Test harness code: unwraps, std threads and std time are fine here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -12,6 +13,7 @@
 mod blob_fixtures;
 mod common;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -75,13 +77,24 @@ fn files(dir: &Path, part: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
-    let root = tempfile::Builder::new()
-        .prefix("kronik-cluster-blobs-")
-        .tempdir_in("/var/tmp")
-        .unwrap();
-    let one = member_dir(root.path(), "one");
+/// `POST <path>` to the gateway at `http`, with `Idempotency-Key: <key>`
+/// when given.
+fn post(http: &str, path: &str, key: Option<&str>) -> common::Answer {
+    let mut s = std::net::TcpStream::connect(http).unwrap();
+    let key = key.map_or(String::new(), |k| format!("idempotency-key: {k}\r\n"));
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nhost: x\r\n{key}content-length: 0\r\n\
+         connection: close\r\n\r\n"
+    )
+    .unwrap();
+    common::read_answer(s)
+}
+
+/// The first member, `one` under `root`: a new cluster of two shards,
+/// serving. It leads both.
+fn first_member(root: &Path) -> common::Daemon {
+    let one = member_dir(root, "one");
     std::fs::write(one.join("keys/master.key"), format!("{KEY_HEX}\n")).unwrap();
     let address = format!("127.0.0.1:{}", common::free_port());
     let init = cluster(
@@ -105,10 +118,15 @@ fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
         .arg(one.join("kronik.toml"))
         .env("KRONIK_LOG", "info")
         .stdout(std::process::Stdio::null());
-    let first = common::Daemon::spawn(&one, serve);
+    common::Daemon::spawn(&one, serve)
+}
 
-    let two = member_dir(root.path(), "two");
-    let token = cluster(&one, &["token"]);
+/// The second member, `two` under `root`, joined to `first`'s cluster, once
+/// it leads shard 1 and `first` still leads shard 0.
+fn second_member(root: &Path, first: &common::Daemon) -> common::Daemon {
+    let one = &first.dir;
+    let two = member_dir(root, "two");
+    let token = cluster(one, &["token"]);
     assert_eq!(token.code, 0, "cluster token: {token:?}");
     let address = format!("127.0.0.1:{}", common::free_port());
     let join = cluster(
@@ -136,14 +154,14 @@ fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
         .stderr(log)
         .spawn()
         .unwrap();
-    let _second = common::Daemon {
-        dir: two.clone(),
+    let second = common::Daemon {
+        dir: two,
         child: Some(second),
         http: String::new(),
     };
     // Shard 1's preferred leader is the second member; shard 0 stays.
     first.wait_until("the second member leads shard 1", |_| {
-        let Ok(status) = serde_json::from_str::<Value>(&cluster(&one, &["status"]).stdout) else {
+        let Ok(status) = serde_json::from_str::<Value>(&cluster(one, &["status"]).stdout) else {
             return false;
         };
         let leader = |shard: u64| {
@@ -157,6 +175,18 @@ fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
         let me = status["local_member_id"].as_u64();
         leader(0) == me && leader(1).is_some_and(|l| Some(l) != me)
     });
+    second
+}
+
+#[test]
+fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-cluster-blobs-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let first = first_member(root.path());
+    let one = first.dir.clone();
+    let _second = second_member(root.path(), &first);
 
     let on = kronik(&one, &["privacy", "mode", "on", "--reason", "test"]);
     assert_eq!(on.code, 0, "privacy mode on: {on:?}");
@@ -234,4 +264,66 @@ fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
             "{o:?}"
         );
     }
+}
+
+/// #1647: an actor of shard 1 answers with a blob of the default upload size
+/// (64 MiB), which the cluster port does not carry back whole. While the
+/// member that serves the gateway leads shard 1 too, the blob streams to the
+/// client. Once the other member leads shard 1, that member answers the
+/// forward with a small 413 `PAYLOAD_TOO_LARGE` that names the turn, without
+/// reading the blob, and the gateway passes it on: before, it was
+/// `NOT_LEADER` with "retry shortly", though the turn had run. The
+/// `Idempotency-Key` replays the same answer, from the same turn.
+#[test]
+fn a_response_too_large_for_the_cluster_port_is_payload_too_large() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-cluster-answer-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let first = first_member(root.path());
+    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(MEDIA).unwrap());
+    first.api_as(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "test"}),
+        None,
+    );
+    // Fuel for 64 MiB of the `write` pattern, made a byte at a time.
+    first.api_as(
+        "POST",
+        "/v1/limits",
+        json!({"kind": "media", "fuel": 40_000_000_000u64, "reason": "test"}),
+        None,
+    );
+    let key = (0..64)
+        .map(|i| format!("k{i}"))
+        .find(|key| {
+            let r = post(&first.http, &format!("/media/{key}/info"), None);
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            r.header("kronik-turn-id").unwrap().starts_with("main:1:")
+        })
+        .expect("no actor on shard 1");
+    let size = 64u64 << 20;
+    let path = format!("/media/{key}/write?size={size}");
+    let r = post(&first.http, &path, Some("here"));
+    assert_eq!(r.status, 200, "{}", first.log());
+    assert!(r.body == blob_fixtures::pattern(size), "the blob, streamed");
+
+    let _second = second_member(root.path(), &first);
+    first.wait_until("the gateway forwards to shard 1's leader", |d| {
+        post(&d.http, &format!("/media/{key}/info"), None).status == 200
+    });
+    let refused = post(&first.http, &path, Some("forwarded"));
+    let text = String::from_utf8_lossy(&refused.body).into_owned();
+    assert_eq!(refused.status, 413, "{text}");
+    assert!(text.len() < 1024, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["error"]["code"], "PAYLOAD_TOO_LARGE", "{v}");
+    assert!(!text.contains("retry"), "{v}");
+    // The leader's own answer: it names the turn that ran.
+    let turn = refused.header("kronik-turn-id").expect(&text).to_owned();
+    assert!(turn.starts_with("main:1:"), "{turn}");
+    let again = post(&first.http, &path, Some("forwarded"));
+    let replayed = (again.status, again.header("kronik-turn-id"));
+    assert_eq!(replayed, (413, Some(turn.as_str())));
 }

@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: a response too large for the cluster port is
+  `PAYLOAD_TOO_LARGE`, not a missing leader (#1647).** A request for an
+  actor whose shard another member leads gets its response back over the
+  cluster port, which reads at most 64 MiB of an answer. A larger one, such
+  as a blob of the default 64 MiB upload size that the actor answered with,
+  was reported as `NOT_LEADER` with "retry shortly", though the turn had
+  run: a retry without an `Idempotency-Key` ran it again, and one with the
+  key got the same answer. The shard's leader also read the whole blob into
+  memory and encoded it before shard 0 refused it. That leader now answers
+  such a response with a small 413 `PAYLOAD_TOO_LARGE` that names the turn
+  in `kronik-turn-id`, without reading the blob, also when the key replays
+  it. A read of that shard's actors or turns and a resend of its dead
+  letters whose answer does not fit get `PAYLOAD_TOO_LARGE` too, and so do
+  a call and `kronik send`, which are no longer sent again.
+
 - **Cluster: a burst of messages to another shard no longer stalls that
   shard's outbox (#1646).** A node sent up to 256 messages to another
   shard in one `/run`, with no byte cap, and the cluster port reads at
