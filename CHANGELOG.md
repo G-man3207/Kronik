@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore: a snapshot file is written as it decodes, and what a bucket
+  object decodes to is capped (#1631).** Restore read each snapshot file's
+  object and each segment object whole and decoded it whole in memory, with
+  no cap on what it decoded to. A `state.db` that shipping uploads without
+  holding it in memory (#1379) had to fit in memory with its object to come
+  back, and a damaged object of a few kilobytes that decodes to gigabytes
+  could exhaust memory before any check ran. From an S3 bucket, the keystore
+  backup and a KMS source's wrapped master key were also read whole, without
+  the 4 GiB and 1 MiB limits a `file://` bucket holds them to. A snapshot
+  file is now decoded into `.restore` as its object arrives, and one that
+  decodes past the size its manifest gives is refused as `STORAGE_CORRUPT`
+  as it passes it. A segment is still held in memory while its records are
+  checked, and one that decodes past 4 GiB, the size `kronik audit verify`
+  reads, is refused as `STORAGE_CORRUPT` before it is written. A keystore
+  backup or wrapped key over its limit fails the restore with `BAD_REQUEST`
+  before it is read, from S3 as from `file://`.
+
 - **Restore: a zstd frame that does not decode is a damaged object, not a
   disk error (#1636).** A bucket object whose zstd frame did not decode was
   reported as an I/O error: `kronik restore` answered `BAD_REQUEST` with the

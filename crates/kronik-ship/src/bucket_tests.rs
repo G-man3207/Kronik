@@ -1,12 +1,18 @@
 //! The root phase's local bucket reader (`Bucket::local`): what a bucket that
-//! another user owns may hold in place of an object, and what is read.
+//! another user owns may hold in place of an object, and what is read. And
+//! its remote one: the same bounds on what is read (#1631).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
-use super::{Bucket, ShipError};
+use kronik_core::env::Env;
+use kronik_privacy::key_source::Keys;
+
+use super::{
+    Bucket, KEYSTORE_MAX_BYTES, KeystoreMode, Remote, ShipError, WRAPPED_MAX_BYTES, root_phase,
+};
 
 /// A bucket directory under `/var/tmp`, whose ancestors only root controls
 /// (`/var/tmp` is sticky), with `wrapped/current.wrapped`, two keystore
@@ -150,4 +156,94 @@ fn the_bucket_is_reached_without_a_link_and_never_created() {
     // installation's /var/lib/kronik-ship/<name> is: by descriptor, no link.
     let nested = dir.path().join("wrapped");
     assert!(Bucket::local(&nested).is_ok());
+}
+
+fn remote(dir: &Path) -> Remote {
+    Remote::open(&format!("file://{}", dir.display()), None).unwrap()
+}
+
+/// A remote bucket's object is read as the store sends it, all of it; one
+/// that is missing is missing, and one larger than the bound is refused
+/// (#1631).
+#[test]
+fn an_object_of_a_remote_bucket_is_read_at_most_max_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = remote(dir.path());
+    let bucket = Bucket::Remote(&remote);
+    let rt = runtime();
+    // Many pieces of the store's stream.
+    let object: Vec<u8> = (0..(16 << 20) + 5).map(|i: u64| (i % 251) as u8).collect();
+    let len = object.len() as u64;
+    rt.block_on(remote.put("keystore/20.bin", object.clone()))
+        .unwrap();
+    assert_eq!(
+        rt.block_on(bucket.get("keystore/20.bin", len)).unwrap(),
+        Some(object)
+    );
+    assert_eq!(
+        rt.block_on(bucket.get("keystore/30.bin", MAX)).unwrap(),
+        None
+    );
+    let refused = rt.block_on(bucket.get("keystore/20.bin", len - 1));
+    assert!(
+        matches!(&refused, Err(ShipError::Restore(m))
+            if m.contains("keystore/20.bin") && m.contains(&format!("larger than {} bytes", len - 1))),
+        "{refused:?}"
+    );
+}
+
+/// The root phase reads a remote keystore backup and a remote wrapped key
+/// with the caps a local bucket has, before it reads either: a backup of more
+/// than 4 GiB fails the restore, here a sparse file that is never read
+/// (#1631).
+#[test]
+fn a_remote_keystore_backup_or_wrapped_key_over_its_cap_fails_the_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = remote(dir.path());
+    for (rel, len) in [
+        ("keystore/1.bin", KEYSTORE_MAX_BYTES + 1),
+        ("wrapped/current.wrapped", WRAPPED_MAX_BYTES + 1),
+    ] {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+    }
+    let data = tempfile::tempdir().unwrap();
+    // A master key (64 hex characters), so that the root phase goes on to
+    // read the backup.
+    let key = data.path().join("master.key");
+    std::fs::write(&key, "42".repeat(32)).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let keys = Keys {
+        master_key_file: Some(key),
+        ..Default::default()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let env = Env::real(rt.handle().clone());
+    let refused = rt
+        .block_on(root_phase(
+            &remote,
+            data.path(),
+            &env,
+            &keys,
+            KeystoreMode::Require,
+        ))
+        .err();
+    assert!(
+        matches!(&refused, Some(ShipError::Restore(m))
+            if m.contains("keystore/1.bin")
+                && m.contains(&format!("larger than {KEYSTORE_MAX_BYTES} bytes"))),
+        "{refused:?}"
+    );
+    // A KMS source's wrapped key, which the root phase reads the same way.
+    let refused =
+        rt.block_on(Bucket::Remote(&remote).get("wrapped/current.wrapped", WRAPPED_MAX_BYTES));
+    assert!(
+        matches!(&refused, Err(ShipError::Restore(m))
+            if m.contains(&format!("larger than {WRAPPED_MAX_BYTES} bytes"))),
+        "{refused:?}"
+    );
 }

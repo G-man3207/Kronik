@@ -461,6 +461,40 @@ impl Remote {
         ))
     }
 
+    /// The object under `rel` as the store sends it, one GET as
+    /// [`Remote::get`] makes: `each` takes every piece in turn, so the object
+    /// is never held whole (#1631). One that the store says is larger than
+    /// `max` bytes is refused before any of it is read, and one that turns
+    /// out larger once it passes `max`.
+    async fn get_each(
+        &self,
+        rel: &str,
+        max: u64,
+        mut each: impl FnMut(&[u8]) -> Result<(), ShipError>,
+    ) -> Result<(), ShipError> {
+        let larger =
+            || ShipError::Restore(format!("the bucket's {rel} is larger than {max} bytes"));
+        let response = self
+            .store
+            .get(&self.key(rel))
+            .await
+            .map_err(|e| self.store_error(e))?;
+        if response.meta.size > max {
+            return Err(larger());
+        }
+        let mut read = 0u64;
+        let mut pieces = response.into_stream();
+        while let Some(piece) = std::future::poll_fn(|cx| pieces.as_mut().poll_next(cx)).await {
+            let piece = piece.map_err(|e| self.store_error(e))?;
+            read += piece.len() as u64;
+            if read > max {
+                return Err(larger());
+            }
+            each(&piece)?;
+        }
+        Ok(())
+    }
+
     /// Object names directly under `rel/` and sub-directory names.
     pub async fn list(&self, rel: &str) -> Result<(Vec<String>, Vec<String>), ShipError> {
         let prefix = self.key(rel);
@@ -523,6 +557,122 @@ fn decompress(rel: &str, bytes: &[u8]) -> Result<Vec<u8>, ShipError> {
             "the bucket object {rel:?} does not decode as zstd: {e}"
         ))
     })
+}
+
+/// What a bucket object decodes into ([`get_decoded`]): at most `max` bytes
+/// reach `out`, hashed as they pass.
+struct Capped<W> {
+    out: W,
+    max: u64,
+    len: u64,
+    hash: blake3::Hasher,
+    /// The frame decoded to more than `max` bytes.
+    over: bool,
+    /// `out`'s own error: the data directory's, not the object's.
+    failed: Option<std::io::Error>,
+}
+
+impl<W> Capped<W> {
+    /// Why decoding the object `rel` stopped with `e`: `out` failed, the
+    /// frame passed `max`, or it does not decode.
+    fn error(&mut self, rel: &str, e: std::io::Error) -> ShipError {
+        if let Some(e) = self.failed.take() {
+            ShipError::Io(e)
+        } else if self.over {
+            ShipError::Damaged(format!(
+                "the bucket object {rel:?} decodes to more than {} bytes",
+                self.max
+            ))
+        } else {
+            ShipError::Damaged(format!(
+                "the bucket object {rel:?} does not decode as zstd: {e}"
+            ))
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Capped<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.max - self.len {
+            self.over = true;
+            return Err(std::io::Error::other("past the cap"));
+        }
+        let n = match self.out.write(buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(e),
+            Err(e) => {
+                self.failed = Some(e);
+                return Err(std::io::Error::other("the destination failed"));
+            }
+        };
+        self.hash.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush().map_err(|e| {
+            self.failed = Some(e);
+            std::io::Error::other("the destination failed")
+        })
+    }
+}
+
+/// Decodes the zstd object `rel` into `out` as it arrives (#1631):
+/// neither the object nor what it decodes to is held whole, and decoding
+/// stops before more than `max` bytes would reach `out`. More is a damaged
+/// object, as a frame that does not decode is (#1636); an error of `out` is
+/// the data directory's. The object itself is not bounded: it only passes
+/// through, and what it decodes to is.
+async fn get_decoded<W: std::io::Write>(
+    remote: &Remote,
+    rel: &str,
+    max: u64,
+    out: W,
+) -> Result<Capped<W>, ShipError> {
+    use std::io::Write as _;
+    let mut decoder = zstd::stream::write::Decoder::new(Capped {
+        out,
+        max,
+        len: 0,
+        hash: blake3::Hasher::new(),
+        over: false,
+        failed: None,
+    })?;
+    remote
+        .get_each(rel, u64::MAX, |piece| {
+            decoder
+                .write_all(piece)
+                .map_err(|e| decoder.get_mut().error(rel, e))
+        })
+        .await?;
+    decoder
+        .do_finish()
+        .map_err(|e| decoder.get_mut().error(rel, e))?;
+    Ok(decoder.into_inner())
+}
+
+/// The most a segment object may decode to (#1631). A segment is closed once
+/// it holds `[log] segment_max_mb` and the batch that crossed it, of records
+/// of at most [`kronik_log::MAX_RECORD`]: far below this with the default of
+/// 64 MiB, and `kronik audit verify` reads a segment up to the same size. The
+/// cap does not come from the restore's configuration, which need not be the
+/// one the bucket's segments were written with.
+const SEGMENT_MAX_BYTES: u64 = 1 << 32;
+
+/// [`SEGMENT_MAX_BYTES`], or less in a test, so that a segment can pass the
+/// cap without 4 GiB of output.
+fn segment_max_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(max) = SEGMENT_MAX.with(std::cell::Cell::get) {
+        return max;
+    }
+    SEGMENT_MAX_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEGMENT_MAX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Semantic database revision, bound to the supported persistent file lineage.
@@ -1564,8 +1714,9 @@ pub enum Bucket<'a> {
     Local(kronik_privacy::owned_tree::Dir),
 }
 
-/// The largest objects the root phase reads from a local bucket into root's
-/// memory: a keystore backup, and a wrapped key (a small JSON document).
+/// The largest objects the root phase reads from a bucket, local or remote,
+/// into root's memory: a keystore backup, and a wrapped key (a small JSON
+/// document).
 const KEYSTORE_MAX_BYTES: u64 = 4 << 30;
 const WRAPPED_MAX_BYTES: u64 = 1 << 20;
 
@@ -1627,15 +1778,22 @@ impl Bucket<'_> {
         Ok(Some((dir, name)))
     }
 
-    /// The object `rel`, or `None` when there is none; from a local bucket at
-    /// most `max` bytes.
+    /// The object `rel`, or `None` when there is none; at most `max` bytes,
+    /// from a remote bucket as from a local one (#1631).
     async fn get(&self, rel: &str, max: u64) -> Result<Option<Vec<u8>>, ShipError> {
         match self {
-            Bucket::Remote(remote) => match remote.get(rel).await {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(ShipError::Store(object_store::Error::NotFound { .. })) => Ok(None),
-                Err(e) => Err(e),
-            },
+            Bucket::Remote(remote) => {
+                let mut bytes = Vec::new();
+                let read = remote.get_each(rel, max, |piece| {
+                    bytes.extend_from_slice(piece);
+                    Ok(())
+                });
+                match read.await {
+                    Ok(()) => Ok(Some(bytes)),
+                    Err(ShipError::Store(object_store::Error::NotFound { .. })) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
             Bucket::Local(root) => {
                 let Some((dir, name)) = Self::local_parent(root, rel)? else {
                     return Ok(None);
@@ -2088,7 +2246,10 @@ async fn stage_after_keys(
     let active = objects.iter().map(|&(_, _, start)| start).max();
     for (n, seg, start) in objects {
         let rel = format!("{branch}/segments/{n}");
-        let bytes = decompress(&rel, &remote.get(&rel).await?)?;
+        // Held whole for the scan below, so it is bounded (#1631).
+        let bytes = get_decoded(remote, &rel, segment_max_bytes(), Vec::new())
+            .await?
+            .out;
         let allow_tail = Some(start) == active;
         kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, allow_tail, |mut c| {
             through_lsn = through_lsn.max(c.lsn);
@@ -2772,18 +2933,23 @@ async fn download_snapshot(
     let base = format!("{branch}/snapshots/{:020}", m.lsn);
     for (f, dest) in m.files.iter().zip(&destinations) {
         let rel = format!("{base}/{}.zst", f.path);
-        let bytes = decompress(&rel, &remote.get(&rel).await?)?;
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        if bytes.len() as u64 != f.size || hash != f.blake3 {
+        if let Some(p) = dest.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        // Written as it decodes, never more than the manifest's size: a
+        // state.db that shipped without fitting in memory (#1379) restores
+        // without it too (#1631). A new file, never a link followed.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)?;
+        let decoded = get_decoded(remote, &rel, f.size, file).await?;
+        if decoded.len != f.size || decoded.hash.finalize().to_hex().as_str() != f.blake3 {
             return Err(ShipError::Damaged(format!(
                 "{} does not match the manifest",
                 f.path
             )));
         }
-        if let Some(p) = dest.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        write_new(dest, &bytes)?;
     }
     std::fs::write(
         snap_dir.join("manifest.json"),
