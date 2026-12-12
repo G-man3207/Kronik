@@ -98,7 +98,7 @@ impl Wheel {
 
     /// Timers due at logical time `by` or earlier, by due time alone, moved
     /// to the firing set as [`Wheel::take_due`] moves them. A start fires
-    /// them ahead of a queued message sent at `by` (#1429).
+    /// them ahead of a queued message released at `by` (#1429, #1653).
     pub fn take_due_by(&mut self, by: u64) -> Vec<(ActorRef, u64, u64)> {
         let ready = self
             .due

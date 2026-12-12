@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS turn_index (
 CREATE TABLE IF NOT EXISTS mailbox (
   message_id TEXT PRIMARY KEY, to_kind TEXT NOT NULL, to_key TEXT NOT NULL,
   lsn INTEGER NOT NULL, ordinal INTEGER NOT NULL, input BLOB NOT NULL, causal BLOB NOT NULL,
-  subject TEXT);
+  subject TEXT, released_ms INTEGER);
 CREATE INDEX IF NOT EXISTS mailbox_order ON mailbox (lsn, ordinal);
 CREATE TABLE IF NOT EXISTS deliveries (
   message_id TEXT PRIMARY KEY, lsn INTEGER NOT NULL, outcome BLOB,
@@ -218,6 +218,10 @@ pub struct MailboxRow {
     pub causal_key: pb::CausalKey,
     /// The lsn of the sending turn.
     pub lsn: Lsn,
+    /// The logical time the message was released at: its record's
+    /// `released_logical_time_ms` (#1653). `None` for a record from before
+    /// that field, whose message is ordered by its sent time.
+    pub released_ms: Option<u64>,
 }
 
 /// A saved ingress response.
@@ -430,6 +434,17 @@ impl StateDb {
         )?;
         if !has_epoch {
             conn.execute_batch("ALTER TABLE erasures ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // #1653: when a queued message was released, which orders it against
+        // its receiver's overdue timers at start. Older databases gain it
+        // NULL: their rows are ordered by the message's sent time.
+        let has_released: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('mailbox') WHERE name = 'released_ms'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_released {
+            conn.execute_batch("ALTER TABLE mailbox ADD COLUMN released_ms INTEGER")?;
         }
         add_queued_subjects(&conn, false)?;
         add_subject_columns(&conn)?;
@@ -1462,7 +1477,7 @@ impl StateDb {
     /// pending: it waits in the mailbox until that turn commits.
     pub fn mailbox(&self) -> Result<Vec<MailboxRow>, StoreError> {
         let mut st = self.conn.prepare_cached(
-            "SELECT message_id, to_kind, to_key, input, causal, lsn FROM mailbox \
+            "SELECT message_id, to_kind, to_key, input, causal, lsn, released_ms FROM mailbox \
              WHERE message_id NOT IN (SELECT compensation_id FROM timed_out_calls \
              WHERE released_lsn IS NULL AND compensation_id IS NOT NULL) \
              ORDER BY lsn, ordinal",
@@ -1487,7 +1502,7 @@ impl StateDb {
         let row = self
             .conn
             .prepare_cached(
-                "SELECT m.message_id, m.to_kind, m.to_key, m.input, m.causal, m.lsn \
+                "SELECT m.message_id, m.to_kind, m.to_key, m.input, m.causal, m.lsn, m.released_ms \
                  FROM timed_out_calls t JOIN mailbox m ON m.message_id = t.compensation_id \
                  WHERE t.call_message_id = ?1 AND t.released_lsn = ?2",
             )?
@@ -2539,7 +2554,7 @@ fn apply_committed_turn(
     for m in &t.messages {
         let input = message_input(pb::MessageSource::Actor, actor, m, t.logical_time_ms, "");
         let causal = kronik_core::causal::child(parent_key, &sender, m.ordinal);
-        mailbox_insert(tx, m, lsn, &input, &causal)?;
+        mailbox_insert(tx, m, lsn, &input, &causal, t.released_logical_time_ms)?;
     }
     let mut schedule = tx.prepare_cached(
         "INSERT OR REPLACE INTO timers \
@@ -2712,7 +2727,7 @@ fn apply_failed_turn(
             &compensates,
         );
         let causal = kronik_core::causal::compensation(parent_key, &caller, m.ordinal, &callee);
-        mailbox_insert(tx, m, lsn, &input, &causal)?;
+        mailbox_insert(tx, m, lsn, &input, &causal, t.released_logical_time_ms)?;
     }
     Ok(())
 }
@@ -2764,7 +2779,15 @@ fn apply_turn_input(
                     blobs::pin_delivery(tx, &m.message_id, outcome, lsn)?;
                 }
                 if call {
-                    resolve_timed_out_call(tx, &m.message_id, kind, key, lsn, committed)?;
+                    resolve_timed_out_call(
+                        tx,
+                        &m.message_id,
+                        kind,
+                        key,
+                        lsn,
+                        committed,
+                        t.released_logical_time_ms,
+                    )?;
                 }
             }
             // A compensation that ran, committed or not, has been delivered:
@@ -2858,20 +2881,22 @@ pub fn message_input(
     }
 }
 
+/// `released`: the record's `released_logical_time_ms`, 0 for none.
 fn mailbox_insert(
     tx: &Connection,
     m: &pb::OutboundMessage,
     lsn: i64,
     input: &pb::Input,
     causal: &pb::CausalKey,
+    released: u64,
 ) -> Result<(), StoreError> {
     let to =
         m.to.as_ref()
             .ok_or_else(|| corrupt("message without target"))?;
     tx.prepare_cached(
         "INSERT INTO mailbox \
-         (message_id, to_kind, to_key, lsn, ordinal, input, causal, subject) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         (message_id, to_kind, to_key, lsn, ordinal, input, causal, subject, released_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         m.message_id,
@@ -2881,15 +2906,16 @@ fn mailbox_insert(
         m.ordinal,
         input.encode_to_vec(),
         causal.encode_to_vec(),
-        input_subject(input)
+        input_subject(input),
+        (released > 0).then(|| i(released))
     ])?;
     blobs::pin_message(tx, &m.message_id, input, lsn)?;
     Ok(())
 }
 
-/// The columns `message_id, to_kind, to_key, input, causal, lsn` of a
-/// mailbox row.
-type MailboxColumns = (String, String, String, Vec<u8>, Vec<u8>, i64);
+/// The columns `message_id, to_kind, to_key, input, causal, lsn,
+/// released_ms` of a mailbox row.
+type MailboxColumns = (String, String, String, Vec<u8>, Vec<u8>, i64, Option<i64>);
 
 fn mailbox_columns(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailboxColumns> {
     Ok((
@@ -2899,11 +2925,12 @@ fn mailbox_columns(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailboxColumns> {
         r.get(3)?,
         r.get(4)?,
         r.get(5)?,
+        r.get(6)?,
     ))
 }
 
 fn mailbox_row(
-    (message_id, kind, key, input, causal, lsn): MailboxColumns,
+    (message_id, kind, key, input, causal, lsn, released): MailboxColumns,
 ) -> Result<MailboxRow, StoreError> {
     Ok(MailboxRow {
         message_id,
@@ -2911,6 +2938,7 @@ fn mailbox_row(
         input: decode(&input, "mailbox input")?,
         causal_key: decode(&causal, "mailbox causal key")?,
         lsn: lsn as Lsn,
+        released_ms: released.map(|ms| ms as u64),
     })
 }
 
@@ -3000,8 +3028,8 @@ fn timed_out_call_insert(
 
 /// The callee's turn of a call whose caller failed after the call timed out
 /// (#30). A committed turn makes the call an orphan and releases its
-/// compensation for delivery; a failed one changed nothing, so its held
-/// compensation is dropped.
+/// compensation for delivery, at its record's `released` time (#1653; 0 for
+/// none); a failed one changed nothing, so its held compensation is dropped.
 fn resolve_timed_out_call(
     tx: &Connection,
     call_message_id: &str,
@@ -3009,6 +3037,7 @@ fn resolve_timed_out_call(
     callee_key: &str,
     lsn: i64,
     committed: bool,
+    released: u64,
 ) -> Result<(), StoreError> {
     let waiting: Option<(String, String, i64, Option<String>)> = tx
         .prepare_cached(
@@ -3037,11 +3066,15 @@ fn resolve_timed_out_call(
             caller_lsn,
             compensation.as_deref(),
         )?;
-        if compensation.is_some() {
+        if let Some(compensation) = &compensation {
             tx.prepare_cached(
                 "UPDATE timed_out_calls SET released_lsn = ?2 WHERE call_message_id = ?1",
             )?
             .execute(params![call_message_id, lsn])?;
+            if released > 0 {
+                tx.prepare_cached("UPDATE mailbox SET released_ms = ?2 WHERE message_id = ?1")?
+                    .execute(params![compensation, i(released)])?;
+            }
             return Ok(());
         }
     } else if let Some(compensation) = &compensation {
@@ -3911,7 +3944,13 @@ mod tests {
             (false, "plain-ok", false),
         ] {
             let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
-            let (caller, call_id, callee) = timed_out_caller(root, compensate);
+            let (mut caller, call_id, mut callee) = timed_out_caller(root, compensate);
+            // When each record's turn released what it released (#1653).
+            for (record, at) in [(&mut caller, 10), (&mut callee, 20)] {
+                if let Record::TurnRecord(t) = record {
+                    t.released_logical_time_ms = at;
+                }
+            }
             let ok = root.ends_with("ok");
             let (first, second) = if callee_first {
                 (callee.clone(), caller.clone())
@@ -3950,7 +3989,13 @@ mod tests {
                 continue;
             }
             assert_eq!(mailbox.len(), 1, "{root}: released");
-            // The record that released it delivers it: the later one, 2.
+            // The record that released it delivers it: the later one, 2, at
+            // that record's release time.
+            assert_eq!(
+                mailbox[0].released_ms,
+                Some(if callee_first { 10 } else { 20 }),
+                "{root}"
+            );
             let released = db.released_compensation(&call_id, 2).unwrap();
             assert_eq!(
                 released.map(|r| r.message_id),
@@ -5051,7 +5096,8 @@ mod tests {
     }
 
     /// A database from before `timers.subject` and `mailbox.subject` gains
-    /// them, filled from the stored bodies.
+    /// them, filled from the stored bodies, and `mailbox.released_ms`, NULL:
+    /// its message is ordered by its sent time (#1653).
     #[test]
     fn queued_subject_columns_migrate_old_databases() {
         let conn = Connection::open_in_memory().unwrap();
@@ -5093,6 +5139,12 @@ mod tests {
             .query_row("SELECT subject FROM mailbox", [], |r| r.get(0))
             .unwrap();
         assert_eq!((timer, mail), ("user:9".into(), "user:9".into()));
+        let rows = db.mailbox().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].message_id.as_str(), rows[0].released_ms),
+            ("m9", None)
+        );
         crate::assert_search(&db.conn, super::TIMER_SUBJECT_PROBE, "user:1");
         crate::assert_search(&db.conn, super::MAILBOX_SUBJECT_PROBE, "user:1");
     }

@@ -47,7 +47,8 @@ enum KvOp {
 /// `config_epoch`, `memory_peak_bytes`, `duration_us`), or rejected below
 /// because the full apply path materializes it (`input` unless it is a plain
 /// HTTP input, `effects`, `messages`, `timers`, `compensations`, `sql_changes`,
-/// `sql_schema`, `connection_ops`).
+/// `sql_schema`, `connection_ops`). `released_logical_time_ms` only orders the
+/// mailbox rows of messages and compensations, which such a record has none of.
 ///
 /// `blob_refs` is classified by [`CatchupRows::push`] instead: it rejects every
 /// record that references a blob, wherever the reference is.
@@ -76,6 +77,7 @@ fn simple_http(t: &pb::TurnRecord) -> bool {
         schema_version: _,
         duration_us: _,
         connection_ops,
+        released_logical_time_ms: _,
     } = t;
     messages.is_empty()
         && connection_ops.is_empty()

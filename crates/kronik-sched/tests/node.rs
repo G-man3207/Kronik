@@ -207,6 +207,15 @@ fn messages_failures_dead_letters_and_resend() {
         _ => unreachable!(),
     };
     assert!(recv.logical_time_ms >= sender.logical_time_ms);
+    // The sender's record says when its message went out: at its commit,
+    // not before its own logical time, nor after the receiver ran (#1653).
+    assert!(
+        (sender.logical_time_ms..=recv.logical_time_ms).contains(&sender.released_logical_time_ms),
+        "released at {} by a turn at {}, received at {}",
+        sender.released_logical_time_ms,
+        sender.logical_time_ms,
+        recv.logical_time_ms
+    );
     assert_eq!(
         recv.causal_key.as_ref().unwrap().root,
         sender.causal_key.as_ref().unwrap().root

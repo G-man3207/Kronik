@@ -50,7 +50,9 @@ const HASHED_TABLES: &[&str] = &[
 /// state, not the LSN of the record that made it (M26 §5.3). `timers` and
 /// `mailbox` omit `subject`: it is an index probe derived from the body,
 /// which is already hashed, so an old snapshot's hash does not move when
-/// the column is added on open.
+/// the column is added on open. `mailbox` omits `released_ms` (#1653) too:
+/// only a start reads it, and a database from before it, or rows a release
+/// without it applied, hold NULL for the same records.
 const HASHED_COLUMNS: &[(&str, &[&str])] = &[
     ("blob_refs", &["kind", "key", "hash"]),
     (

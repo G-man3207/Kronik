@@ -1309,15 +1309,18 @@ impl Node {
             if rerun_messages.contains(&row.message_id) {
                 continue;
             }
-            // A timer that was due when the message was sent fires ahead of
-            // it, as in the process that queued both: one held by a blob
-            // store give-up stays ahead of the inputs behind it (#1429).
+            // A timer that was due when the message was released fires ahead
+            // of it, as in the process that queued both: one held by a blob
+            // store give-up stays ahead of the inputs behind it (#1429), and
+            // one that came due while the sending turn ran is ahead of that
+            // turn's messages, which go out at its commit (#1653). A record
+            // from before the release time is ordered by the sent time.
             // Later timers are the timer loop's.
-            let sent = match &row.input.kind {
+            let released = row.released_ms.unwrap_or(match &row.input.kind {
                 Some(pb::input::Kind::Message(m)) => m.sent_logical_time_ms,
                 _ => 0,
-            };
-            let due = lock(&node.wheel).take_due_by(sent.min(now.logical_ms));
+            });
+            let due = lock(&node.wheel).take_due_by(released.min(now.logical_ms));
             for (actor, id, due_ms) in due {
                 node.fire_timer(actor, id, due_ms);
             }
@@ -2132,6 +2135,18 @@ impl Node {
         crate::timers::Now {
             logical_ms: self.env.clock.wall_ms().max(self.clock.high_water()),
             monotonic: self.env.clock.monotonic(),
+        }
+    }
+
+    /// Stamps a turn record about to be appended with when it releases its
+    /// messages and compensations, the wheel's logical time now: the next
+    /// start queues a receiver's overdue timer due by then ahead of them, as
+    /// this process did (#1653). A timer that comes due between the stamp and
+    /// the delivery (the append, and any wait for the switch gate before it)
+    /// is queued ahead of them here and behind them after a restart.
+    pub(crate) fn stamp_released(&self, record: &mut Record) {
+        if let Record::TurnRecord(t) = record {
+            t.released_logical_time_ms = self.timer_now().logical_ms;
         }
     }
 
@@ -3321,6 +3336,8 @@ impl Node {
                     .as_micros(),
             )
             .unwrap_or(u64::MAX),
+            // Stamped just before the append (`stamp_released`).
+            released_logical_time_ms: 0,
         };
         // A record over the budget fails with TURN_TOO_LARGE and keeps its
         // input, effects and compensations, which the gate kept within it.
@@ -3436,6 +3453,7 @@ impl Node {
         if delivered_early {
             self.hub.deliver(actor, &connection_ops);
         }
+        self.stamp_released(&mut record);
         let lsn = self.commit_origin(record, completion).await;
         drop(fence);
         let lsn = lsn?;

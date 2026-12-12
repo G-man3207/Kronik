@@ -504,6 +504,7 @@ impl Node {
         let mut closing = Record::TurnRecord(record);
         let fence = self.seal_born(&mut closing, born).await?;
         self.tombstone_outbound(&mut compensations, born);
+        self.stamp_released(&mut closing);
         let lsn = self.commit(closing).await;
         drop(fence);
         let lsn = match lsn {

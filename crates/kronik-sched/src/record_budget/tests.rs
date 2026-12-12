@@ -108,6 +108,7 @@ fn turn(writes: usize, value: usize) -> pb::TurnRecord {
         memory_peak_bytes: 1 << 20,
         schema_version: 1,
         duration_us: u64::MAX,
+        released_logical_time_ms: u64::MAX,
         ..Default::default()
     }
 }
@@ -165,6 +166,7 @@ fn the_cost_ignores_what_a_replay_does_not_reproduce() {
     replay.execution_id.clear();
     replay.engine_version = "kronik-9.9.9+wasmtime-99.9.9-other".into();
     replay.duration_us = 0;
+    replay.released_logical_time_ms = 0;
     for e in &mut replay.effects {
         e.duration_us = 0;
         e.offset_us = 0;

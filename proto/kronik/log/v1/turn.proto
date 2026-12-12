@@ -67,6 +67,14 @@ message TurnRecord {
   // and `close`, in call order; empty when the turn failed. 31 to 34 stay
   // free for M24 follow-ups.
   repeated ConnectionOp connection_ops = 30;
+  // Logical time (`max(wall clock, high-water mark)`, the timer wheel's
+  // present) just before the node appended the record: when the turn
+  // released its messages and compensations, and a timed-out call's
+  // compensation that its turn released (#30). At start, a receiver's
+  // overdue timer due by then is queued ahead of them (#1653). Timing, not
+  // behavior, like `duration_us`. 0 in records from before it and in turns
+  // a fork recomputes: the message's `sent_logical_time_ms` orders those.
+  uint64 released_logical_time_ms = 35;
 }
 
 message EffectRecord {
