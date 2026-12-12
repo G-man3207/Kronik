@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Actor history reports a log I/O error as `INTERNAL`, not
+  `STORAGE_CORRUPT` (#1619).** `GET /v1/actors/{kind}/{key}/history`
+  (`kronik history`) answered every failure to read a turn's record with
+  `STORAGE_CORRUPT` and the hint to stop the daemon and keep the data
+  directory. That included a segment that could not be opened or read, so
+  a permissions error or a segment removed under the daemon was reported
+  as a corrupt log. History now maps the read as `GET /v1/turns/{id}`
+  does: a record that fails its check is still `STORAGE_CORRUPT`, and any
+  other log error is `INTERNAL` with the log's message, e.g.
+  `log I/O failed: No such file or directory (os error 2)`. A corrupt
+  record's message no longer repeats the code (`STORAGE_CORRUPT: …`), as
+  on the turn route. A normal history page is unchanged.
+
 - **An API request body that ends early is `BAD_REQUEST`, not
   `PAYLOAD_TOO_LARGE` (#1618).** The API's Unix socket and TCP listener,
   and the admin listener, answered every failure to read a request body
