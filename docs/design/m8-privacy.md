@@ -402,16 +402,29 @@ private memory and actual read-only connections are distinct modes, not
 file-owner substitutes.
 
 The M6 shipper uploads a backup after keystore changes (debounced, at most
-once a minute) and daily, as `keystore/<wall_ms>.bin`. It deletes backups
-older than `privacy.keystore_backup_retention` and always keeps the newest.
-A restore takes the **newest** backup, not the newest before the snapshot:
+once a minute) and daily, as `keystore/<name>.bin`. The name is the wall
+time in milliseconds, or one more than the largest name in `keystore/` when
+the clock reads earlier, so names never go backwards and the largest name
+is the newest backup, also after the clock stepped back (#1638). A clock
+that reads before the last backup cannot tell how long ago that was: the
+shipper uploads a backup at once and measures the next intervals from it.
+It deletes backups whose names are older than
+`privacy.keystore_backup_retention` by its clock and always keeps the
+newest; a backup named ahead of a clock that stepped back stays until the
+clock has passed its name by that window.
+A restore takes the **newest** backup, the largest name, not the newest
+before the snapshot:
 keys are only ever added, so a backup shipped after the snapshot holds every
 key its values need, while one from before the snapshot can lack the keys of
 the newest subjects (v0.1 quickstart walk 4). The erasures the restored log
 records after that backup are applied again to it, through their key
 version, and every sealed value in the restored state and log must then
 have its key or be erased, or the restore fails with `KEYSTORE_INCOMPLETE`
-before it writes. The shipper's change stamp covers the keystore's WAL, so
+before it writes. That refusal names the backup it opened and the bucket's
+backups with smaller names, if there are any: the shipper of an earlier
+release named backups by its clock alone, so after its clock had stepped
+back it could file a later keyset under a smaller name.
+The shipper's change stamp covers the keystore's WAL, so
 a new key ships within a minute rather than after the next checkpoint. This
 retention is what makes erasure complete (§6.7).
 
@@ -679,8 +692,10 @@ Where the code differs from the sections above:
   the API). The shipper's next round deletes the matching remote
   snapshots, manifest first, because they are no longer local.
 - **Keystore backup shipping (§10).** `ship_loop` uploads
-  `keystore/<wall_ms>.bin` (the `export_backup` bytes, not zstd) after a
-  keystore change, at most once a minute, and once a day. Backups older
+  `keystore/<name>.bin` (the `export_backup` bytes, not zstd; the name is
+  the wall time, or one more than the bucket's largest name when the clock
+  reads earlier) after a keystore change, at most once a minute, and once a
+  day, and at once when the clock reads before the last backup. Backups older
   than the published retention are deleted; the newest is kept. The
   master key is never uploaded. `restore` installs the newest backup into
   `keys/keystore.db`, with the log's later erasures applied again, after
