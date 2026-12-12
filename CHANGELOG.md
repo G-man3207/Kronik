@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A gVisor checkpoint measures the data directory once the sandbox is
+  paused (#1597).** A checkpoint compared the actor's data directory with
+  the room above `[log] disk_reserve` before `runsc pause`, while the
+  sandbox could still write it, and then copied whatever was there after
+  the pause: a guest that grew `/data` in between made the checkpoint's
+  copy go past the reserve. A directory it could not read counted as
+  empty. The paused data directory is now measured again before it is
+  copied; a tree that no longer fits is not copied, the sandbox is
+  resumed, and the error names `disk_reserve`. A data directory that
+  cannot be read fails the checkpoint. A tree that fits is checkpointed as
+  before.
+
 - **A start that unpacks an image is held to `[log] disk_reserve`
   (#1596).** `foreign add` checks the reserve against the image's
   compressed layers, and a start then unpacked the rootfs with no room
