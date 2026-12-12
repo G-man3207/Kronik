@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A proposal describes the diff file it saved after a promote's switch
+  gives up (#1607).** A promote that the policy allowed kept its catch-up
+  diff's hash, summary, sample and verified LSN in memory only, until the
+  switch succeeded. A switch that gave up otherwise (the request revoked
+  while waiting for the deploy lock or the turn-commit gate, a failed log
+  barrier), or a rollback via replay refused below `[log] disk_reserve`,
+  left `proposal show` on a diff that `diff show` did not serve. The admin
+  UI's approval was refused with `APPROVAL_DIFF_MISMATCH`, and an approve
+  without `diff_hash` recorded the file's hash next to the unsaved verified
+  LSN and an approval a later promote took as an exact match. The diff is
+  now saved before the switch (before the disk check for a rollback via
+  replay), and an approval records the hash and verified LSN of the file
+  it read.
+
 - **A failed catch-up call to a fork's sandbox copy fails the replay
   (#1606).** A fork brings each copy of a `fork_mode = "sandbox"` foreign
   actor up to the fork point by sending it main's recorded calls. A call
