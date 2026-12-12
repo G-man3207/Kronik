@@ -6,6 +6,9 @@
  * after a newer one:
  * - an actor filter's answer after the next filter's does not replace the
  *   list the field names;
+ * - a filter clears the open actor's history, and an "Older turns" answer
+ *   in flight when it was submitted does not fill the section (issue 1623);
+ *   Next actors and First actors keep the open history;
  * - a dead-letter Next that was in flight when a resend reloaded the list
  *   does not replace that reload, so "Resent as" stays as the server has it;
  * - a 401 (with a JSON body or without one) to a real resend sent with the
@@ -65,7 +68,16 @@ function answer(req, url, body) {
   }
   if (url.pathname === '/v1/actors') {
     const kind = url.searchParams.get('kind') || 'counter';
-    return { status: 200, body: { actors: [{ kind, key: 'a1', schema_version: 1, turns: 1, last_turn_id: 'main:1', sql: false }], next: null } };
+    // Two pages of one actor each: a1, then a2 after Next.
+    const key = url.searchParams.get('after') ? 'a2' : 'a1';
+    return { status: 200, body: { actors: [{ kind, key, schema_version: 1, turns: 2, last_turn_id: 'main:2', sql: false }], next: key === 'a1' ? `${kind}/a1` : null } };
+  }
+  const history = url.pathname.match(/^\/v1\/actors\/([^/]+)\/([^/]+)\/history$/);
+  if (history) {
+    // Two pages of one turn each: main:2, then main:1 before it.
+    const lsn = url.searchParams.get('before') ? 1 : 2;
+    const turns = [{ turn_id: `main:${lsn}`, lsn, logical_time_ms: lsn, input: { type: 'message', summary: `${history[1]}/${history[2]}` }, outcome: 'ok', writes: [], sql_changes: 0, fuel_used: 1, effects: 0 }];
+    return { status: 200, body: { turns, next: lsn === 2 ? '2' : null } };
   }
   if (url.pathname === '/v1/dead-letters') {
     listAuth.push(req.headers.authorization || null);
@@ -165,6 +177,42 @@ async function main() {
     v = await evaluate(READ('actors'));
     assert.deepEqual(v.rows.map((row) => row[0]), ['fast/a1'], 'the older filter replaced the newer one');
     assert.equal(await evaluate(`document.getElementById('actor-kind').value`), 'fast');
+
+    // A filter clears the open actor's history; paging the actor list keeps it.
+    const PROMPT = { heading: 'Actor history', text: 'Actor historySelect an actor to read its turns.', buttons: [] };
+    const HISTORY = `(() => {
+      const node = document.getElementById('actor-history');
+      return { heading: node.querySelector('h2')?.textContent, text: node.textContent, buttons: [...node.querySelectorAll('button[id]')].map((b) => b.id), status: document.getElementById('status')?.textContent };
+    })()`;
+    const openActor = async (name) => {
+      await evaluate(`[...document.querySelectorAll('[data-testid="actor-open"]')].find((b) => b.textContent === ${JSON.stringify(name)}).click()`);
+      return until(HISTORY, (x) => x.heading === `Actor history: ${name}` && x.buttons.includes('history-next'), `open ${name}`);
+    };
+    const prompt = (x) => ({ heading: x.heading, text: x.text, buttons: x.buttons });
+    v = await openActor('fast/a1');
+    assert.deepEqual(v.buttons, ['history-next']);
+    await evaluate(`document.getElementById('actors-next').click()`);
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'fast/a2', 'Next actors');
+    await evaluate(`document.getElementById('actors-first').click()`);
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'fast/a1' && x.buttons.includes('actors-next'), 'First actors');
+    v = await evaluate(HISTORY);
+    assert.equal(v.heading, 'Actor history: fast/a1', 'paging the actor list cleared the open history');
+    assert.deepEqual(v.buttons, ['history-next']);
+    await filter('other');
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'other filter');
+    assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'the filter left the previous actor\'s history');
+
+    // An "Older turns" answer in flight when a filter is submitted.
+    await filter('fast');
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'fast/a1', 'fast filter again');
+    await openActor('fast/a1');
+    const older = hold('GET /v1/actors/fast/a1/history?limit=50&before=2');
+    await evaluate(`document.getElementById('history-next').click()`);
+    await older.arrived;
+    await filter('other');
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'filter during Older turns');
+    await release(older, '/fast/a1/history');
+    assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'an older history answer filled the section after the filter');
 
     // A Next in flight while a resend reloads the first page.
     await evaluate(`location.hash = '#deadletters'`);
