@@ -382,6 +382,9 @@ downloaded, checked and written in `<data-dir>/.restore` first, so a check
 that fails leaves the directory as it was:
 - a backup in the bucket and the key missing or another one:
   `MASTER_KEY_MISSING` or `MASTER_KEY_MISMATCH`;
+- a keystore backup larger than 4 GiB, or a KMS source's wrapped master
+  key larger than 1 MiB, in an S3 bucket as in a `file://` one: `BAD_REQUEST`,
+  before the object is read;
 - a sealed value whose key no backup provides (or sealed values and no
   backup at all): `KEYSTORE_INCOMPLETE`;
 - a blob that the snapshot's state or a restored record references and the

@@ -461,6 +461,40 @@ impl Remote {
         ))
     }
 
+    /// The object under `rel` as the store sends it, one GET as
+    /// [`Remote::get`] makes: `each` takes every piece in turn, so the object
+    /// is never held whole (#1631). One that the store says is larger than
+    /// `max` bytes is refused before any of it is read, and one that turns
+    /// out larger once it passes `max`.
+    async fn get_each(
+        &self,
+        rel: &str,
+        max: u64,
+        mut each: impl FnMut(&[u8]) -> Result<(), ShipError>,
+    ) -> Result<(), ShipError> {
+        let larger =
+            || ShipError::Restore(format!("the bucket's {rel} is larger than {max} bytes"));
+        let response = self
+            .store
+            .get(&self.key(rel))
+            .await
+            .map_err(|e| self.store_error(e))?;
+        if response.meta.size > max {
+            return Err(larger());
+        }
+        let mut read = 0u64;
+        let mut pieces = response.into_stream();
+        while let Some(piece) = std::future::poll_fn(|cx| pieces.as_mut().poll_next(cx)).await {
+            let piece = piece.map_err(|e| self.store_error(e))?;
+            read += piece.len() as u64;
+            if read > max {
+                return Err(larger());
+            }
+            each(&piece)?;
+        }
+        Ok(())
+    }
+
     /// Object names directly under `rel/` and sub-directory names.
     pub async fn list(&self, rel: &str) -> Result<(Vec<String>, Vec<String>), ShipError> {
         let prefix = self.key(rel);
@@ -1564,8 +1598,9 @@ pub enum Bucket<'a> {
     Local(kronik_privacy::owned_tree::Dir),
 }
 
-/// The largest objects the root phase reads from a local bucket into root's
-/// memory: a keystore backup, and a wrapped key (a small JSON document).
+/// The largest objects the root phase reads from a bucket, local or remote,
+/// into root's memory: a keystore backup, and a wrapped key (a small JSON
+/// document).
 const KEYSTORE_MAX_BYTES: u64 = 4 << 30;
 const WRAPPED_MAX_BYTES: u64 = 1 << 20;
 
@@ -1627,15 +1662,22 @@ impl Bucket<'_> {
         Ok(Some((dir, name)))
     }
 
-    /// The object `rel`, or `None` when there is none; from a local bucket at
-    /// most `max` bytes.
+    /// The object `rel`, or `None` when there is none; at most `max` bytes,
+    /// from a remote bucket as from a local one (#1631).
     async fn get(&self, rel: &str, max: u64) -> Result<Option<Vec<u8>>, ShipError> {
         match self {
-            Bucket::Remote(remote) => match remote.get(rel).await {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(ShipError::Store(object_store::Error::NotFound { .. })) => Ok(None),
-                Err(e) => Err(e),
-            },
+            Bucket::Remote(remote) => {
+                let mut bytes = Vec::new();
+                let read = remote.get_each(rel, max, |piece| {
+                    bytes.extend_from_slice(piece);
+                    Ok(())
+                });
+                match read.await {
+                    Ok(()) => Ok(Some(bytes)),
+                    Err(ShipError::Store(object_store::Error::NotFound { .. })) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
             Bucket::Local(root) => {
                 let Some((dir, name)) = Self::local_parent(root, rel)? else {
                     return Ok(None);
