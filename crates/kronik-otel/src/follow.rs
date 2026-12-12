@@ -24,6 +24,11 @@ use crate::cursor::{Control, Cursors, Entry, Generation};
 pub enum Delivery {
     /// Acknowledged: the cursor moves past the batch.
     Delivered,
+    /// Acknowledged, but the batch was one page of its records and more of
+    /// them follow (#1634): the cursor stays, the sink's checkpoint at that
+    /// same cursor saves how far the page went, and the same records are
+    /// prepared again for their next page.
+    Partial,
     /// Refused for good (OTLP 400): the cursor moves past it, counted in
     /// `kronik_export_dropped_total`. `code` is shown in the status.
     Dropped { code: String },
@@ -877,6 +882,218 @@ mod retained_file_tests {
         assert_eq!(lock(&probe.delivered).clone(), [(1, 1), (1, 1)]);
     }
 
+    /// A sink that delivers the record at `at` in `pages` pages (#1634). A
+    /// page's delivery is `Partial` until the last one, and the page it
+    /// prepares moves on only once the follower's checkpoint after a
+    /// `Partial` is committed, as a webhook's subindex does.
+    #[derive(Clone, Default)]
+    struct Paged {
+        at: Lsn,
+        pages: u32,
+        page: Arc<std::sync::atomic::AtomicU32>,
+        partial: Arc<AtomicBool>,
+        delivered: Arc<Mutex<Vec<(Lsn, u32)>>>,
+        committed: Arc<Mutex<Vec<Lsn>>>,
+    }
+    impl Sink for Paged {
+        type Batch = (Lsn, u32);
+
+        async fn prepare(
+            &mut self,
+            records: &[(pb::ActorSource, Committed)],
+            _generation: Generation,
+            _reader: &ShardReader,
+            _snapshot: &CertifiedSecretSnapshot,
+            _original: AuthLease,
+        ) -> Result<(Lsn, u32), String> {
+            let lsn = records.first().map_or(0, |(_, c)| c.lsn);
+            let page = if lsn == self.at {
+                self.page.load(Ordering::SeqCst)
+            } else {
+                0
+            };
+            Ok((lsn, page))
+        }
+
+        async fn deliver(&mut self, batch: &(Lsn, u32), _original: AuthLease) -> Delivery {
+            lock(&self.delivered).push(*batch);
+            let more = batch.0 == self.at && batch.1 + 1 < self.pages;
+            self.partial.store(more, Ordering::SeqCst);
+            if more {
+                Delivery::Partial
+            } else {
+                Delivery::Delivered
+            }
+        }
+
+        fn committed(&mut self, lsn: Lsn, _generation: Generation, _rewind_pending: bool) {
+            lock(&self.committed).push(lsn);
+            if self.partial.swap(false, Ordering::SeqCst) {
+                self.page.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    // #1634: a delivery of one page of its record keeps the cursor before
+    // that record. The follower checkpoints there, prepares the record again
+    // for its next page, and moves past it after the last page.
+    #[tokio::test]
+    async fn a_partial_delivery_prepares_the_same_record_for_its_next_page() {
+        let data = tempfile::tempdir().unwrap();
+        let (node, original, audit, _) =
+            node_with_secret(data.path(), "first", b"first", "records to follow").await;
+        node.secret_set(
+            "second",
+            b"second".to_vec(),
+            &audit,
+            false,
+            original.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        settled(&node).await;
+        let applied = node.applied_lsn();
+        assert!(applied >= 3, "{applied}");
+        let env = node.env().clone();
+        let cursors = Arc::new(Cursors::load(env.clone(), data.path()).await.unwrap());
+        let stream = Stream::new("paged", true, String::new(), 0, cursors);
+        let sink = Paged {
+            at: 2,
+            pages: 3,
+            ..Paged::default()
+        };
+        stream.own_task(env.spawn(
+            "paged-follow",
+            follow(
+                node.clone(),
+                stream.clone(),
+                Options {
+                    batch: 1,
+                    interval: Duration::from_millis(10),
+                },
+                sink.clone(),
+                original,
+            ),
+        ));
+        env.timeout(Duration::from_secs(20), async {
+            while stream.progress().cursor < applied {
+                env.clock.sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stream.stop_and_join().await.unwrap();
+        // Each page once and in order, then the records after it.
+        let delivered = lock(&sink.delivered).clone();
+        let mut pages: Vec<(Lsn, u32)> = (1..=applied).map(|lsn| (lsn, 0)).collect();
+        pages.splice(2..2, [(2, 1), (2, 2)]);
+        assert!(delivered.starts_with(&pages), "{delivered:?}");
+        // The first two pages are checkpointed at the cursor before record 2.
+        let committed = lock(&sink.committed).clone();
+        let mut cursors: Vec<Lsn> = (1..=applied).collect();
+        cursors.splice(1..1, [1, 1]);
+        assert!(committed.starts_with(&cursors), "{committed:?}");
+        assert!(stream.progress().last_error.is_none());
+    }
+
+    /// A sink whose record at `at` holds one event too large to deliver.
+    #[derive(Clone, Default)]
+    struct Oversize {
+        at: Lsn,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+        delivered: Arc<Mutex<Vec<Lsn>>>,
+    }
+    impl Sink for Oversize {
+        type Batch = Lsn;
+
+        async fn prepare(
+            &mut self,
+            records: &[(pb::ActorSource, Committed)],
+            _generation: Generation,
+            _reader: &ShardReader,
+            _snapshot: &CertifiedSecretSnapshot,
+            _original: AuthLease,
+        ) -> Result<Lsn, String> {
+            let lsn = records.first().map_or(0, |(_, c)| c.lsn);
+            if lsn == self.at {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                return Err(TOO_LARGE.into());
+            }
+            Ok(lsn)
+        }
+
+        async fn deliver(&mut self, batch: &Lsn, _original: AuthLease) -> Delivery {
+            lock(&self.delivered).push(*batch);
+            Delivery::Delivered
+        }
+    }
+
+    // #1634: a record with an event too large to deliver is not prepared
+    // again on a timer. The stream shows `webhook_limit` and waits at it
+    // until a replay, which prepares it again and waits there again.
+    #[tokio::test]
+    async fn an_event_too_large_to_deliver_waits_for_a_replay() {
+        let data = tempfile::tempdir().unwrap();
+        let (node, original, audit, _) =
+            node_with_secret(data.path(), "first", b"first", "records to follow").await;
+        node.secret_set(
+            "second",
+            b"second".to_vec(),
+            &audit,
+            false,
+            original.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        settled(&node).await;
+        let env = node.env().clone();
+        let cursors = Arc::new(Cursors::load(env.clone(), data.path()).await.unwrap());
+        let stream = Stream::new("oversize", true, String::new(), 0, cursors);
+        let sink = Oversize {
+            at: 2,
+            ..Oversize::default()
+        };
+        stream.own_task(env.spawn(
+            "oversize-follow",
+            follow(
+                node.clone(),
+                stream.clone(),
+                Options {
+                    batch: 1,
+                    interval: Duration::from_millis(10),
+                },
+                sink.clone(),
+                original.clone(),
+            ),
+        ));
+        let asked_for = |n: usize| {
+            let (env, asked) = (env.clone(), sink.asked.clone());
+            async move {
+                env.timeout(Duration::from_secs(20), async {
+                    while asked.load(Ordering::SeqCst) < n {
+                        env.clock.sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        asked_for(1).await;
+        // Any other preparation failure is retried after MAX_PREPARE_BACKOFF.
+        env.clock.sleep(MAX_PREPARE_BACKOFF * 2).await;
+        assert_eq!(sink.asked.load(Ordering::SeqCst), 1, "prepared again");
+        let progress = stream.progress();
+        assert_eq!(progress.cursor, 1);
+        assert_eq!(progress.last_error.as_deref(), Some(TOO_LARGE));
+
+        stream.rewind(&node, 0, original).await.unwrap();
+        asked_for(2).await;
+        stream.stop_and_join().await.unwrap();
+        assert_eq!(lock(&sink.delivered).clone(), [1, 1]);
+    }
+
     /// Another shard's log, served from records read before the test looks,
     /// whose group committed one record more than its node serves.
     struct Served {
@@ -1476,6 +1693,11 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub const MAX_PREPARE_BACKOFF: Duration = Duration::from_secs(1);
 /// A `Retry-After` longer than this is cut to it.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+/// The [`Sink::prepare`] error of records that hold one event larger than a
+/// delivery may carry (a webhook's 1 MiB). Preparing them again gives the
+/// same error, so the stream shows it and waits at them until a replay or a
+/// restart, as at a page another shard cannot send (#1516, #1634).
+pub const TOO_LARGE: &str = "webhook_limit";
 /// At most this many encoded record bytes per batch (review M3): a
 /// backlog of large turn records must not pile up in memory (a record can
 /// be 128 MiB). A larger record goes alone.
@@ -1857,19 +2079,32 @@ async fn follow_log<S: Sink + 'static>(
         }
         let upto = records.last().map_or(upto, |(_, record)| record.lsn);
         let count = records.len() as u64;
-        let mut prepared = match sink
+        let prepared = sink
             .lock()
             .await
             .prepare(&records, generation, &reader, &snapshot, retained.clone())
-            .await
-        {
+            .await;
+        let mut prepared = match prepared {
             Ok(batch) => {
                 prepare_backoff = FIRST_BACKOFF;
                 batch
             }
             Err(code) => {
+                let held = code == TOO_LARGE;
                 failure(&stream, code);
                 lag(cursor);
+                // The same records would fail the same way: wait at them,
+                // holding neither a reader nor the records, until a replay
+                // or a restart (#1634).
+                if held {
+                    drop((reader, retained, snapshot, records));
+                    tokio::select! {
+                        biased;
+                        () = stream.stopped() => return,
+                        () = original.cancelled() => return,
+                        () = stream.rewound.notified() => continue,
+                    }
+                }
                 pause(&env, &stream, prepare_backoff).await;
                 prepare_backoff = (prepare_backoff * 2).min(MAX_PREPARE_BACKOFF);
                 continue;
@@ -1882,6 +2117,8 @@ async fn follow_log<S: Sink + 'static>(
         // retained publication is judged for the last time: whatever the
         // check says, it is not the publication to deliver with.
         let mut refused = false;
+        // The delivery acknowledged a page of the records, not all of them.
+        let mut partial = false;
         loop {
             if stream.is_stopping() {
                 return;
@@ -1937,6 +2174,10 @@ async fn follow_log<S: Sink + 'static>(
             }
             match delivery {
                 Delivery::Delivered => break,
+                Delivery::Partial => {
+                    partial = true;
+                    break;
+                }
                 Delivery::Dropped { code } => {
                     tracing::warn!(
                         stream = name,
@@ -2038,17 +2279,23 @@ async fn follow_log<S: Sink + 'static>(
                 prepared = refreshed;
                 retained = replacement;
             }
+            // A page stays at the cursor: its records are read again for
+            // their next page.
             let candidate = Entry {
-                lsn: upto,
+                lsn: if partial { cursor } else { upto },
                 control: entry.control,
                 ..Entry::default()
             };
             match checkpoint(&node, &stream, &sink, candidate, retained.clone()).await {
                 Ok(saved) => {
                     entry = saved;
-                    resume = records
-                        .last()
-                        .map(|(_, record)| ExportResume::after(record));
+                    resume = if partial {
+                        records.first().map(|(_, record)| ExportResume::at(record))
+                    } else {
+                        records
+                            .last()
+                            .map(|(_, record)| ExportResume::after(record))
+                    };
                     break;
                 }
                 Err(code) => {
@@ -2057,6 +2304,13 @@ async fn follow_log<S: Sink + 'static>(
                     prepare_backoff = (prepare_backoff * 2).min(MAX_PREPARE_BACKOFF);
                 }
             }
+        }
+        if partial {
+            // The records are not done: a gap found after them while a page
+            // was retried does not cover them. If retention deletes them
+            // before their next page, that gap starts at the cursor (#1634).
+            noticed = noticed.min(cursor);
+            continue;
         }
         kronik_metrics::add("kronik_export_records_total", &labels, count);
         lag(entry.lsn);

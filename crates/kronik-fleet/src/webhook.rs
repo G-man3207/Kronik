@@ -834,7 +834,7 @@ impl Sink for Webhook {
                 original.clone(),
             );
             match self.deliver(&batch, disclosure).await {
-                Delivery::Delivered => {}
+                Delivery::Delivered | Delivery::Partial => {}
                 Delivery::Retry { code, .. } | Delivery::Dropped { code } => return Err(code),
             }
         }
