@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore: a zstd frame that does not decode is a damaged object, not a
+  disk error (#1636).** A bucket object whose zstd frame did not decode was
+  reported as an I/O error: `kronik restore` answered `BAD_REQUEST` with the
+  hint to check that the data directory is writable and has room, although
+  the object was damaged and the data directory had not been touched. Such
+  an object is now `STORAGE_CORRUPT`: the message names it, and the hint is
+  the damaged-object one, which says that nothing in the data directory was
+  replaced. An I/O error of the data directory, such as a full disk while
+  the restore stages, is still `BAD_REQUEST` with its hint.
+
 - **Restore: a segment object whose name is not 20 digits is refused
   (#1635).** Restore accepted any `segments/<n>.seg.zst` whose `<n>` parsed
   as an integer, counted its records toward the log's last LSN and wrote it
