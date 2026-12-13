@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An admin UI resend that returns after its form was replaced marks its
+  letter resent (#1722).** A real resend is not cancelled when its form
+  leaves the page (#250), but when it returned after the operator had
+  opened that dead letter again or another one, refreshed the view, or left
+  Dead letters and come back, only the status line said that it completed:
+  the letter kept no new turn, the list's "Resent as" stayed empty, and the
+  letter, open again, offered Resend, which the daemon refuses as
+  `DEAD_LETTER_ALREADY_RESENT`. Such a resend now marks its letter in the
+  Dead letters view on screen and reloads its list, and the letter, if it
+  is the one open, shows its new turn instead of Resend. A list reload that
+  fails then is reported as its own failure, not the resend's. A resend
+  that fails still marks nothing.
+
 - **Next and First in the admin UI's actor list keep the kind of the last
   filter (#1724).** Each page of the actor list read the kind field as it
   was when Next or First was pressed. After an edit of the field that was
