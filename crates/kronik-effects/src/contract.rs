@@ -195,18 +195,20 @@ impl Contract {
         best.map(|(_, _, item)| item)
     }
 
-    fn resolve<'a>(&'a self, schema: &'a Value, depth: usize) -> &'a Value {
+    /// The schema `schema`'s `$ref`s lead to within the `MAX_DEPTH - depth`
+    /// hops left, or `None`: a `$ref` that is not a `#` pointer or does not
+    /// point at a schema, or a chain that is still a `$ref` when the hops
+    /// run out.
+    fn resolve<'a>(&'a self, schema: &'a Value, depth: usize) -> Option<&'a Value> {
         let mut s = schema;
-        for _ in depth..MAX_DEPTH {
-            let Some(r) = s.get("$ref").and_then(Value::as_str) else {
-                return s;
-            };
-            match r.strip_prefix('#').and_then(|p| self.doc.pointer(p)) {
-                Some(next) => s = next,
-                None => return &Value::Null,
-            }
+        let mut hops = depth..MAX_DEPTH;
+        while let Some(r) = s.get("$ref").and_then(Value::as_str) {
+            hops.next()?;
+            s = r.strip_prefix('#').and_then(|p| self.doc.pointer(p))?;
         }
-        &Value::Null
+        // A schema is an object, or `true` (any value). `false` allows no
+        // value, and `null` or a string is no schema at all.
+        matches!(s, Value::Object(_) | Value::Bool(true)).then_some(s)
     }
 
     fn generate(&self, schema: &Value, draw: &mut Draw, depth: usize) -> Value {
@@ -219,8 +221,13 @@ impl Contract {
         }
         draw.nodes -= 1;
         if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+            // Without the schema it names there is nothing to satisfy.
+            let Some(resolved) = self.resolve(schema, depth) else {
+                draw.over = true;
+                return Value::Null;
+            };
             draw.path.push(r.to_owned());
-            let v = self.generate_resolved(self.resolve(schema, depth), draw, depth);
+            let v = self.generate_resolved(resolved, draw, depth);
             draw.path.pop();
             return v;
         }
@@ -734,11 +741,17 @@ mod tests {
     }
 
     fn fake_seeded(n: Value, seed: &[u8]) -> Option<Value> {
+        fake_among(serde_json::json!({"N": n}), seed)
+    }
+
+    /// The answer for `GET /x` whose schema is `N` of `schemas`, the
+    /// document's `components.schemas`.
+    fn fake_among(schemas: Value, seed: &[u8]) -> Option<Value> {
         let doc = serde_json::json!({
             "openapi": "3.0.3",
             "paths": {"/x": {"get": {"responses": {"200": {"content": {
                 "application/json": {"schema": {"$ref": "#/components/schemas/N"}}}}}}}},
-            "components": {"schemas": {"N": n}},
+            "components": {"schemas": schemas},
         });
         let c = Contract::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
         c.answer("GET", "https://h/x", seed)
@@ -792,6 +805,9 @@ mod tests {
         let required = serde_json::json!({"type": "object", "required": ["a", "b"],
             "properties": {"a": me, "b": me}});
         assert_eq!(fake(required), None);
+        // One reaches depth 16, rather than ending in `{}` at 15 (#1691).
+        let one = serde_json::json!({"type": "object", "required": ["a"], "properties": {"a": me}});
+        assert_eq!(fake(one), None);
         // Optional ones are left out.
         let optional = fake(serde_json::json!({"type": "object", "properties": {
             "child": me, "kids": {"type": "array", "items": me}, "v": {"type": "integer"}}}))
@@ -864,5 +880,56 @@ mod tests {
             fake(serde_json::json!({"type": "integer", "minimum": 5, "maximum": 1})),
             None
         );
+    }
+
+    /// #1691: a `$ref` that does not resolve within the depth budget gives
+    /// no answer, never `{}`; one that does is generated as its schema.
+    #[test]
+    fn a_ref_that_does_not_resolve_gives_no_answer() {
+        for n in [
+            // A pointer at nothing, and one that is not a `#` pointer.
+            serde_json::json!({"$ref": "#/components/schemas/Missing"}),
+            serde_json::json!({"$ref": "other.json#/components/schemas/N"}),
+            // A pointer at no schema: the `null` of an empty YAML entry, and
+            // `false`, which no value satisfies.
+            Value::Null,
+            serde_json::json!(false),
+            // A chain that is still a `$ref` when its hops run out: N
+            // names itself.
+            serde_json::json!({"$ref": "#/components/schemas/N"}),
+        ] {
+            assert_eq!(fake(n.clone()), None, "{n}");
+        }
+        // `true` allows any value.
+        assert!(fake(serde_json::json!(true)).is_some());
+        let leaf = serde_json::json!({"type": "string", "enum": ["ok"]});
+        // From depth 0 a chain has 16 hops, the first the response's `$ref`
+        // to N: 16 reach the leaf, 17 do not.
+        for (hops, want) in [(16, Some(serde_json::json!("ok"))), (17, None)] {
+            let name = |i: usize| if i == 1 { "N".into() } else { format!("C{i}") };
+            let mut schemas: Map<String, Value> = (1..hops)
+                .map(|i| {
+                    let next = format!("#/components/schemas/{}", name(i + 1));
+                    (name(i), serde_json::json!({ "$ref": next }))
+                })
+                .collect();
+            schemas.insert(name(hops), leaf.clone());
+            let v = fake_among(Value::Object(schemas), b"seed");
+            assert_eq!(v, want, "{hops} hops");
+        }
+        // Under 15 object wrappers the leaf's `$ref` is at depth 15, the
+        // deepest the generator goes.
+        for wrappers in [14, 15] {
+            let mut n = serde_json::json!({"$ref": "#/components/schemas/Leaf"});
+            for _ in 0..wrappers {
+                n = serde_json::json!({"type": "object", "properties": {"a": n}});
+            }
+            let mut v = fake_among(serde_json::json!({"N": n, "Leaf": leaf}), b"seed")
+                .unwrap_or_else(|| panic!("{wrappers} wrappers: no answer"));
+            for _ in 0..wrappers {
+                v = v["a"].take();
+            }
+            assert_eq!(v, "ok", "{wrappers} wrappers");
+        }
     }
 }
