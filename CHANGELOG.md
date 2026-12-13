@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A `wasi:http` request body that is not sent no longer spends the
+  turn's blob budgets (#1682).** A request body above the blob threshold
+  is stored as a blob while the guest writes it, and each piece the store
+  accepts counts against `blob_bytes_per_actor` and the turn's I/O budget
+  (fuel × 64). When the request was then not sent (the quota refused the
+  rest of the body, the store refused its finish, for instance when what
+  the scrubber held back did not fit, or the effect would not send a
+  header), the blob was dropped but those pieces stayed counted, so a later
+  `put` or writer in the turn that fitted its budget was `quota-exceeded`.
+  They now stop counting, as for a refused writer `finish` (#1481). A body
+  that is sent still counts its bytes and its finish.
+
 - **Secrets: after an unlink, a shard is not given a later version of
   the name (#1672).** On a cluster of several shards, a turn whose epoch
   was a `secret unlink`, or later but before the next `secret set` or
