@@ -834,7 +834,9 @@ impl Args {
     /// Only a JSON `true` chooses the proposal, and any other non-boolean is
     /// refused rather than read as false: false switches production back,
     /// with only the `promote` scope, for a caller who asked for a proposal
-    /// (#1357). The rebase body's arguments are checked the same way.
+    /// (#1357). The rebase body's arguments are checked the same way, and
+    /// without `by_replay` true they are refused, not dropped from a switch
+    /// back (#1718), as the CLI's `--mode` and `--threads` need `--by-replay`.
     fn rollback(&self) -> Result<Request, Value> {
         let Some(epoch) = self.0.get("deployment").and_then(Value::as_u64) else {
             return Err(bad_request(
@@ -858,11 +860,19 @@ impl Args {
                 ));
             }
         }
-        Ok(if self.0.get("by_replay") == Some(&Value::Bool(true)) {
-            self.post(
-                format!("/v1/deployments/{epoch}/rebase"),
-                &["mode", "threads"],
-            )
+        // The rebase's own arguments: a switch back refuses them.
+        const REBASE: [&str; 2] = ["mode", "threads"];
+        let by_replay = self.0.get("by_replay") == Some(&Value::Bool(true));
+        if !by_replay && let Some(key) = REBASE.into_iter().find(|key| self.0.contains_key(*key)) {
+            return Err(bad_request(
+                format!(
+                    "`{key}` is an argument of the rollback via replay: it needs `by_replay` true"
+                ),
+                "Set `by_replay` to true for a rollback via replay, or leave out `mode` and `threads` to switch back.",
+            ));
+        }
+        Ok(if by_replay {
+            self.post(format!("/v1/deployments/{epoch}/rebase"), &REBASE)
         } else {
             self.post(format!("/v1/deployments/{epoch}/rollback"), &[])
         })
@@ -1024,6 +1034,36 @@ mod tests {
             let mut value = json!({"deployment": 3, "by_replay": true});
             value[key] = wrong;
             let error = path(value.clone()).unwrap_err();
+            assert_eq!(error["error"]["code"], "BAD_REQUEST", "{value}");
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&format!("`{key}`")), "{value}: {message}");
+        }
+    }
+
+    /// #1718: `mode` and `threads` are the rebase's. Without `by_replay`
+    /// true they are a tool error before any route, not dropped from a
+    /// switch back of production.
+    #[test]
+    fn rollback_refuses_rebase_arguments_without_by_replay() {
+        for (key, value) in [
+            (
+                "mode",
+                json!({"deployment": 3, "mode": "both", "reason": "r"}),
+            ),
+            (
+                "mode",
+                json!({"deployment": 3, "by_replay": false, "mode": "continuous", "dry_run": true}),
+            ),
+            (
+                "threads",
+                json!({"deployment": 3, "by_replay": false, "threads": 4, "reason": "r"}),
+            ),
+            ("threads", json!({"deployment": 3, "threads": 1})),
+        ] {
+            let error = args(value.clone())
+                .rollback()
+                .map(|request| request.path)
+                .unwrap_err();
             assert_eq!(error["error"]["code"], "BAD_REQUEST", "{value}");
             let message = error["error"]["message"].as_str().unwrap();
             assert!(message.contains(&format!("`{key}`")), "{value}: {message}");

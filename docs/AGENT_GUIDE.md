@@ -238,7 +238,8 @@ which also needs the `promote` scope. When that deployment migrated state,
 and `pii:read` scopes: it replays on full data, so a token without `pii:read`
 gets `SCOPE_MISSING` and a human creates it): a rebase proposal `r-...` whose diff shows the old code's state and
 the effects that cannot be undone; it needs a human's approval, then
-`promote`.
+`promote`. `mode` and `threads` are arguments of that replay only: without
+`by_replay: true` they are refused with `BAD_REQUEST`, and nothing switches.
 
 ## Large bodies and blobs
 
