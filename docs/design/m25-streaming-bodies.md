@@ -309,12 +309,19 @@ and new components.
   do not fit what is left of either is `quota-exceeded` or `FUEL_EXHAUSTED`
   and stores nothing; a writer whose scrubber has taken in a refused chunk
   stores nothing more, and its later writes and its finish are
-  `quota-exceeded`. A `finish` the store refuses (`erased` or
-  `quota-exceeded`) keeps no blob, so, as for a refused `put`, the bytes
-  the writer's chunks counted no longer count against either; the writer
-  stays finished. The same holds for a spooled `wasi:http` request body
-  that is not sent (§7.6): the bytes the store kept of it stop counting
-  (#1682).
+  `quota-exceeded`. When the store refused that chunk for the room the turn
+  gave it, it has discarded the writer, with its part file and what the
+  earlier chunks stored there, so the bytes they counted stop counting
+  against either at that `write`, once, whether the guest then drops the
+  writer or finishes it (#1683). A writer that still has its part file
+  keeps the charge of its chunks when it is dropped: one that scrubs
+  nothing, and one whose scrubber stopped first, at the writer's own limit
+  of `blob_bytes_per_actor` bytes. A `finish` the store refuses
+  (`erased` or `quota-exceeded`) keeps no blob, so, as for a refused `put`,
+  the bytes the writer's chunks counted no longer count against either;
+  the writer stays finished. The same holds for a spooled `wasi:http`
+  request body that is not sent (§7.6): the bytes the store kept of it
+  stop counting (#1682).
 - A turn holds at most 64 writers open at once (`MAX_OPEN_WRITERS`); the
   constructor cannot return an error, so another traps. A writer creates its
   part file with its first full frame and writes every frame when it is
