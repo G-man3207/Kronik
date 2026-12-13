@@ -1722,3 +1722,79 @@ fn a_failed_erasure_commit_during_an_open_turn_keeps_the_actor_indexed() {
         assert_eq!(node.pending_erasures().await.unwrap(), 0);
     });
 }
+
+/// #1670: what a catch-up from the log sends the gateway's hub of a record's
+/// frames, with privacy mode on. While an erasure holds its keystore delete,
+/// its mark already set, a frame of its subject goes as the erasure's
+/// tombstone although the key still opens it, as the live delivery sends
+/// it, and a frame of another subject as its plaintext. A value that does
+/// not open for a reason other than the erasure still fails the catch-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_up_after_an_erasure_began_sends_its_tombstones() {
+    use crate::connections::remote::catch_up_ops;
+    let dir = tempfile::tempdir().unwrap();
+    let node = counter_node(dir.path()).await;
+    let authority = node.local_operator_authority().unwrap();
+    node.set_privacy_mode(pb::PrivacyState::On, audit(), false, authority)
+        .await
+        .unwrap();
+    let fill = |b: &mut [u8]| b.fill(7);
+    let send = |subject: &str, text: &[u8]| {
+        let mut data = pb::Sealable::new_plain(Some(subject.into()), text.to_vec());
+        node.sealer().seal_value(&mut data, &fill, 1).unwrap();
+        pb::ConnectionOp {
+            connections: vec!["c-1".into()],
+            seqs: vec![0],
+            op: Some(pb::connection_op::Op::Send(pb::Frame {
+                kind: pb::frame::Kind::Text as i32,
+                data: Some(data),
+                ..Default::default()
+            })),
+            dropped: vec![],
+        }
+    };
+    let recorded = vec![send("user:1", b"NEEDLE"), send("user:2", b"OTHER")];
+    // A record from before the erasure.
+    let lsn = node.applied_lsn();
+    let sent = |ops: &[pb::ConnectionOp]| -> Vec<pb::Sealable> {
+        ops.iter()
+            .map(|op| match &op.op {
+                Some(pb::connection_op::Op::Send(f)) => f.data.clone().unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let plain = |b: &[u8]| Some(pb::sealable::Value::Plain(b.to_vec()));
+
+    let mut ops = recorded.clone();
+    catch_up_ops(&node, lsn, &mut ops).unwrap();
+    let ops = sent(&ops);
+    assert_eq!(ops[0].value, plain(b"NEEDLE"));
+    assert_eq!(ops[1].value, plain(b"OTHER"));
+
+    let mut during = recorded.clone();
+    let (version, fence) = node
+        .erase_keys("user:1", || {
+            catch_up_ops(&node, lsn, &mut during)?;
+            node.sealer()
+                .erase("user:1", 0)
+                .map_err(|e| kronik_core::error::ApiError::new(ErrorCode::Internal, e.to_string()))
+        })
+        .await
+        .unwrap();
+    drop(fence);
+    assert_eq!(version, 1);
+    let during = sent(&during);
+    assert!(kronik_privacy::sealer::is_erased(&during[0]), "{during:?}");
+    assert_eq!(during[1].value, plain(b"OTHER"));
+
+    // A value sealed under a key version the keystore does not have.
+    let mut missing = recorded.clone();
+    if let Some(pb::connection_op::Op::Send(f)) = &mut missing[1].op
+        && let Some(pb::sealable::Value::Sealed(x)) = &mut f.data.as_mut().unwrap().value
+    {
+        x.key_version = 9;
+    }
+    let e = catch_up_ops(&node, lsn, &mut missing).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Internal, "{e}");
+}

@@ -749,22 +749,7 @@ impl Edge {
             for op in &mut call.ops {
                 op.dropped.clear();
             }
-            // The live turn handed the hub its operations before they were
-            // sealed: the hub gets the same plaintext, or the tombstone of a
-            // subject erased since. A value that does not open is not sent
-            // as an empty frame; the catch-up fails and is tried again.
-            let mut unreadable = None;
-            kronik_proto::sealables::connection_ops_mut(&mut call.ops, &mut |s| {
-                if let Err(e) = node.sealer().unseal_sent(s) {
-                    unreadable.get_or_insert(e);
-                }
-            });
-            if let Some(e) = unreadable {
-                return Err(ApiError::new(
-                    ErrorCode::Internal,
-                    format!("the operations of the record at LSN {lsn}: {e}"),
-                ));
-            }
+            catch_up_ops(node, lsn, &mut call.ops)?;
             let answer = self
                 .ask(session.to_owned(), Ask::Deliver(Box::new(call)))
                 .await?;
@@ -772,6 +757,36 @@ impl Edge {
         }
         Ok(lost)
     }
+}
+
+/// The operations of the record at `lsn` as a catch-up sends them to the
+/// hub. The live turn handed the hub its operations before they were
+/// sealed: the hub gets the same plaintext, or the tombstone of a subject
+/// erased since. That is a value whose key is gone, and, as at each try of
+/// the live delivery, any value of a subject whose erasure this node knows
+/// of and the record predates: one in clear (privacy mode off), and one
+/// whose key still opens it because the erasure has not deleted the keys
+/// yet (#1670). A value that does not open is not sent as an empty frame;
+/// the catch-up fails and is tried again.
+pub(crate) fn catch_up_ops(
+    node: &Node,
+    lsn: u64,
+    ops: &mut [pb::ConnectionOp],
+) -> Result<(), ApiError> {
+    let mut unreadable = None;
+    kronik_proto::sealables::connection_ops_mut(ops, &mut |s| {
+        if let Err(e) = node.sealer().unseal_sent(s) {
+            unreadable.get_or_insert(e);
+        }
+    });
+    if let Some(e) = unreadable {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            format!("the operations of the record at LSN {lsn}: {e}"),
+        ));
+    }
+    lock(&node.erasure_marks).tombstone_connection_ops(Born::Lsn(lsn), ops);
+    Ok(())
 }
 
 /// A [`Deliver`] of the record at `lsn`: its open without the request, and

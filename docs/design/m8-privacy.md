@@ -233,7 +233,12 @@ without it.
      newer key. The frames, closes and answer are checked again as they are
      handed over after the fence is dropped, at each try of a shard's
      delivery to the gateway's hub included: an erasure that begins and
-     returns while they wait still turns them into tombstones (#1549).
+     returns while they wait still turns them into tombstones (#1549). A
+     shard's catch-up, which reads frames and closes back from its records
+     when the hub missed them, checks them the same way, born at the
+     record's LSN: in clear (mode `off`), or still openable because the
+     erasure has not deleted the keys yet, a value that predates the
+     erasure goes as its tombstone (#1670).
    - The deletes in an actor database wait for a turn of the actor that has
      its savepoint open, and run right after the turn's end rolls it back:
      run inside it, they were rolled back with it (and recorded by its
