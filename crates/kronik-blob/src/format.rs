@@ -96,9 +96,20 @@ pub fn overhead(sealed: bool) -> usize {
     }
 }
 
+// Even u64::MAX plaintext bytes take at most 2^48 frames of up to 16
+// overhead bytes each. Only adding the plaintext size can overflow.
+fn file_overhead(size: u64, sealed: bool) -> u64 {
+    HEADER_LEN as u64 + frame_count(size, sealed) * overhead(sealed) as u64
+}
+
 /// The exact length of a blob file of `size` plaintext bytes.
 pub fn file_len(size: u64, sealed: bool) -> u64 {
-    HEADER_LEN as u64 + size + frame_count(size, sealed) * overhead(sealed) as u64
+    size + file_overhead(size, sealed)
+}
+
+/// As [`file_len`], but for an untrusted size that may overflow the length.
+pub fn checked_file_len(size: u64, sealed: bool) -> Option<u64> {
+    size.checked_add(file_overhead(size, sealed))
 }
 
 impl Header {
@@ -372,6 +383,9 @@ mod tests {
         assert_eq!(file_len(0, false), 512);
         assert_eq!(file_len(0, true), 512 + 16);
         assert_eq!(file_len(65_537, false), 512 + 65_537 + 8);
+        assert_eq!(checked_file_len(0, true), Some(512 + 16));
+        assert_eq!(checked_file_len(65_537, true), Some(512 + 65_537 + 32));
+        assert_eq!(checked_file_len(u64::MAX - HEADER_LEN as u64, true), None);
         let h = header(false);
         assert_eq!(h.frames(), 4);
         assert_eq!(h.frame_plain_len(0), 65_536);

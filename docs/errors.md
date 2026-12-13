@@ -223,6 +223,11 @@ while a record within retention refers to it, so this is never expected. It
 can follow a restore that was told to go on without some blobs
 (`--allow-missing-blobs`), or files removed from the data directory by hand.
 
+`kronik restore` also reports this code when a referenced blob is missing
+from the bucket or fails verification. It skips the download if the object
+is larger than the reference allows or the file length would overflow.
+Replace the damaged object from a good backup before retrying.
+
 A turn that needed the blob before its first effect is not recorded; an HTTP
 client gets `500 BLOB_MISSING`. Nothing else is affected. A turn that already
 made effects, also one a crash left open, is closed as failed with this code
