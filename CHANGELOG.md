@@ -6,6 +6,25 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Secrets: a committed delete is published when a later write of the
+  name failed (#1671).** A built-in `secret delete` that committed in
+  `secrets.db` and then failed its directory sync was published by the
+  secret cycle without a restart (#1469) only while it was the newest
+  version of its name. A `secret set` of the name that failed after it left
+  the deletion reserved, and the inventory was certified with the deleted
+  version still in force: shard 0 answered `SECRET_VERSION_GONE` for the
+  name, and on several shards a shard whose copy of the store still had
+  that version kept serving it, until a restart. A newer active version
+  from elsewhere, such as the external version of a link, left the deletion
+  reserved too, and every rebuild of the inventory failed, so every read
+  that removes secret values answered `SECRET_UNAVAILABLE` until a restart.
+  A failed or reserved version is not in force: the cycle now publishes
+  such a deletion as the active version, as the next epoch on several
+  shards. Behind a newer active version it finishes the deletion as a start
+  does, superseded and with no epoch. The inventory is not certified while
+  a deletion that reached the store is unpublished, whatever write of the
+  name came after it.
+
 - **Secrets: a soft-deleted OpenBao version no longer fails the whole
   inventory (#1673).** OpenBao and Vault (KV v2) stop serving a version
   once its `deletion_time` has passed (`kv delete`) and answer 404 for it,
