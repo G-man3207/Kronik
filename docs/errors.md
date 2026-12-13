@@ -209,6 +209,8 @@ The gateway also answers with this code when a request body does not arrive in t
 
 `kronik serve` also stops at start with this code when a `kronik.toml` setting is invalid, for example an empty `[gateway] idempotency_header`, or a `[secrets]` table with a zero `refresh` or a backend it cannot use.
 
+`kronik doctor` reports this code for a malformed `[ship] endpoint`. Use an HTTP or HTTPS URL with brackets around an IPv6 address, such as `https://[::1]` or `http://[::1]:9000`. A valid endpoint that cannot be reached gives `UNAVAILABLE`.
+
 The message names the field or value that is wrong. Fix it and send the request again, or start the daemon again; the same input always gives the same error.
 
 ## BLOB_MISSING

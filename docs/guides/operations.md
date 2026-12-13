@@ -2566,8 +2566,12 @@ does.
   their ciphertext envelope with the encrypted keystore backup (see
   [the master key](#the-master-key)). Forks and proposals, with their
   diffs (`<data_dir>/branches/<name>/`), stay in the old data directory.
-- `kronik doctor`'s `ship` check tells whether the endpoint is reachable, and
-  `ship_lag` whether the bucket follows the node.
+- `kronik doctor`'s `ship` check opens a TCP connection to the endpoint.
+  Put IPv6 addresses in brackets, as in `https://[::1]` or
+  `http://[::1]:9000`. If you omit the port, the check uses 443 for HTTPS
+  and 80 for HTTP. An invalid address gives `BAD_REQUEST`. If the host
+  cannot be resolved or the connection fails, the check gives `UNAVAILABLE`.
+  The separate `ship_lag` check tells whether the bucket follows the node.
 
 ### A bucket out of reach
 
