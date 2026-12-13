@@ -32,9 +32,9 @@ order (I1).
   out or empty. A schema that cannot be satisfied within the bounds
   (required recursion, a format that does not fit its length bounds,
   `minimum` above `maximum`, a bound the type cannot hold, a `$ref` that
-  does not resolve to a schema) gives no answer, never an invalid one; the
-  next simulator answers. An `operate` token cannot make the daemon
-  generate without bound.
+  does not resolve to a schema, an empty `enum`, `oneOf` or `anyOf`) gives
+  no answer, never an invalid one; the next simulator answers. An
+  `operate` token cannot make the daemon generate without bound.
 - Validity is tested with an independent validator for the same subset in
   the test code, and the keyword edges with direct assertions.
 

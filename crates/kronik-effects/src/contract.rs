@@ -235,6 +235,17 @@ impl Contract {
     }
 
     fn generate_resolved(&self, schema: &Value, draw: &mut Draw, depth: usize) -> Value {
+        // An empty `enum`, `oneOf` or `anyOf` allows no value, whatever the
+        // schema's other keywords say (#1692).
+        if ["enum", "oneOf", "anyOf"].into_iter().any(|k| {
+            schema
+                .get(k)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        }) {
+            draw.over = true;
+            return Value::Null;
+        }
         if let Some(c) = schema.get("const") {
             return draw.literal(c);
         }
@@ -880,6 +891,33 @@ mod tests {
             fake(serde_json::json!({"type": "integer", "minimum": 5, "maximum": 1})),
             None
         );
+    }
+
+    /// #1692: an empty `enum`, `oneOf` or `anyOf` allows no value, so the
+    /// schema gets no answer, never a value outside the enum or `{}`, even
+    /// beside a `const` or a combinator that has a branch. A non-empty one
+    /// still picks a value or takes its first branch.
+    #[test]
+    fn an_empty_enum_one_of_or_any_of_gives_no_answer() {
+        for n in [
+            serde_json::json!({"type": "string", "enum": []}),
+            serde_json::json!({"enum": []}),
+            serde_json::json!({"oneOf": []}),
+            serde_json::json!({"anyOf": []}),
+            serde_json::json!({"const": "pending", "enum": []}),
+            serde_json::json!({"oneOf": [{"type": "string"}], "anyOf": []}),
+            serde_json::json!({"type": "object", "properties": {"a": {"oneOf": []}}}),
+            serde_json::json!({"allOf": [{"type": "object"}, {"anyOf": []}]}),
+        ] {
+            assert_eq!(fake(n.clone()), None, "{n}");
+        }
+        let v =
+            fake(serde_json::json!({"type": "string", "enum": ["pending", "succeeded"]})).unwrap();
+        assert!(v == "pending" || v == "succeeded", "{v}");
+        for key in ["oneOf", "anyOf"] {
+            let one = serde_json::json!({ key: [{"type": "integer", "minimum": 3, "maximum": 3}] });
+            assert_eq!(fake(one), Some(serde_json::json!(3)), "{key}");
+        }
     }
 
     /// #1691: a `$ref` that does not resolve within the depth budget gives
