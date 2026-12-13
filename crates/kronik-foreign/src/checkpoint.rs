@@ -67,9 +67,29 @@ pub(crate) async fn resume(env: &Env, rt: &Runtime, id: &str, log: &Path) -> Res
     Err(format!("{last}; the sandbox was killed and restarts"))
 }
 
-/// The bytes of the files under `dir`. An entry that cannot be read fails
-/// it, never counts as 0 (#1597); one a running sandbox removed while it
-/// was walked is gone and counts nothing.
+/// What an entry of a data directory, or of its copy, counts (`m` from
+/// lstat): a file its length, and a directory or a symlink the blocks the
+/// file system allocates for it (#1699), 4 KiB on ext4 for an empty
+/// directory or for a symlink whose target does not fit in the inode. A
+/// symlink counts at least its target's length, so one that takes no block
+/// counts as before.
+fn entry_bytes(m: &std::fs::Metadata) -> u64 {
+    let blocks = m.blocks().saturating_mul(512);
+    if m.is_dir() {
+        blocks
+    } else if m.is_symlink() {
+        blocks.max(m.len())
+    } else {
+        m.len()
+    }
+}
+
+/// What a copy of the tree under `dir` takes, each entry counted by
+/// [`entry_bytes`] as it is here (`dir` itself is not). The copy fills its
+/// directories in another order, so one of many entries can take more
+/// blocks there, on ext4 up to about 1.6 times as many. An entry that
+/// cannot be read fails it, never counts as 0 (#1597); one a running
+/// sandbox removed while it was walked is gone and counts nothing.
 fn dir_bytes(dir: &Path) -> io::Result<u64> {
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let mut total = 0u64;
@@ -82,8 +102,12 @@ fn dir_bytes(dir: &Path) -> io::Result<u64> {
         for e in entries {
             let e = e?;
             match e.metadata() {
-                Ok(m) if m.is_dir() => stack.push(e.path()),
-                Ok(m) => total = total.saturating_add(m.len()),
+                Ok(m) => {
+                    if m.is_dir() {
+                        stack.push(e.path());
+                    }
+                    total = total.saturating_add(entry_bytes(&m));
+                }
                 Err(e) if gone(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -108,7 +132,11 @@ fn within(name: &str, bytes: u64, budget: Option<u64>) -> Result<(), String> {
 /// symlinks and file times; sockets, FIFOs and devices are skipped. Setuid
 /// and setgid are cleared, as when images are unpacked (oci.rs): a setid
 /// file a guest made in `/data` never reaches a checkpoint or a copy
-/// (ADR 0027), and std::fs::copy would copy them.
+/// (ADR 0027), and std::fs::copy would copy them. Returns what the copy
+/// takes: its files' bytes and the blocks of the directories (not `to`
+/// itself) and symlinks it made, each counted by [`entry_bytes`] once it
+/// is complete. That is a checkpoint's `bytes`, which a fork's copy of it
+/// is held to.
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<u64> {
     let meta = std::fs::symlink_metadata(from)?;
     std::fs::create_dir(to)?;
@@ -121,9 +149,11 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<u64> {
         let ft = m.file_type();
         if ft.is_dir() {
             bytes += copy_tree(&src, &dst)?;
+            bytes += entry_bytes(&std::fs::symlink_metadata(&dst)?);
         } else if ft.is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
             std::os::unix::fs::lchown(&dst, Some(m.uid()), Some(m.gid()))?;
+            bytes += entry_bytes(&std::fs::symlink_metadata(&dst)?);
         } else if ft.is_file() {
             let mut out = std::fs::OpenOptions::new()
                 .write(true)
@@ -768,7 +798,10 @@ mod tests {
         std::fs::set_permissions(from.join("suid"), std::fs::Permissions::from_mode(0o4755))
             .unwrap();
         let to = tmp.path().join("to");
-        assert_eq!(copy_tree(&from, &to).unwrap(), 1);
+        let bytes = copy_tree(&from, &to).unwrap();
+        // The file's byte and the blocks of the directories it made (#1699).
+        let blocks = |p: &str| std::fs::symlink_metadata(to.join(p)).unwrap().blocks() * 512;
+        assert_eq!(bytes, 1 + blocks("shared") + blocks("sticky"));
         let mode = |p: &str| std::fs::metadata(to.join(p)).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode("shared"), 0o777);
         assert_eq!(mode("sticky"), 0o1777);
@@ -918,15 +951,15 @@ mod tests {
     /// The data directory compared with the room is the paused one: a guest
     /// that grew it until `runsc pause` returned gets no checkpoint and is
     /// resumed, a paused tree that fits is copied, and one that cannot be
-    /// read is not (#1597).
+    /// read is not (#1597). A tree of regular files counts their lengths.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_data_compared_with_the_room_is_the_paused_one() {
         let dir = tempfile::tempdir().unwrap();
         let env = Env::real(tokio::runtime::Handle::current());
         let f = Foreign::new(env, crate::test_support::config(dir.path()));
         let data = f.ctx.paths.data_dir("echo");
-        std::fs::create_dir_all(data.join("sub")).unwrap();
-        std::fs::write(data.join("sub/small"), [1; 10]).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("small"), [1; 10]).unwrap();
         let calls = dir.path().join("calls");
         let program = dir.path().join("runsc");
         // The guest writes 4 KiB more before the pause takes effect.
@@ -981,10 +1014,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(c.bytes, 4106);
-        assert_eq!(
-            std::fs::read(c.dir.join("data/sub/small")).unwrap(),
-            [1; 10]
-        );
+        assert_eq!(std::fs::read(c.dir.join("data/small")).unwrap(), [1; 10]);
         assert!(
             std::fs::read_to_string(&calls)
                 .unwrap()
@@ -1004,6 +1034,128 @@ mod tests {
             format!("--version\npause {id}\nresume {id}\n")
         );
         assert!(!tmp.join("data").exists(), "nothing was copied");
+    }
+
+    /// A directory, and a symlink whose target does not fit in its inode,
+    /// take a block of the file system, which the copy allocates again, but
+    /// their lengths count nothing or the target (#1699). A paused tree that
+    /// fits by those lengths and not by its blocks gets no checkpoint: pause
+    /// and resume run, `runsc checkpoint` does not, and nothing is copied.
+    /// With room for the blocks it is copied, and the checkpoint's bytes,
+    /// which a fork's copy is refused by, are what the copy allocated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_and_symlink_blocks_count_against_the_room() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        // What the file system allocates, measured beside the data directory.
+        let long = "t".repeat(200);
+        let probe = dir.path().join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        symlink(&long, probe.join("long")).unwrap();
+        let allocated = |p: &Path| std::fs::symlink_metadata(p).unwrap().blocks() * 512;
+        let (dir_blocks, link_blocks) = (allocated(&probe), allocated(&probe.join("long")));
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = Foreign::new(env, crate::test_support::config(dir.path()));
+        let data = f.ctx.paths.data_dir("echo");
+        let calls = dir.path().join("calls");
+        let program = dir.path().join("runsc");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nshift 2\necho \"$*\" >> {}\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = Runtime {
+            engine: Engine::Runsc {
+                platform: "systrap".into(),
+            },
+            program,
+            root: dir.path().join("root"),
+        };
+        let decl = kronik_proto::log::v1::ForeignActor {
+            name: "echo".into(),
+            memory_bytes: 100,
+            ..Default::default()
+        };
+        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None);
+        *lock(&a.spec) = b"{}".to_vec();
+        let tmp = f.checkpoints_dir("echo").join(".tmp-x");
+        let id = container_id("echo");
+
+        for (links, blocks, lsn) in [(false, dir_blocks, 5), (true, link_blocks, 6)] {
+            if blocks == 0 {
+                eprintln!("skipped: the file system allocates no block (links: {links})");
+                continue;
+            }
+            // Beside a 10-byte file, a directory holding 1024 empty ones (it
+            // takes several blocks itself), or one holding 16 symlinks to the
+            // 200-byte target: each entry and whether it is a symlink.
+            let (top, inner, count) = if links {
+                ("s", "l", 16)
+            } else {
+                ("d", "e", 1024)
+            };
+            let entries: Vec<(String, bool)> = std::iter::once((top.to_owned(), false))
+                .chain((0..count).map(|i| (format!("{top}/{inner}{i}"), links)))
+                .collect();
+            let _ = std::fs::remove_dir_all(&data);
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("file"), [1; 10]).unwrap();
+            for (n, link) in &entries {
+                match link {
+                    false => std::fs::create_dir(data.join(n)).unwrap(),
+                    true => symlink(&long, data.join(n)).unwrap(),
+                }
+            }
+            // The blocks of the entries under `root`.
+            let taken = |root: &Path| {
+                entries
+                    .iter()
+                    .map(|(n, _)| allocated(&root.join(n)))
+                    .sum::<u64>()
+            };
+            // The file, the entries' blocks and the memory.
+            let need = 10 + taken(&data) + 100;
+            assert_eq!(f.checkpoint_bytes(&a, "echo").await.unwrap(), need);
+
+            let _ = std::fs::remove_file(&calls);
+            let e = f
+                .checkpoint_into(&a, "echo", lsn, &tmp, Some(need - 1))
+                .await
+                .unwrap_err();
+            assert!(
+                e.contains(&format!("take up to {need} bytes")) && e.contains("disk_reserve"),
+                "{e}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&calls).unwrap(),
+                format!("--version\npause {id}\nresume {id}\n")
+            );
+            assert!(!tmp.join("data").exists(), "nothing was copied");
+            assert!(f.checkpoints("echo").iter().all(|c| c.lsn != lsn));
+
+            std::fs::remove_file(&calls).unwrap();
+            let c = f
+                .checkpoint_into(&a, "echo", lsn, &tmp, Some(need))
+                .await
+                .unwrap();
+            // What the copy allocated: its directories, filled in another
+            // order, can take more blocks than the paused ones.
+            let copied = c.dir.join("data");
+            assert_eq!(c.bytes, 10 + taken(&copied));
+            for (n, link) in &entries {
+                let m = std::fs::symlink_metadata(copied.join(n)).unwrap();
+                assert!(if *link { m.is_symlink() } else { m.is_dir() }, "{n}");
+            }
+            assert!(
+                std::fs::read_to_string(&calls)
+                    .unwrap()
+                    .contains("checkpoint --image-path=")
+            );
+        }
     }
 
     #[test]
