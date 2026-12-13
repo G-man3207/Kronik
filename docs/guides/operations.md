@@ -2605,6 +2605,11 @@ reports the log's first and last LSN, and names a newer snapshot it skipped
 when the source died before shipping the segments that hold it, rather
 than writing a directory `serve` would refuse.
 
+Each snapshot's `manifest.json` may be at most 256 MiB. Each deployed
+component may be at most 64 MiB after decompression. If either exceeds
+its limit, `restore` names the object and the limit in bytes and stops
+before replacing any files, even with `--force`.
+
 A `Skipped` line (`snapshots_skipped` in the JSON) means that the bucket is
 incomplete: it may hold less than the source acknowledged, and the restored
 node has nothing after `Log last LSN`. Do not restore the same bucket

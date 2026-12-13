@@ -353,7 +353,9 @@ is refused unless `--force`):
    manifest the listing names but the store cannot serve — a failed GET, or
    bytes that no longer parse — fails the restore rather than silently
    selecting an older snapshot; only a manifest that is gone (retention
-   deletes it first) is skipped as absent.
+   deletes it first) is skipped as absent. Restore checks each manifest's
+   reported size before reading it and counts bytes as it arrives. A
+   manifest over 256 MiB fails the restore before JSON parsing (#1729).
 2. Download every remote segment of the branch (the remote keeps the
    retention window, so history within it comes back) into
    `DIR/branches/main/log/`; segments must be contiguous and reach past `L`.
@@ -363,7 +365,10 @@ is refused unless `--force`):
    crossed it, far below that with the default of 64 MiB, and
    `kronik audit verify` reads a segment up to the same size.
 3. Download every component the snapshot's deployments and the segments'
-   deployments name into `DIR/code/`.
+   deployments name into `DIR/code/`. Restore decodes each component into
+   a new staged file and computes its BLAKE3 hash as it writes. If the
+   output exceeds 64 MiB, restore stops and reports a damaged object.
+   Otherwise it checks the hash against the component's name (#1729).
 4. Install the snapshot (§3: `state.db`, `sql/`, `keys/secrets.db`; a
    snapshot without `secrets.db` removes the directory's, with its WAL).
 5. Print the snapshot LSN, the first and last LSN in the restored log, the

@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore bounds component and snapshot manifest reads (#1729).**
+  `kronik restore` now decodes each deployed component directly into a
+  staged file and stops if it expands past 64 MiB. It rejects a snapshot
+  manifest larger than 256 MiB before parsing it. Previously either object
+  could exhaust memory before restore checked its contents.
+
 - **An admin UI resend that returns after its form was replaced marks its
   letter resent (#1722).** A real resend is not cancelled when its form
   leaves the page (#250), but when it returned after the operator had
