@@ -16,7 +16,15 @@
  *   failure of the latest load still reports and focuses the error (issue
  *   1720);
  * - a 401 (with a JSON body or without one) to a real resend sent with the
- *   previous bearer does not clear the bearer submitted since.
+ *   previous bearer does not clear the bearer submitted since;
+ * - a real resend that returns after its form was replaced, by opening that
+ *   letter again or another one or by Refresh, still marks its letter
+ *   resent in the view on screen: the list shows the new turn, and that
+ *   letter, if open, shows it instead of Resend, while another open letter
+ *   and focus outside the letter stay as they are. A reload of the list
+ *   that fails after it is reported as its own failure, not the resend's; a
+ *   resend that fails reports that and marks nothing; one that returns
+ *   after the view was left only says that it completed (issue 1722).
  * Run: node scripts/test-ui-stale-response.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -44,8 +52,9 @@ const resent = new Map();
 // The Authorization header of each dead-letter list request, in order.
 const listAuth = [];
 
-// Held requests by "METHOD /path?query": the answer is read when the request
-// arrives, as the daemon would, and sent when the script releases it.
+// Held requests by "METHOD /path?query", answered when the script releases
+// them: a held resend is recorded then, as the daemon records it before it
+// answers, so a list loaded while it is held does not show it.
 const held = new Map();
 function hold(name, reply) {
   const entry = { reply };
@@ -124,8 +133,7 @@ async function main() {
       };
       const entry = held.get(`${req.method} ${url.pathname}${url.search}`);
       if (entry && !entry.release) {
-        const reply = entry.reply ?? answer(req, url, body);
-        entry.release = () => send(reply);
+        entry.release = () => send(entry.reply ?? answer(req, url, body));
         entry.arrive();
         return;
       }
@@ -331,6 +339,101 @@ async function main() {
       await shown('deadletter-list', (x) => loaded(x) && listAuth.length > lists2, 'refresh');
       assert.equal(listAuth[listAuth.length - 1], `Bearer ${bearer}`, 'the bearer in memory is not the one submitted last');
     }
+
+    // A real resend that returns after its form was replaced (issue 1722).
+    const DETAIL = `(() => {
+      const node = document.getElementById('deadletter-detail');
+      return { heading: node.querySelector('h2')?.textContent, form: document.getElementById('resend-form') !== null, resent: node.querySelector('[data-testid="turn-open"]')?.textContent ?? null, focus: document.activeElement?.id || null };
+    })()`;
+    const focusReason = () => evaluate(`document.getElementById('resend-reason').focus()`);
+    const reopen = (id) => evaluate(`[...document.querySelectorAll('[data-testid="deadletter-open"]')].find((b) => b.textContent === ${JSON.stringify(id)}).click()`);
+    // The same letter opened again, its new form in use: the list and that
+    // letter show the new turn, Resend is not offered again, and focus stays
+    // in the letter's section.
+    await openLetter('dl010');
+    let post = hold('POST /v1/dead-letters/dl010/resend');
+    await resendNow();
+    await post.arrived;
+    await openLetter('dl010');
+    await focusReason();
+    await release(post, '/dl010/resend');
+    assert.ok(resent.get('dl010'));
+    v = await shown('deadletter-list', (x) => x.rows?.[10]?.[4] === resent.get('dl010'), 'the reload after a resend whose letter was opened again');
+    assert.equal(v.status, 'Resend dead letter completed.');
+    assert.equal(v.error, '');
+    assert.deepEqual(await evaluate(DETAIL), { heading: 'Dead letter dl010', form: false, resent: resent.get('dl010'), focus: 'deadletter-detail' });
+    // Another letter opened: it and the focus in its form stay, and the
+    // resent letter, opened again, shows its new turn.
+    await openLetter('dl011');
+    post = hold('POST /v1/dead-letters/dl011/resend');
+    await resendNow();
+    await post.arrived;
+    await openLetter('dl012');
+    await focusReason();
+    await release(post, '/dl011/resend');
+    assert.ok(resent.get('dl011'));
+    v = await shown('deadletter-list', (x) => x.rows?.[11]?.[4] === resent.get('dl011'), 'the reload after a resend whose form another letter replaced');
+    assert.equal(v.status, 'Resend dead letter completed.');
+    assert.equal(v.error, '');
+    assert.deepEqual(await evaluate(DETAIL), { heading: 'Dead letter dl012', form: true, resent: null, focus: 'resend-reason' });
+    await reopen('dl011');
+    assert.deepEqual(await evaluate(DETAIL), { heading: 'Dead letter dl011', form: false, resent: resent.get('dl011'), focus: 'deadletter-detail' });
+    // A reload that fails after such a resend reports its own failure, not
+    // the resend's, and the letter still shows its new turn.
+    await openLetter('dl013');
+    post = hold('POST /v1/dead-letters/dl013/resend');
+    await resendNow();
+    await post.arrived;
+    await openLetter('dl014');
+    late = failing('GET /v1/dead-letters?limit=50', 'the reload after a resend');
+    await release(post, '/dl013/resend');
+    await late.arrived;
+    await release(late, '/v1/dead-letters?limit=50');
+    assert.deepEqual(await evaluate(REPORT), reported('the reload after a resend'));
+    await reopen('dl013');
+    assert.deepEqual(await evaluate(DETAIL), { heading: 'Dead letter dl013', form: false, resent: resent.get('dl013'), focus: 'deadletter-detail' });
+    // A resend that fails after its form was replaced reports the failure
+    // and leaves its letter to be resent.
+    await openLetter('dl015');
+    post = failing('POST /v1/dead-letters/dl015/resend', 'a resend whose form was replaced');
+    await resendNow();
+    await post.arrived;
+    await openLetter('dl016');
+    await release(post, '/dl015/resend');
+    assert.deepEqual(await evaluate(REPORT), { ...reported('a resend whose form was replaced'), status: 'Resend dead letter failed. See the error above.' });
+    assert.equal((await evaluate(READ('deadletter-list'))).rows[15][4], '—');
+    await openLetter('dl015');
+    // A resend that returns after the view was left: the page says that it
+    // completed and reports nothing else, and the list loaded on return
+    // shows the new turn.
+    await openLetter('dl017');
+    post = hold('POST /v1/dead-letters/dl017/resend');
+    await resendNow();
+    await post.arrived;
+    await evaluate(`location.hash = '#history'`);
+    await shown('actors', (x) => x.status === 'History loaded.', 'history while a resend is in flight');
+    await release(post, '/dl017/resend');
+    assert.deepEqual(await evaluate(REPORT), { error: '', hidden: true, status: 'History loaded. Resend dead letter completed.', focus: 'view-title' });
+    await evaluate(`location.hash = '#deadletters'`);
+    await shown('deadletter-list', (x) => loaded(x) && x.rows[17][4] === resent.get('dl017'), 'the list after returning to dead letters');
+    // A resend that returns after Refresh rebuilt the view, whose list was
+    // loaded before the resend was recorded: the view on screen shows the
+    // new turn, in the list and in that letter, open again, and focus
+    // outside the letter stays.
+    await openLetter('dl018');
+    post = hold('POST /v1/dead-letters/dl018/resend');
+    await resendNow();
+    await post.arrived;
+    await press(`document.getElementById('refresh-button')`);
+    v = await shown('deadletter-list', loaded, 'Refresh while a resend is in flight');
+    assert.equal(v.rows[18][4], '—');
+    await openLetter('dl018');
+    await evaluate(`document.getElementById('refresh-button').focus()`);
+    await release(post, '/dl018/resend');
+    v = await shown('deadletter-list', (x) => x.rows?.[18]?.[4] === resent.get('dl018'), 'the reload after a resend that Refresh replaced');
+    assert.equal(v.status, 'Dead letters loaded. Resend dead letter completed.');
+    assert.equal(v.error, '');
+    assert.deepEqual(await evaluate(DETAIL), { heading: 'Dead letter dl018', form: false, resent: resent.get('dl018'), focus: 'refresh-button' });
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
