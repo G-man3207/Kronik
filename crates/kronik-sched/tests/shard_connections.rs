@@ -226,6 +226,54 @@ async fn what_the_gateway_missed_is_unsealed_from_the_log() {
     assert!(kronik_privacy::sealer::is_erased(&data), "{data:?}");
 }
 
+/// #1670: with privacy mode off, what the gateway missed is in clear in the
+/// log. Once its subject is erased, the catch-up sends the erasure's
+/// tombstone, as each try of the live delivery would, not the plaintext the
+/// turn wrote. What the subject's turns write after the erasure goes out
+/// as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_gateway_missed_in_clear_goes_as_the_erasures_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let audit = || pb::Audit {
+        token_id: "test".into(),
+        reason: "test".into(),
+        wall_time_ms: 0,
+    };
+    let owner = || two.zero.local_operator_authority().unwrap();
+    assert!(!two.one.sealer().is_on());
+    // `user=ada`: the connection's subject is `user:ada`.
+    let (id, client) = open(&two).await;
+    two.zero.hub().incoming(&id, text("echo a")).await;
+    until("the first echo", || got(&client) == ["a"]).await;
+
+    missed(&two, &id, "echo b").await;
+    assert!(!last_ops_sealed(&two).await);
+    let erased = two.zero.erase_subject("user:ada", audit(), false, owner());
+    erased.await.unwrap();
+    // `privacy erase` returns once every shard copied the erasure (ADR 0181,
+    // point 4): here, after the copy.
+    two.copy().await;
+    two.link.gateway_down.store(false, Ordering::SeqCst);
+    until("the tombstone", || client.recording().frames.len() == 3).await;
+    let (seq, frame) = client.recording().frames.pop().unwrap();
+    assert_eq!(seq, 2);
+    let data = frame.data.unwrap();
+    assert!(kronik_privacy::sealer::is_erased(&data), "{data:?}");
+
+    // The subject's frame from after the erasure.
+    missed(&two, &id, "echo c").await;
+    two.link.gateway_down.store(false, Ordering::SeqCst);
+    until("the frame after the erasure", || {
+        client.recording().frames.len() == 4
+    })
+    .await;
+    let (seq, frame) = client.recording().frames.pop().unwrap();
+    assert_eq!(seq, 3);
+    let data = frame.data.unwrap().value;
+    assert_eq!(data, Some(pb::sealable::Value::Plain(b"c".to_vec())));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_now_goes_out_at_most_once() {
     let dir = tempfile::tempdir().unwrap();

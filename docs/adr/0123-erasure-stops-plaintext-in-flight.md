@@ -170,13 +170,15 @@ is new data: it is sealed under a new key version, as before.
     (the store's pass, a fork's files, the live writers).
 - Verified by `crates/kronik-sched/src/erasure/node_tests.rs` (a turn running
   across an erasure, its reply and a message queued behind it; an open
-  turn's recorded value in `off` mode across a restart), the store tests of
+  turn's recorded value in `off` mode across a restart; a connection
+  catch-up while an erasure holds its key deletion, #1670), the store tests of
   `open_effects` and of an erasure during a turn's SQL, the sealer tests of
   a fork's record and of a saved answer after an erasure, the gateway's and
   the API's tests of an answer that holds a tombstone, the erasure test
   of a turn's connection operations,
   `crates/kronik-sched/tests/shard_connections.rs` (an accept whose delivery
-  to the gateway waits across an erasure, #1549), and
+  to the gateway waits across an erasure, #1549; a frame in clear that a
+  catch-up sends after its subject's erasure, #1670), and
   `crates/kronik-fork/tests/erasure.rs`
   (a timer and a message that a fork's replay queued before an erasure in
   its window fail with `SUBJECT_ERASED` before the fork's guest runs, #1348).

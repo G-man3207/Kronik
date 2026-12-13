@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Connections: a catch-up from the log sends an erased subject's frames
+  as tombstones (#1670).** On a shard above 0, a node that fell out of step
+  with the gateway reads the frames and closes the gateway's hub missed
+  back from its records and sends them again. That catch-up replaced a
+  value with the erasure's tombstone only when the value was sealed and its
+  key already gone. With privacy mode off, the frames and close reasons of
+  a subject erased since were in clear in the records, and the catch-up
+  sent that plaintext to the client, where each try of the live delivery
+  would have sent the tombstone. The catch-up now checks each record
+  against the erasures the node knows of, as the live delivery does: a
+  value that predates its subject's erasure goes as the tombstone, whether
+  it is in clear or sealed under a key that still opens it. Values written
+  after the erasure, including those of a subject that came back, and the
+  values of other subjects go out as before, and a value that does not open
+  for another reason still fails the catch-up, which is tried again.
+
 - **Snapshots: a replacement that fails or is interrupted keeps the
   snapshot it replaces (#1663).** A snapshot request, the interval and a
   stop replace a newest snapshot at the applied LSN that still holds SQL

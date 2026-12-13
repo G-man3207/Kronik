@@ -62,8 +62,11 @@ its turn's record is durable, and then once and in seq order (§4.3); a
    deliver. What it sends is unsealed, as the live turn handed it over before
    sealing: a value of a subject erased since is the erasure's tombstone, and
    a value that does not open fails the catch-up rather than going out empty
-   (#1548). A node in step with connections open asks for the session once a
-   second.
+   (#1548). Erased since means what each try of the live delivery checks: an
+   erasure this node knows of that the record's LSN predates, so a value in
+   clear, and one whose key still opens it while the erasure has not deleted
+   the keys yet, goes as the tombstone too (#1670). A node in step with
+   connections open asks for the session once a second.
 5. **`send-now`** is an RPC that is sent once. Not reached within the effect
    timeout: recorded `TIMEOUT`, the guest gets `closed`. Its answer lost:
    `OUTCOME_UNKNOWN`, which keeps the seq, as a crash does. The hub refuses a
