@@ -490,8 +490,14 @@ were.
 A real approve, promote, or resend is not cancelled by Refresh or a view
 change. The status line says Working… while that POST is in flight. If the
 form is gone when it settles, the loaded page says the action completed,
-failed, or was not sent, and a failure moves focus to the error. A dry run
-is still cancelled with the view.
+failed, or was not sent, and a failure moves focus to the error. A resend
+whose form was replaced while it was in flight, because a dead letter was
+opened, the view was refreshed, or the operator left Dead letters and came
+back, still marks its letter resent when it completes: the Dead letters list
+on screen is reloaded and shows the new turn, and the letter, if it is the
+one open, shows that turn instead of Resend; when focus was inside it, focus
+moves to its section. A reload that fails then is shown as its own failure,
+not as the resend's. A dry run is still cancelled with the view.
 
 Paging the actor list or the dead-letter list replaces that section. Only
 the latest filter, page or reload fills it: an answer to an earlier one that

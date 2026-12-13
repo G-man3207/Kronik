@@ -329,7 +329,10 @@
   // the refusal of a real request while its form is still on the page, before
   // the error is shown. A real request that succeeds leaves the form done: its
   // button stays disabled, so another Enter cannot send it again (#1721), and
-  // `options.done` replaces the scope note to say why.
+  // `options.done` replaces the scope note to say why. `onSuccess(data, away)`
+  // runs after a real request succeeds, also when its form has left the page
+  // meanwhile (`away`), so the page can still show what the change made stale
+  // (#1722).
   function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options = {}) {
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
@@ -375,6 +378,8 @@
           const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null });
           if (!body.dry_run && !form.isConnected) {
             keepMutation({ status: `${label} completed.` });
+            // A failure to update the view is reported as its own, not as this request's.
+            if (onSuccess) await perform(() => onSuccess(data, true));
             return;
           }
           result.replaceChildren();
@@ -748,6 +753,11 @@
     for (const [field, value] of typed) if (value && $(field)) $(field).value = value;
   }
 
+  // Marks a resent letter in the dead-letter view built last, which after
+  // Refresh, or after leaving the view and returning, is not the one that
+  // built the resend form (#1722).
+  let markResent = null;
+
   async function deadlettersView(id, signal) {
     const listing = section(content, "Dead letters", "deadletter-list");
     const selected = section(content, "Resend", "deadletter-detail");
@@ -773,20 +783,32 @@
         if (match) select(match);
       }
     }
-    function select(letter) {
+    function select(letter, focus = true) {
       selectedLetter = letter;
       selected.replaceChildren(element("h2", `Dead letter ${letter.id}`), fields(letter));
       if (letter.resent_as) {
         selected.append(element("p", "Already resent as "), turnLink(letter.resent_as));
       } else {
-        mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data) => {
+        mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
           if (data?.turn_id) letter.resent_as = data.turn_id;
-          await load();
+          await markResent(letter, away);
         }, undefined, { done: "This input has been resent. Select its new turn to inspect the outcome." });
       }
       selected.setAttribute("tabindex", "-1");
-      selected.focus();
+      if (focus) selected.focus();
     }
+    // A resend whose form was replaced shows its letter, open again here, as
+    // resent instead of offering Resend. Focus inside the letter moves to its
+    // section; focus elsewhere stays. A view since left is not updated.
+    markResent = async (letter, away) => {
+      if (signal.aborted) return;
+      if (away && letter.resent_as && selectedLetter?.id === letter.id) {
+        const restore = keepSectionFocus(selected);
+        select(letter, false);
+        restore();
+      }
+      await load();
+    };
     selected.append(element("p", "Select a dead letter to review and resend it."));
     await load();
   }
