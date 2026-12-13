@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI no longer reports the failure of a load that a newer one
+  replaced (#1720).** The history view ignores the answer to an actor's
+  turns once a filter or another load of turns replaced it, and the actor
+  and dead-letter lists ignore an earlier page's answer (#1364, #1623). A
+  failure of that load was still reported: it filled the error banner, set
+  the status to "Operation failed. See the error above." and moved focus to
+  the error, while the section on screen was the newer one and had loaded.
+  Such a failure is now ignored as its answer is. A failure of the latest
+  load is still reported and focused.
+
 - **The MCP `propose_change` tool's dry run lists no approve or promote
   (#1719).** A dry run saves nothing, but its answer has a proposal id and
   a policy outcome, and `next` named that id: `kronik diff show` and
