@@ -291,7 +291,8 @@ impl Image {
 /// Limits and options of [`unpack`].
 #[derive(Clone, Debug)]
 pub struct UnpackLimits {
-    /// Uncompressed bytes over all layers (default 8 GiB).
+    /// Uncompressed bytes over all layers (default 8 GiB). A file counts at
+    /// least its logical size, and a directory or symlink the blocks it takes.
     pub max_bytes: u64,
     /// Tar entries over all layers (default 1 000 000).
     pub max_entries: u64,
@@ -358,7 +359,8 @@ pub struct UnpackStats {
 
 /// Counts bytes through the decoder and fails once the budget is spent. The
 /// budget is shared by every layer of an image, and `apply_layer_inner`
-/// also charges it the bytes of a file that the layer does not hold.
+/// also charges it the bytes of a file that the layer does not hold, and
+/// the blocks of the directories and symlinks it creates.
 struct Budget<'a, R> {
     inner: R,
     remaining: &'a Cell<u64>,
@@ -528,15 +530,19 @@ fn sanitize(path: &Path) -> Result<PathBuf, ImageError> {
     Ok(out)
 }
 
+/// What [`resolve`] calls with each directory it creates.
+type OnCreate<'a> = &'a dyn Fn(&Path) -> Result<(), ImageError>;
+
 /// Resolves the relative path `rel` inside `root` like a lookup in
 /// `chroot(root)`: symlinks are followed, absolute targets restart at `root`
 /// and `..` stops at `root`. Returns the resolved path relative to `root`.
 /// Missing directories are created (and recorded in `created`) when `create`
-/// is set; otherwise the unresolved rest is appended as is.
+/// is given, and it is called with each one's path; otherwise the
+/// unresolved rest is appended as is.
 fn resolve(
     root: &Path,
     rel: &Path,
-    create: bool,
+    create: Option<OnCreate<'_>>,
     created: &mut HashSet<PathBuf>,
 ) -> Result<PathBuf, ImageError> {
     let mut resolved = PathBuf::new();
@@ -585,7 +591,10 @@ fn resolve(
                     candidate.display()
                 )));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && let Some(create) = create =>
+            {
                 let parent = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -597,6 +606,7 @@ fn resolve(
                     .map_err(|e| io_error("read implicit directory parent mtime", e))?;
                 fs::create_dir(&full)
                     .map_err(|e| io_error(format!("mkdir {}", full.display()), e))?;
+                create(&full)?;
                 parent
                     .set_times(fs::FileTimes::new().set_modified(mtime))
                     .map_err(|e| io_error("restore implicit directory parent mtime", e))?;
@@ -638,6 +648,24 @@ fn remove_any(path: &Path) -> Result<bool, ImageError> {
     result
         .map(|()| directory)
         .map_err(|e| io_error(format!("remove {}", path.display()), e))
+}
+
+/// Charges `budget` the blocks that `path`, a directory or symlink the
+/// unpack has just created, takes on the rootfs's file system (#1698). The
+/// layer holds only its header, but an empty directory, or a symlink whose
+/// target does not fit in its inode, still takes a block. One that does
+/// not fit is removed again.
+fn charge_blocks(path: &Path, budget: &Cell<u64>, limits: &UnpackLimits) -> Result<(), ImageError> {
+    let md =
+        fs::symlink_metadata(path).map_err(|e| io_error(format!("lstat {}", path.display()), e))?;
+    let Some(left) = budget.get().checked_sub(md.blocks().saturating_mul(512)) else {
+        // Removed or not, the unpack fails, and a start whose unpack
+        // failed removes the partial bundle (#1596).
+        let _ = remove_any(path);
+        return Err(limits.too_large());
+    };
+    budget.set(left);
+    Ok(())
 }
 
 /// Copies an entry's content into `file`, telling layer read errors
@@ -736,7 +764,8 @@ fn apply_layer(
 }
 
 /// Applies one uncompressed layer tarball to `root`. `budget` is what is left
-/// of `limits.max_bytes`; `reader` already spends it on the bytes it reads.
+/// of `limits.max_bytes`; `reader` already spends it on the bytes it reads,
+/// and each directory and symlink created spends it on its blocks.
 fn apply_layer_inner(
     root: &Path,
     reader: impl Read,
@@ -746,6 +775,7 @@ fn apply_layer_inner(
     directories: &mut HashMap<PathBuf, DirectoryMetadata>,
 ) -> Result<(), ImageError> {
     let tar_err = |e: io::Error| invalid(format!("read tar: {}", chain(&e)));
+    let charge = |path: &Path| charge_blocks(path, budget, limits);
     let mut archive = tar::Archive::new(reader);
     // Entries created by this layer, as resolved paths relative to root.
     // Whiteouts only hide entries from lower layers.
@@ -791,7 +821,7 @@ fn apply_layer_inner(
         let name_str = name.to_string_lossy();
 
         if name_str == OPAQUE {
-            let dir = resolve(root, &parent_rel, false, &mut created)?;
+            let dir = resolve(root, &parent_rel, None, &mut created)?;
             match fs::read_dir(root.join(&dir)) {
                 Ok(children) => {
                     for child in children {
@@ -820,7 +850,7 @@ fn apply_layer_inner(
                     raw.display()
                 )));
             }
-            let dir = resolve(root, &parent_rel, false, &mut created)?;
+            let dir = resolve(root, &parent_rel, None, &mut created)?;
             let target = dir.join(hidden);
             if !created.contains(&target) && remove_any(&root.join(&target))? {
                 directories.retain(|path, _| !path.starts_with(&target));
@@ -861,7 +891,7 @@ fn apply_layer_inner(
             }
         }
 
-        let dir = resolve(root, &parent_rel, true, &mut created)?;
+        let dir = resolve(root, &parent_rel, Some(&charge), &mut created)?;
         let dest_rel = dir.join(&name);
         let dest = root.join(&dest_rel);
         let what = dest_rel.display().to_string();
@@ -874,9 +904,11 @@ fn apply_layer_inner(
                     Ok(_) => {
                         remove_any(&dest)?;
                         fs::create_dir(&dest).map_err(io_ctx)?;
+                        charge(&dest)?;
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        fs::create_dir(&dest).map_err(io_ctx)?
+                        fs::create_dir(&dest).map_err(io_ctx)?;
+                        charge(&dest)?;
                     }
                     Err(e) => return Err(io_ctx(e)),
                 }
@@ -940,6 +972,7 @@ fn apply_layer_inner(
                     directories.retain(|path, _| !path.starts_with(&dest_rel));
                 }
                 symlink(&target, &dest).map_err(io_ctx)?;
+                charge(&dest)?;
                 if let Some((uid, gid)) = owners {
                     lchown(&dest, Some(uid), Some(gid))
                         .map_err(|e| io_ctx(unmapped_owner(e, uid, gid)))?;
@@ -959,7 +992,7 @@ fn apply_layer_inner(
                 let target_dir = resolve(
                     root,
                     target_rel.parent().unwrap_or(Path::new("")),
-                    false,
+                    None,
                     &mut created,
                 )?;
                 let target = root.join(target_dir.join(target_name));
@@ -997,7 +1030,7 @@ fn apply_layer_inner(
 
 /// Reads a regular file inside the rootfs, resolving symlinks within it.
 fn read_in_root(rootfs: &Path, rel: &str) -> Option<String> {
-    let path = resolve(rootfs, Path::new(rel), false, &mut HashSet::new()).ok()?;
+    let path = resolve(rootfs, Path::new(rel), None, &mut HashSet::new()).ok()?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1217,7 +1250,7 @@ pub fn runtime_spec(
     let (uid, gid) = resolve_user(rootfs, cfg["User"].as_str().unwrap_or_default())?;
 
     let workdir = sanitize(Path::new(cfg["WorkingDir"].as_str().unwrap_or_default()))?;
-    resolve(rootfs, &workdir, true, &mut HashSet::new())?;
+    resolve(rootfs, &workdir, Some(&|_| Ok(())), &mut HashSet::new())?;
     let cwd = format!("/{}", utf8_path(&workdir, "working directory")?);
 
     let caps: Vec<&str> = if uid == 0 {
@@ -2276,6 +2309,101 @@ mod tests {
         let err = unpack(&store, &image, &tmp.path().join("r4"), &capped).unwrap_err();
         assert!(matches!(err, ImageError::Invalid(_)), "{err:?}");
         assert!(err.to_string().contains("more than 4096 bytes"), "{err}");
+    }
+
+    /// A directory, and a symlink whose target does not fit in its inode,
+    /// take blocks of the rootfs's file system for which the layer holds
+    /// only a header. Those blocks count against the room as the tar bytes
+    /// do (#1698), as the file system allocates them: an entry whose blocks
+    /// do not fit, an implicit parent directory too, fails with `NoSpace`
+    /// and is removed, while a short symlink adds nothing. With room for
+    /// the blocks, or none, the entry unpacks, and the 8 GiB cap keeps its
+    /// own error when it is the smaller. Blocks add up over the entries: a
+    /// layer of directories whose tar stream fits stops before their blocks
+    /// pass the room.
+    #[test]
+    fn directory_and_symlink_blocks_count_against_the_room() {
+        let tmp = temp_dir();
+        let store = new_store(&tmp);
+        // What the file system allocates, measured beside the rootfs.
+        let long = "t".repeat(200);
+        let probe = tmp.path().join("probe");
+        fs::create_dir(&probe).unwrap();
+        symlink(&long, probe.join("long")).unwrap();
+        symlink("t", probe.join("short")).unwrap();
+        let allocated = |path: &Path| fs::symlink_metadata(path).unwrap().blocks() * 512;
+        let dir_blocks = allocated(&probe);
+        let link_blocks = allocated(&probe.join("long"));
+        if dir_blocks == 0 || link_blocks == 0 {
+            eprintln!(
+                "skipped: the file system allocates no block for a directory or a long symlink"
+            );
+            return;
+        }
+        let image = |entries: &[E]| {
+            let tar = layer(entries);
+            let size = tar.len() as u64;
+            let layers = [TestLayer {
+                media_type: MEDIA_LAYER_TAR,
+                tar,
+            }];
+            let image = Image::open(&store, &store_image(&store, &layers, None)).unwrap();
+            (image, size)
+        };
+        let limits = |max_bytes, room| UnpackLimits {
+            max_bytes,
+            room,
+            ..no_owners()
+        };
+        let mut n = 0;
+        let mut unpack_into = |image: &Image, limits: &UnpackLimits| {
+            n += 1;
+            let root = tmp.path().join(format!("r{n}"));
+            (unpack(&store, image, &root, limits), root)
+        };
+
+        for (entry, name, blocks) in [
+            (E::Dir("d/"), "d", dir_blocks),
+            (E::File("d/f", ""), "d", dir_blocks),
+            (E::Link("l", &long), "l", link_blocks),
+            (E::Link("l", "t"), "l", allocated(&probe.join("short"))),
+        ] {
+            let (image, tar) = image(&[entry]);
+            if blocks > 0 {
+                // The tar stream fits in the room, the blocks do not.
+                let (result, root) = unpack_into(&image, &limits(8 << 30, Some(blocks)));
+                let err = result.unwrap_err();
+                assert!(matches!(err, ImageError::NoSpace(_)), "{name}: {err:?}");
+                assert!(err.to_string().contains("disk_reserve"), "{err}");
+                assert!(names(&root).is_empty(), "{name} is left");
+                // The cap keeps its own error when it is the smaller.
+                let (result, root) = unpack_into(&image, &limits(blocks, Some(tar + blocks)));
+                let err = result.unwrap_err();
+                assert!(matches!(err, ImageError::Invalid(_)), "{name}: {err:?}");
+                let cap = format!("more than {blocks} bytes");
+                assert!(err.to_string().contains(&cap), "{err}");
+                assert!(names(&root).is_empty(), "{name} is left");
+            }
+            for room in [Some(tar + blocks), None] {
+                let (result, root) = unpack_into(&image, &limits(8 << 30, room));
+                result.unwrap();
+                fs::symlink_metadata(root.join(name)).unwrap();
+            }
+        }
+
+        // The tar stream of 64 directories fits, half their blocks do.
+        let paths: Vec<String> = (0..64).map(|i| format!("d{i}/")).collect();
+        let (image, tar) = image(&paths.iter().map(|p| E::Dir(p)).collect::<Vec<_>>());
+        let room = tar + 32 * dir_blocks;
+        let (result, root) = unpack_into(&image, &limits(8 << 30, Some(room)));
+        assert!(matches!(result, Err(ImageError::NoSpace(_))), "{result:?}");
+        let left = names(&root);
+        let used: u64 = left.iter().map(|d| allocated(&root.join(d))).sum();
+        assert!(left.len() < 64 && used <= room, "{used} bytes in {room}");
+        let room = tar + 64 * dir_blocks;
+        let (result, root) = unpack_into(&image, &limits(8 << 30, Some(room)));
+        result.unwrap();
+        assert_eq!(names(&root).len(), 64);
     }
 
     /// `tar` fills a GNU sparse member's holes with zeros the layer does not

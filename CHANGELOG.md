@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A start that unpacks an image counts the blocks of its directories
+  and symlinks against `[log] disk_reserve` (#1698).** The unpack charged
+  the room above the reserve, and the 8 GiB cap, with the decompressed
+  layers' bytes and each file's logical size. A directory, or a symlink
+  whose target does not fit in its inode, is only a 512-byte header in
+  the layer, but the file system allocates a block for it, 4 KiB on ext4.
+  An image of empty directories, explicit or implied by the paths of its
+  files, or of long symlinks, whose layers fitted in the room could
+  therefore take about eight times as much disk and leave the free space
+  below the reserve. Each directory and symlink the unpack creates now
+  also counts the blocks it takes on the bundle's file system. One that
+  does not fit is removed, the start fails with an error that names
+  `disk_reserve` (the 8 GiB cap's error when the cap is the smaller), and
+  the partial bundle is removed. A short symlink, which takes no block,
+  and regular files count as before.
+
 - **A contract fake no longer answers a schema with an empty `enum`,
   `oneOf` or `anyOf` (#1692).** No value satisfies such a schema, but an
   empty `enum` was skipped: the fake answered the schema's `const`, or
