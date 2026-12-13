@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Secrets: a soft-deleted OpenBao version no longer fails the whole
+  inventory (#1673).** OpenBao and Vault (KV v2) stop serving a version
+  once its `deletion_time` has passed (`kv delete`) and answer 404 for it,
+  while the metadata still lists it. The catalogue of a linked name that a
+  `secret-reveal` grant or a foreign actor reveals took such a version as
+  one to fetch, and its 404 failed the whole listing. No rebuild of the
+  secret inventory succeeded, so after a restart, or once the inventory in
+  use expired, every read that removes secret values answered
+  `SECRET_UNAVAILABLE`, not only the effects that needed that version. The
+  catalogue now names the version unreadable, as it does a disabled or
+  destroyed GCP version and a disabled or soft-deleted Azure one (#1300).
+  The node does not fetch it, scrubs it with its encrypted copy (ADR 0142),
+  and keeps the current value. A fetch of that version is still
+  `SECRET_VERSION_GONE`. The deletion time is compared with the node's
+  clock: a version whose time is still ahead (`delete_version_after`) is
+  read as before. A destroyed version is unchanged.
+
 - **Connections: a catch-up from the log sends an erased subject's frames
   as tombstones (#1670).** On a shard above 0, a node that fell out of step
   with the gateway reads the frames and closes the gateway's hub missed
