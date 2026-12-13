@@ -129,7 +129,8 @@ shard 0's node, whose keystore is the member's, so a sealed file reads as
 on its own shard. The subject comes with the row whatever the caller's
 scopes, and shard 0 requires `pii:read` for it before any byte is sent. A
 shard without a leader fails the search with `NOT_LEADER` rather than
-reading as not found, since the blob may be its.
+reading as not found, since the blob may be its, unless another shard has
+the index row: a loose file elsewhere does not answer for it (#1714).
 
 Alternatives: bringing the blob into shard 0's store as an input's blob is
 brought would leave a loose file there until the collector deletes it, and
@@ -140,7 +141,8 @@ the download counts the blob before it sends it.
 Consequences: a `get` of another shard's blob that this member does not
 lead costs a transfer of the whole file and as much free space in shard 0's
 `tmp` while it is read. Verified by
-`a_blob_only_another_shard_stores_is_inspected_and_read`
+`a_blob_only_another_shard_stores_is_inspected_and_read` and
+`a_loose_file_does_not_hide_a_shard_without_a_leader`
 (`crates/kronik-api/tests/shards.rs`), `a_fetched_copy_is_read_and_leaves_no_file`
 (`crates/kronik/src/cluster/blobs.rs`), and
 `a_blob_of_a_shard_another_member_leads_is_inspected_and_read`
