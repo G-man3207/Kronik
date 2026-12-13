@@ -1496,3 +1496,256 @@ fn a_promote_stopped_after_its_switch_is_checked_against_the_deployment() {
         "{warnings:?}"
     );
 }
+
+/// Issue #1708: a proposal and a real promote's catch-up over it. Under a
+/// policy that wants an approval for any change, the proposal is made, main
+/// moves on, and the promote catches up, saves its diff and is refused for
+/// want of an approval. Returns the proposal as made, its `diff.json` and
+/// `proposal.json` from then, and the catch-up's `diff.json`.
+fn caught_up(
+    p: &Proc,
+    props: &Arc<Proposals>,
+    dir: &std::path::Path,
+) -> (Proposal, Vec<u8>, Vec<u8>, Vec<u8>) {
+    p.rt.block_on(
+        p.node
+            .set_policy(REVIEW_EVERY_CHANGE, audit(), false, p.owner()),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        p.http("a", "increment", "");
+    }
+    let prop = propose(p, props, "counter-step2", DiffOptions::default());
+    let branch = dir.join("branches").join(&prop.id);
+    let made = std::fs::read(branch.join("diff.json")).unwrap();
+    let before = std::fs::read(branch.join("proposal.json")).unwrap();
+    p.http("a", "increment", "");
+    p.settle();
+    let err =
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ApprovalRequired, "{err}");
+    let diff = std::fs::read(branch.join("diff.json")).unwrap();
+    assert_ne!(diff, made, "catch-up did not change the diff");
+    (prop, made, before, diff)
+}
+
+/// Issue #1708: a proposal describes the `diff.json` on disk. A process
+/// that stops after a promote replaced `diff.json` and before it replaced
+/// `proposal.json` leaves the catch-up's diff beside the previous proposal.
+/// The proposal takes that file's hash, summary and verified LSN, and no
+/// sample, since its sample was the other diff's: as loaded, so a list
+/// shows it, and on a read in a running process whose record went ahead of
+/// its file. `diff show` then prints the hash of the body it shows, and an
+/// approval and an approval request name that file.
+#[test]
+fn a_proposal_takes_the_diff_file_saved_without_it() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let (prop, made, before, diff) = caught_up(&p, &props, dir.path());
+    let branch = dir.path().join("branches").join(&prop.id);
+
+    // In the running process, a record ahead of its file (a diff.json
+    // write that failed after promote moved the record on): a read brings
+    // the record back to the file, here the one the proposal was made with.
+    std::fs::write(branch.join("diff.json"), &made).unwrap();
+    let got = props_get(&p, &props, &prop.id);
+    assert_eq!(
+        (
+            got.diff_hash.as_str(),
+            got.verified_through_lsn,
+            &got.summary,
+            got.sampled.as_ref()
+        ),
+        (
+            prop.diff_hash.as_str(),
+            prop.verified_through_lsn,
+            &prop.summary,
+            None
+        )
+    );
+
+    // The crash: the catch-up's diff.json beside the proposal.json from
+    // before the promote.
+    std::fs::write(branch.join("diff.json"), &diff).unwrap();
+    std::fs::write(branch.join("proposal.json"), &before).unwrap();
+    drop(props);
+    drop(p);
+    let p = Proc::reopen(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let hash = kronik_fork::diff::diff_hash(&diff);
+    let file: serde_json::Value = serde_json::from_slice(&diff).unwrap();
+    let verified = file["summary"]["verified_through_lsn"].as_u64().unwrap();
+    assert!(verified > prop.verified_through_lsn, "{}", file["summary"]);
+    let on_the_file = |got: &Proposal| {
+        assert_eq!(
+            (
+                got.diff_hash.as_str(),
+                got.verified_through_lsn,
+                got.sampled.as_ref()
+            ),
+            (hash.as_str(), verified, None),
+            "{got:?}"
+        );
+    };
+    // As loaded, before any read reconciles it, and as written back.
+    let listed = p.rt.block_on(props.list());
+    let listed = listed.iter().find(|l| l.id == prop.id).unwrap();
+    on_the_file(listed);
+    assert_eq!(listed.summary, file["summary"]);
+    on_the_file(
+        &serde_json::from_slice(&std::fs::read(branch.join("proposal.json")).unwrap()).unwrap(),
+    );
+    let got = props_get(&p, &props, &prop.id);
+    on_the_file(&got);
+    assert_eq!(got.status, "evaluated");
+    // `diff show`: the proposal's hash is the hash of the diff served.
+    assert_eq!(
+        p.rt.block_on(props.diff(&prop.id, false, false)).unwrap(),
+        diff
+    );
+
+    let logged = |lsn: u64| {
+        let (_, a) = p
+            .node
+            .store()
+            .db()
+            .approvals(&prop.id)
+            .unwrap()
+            .into_iter()
+            .find(|(l, _)| *l == lsn)
+            .unwrap();
+        (
+            format!("b3:{}", kronik_core::ids::hex(&a.diff_hash)),
+            a.verified_through_lsn,
+        )
+    };
+    let (lsn, _, _) =
+        p.rt.block_on(props.request_approval(&prop.id, audit(), false, p.owner()))
+            .unwrap();
+    assert_eq!(logged(lsn), (hash.clone(), verified));
+    // `approve --diff-hash` of the hash shown is accepted, and an approve
+    // that names no diff records that hash in the log and on the proposal,
+    // with no sample.
+    p.rt.block_on(props.approve(&prop.id, audit(), true, Some(&hash), None, p.owner()))
+        .unwrap();
+    let (approved, approved_through) =
+        p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
+            .unwrap();
+    assert_eq!(
+        (
+            approved.diff_hash.as_str(),
+            approved.sampled.as_ref(),
+            approved_through
+        ),
+        (hash.as_str(), None, verified)
+    );
+    assert_eq!(logged(approved.lsn), (hash.clone(), verified));
+    let got = props_get(&p, &props, &prop.id);
+    on_the_file(&got);
+    assert_eq!(got.approved, Some(approved));
+}
+
+/// Issue #1708: an approve appended its `Approval` of the catch-up's
+/// `diff.json`, and the process stopped before `proposal.json` recorded it,
+/// with the proposal from before the promote still beside that file. The
+/// approval the proposal recovers from the log names that file and has no
+/// sample: a later catch-up diff is not promoted on the previous diff's
+/// sample, and needs an approval of its own.
+#[test]
+fn an_approval_recovered_for_a_diff_saved_without_its_proposal_holds_for_that_diff_alone() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let (prop, _, before, diff) = caught_up(&p, &props, dir.path());
+    let file: serde_json::Value = serde_json::from_slice(&diff).unwrap();
+    let lsn =
+        p.rt.block_on(p.node.record_approval(
+            pb::Approval {
+                proposal_id: prop.id.clone(),
+                diff_hash: blake3::hash(&diff).as_bytes().to_vec(),
+                verified_through_lsn: file["summary"]["verified_through_lsn"].as_u64().unwrap(),
+                audit: Some(audit()),
+                request: false,
+                command: String::new(),
+                verified_identity: None,
+            },
+            p.owner(),
+        ))
+        .unwrap();
+    let branch = dir.path().join("branches").join(&prop.id);
+    std::fs::write(branch.join("proposal.json"), &before).unwrap();
+    drop(props);
+    drop(p);
+    let p = Proc::reopen(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+
+    let got = props_get(&p, &props, &prop.id);
+    let approved = got.approved.clone().unwrap();
+    let hash = kronik_fork::diff::diff_hash(&diff);
+    assert_eq!(
+        (
+            approved.lsn,
+            approved.diff_hash.as_str(),
+            approved.sampled.as_ref()
+        ),
+        (lsn, hash.as_str(), None)
+    );
+    assert_eq!(
+        (got.status.as_str(), got.diff_hash.as_str()),
+        ("approved", hash.as_str())
+    );
+
+    // Main moves on, and the policy still wants an approval for any change:
+    // the catch-up diff is not the approved file, and the approval has no
+    // sample to cover it with.
+    p.http("a", "increment", "");
+    p.settle();
+    let promote = || {
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+    };
+    let err = promote().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ApprovalRequired, "{err}");
+    // An approval of that diff covers it.
+    p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
+        .unwrap();
+    assert!(promote().unwrap().epoch > 0);
+}
+
+/// Issue #1708: a running proposal's files are its job's. The job writes
+/// its diff, then its record, and publishes the record after that, so a
+/// read in between finds a diff file the running record does not describe.
+/// The read leaves the record and the files to the job.
+#[test]
+fn a_read_of_a_running_proposal_leaves_its_files_to_the_job() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    // Opened before the job starts: a later open fails a running proposal.
+    let other = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let (props, gate, id) = held_job(&p, dir.path());
+    let branches = dir.path().join("branches");
+    // A diff file in the job's directory, here another proposal's.
+    let made = propose(&p, &other, "counter-step2", DiffOptions::default());
+    std::fs::copy(
+        branches.join(&made.id).join("diff.json"),
+        branches.join(&id).join("diff.json"),
+    )
+    .unwrap();
+    let record = std::fs::read(branches.join(&id).join("proposal.json")).unwrap();
+    let got = p.rt.block_on(props.get(&id)).unwrap();
+    assert_eq!(
+        (got.status.as_str(), got.diff_hash.as_str()),
+        ("running", "")
+    );
+    assert_eq!(
+        std::fs::read(branches.join(&id).join("proposal.json")).unwrap(),
+        record
+    );
+
+    finish(&props, &gate, &id);
+    let got = p.rt.block_on(props.get(&id)).unwrap();
+    assert_eq!(got.status, "evaluated");
+    let diff = std::fs::read(branches.join(&id).join("diff.json")).unwrap();
+    assert_eq!(got.diff_hash, kronik_fork::diff::diff_hash(&diff));
+}

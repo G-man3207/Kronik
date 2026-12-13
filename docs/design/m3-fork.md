@@ -569,7 +569,17 @@ This section is the contract for `kronik-policy`.
   A request without it, as a released client sends, approves the current
   diff. The approval names the diff file it read: the log's `Approval`
   carries that file's hash and `verified_through_lsn`, and the proposal's
-  `approved` the same hash (#1607).
+  `approved` the same hash (#1607). The proposal describes that file too.
+  `diff.json` is replaced before `proposal.json`, so a process that stops
+  between the two leaves the new diff beside the previous record. When
+  the proposals load, and before one is read, approved or promoted, a
+  record not yet promoted that names another diff takes the file's hash,
+  summary and `verified_through_lsn`, and no sample: its sample was the
+  other diff's (#1708). An approval the log holds for the file, recovered
+  after the process stopped before the proposal recorded it, names the
+  file the same way, with the proposal's sample only when the proposal
+  described the file. Without a sample, an approval holds for that exact
+  diff alone.
 - **`promote`** (refused with `BAD_REQUEST` for a proposal replayed in
   isolated mode alone with a sample below 100%, §6):
   1. Catch-up: continuous replay continues from `verified_through_lsn` to

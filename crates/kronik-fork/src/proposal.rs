@@ -204,6 +204,32 @@ impl Proposal {
         self.decode(&self.unchanged)
     }
 
+    /// Points the record at `diff`, the bytes of its `diff.json`, when it
+    /// describes another diff (#1708). `save` replaces `diff.json`, then
+    /// `proposal.json`, so a process that stops between the two, or a diff
+    /// write that fails once the record moved on, leaves them apart. The
+    /// record takes the file's hash, summary and verified LSN. Its sample
+    /// was the other diff's, so it keeps none, and an approval of the file
+    /// holds for that diff alone. A file that does not parse is left to its
+    /// readers, which refuse it. True when the record changed.
+    fn adopt_diff(&mut self, diff: &[u8]) -> bool {
+        let hash = diff::diff_hash(diff);
+        if hash == self.diff_hash {
+            return false;
+        }
+        let Ok(d) = serde_json::from_slice::<diff::Diff>(diff) else {
+            return false;
+        };
+        let Ok(summary) = serde_json::to_value(&d.summary) else {
+            return false;
+        };
+        self.diff_hash = hash;
+        self.summary = summary;
+        self.verified_through_lsn = d.summary.verified_through_lsn;
+        self.sampled = None;
+        true
+    }
+
     /// What retention kept the replay from covering, and a saved diff that
     /// covers less than the switch verified ([`Proposals::warnings`] has
     /// every warning).
@@ -483,7 +509,8 @@ impl Proposals {
                 let mut meta: Proposal = serde_json::from_slice(&bytes)
                     .map_err(|err| internal(format!("{}: {err}", path.display())))?;
                 // A job does not survive the daemon: its proposal failed.
-                if meta.status == "running" {
+                let failed = meta.status == "running";
+                if failed {
                     meta.status = "failed".into();
                     meta.error = Some(
                         ApiError::new(
@@ -492,6 +519,15 @@ impl Proposals {
                         )
                         .with_hint("Propose again: kronik propose <wasm>... --reason \"...\""),
                     );
+                }
+                // A process that stopped between the diff and its record
+                // (#1708): what is listed describes the diff on disk. A
+                // promoted record is final, with its deployment's verified
+                // LSN (#1608).
+                let adopted = meta.status != "promoted"
+                    && std::fs::read(e.path().join("diff.json"))
+                        .is_ok_and(|diff| meta.adopt_diff(&diff));
+                if failed || adopted {
                     let bytes = serde_json::to_vec_pretty(&meta).map_err(internal)?;
                     write_atomic(&path, &bytes)?;
                 }
@@ -1682,11 +1718,16 @@ impl Proposals {
     /// was committed (the switch and the approval record finish on their
     /// own) left the proposal's metadata behind: it is brought up to date
     /// from main's deployments and approvals, so a proposal is never
-    /// promoted twice and its approval counts.
+    /// promoted twice and its approval counts. It describes its diff file
+    /// first ([`Proposal::adopt_diff`]), so what is read, approved or
+    /// promoted is that file. A running proposal's files are its job's: it
+    /// writes the diff and the record before it publishes the record.
     fn reconcile(&self, meta: &mut Proposal) -> Result<(), ApiError> {
-        if meta.plain_fork || meta.status == "promoted" {
+        if meta.plain_fork || meta.status == "promoted" || meta.status == "running" {
             return Ok(());
         }
+        let saved = std::fs::read(self.dir(&meta.id).join("diff.json")).ok();
+        let mut changed = saved.as_deref().is_some_and(|diff| meta.adopt_diff(diff));
         // What the log recorded about the proposal, read under state.db's
         // guard, which goes before the policy is evaluated (the rules are
         // read from state.db too).
@@ -1710,7 +1751,6 @@ impl Proposals {
             };
             d.proposal_id == meta.id && d.cause == cause as i32
         });
-        let mut changed = false;
         if let Some((lsn, d)) = promoted {
             meta.status = "promoted".into();
             meta.promoted = Some(Promoted {
@@ -1731,25 +1771,29 @@ impl Proposals {
             }
             changed = true;
         } else if meta.approved.is_none()
-            && let Ok(bytes) = std::fs::read(self.dir(&meta.id).join("diff.json"))
+            && let Some(bytes) = &saved
         {
-            let hash = blake3::hash(&bytes).as_bytes().to_vec();
+            let hash = blake3::hash(bytes).as_bytes().to_vec();
             let approval = approvals
                 .into_iter()
                 .rev()
                 .find(|(_, a)| !a.request && a.diff_hash == hash);
             if let Some((lsn, _)) = approval {
-                let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
-                // As `approve` would have: under the policy in force.
-                let policy = self.evaluate(&bytes)?;
+                let d: diff::Diff = serde_json::from_slice(bytes).map_err(internal)?;
+                // As `approve` would have: under the policy in force, for
+                // the file the log's approval names, with the proposal's
+                // sample only when the proposal describes that file.
+                let policy = self.evaluate(bytes)?;
+                let current = diff::diff_hash(bytes);
+                let sampled = (meta.diff_hash == current)
+                    .then(|| meta.sampled.clone())
+                    .flatten();
                 meta.approved = Some(Approved {
                     lsn,
-                    diff_hash: meta.diff_hash.clone(),
+                    diff_hash: current,
                     outcome: policy["outcome"].as_str().unwrap_or("deny").to_owned(),
                     targets: changed_targets(&d).into_iter().collect(),
-                    // The approval's record in the log names the diff, and
-                    // diff.json is the diff this metadata describes.
-                    sampled: meta.sampled.clone(),
+                    sampled,
                 });
                 meta.policy = policy;
                 if meta.status == "evaluated" {
@@ -1863,6 +1907,8 @@ impl Proposals {
         if let Some(e) = unfinished(meta) {
             return Err(e);
         }
+        // Also points the proposal at its diff file (#1708), which the save
+        // below keeps with the approval.
         self.reconcile(meta)?;
         if meta.status == "promoted" {
             return Err(ApiError::new(
@@ -2691,14 +2737,17 @@ impl Proposals {
         if dry_run {
             return Ok((0, command, meta));
         }
+        // The hash and the verified LSN of one file (#1708): a promote may
+        // replace it once `get` let go of the proposal.
         let bytes = std::fs::read(self.dir(id).join("diff.json")).map_err(internal)?;
+        let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
         let lsn = self
             .node
             .record_approval(
                 pb::Approval {
                     proposal_id: id.to_owned(),
                     diff_hash: blake3::hash(&bytes).as_bytes().to_vec(),
-                    verified_through_lsn: meta.verified_through_lsn,
+                    verified_through_lsn: d.summary.verified_through_lsn,
                     audit: Some(audit),
                     request: true,
                     command: command.clone(),
