@@ -259,9 +259,10 @@ pub enum StoreError {
     #[error("{0}")]
     Constraint(String),
     /// A snapshot or a state hash cannot be cut while an erasure's deletes
-    /// wait for an open SQL turn. Retry once the turn has ended; not a
-    /// corrupt store. Snapshots and `GET /v1/integrity` answer it as
-    /// `UNAVAILABLE` (#1459).
+    /// wait for an open SQL turn, or for the retry of one that failed at the
+    /// turn's end (#1662). Retry once the turn has ended or the delete has
+    /// committed; not a corrupt store. Snapshots and `GET /v1/integrity`
+    /// answer it as `UNAVAILABLE` (#1459).
     #[error("{0}")]
     Busy(String),
 }

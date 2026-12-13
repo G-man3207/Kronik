@@ -724,3 +724,29 @@ out of the session, scrub, erasure and the hash. `_kronik_meta` is created
 at the first open, before any guest statement, so only a file Kronik did not
 write has another case of it. Opening that file fails with an error that
 names the table. Issue #1456.
+
+## Amendment (2026-12-13): the snapshot interval retries a failed deferred delete
+
+The amendment of 2026-12-10 runs a failed deferred delete again before the
+actor's next turn and in the raise before a compaction. That raise runs only
+after a snapshot is published, and no snapshot is cut while the delete is
+queued, so on an actor that took no new turn nothing ran it again until a
+restart replayed the record: the subject's rows stayed readable, and every
+snapshot and state hash failed, saying that an open turn held the delete.
+Every snapshot interval, and the snapshot of a stop, now first runs the
+queued deletes of every open actor that no turn or overlay holds, outside
+the apply lock as at a turn's end, whether or not a snapshot follows, and
+logs one that fails again. A snapshot and a state hash that wait for such a
+delete say that it failed, has not committed and is retried; one that waits
+for a turn's open savepoint still says to retry once that turn has ended.
+
+A full disk fails the delete, and it can fail the turn's end first: releasing
+the turn's savepoint commits, and the commit can need the disk with nothing
+left to write. SQLite then leaves the transaction open. The deferred deletes
+ran inside it, so they left the queue without committing, the subject index
+forgot the actor, and the transaction's rollback brought the rows back:
+nothing ran them again, and every snapshot failed. When that release fails,
+the turn's end now rolls the transaction back, so the turn still fails, and
+the deferred delete runs in a transaction of its own, fails on the full disk
+and stays queued for the interval's retry. Nested in an overlay, the release
+does not commit. Issue #1662.

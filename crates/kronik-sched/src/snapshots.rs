@@ -1169,7 +1169,8 @@ impl Node {
         crate::durable::create_dir_all(&storage.data_dir, &root)
             .map_err(|e| io_err("snapshot directory", e))?;
         let copy = self.store().snapshot_to(tmp).map_err(|e| match e {
-            // An erasure waits for an open SQL turn: retry after it (#1459).
+            // An erasure waits for an open SQL turn, or for the retry of a
+            // delete that failed: retry after it (#1459, #1662).
             kronik_store::StoreError::Busy(m) => ApiError::new(ErrorCode::Unavailable, m),
             e => ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")),
         })?;
@@ -1301,8 +1302,17 @@ impl Node {
     /// rows an erasure deletes, or that cannot be checked, is not "nothing
     /// changed": a new cut replaces it, as in [`Node::take_snapshot`]
     /// (#1661).
+    ///
+    /// First, whether or not a snapshot follows, the deletes of deferred
+    /// erasures that failed when their turn ended run again, off the async
+    /// workers. Nothing else retries them on an actor that takes no turn:
+    /// the raise before a compaction runs only after a snapshot, and no
+    /// snapshot is cut while they are queued (#1662).
     async fn snapshot_if_changed(&self, reason: &str) -> Result<Option<Manifest>, ApiError> {
         let storage = self.storage()?;
+        let store = self.store().clone();
+        let retry = move || store.sql.retry_deferred_erasures();
+        let _ = self.env.blocking("retry-deferred-erasures", retry).await;
         if let Some((dir, newest)) = list(&storage.data_dir, self.branch()).pop() {
             let applied = self.store().applied.get();
             let mut idle = applied <= newest.lsn;
@@ -2040,8 +2050,9 @@ impl Node {
 }
 
 /// Takes a snapshot every `snapshot_interval` when something was applied
-/// since the last one (its own marker does not count), then empties the WAL
-/// of the actor databases that did not change in that interval.
+/// since the last one (its own marker does not count), after running again
+/// the failed deletes of deferred erasures (#1662), then empties the WAL of
+/// the actor databases that did not change in that interval.
 pub(crate) async fn snapshot_loop(node: std::sync::Weak<Node>, interval: Duration) {
     // What was applied an interval ago, and the pass that covered it already:
     // an idle node does not open its databases again.

@@ -1096,7 +1096,8 @@ impl SqlActor {
 
     /// Runs the erasures a failed deferred delete left queued, when no turn
     /// or overlay has the connection: before the next turn reads the rows,
-    /// and in the idle raise ([`crate::Store::raise_idle_sql`]).
+    /// in the idle raise ([`crate::Store::raise_idle_sql`]), and on the
+    /// snapshot interval ([`super::SqlPool::retry_deferred_erasures`]).
     pub(crate) fn retry_deferred_erasures(&mut self) -> Result<(), String> {
         if !self.conn.is_autocommit() {
             return Ok(());
@@ -1459,13 +1460,41 @@ impl SqlActor {
         };
         self.session = None;
         // Always roll back: the changeset (if any) is applied separately.
-        self.host_batch("ROLLBACK TO kronik_turn; RELEASE kronik_turn")
+        self.host_batch("ROLLBACK TO kronik_turn")
             .map_err(|e| e.to_string())?;
+        // Releasing the outermost savepoint commits, and the commit can need
+        // the disk with nothing left to write: a full one fails it and leaves
+        // the transaction open after the turn. A deferred erasure's delete
+        // would run inside it and leave the queue without committing, and no
+        // retry runs inside it (#1662): roll it back. Nested in an overlay,
+        // the release does not commit.
+        if let Err(e) = self.release_turn_savepoint() {
+            if !self.conn.is_autocommit() {
+                self.host_batch("ROLLBACK")
+                    .map_err(|rb| format!("{e}; rollback: {rb}"))?;
+            }
+            return Err(e.to_string());
+        }
         Ok(TurnSql {
             ddl: std::mem::take(&mut self.ddl),
             changesets: changesets?,
             vm_steps: self.steps,
         })
+    }
+
+    /// `RELEASE kronik_turn`. A test fails it as a full disk fails the
+    /// commit, without running it, so the transaction stays open.
+    fn release_turn_savepoint(&self) -> rusqlite::Result<()> {
+        #[cfg(test)]
+        {
+            if FAIL_TURN_RELEASE.with(|f| f.replace(false)) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    Some("database or disk is full".into()),
+                ));
+            }
+        }
+        self.host_batch("RELEASE kronik_turn")
     }
 
     /// Captures the turn's changeset and splits it per subject.
@@ -2229,6 +2258,12 @@ impl SqlActor {
         !self.deferred_erasures.is_empty()
     }
 
+    /// A queued erasure that no turn or overlay holds: its delete ran and
+    /// failed, and waits for a retry ([`SqlActor::retry_deferred_erasures`]).
+    pub(crate) fn erasure_failed(&self) -> bool {
+        self.erasure_deferred() && self.session.is_none() && self.conn.is_autocommit()
+    }
+
     /// A delete of `subject` is queued and has not committed.
     pub(crate) fn erasure_queued(&self, subject: &str) -> bool {
         self.deferred_erasures.iter().any(|(s, _)| s == subject)
@@ -2983,6 +3018,31 @@ fn references_other(
         Ok(()) => Ok(true),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_TURN_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Fails the next release of a turn's savepoint on this thread, as a full
+/// disk fails it ([`SqlActor::release_turn_savepoint`]).
+#[cfg(test)]
+pub(crate) struct FailTurnRelease;
+
+#[cfg(test)]
+impl FailTurnRelease {
+    pub(crate) fn arm() -> Self {
+        FAIL_TURN_RELEASE.with(|f| f.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailTurnRelease {
+    fn drop(&mut self) {
+        FAIL_TURN_RELEASE.with(|f| f.set(false));
     }
 }
 

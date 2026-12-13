@@ -9,6 +9,8 @@ mod rewrite;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(test)]
+pub(crate) use actor::FailTurnRelease;
 pub(crate) use actor::connection_holds_subject;
 pub use actor::{
     FileOpener, MemOpener, Rows, SqlActor, SqlError, SqlResult, SqliteOpener, TableRows, TurnOpts,
@@ -170,6 +172,44 @@ impl SqlPool {
             g.open.values().map(|(_, a)| Arc::clone(a)).collect()
         };
         open.iter().any(|a| lock(a).erasure_deferred())
+    }
+
+    /// An erasure whose delete failed is queued on some actor in this pool,
+    /// and no turn holds it: it waits for a retry, not for a turn (#1662).
+    pub(crate) fn erasure_failed(&self) -> bool {
+        let open: Vec<Arc<Mutex<SqlActor>>> = {
+            let g = lock(&self.inner);
+            g.open.values().map(|(_, a)| Arc::clone(a)).collect()
+        };
+        open.iter().any(|a| lock(a).erasure_failed())
+    }
+
+    /// Runs again the deletes that failed deferred erasures left queued on
+    /// the actors of this pool, outside the apply lock as at a turn's end,
+    /// and never inside a turn's open savepoint. Nothing else retries them on
+    /// an actor that takes no turn, and no snapshot or state hash is cut
+    /// while they are queued, so the snapshot interval calls this (#1662).
+    /// Returns how many actors' deletes failed again.
+    pub fn retry_deferred_erasures(&self) -> usize {
+        let open: Vec<(String, Arc<Mutex<SqlActor>>)> = {
+            let g = lock(&self.inner);
+            g.open
+                .iter()
+                .map(|(name, (_, a))| (name.clone(), Arc::clone(a)))
+                .collect()
+        };
+        let mut failed = 0;
+        for (name, actor) in open {
+            if let Err(e) = lock(&actor).retry_deferred_erasures() {
+                tracing::warn!(
+                    actor = name,
+                    error = %e,
+                    "a deferred erasure failed again; no snapshot is taken until it commits"
+                );
+                failed += 1;
+            }
+        }
+        failed
     }
 
     /// The database of `actor` ("kind/key"), opened (and created) on demand.

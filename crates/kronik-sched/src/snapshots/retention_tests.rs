@@ -713,3 +713,68 @@ fn a_shutdown_replaces_a_head_behind_its_marker_that_holds_erased_sql() {
         assert_eq!(listed(), vec![applied]);
     });
 }
+
+/// A deferred erasure whose delete failed when its turn ended runs again on
+/// the snapshot interval (#1662), with no new turn, no restart and no
+/// snapshot first, and the interval's snapshot follows. While the delete
+/// still fails, that snapshot answers that it has not committed, not that a
+/// turn holds it.
+#[test]
+fn the_interval_retries_a_failed_deferred_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        let owner = || node.local_operator_authority().unwrap();
+        node.deploy(&std::fs::read(NOTES).unwrap(), audit(), false, owner())
+            .await
+            .unwrap();
+        let mut note = message("add", "");
+        note.body = Some(pb::Sealable::new_plain(
+            Some("user:1".into()),
+            b"of user:1".to_vec(),
+        ));
+        let to = ActorRef::parse("notes/n").unwrap();
+        let r = node.send(to, note, audit(), false, owner()).await.unwrap();
+        assert!(r.expect("a turn").committed());
+        // A turn of `notes/n` has its savepoint open when the erasure is
+        // applied, so the delete waits for its end, and fails there.
+        let db = node.store().sql.get("notes/n").unwrap();
+        let opts = kronik_store::sql::TurnOpts {
+            seed: [0; 32],
+            time_ms: 0,
+            default_subject: None,
+            migrate: false,
+            sql_budget: 1_000_000,
+            max_bytes: 0,
+        };
+        db.lock().unwrap().begin_turn(&opts).unwrap();
+        node.erase_subject("user:1", audit(), false, owner())
+            .await
+            .unwrap();
+        let query_only = |on: bool| {
+            let db = db.lock().unwrap();
+            db.conn.pragma_update(None, "query_only", on).unwrap();
+        };
+        query_only(true);
+        assert!(db.lock().unwrap().end_turn(false).is_err());
+        let rows = || user_rows(&db.lock().unwrap().conn);
+        assert_eq!(rows(), 1);
+
+        let err = node.snapshot_if_changed("interval").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable, "{}", err.message);
+        assert!(err.message.contains("has not committed"), "{}", err.message);
+        assert!(!err.message.contains("open SQL turn"), "{}", err.message);
+        assert_eq!(rows(), 1);
+
+        query_only(false);
+        let applied = node.applied_lsn();
+        let taken = node.snapshot_if_changed("interval").await.unwrap();
+        assert_eq!(taken.map(|m| m.lsn), Some(applied));
+        assert_eq!(rows(), 0);
+        let cut = snapshots_dir(dir.path(), node.branch()).join(dir_name(applied));
+        assert!(!kronik_store::snapshot::holds_erased_sql(&cut).unwrap());
+        let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+        assert_eq!(user_rows_at(&cut.join(&notes)), 0);
+        node.store().state_hash().unwrap();
+    });
+}
