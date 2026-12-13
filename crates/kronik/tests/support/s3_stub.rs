@@ -1,5 +1,5 @@
-//! A small S3 look-alike for the restore tests: it serves a directory as a
-//! bucket (the listing and the GET of an object are all a restore uses),
+//! A small S3 look-alike for the restore and audit tests. It serves a
+//! directory as a bucket for listings and object GETs,
 //! checks the SigV4 signature of every request against the credentials it
 //! issued, and can hold a request, or answer that the credentials ran out, at
 //! the first download of a snapshot's files, which a restore that gave up root
@@ -62,6 +62,7 @@ pub struct Stub {
 struct State {
     settings: Settings,
     seen: Mutex<Vec<Seen>>,
+    object_length: Mutex<Option<u64>>,
     credential_requests: AtomicUsize,
     /// A file the stub writes when it holds, and the one that releases it.
     hold: Mutex<Option<(PathBuf, PathBuf)>>,
@@ -78,6 +79,7 @@ impl Stub {
         let state = Arc::new(State {
             settings,
             seen: Mutex::new(Vec::new()),
+            object_length: Mutex::new(None),
             credential_requests: AtomicUsize::new(0),
             hold: Mutex::new(None),
             expire_at_download: AtomicBool::new(false),
@@ -98,6 +100,12 @@ impl Stub {
 
     pub fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Advertise this length on object GETs, leaving the listing and the
+    /// actual body alone. A client that reads a short body sees an error.
+    pub fn set_object_length(&self, length: Option<u64>) {
+        *self.state.object_length.lock().unwrap() = length;
     }
 
     /// Holds the first download of a snapshot's files: writes `marker`, then
@@ -167,9 +175,17 @@ fn serve(state: &State, mut stream: TcpStream) -> std::io::Result<()> {
         404 => "Not Found",
         _ => "Error",
     };
+    let length = if method == "GET" && content_type == "application/octet-stream" {
+        state
+            .object_length
+            .lock()
+            .unwrap()
+            .unwrap_or(body.len() as u64)
+    } else {
+        body.len() as u64
+    };
     let mut response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nETag: \"stub\"\r\nLast-Modified: Sat, 07 Nov 2026 00:00:00 GMT\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\nETag: \"stub\"\r\nLast-Modified: Sat, 07 Nov 2026 00:00:00 GMT\r\n\r\n"
     )
     .into_bytes();
     if method != "HEAD" {

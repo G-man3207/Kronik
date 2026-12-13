@@ -449,7 +449,8 @@ impl Remote {
         }
     }
 
-    /// The object under `rel`.
+    /// The whole object under `rel`, without a size limit. Use
+    /// [`Remote::get_bounded`] for objects from an untrusted bucket.
     pub async fn get(&self, rel: &str) -> Result<Vec<u8>, ShipError> {
         let response = self
             .store
@@ -459,6 +460,19 @@ impl Remote {
         Ok(Vec::from(
             response.bytes().await.map_err(|e| self.store_error(e))?,
         ))
+    }
+
+    /// The object under `rel`, at most `max` bytes. A larger object fails
+    /// with [`ShipError::Restore`] naming the object and the limit. Check
+    /// the GET itself since the object can change after a listing.
+    pub async fn get_bounded(&self, rel: &str, max: u64) -> Result<Vec<u8>, ShipError> {
+        let mut bytes = Vec::new();
+        self.get_each(rel, max, |piece| {
+            bytes.extend_from_slice(piece);
+            Ok(())
+        })
+        .await?;
+        Ok(bytes)
     }
 
     /// The object under `rel` as the store sends it, one GET as
@@ -1854,18 +1868,11 @@ impl Bucket<'_> {
     /// from a remote bucket as from a local one (#1631).
     async fn get(&self, rel: &str, max: u64) -> Result<Option<Vec<u8>>, ShipError> {
         match self {
-            Bucket::Remote(remote) => {
-                let mut bytes = Vec::new();
-                let read = remote.get_each(rel, max, |piece| {
-                    bytes.extend_from_slice(piece);
-                    Ok(())
-                });
-                match read.await {
-                    Ok(()) => Ok(Some(bytes)),
-                    Err(ShipError::Store(object_store::Error::NotFound { .. })) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }
+            Bucket::Remote(remote) => match remote.get_bounded(rel, max).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(ShipError::Store(object_store::Error::NotFound { .. })) => Ok(None),
+                Err(e) => Err(e),
+            },
             Bucket::Local(root) => {
                 let Some((dir, name)) = Self::local_parent(root, rel)? else {
                     return Ok(None);
