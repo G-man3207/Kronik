@@ -361,6 +361,59 @@ async fn a_send_or_resend_answer_is_scrubbed_like_the_turn_view() {
     }
 }
 
+/// A send or resend whose turn has run, with a reply over the JSON output
+/// limit, says that the turn has run and not to send it again: not
+/// `PAYLOAD_TOO_LARGE`, whose hint is to send less data (#1716).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_or_resend_over_the_output_limit_says_its_turn_has_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(dir.path()).await;
+    let api = Api::new(node.clone());
+    call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("counter"), "reason": "install fixture"}),
+    )
+    .await;
+    let path = "/v1/actors/counter/a/messages";
+    let big = |text: String, dry_run: bool| json!({"name": "big", "text": text, "reason": "test", "dry_run": dry_run});
+    let over = common::OVER_OUTPUT_LIMIT.to_string();
+
+    // A dry run over the 1 MiB message size is still refused before any
+    // turn, and writes nothing.
+    let applied = node.applied_lsn();
+    let (s, v) = common::call(&api, "POST", path, big("7".repeat((1 << 20) + 1), true)).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (413, Some("PAYLOAD_TOO_LARGE")),
+        "{v}"
+    );
+    assert_eq!(node.applied_lsn(), applied);
+
+    // Under the default limits the reply fails its turn: a dead letter.
+    let (s, v) = common::call(&api, "POST", path, big(over.clone(), false)).await;
+    assert_eq!(s, 200, "{v}");
+    assert_ne!(v["outcome"]["kind"], "committed", "{v}");
+    let dead = v["turn_id"].as_str().unwrap().to_owned();
+    common::room_for_big_replies(&api).await;
+    let resent = common::ran_over_output_limit(resend(&api, &dead, false).await);
+    let sent =
+        common::ran_over_output_limit(common::call(&api, "POST", path, big(over, false)).await);
+
+    // Each ran once, committed, and `kronik history` lists it.
+    let history = call(&api, "GET", "/v1/actors/counter/a/history", Value::Null).await;
+    let turns = history["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 3, "{history}");
+    for turn in [&resent, &sent] {
+        let listed = turns.iter().find(|t| t["turn_id"] == **turn);
+        assert_eq!(listed.unwrap()["outcome"]["kind"], "committed", "{history}");
+    }
+    // A reply under the limit is answered as before.
+    let (s, v) = common::call(&api, "POST", path, big("3".into(), false)).await;
+    assert_eq!((s, v["reply"]["text"].as_str()), (200, Some("xxx")), "{v}");
+}
+
 type SecretRows = Vec<(String, i64, Vec<u8>, Vec<u8>)>;
 
 /// Destroys the stored bytes and identity of every secret and refreshes:
