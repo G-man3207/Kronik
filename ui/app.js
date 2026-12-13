@@ -327,7 +327,9 @@
 
   // `options.fields` joins the request body. `options.onError(error)` sees
   // the refusal of a real request while its form is still on the page, before
-  // the error is shown.
+  // the error is shown. A real request that succeeds leaves the form done: its
+  // button stays disabled, so another Enter cannot send it again (#1721), and
+  // `options.done` replaces the scope note to say why.
   function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options = {}) {
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
@@ -381,8 +383,8 @@
           if (data?.turn_id) result.append(turnLink(data.turn_id));
           $("status").textContent = body.dry_run ? `${label} dry run completed. Nothing changed.` : `${label} completed.`;
           if (!body.dry_run) {
-            completed = name === "resend";
-            if (completed) explanation.textContent = "This input has been resent. Select its new turn to inspect the outcome.";
+            completed = true;
+            explanation.textContent = options.done;
             if (onSuccess) await onSuccess(data);
           }
         } catch (error) {
@@ -716,9 +718,11 @@
       // later diff: refused then, and the page reloads to the current one.
       mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, undefined, {
         fields: { diff_hash: proposal.diff_hash },
+        done: "Your approval of this diff has been recorded.",
         onError: (error) => { if (error.code === "APPROVAL_DIFF_MISMATCH") return reloadProposal(); },
       });
       mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
+        done: "This proposal has been promoted.",
         // Catch-up saves the diff it built before either refusal, so the
         // diff on screen is no longer the proposal's: show the one it holds.
         onError: (error) => { if (error.code === "APPROVAL_REQUIRED" || error.code === "POLICY_DENIED") return reloadProposal(); },
@@ -777,7 +781,7 @@
         mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data) => {
           if (data?.turn_id) letter.resent_as = data.turn_id;
           await load();
-        });
+        }, undefined, { done: "This input has been resent. Select its new turn to inspect the outcome." });
       }
       selected.setAttribute("tabindex", "-1");
       selected.focus();
