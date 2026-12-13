@@ -515,6 +515,90 @@ async fn over_streamable_http(daemon: &Daemon) {
     client.cancel().await.unwrap();
 }
 
+/// #1719: a dry-run `propose_change` saves nothing, so its id names no
+/// proposal and no diff: `next` lists no approve or promote, under `allow`
+/// as under `require_approval`, and says to propose again without
+/// `dry_run`. The saved proposal's `next` names the id the API kept.
+#[test]
+fn a_dry_run_proposal_lists_no_approve_or_promote() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    // Reviews every change: under it, step 2 needs an approval.
+    let rules = dir.path().join("any-change.toml");
+    std::fs::write(
+        &rules,
+        "[[rule]]\nname = \"any-change\"\nwhen = \"diff.summary.changed\"\naction = \"require_approval\"\n",
+    )
+    .unwrap();
+    let step2 = STANDARD.encode(std::fs::read(COUNTER_STEP2).unwrap());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = connect(&daemon.socket()).await;
+        let propose = |dry_run: bool| {
+            let (client, step2) = (&client, &step2);
+            async move {
+                let arguments =
+                    json!({"wasm_base64": step2, "reason": "mcp test", "dry_run": dry_run});
+                call(client, "propose_change", arguments).await.unwrap()
+            }
+        };
+        for outcome in ["allow", "require_approval"] {
+            if outcome == "require_approval" {
+                let rules = rules.to_str().unwrap();
+                let set = daemon.cli(&["policy", "set", rules, "--reason", "mcp test"]);
+                assert!(set.status.success(), "{set:?}");
+            }
+            let dry = propose(true).await;
+            assert_eq!(
+                (&dry["dry_run"], &dry["proposal"]["policy"]["outcome"]),
+                (&json!(true), &json!(outcome)),
+                "{dry}"
+            );
+            let id = dry["proposal"]["id"].as_str().unwrap();
+            let [step] = dry["next"].as_array().unwrap().as_slice() else {
+                panic!("{dry}");
+            };
+            let step = step.as_str().unwrap();
+            assert!(
+                step.contains("propose_change") && step.contains("without dry_run"),
+                "{dry}"
+            );
+            for named in ["kronik approve", "kronik promote", id] {
+                assert!(!step.contains(named), "{named}: {dry}");
+            }
+            // Nothing by that id was kept: neither the proposal nor its diff.
+            let shown = api_get(&daemon.socket(), &format!("/v1/proposals/{id}"));
+            assert_eq!(shown["error"]["code"], "PROPOSAL_NOT_FOUND", "{shown}");
+            let diff = call(&client, "get_diff", json!({"proposal": id}))
+                .await
+                .unwrap_err();
+            let code = diff["error"]["code"].as_str().unwrap();
+            assert!(code.ends_with("_NOT_FOUND"), "{diff}");
+        }
+
+        // Saved, the same call keeps its commands, for an id the API kept.
+        let saved = propose(false).await;
+        assert_eq!(saved["dry_run"], false, "{saved}");
+        let id = saved["proposal"]["id"].as_str().unwrap();
+        assert_eq!(
+            saved["next"],
+            json!([
+                format!("kronik diff show {id} --md"),
+                format!("kronik approve {id} --reason '...'"),
+                format!("kronik promote {id} --reason '...'"),
+            ]),
+            "{saved}"
+        );
+        let shown = api_get(&daemon.socket(), &format!("/v1/proposals/{id}"));
+        assert_eq!(shown["id"], id, "{shown}");
+
+        client.cancel().await.unwrap();
+    });
+}
+
 /// `kronik mcp` with pipes: newline-delimited JSON-RPC, as an agent's host
 /// speaks it to a subprocess.
 struct Bridge {

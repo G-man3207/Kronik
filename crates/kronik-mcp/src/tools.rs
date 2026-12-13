@@ -381,7 +381,7 @@ const TOOLS: &[Spec] = &[
             result(json!({
                 "dry_run": {"type": "boolean"},
                 "proposal": {"type": "object", "description": "{id, fork, status, verified_through_lsn, diff_hash, policy: {outcome, fired, errors}, summary, kinds, unchanged, warnings}"},
-                "next": {"type": "array", "items": {"type": "string"}, "description": "The exact commands that follow, in order."}
+                "next": {"type": "array", "items": {"type": "string"}, "description": "The exact commands that follow, in order. A dry run saves nothing, so its id names no proposal: then the one step is to call propose_change again without dry_run."}
             }))
         },
     },
@@ -904,6 +904,11 @@ fn with_next_commands(mut value: Value) -> Value {
         .as_str()
         .map(str::to_owned);
     let next = match (id, outcome) {
+        // A dry run saved nothing: its id names no proposal or diff to show,
+        // approve or promote (#1719).
+        _ if value["dry_run"] == true => {
+            vec!["call propose_change again with the same arguments, without dry_run".to_owned()]
+        }
         (Some(id), Some(outcome)) => {
             let mut next = vec![format!("kronik diff show {id} --md")];
             match outcome.as_str() {
@@ -1100,5 +1105,41 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    /// #1719: a dry run saved no proposal, so its id names nothing to show,
+    /// approve or promote: whatever its outcome, `next` is the same call
+    /// without `dry_run`. A saved proposal's commands are unchanged.
+    #[test]
+    fn a_dry_run_proposal_is_proposed_again_not_promoted() {
+        let id = "p-7h3k2a9c1d0e";
+        let next = |dry_run: bool, outcome: &str| {
+            with_next_commands(json!({
+                "dry_run": dry_run,
+                "proposal": {"id": id, "policy": {"outcome": outcome}, "summary": {}}
+            }))["next"]
+                .clone()
+        };
+        for outcome in ["allow", "require_approval", "deny"] {
+            let steps = next(true, outcome);
+            let [step] = steps.as_array().unwrap().as_slice() else {
+                panic!("{outcome}: {steps}");
+            };
+            let step = step.as_str().unwrap();
+            assert!(
+                step.contains("propose_change") && step.contains("without dry_run"),
+                "{outcome}: {step}"
+            );
+            assert!(!step.contains(id), "{outcome}: {step}");
+        }
+        let show = format!("kronik diff show {id} --md");
+        let approve = format!("kronik approve {id} --reason '...'");
+        let promote = format!("kronik promote {id} --reason '...'");
+        assert_eq!(next(false, "allow"), json!([show, promote]));
+        assert_eq!(
+            next(false, "require_approval"),
+            json!([show, approve, promote])
+        );
+        assert_eq!(next(false, "deny"), json!([show]));
     }
 }

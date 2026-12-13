@@ -149,7 +149,10 @@ code, evaluates the policy, and returns:
   than `window_ms` asked for; "the replay covers only shard 0" means the diff
   says nothing about actors of the other shards. Say so when you ask for
   approval.
-- `next`: the exact commands that follow, in order.
+- `next`: the exact commands that follow, in order. With `dry_run: true`
+  nothing is saved and `proposal.id` names no proposal, so `next` lists no
+  diff, approve or promote: it says to call `propose_change` again with the
+  same arguments, without `dry_run`.
 
 ### 5. Read the diff
 
