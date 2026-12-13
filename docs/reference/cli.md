@@ -3035,6 +3035,9 @@ snapshot interval (#1662). Sealed values whose subject key the keystore
 lacks fail the check with `KEYSTORE_INCOMPLETE` and exit 1:
 `keys_missing_count` says how many subjects for every caller, and
 `keys_missing` names them only for a token with `pii:read` (#1518).
+A log record that fails its check is `STORAGE_CORRUPT`, as in
+`kronik history`; a segment the daemon cannot read is `INTERNAL`, with the
+I/O error (#1715).
 
 ```text
 $ kronik integrity

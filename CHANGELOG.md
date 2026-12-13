@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik integrity` reports a corrupt log record as `STORAGE_CORRUPT`,
+  not `INTERNAL` (#1715).** `GET /v1/integrity` answered a log record that
+  fails its check with `INTERNAL` and the hint that this is a bug in
+  Kronik, while `kronik history` answers the same record with
+  `STORAGE_CORRUPT` and the hint to stop the daemon and keep the data
+  directory. Both of the hash's log reads, of the records the daemon has
+  not hashed yet and from a saved prefix for `--through`, now map the
+  error as history does: a record that fails its check is
+  `STORAGE_CORRUPT`, without the code repeated in its message, and any
+  other log error, such as a segment that cannot be opened, is still
+  `INTERNAL` with the log's message. A healthy log's hashes are
+  unchanged.
+
 - **A sealed blob whose key the keystore lacks no longer names its subject
   (#1713).** `kronik blobs inspect --verify` reports such a blob in
   `verify_error`, and `kronik blobs get` fails with `KEYSTORE_INCOMPLETE`,

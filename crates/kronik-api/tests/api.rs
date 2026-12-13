@@ -248,8 +248,8 @@ async fn next_is_set_only_when_another_row_follows() {
 
 /// A log read that fails with an I/O error is `INTERNAL` with the log's
 /// message, not `STORAGE_CORRUPT` and its hint to stop the daemon; a record
-/// that fails its check is still `STORAGE_CORRUPT`. History and the turn
-/// route make the same split (#1619).
+/// that fails its check is still `STORAGE_CORRUPT`. History, the turn route
+/// (#1619) and both reads of the integrity hash (#1715) make the same split.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_log_read_is_corrupt_only_when_the_record_is() {
     fn segments(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -263,7 +263,8 @@ async fn a_log_read_is_corrupt_only_when_the_record_is() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let api = Arc::new(Api::new(start_node(dir.path()).await));
+    let node = start_node(dir.path()).await;
+    let api = Arc::new(Api::new(node.clone()));
     let (s, v) = call(
         &api,
         "POST",
@@ -284,15 +285,31 @@ async fn a_log_read_is_corrupt_only_when_the_record_is() {
     let (s, v) = call(&api, "GET", &history, Value::Null).await;
     assert_eq!(s, 200, "{v}");
     let turn = format!("/v1/turns/{}", v["turns"][0]["turn_id"].as_str().unwrap());
+    // A healthy log's integrity hash. `api` keeps it, so its `through=1`
+    // reads the log again from the empty prefix; a new API's walk reads the
+    // whole log.
+    let (s, v) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["log_hash"].as_str().unwrap().starts_with("b3:"), "{v}");
+    let reads = || {
+        [
+            (history.as_str(), api.clone()),
+            (turn.as_str(), api.clone()),
+            ("/v1/integrity", Arc::new(Api::new(node.clone()))),
+            ("/v1/integrity?through=1", api.clone()),
+        ]
+    };
     let mut segs = Vec::new();
     segments(dir.path(), &mut segs);
     assert!(!segs.is_empty());
 
-    // The segments are gone under the daemon: opening one fails.
+    // The segments are gone under the daemon: opening one fails. A dangling
+    // link keeps each listed, so the integrity hash opens it too.
     for seg in &segs {
         std::fs::rename(seg, seg.with_extension("moved")).unwrap();
+        std::os::unix::fs::symlink(seg.with_extension("gone"), seg).unwrap();
     }
-    for path in [&history, &turn] {
+    for (path, api) in reads() {
         let (s, v) = call(&api, "GET", path, Value::Null).await;
         assert_eq!(
             (s, v["error"]["code"].as_str()),
@@ -308,9 +325,10 @@ async fn a_log_read_is_corrupt_only_when_the_record_is() {
     for seg in &segs {
         let mut bytes = std::fs::read(seg.with_extension("moved")).unwrap();
         bytes.iter_mut().for_each(|b| *b = !*b);
+        std::fs::remove_file(seg).unwrap();
         std::fs::write(seg, bytes).unwrap();
     }
-    for path in [&history, &turn] {
+    for (path, api) in reads() {
         let (s, v) = call(&api, "GET", path, Value::Null).await;
         assert_eq!(
             (s, v["error"]["code"].as_str()),
