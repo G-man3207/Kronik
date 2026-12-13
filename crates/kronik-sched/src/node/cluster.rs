@@ -23,6 +23,7 @@ use prost::Message as _;
 use super::*;
 use crate::connections::remote::{Edge, GatewayAnswer, GatewayCall};
 use crate::privacy::shard::{PrivacyAnswer, PrivacyQuery};
+use kronik_core::authority::Principal;
 use kronik_core::env::BoxFuture;
 
 #[cfg(test)]
@@ -80,6 +81,17 @@ pub trait ClusterLink: Send + Sync + 'static {
     /// it holds. `NOT_LEADER`: the call did not get there; after any other
     /// error it may have.
     fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>>;
+    /// The authority of an operator's send or resend that shard 0's API
+    /// forwarded for the API token `token` (#1717): the token as this
+    /// member's copy of the token store has it, under `execution`, this
+    /// node's local operator. `UNAUTHENTICATED` when the token is revoked or
+    /// unknown, or the member has no copy.
+    fn operator(&self, token: &str, _execution: AuthLease) -> Result<AuthLease, ApiError> {
+        Err(ApiError::new(
+            ErrorCode::Unauthenticated,
+            format!("this member cannot check the token {token:?}"),
+        ))
+    }
 }
 
 /// [`NodeConfig::cluster`]: the member's link, and the code store and
@@ -124,6 +136,26 @@ pub struct RemoteJob {
     /// subject erased since predates it ([`Born::Epoch`]).
     #[prost(uint64, tag = "7")]
     pub erasures: u64,
+    /// An operator's message: the name of the API token it was sent with,
+    /// which the receiver checks again before it queues the turn (#1717).
+    /// Empty for the local operator, for every other input, and from a
+    /// sender that does not set it.
+    #[prost(string, tag = "8")]
+    pub token: String,
+}
+
+/// What an operator's send or resend carries to another shard for its
+/// caller ([`RemoteJob::token`]): the API token's name, or nothing for the
+/// local operator. A lease that names neither cannot be checked there.
+pub fn forwarded_token(authority: &AuthLease) -> Result<String, ApiError> {
+    match authority.principal() {
+        Some(Principal::Token(name)) => Ok(name),
+        Some(Principal::Local) => Ok(String::new()),
+        None => Err(ApiError::new(
+            ErrorCode::Unauthenticated,
+            "this request's authority cannot be checked on another shard",
+        )),
+    }
 }
 
 /// What became of a [`RemoteJob`].
@@ -518,6 +550,24 @@ impl Node {
         (shard != self.cfg.shard).then_some((link, shard))
     }
 
+    /// The authority a send or resend that another shard's API took runs
+    /// under here, for the caller [`forwarded_token`] named: its token,
+    /// looked up again on this member ([`ClusterLink::operator`]), or this
+    /// node's local operator.
+    pub fn forwarded_operator(&self, token: &str) -> Result<AuthLease, ApiError> {
+        let execution = self.local_operator_authority()?;
+        if token.is_empty() {
+            return Ok(execution);
+        }
+        match &self.cfg.cluster {
+            Some(cluster) => cluster.link.operator(token, execution),
+            None => Err(ApiError::new(
+                ErrorCode::Unauthenticated,
+                format!("a node outside a cluster cannot check the token {token:?}"),
+            )),
+        }
+    }
+
     /// Replaces what an input for another shard has of a subject erased since
     /// `born` with the erasure's tombstone, and returns the erasures that
     /// the rest of it knows of ([`RemoteJob::erasures`]).
@@ -551,6 +601,21 @@ impl Node {
             Some((_, ConnectionEvent::Open)) => self.hub.session().to_owned(),
             _ => String::new(),
         };
+        // An operator's message runs there for its caller, whom that shard
+        // checks again (#1717); this shard checks the lease before each try.
+        let authority = match &job.origin {
+            OperationOrigin::Request(authority) if operator => Some(authority.clone()),
+            _ => None,
+        };
+        let token = match authority.as_ref().map(forwarded_token).transpose() {
+            Ok(token) => token.unwrap_or_default(),
+            Err(e) => {
+                if let Some(reply) = job.reply {
+                    let _ = reply.send(Err(e));
+                }
+                return;
+            }
+        };
         let remote = RemoteJob {
             to: Some(to.to_pb()),
             input: Some(job.input),
@@ -559,6 +624,7 @@ impl Node {
             subject: job.subject,
             gateway,
             erasures,
+            token,
         };
         if let Some((id, _)) = connection {
             let Some(me) = self.me() else { return };
@@ -588,6 +654,11 @@ impl Node {
         drop(self.env.spawn("remote-job", async move {
             let mut wait = Duration::from_millis(20);
             loop {
+                // Revoked before this try: the shard never had it.
+                if let Some(Err(e)) = authority.as_ref().map(|a| a.check()) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
                 // A caller that stops waiting ends the request, which has
                 // no answer timeout of its own (ADR 0173); an input that
                 // reached the shard's leader runs there all the same.
@@ -979,6 +1050,14 @@ impl Node {
                 }
             }
         };
+        // An operator's message runs for the caller the sender named, whose
+        // token is checked again here before the turn is queued (#1717).
+        let origin = match &input.kind {
+            Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Operator as i32 => {
+                OperationOrigin::Request(self.forwarded_operator(&job.token)?)
+            }
+            _ => OperationOrigin::Internal,
+        };
         let subject = job.subject;
         let (tx, rx) = oneshot::channel();
         self.enqueue_local(
@@ -990,7 +1069,7 @@ impl Node {
                 subject,
                 reply: Some(tx),
                 rerun: None,
-                origin: OperationOrigin::Internal,
+                origin,
                 born: Born::Epoch(job.erasures),
             },
         );

@@ -139,13 +139,15 @@ pub trait ApiShards: Send + Sync + 'static {
         secrets: SecretInventory,
     ) -> kronik_core::env::BoxFuture<'static, ApiResponse>;
     /// `POST /v1/dead-letters/{id}/resend` of a dead letter of `shard`,
-    /// authorized and audited here, answered by its node.
+    /// authorized and audited here, answered by its node, which runs it
+    /// for the caller `token` names ([`kronik_sched::forwarded_token`]).
     fn resend(
         &self,
         shard: u32,
         id: String,
         audit: pb::Audit,
         dry_run: bool,
+        token: String,
     ) -> kronik_core::env::BoxFuture<'static, ApiResponse>;
     /// The committed records of `shard`'s log from LSN `next` on (from the
     /// start of its retention without one), read by its node.
@@ -1132,19 +1134,22 @@ impl Api {
 
     /// A resend shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::resend`]), authorized and audited there: the node
-    /// runs it as the local operator would. The answer is not scrubbed:
-    /// shard 0's API scrubs it before the caller sees it. One over the JSON
-    /// output limit says that the turn has run ([`answer_too_large`]).
+    /// runs it for the caller `token` names, whose token it checks again
+    /// before it queues the turn ([`Node::forwarded_operator`], #1717). The
+    /// answer is not scrubbed: shard 0's API scrubs it before the caller
+    /// sees it. One over the JSON output limit says that the turn has run
+    /// ([`answer_too_large`]).
     pub async fn resend_shard(
         node: Arc<Node>,
         id: &str,
         audit: pb::Audit,
         dry_run: bool,
+        token: &str,
     ) -> ApiResponse {
         let api = Api::new(node);
         let result = async {
             let lsn = api.turn_id(id)?;
-            let authority = api.node.local_operator_authority()?;
+            let authority = api.node.forwarded_operator(token)?;
             let t = api.node.resend(lsn, audit, dry_run, authority).await?;
             let response = turn_response(t)?;
             ok(&response).map_err(|e| match (e.code, &response.turn_id) {
@@ -3063,8 +3068,11 @@ impl Api {
             reason(&r.reason)?;
             let audit = self.audit(req, r.reason).await;
             req.authority.check()?;
+            let token = kronik_sched::forwarded_token(&req.authority)?;
             let before = self.node.secret_values().ok();
-            let answer = shards.resend(shard, id.to_owned(), audit, r.dry_run).await;
+            let answer = shards
+                .resend(shard, id.to_owned(), audit, r.dry_run, token)
+                .await;
             if answer.status != 200 {
                 return Ok(answer);
             }

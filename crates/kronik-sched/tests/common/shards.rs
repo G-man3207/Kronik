@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use kronik_core::authority::AuthLease;
 use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::ActorRef;
@@ -28,6 +29,12 @@ use prost::Message as _;
 pub struct Link {
     nodes: Mutex<Vec<Weak<Node>>>,
     pub next_run_fault: Mutex<Option<RunFault>>,
+    /// Awaited by the next `run` once the sender has handed its jobs over,
+    /// before the shard's node has them.
+    pub before_next_run: Mutex<Option<BoxFuture<'static, ()>>>,
+    /// The member's copy of the API tokens ([`ClusterLink::operator`]);
+    /// without it every token is refused.
+    pub operators: Mutex<Option<Operators>>,
     pub shards: AtomicU32,
     barrier: AtomicU64,
     /// Calls to the gateway do not get there.
@@ -47,6 +54,8 @@ pub struct Link {
     /// record (`NodeConfig::test_fail_closes`).
     pub fail_closes: Arc<AtomicU32>,
 }
+
+pub type Operators = Arc<dyn Fn(&str, AuthLease) -> Result<AuthLease, ApiError> + Send + Sync>;
 
 pub enum RunFault {
     NoLeader,
@@ -121,12 +130,16 @@ impl ClusterLink for Link {
             return Box::pin(async move { Ok(vec![failed; jobs.len()]) });
         }
         let fault = self.next_run_fault.lock().unwrap().take();
+        let before = self.before_next_run.lock().unwrap().take();
         let node = if matches!(fault, Some(RunFault::NotOnShard)) {
             self.node(shard ^ 1)
         } else {
             node
         };
         Box::pin(async move {
+            if let Some(before) = before {
+                before.await;
+            }
             if matches!(fault, Some(RunFault::NoLeader)) {
                 return Err(ApiError::new(ErrorCode::NotLeader, "no leader"));
             }
@@ -207,6 +220,13 @@ impl ClusterLink for Link {
             let answer = node?.hub().answer(call).await;
             if answer_lost { Err(lost()) } else { Ok(answer) }
         })
+    }
+
+    fn operator(&self, token: &str, execution: AuthLease) -> Result<AuthLease, ApiError> {
+        match self.operators.lock().unwrap().as_ref() {
+            Some(operators) => operators(token, execution),
+            None => Err(ApiError::new(ErrorCode::Unauthenticated, "no tokens")),
+        }
     }
 }
 

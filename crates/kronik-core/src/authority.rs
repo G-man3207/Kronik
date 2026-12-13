@@ -17,6 +17,22 @@ pub trait Authority: Send + Sync {
     fn check(&self) -> Result<(), ApiError>;
     fn cancelled(&self) -> BoxFuture<'static, ()>;
     fn admit(&self, effect: &mut dyn FnMut() -> Result<(), ApiError>) -> Result<(), ApiError>;
+    /// The durable principal this lease stands for, which another shard's
+    /// node looks up again before it runs a forwarded operation (#1717).
+    /// `None`: the lease cannot be checked anywhere else.
+    fn principal(&self) -> Option<Principal> {
+        None
+    }
+}
+
+/// Who an operation forwarded to another shard runs for (ADR 0107: the
+/// stable original principal, never the lease itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    /// The node's local operator.
+    Local,
+    /// An API token, by its name; names are never reused.
+    Token(String),
 }
 
 pub type AuthLease = Arc<dyn Authority>;
@@ -56,6 +72,10 @@ impl Authority for GuardedSession {
             self.session.check()?;
             effect()
         })
+    }
+    /// The session's token: another shard cannot see the session itself.
+    fn principal(&self) -> Option<Principal> {
+        self.authority.principal()
     }
 }
 impl SessionAuthority for GuardedSession {

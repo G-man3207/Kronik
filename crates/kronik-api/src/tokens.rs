@@ -24,8 +24,10 @@ use crate::ApiRequest;
 use crate::auth::{Authenticator, Caller, Scope};
 
 mod capture;
+mod copy;
 mod native_fleet;
 pub use capture::OidcSessionProof;
+pub use copy::TokenCopy;
 
 /// What every token starts with, so that secret scanners can find one.
 pub const PREFIX: &str = "kronik_";
@@ -278,6 +280,13 @@ fn meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenMeta> {
 
 const COLUMNS: &str = "name, scopes, created_wall_ms, created_by, reason, \
     revoked_wall_ms, revoked_by, revoke_reason, fleet_epoch, fleet_request_id";
+
+/// Every token in `conn`'s store, live and revoked, by name.
+fn all(conn: &Connection) -> rusqlite::Result<Vec<TokenMeta>> {
+    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM tokens ORDER BY name"))?;
+    let rows = stmt.query_map([], meta)?;
+    rows.collect()
+}
 
 impl TokenStore {
     /// Opens `path`, creating it with mode 0600 (and its directory) when
@@ -629,13 +638,7 @@ impl TokenStore {
 
     /// Every token, live and revoked, by name.
     pub fn list(&self) -> Result<Vec<TokenMeta>, ApiError> {
-        let inner = self.inner();
-        let mut stmt = inner
-            .conn
-            .prepare(&format!("SELECT {COLUMNS} FROM tokens ORDER BY name"))
-            .map_err(internal)?;
-        let rows = stmt.query_map([], meta).map_err(internal)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(internal)
+        all(&self.inner().conn).map_err(internal)
     }
 
     /// Revokes `name`: from now on it authenticates nobody. The record is
@@ -766,7 +769,8 @@ impl TokenStore {
 
 #[derive(Clone)]
 enum TokenIdentity {
-    Hash([u8; 32]),
+    /// The token's hash and its name.
+    Hash([u8; 32], String),
     Local,
 }
 
@@ -781,7 +785,7 @@ struct TokenAuthority {
 impl TokenAuthority {
     fn current(&self) -> Result<(), ApiError> {
         self.execution.check()?;
-        let TokenIdentity::Hash(hash) = &self.identity else {
+        let TokenIdentity::Hash(hash, _) = &self.identity else {
             return Ok(());
         };
         let live = self.store.live();
@@ -827,6 +831,14 @@ impl kronik_core::authority::Authority for TokenAuthority {
         let _publication = self.store.publication();
         self.current()?;
         effect()
+    }
+
+    fn principal(&self) -> Option<kronik_core::authority::Principal> {
+        use kronik_core::authority::Principal;
+        Some(match &self.identity {
+            TokenIdentity::Hash(_, name) => Principal::Token(name.clone()),
+            TokenIdentity::Local => Principal::Local,
+        })
     }
 }
 

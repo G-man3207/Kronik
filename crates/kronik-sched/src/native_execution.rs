@@ -1,5 +1,5 @@
 //! A native capability is issued only by an actually-started node and its real WAL lifetime.
-use kronik_core::authority::Authority;
+use kronik_core::authority::{Authority, Principal};
 use kronik_core::env::BoxFuture;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::sync::lock;
@@ -238,6 +238,9 @@ impl Authority for NativeExecution {
         let _publication = lock(&self.publication);
         self.check()?;
         effect()
+    }
+    fn principal(&self) -> Option<Principal> {
+        Some(Principal::Local)
     }
 }
 
