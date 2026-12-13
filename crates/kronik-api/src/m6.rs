@@ -309,7 +309,7 @@ impl Api {
                     Ok(())
                 })
                 .await
-                .map_err(internal)?;
+                .map_err(kronik_sched::log_err)?;
             if applied > 0 && first.is_none() {
                 return Err(ApiError::new(
                     ErrorCode::StorageCorrupt,
@@ -365,7 +365,7 @@ async fn hash_through(cache: &LogHashState, upto: u64, api: &Api) -> Result<Stri
             Ok(())
         })
         .await
-        .map_err(internal)?;
+        .map_err(kronik_sched::log_err)?;
     Ok(format!("b3:{}", hasher.finalize().to_hex()))
 }
 
