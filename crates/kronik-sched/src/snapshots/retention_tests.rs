@@ -596,6 +596,21 @@ async fn erased_note(node: &Node, data: &Path) -> (PathBuf, Manifest, PathBuf) {
     (clean, m, older)
 }
 
+/// [`erased_note`]'s snapshot moved to the applied LSN, with the notes
+/// database from before the erasure: a head that a snapshot replaces at its
+/// own LSN (#1457). Returns its directory and that LSN.
+async fn erased_head(node: &Node, data: &Path) -> (PathBuf, Lsn) {
+    let (clean, _, older) = erased_note(node, data).await;
+    let applied = node.applied_lsn();
+    let head = snapshots_dir(data, node.branch()).join(dir_name(applied));
+    std::fs::rename(&clean, &head).unwrap();
+    let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+    std::fs::copy(&older, head.join(&notes)).unwrap();
+    relabel(&head, applied);
+    assert!(kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+    (head, applied)
+}
+
 /// The interval does not take a head at the applied LSN that still holds
 /// rows an erasure deletes for "nothing changed" (#1661): it replaces it
 /// with a cut of the live databases, as `take_snapshot_locked` does
@@ -712,6 +727,123 @@ fn a_shutdown_replaces_a_head_behind_its_marker_that_holds_erased_sql() {
         assert!(node.shutdown_snapshot().await.unwrap().is_none());
         assert_eq!(listed(), vec![applied]);
     });
+}
+
+/// A replacement of the snapshot at its own LSN (#1457) that fails before
+/// the new manifest is durable leaves the snapshot it was replacing, listed,
+/// and appends no marker (#1663): the LSN never loses its last copy. One
+/// that succeeds leaves the new cut alone at that LSN, and a start keeps it.
+#[test]
+fn a_failed_replacement_keeps_the_snapshot_it_replaces() {
+    use crate::durable::test_ops::{Op, watch};
+    let dir = tempfile::tempdir().unwrap();
+    let published = run(async {
+        let node = start(dir.path()).await;
+        let (head, applied) = erased_head(&node, dir.path()).await;
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        let old = list(dir.path(), &branch);
+        assert_eq!(old.len(), 1, "{old:?}");
+
+        // Each step once the old snapshot has left its name: the new copy's
+        // rename into it, the snapshots directory's fsync, the manifest's
+        // rename, and the new directory's fsync, which removes the manifest.
+        type Step = Box<dyn Fn(&Op) -> bool + Send>;
+        let manifest = head.join("manifest.json");
+        let steps: [Step; 4] = [
+            Box::new({
+                let head = head.clone();
+                move |op| matches!(op, Op::Rename(_, to) if *to == head)
+            }),
+            Box::new({
+                let root = root.clone();
+                move |op| *op == Op::Sync(root.clone())
+            }),
+            Box::new(move |op| matches!(op, Op::Rename(_, to) if *to == manifest)),
+            Box::new({
+                let head = head.clone();
+                move |op| *op == Op::Sync(head.clone())
+            }),
+        ];
+        for step in steps {
+            // Once: the cleanup after it does not meet the failure again.
+            let failed_once = std::sync::atomic::AtomicBool::new(false);
+            let failing = watch(&root, move |op| {
+                step(op) && !failed_once.swap(true, Ordering::Relaxed)
+            });
+            let failed = node.take_snapshot("manual").await;
+            drop(failing);
+            assert!(failed.is_err(), "{failed:?}");
+            assert_eq!(list(dir.path(), &branch), old);
+            assert!(kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+            assert_eq!(node.committed_head(), applied, "a marker was appended");
+        }
+
+        let taken = node.take_snapshot("manual").await.unwrap();
+        assert_eq!(taken.lsn, applied);
+        assert_eq!(list(dir.path(), &branch), vec![(head.clone(), taken)]);
+        assert!(!kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [dir_name(applied)], "the old snapshot is left");
+        list(dir.path(), &branch)
+    });
+    assert_eq!(prepare_state(dir.path(), "main").unwrap(), None);
+    assert_eq!(list(dir.path(), "main"), published);
+}
+
+/// A crash in a replacement leaves the next start one of the two snapshots
+/// at that LSN (#1663): the old one, which the start's sweep puts back,
+/// until the new manifest is durable, and the new one after that, beside
+/// which the sweep deletes what is left of the old one.
+#[test]
+fn a_crash_in_a_replacement_leaves_a_snapshot_the_next_start_finds() {
+    use crate::durable::test_ops::{Op, watch};
+    let dir = tempfile::tempdir().unwrap();
+    let (old, head) = run(async {
+        let node = start(dir.path()).await;
+        let (head, _) = erased_head(&node, dir.path()).await;
+        let storage = node.storage_config().unwrap().clone();
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        let old = list(dir.path(), &branch);
+        // Stopped where a crash stops it, nothing cleaned up: before the new
+        // copy has the name, then once it has it, before its manifest.
+        let crash = |at: PathBuf| {
+            let failing = watch(
+                &root,
+                move |op| matches!(op, Op::Rename(_, to) if *to == at),
+            );
+            let tmp = root.join(".tmp-crashed");
+            let crashed = node.write_snapshot(&storage, &branch, &tmp, "manual");
+            drop(failing);
+            assert!(crashed.is_err(), "{crashed:?}");
+        };
+        crash(head.clone());
+        assert!(list(dir.path(), &branch).is_empty());
+        sweep_partial(&root);
+        assert_eq!(list(dir.path(), &branch), old);
+        crash(head.join("manifest.json"));
+        (old, head)
+    });
+    assert!(list(dir.path(), "main").is_empty());
+    assert_eq!(prepare_state(dir.path(), "main").unwrap(), None);
+    assert_eq!(list(dir.path(), "main"), old);
+    assert!(kronik_store::snapshot::holds_erased_sql(&head).unwrap());
+
+    // Published, with the old copy's files not yet gone: they go, and the
+    // published one stays as it is.
+    let root = snapshots_dir(dir.path(), "main");
+    let aside = root.join(format!("{REPLACED}{}", dir_name(old[0].1.lsn)));
+    std::fs::create_dir_all(&aside).unwrap();
+    kronik_store::snapshot::copy_tree(&head, &aside).unwrap();
+    std::fs::write(aside.join("old"), b"").unwrap();
+    assert_eq!(prepare_state(dir.path(), "main").unwrap(), None);
+    assert_eq!(list(dir.path(), "main"), old);
+    assert!(!aside.exists() && !head.join("old").exists());
 }
 
 /// A deferred erasure whose delete failed when its turn ended runs again on

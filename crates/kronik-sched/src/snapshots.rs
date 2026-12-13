@@ -412,6 +412,10 @@ fn dir_name(lsn: Lsn) -> String {
     format!("{lsn:020}")
 }
 
+/// The name prefix of a snapshot that a replacement at its LSN moved out of
+/// the snapshot names until the new one is published (#1663).
+const REPLACED: &str = ".old-";
+
 /// The branch's complete snapshots (those with a manifest), oldest first.
 pub fn list(data: &Path, branch: &str) -> Vec<(PathBuf, Manifest)> {
     let root = snapshots_dir(data, branch);
@@ -433,18 +437,23 @@ pub fn list(data: &Path, branch: &str) -> Vec<(PathBuf, Manifest)> {
 
 /// Deletes what an interrupted or failed snapshot left in `root`: `.tmp-*`
 /// copies, and snapshot directories (`<lsn>`, 20 digits) without their
-/// manifest, which `list` never sees. Called with the snapshot lock held,
-/// or before the node runs.
+/// manifest, which `list` never sees. A snapshot that a replacement moved
+/// aside ([`REPLACED`]) is deleted once the replacement has its manifest,
+/// and takes its name back otherwise (#1663). Called with the snapshot lock
+/// held, or before the node runs.
 pub fn sweep_partial(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
+    let lsn_name = |name: &str| name.len() == 20 && name.bytes().all(|b| b.is_ascii_digit());
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(lsn) = name.strip_prefix(REPLACED).filter(|n| lsn_name(n)) {
+            settle_replaced(root, &e.path(), &root.join(lsn));
+            continue;
+        }
         let partial = name.starts_with(".tmp-")
-            || (name.len() == 20
-                && name.bytes().all(|b| b.is_ascii_digit())
-                && !e.path().join("manifest.json").exists());
+            || (lsn_name(&name) && !e.path().join("manifest.json").exists());
         if !partial {
             continue;
         }
@@ -460,6 +469,39 @@ pub fn sweep_partial(root: &Path) {
                 tracing::warn!(path = %path.display(), error = %err, "could not delete a partial snapshot")
             }
         }
+    }
+}
+
+/// The snapshot a replacement moved to `aside`: deleted when the
+/// replacement at `dest` has its manifest, and otherwise put back at
+/// `dest`, in place of what the replacement left there.
+fn settle_replaced(root: &Path, aside: &Path, dest: &Path) {
+    if dest.join("manifest.json").exists() {
+        match std::fs::remove_dir_all(aside) {
+            Ok(()) => tracing::info!(path = %aside.display(), "deleted a replaced snapshot"),
+            Err(err) => {
+                tracing::warn!(path = %aside.display(), error = %err, "could not delete a replaced snapshot")
+            }
+        }
+        return;
+    }
+    let restored = (|| {
+        if dest.exists() {
+            std::fs::remove_dir_all(dest)?;
+        }
+        crate::durable::rename(aside, dest)?;
+        crate::durable::sync(root)
+    })();
+    match restored {
+        Ok(()) => tracing::warn!(
+            path = %dest.display(),
+            "put back a snapshot whose replacement did not finish"
+        ),
+        Err(err) => tracing::warn!(
+            path = %aside.display(),
+            error = %err,
+            "could not put back a snapshot whose replacement did not finish"
+        ),
     }
 }
 
@@ -655,7 +697,8 @@ pub(crate) fn prepare_member_state(
     member: bool,
 ) -> Result<Option<Lsn>, String> {
     let branch_dir = data.join("branches").join(branch);
-    // Copies a crash left mid-snapshot: before anything reads the list.
+    // Copies a crash left mid-snapshot, and a snapshot whose replacement it
+    // interrupted (#1663): before anything reads the list.
     sweep_partial(&snapshots_dir(data, branch));
     if kronik_store::snapshot::discard_interrupted_bulk_replay(&branch_dir)
         .map_err(|e| e.to_string())?
@@ -1123,7 +1166,7 @@ impl Node {
             Err(e) => {
                 // Neither the copy nor a directory without its manifest
                 // stays; `list` would never see them and nothing else
-                // deletes them.
+                // deletes them. A snapshot it was replacing is put back.
                 let _ = std::fs::remove_dir_all(&tmp);
                 sweep_partial(&root);
                 return Err(e);
@@ -1233,16 +1276,24 @@ impl Node {
         sync_files(tmp, rel.iter().map(PathBuf::as_path))
             .map_err(|e| io_err("syncing the snapshot", e))?;
         let dest = root.join(dir_name(copy.lsn));
-        if dest.exists() {
-            // Out of the snapshot names first (#1458): a crash while its files
-            // go must not leave a manifest without them (#1457).
-            discard(&dest).map_err(|e| io_err("old snapshot", e))?;
+        // A snapshot at this LSN, which this one replaces (#1457), leaves the
+        // snapshot names but stays until this one has its manifest: after a
+        // failure or a crash before then, [`sweep_partial`] puts it back, so
+        // the LSN never loses its last snapshot (#1663).
+        let aside = root.join(format!("{REPLACED}{}", dir_name(copy.lsn)));
+        let replacing = dest.exists();
+        if replacing {
+            crate::durable::rename(&dest, &aside).map_err(|e| io_err("old snapshot", e))?;
         }
         crate::durable::rename(tmp, &dest).map_err(|e| io_err("snapshot rename", e))?;
         crate::durable::sync(&root).map_err(|e| io_err("syncing the snapshots", e))?;
         let bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
         write_synced(&dest.join("manifest.json"), &bytes).map_err(|e| io_err("manifest", e))?;
+        if replacing && let Err(e) = std::fs::remove_dir_all(&aside) {
+            // The next sweep deletes it: this one has its manifest.
+            tracing::warn!(lsn = copy.lsn, error = %e, "could not delete the snapshot this one replaced");
+        }
         Ok((manifest, bytes))
     }
 
