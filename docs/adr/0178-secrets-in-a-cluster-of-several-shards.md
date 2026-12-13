@@ -159,3 +159,28 @@ directory again and records the deletion `ACTIVE`, as the next epoch on
 several shards. Until then the inventory is not certified, so a read that
 scrubs answers `SECRET_UNAVAILABLE`. A reserved deletion behind a newer
 version is still left to the next start.
+
+## Amendment (2026-12-13): a committed delete behind a later version
+
+The amendment above published a committed delete only while it was the
+newest version of its name, and the inventory refused a certificate only
+while the name's unsettled write in `secrets.db` was that delete's. A later
+write of the name undid both (#1671). A `secret set` that failed after the
+delete left a newer `FAILED` version, so the cycle never published the
+deletion, and its write took the delete's place, so the inventory was
+certified with the deleted version still in force. Shard 0 answered
+`SECRET_VERSION_GONE` for it, and a shard whose copy of the store still had
+it kept serving it, until a restart. A newer `ACTIVE` version that is no
+built-in write, such as the external version of a link, left the deletion
+reserved and every certification refused until a restart.
+
+A version that is `FAILED` or still `RESERVED` is not in force (point 1). The
+cycle now publishes a committed delete that no newer active version passed
+as the active version, as the next epoch on several shards. One behind a
+newer active version it finishes as a start does: `ACTIVE`, superseded, and
+no epoch. Until a committed delete is published, or an active deletion
+covers it, the inventory is not certified, whatever write of the name came
+after it. A reserved deletion that the store's deletion floor does not cover
+never landed: the cycle does not publish it, a certification does not wait
+for it, and the next start records it `FAILED`. This replaces the last
+sentence of the amendment above.

@@ -148,6 +148,13 @@ fn system_audit(env: &Env, reason: &str) -> pb::Audit {
 fn active(row: &pb::SecretVersion) -> bool {
     row.phase == Phase::Active as i32
 }
+/// Whether a newer version of `row`'s name is active. A reserved version
+/// finished behind one was never in force: it is superseded and no epoch
+/// (ADR 0178 point 1). A newer FAILED or RESERVED version is not in force.
+fn behind_active(row: &pb::SecretVersion, rows: &[pb::SecretVersion]) -> bool {
+    rows.iter()
+        .any(|other| active(other) && other.name == row.name && other.version > row.version)
+}
 fn revision(version: u64) -> u32 {
     if version <= LEGACY_SECRET_VERSION_MAX {
         1
@@ -2186,24 +2193,19 @@ impl Node {
     /// at RESERVED because its directory sync failed (#1469), as
     /// [`Node::initialize_secret_versions`] does at the next start: the
     /// directory is synced again, then the deletion is the active version
-    /// and, with several shards, the next epoch. Only the newest version of
-    /// a name: one behind a newer version is left to the next start, which
-    /// marks it superseded.
+    /// and, with several shards, the next epoch. A newer version that is
+    /// FAILED or still RESERVED is not in force; behind a newer active one,
+    /// the deletion is superseded and no epoch (#1671).
     async fn publish_committed_deletions(
         &self,
         rows: &[pb::SecretVersion],
         original: &AuthLease,
     ) -> Result<(), ApiError> {
         let runtime = self.runtime()?;
-        let newest = |row: &pb::SecretVersion, rows: &[pb::SecretVersion]| {
-            row.phase == Phase::Reserved as i32
-                && row.deleted
-                && row.backend == "file"
-                && !rows
-                    .iter()
-                    .any(|other| other.name == row.name && other.version > row.version)
+        let reserved = |row: &pb::SecretVersion| {
+            row.phase == Phase::Reserved as i32 && row.deleted && row.backend == "file"
         };
-        for row in rows.iter().filter(|row| newest(row, rows)) {
+        for row in rows.iter().filter(|row| reserved(row)) {
             let deploy = self.secret_epoch_lock(original).await?;
             let _guard = runtime.name_lock(&row.name).lock_owned().await;
             // Under the name's lock no delete of it is under way: a row
@@ -2211,7 +2213,7 @@ impl Node {
             let current = self.secret_rows(Some(&row.name)).await?;
             let Some(mut pending) = current
                 .iter()
-                .find(|pending| pending.version == row.version && newest(pending, &current))
+                .find(|pending| pending.version == row.version && reserved(pending))
                 .cloned()
             else {
                 continue;
@@ -2220,6 +2222,8 @@ impl Node {
                 continue;
             }
             pending.phase = Phase::Active as i32;
+            pending.superseded = behind_active(&pending, &current);
+            let deploy = deploy.filter(|_| !pending.superseded);
             self.secret_publish_epoch(&mut pending, deploy).await?;
             // When this fails, the certification settles the write against
             // the deletion just published.
@@ -2319,9 +2323,7 @@ impl Node {
             // Behind a newer version it is not in force: no epoch, as the
             // other shards may have the newer one, and marked so that the
             // leader does not take it for a pre-cluster version (ADR 0178).
-            let superseded = rows.iter().any(|row| {
-                active(row) && row.name == pending.name && row.version > pending.version
-            });
+            let superseded = behind_active(&pending, &rows);
             pending.superseded = matching && superseded;
             let deploy = match matching && !superseded {
                 true => self.secret_epoch_lock(&original).await?,

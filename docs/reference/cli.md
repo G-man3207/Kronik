@@ -1519,7 +1519,8 @@ Deletes every version of a secret; an unknown name gives
 runs again after a crash, is denied. A delete that answers
 `SECRET_UNAVAILABLE` after the store has deleted the value (its directory
 sync failed) still takes effect: the node records it at its next
-certification of the secret inventory, without a restart.
+certification of the secret inventory, without a restart, also when a
+`secret set` of the name after it failed too.
 
 ```text
 $ kronik secret delete stripe-key --reason "rotated out" --dry-run

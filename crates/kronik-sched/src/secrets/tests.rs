@@ -3769,3 +3769,193 @@ async fn an_unpublished_committed_delete_is_not_certified() {
         "{rows:?}"
     );
 }
+
+/// What `secret delete` leaves when its directory sync fails (#1469), and
+/// then what a `secret set` of the name leaves when its write fails too
+/// (#1671): the deletion RESERVED with the store's floor over it, and a newer
+/// version FAILED. With `committed`, the set's value is in the store and its
+/// write is the name's unsettled one; without, the store refused the write
+/// after it began, and the name has none. With `reserved`, the set's version
+/// stays RESERVED, as when its FAILED record is not written either. The
+/// caller holds the name's lock, so that the secret cycle cannot publish the
+/// deletion before the set is there. Returns the deletion's version.
+pub(super) async fn a_deletion_behind_a_failed_set(
+    node: &Node,
+    name: &str,
+    committed: bool,
+    reserved: bool,
+    auth: AuthLease,
+) -> u64 {
+    let runtime = node.secret_runtime.clone().unwrap();
+    let audit = system_audit(&node.env, "test");
+    let scope = Scope::file(name, 0);
+    let through = runtime.file.physical_highwater(name).unwrap();
+    let deletion = node.next_secret_version(name).await.unwrap();
+    let row = node.secret_record(
+        &scope,
+        deletion,
+        through.to_string(),
+        Vec::new(),
+        true,
+        audit.clone(),
+    );
+    node.commit(Record::SecretVersion(row.clone()))
+        .await
+        .unwrap();
+    runtime.cache.register(row);
+    runtime.cache.invalidate_file_operational(name, through);
+    runtime.file.delete(name, through, 1).unwrap();
+    let version = node.next_secret_version(name).await.unwrap();
+    // Above the floor, as `secret set` picks it. Under the floor, the store
+    // refuses the write after it began, as it does a write that fails.
+    let physical = match committed {
+        true => version.max(through + 1),
+        false => through,
+    };
+    let hash = runtime
+        .file
+        .version_hash(name, version, b"next-value")
+        .unwrap();
+    let row = node.secret_record(&scope, version, physical.to_string(), hash, false, audit);
+    let admitted = node.admit_secret(row, auth).await.unwrap();
+    let written = runtime.file.set_at(
+        name,
+        physical,
+        b"next-value",
+        [7; 24],
+        1,
+        "operator",
+        "test",
+    );
+    assert_eq!(written.is_ok(), committed, "{written:?}");
+    if !reserved {
+        node.finish_secret(admitted, false).await.unwrap();
+    }
+    deletion
+}
+
+/// Issue #1671: a delete that committed and failed its directory sync, and
+/// then a set of the name that failed too. The set, FAILED or still RESERVED,
+/// is not a version in force: until the deletion is published the inventory
+/// is not certified, whether or not the set's write is the name's unsettled
+/// one, and the secret cycle publishes the deletion without a restart.
+#[tokio::test]
+async fn a_committed_delete_behind_a_failed_set_is_published() {
+    for (committed, reserved) in [(true, false), (false, false), (true, true)] {
+        let case = format!("committed: {committed}, reserved: {reserved}");
+        let (_data, node) = two_builtin_secrets().await;
+        let runtime = node.secret_runtime.clone().unwrap();
+        let held = runtime.name_lock("alpha").lock_owned().await;
+        let deletion =
+            a_deletion_behind_a_failed_set(&node, "alpha", committed, reserved, revocable::lease())
+                .await;
+        let refused = node
+            .refresh_secret_inventory(revocable::lease())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SecretUnavailable, "{case}");
+        drop(held);
+        assert!(scrubs(&node, "beta", b"beta-secret-value").await, "{case}");
+        let rows = node.secret_rows(Some("alpha")).await.unwrap();
+        let published = rows.iter().find(|row| row.version == deletion).unwrap();
+        assert!(
+            published.deleted && active(published) && !published.superseded,
+            "{case}: {published:?}"
+        );
+        let (listed, _) = node.secret_list().await.unwrap();
+        assert!(
+            listed.iter().all(|meta| meta.name != "alpha"),
+            "{case}: {listed:?}"
+        );
+        let revealed = node
+            .resolve_secret("alpha", None, &node.config_now(), revocable::lease())
+            .await
+            .map(|secret| secret.is_some())
+            .map_err(|error| error.code);
+        assert_eq!(revealed, Ok(false), "{case}: not SECRET_VERSION_GONE");
+    }
+}
+
+/// Issue #1671: a committed delete that a newer active version passed, here
+/// the external version of a link, is finished as a start finishes it:
+/// active, superseded and no epoch. The inventory is certified again without
+/// a restart. Before the deletion reached the store, it was neither published
+/// nor in the way of a certificate.
+#[tokio::test]
+async fn a_committed_delete_behind_a_linked_version_is_finished_superseded() {
+    let (_data, node, _bao) = bao_node().await;
+    node.secret_set(
+        "alpha",
+        b"alpha-secret-value".to_vec(),
+        &audit(),
+        false,
+        revocable::lease(),
+    )
+    .await
+    .unwrap();
+    let runtime = node.secret_runtime.clone().unwrap();
+    // The delete's record, before its write reaches the store. The delete
+    // holds the name's lock, which the link needs, until it returns: its
+    // write lands below instead, which leaves the same state.
+    let through = runtime.file.physical_highwater("alpha").unwrap();
+    let deletion = node.next_secret_version("alpha").await.unwrap();
+    let row = node.secret_record(
+        &Scope::file("alpha", 0),
+        deletion,
+        through.to_string(),
+        Vec::new(),
+        true,
+        audit(),
+    );
+    node.commit(Record::SecretVersion(row.clone()))
+        .await
+        .unwrap();
+    runtime.cache.register(row);
+    node.refresh_secret_inventory(revocable::lease())
+        .await
+        .unwrap();
+    node.secret_link(
+        "alpha",
+        "bao",
+        "secret/first#token",
+        &audit(),
+        false,
+        revocable::lease(),
+    )
+    .await
+    .unwrap();
+    let linked = node
+        .secret_refresh("alpha", &audit(), false, revocable::lease())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(linked.version > deletion);
+    let rows = node.secret_rows(Some("alpha")).await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.version == deletion && row.phase == Phase::Reserved as i32),
+        "{rows:?}"
+    );
+    let held = runtime.name_lock("alpha").lock_owned().await;
+    runtime.cache.invalidate_file_operational("alpha", through);
+    runtime.file.delete("alpha", through, 1).unwrap();
+    let refused = node
+        .refresh_secret_inventory(revocable::lease())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::SecretUnavailable);
+    drop(held);
+    assert!(scrubs(&node, "alpha", b"first-credential-1").await);
+    let rows = node.secret_rows(Some("alpha")).await.unwrap();
+    let finished = rows.iter().find(|row| row.version == deletion).unwrap();
+    assert!(
+        finished.deleted && active(finished) && finished.superseded && finished.epoch == 0,
+        "{finished:?}"
+    );
+    let unknown = lock(&runtime.cache.state)
+        .names
+        .get("alpha")
+        .and_then(|slot| slot.file_mutation.as_ref())
+        .is_some_and(|pending| pending.current_unknown);
+    assert!(!unknown, "the deletion's write is still unsettled");
+}
