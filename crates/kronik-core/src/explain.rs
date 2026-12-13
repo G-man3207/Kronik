@@ -271,6 +271,26 @@ mod tests {
         }
     }
 
+    /// A start that fetches a layer again (#1595) or unpacks the image
+    /// (#1596) stops above `[log] disk_reserve`, whatever the isolation;
+    /// the unpack counts what it writes, not the compressed layers, and
+    /// neither is the microVM disk check (#1700).
+    #[test]
+    fn foreign_unavailable_names_a_start_held_to_the_disk_reserve() {
+        let text = lookup("FOREIGN_UNAVAILABLE").unwrap().text;
+        for says in [
+            "fetches a lost or damaged image layer again",
+            "unpacks the image into the actor's bundle",
+            "the error names `disk_reserve`",
+            "the compressed size of the layers the blob store lacks",
+            "the bytes it writes",
+            "lower `[log] disk_reserve`",
+            "not the microVM disk check",
+        ] {
+            assert!(text.contains(says), "{says}");
+        }
+    }
+
     /// The cost model that ADR 0002 §7 promises, and that a clock does not
     /// move during a turn (ADR 0001), with the guide's sections (#1123).
     #[test]
