@@ -440,10 +440,11 @@
       $("status").textContent = `Loaded ${data.turns.length} turns.`;
     }
     // Only the latest load fills the list or reports a failure: a filter, Next and First can be in flight together (#1364, #1720).
-    async function loadActors(after) {
+    // `filter` is the kind the page is loaded with. Next and First keep it: an edit of the field waits for Filter (#1724).
+    async function loadActors(filter, after) {
       const current = ++loads;
       const query = new URLSearchParams({ limit: "50" });
-      if (kind.value) query.set("kind", kind.value);
+      if (filter) query.set("kind", filter);
       if (after) query.set("after", after);
       const data = await request(`/v1/actors?${query}`, { signal }).catch((error) => { if (current === loads) throw error; });
       if (current !== loads) return;
@@ -454,8 +455,8 @@
         ["Actor", (actor) => button(`${actor.kind}/${actor.key}`, () => loadActor(actor), { "data-testid": "actor-open" })],
         ["Schema", (actor) => actor.schema_version], ["Turns", (actor) => actor.turns], ["Last turn", (actor) => turnLink(actor.last_turn_id)],
       ], data.actors);
-      if (after) actors.append(button("First actors", () => loadActors(), { id: "actors-first" }));
-      if (data.next) actors.append(button("Next actors", () => loadActors(data.next), { id: "actors-next" }));
+      if (after) actors.append(button("First actors", () => loadActors(filter), { id: "actors-first" }));
+      if (data.next) actors.append(button("Next actors", () => loadActors(filter, data.next), { id: "actors-next" }));
       restore();
     }
     form.addEventListener("submit", (event) => {
@@ -464,7 +465,7 @@
       // Next and First keep it.
       selection += 1;
       selected.replaceChildren(element("h2", "Actor history"), element("p", "Select an actor to read its turns."));
-      perform(() => loadActors());
+      perform(() => loadActors(kind.value));
     });
     await loadActors();
   }
