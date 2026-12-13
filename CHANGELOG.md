@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A contract fake no longer answers `{}` for a `$ref` that does not
+  resolve (#1691).** A `$ref` that is not a `#` pointer, points at nothing
+  or at something that is no schema (such as the `null` of an empty YAML
+  entry, or `false`), or starts a chain of `$ref`s that is still a `$ref`
+  at depth 16 was generated as an empty object, so a fork's guest got a
+  successful JSON body where the document has no schema to follow. Such a
+  `$ref` now gives no contract answer, as required recursion past depth 16
+  does, and the next simulator answers. A `$ref` at nesting depth 15, the
+  deepest the fake generates, was given `{}` in place of the schema it
+  names, and is now generated as that schema. Where that schema has
+  properties, items or branches to generate, they are past depth 16 and
+  there is no answer, so recursion that ended in `{}` at depth 15 now gets
+  none, including required recursion, whose `{}` was invalid. Answers
+  whose `$ref`s all resolved to a schema keep their bytes.
+
 - **A scrubbed blob write the store refuses no longer spends the turn's
   blob budgets (#1683).** Once a turn has used a secret, a blob writer's
   bytes are scrubbed of it, and a value can grow into its longer
