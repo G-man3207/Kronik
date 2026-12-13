@@ -1276,18 +1276,33 @@ fn wildcard_certificate(config: &Config) -> Option<Check> {
 /// an http(s) URL, including a bare host and `s3://`.
 fn endpoint_authority(endpoint: &str) -> Option<String> {
     let (scheme, rest) = endpoint.split_once("://")?;
-    if !matches!(scheme, "http" | "https") {
+    let default_port = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority: hyper::http::uri::Authority =
+        rest.split(['/', '?', '#']).next()?.parse().ok()?;
+    let host = authority.host();
+    if host.is_empty() || authority.as_str().contains('@') {
         return None;
     }
-    let authority = rest.split('/').next()?;
-    if authority.contains(':') {
-        Some(authority.to_owned())
+    // Authority keeps the brackets of an IPv6 host. A malformed port
+    // also gives port() == None, so default only for a host on its own.
+    let address = if authority.as_str() == host {
+        format!("{host}:{default_port}")
     } else {
-        Some(format!(
-            "{authority}:{}",
-            if scheme == "http" { 80 } else { 443 }
-        ))
+        let port = authority.port()?;
+        if !port.as_str().bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        authority.to_string()
+    };
+    // A URI can have brackets around text that is not an IPv6 address.
+    if host.contains(['[', ']']) {
+        address.parse::<std::net::SocketAddrV6>().ok()?;
     }
+    Some(address)
 }
 
 /// How long the bucket may be behind before `ship_lag` warns: 60 rounds, so
@@ -1316,9 +1331,9 @@ fn ship(config: &Config) -> Check {
     let Some(authority) = endpoint_authority(endpoint) else {
         return failed(
             "ship",
-            format!("[ship] endpoint {endpoint:?} is not an http(s) URL"),
+            "[ship] endpoint is not a valid http(s) URL",
             ErrorCode::BadRequest,
-            "set [ship] endpoint to an http:// or https:// URL",
+            "use http:// or https:// with a host and an optional numeric port. Put IPv6 addresses in brackets",
         );
     };
     use std::net::ToSocketAddrs as _;
@@ -1989,6 +2004,47 @@ mod tests {
         assert_eq!(endpoint_authority("s3.example.com"), None);
         assert_eq!(endpoint_authority("s3://bucket/kronik"), None);
         assert_eq!(endpoint_authority("ftp://files.example"), None);
+    }
+
+    #[test]
+    fn ship_resolves_ipv6_endpoints_with_and_without_a_port() {
+        use std::net::{Ipv6Addr, SocketAddr, ToSocketAddrs as _};
+
+        for (endpoint, port) in [
+            ("https://[::1]", 443),
+            ("https://[::1]/bucket", 443),
+            ("http://[::1]", 80),
+            ("https://[::1]:9000", 9000),
+        ] {
+            let authority = endpoint_authority(endpoint).unwrap();
+            let expected = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+            assert_eq!(authority, expected.to_string(), "{endpoint}");
+            assert_eq!(authority.to_socket_addrs().unwrap().next(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn ship_reports_a_malformed_address_as_bad_configuration() {
+        let mut config = Config::default();
+        config.ship.enabled = true;
+        for endpoint in [
+            "https://[::1",
+            "https://[invalid]",
+            "https://[::1]extra:443",
+            "http://::1",
+            "http://:9000",
+            "https://user@minio",
+            "http://minio:",
+            "http://minio:+80",
+            "http://minio:bad",
+            "https://[::1]:65536",
+        ] {
+            config.ship.endpoint = Some(endpoint.into());
+            let check = ship(&config);
+            assert_i12(&check, "BAD_REQUEST");
+            assert!(!check.message.contains("not reachable"), "{check:?}");
+            assert!(!check.hint.unwrap().contains("DNS"), "{endpoint}");
+        }
     }
 
     #[test]
