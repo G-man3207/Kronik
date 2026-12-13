@@ -312,7 +312,9 @@ and new components.
   `quota-exceeded`. A `finish` the store refuses (`erased` or
   `quota-exceeded`) keeps no blob, so, as for a refused `put`, the bytes
   the writer's chunks counted no longer count against either; the writer
-  stays finished.
+  stays finished. The same holds for a spooled `wasi:http` request body
+  that is not sent (§7.6): the bytes the store kept of it stop counting
+  (#1682).
 - A turn holds at most 64 writers open at once (`MAX_OPEN_WRITERS`); the
   constructor cannot return an error, so another traps. A writer creates its
   part file with its first full frame and writes every frame when it is
@@ -646,7 +648,12 @@ component reads blobs:
   accepts are the turn's created bytes, against `TurnLimits::blob_bytes`
   (past it the request is not sent and the guest gets
   `HTTP-request-body-size` with the quota), and count against its blob
-  budget; a refusal does not. The writer is one of the
+  budget; a refusal does not. Nor does a body whose request is not sent
+  (the quota refuses the rest of it, the store refuses its finish, the
+  effect will not send a header, or the guest drops its future): it keeps
+  no blob, so the bytes the store had kept of it stop counting against
+  both, as for a refused writer `finish` (§5.2, #1682). A refusal past the
+  I/O budget still runs the turn out of fuel. The writer is one of the
   turn's open writers and is discarded when the request is not sent. The
   effect's request is then `FetchBody::Blob`, whose reference is not added
   to `T`: the guest never received it. The blob is scrubbed like any
