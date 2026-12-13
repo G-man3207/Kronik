@@ -2939,9 +2939,12 @@ already there only when its header's digest matches the file. A blob that `kroni
 privacy reseal` sealed in place replaces its plain object in the next
 round. `kronik_blob_ship_pending` counts the blobs not yet uploaded.
 
-`kronik restore` downloads the blobs of the snapshot's state and of the
-restored log, and checks each one (header, size, body digest, frames,
-identity; a subject's blob with its key) before anything is installed.
+`kronik restore` checks the size the bucket reports for each blob the
+snapshot or log references. Before creating a staged file, it rejects an
+object larger than a sealed file for that many plaintext bytes. It also
+rejects a reference whose file length would overflow. For each downloaded
+blob it checks the header, size, body digest, frames and identity before
+installing anything, using the subject's key for a subject's blob.
 Blobs of erased subjects are not downloaded. A blob missing from the
 bucket, or one that fails its check, fails the restore with `BLOB_MISSING`,
 and nothing is installed. `--allow-missing-blobs` installs anyway and lists

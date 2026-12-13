@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore checks blob sizes before downloading (#1730).** An oversized
+  object in the backup bucket could fill the data disk before `kronik
+  restore` rejected it. Restore now compares the object's size with the
+  largest file its reference allows before creating the staged file.
+
 - **Restore bounds component and snapshot manifest reads (#1729).**
   `kronik restore` now decodes each deployed component directly into a
   staged file and stops if it expands past 64 MiB. It rejects a snapshot

@@ -603,11 +603,30 @@ pub(crate) async fn stage(
             staged.erased += 1;
             continue;
         }
-        let path = local_path(stage, &meta.id);
-        if !remote.get_to_file(&remote_name(&meta.id), &path).await? {
+        // A reseal can change the stored length without changing the
+        // reference. The sealed file is the larger of the two (#1730).
+        let Some(max) = format::checked_file_len(meta.size, true) else {
+            staged
+                .failed
+                .push((hash, "its stored length overflows".into()));
+            continue;
+        };
+        let key = remote.key(&remote_name(&meta.id));
+        let Some(len) = remote.object_size(&key).await? else {
             staged.failed.push((hash, "it is not in the bucket".into()));
             continue;
+        };
+        if len > max {
+            staged.failed.push((
+                hash,
+                format!(
+                    "its {len}-byte object is larger than the {max} bytes its reference allows"
+                ),
+            ));
+            continue;
         }
+        let path = local_path(stage, &meta.id);
+        remote.get_to_file(&key, &path, len).await?;
         match check_file(&path, &meta, &kronik_blob::NoKeys) {
             Ok(()) => {}
             Err(None) => {
@@ -851,9 +870,13 @@ impl Remote {
 
     /// Whether an object exists under `rel`.
     pub(crate) async fn exists(&self, rel: &str) -> Result<bool, ShipError> {
-        match self.store.head(&self.key(rel)).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Ok(self.object_size(&self.key(rel)).await?.is_some())
+    }
+
+    async fn object_size(&self, key: &crate::Key) -> Result<Option<u64>, ShipError> {
+        match self.store.head(key).await {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(self.store_error(e)),
         }
     }
@@ -869,15 +892,9 @@ impl Remote {
         }
     }
 
-    /// Downloads the object under `rel` into a new file at `path`, in
-    /// ranges of [`PART_BYTES`]. `false` when there is no such object.
-    pub(crate) async fn get_to_file(&self, rel: &str, path: &Path) -> Result<bool, ShipError> {
-        let key = self.key(rel);
-        let meta = match self.store.head(&key).await {
-            Ok(meta) => meta,
-            Err(object_store::Error::NotFound { .. }) => return Ok(false),
-            Err(e) => return Err(self.store_error(e)),
-        };
+    /// Downloads the checked length of the object into a new file at
+    /// `path`, in ranges of [`PART_BYTES`].
+    async fn get_to_file(&self, key: &crate::Key, path: &Path, len: u64) -> Result<(), ShipError> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -886,18 +903,18 @@ impl Remote {
             .create_new(true)
             .open(path)?;
         let mut offset = 0u64;
-        while offset < meta.size {
-            let end = meta.size.min(offset + PART_BYTES);
+        while offset < len {
+            let end = len.min(offset.saturating_add(PART_BYTES));
             let bytes = self
                 .store
-                .get_range(&key, offset..end)
+                .get_range(key, offset..end)
                 .await
                 .map_err(|e| self.store_error(e))?;
             file.write_all_at(&bytes, offset)?;
             offset = end;
         }
         file.sync_all()?;
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -906,6 +923,66 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[tokio::test]
+    async fn restore_refuses_an_oversized_blob_before_creating_its_file() {
+        let bucket = tempfile::tempdir().unwrap();
+        let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let id = BlobId::plain(*blake3::hash(b"abc").as_bytes());
+        let path = local_path(dir.path(), &id);
+        let max = format::file_len(3, true);
+        remote
+            .put(&remote_name(&id), vec![0; max as usize + 1])
+            .await
+            .unwrap();
+
+        for (size, why) in [(3, "larger than"), (u64::MAX, "overflows")] {
+            let r = pb::BlobRef {
+                hash: id.to_string(),
+                size,
+                ..Default::default()
+            };
+            let refs = BTreeMap::from([(r.hash.clone(), r)]);
+            let (staged, _) = stage(&remote, dir.path(), &dir.path().join("snap"), &refs, &[])
+                .await
+                .unwrap();
+            let err = finish(staged, false).unwrap_err();
+            assert!(matches!(err, ShipError::BlobMissing(_)), "{err}");
+            assert!(!path.try_exists().unwrap());
+            // A download followed by a failed check would remove the file
+            // but leave its shard directory behind.
+            assert!(!path.parent().unwrap().try_exists().unwrap());
+            assert!(err.to_string().contains(why), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_accepts_a_sealed_blob_at_the_size_limit() {
+        let bytes = include_bytes!("../../kronik-blob/tests/fixtures/sealed-v1.blob");
+        let header = Header::decode(&bytes[..HEADER_LEN]).unwrap();
+        let meta = BlobMeta {
+            id: BlobId::keyed(header.identity),
+            size: header.size,
+            subject: header.subject,
+            key_version: header.key_version,
+        };
+        let bucket = tempfile::tempdir().unwrap();
+        let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+        remote
+            .put(&remote_name(&meta.id), bytes.to_vec())
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = local_path(dir.path(), &meta.id);
+        let refs = BTreeMap::from([(meta.id.to_string(), meta.to_pb())]);
+        let (staged, keyed) = stage(&remote, dir.path(), &dir.path().join("snap"), &refs, &[])
+            .await
+            .unwrap();
+        assert_eq!(finish(staged, false).unwrap().restored, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(keyed, [(meta, path)]);
+    }
 
     /// A WAL commit under `synchronous = NORMAL` is not synced, so a power
     /// loss after `mark_deleting` returned could bring the previous digest

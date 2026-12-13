@@ -381,18 +381,28 @@ fn ship_and_restore_blobs(remote: &Remote) {
     drop(q);
     drop(dst);
 
-    // Without the object, the restore fails before anything is installed;
-    // with --allow-missing-blobs it installs and lists it.
-    rt().block_on(remote.delete_object(&object(&saved.hash)))
+    // An oversized object and a missing one both fail restore before
+    // installation. --allow-missing-blobs installs and lists the blob.
+    let name = object(&saved.hash);
+    let max = kronik_blob::format::file_len(saved.size, true);
+    rt().block_on(remote.put(&name, vec![0; max as usize + 1]))
         .unwrap();
-    let (dst, r) = restore_into(false);
-    let err = r.unwrap_err();
-    assert!(matches!(err, ShipError::BlobMissing(_)), "{err}");
-    assert!(!dst.path().join("branches/main/state.db").exists());
-    drop(dst);
-    let (_dst, r) = restore_into(true);
-    let r = r.unwrap();
-    assert_eq!(r.blobs.missing, std::slice::from_ref(&saved.hash), "{r:?}");
+    for oversized in [true, false] {
+        if !oversized {
+            rt().block_on(remote.delete_object(&name)).unwrap();
+        }
+        let (dst, r) = restore_into(false);
+        let err = r.unwrap_err();
+        assert!(matches!(err, ShipError::BlobMissing(_)), "{err}");
+        if oversized {
+            assert!(err.to_string().contains(&max.to_string()), "{err}");
+        }
+        assert!(!dst.path().join("branches/main/state.db").exists());
+        let (_dst, r) = restore_into(true);
+        let r = r.unwrap();
+        assert_eq!(r.blobs.missing, std::slice::from_ref(&saved.hash), "{r:?}");
+        assert_eq!(r.blobs.restored, 0);
+    }
 }
 
 /// The text answer of a turn.
