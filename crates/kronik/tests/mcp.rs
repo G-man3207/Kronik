@@ -874,6 +874,62 @@ fn tools_and_resources_take_the_tokens_scopes() {
         assert_eq!(api_get(&daemon.socket(), "/v1/deployments"), deployments);
         client.cancel().await.unwrap();
 
+        // #1718: `mode` and `threads` belong to the rollback via replay.
+        // Without `by_replay` true, a token with `promote` gets a tool error
+        // and production stays as it is, though step 2 can be switched back.
+        let proposed = daemon.cli(&["--json", "propose", COUNTER_STEP2, "--reason", "mcp test"]);
+        assert!(proposed.status.success(), "{proposed:?}");
+        let proposed: Value = serde_json::from_slice(&proposed.stdout).unwrap();
+        let id = proposed["proposal"]["id"].as_str().unwrap();
+        for step in ["approve", "promote"] {
+            let done = daemon.cli(&[step, id, "--reason", "mcp test"]);
+            assert!(done.status.success(), "{step}: {done:?}");
+        }
+        let deployed = api_get(&daemon.socket(), "/v1/deployments");
+        let step2 = deployed["deployments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["epoch"].as_u64())
+            .max()
+            .unwrap();
+        let client = connect_as(&daemon.socket(), Some(&operator)).await.unwrap();
+        for (key, arguments) in [
+            (
+                "mode",
+                json!({"deployment": step2, "mode": "both", "reason": "mcp test"}),
+            ),
+            (
+                "threads",
+                json!({"deployment": step2, "by_replay": false, "threads": 4, "reason": "mcp test"}),
+            ),
+        ] {
+            let refused = call(&client, "rollback", arguments).await.unwrap_err();
+            assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
+            let message = refused["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&format!("`{key}`")), "{refused}");
+        }
+        assert_eq!(api_get(&daemon.socket(), "/v1/deployments"), deployed);
+        // Without them, the same call still switches step 2 back.
+        let back = call(
+            &client,
+            "rollback",
+            json!({"deployment": step2, "reason": "mcp test"}),
+        )
+        .await
+        .unwrap();
+        let rolled = back["deployment"]["epoch"].as_u64().unwrap();
+        let after = api_get(&daemon.socket(), "/v1/deployments");
+        assert!(
+            after["deployments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["epoch"] == rolled && d["cause"] == "rollback"),
+            "{back}: {after}"
+        );
+        client.cancel().await.unwrap();
+
         // An unknown token gets no session at all.
         let refused = connect_as(&daemon.socket(), Some("kronik_nope")).await;
         assert!(refused.is_err());
