@@ -863,6 +863,117 @@ fn a_retention_pruned_segment_that_is_gone_from_the_bucket_does_not_stop_shippin
     assert_eq!((again.objects, again.deleted), (0, 0), "{again:?}");
 }
 
+/// All objects in one snapshot, including files below `sql/<2 hex>/`.
+fn snapshot_objects(rt: &Runtime, remote: &Remote, lsn: u64) -> Vec<String> {
+    let mut objects = Vec::new();
+    rt.block_on(
+        remote.list_each(&format!("main/snapshots/{lsn:020}"), |name| {
+            objects.push(name.to_owned());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    objects
+}
+
+/// Ship a snapshot with an actor database and let retention prune it
+/// locally. The next shipping round must remove it from the bucket.
+fn expire_sql_snapshot(p: &Proc, src: &Path, remote: &Remote) -> u64 {
+    p.deploy("notes");
+    p.send("notes/a", "add", "first");
+    let old = p.snapshot().lsn;
+    p.ship(remote, src);
+    assert!(ShipState::load(src).unwrap().snapshots.contains(&old));
+    // Retention keeps the newest two snapshots.
+    for _ in 0..3 {
+        p.send("notes/a", "add", "later");
+        p.snapshot();
+    }
+    assert!(p.node.snapshots().unwrap().iter().all(|m| m.lsn != old));
+    old
+}
+
+fn prune_sql_snapshot(remote: &Remote) {
+    let src = tempdir("ship-prune-");
+    let p = start(src.path(), Some(Duration::ZERO));
+    let old = expire_sql_snapshot(&p, src.path(), remote);
+    let files = snapshot_objects(&p.rt, remote, old);
+    let actor = files
+        .iter()
+        .find(|f| f.starts_with("sql/") && f.ends_with(".db.zst"))
+        .expect("the shipped snapshot has an actor database");
+
+    p.ship(remote, src.path());
+    let state = ShipState::load(src.path()).unwrap();
+    assert!(!state.snapshots.contains(&old));
+    let left = snapshot_objects(&p.rt, remote, old);
+    assert!(left.is_empty(), "{left:?}");
+    let kept = p.node.snapshots().unwrap();
+    assert!(!kept.is_empty());
+    for m in &kept {
+        assert!(state.snapshots.contains(&m.lsn));
+        assert!(snapshot_objects(&p.rt, remote, m.lsn).contains(actor));
+    }
+    assert_eq!(p.ship(remote, src.path()).deleted, 0);
+
+    // Even if a lifecycle rule removes a manifest, a snapshot the node
+    // still keeps is outside the sweep of earlier rounds' leftovers.
+    let lsn = kept[0].lsn;
+    p.rt.block_on(remote.delete_object(&format!("main/snapshots/{lsn:020}/manifest.json")))
+        .unwrap();
+    assert_eq!(p.ship(remote, src.path()).deleted, 0);
+    assert!(snapshot_objects(&p.rt, remote, lsn).contains(actor));
+}
+
+#[test]
+fn pruning_a_snapshot_removes_its_actor_databases() {
+    let bucket = tempdir("ship-prune-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    prune_sql_snapshot(&remote);
+}
+
+#[test]
+fn pruning_a_snapshot_removes_its_actor_databases_from_s3() {
+    let Some(url) = s3_url() else {
+        return;
+    };
+    let url = format!("{}/prune-{}", url.trim_end_matches('/'), std::process::id());
+    let endpoint = std::env::var("KRONIK_TEST_S3_ENDPOINT").ok();
+    let remote = Remote::open(&url, endpoint.as_deref()).unwrap();
+    prune_sql_snapshot(&remote);
+}
+
+/// An older round forgot the snapshot after deleting only the top level.
+/// A lost ship.json can also leave a complete, untracked snapshot (#1728).
+#[test]
+fn a_round_sweeps_only_untracked_snapshots_without_a_manifest() {
+    let src = tempdir("ship-sweep-");
+    let bucket = tempdir("ship-sweep-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    let put = |name: &str| p.rt.block_on(remote.put(name, vec![1])).unwrap();
+    let orphan = "main/snapshots/00000000000000000001/sql/ab/notes~a.db.zst";
+    let protected = [
+        "main/snapshots/00000000000000000002/manifest.json",
+        "main/snapshots/00000000000000000002/sql/ab/notes~a.db.zst",
+        "main/snapshots/1/state.db.zst",
+        "main/snapshots/other/state.db.zst",
+        "other/snapshots/00000000000000000001/state.db.zst",
+    ];
+    put(orphan);
+    for name in protected {
+        put(name);
+    }
+    let report = p.ship(&remote, src.path());
+    let left = snapshot_objects(&p.rt, &remote, 1);
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(report.deleted, 1);
+    for name in protected {
+        assert_eq!(p.rt.block_on(remote.get(name)).unwrap(), [1]);
+    }
+    assert_eq!(p.ship(&remote, src.path()).deleted, 0);
+}
+
 /// A round that stopped after a pruned snapshot's manifest delete, before
 /// its state was saved, leaves the snapshot in the shipping state; the next
 /// round deletes the manifest again and must not wedge on the object being
@@ -873,20 +984,7 @@ fn a_round_stopped_after_a_snapshot_manifest_delete_does_not_wedge_the_next() {
     let bucket = tempdir("ship-man-bucket-");
     let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
     let p = start(src.path(), Some(Duration::ZERO));
-    p.deploy("counter");
-    p.send("counter/k0", "increment", "");
-    p.snapshot();
-    p.ship(&remote, src.path());
-    let shipped = *ShipState::load(src.path())
-        .unwrap()
-        .snapshots
-        .first()
-        .unwrap();
-    // Snapshots kept are two: three more push the shipped one out locally.
-    for _ in 0..3 {
-        p.send("counter/k0", "increment", "");
-        p.snapshot();
-    }
+    let shipped = expire_sql_snapshot(&p, src.path(), &remote);
     let mut st = ShipState::load(src.path()).unwrap();
     let faulted = p.rt.block_on(kronik_ship::ship_once_with_fault(
         &Env::real(p.rt.handle().clone()),
@@ -906,11 +1004,15 @@ fn a_round_stopped_after_a_snapshot_manifest_delete_does_not_wedge_the_next() {
             .join(format!("main/snapshots/{shipped:020}/manifest.json"))
             .exists()
     );
+    let state = ShipState::load(src.path()).unwrap();
+    assert!(state.snapshots.contains(&shipped));
+    assert!(!snapshot_objects(&p.rt, &remote, shipped).is_empty());
     // The next round completes and forgets the half-deleted snapshot.
     let report = p.ship(&remote, src.path());
     assert!(report.deleted > 0, "{report:?}");
     let state = ShipState::load(src.path()).unwrap();
     assert!(!state.snapshots.contains(&shipped), "{state:?}");
+    assert!(snapshot_objects(&p.rt, &remote, shipped).is_empty());
     let remote_snapshots: Vec<_> = std::fs::read_dir(bucket.path().join("main/snapshots"))
         .unwrap()
         .flatten()

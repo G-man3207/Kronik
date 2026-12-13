@@ -2545,9 +2545,13 @@ does.
   code. Everything but manifests is compressed with zstd. A snapshot file
   is compressed as it is read and goes up in 8 MiB parts, so the shipper's
   memory does not grow with the size of `state.db` or an actor database.
-  Segments and
-  snapshots that retention deletes locally are deleted from the bucket
-  too. `<data_dir>/ship.json` records what is already up. A round does not
+  Retention removes expired segments and snapshots from the bucket too.
+  The shipper deletes a snapshot's manifest first, then all its files,
+  including the actor databases. It also clears files left by earlier
+  rounds under a snapshot LSN that has no manifest in the bucket and is
+  no longer kept locally. A snapshot with a manifest survives this cleanup
+  even if `<data_dir>/ship.json` has lost track of it.
+  `<data_dir>/ship.json` records what is already up. A round does not
   open a closed segment that file already lists, unless a privacy reseal
   marked the segment to be uploaded again, and it opens the active segment
   only when the file has grown. A segment that is gone by the time the
