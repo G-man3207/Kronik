@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A send or resend whose reply is too large for a JSON response says
+  that its turn has run (#1716).** `POST /v1/actors/{kind}/{key}/messages`
+  and `POST /v1/dead-letters/{id}/resend` (`kronik send`, `kronik
+  dead-letters resend`) answered a turn whose answer is over the 128 MiB
+  of a JSON response with `PAYLOAD_TOO_LARGE`, whose explanation says that
+  the request was refused before any turn ran and whose hint is to send
+  less data. The turn had run, and an operator message has no idempotency
+  key, so sending it again ran it again. The API sends a reply as base64
+  and, when it is text, as text too, so a reply of about 96 MiB, or about
+  55 MiB of text, reaches that limit under a raised `message_bytes`. Such
+  an answer is now `INTERNAL`, given after the turn has run as the
+  `SECRET_UNAVAILABLE` of a missing secret inventory is: the message names
+  the turn, and the hint says not to send it again and points at `kronik
+  history`. A resend of another shard's dead letter answers the same. A
+  dry run, and a reply under the limit, are unchanged.
+
 - **A loose blob file on one shard no longer hides a shard without a leader
   (#1714).** On a cluster of several shards, `kronik blobs inspect` and
   `kronik blobs get` of a hash that shard 0's node does not know ask every
