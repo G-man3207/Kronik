@@ -138,3 +138,42 @@ impl Site {
         self.runtime.block_on(call(&self.api, method, path, body))
     }
 }
+
+/// The size of a reply of the `counter` guest's `big` that is over the JSON
+/// output limit: 60 MiB of text is about 140 MiB of JSON with its base64
+/// twin, over the 128 MiB of a response, and within the log's 128 MiB
+/// record (#1716).
+pub const OVER_OUTPUT_LIMIT: u64 = 60 << 20;
+
+/// Room in `counter`'s limits for a reply of [`OVER_OUTPUT_LIMIT`] bytes.
+pub async fn room_for_big_replies(api: &Api) {
+    let body = serde_json::json!({
+        "kind": "counter",
+        "message_bytes": 120u64 << 20,
+        "memory_bytes": 1u64 << 30,
+        "fuel": 100_000_000_000u64,
+        "reason": "room for a reply over the output limit",
+    });
+    let (s, v) = call(api, "POST", "/v1/limits", body).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+/// The answer of a send or resend whose turn has run with a reply over the
+/// JSON output limit: it says so and not to send again, and is not
+/// `PAYLOAD_TOO_LARGE`, which says that no turn ran (#1716). Returns the
+/// turn it names.
+pub fn ran_over_output_limit((status, v): (u16, Value)) -> String {
+    assert_eq!(
+        (status, v["error"]["code"].as_str()),
+        (500, Some("INTERNAL")),
+        "{v}"
+    );
+    let message = v["error"]["message"].as_str().unwrap();
+    let turn = message.strip_prefix("turn ").unwrap();
+    let (turn, rest) = turn.split_once(' ').unwrap();
+    assert!(rest.starts_with("has run"), "{v}");
+    let hint = v["error"]["hint"].as_str().unwrap();
+    assert!(hint.starts_with("Do not send it again."), "{v}");
+    assert!(hint.contains("`kronik history`"), "{v}");
+    turn.to_owned()
+}

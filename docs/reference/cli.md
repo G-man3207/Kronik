@@ -904,6 +904,9 @@ its state that it never revealed. While the node cannot load its secret
 values (`kronik secret backends` shows `false` in INVENTORY COMPLETE), the
 command fails with `SECRET_UNAVAILABLE` after the turn has run, rather than
 show the reply. `kronik history` shows the turn; do not send the message again.
+A reply too large for a JSON response (128 MiB, which a reply reaches only
+under a `message_bytes` limit raised far above its default) fails the command
+the same way after the turn has run, with `INTERNAL` and the turn's id.
 
 If the actor is on another shard, the daemon waits while the message has
 not reached that shard's leader: the shard has no leader, the endpoint
@@ -1235,8 +1238,9 @@ with 1. On a cluster, the dead letter's shard runs the resend; if the
 command fails with `NOT_LEADER`, `RESENT AS` in `kronik dead-letters list`
 shows whether it ran. The reply and the error message show secret values as
 `kronik send` shows them, and the command fails with `SECRET_UNAVAILABLE`
-after the turn has run when the node cannot load its secret values; `RESENT
-AS` then shows the turn.
+after the turn has run when the node cannot load its secret values, or with
+`INTERNAL` when the reply is too large for a JSON response; `RESENT AS` then
+shows the turn.
 
 ```text
 $ kronik dead-letters resend main:6 --reason "retry after the fix"

@@ -764,6 +764,62 @@ async fn a_resend_on_another_shard_answers_scrubbed() {
     assert!(!v.to_string().contains(SECRET), "{v}");
 }
 
+/// A resend of another shard's dead letter whose reply is over the JSON
+/// output limit says that its turn has run, as a local resend does: the
+/// shard's node answers so, and shard 0 passes the answer on (#1716).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_on_another_shard_over_the_output_limit_says_its_turn_has_run() {
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node0 = start_node(dir0.path()).await;
+    let node1 = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        dir1.path(),
+        NodeConfig {
+            shard: 1,
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let local1 = Api::new(node1.clone());
+    let (s, v) = call(
+        &local1,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("counter"), "reason": "deploy"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    // Under the default limits the reply fails its turn: a dead letter.
+    let big = json!({
+        "name": "big",
+        "text": common::OVER_OUTPUT_LIMIT.to_string(),
+        "reason": "test",
+    });
+    let (s, v) = call(&local1, "POST", "/v1/actors/counter/b/messages", big).await;
+    assert_eq!(s, 200, "{v}");
+    assert_ne!(v["outcome"]["kind"], "committed", "{v}");
+    let dead = v["turn_id"].as_str().unwrap().to_owned();
+    common::room_for_big_replies(&local1).await;
+    let api = Api::new(node0.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![node0.clone(), node1.clone()],
+        records: AtomicUsize::new(0),
+    }));
+    let (s, v) = settled(&api, "GET", "/v1/dead-letters", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let resend = format!("/v1/dead-letters/{dead}/resend");
+    let answer = call(&api, "POST", &resend, json!({"reason": "retry"})).await;
+    let turn = common::ran_over_output_limit(answer);
+    assert!(turn.starts_with("main:1:"), "{turn}");
+    // It ran on shard 1, once, and committed.
+    let (s, history) = call(&local1, "GET", "/v1/actors/counter/b/history", Value::Null).await;
+    assert_eq!(s, 200, "{history}");
+    let turns = history["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{history}");
+    let listed = turns.iter().find(|t| t["turn_id"] == *turn);
+    assert_eq!(listed.unwrap()["outcome"]["kind"], "committed", "{history}");
+}
+
 /// #1621: the blobs an actor of another shard holds are listed by that
 /// shard's node, a page at a time, with the subject only for `pii:read`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

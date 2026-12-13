@@ -380,6 +380,25 @@ fn output_bytes<'a>(value: Option<&'a pb::Sealable>, turn: &TurnId) -> Result<&'
     }
 }
 
+/// The answer of a send or resend whose turn has run but whose answer is
+/// over the JSON output limit (#1716). Not `PAYLOAD_TOO_LARGE`, which says
+/// that the request was refused before any turn ran: sent again, the
+/// message runs again. `GET /v1/turns/{id}` meets the same limit, and the
+/// turn's summary in `kronik history` does not hold the reply.
+fn answer_too_large(turn: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::Internal,
+        format!(
+            "turn {turn} has run, but its answer is over the {} MiB that a JSON response holds",
+            kronik_sched::scrub::MAX_JSON_OUTPUT_BYTES >> 20
+        ),
+    )
+    .with_hint(format!(
+        "Do not send it again. `kronik history` shows the turn; its reply is too large for \
+         `GET /v1/turns/{turn}` as well."
+    ))
+}
+
 fn turn_response(r: Option<TurnResult>) -> Result<TurnResponse> {
     let Some(r) = r else {
         return Ok(TurnResponse {
@@ -1114,7 +1133,8 @@ impl Api {
     /// A resend shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::resend`]), authorized and audited there: the node
     /// runs it as the local operator would. The answer is not scrubbed:
-    /// shard 0's API scrubs it before the caller sees it.
+    /// shard 0's API scrubs it before the caller sees it. One over the JSON
+    /// output limit says that the turn has run ([`answer_too_large`]).
     pub async fn resend_shard(
         node: Arc<Node>,
         id: &str,
@@ -1126,7 +1146,11 @@ impl Api {
             let lsn = api.turn_id(id)?;
             let authority = api.node.local_operator_authority()?;
             let t = api.node.resend(lsn, audit, dry_run, authority).await?;
-            ok(&turn_response(t)?)
+            let response = turn_response(t)?;
+            ok(&response).map_err(|e| match (e.code, &response.turn_id) {
+                (ErrorCode::PayloadTooLarge, Some(turn)) => answer_too_large(turn),
+                _ => e,
+            })
         }
         .await;
         Self::answer(result)
@@ -1463,7 +1487,9 @@ impl Api {
     /// the turn's own secrets. If neither is available, it waits like a
     /// mutation's reason ([`Self::audit`]). Without the inventory it answers
     /// 503 after the turn has run, never the reply in the clear, and says
-    /// so: a retry would send it again. A dry run has neither field to scrub.
+    /// so: a retry would send it again. An answer over the JSON output limit
+    /// says so too ([`answer_too_large`]). A dry run has neither field to
+    /// scrub.
     async fn turn_answer(
         &self,
         mut response: TurnResponse,
@@ -1490,11 +1516,14 @@ impl Api {
                 .ok_or_else(has_run)?,
         };
         let patterns = kronik_sched::effects::secret_patterns(&values);
-        response.scrub_free(&patterns).map_err(|e| match e.code {
-            ErrorCode::SecretUnavailable => has_run(),
-            _ => e,
-        })?;
-        ok(&response)
+        response
+            .scrub_free(&patterns)
+            .and_then(|()| ok(&response))
+            .map_err(|e| match e.code {
+                ErrorCode::SecretUnavailable => has_run(),
+                ErrorCode::PayloadTooLarge => answer_too_large(&turn),
+                _ => e,
+            })
     }
 
     /// The caller's `Audit`, its reason scrubbed of every stored secret
