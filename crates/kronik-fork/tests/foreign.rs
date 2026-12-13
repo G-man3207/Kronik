@@ -64,6 +64,8 @@ struct Host {
 enum Fail {
     Net(NetError),
     Status(u16),
+    /// An answer with a body of this many bytes.
+    Body(usize),
     Hang,
 }
 
@@ -84,19 +86,23 @@ impl ForeignCopy for Copy {
             .filter(|(body, _)| body.as_bytes() == &req.body[..])
             .map(|(_, f)| f);
         let hold = self.hold.clone();
+        let max = req.max_response_bytes;
         Box::pin(async move {
             while hold.load(std::sync::atomic::Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             match fail {
-                None => Ok(r),
-                Some(Fail::Net(e)) => Err(e),
-                Some(Fail::Status(s)) => {
-                    r.status = s;
-                    Ok(r)
-                }
-                Some(Fail::Hang) => std::future::pending().await,
+                None => {}
+                Some(Fail::Net(e)) => return Err(e),
+                Some(Fail::Status(s)) => r.status = s,
+                Some(Fail::Body(n)) => r.body = vec![b'x'; n].into(),
+                Some(Fail::Hang) => std::future::pending::<()>().await,
             }
+            // As a real copy's client: a body past the cap is not read.
+            if r.body.len() as u64 > max {
+                return Err(NetError::TooLarge);
+            }
+            Ok(r)
         })
     }
     fn stop(&self) -> BoxFuture<'static, ()> {
@@ -492,6 +498,79 @@ fn a_failed_catch_up_call_fails_the_replay_and_stops_the_copy() {
     assert_eq!(d["options"]["foreign"][0]["replayed_calls"], 3, "{d}");
     let copy = host.copies.lock().unwrap().last().unwrap().clone();
     assert!(!*copy.stopped.lock().unwrap());
+}
+
+/// Issue #1709: a call on the way to the fork point reads the copy's answer
+/// up to the response limit production read it with, the kind's
+/// `effect_response_bytes` as of the call, not a fixed 10 MiB. A body
+/// within it is an answer; a larger one fails the replay and stops the copy.
+#[test]
+fn a_catch_up_call_reads_the_answer_up_to_the_kinds_limit_as_of_the_call() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    // `b` and `c` are after the checkpoint, under the default 10 MiB.
+    let (p, props, _) = pg_node(dir.path(), &host);
+    let owner = p.owner();
+    p.rt.block_on(p.node.set_limits(
+        pb::Limits {
+            kind: "counter".into(),
+            effect_response_bytes: Some(20 << 20),
+            ..Default::default()
+        },
+        audit(),
+        false,
+        owner,
+    ))
+    .unwrap();
+    // `d` and the fork point are under 20 MiB.
+    let fork_lsn = call(&p, "d");
+    let continuous = DiffOptions {
+        mode: kronik_fork::diff::Mode::Continuous,
+        ..DiffOptions::default()
+    };
+    // The copy answers the call with `body` with `bytes` bytes.
+    let replay = |name: &str, body: &str, bytes: usize| {
+        *host.copy_fails.lock().unwrap() = Some((body.into(), Fail::Body(bytes)));
+        new_fork(&p, &props, name, fork_lsn, false, Some("counter-body-v2"));
+        let replayed =
+            p.rt.block_on(props.fork_replay(name, None, continuous.clone(), None, p.owner()));
+        let copy = host.copies.lock().unwrap().last().unwrap().clone();
+        assert_eq!(copy.fork, name);
+        (replayed, copy)
+    };
+
+    // 12 MiB for `d`: an answer, dropped, and every call counts.
+    let (replayed, copy) = replay("within", "d", 12 << 20);
+    replayed.unwrap();
+    let d = diff_json(&p, &props, "within");
+    let foreign: Vec<ForeignFork> =
+        serde_json::from_value(d["options"]["foreign"].clone()).unwrap();
+    assert_eq!(
+        (
+            foreign[0].mode.as_str(),
+            foreign[0].replayed_calls,
+            foreign[0].why.as_str()
+        ),
+        ("sandbox", 3, ""),
+        "{d}"
+    );
+    assert!(!*copy.stopped.lock().unwrap());
+
+    // Past `d`'s 20 MiB; and 12 MiB for `c`, whose turn ran under 10 MiB.
+    for (name, body, bytes, limit) in [
+        ("past", "d", (20 << 20) + 1, "20971520"),
+        ("earlier", "c", 12 << 20, "10485760"),
+    ] {
+        let (replayed, copy) = replay(name, body, bytes);
+        let err = replayed.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ForeignUnavailable, "{name}: {err}");
+        assert!(
+            err.message
+                .contains(&format!("the response was larger than {limit} bytes")),
+            "{name}: {err}"
+        );
+        assert!(*copy.stopped.lock().unwrap(), "{name}");
+    }
 }
 
 /// Review H11: a second replay stops the fork's old copy before it starts
