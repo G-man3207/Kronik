@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use kronik_core::ids::{CodeHash, Lsn};
+use kronik_core::ids::Lsn;
 use kronik_sched::snapshots::SnapshotFile;
 
 use crate::ShipError;
@@ -157,8 +157,8 @@ pub(crate) fn segment_start(name: &str) -> Result<Lsn, ShipError> {
 }
 
 /// Checks that a downloaded component is the content its name says.
-pub(crate) fn component_content(hash: &str, bytes: &[u8]) -> Result<(), ShipError> {
-    if CodeHash::of(bytes).hex() == hash {
+pub(crate) fn component_content(hash: &str, digest: blake3::Hash) -> Result<(), ShipError> {
+    if digest.to_hex().as_str() == hash {
         Ok(())
     } else {
         Err(ShipError::Damaged(format!(
@@ -170,6 +170,7 @@ pub(crate) fn component_content(hash: &str, bytes: &[u8]) -> Result<(), ShipErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kronik_core::ids::CodeHash;
 
     fn file(path: &str) -> SnapshotFile {
         SnapshotFile {
@@ -331,11 +332,12 @@ mod tests {
         let hash = CodeHash::of(bytes).hex();
         assert_eq!(hash.len(), 64);
         assert_eq!(component_hash(&format!("{hash}.wasm")).unwrap(), hash);
-        component_content(&hash, bytes).unwrap();
+        let digest = blake3::hash(bytes);
+        component_content(&hash, digest).unwrap();
         // Another content under the name.
         let other = CodeHash::of(b"other").hex();
         assert!(
-            matches!(component_content(&other, bytes), Err(ShipError::Damaged(m)) if m.contains("does not match"))
+            matches!(component_content(&other, digest), Err(ShipError::Damaged(m)) if m.contains("does not match"))
         );
         let bad: Vec<String> = vec![
             String::new(),

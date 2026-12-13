@@ -587,17 +587,6 @@ fn compress(bytes: &[u8]) -> Result<Vec<u8>, ShipError> {
     Ok(zstd::stream::encode_all(bytes, LEVEL)?)
 }
 
-/// The bucket object `rel`, decompressed from `bytes`. Reading a slice and
-/// writing a `Vec` do no I/O, so an error is the frame's: a damaged object,
-/// not an I/O error of the data directory (#1636).
-fn decompress(rel: &str, bytes: &[u8]) -> Result<Vec<u8>, ShipError> {
-    zstd::stream::decode_all(bytes).map_err(|e| {
-        ShipError::Damaged(format!(
-            "the bucket object {rel:?} does not decode as zstd: {e}"
-        ))
-    })
-}
-
 /// What a bucket object decodes into ([`get_decoded`]): at most `max` bytes
 /// reach `out`, hashed as they pass.
 struct Capped<W> {
@@ -690,6 +679,14 @@ async fn get_decoded<W: std::io::Write>(
         .map_err(|e| decoder.get_mut().error(rel, e))?;
     Ok(decoder.into_inner())
 }
+
+/// A deploy carries the component as base64 within the API's 64 MiB request
+/// limit. Allow that much for the decoded component alone (#1729).
+const COMPONENT_MAX_BYTES: u64 = 64 << 20;
+
+/// One uncompressed manifest, including the path, size and BLAKE3 of every
+/// actor database. Even at 512 bytes per entry, half a million fit (#1729).
+const MANIFEST_MAX_BYTES: u64 = 256 << 20;
 
 /// The most a segment object may decode to (#1631). A segment is closed once
 /// it holds `[log] segment_max_mb` and the batch that crossed it, of records
@@ -2257,7 +2254,6 @@ async fn stage_after_keys(
     //    state.db applied beyond the last record, which `kronik serve`
     //    refuses to start.
     let (_, lsns) = remote.list(&format!("{branch}/snapshots")).await?;
-    let mut newest: Option<Manifest> = None;
     let mut all: Vec<Manifest> = Vec::new();
     for l in lsns {
         // A manifest the listing names but the store no longer has is
@@ -2265,22 +2261,19 @@ async fn stage_after_keys(
         // eventually consistent); any other failure to fetch or parse one
         // fails the restore instead of silently installing an older
         // snapshot.
-        let bytes = match remote
-            .get(&format!("{branch}/snapshots/{l}/manifest.json"))
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(ShipError::Store(object_store::Error::NotFound { .. })) => continue,
-            Err(e) => return Err(e),
+        let rel = format!("{branch}/snapshots/{l}/manifest.json");
+        let Some(bytes) = Bucket::Remote(remote).get(&rel, MANIFEST_MAX_BYTES).await? else {
+            continue;
         };
         let m = serde_json::from_slice::<Manifest>(&bytes)
             .map_err(|e| ShipError::Restore(format!("the manifest of snapshot {l}: {e}")))?;
-        if newest.as_ref().is_none_or(|n| m.lsn > n.lsn) {
-            newest = Some(m.clone());
-        }
         all.push(m);
     }
-    let newest = newest.ok_or_else(|| ShipError::NoSnapshot("no snapshot in the bucket".into()))?;
+    let oldest = all
+        .iter()
+        .map(|m| m.lsn)
+        .min()
+        .ok_or_else(|| ShipError::NoSnapshot("no snapshot in the bucket".into()))?;
     let wrapped_path = if let Some((path, bytes)) = wrapped {
         kronik_privacy::key_source::write_envelope(
             env,
@@ -2361,7 +2354,6 @@ async fn stage_after_keys(
     // the newest one it does reach is installed. When none is covered,
     // restore fails before writing rather than installing a directory
     // `kronik serve` would refuse.
-    let oldest = all.iter().map(|m| m.lsn).min().unwrap_or(newest.lsn);
     let Some(m) = all
         .iter()
         .filter(|m| m.lsn <= through_lsn)
@@ -2500,11 +2492,12 @@ async fn stage_after_keys(
                 "the bucket's code/ holds no {hash}.wasm, which a deployment names"
             )));
         }
-        let rel = format!("code/{hash}.wasm.zst");
-        let bytes = decompress(&rel, &remote.get(&rel).await?)?;
-        names::component_content(hash, &bytes)?;
-        write_new(&code.join(format!("{hash}.wasm")), &bytes)?;
-        components.push(format!("{hash}.wasm"));
+        let name = format!("{hash}.wasm");
+        let rel = format!("code/{name}.zst");
+        let file = std::fs::File::create_new(code.join(&name))?;
+        let decoded = get_decoded(remote, &rel, COMPONENT_MAX_BYTES, file).await?;
+        names::component_content(hash, decoded.hash.finalize())?;
+        components.push(name);
     }
     // 5. The state and actor databases, copied now so that moving the
     //    restore into place is only renames.
@@ -2695,17 +2688,6 @@ fn stage_keystore(
         blobs_erased,
         blobs_failed,
     })
-}
-
-/// Writes a file that does not exist yet: an existing file, or a link
-/// at the path, is an error and is never followed.
-fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)
 }
 
 /// The code hashes (`<64 hex>`, the name a `code/` object carries before

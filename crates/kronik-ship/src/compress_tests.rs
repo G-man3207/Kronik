@@ -12,7 +12,7 @@ use kronik_sched::snapshots::{BlobTotals, Manifest};
 
 use super::blobs::PART_BYTES;
 use super::{
-    KeystoreMode, Remote, SEGMENT_MAX, ShipError, compressing, decompress, get_decoded, next_part,
+    KeystoreMode, Remote, SEGMENT_MAX, ShipError, compressing, get_decoded, next_part,
     put_compressed, restore,
 };
 
@@ -79,7 +79,10 @@ fn the_compressor_reads_fixed_chunks_and_yields_bounded_parts() {
     assert!(full.len() >= 2, "{} parts", parts.len());
     assert!(full.iter().all(|p| p.len() as u64 == PART_BYTES));
     assert!(!last.is_empty() && last.len() as u64 <= PART_BYTES);
-    assert_eq!(decompress("the parts", &parts.concat()).unwrap(), file);
+    assert_eq!(
+        zstd::stream::decode_all(parts.concat().as_slice()).unwrap(),
+        file
+    );
 }
 
 #[test]
@@ -109,7 +112,11 @@ fn put_compressed_stores_what_decompresses_to_the_file() {
         let object = rt.block_on(remote.get(&rel)).unwrap();
         assert_eq!(object.len() as u64, size, "{name}");
         assert_eq!(size > PART_BYTES, name == "large", "{name}: {size}");
-        assert_eq!(decompress(&rel, &object).unwrap(), bytes, "{name}");
+        assert_eq!(
+            zstd::stream::decode_all(object.as_slice()).unwrap(),
+            bytes,
+            "{name}"
+        );
     }
 }
 

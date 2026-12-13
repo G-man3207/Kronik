@@ -9,6 +9,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use common::{guest, restore_two_phases, rt, start, tempdir};
@@ -417,6 +418,52 @@ fn a_snapshot_file_that_decodes_past_its_manifest_size_is_refused(flow: Flow) {
         );
         assert_eq!(tree(area.path()), before, "{}: the area changed", file.path);
     }
+}
+
+/// A sparse manifest one byte over the limit must fail on size, before
+/// restore tries to parse its contents (#1729).
+fn an_oversized_manifest_fails_the_restore(flow: Flow) {
+    const MAX: u64 = 256 << 20;
+    let shipped = shipped(flow);
+    let bucket = shipped.copy();
+    let object = format!("{}/manifest.json", shipped.base);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(bucket._dir.path().join(&object))
+        .unwrap()
+        .set_len(MAX + 1)
+        .unwrap();
+    let (area, data) = shipped.destination();
+    let before = tree(area.path());
+    let error = refusal(shipped.restore(&bucket, &data, false), &object);
+    assert!(
+        error.contains(&object) && error.contains(&format!("larger than {MAX} bytes")),
+        "{error}"
+    );
+    assert_eq!(tree(area.path()), before, "the area changed");
+}
+
+/// A small frame that expands past the component limit fails on size
+/// before its hash is checked, even on a forced restore (#1729).
+fn an_oversized_component_fails_the_restore(flow: Flow) {
+    const MAX: u64 = 64 << 20;
+    let shipped = shipped(flow);
+    let bucket = shipped.copy();
+    let (area, data) = shipped.destination();
+    shipped.restore(&bucket, &data, false).unwrap();
+    let before = tree(area.path());
+    let object = format!("code/{}.zst", shipped.components()[0]);
+    let packed = zstd::stream::encode_all(std::io::repeat(0).take(MAX + 1), 3).unwrap();
+    shipped
+        .rt
+        .block_on(bucket.remote.put(&object, packed))
+        .unwrap();
+    let error = damaged(shipped.restore(&bucket, &data, true), &object);
+    assert!(
+        error.contains(&object) && error.contains(&format!("decodes to more than {MAX} bytes")),
+        "{error}"
+    );
+    assert_eq!(tree(area.path()), before, "the area changed");
 }
 
 /// A segment in the bucket that does not decode is a damaged copy, as a
@@ -991,6 +1038,8 @@ in_both_flows!(
     a_refused_restore_leaves_existing_state_as_it_was,
     a_snapshot_file_that_does_not_match_the_manifest_is_refused,
     a_snapshot_file_that_decodes_past_its_manifest_size_is_refused,
+    an_oversized_manifest_fails_the_restore,
+    an_oversized_component_fails_the_restore,
     a_segment_that_does_not_decode_is_refused_as_damaged,
     an_object_whose_frame_does_not_decode_is_refused_as_damaged,
     a_closed_segment_with_a_tail_is_refused_as_damaged,
