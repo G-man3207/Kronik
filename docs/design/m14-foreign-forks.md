@@ -161,12 +161,15 @@ fork's configuration with `fork_mode = "sandbox"`):
    failures may have reached the actor and are sent), except calls of
    turns whose root input the fork runs again (a turn across the fork
    point), which reach the copy from the fork's run. Answers are dropped,
-   whatever their status. A call that gets none (a connection or I/O
-   error, a response above 10 MiB, or none within 30 s) may not have
-   reached the copy, or may still be running there: the next call is not
-   sent, every copy already started for the fork is stopped, and the
-   replay fails with `FOREIGN_UNAVAILABLE`. `replayed_calls` counts the
-   answered calls.
+   whatever their status. An answer is read up to what production's could
+   be: the calling actor type's `effect_response_bytes` as of the call
+   (its turn's configuration epoch), within what a turn's record and its
+   effect bytes leave after the request. A call that gets none (a
+   connection or I/O error, a response above that, or none within 30 s)
+   may not have reached the copy, or may still be running there: the next
+   call is not sent, every copy already started for the fork is stopped,
+   and the replay fails with `FOREIGN_UNAVAILABLE`. `replayed_calls`
+   counts the answered calls.
 
 **Answers.** In continuous replay a `foreign.http` call to an actor with a
 copy is sent to the copy in fork order, so the copy follows the fork's
