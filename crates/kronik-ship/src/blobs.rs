@@ -782,12 +782,16 @@ impl Remote {
     /// `object_store` syncs no standalone delete, even `with_fsync`. One gone
     /// already syncs too, which forces out an earlier unsynced unlink.
     pub async fn delete_object(&self, rel: &str) -> Result<(), ShipError> {
-        match self.store.delete(&self.key(rel)).await {
+        self.delete_key(self.key(rel)).await
+    }
+
+    pub(super) async fn delete_key(&self, key: crate::Key) -> Result<(), ShipError> {
+        match self.store.delete(&key).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(self.store_error(e)),
         }
         if let Some(root) = &self.local {
-            let path = root.join(rel);
+            let path = root.join(key.as_ref());
             match crate::sync_path(path.parent().unwrap_or(root)) {
                 Ok(()) => {}
                 // No directory, no entry to sync.

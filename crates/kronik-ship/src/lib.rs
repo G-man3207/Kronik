@@ -516,6 +516,18 @@ impl Remote {
         rel: &str,
         mut visit: impl FnMut(&str) -> Result<(), ShipError>,
     ) -> Result<(), ShipError> {
+        self.visit_objects(rel, |_, name| std::future::ready(visit(name)))
+            .await
+    }
+
+    /// Keep the store's key as well as the relative name. Passing a listed
+    /// name through `key` again would escape it twice (an actor's `~` is
+    /// already `%7E` in the listing).
+    async fn visit_objects<Fut: Future<Output = Result<(), ShipError>>>(
+        &self,
+        rel: &str,
+        mut visit: impl FnMut(&Key, &str) -> Fut,
+    ) -> Result<(), ShipError> {
         let prefix = self.key(rel);
         let leading = if prefix.as_ref().is_empty() {
             String::new()
@@ -532,9 +544,36 @@ impl Remote {
                 .ok_or_else(|| {
                     ShipError::Config("object listing escaped its requested prefix".into())
                 })?;
-            visit(name)?;
+            visit(&object.location, name).await?;
         }
         Ok(())
+    }
+
+    /// Remove the whole snapshot once its manifest is gone (#1728).
+    async fn delete_snapshot_files(&self, env: &Env, base: &str) -> Result<(), ShipError> {
+        if let Some(root) = &self.local {
+            // A file bucket lists even empty directories. Remove the tree
+            // without following links inside it and sync its parent before
+            // ship.json forgets it, including on a retry after the unlink.
+            let dir = root.join(self.key(base).as_ref());
+            return blocking_ship(env, "ship-prune", move || {
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                if let Some(parent) = dir.parent()
+                    && let Err(e) = sync_path(parent)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+                Ok(())
+            })
+            .await;
+        }
+        self.visit_objects(base, |key, _| self.delete_key(key.clone()))
+            .await
     }
 
     /// A cheap check that the bucket is reachable and the credentials work
@@ -1247,14 +1286,29 @@ pub async fn ship_once_with_fault(
             .delete_object(&format!("{base}/manifest.json"))
             .await?;
         fault("snapshot-manifest-delete")?;
-        let (files, _) = remote.list(&base).await?;
-        for f in files {
-            remote.delete_object(&format!("{base}/{f}")).await?;
-        }
+        remote.delete_snapshot_files(env, &base).await?;
         state.snapshots.remove(&lsn);
         report.deleted += 1;
         state.save(data)?;
         fault("snapshot-delete")?;
+    }
+    // Older rounds forgot a snapshot after deleting only its top-level
+    // objects. Look only under snapshot names this branch no longer keeps.
+    // An untracked snapshot with a manifest may still be a recovery point.
+    let snapshots = format!("{branch}/snapshots");
+    let (_, dirs) = remote.list(&snapshots).await?;
+    for dir in dirs {
+        let Ok(lsn) = dir.parse::<Lsn>() else {
+            continue;
+        };
+        if dir != format!("{lsn:020}") || kept.contains(&lsn) {
+            continue;
+        }
+        let base = format!("{snapshots}/{dir}");
+        if !remote.exists(&format!("{base}/manifest.json")).await? {
+            remote.delete_snapshot_files(env, &base).await?;
+            report.deleted += 1;
+        }
     }
     // Components.
     if let Ok(entries) = std::fs::read_dir(data.join("code")) {
