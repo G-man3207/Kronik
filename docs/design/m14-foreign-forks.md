@@ -109,7 +109,16 @@ pause, as a first refusal, and again once `runsc pause` has succeeded,
 since until then the guest can still grow its data: only the paused size
 decides the copy, and a tree that grew past the room is not copied and the
 sandbox is resumed. A data directory that cannot be read fails the
-checkpoint (#1597).
+checkpoint (#1597). The data counts a file's length, and a directory or a
+symlink the blocks the file system allocates for it, as an unpack counts
+them (m7-foreign): on ext4 an empty directory, or a symlink whose target
+does not fit in the inode, takes 4 KiB, and a symlink counts at least its
+target's length (#1699). The checkpoint's `bytes`, which a fork's copy is
+held to, count its own copy the same way once it is made. The count is
+not an exact bound: it leaves out the data directory itself and the rest
+of each file's last block, and the copy fills each directory in another
+order, so one of many entries can take more blocks there, on ext4 up to
+about 1.6 times as many.
 
 ## 4. Copies in forks
 

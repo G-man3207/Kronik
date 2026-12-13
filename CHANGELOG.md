@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A gVisor checkpoint counts the blocks of its data's directories and
+  symlinks against `[log] disk_reserve` (#1699).** A `fork_mode =
+  "sandbox"` actor's checkpoint compared the room above the reserve with
+  the sandbox's memory limit and its data directory's lengths, in which a
+  directory counted nothing and a symlink its target's length. The copy
+  allocates a block for each of them all the same, 4 KiB on ext4 for an
+  empty directory or for a symlink whose target does not fit in its
+  inode, so a guest could fill `/data` with empty directories or long
+  symlinks whose copy took the free space below the reserve while the
+  sandbox was paused for it. The data now counts the blocks of its
+  directories and symlinks, before the pause and once it is paused: a
+  tree that does not fit gets no checkpoint, the error names
+  `disk_reserve`, the sandbox is resumed and nothing is copied. The
+  checkpoint's `bytes`, which a fork's copy is refused by when they do
+  not fit, count them too, for checkpoints taken from now on. Regular
+  files, and a short symlink, which takes no block, count as before.
+
 - **A start that unpacks an image counts the blocks of its directories
   and symlinks against `[log] disk_reserve` (#1698).** The unpack charged
   the room above the reserve, and the 8 GiB cap, with the decompressed
