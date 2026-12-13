@@ -88,6 +88,12 @@ struct Shards {
 
 impl Shards {
     async fn start() -> Shards {
+        Self::start_with(false).await
+    }
+
+    /// With `bao`, shard 0's node has the OpenBao fake as its backend `bao`,
+    /// as `secrets::tests::bao_node` does; the backends are shard 0's alone.
+    async fn start_with(bao: bool) -> Shards {
         let data = tempfile::tempdir().unwrap();
         let link = Arc::new(Link {
             shards: AtomicU32::new(1),
@@ -106,12 +112,20 @@ impl Shards {
         };
         // A set waits this long for the inventory: long, for a loaded machine.
         config.secret_settings.fetch_timeout = Duration::from_secs(30);
-        let zero = crate::start_local(env(), data.path(), config.clone())
+        let environment = match bao {
+            true => {
+                let allowed = vec!["secret/".into()];
+                crate::secrets::tests::with_bao(data.path(), &mut config, allowed).0
+            }
+            false => env(),
+        };
+        let zero = crate::start_local(environment, data.path(), config.clone())
             .await
             .unwrap();
         *lock(&link.shard_0) = Arc::downgrade(&zero);
         config.shard = 1;
         config.storage = None;
+        config.secret_settings.backends.clear();
         config.secret_settings.fetch_timeout = Duration::from_millis(300);
         let one = crate::start_shard(env(), &data.path().join("shards/1"), config, None)
             .await
@@ -133,6 +147,22 @@ impl Shards {
             .unwrap()
             .unwrap()
             .version
+    }
+
+    /// Links `name` to the OpenBao fake of [`Shards::start_with`], and
+    /// unlinks it: two configuration epochs.
+    async fn link_and_unlink(&self, name: &str) {
+        let audit = system_audit(&self.zero.env, "test");
+        let authority = self.zero.local_operator_authority().unwrap();
+        let reference = "secret/first#token";
+        self.zero
+            .secret_link(name, "bao", reference, &audit, false, authority.clone())
+            .await
+            .unwrap();
+        self.zero
+            .secret_unlink(name, &audit, false, authority)
+            .await
+            .unwrap();
     }
 
     async fn delete(&self, name: &str) {
@@ -610,6 +640,75 @@ async fn a_shard_at_the_older_epoch_is_not_given_a_superseded_version() {
             "{deleted}: the leader was not asked"
         );
     }
+}
+
+/// After an unlink, a shard at the unlink's epoch is given the built-in
+/// version from before the link, the newest whose epoch is not above its
+/// own, until it copies a later set or delete of the name: not that later
+/// version, and not "no secret" for a later deletion, which removed the value
+/// before its epoch (#1672). Shard 0 gives that version again by number.
+#[tokio::test]
+async fn a_shard_at_the_unlink_epoch_is_not_given_a_later_version() {
+    for deleted in [false, true] {
+        let s = Shards::start_with(true).await;
+        s.link.shards.store(2, Ordering::Relaxed);
+        assert_eq!(s.set("token", "first-value").await, 1);
+        s.link_and_unlink("token").await;
+        s.copy().await;
+        assert_eq!(s.one.epoch(), 3, "the set, the link and the unlink");
+        assert_eq!(s.both("token", None).await, some("first-value"));
+        let authority = s.one.local_operator_authority().unwrap();
+        let given = s
+            .one
+            .resolve_secret("token", None, &s.one.config_now(), authority)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(given.meta.version, 1, "the version in force at epoch 3");
+
+        if deleted {
+            s.delete("token").await;
+        } else {
+            s.set("token", "second-value").await;
+        }
+        assert_eq!((s.zero.epoch(), s.one.epoch()), (4, 3));
+        let expected = match deleted {
+            // The version in force at shard 1's epoch, whose value the
+            // deletion removed, as in `a_shard_uses_the_version_of_its_epoch`.
+            true => Err(ErrorCode::SecretVersionGone),
+            false => some("first-value"),
+        };
+        assert_eq!(s.both("token", None).await, expected, "{deleted}");
+        assert_eq!(s.both("token", Some(1)).await, expected, "{deleted}");
+
+        s.copy().await;
+        let expected = match deleted {
+            true => Ok(None),
+            false => some("second-value"),
+        };
+        assert_eq!(s.both("token", None).await, expected, "{deleted}");
+    }
+}
+
+/// After a second link and unlink, the version in force is the set made
+/// under the first unlink, read with that unlink's record (#1672).
+#[tokio::test]
+async fn a_shard_after_a_second_unlink_is_given_the_version_from_before_it() {
+    let s = Shards::start_with(true).await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    s.set("token", "first-value").await;
+    s.link_and_unlink("token").await;
+    let second = s.set("token", "second-value").await;
+    s.link_and_unlink("token").await;
+    s.copy().await;
+    assert_eq!(s.one.epoch(), 6);
+    assert_eq!(s.both("token", None).await, some("second-value"));
+
+    s.set("token", "third-value").await;
+    assert_eq!(s.both("token", None).await, some("second-value"));
+    assert_eq!(s.both("token", Some(second)).await, some("second-value"));
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("third-value"));
 }
 
 /// A record that is sealed but not yet in the log is before a `PrivacyMode`

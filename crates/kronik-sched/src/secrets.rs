@@ -3663,6 +3663,28 @@ impl Node {
             .find(|row| row.version == version && active(row) && !row.deleted)
             .ok_or_else(gone)
     }
+    /// A configuration in which `row`'s name has the link `row` was recorded
+    /// under, and so its scope: none for generation 0.
+    async fn recorded_config(&self, row: &pb::SecretVersion) -> Result<Config, ApiError> {
+        let mut config = Config::default();
+        if row.link_generation != 0 {
+            let link = self
+                .secret_config_records()
+                .await?
+                .into_iter()
+                .find_map(|record| match record {
+                    Record::SecretLink(link)
+                        if link.name == row.name && link.generation == row.link_generation =>
+                    {
+                        Some(link)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(gone)?;
+            config.apply(&Record::SecretLink(link));
+        }
+        Ok(config)
+    }
     pub async fn secret_hmac(
         &self,
         branch: &str,
@@ -3677,19 +3699,7 @@ impl Node {
         if !same_identity(&committed, expected) {
             return Err(gone());
         }
-        let records = self.secret_config_records().await?;
-        let link = records.iter().find_map(|record| match record {
-            Record::SecretLink(link)
-                if link.name == committed.name && link.generation == committed.link_generation =>
-            {
-                Some(link)
-            }
-            _ => None,
-        });
-        let mut config = Config::default();
-        if committed.link_generation != 0 {
-            config.apply(&Record::SecretLink(link.ok_or_else(gone)?.clone()));
-        }
+        let config = self.recorded_config(&committed).await?;
         let runtime = self.runtime()?;
         runtime.ready()?;
         let scope = Scope::config(&committed.name, &config);

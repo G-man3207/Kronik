@@ -184,3 +184,27 @@ after it. A reserved deletion that the store's deletion floor does not cover
 never landed: the cycle does not publish it, a certification does not wait
 for it, and the next start records it `FAILED`. This replaces the last
 sentence of the amendment above.
+
+## Amendment (2026-12-13): after an unlink, the version from before the link
+
+Point 4 has the leader answer a turn with the newest built-in version whose
+epoch is not above the turn's. After `secret unlink`, until a `secret set`
+or `secret delete` of the name has an epoch the turn has, that version is one
+of the generation before the link. The leader looked it up under the
+unlink's new generation instead, and took that generation's newest version,
+whatever its epoch. A set after the unlink, at an epoch the asking shard had
+not copied, became that turn's value, and a delete after the unlink told it
+that there was no secret (#1672).
+
+The leader now answers with the version in force at the turn's epoch, read
+in the scope that version was recorded under: before a version of the new
+generation is in range, the one from before the link, which is the newest
+version whose epoch is not above the turn's. It no longer records a first
+use under the new generation for that answer. A turn that ran with such a
+version names it when it runs again, and the leader gives that version
+again in the same scope, as the member's copy of the store does. A deletion
+after the unlink removes the value before its epoch, as every deletion does
+(Consequences): a turn still at an earlier epoch gets `SECRET_VERSION_GONE`
+for that version, as for a deletion in the same generation, and not "no
+secret". This replaces point 4's "and gives its newest version, as on one
+node". Shard 0's own turns are unchanged (point 6).

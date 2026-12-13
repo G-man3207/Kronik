@@ -1614,7 +1614,7 @@ async fn configured_hmac_does_not_promote_scrub_only_file_inventory() {
 
 // This is the actual B1 OpenBao auth/secret parser over Env::Net, not a second
 // test backend: failures exercise the resolver's typed provider boundary.
-struct Bao {
+pub(super) struct Bao {
     calls: AtomicUsize,
     current: AtomicU64,
     status: AtomicU64,
@@ -1741,19 +1741,41 @@ async fn bao_node_allowing(
     fetch_timeout: Duration,
     allowed_refs: Vec<String>,
 ) -> (tempfile::TempDir, Arc<Node>, Arc<Bao>) {
-    use std::os::unix::fs::PermissionsExt;
     let data = tempfile::tempdir().unwrap();
-    let token = data.path().join("bao.token");
-    std::fs::write(&token, "test-provider-token").unwrap();
-    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let bao = Arc::new(Bao::default());
-    let mut environment = env();
-    environment.net = bao.clone();
     let mut config = crate::NodeConfig {
         group_commit_window: Some(Duration::ZERO),
         ..Default::default()
     };
     config.secret_settings.fetch_timeout = fetch_timeout;
+    let (environment, bao) = with_bao(data.path(), &mut config, allowed_refs);
+    let node = crate::start_local(environment, data.path(), config)
+        .await
+        .unwrap();
+    *lock(&bao.node) = Some(Arc::downgrade(&node));
+    // Finish the independent empty startup inventory before observing
+    // management I/O. The condition ends the wait; the bound only turns a
+    // cycle that never settles into a failure.
+    node.env
+        .timeout(Duration::from_secs(60), node.secret_cycle_settled())
+        .await
+        .unwrap();
+    (data, node, bao)
+}
+
+/// The OpenBao fake as `config`'s backend `bao`, its token file in `data`,
+/// and an environment whose network it is.
+pub(super) fn with_bao(
+    data: &std::path::Path,
+    config: &mut crate::NodeConfig,
+    allowed_refs: Vec<String>,
+) -> (Env, Arc<Bao>) {
+    use std::os::unix::fs::PermissionsExt;
+    let token = data.join("bao.token");
+    std::fs::write(&token, "test-provider-token").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let bao = Arc::new(Bao::default());
+    let mut environment = env();
+    environment.net = bao.clone();
     config.secret_settings.backends.insert(
         "bao".into(),
         Definition::Openbao {
@@ -1770,18 +1792,7 @@ async fn bao_node_allowing(
             role: None,
         },
     );
-    let node = crate::start_local(environment, data.path(), config)
-        .await
-        .unwrap();
-    *lock(&bao.node) = Some(Arc::downgrade(&node));
-    // Finish the independent empty startup inventory before observing
-    // management I/O. The condition ends the wait; the bound only turns a
-    // cycle that never settles into a failure.
-    node.env
-        .timeout(Duration::from_secs(60), node.secret_cycle_settled())
-        .await
-        .unwrap();
-    (data, node, bao)
+    (environment, bao)
 }
 
 /// Link and resolve of a ref outside `allowed_refs` must not ask the provider.
