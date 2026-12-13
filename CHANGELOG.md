@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The MCP `rollback` tool refuses `mode` and `threads` without
+  `by_replay` (#1718).** They are arguments of the rollback via replay,
+  and the CLI's `--mode` and `--threads` require `--by-replay`. With
+  `by_replay` absent or `false`, the tool dropped them and posted to `POST
+  /v1/deployments/{epoch}/rollback`, which switches production back with
+  only the `promote` scope, for a call whose arguments named the replay.
+  Such a call is now a tool error with `BAD_REQUEST`, and no route is
+  called. `by_replay: true` still creates the rebase proposal with them, a
+  switch back with neither still rolls back, and a `by_replay` that is not
+  a boolean is still refused (#1357).
+
 - **`kronik integrity` reports a corrupt log record as `STORAGE_CORRUPT`,
   not `INTERNAL` (#1715).** `GET /v1/integrity` answered a log record that
   fails its check with `INTERNAL` and the hint that this is a bug in
