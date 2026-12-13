@@ -60,7 +60,12 @@ bytes; a manifest without it (v0.4) reads as none.
   snapshot; M8), `secrets.db` with SQLite's online backup API, into a
   temporary directory that is renamed into place, then the manifest is
   written and fsynced. Applies wait meanwhile (turns keep running; their
-  records queue).
+  records queue). A snapshot already at `L`, which a new cut replaces when
+  it still holds rows an erasure deletes (m8-privacy.md §14), is first
+  renamed to `.old-<L>`, out of the snapshot names, and deleted once the
+  new manifest is durable. After a failure or a crash before then, the
+  sweep of partial snapshots puts it back, at once or at the next start,
+  so `L` keeps a snapshot (#1663).
 - **History.** After the manifest, a `SnapshotMarker {snapshot_id, lsn,
   manifest_hash, engine_version}` record is appended to the branch's log,
   so the log says which snapshots existed (I5 for operations).
