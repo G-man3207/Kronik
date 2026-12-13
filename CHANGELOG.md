@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Secrets: after an unlink, a shard is not given a later version of
+  the name (#1672).** On a cluster of several shards, a turn whose epoch
+  was a `secret unlink`, or later but before the next `secret set` or
+  `secret delete` of the name reached its shard, asked shard 0's leader
+  for the built-in value and was given the newest version of the unlink's
+  new generation, whatever its epoch. A set after the unlink was then used
+  by turns that had not copied it yet, and a delete after the unlink told
+  them the secret did not exist. The leader now answers with the version
+  in force at the turn's epoch, the one from before the link, in the scope
+  it was recorded under, and gives it again by number when the turn runs
+  again. After a later delete, such a turn gets `SECRET_VERSION_GONE`, as
+  after a delete without a link, until its shard copies the deletion.
+
 - **Secrets: a committed delete is published when a later write of the
   name failed (#1671).** A built-in `secret delete` that committed in
   `secrets.db` and then failed its directory sync was published by the
