@@ -419,6 +419,79 @@ async fn a_delete_whose_directory_sync_fails_is_an_epoch() {
     assert_eq!(s.both("token", None).await, Ok(None));
 }
 
+/// A delete that committed but failed its directory sync is still published
+/// as an epoch when a set of the name after it failed too (#1671): the FAILED
+/// set is not a version in force. Once shard 1 copies the deletion, neither
+/// shard serves the value.
+#[tokio::test]
+async fn a_delete_behind_a_failed_set_is_an_epoch() {
+    let s = Shards::start().await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    s.set("token", "first-value").await;
+    s.copy().await;
+    let runtime = s.zero.secret_runtime.clone().unwrap();
+    let held = runtime.name_lock("token").lock_owned().await;
+    let authority = s.zero.local_operator_authority().unwrap();
+    crate::secrets::tests::a_deletion_behind_a_failed_set(&s.zero, "token", true, false, authority)
+        .await;
+    drop(held);
+    s.zero
+        .env
+        .timeout(Duration::from_secs(30), s.zero.secret_cycle_settled())
+        .await
+        .expect("the inventory was not certified");
+    assert_eq!(s.zero.epoch(), 2, "the deletion is an epoch");
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, Ok(None));
+}
+
+/// Behind a newer active version, the cycle finishes a delete that committed
+/// but failed its directory sync as a start does (#1671): superseded and no
+/// epoch, so a shard that copies the configuration keeps the newer version.
+#[tokio::test]
+async fn a_delete_behind_a_newer_set_is_no_epoch() {
+    let s = Shards::start().await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    s.set("token", "first-value").await;
+    let runtime = s.zero.secret_runtime.clone().unwrap();
+    // The delete's record, before its write reaches the store. The delete
+    // holds the name's lock, which the set needs, until it returns: its
+    // write lands below instead, which leaves the same state.
+    let audit = system_audit(&s.zero.env, "test");
+    let row = s.zero.secret_record(
+        &Scope::file("token", 0),
+        2,
+        "1".into(),
+        Vec::new(),
+        true,
+        audit,
+    );
+    s.zero
+        .commit(Record::SecretVersion(row.clone()))
+        .await
+        .unwrap();
+    runtime.cache.register(row);
+    assert_eq!(s.set("token", "second-value").await, 3);
+    let held = runtime.name_lock("token").lock_owned().await;
+    runtime.cache.invalidate_file_operational("token", 1);
+    runtime.file.delete("token", 1, 1).unwrap();
+    drop(held);
+    s.zero
+        .env
+        .timeout(Duration::from_secs(30), s.zero.secret_cycle_settled())
+        .await
+        .expect("the inventory was not certified");
+    let rows = s.zero.secret_rows(Some("token")).await.unwrap();
+    let finished = rows.iter().find(|row| row.version == 2).unwrap();
+    assert!(
+        finished.deleted && active(finished) && finished.superseded && finished.epoch == 0,
+        "{finished:?}"
+    );
+    assert_eq!(s.zero.epoch(), 2, "a superseded deletion is no epoch");
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("second-value"));
+}
+
 /// A delete that failed half-way and was made again is finished at the next
 /// start behind the newer one: it is not in force, so it is no epoch, and the
 /// other shards, which have the newer one, are not sent it.

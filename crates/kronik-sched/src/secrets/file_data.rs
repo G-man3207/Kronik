@@ -496,6 +496,41 @@ impl SecretRuntime {
         captured: &[(String, u64)],
         required: &BTreeMap<(String, u64), pb::SecretVersion>,
     ) -> Result<(), ApiError> {
+        // A committed delete still RESERVED leaves the previous version
+        // active in the ledger, which the store no longer reads, whatever
+        // write of the name came after it. The secret cycle publishes it
+        // (#1469, #1671); until then, or until an active deletion covers it,
+        // no certificate. One that the store's floor does not cover never
+        // landed, and is not in the way.
+        let through = |row: &pb::SecretVersion| row.source_version.parse::<u64>().ok();
+        for reserved in required.values().filter(|row| {
+            row.phase == Phase::Reserved as i32 && row.deleted && row.backend == "file"
+        }) {
+            let Some(reserved_through) = through(reserved) else {
+                continue;
+            };
+            if required.values().any(|row| {
+                active(row)
+                    && row.deleted
+                    && row.backend == "file"
+                    && row.canonical_ref == reserved.canonical_ref
+                    && through(row).is_some_and(|published| published >= reserved_through)
+            }) {
+                continue;
+            }
+            let file = self.file.clone();
+            let name = reserved.canonical_ref.clone();
+            let floor = self
+                .env
+                .blocking("native-reserved-deletion-floor", move || {
+                    file.stored_deletion_floor(&name).map_err(|_| unavailable())
+                })
+                .await
+                .ok_or_else(unavailable)??;
+            if floor.is_some_and(|floor| floor.through_version >= reserved_through) {
+                return Err(unavailable());
+            }
+        }
         for (name, ticket) in captured {
             let pending = {
                 let state = lock(&self.cache.state);
@@ -555,25 +590,6 @@ impl SecretRuntime {
             // Committed, but the command never published an active row (the
             // directory sync failed). Settle from the store; do not sync.
             if !committed_write_landed(physical, current.as_ref(), floor.as_ref(), present) {
-                return Err(unavailable());
-            }
-            // A committed delete still RESERVED leaves the previous version
-            // active in the ledger, which the store no longer reads. The
-            // secret cycle publishes it (#1469); until then, no certificate.
-            let mut deletions = required
-                .values()
-                .filter(|row| row.deleted && row.backend == "file" && row.canonical_ref == *name);
-            let unpublished = deletions.clone().any(|row| {
-                row.phase == Phase::Reserved as i32 && row.source_version == physical.to_string()
-            });
-            let published = deletions.any(|row| {
-                active(row)
-                    && row
-                        .source_version
-                        .parse::<u64>()
-                        .is_ok_and(|through| through >= physical)
-            });
-            if unpublished && !published {
                 return Err(unavailable());
             }
             let mut state = lock(&self.cache.state);
