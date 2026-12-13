@@ -2377,8 +2377,11 @@ copies of the external secret versions the node recorded, [ADR
 not taken while an erasure is waiting for an open SQL turn: the actor file
 would still hold the rows the erasure deletes. `kronik snapshot create` and
 `kronik integrity` then answer `UNAVAILABLE`, saying that an open SQL turn
-holds the erasure's deletes: run them again once that turn has ended. It
-lives in
+holds the erasure's deletes: run them again once that turn has ended. When
+those deletes fail as the turn ends, for example on a full disk, they say
+instead that the deferred delete has not committed: the daemon log has the
+error, and the daemon runs the delete again at every `snapshot_interval`,
+before the actor's next turn and at a start (#1662). A snapshot lives in
 `<data_dir>/snapshots/main/<lsn>/`, with a `manifest.json` listing every
 file's size and BLAKE3 hash. The daemon takes one:
 

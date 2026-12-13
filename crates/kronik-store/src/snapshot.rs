@@ -468,19 +468,27 @@ fn hash_cut_stable(store: &Store, epoch: u64, cut: u64) -> bool {
     !store.sql.erasure_deferred() && epoch_stable(store, epoch) && store.sql_cut.stable(cut)
 }
 
-fn hash_moved(waiting: bool) -> StoreError {
+fn hash_moved(store: &Store, waiting: bool) -> StoreError {
     if waiting {
-        erasure_waits("state hash")
+        erasure_waits(store, "state hash")
     } else {
         StoreError::Corrupt("state hash: the applied state kept moving".into())
     }
 }
 
-/// The cut a snapshot or a state hash needs comes once the turn ends.
-fn erasure_waits(what: &str) -> StoreError {
-    StoreError::Busy(format!(
-        "{what}: an open SQL turn holds an erasure's deletes; retry once that turn has ended"
-    ))
+/// The cut a snapshot or a state hash needs comes once the turn ends, or,
+/// when the delete failed at the turn's end, once a retry commits it (#1662).
+fn erasure_waits(store: &Store, what: &str) -> StoreError {
+    StoreError::Busy(if store.sql.erasure_failed() {
+        format!(
+            "{what}: an erasure's deferred SQL delete failed and has not committed; it is \
+             retried at each snapshot interval, and the daemon logs why it fails"
+        )
+    } else {
+        format!(
+            "{what}: an open SQL turn holds an erasure's deletes; retry once that turn has ended"
+        )
+    })
 }
 
 /// A staging directory under `sql/` so [`sweep_hash_copies`] removes one a crash left.
@@ -646,7 +654,7 @@ impl Store {
             });
         }
         Err(if waiting {
-            erasure_waits("snapshot")
+            erasure_waits(self, "snapshot")
         } else {
             StoreError::Corrupt("snapshot: the applied LSN kept moving during copy".into())
         })
@@ -700,7 +708,7 @@ impl Store {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.unwrap_or_else(|| hash_moved(waiting)))
+        Err(last.unwrap_or_else(|| hash_moved(self, waiting)))
     }
 
     /// Copies `state.db` and every actor database, then hashes the copies.
@@ -759,7 +767,7 @@ impl Store {
             }
             waiting |= self.sql.erasure_deferred();
         }
-        Err(hash_moved(waiting))
+        Err(hash_moved(self, waiting))
     }
 
     fn state_hash_locked(&self) -> Result<String, StoreError> {
@@ -2750,6 +2758,107 @@ mod tests {
         store.snapshot_to(&snap).unwrap();
         assert!(!holds_erased_sql(&snap).unwrap());
         assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 0);
+    }
+
+    /// Issue #1662: the retry the snapshot interval uses runs a failed
+    /// deferred delete again with no turn, and not inside a turn's open
+    /// savepoint. While it fails, a snapshot and a state hash say that it
+    /// has not committed, not that a turn holds it.
+    #[test]
+    fn a_failed_deferred_erasure_runs_again_on_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        let db = store.sql.get("notes/n").unwrap();
+        db.lock().unwrap().begin_turn(&erasure_opts(3)).unwrap();
+        store.apply(&[erasure_of(3)]).unwrap();
+        assert_eq!(store.sql.retry_deferred_erasures(), 0);
+        assert!(db.lock().unwrap().erasure_deferred());
+        assert_waits_for_the_turn(&store.snapshot_to(&dir.path().join("open")).unwrap_err());
+        let query_only = |on: bool| {
+            let db = db.lock().unwrap();
+            db.conn.pragma_update(None, "query_only", on).unwrap();
+        };
+        query_only(true);
+        let err = db.lock().unwrap().end_turn(false).unwrap_err();
+        assert!(err.contains("readonly"), "{err}");
+
+        assert_waits_for_the_retry(&store.snapshot_to(&dir.path().join("refused")).unwrap_err());
+        assert_waits_for_the_retry(&store.state_hash().unwrap_err());
+        assert_eq!(store.sql.retry_deferred_erasures(), 1);
+        assert!(db.lock().unwrap().erasure_deferred());
+
+        query_only(false);
+        assert_eq!(store.sql.retry_deferred_erasures(), 0);
+        assert!(!db.lock().unwrap().erasure_deferred());
+        let live: i64 = db
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT count(*) FROM notes WHERE _subject = 'user:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 0);
+        let snap = dir.path().join("snap");
+        store.snapshot_to(&snap).unwrap();
+        assert!(!holds_erased_sql(&snap).unwrap());
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 0);
+        store.state_hash().unwrap();
+    }
+
+    /// Issue #1662: a full disk fails the commit that releases a turn's
+    /// savepoint after the rollback to it, and SQLite leaves the transaction
+    /// open. Inside it the deferred delete would leave the queue without
+    /// committing, or no retry would run it. The turn's end rolls it back:
+    /// the delete, failing too, stays queued, and the retry commits it.
+    #[test]
+    fn a_failed_turn_commit_leaves_the_deferred_erasure_to_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "secret");
+        let db = store.sql.get("notes/n").unwrap();
+        db.lock().unwrap().begin_turn(&erasure_opts(3)).unwrap();
+        store.apply(&[erasure_of(3)]).unwrap();
+        let query_only = |on: bool| {
+            let db = db.lock().unwrap();
+            db.conn.pragma_update(None, "query_only", on).unwrap();
+        };
+        query_only(true);
+        let full = crate::sql::FailTurnRelease::arm();
+        let err = db.lock().unwrap().end_turn(true).unwrap_err();
+        drop(full);
+        assert!(err.contains("full"), "{err}");
+        assert!(db.lock().unwrap().conn.is_autocommit());
+        assert!(db.lock().unwrap().erasure_deferred());
+        assert_waits_for_the_retry(&store.snapshot_to(&dir.path().join("refused")).unwrap_err());
+
+        query_only(false);
+        assert_eq!(store.sql.retry_deferred_erasures(), 0);
+        assert!(!db.lock().unwrap().erasure_deferred());
+        let snap = dir.path().join("snap");
+        store.snapshot_to(&snap).unwrap();
+        assert!(!holds_erased_sql(&snap).unwrap());
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 0);
+        store.state_hash().unwrap();
+    }
+
+    /// Issue #1662: no turn holds the erasure; its delete failed and is retried.
+    fn assert_waits_for_the_retry(err: &StoreError) {
+        let text = err.to_string();
+        assert!(matches!(err, StoreError::Busy(_)), "{text}");
+        assert!(
+            text.contains("has not committed") && text.contains("retried"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("open SQL turn") && !text.contains("turn has ended"),
+            "{text}"
+        );
     }
 
     #[test]

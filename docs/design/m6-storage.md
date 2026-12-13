@@ -72,7 +72,9 @@ bytes; a manifest without it (v0.4) reads as none.
   newest snapshot but its own marker, so an idle node writes no copy of
   the state and appends no marker. A newest snapshot whose actor files
   still hold rows an erasure deletes, or that cannot be checked, does not
-  count: they replace it (#1661, m8-privacy.md §14).
+  count: they replace it (#1661, m8-privacy.md §14). Both first run again
+  the deletes of deferred erasures that failed when their turn ended,
+  whether or not they take a snapshot (#1662, m8-privacy.md §6).
 - **Kept.** The newest `retention.snapshots_kept` (48); the window's
   **base**, the newest snapshot whose state is older than the start of
   the history window (§5: its `logical_time_ms` is strictly before the

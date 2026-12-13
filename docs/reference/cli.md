@@ -2991,7 +2991,10 @@ snapshot with only its own marker after it is deleted once the new one is
 published (#1661).
 While an erasure's deletes wait for an open SQL turn, no snapshot is taken:
 the command answers `UNAVAILABLE` and says to run it again once that turn
-has ended (#1459).
+has ended (#1459). When those deletes failed as the turn ended, it says that
+the deferred delete has not committed: the daemon runs it again at every
+`[retention] snapshot_interval`, before the actor's next turn and at a
+start, and logs why it fails (#1662).
 Every snapshot also checkpoints the `--fork-mode sandbox` foreign actors
 (M14); `kronik foreign list` shows the newest checkpoint.
 
@@ -3025,7 +3028,9 @@ record retention has kept. The window is `[retention] history` back from
 the newest logical time; a fork point before the cutoff is refused.
 While an erasure's deletes wait for an open SQL turn, the state hash is
 not taken: the command answers `UNAVAILABLE` and says to run it again once
-that turn has ended (#1459). Sealed values whose subject key the keystore
+that turn has ended (#1459), or, when those deletes failed as the turn
+ended, that the deferred delete has not committed and is retried at each
+snapshot interval (#1662). Sealed values whose subject key the keystore
 lacks fail the check with `KEYSTORE_INCOMPLETE` and exit 1:
 `keys_missing_count` says how many subjects for every caller, and
 `keys_missing` names them only for a token with `pii:read` (#1518).

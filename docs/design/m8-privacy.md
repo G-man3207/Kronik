@@ -247,7 +247,13 @@ without it.
      (#1562).
      A delete that fails when the turn ends stays queued and runs again
      before the actor's next turn and in retention's idle raise, which does
-     not stamp the file past it meanwhile (#1452).
+     not stamp the file past it meanwhile (#1452), and at every snapshot
+     interval and stop, whether or not a snapshot follows: the raise runs
+     only after a snapshot, and none is cut while the delete is queued.
+     Until it commits, a snapshot or a state hash says that the delete
+     failed and is retried, not that a turn holds it. A turn's end whose
+     commit fails, as on a full disk, rolls its transaction back first, so
+     the delete never runs inside it and is lost with it (#1662).
    - A turn that ended its SQL before the erasure and is recorded after it
      may reference a row that went, or change one. Its record is tried in a
      savepoint that is rolled back, under the fence, and if it does not apply

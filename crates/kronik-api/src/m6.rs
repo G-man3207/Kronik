@@ -101,7 +101,8 @@ impl Api {
         let through = crate::Query::parse(&req.query)?.num("through")?;
         let store = self.node.store();
         let state_hash = store.state_hash().map_err(|e| match e {
-            // An erasure waits for an open SQL turn: retry after it (#1459).
+            // An erasure waits for an open SQL turn, or for the retry of a
+            // delete that failed: retry after it (#1459, #1662).
             kronik_store::StoreError::Busy(m) => ApiError::new(ErrorCode::Unavailable, m),
             e => internal(e),
         })?;

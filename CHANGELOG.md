@@ -6,6 +6,26 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Store: an erasure's deferred SQL delete that failed runs again on the
+  snapshot interval (#1662).** An erasure applied while a turn of an actor
+  had its SQL savepoint open deletes the subject's rows when that turn ends.
+  When that delete failed, for example on a full disk, it stayed queued and
+  ran again only before the actor's next turn and in retention's raise
+  before a compaction, which runs only after a snapshot. No snapshot is
+  taken while the delete is queued, so on an actor that took no new turn
+  the rows stayed readable until a restart, and every snapshot and
+  `kronik integrity` answered `UNAVAILABLE`, saying that an open SQL turn
+  held the deletes although that turn had ended. Every `snapshot_interval`
+  and the snapshot at a stop now run the queued delete again first, whether
+  or not they take a snapshot, and take the snapshot once it has committed.
+  Until then the message says that the deferred delete failed, has not
+  committed and is retried at each snapshot interval; a delete that an open
+  turn still holds keeps the old message. On a full disk the commit that
+  ends the turn could fail first and leave its transaction open: the
+  deferred delete then ran inside it and was lost with it, while the
+  subject index forgot the actor. The turn's end now rolls that transaction
+  back, so the delete fails, stays queued and runs again.
+
 - **Snapshots: the interval and a stop replace a newest snapshot that still
   holds erased SQL (#1661).** Since #1457 a snapshot request replaces a
   newest snapshot whose actor files still hold rows an erasure deletes, as
