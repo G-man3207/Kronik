@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Next and First in the admin UI's actor list keep the kind of the last
+  filter (#1724).** Each page of the actor list read the kind field as it
+  was when Next or First was pressed. After an edit of the field that was
+  not submitted, Next sent the new kind with the cursor of the kind on
+  screen: a kind that sorts before it matched nothing, so the previous
+  kind's rows stayed under "no further entries" while the field showed the
+  new kind, and a kind that sorts after it showed that kind's first page
+  without a filter. First listed the edited kind too. Next and First now
+  page the kind of the last filter, and an edit of the field applies when
+  the filter is submitted, which also closes the open history. An empty
+  next page of the filtered kind still keeps its rows (#1362).
+
 - **Revoking a token stops its send or resend on another shard (#1717).**
   On a cluster of several shards, `POST /v1/actors/{kind}/{key}/messages`
   for an actor of another shard and `POST /v1/dead-letters/{id}/resend` of

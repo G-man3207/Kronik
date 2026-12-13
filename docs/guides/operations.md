@@ -495,7 +495,7 @@ is still cancelled with the view.
 
 Paging the actor list or the dead-letter list replaces that section. Only
 the latest filter, page or reload fills it: an answer to an earlier one that
-arrives later is ignored, so the list matches the kind field, and a page
+arrives later is ignored, so the list matches the last filter, and a page
 requested before a resend does not undo the reload that shows it. When
 keyboard focus was inside it, focus moves to the section, as older turns
 already do. Choosing a row still moves focus to that row's detail, and
@@ -504,6 +504,9 @@ page or reload that fails is ignored too: its error is not shown and the
 status line does not change. So is a failed load of an actor's turns once a
 filter, another actor or another page of turns has replaced it. A failure
 of the latest load is still shown, and focus moves to it.
+
+The actor list's Next and First keep the kind of the last filter: an edit of
+the kind field applies only when the filter is submitted.
 
 The actor list, an actor's turns and the dead-letter list offer a next or
 older page only when another entry follows the one on screen: the API's

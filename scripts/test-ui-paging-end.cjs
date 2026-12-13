@@ -6,7 +6,9 @@
  * exactly one or two pages of 50 offers no further page; 51 dead letters
  * page to the last one. A continuation that comes back empty anyway (the
  * list changed between pages) keeps the rows on screen, drops the control
- * and says no further entries, never that the list has none.
+ * and says no further entries, never that the list has none. Next actors
+ * and First actors page the kind the last Filter submitted, not an edit of
+ * the field since (issue 1724).
  * Run: node scripts/test-ui-paging-end.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -20,7 +22,8 @@ const { spawn } = require('node:child_process');
 const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
 
 const PAGE = 50;
-const counts = { dead: 50, actors: 50, turns: 50 };
+// `actors` counts the `counter` actors, `audits` the `audit` ones, which sort before them.
+const counts = { dead: 50, actors: 50, audits: 0, turns: 50 };
 // Set: every continuation page is empty, as if its rows went away.
 let vanish = false;
 const pad = (n) => String(n).padStart(3, '0');
@@ -47,10 +50,14 @@ function answer(url) {
     return { dead_letters: p.rows, next: p.next };
   }
   if (url.pathname === '/v1/actors') {
-    const start = after ? Number(after.split('/a')[1]) + 1 : 0;
-    const p = vanish && after ? { rows: [], next: null } : page(counts.actors, start, limit, (i) => ({
-      kind: 'counter', key: `a${pad(i)}`, schema_version: 1, turns: counts.turns, last_turn_id: `main:${i}`, sql: false,
-    }), (i) => `counter/a${pad(i)}`);
+    // The kind asked for, in kind/key order after the exclusive kind/key
+    // cursor: a kind that sorts before the cursor's has no rows after it.
+    const kind = url.searchParams.get('kind');
+    const [afterKind, afterKey] = after ? after.split('/') : ['', ''];
+    const rows = [['audit', counts.audits], ['counter', counts.actors]].flatMap(([k, n]) => Array.from({ length: n }, (_, i) => ({
+      kind: k, key: `a${pad(i)}`, schema_version: 1, turns: counts.turns, last_turn_id: `main:${i}`, sql: false,
+    }))).filter((a) => (!kind || a.kind === kind) && (a.kind > afterKind || (a.kind === afterKind && a.key > afterKey)));
+    const p = vanish && after ? { rows: [], next: null } : page(rows.length, 0, limit, (i) => rows[i], (i) => `${rows[i].kind}/${rows[i].key}`);
     return { actors: p.rows, next: p.next };
   }
   if (url.pathname.endsWith('/history')) {
@@ -186,6 +193,41 @@ async function main() {
     assert.deepEqual(v.buttons, []);
     assert.equal(emptyList(v), false, v.text);
     assert.equal(await evaluate(`document.activeElement.id`), 'actor-history', 'focus left the history');
+    assert.equal(v.error, '');
+
+    // Next and First page the kind the last Filter submitted. The field is
+    // edited to `audit` and not submitted: with counter's cursor that kind
+    // matches nothing and would leave counter's rows under "no further entries".
+    vanish = false;
+    counts.audits = 1;
+    await open('history', 'actors', 'History');
+    await evaluate(`document.getElementById('actor-kind').value = 'counter'; document.getElementById('actor-filter').requestSubmit()`);
+    await shown('actors', (x) => x.rows[0] === 'counter/a000' && x.buttons.includes('actors-next'), 'counter filter');
+    await evaluate(`document.querySelector('[data-testid="actor-open"]').click()`);
+    await shown('actor-history', (x) => x.text.startsWith('Actor history: counter/a000') && x.buttons.includes('history-next'), 'counter/a000 history');
+    await evaluate(`document.getElementById('actor-kind').value = 'audit'`);
+    await click('actors-next');
+    v = await shown('actors', (x) => x.buttons.includes('actors-first') || x.text.includes('no further entries'), 'Next with an unsubmitted kind');
+    assert.deepEqual(v.rows, ['counter/a050'], 'Next did not page the filtered kind');
+    assert.deepEqual(v.buttons, ['actors-first']);
+    await click('actors-first');
+    v = await shown('actors', (x) => !x.buttons.includes('actors-first'), 'First with an unsubmitted kind');
+    assert.equal(v.rows[0], 'counter/a000', 'First did not return to the filtered kind');
+    assert.equal(v.rows.length, 50);
+    assert.deepEqual(v.buttons, ['actors-next']);
+    // An empty next page of the filtered kind still keeps its rows.
+    vanish = true;
+    await click('actors-next');
+    v = await shown('actors', (x) => x.text.includes('no further entries'), 'empty continuation of the filtered kind');
+    assert.equal(v.rows.length, 50);
+    assert.equal(v.rows[0], 'counter/a000');
+    assert.deepEqual(v.buttons, []);
+    vanish = false;
+    // Filter applies the edited kind and closes the open history.
+    await evaluate(`document.getElementById('actor-filter').requestSubmit()`);
+    v = await shown('actors', (x) => x.rows[0] === 'audit/a000', 'audit filter');
+    assert.deepEqual(v.rows, ['audit/a000']);
+    assert.equal((await evaluate(READ('actor-history'))).text, 'Actor historySelect an actor to read its turns.');
     assert.equal(v.error, '');
   } finally {
     page.close();
