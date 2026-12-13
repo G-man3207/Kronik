@@ -1025,4 +1025,43 @@ mod tests {
         assert_eq!(lock(&blobs.0.created).len(), named + 1);
         blobs.ensure_durable().await.unwrap();
     }
+
+    /// Issue #1682: the store's half of a spooled `wasi:http` request body
+    /// whose scrubbed tail does not fit. The write stores 64 KiB of a
+    /// one-byte value grown 73 times; the finish refuses the tail, names no
+    /// blob and deletes the part file, so the request is not sent and the
+    /// turn host gives back what the write counted (the runtime's
+    /// `a_spooled_body_that_is_not_sent_gives_back_its_charge`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_scrubbed_finish_keeps_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: Secrets = Arc::default();
+        let (blobs, store) = host(dir.path(), &secrets).await;
+        lock(&secrets).push(secret(&"n".repeat(64), &[1]));
+        let id = blobs.create(None).await.unwrap();
+        assert_eq!(
+            blobs.write(id, vec![1; 70_000], u64::MAX).await,
+            Ok(65_536 * 73)
+        );
+        let tail = (70_000 - 65_536) * 73;
+        assert_eq!(
+            blobs.finish(id, tail - 1).await,
+            Err(BlobHostError::Over(tail))
+        );
+        // The writer ends once its part file is deleted, in the background.
+        for _ in 0..200 {
+            if store.live_writers().is_empty() {
+                break;
+            }
+            store
+                .env()
+                .clock
+                .sleep(std::time::Duration::from_millis(10))
+                .await;
+        }
+        assert_eq!(store.live_writers(), []);
+        let parts = std::fs::read_dir(dir.path().join("blobs/tmp")).unwrap();
+        assert_eq!(parts.count(), 0, "a part file is left");
+        assert!(lock(&blobs.0.created).is_empty());
+    }
 }

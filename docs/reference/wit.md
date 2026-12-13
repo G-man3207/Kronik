@@ -795,7 +795,8 @@ fork matching and simulators.
   it and sent from the store; bytes the store accepts count against the
   bytes a turn may write into blobs (`blob_bytes_per_actor`), past which the
   request is not sent and the guest gets `HTTP-request-body-size`. A
-  refusal does not count. A response above it, up to
+  refusal does not count, and a body whose request is not sent stops
+  counting. A response above it, up to
   `effect_response_bytes`, is a blob that the guest reads through the
   body's stream: the host reads it one 64 KiB frame at a time, only when the
   guest waits after the stream ran out, so what a read returns never

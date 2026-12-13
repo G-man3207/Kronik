@@ -32,6 +32,7 @@
 //!
 //! [`EffectGate::fetch`]: super::EffectGate::fetch
 
+use std::collections::BTreeMap;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
@@ -81,6 +82,10 @@ pub(crate) struct State {
     /// A request body above this many bytes is spooled into a blob: set for
     /// a turn with a blob host whose component reads blobs (M25 §7.6).
     spool_above: Option<u64>,
+    /// What the store kept of each spooled request body, by writer, while
+    /// its request may still not be sent: charged to the turn's create
+    /// quota and blob I/O budget, and given back if it is not (#1682).
+    spooled: BTreeMap<u64, u64>,
     /// The blob-backed response bodies, while the guest holds them.
     bodies: Vec<Weak<Mutex<BlobFrames>>>,
 }
@@ -92,6 +97,7 @@ impl State {
             hooks: Hooks::default(),
             pending: Vec::new(),
             spool_above: None,
+            spooled: BTreeMap::new(),
             bodies: Vec::new(),
         }
     }
@@ -517,7 +523,8 @@ impl TurnHost {
 
     /// Appends `chunk` to a request body's blob. Bytes the store keeps,
     /// once scrubbed, count against the turn's create quota and blob budget,
-    /// as a guest's `write`; a refusal leaves both as they were.
+    /// as a guest's `write`, until the request turns out not to be sent; a
+    /// refused piece does not count.
     async fn spool(&mut self, writer: u64, chunk: Bytes) -> wasmtime::Result<Option<Refused>> {
         let host = self.blob_reader()?;
         for piece in chunk.chunks(MAX_BLOB_CALL_BYTES) {
@@ -527,7 +534,10 @@ impl TurnHost {
             }
             self.ensure_blob_io(piece.len() as u64)?;
             match host.write(writer, piece.to_vec(), self.blob_room(0)).await {
-                Ok(stored) => self.charge_stored(stored)?,
+                Ok(stored) => {
+                    self.charge_stored(stored)?;
+                    *self.http.spooled.entry(writer).or_default() += stored;
+                }
                 Err(BlobHostError::Over(needed)) => {
                     self.over(needed)?;
                     return Ok(Some(self.over_quota()));
@@ -550,12 +560,22 @@ impl TurnHost {
         )
     }
 
-    /// Drops a request body's blob writer.
+    /// Drops a request body's blob writer: the request is not sent.
     fn discard_spool(&mut self, writer: u64) {
         self.blob_state.open.retain(|open| *open != writer);
+        self.refund_spool(writer);
         if let Some(host) = &self.blobs {
             host.discard(writer);
         }
+    }
+
+    /// A spooled body whose request is not sent keeps no blob, so, as for a
+    /// refused writer `finish` (#1481), what the store kept of it no longer
+    /// counts against the turn's create quota and blob I/O budget (#1682).
+    fn refund_spool(&mut self, writer: u64) {
+        let charged = self.http.spooled.remove(&writer).unwrap_or(0);
+        self.blob_state.created = self.blob_state.created.saturating_sub(charged);
+        self.blob_state.moved = self.blob_state.moved.saturating_sub(charged);
     }
 
     /// The effect's request for a complete body: its headers, and its bytes
@@ -584,6 +604,8 @@ impl TurnHost {
                 self.blob_state.open.retain(|open| *open != writer);
                 match host.finish(writer, self.blob_room(BLOB_FINISH_BYTES)).await {
                     Ok((blob, tail)) => {
+                        // The body is sent: what the store kept counts.
+                        self.http.spooled.remove(&writer);
                         self.charge_finished(tail)?;
                         let replaced = host.replaced(writer);
                         if replaced > 0 {
@@ -596,12 +618,21 @@ impl TurnHost {
                         }
                         (FetchBody::Blob(blob), p.subject)
                     }
+                    // The store kept no blob. `over` decides quota against
+                    // fuel before the refund.
                     Err(BlobHostError::Over(needed)) => {
                         self.over(needed)?;
+                        self.refund_spool(writer);
                         return Ok(Err(self.over_quota()));
                     }
-                    Err(BlobHostError::Erased) => return Ok(Err(erased())),
-                    Err(BlobHostError::TooLarge) => return Ok(Err(too_large_for_a_blob())),
+                    Err(BlobHostError::Erased) => {
+                        self.refund_spool(writer);
+                        return Ok(Err(erased()));
+                    }
+                    Err(BlobHostError::TooLarge) => {
+                        self.refund_spool(writer);
+                        return Ok(Err(too_large_for_a_blob()));
+                    }
                     Err(error) => return Err(self.blob_failure(error)),
                 }
             }
@@ -1358,6 +1389,191 @@ mod tests {
                 FetchBody::NotHeld { .. } => panic!("not held"),
             }
             assert_eq!(matches!(req.body, FetchBody::Blob(_)), chunk > 4);
+        }
+    }
+
+    /// Issue #1682: a request body spooled into a blob and then not sent
+    /// gives back what the store had accepted of it, as a refused writer
+    /// `finish` does (#1481): the create quota refuses the rest of the body,
+    /// the effect will not send a header, or the store refuses the finish.
+    /// A blob the turn wrote before keeps its charge, the body's part file
+    /// is gone, and the guest gets the request's error.
+    #[tokio::test]
+    async fn a_spooled_body_that_is_not_sent_gives_back_its_charge() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::host::HostInit;
+        use crate::host::bindings::kronik::actor::blobs::HostWriter;
+
+        const MIB: u64 = 1 << 20;
+
+        /// The bytes each unfinished writer holds in its part file. A
+        /// finish is refused as scripted and, as in the scheduler's store,
+        /// drops the part file.
+        #[derive(Default)]
+        struct Parts {
+            held: Mutex<BTreeMap<u64, u64>>,
+            refuse_finish: Mutex<Option<BlobHostError>>,
+            next: AtomicU64,
+        }
+
+        impl BlobHost for Parts {
+            fn read(
+                &self,
+                _: &pb::BlobRef,
+                _: u64,
+                _: u32,
+            ) -> BoxFuture<'static, Result<Vec<u8>, BlobHostError>> {
+                Box::pin(async { Err(BlobHostError::Host("not in this test".into())) })
+            }
+            fn create(&self, _: Option<String>) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+                let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+                self.held.lock().unwrap().insert(id, 0);
+                Box::pin(async move { Ok(id) })
+            }
+            fn write(
+                &self,
+                writer: u64,
+                chunk: Vec<u8>,
+                _: u64,
+            ) -> BoxFuture<'static, Result<u64, BlobHostError>> {
+                let stored = chunk.len() as u64;
+                *self.held.lock().unwrap().get_mut(&writer).unwrap() += stored;
+                Box::pin(async move { Ok(stored) })
+            }
+            fn finish(
+                &self,
+                writer: u64,
+                _: u64,
+            ) -> BoxFuture<'static, Result<(pb::BlobRef, u64), BlobHostError>> {
+                self.held.lock().unwrap().remove(&writer);
+                let refused = self.refuse_finish.lock().unwrap().take();
+                Box::pin(async move { Err(refused.expect("a scripted refusal")) })
+            }
+            fn discard(&self, writer: u64) {
+                self.held.lock().unwrap().remove(&writer);
+            }
+        }
+
+        /// A turn with the create quota `quota`, a 64 MiB I/O budget and a
+        /// 64 KiB threshold, whose guest wrote 100 bytes to a writer it
+        /// keeps open.
+        async fn turn(quota: u64, blobs: Arc<Parts>) -> TurnHost {
+            let mut host = TurnHost::new(HostInit {
+                actor: kronik_core::ids::ActorRef {
+                    kind: "media".into(),
+                    key: "a".into(),
+                },
+                causal_key: kronik_core::causal::root("spool".into()),
+                now_ms: 0,
+                seed: [3; 32],
+                limits: crate::host::TurnLimits {
+                    blob_bytes: quota,
+                    fuel: MIB,
+                    ..crate::host::TurnLimits::default()
+                },
+                subject: None,
+                state: None,
+                sql: None,
+                gate: None,
+                blobs: Some(blobs),
+                describe_only: false,
+            });
+            host.spool_request_bodies_above(65_536);
+            let kept = HostWriter::new(&mut host).await.unwrap();
+            HostWriter::write(&mut host, kept, vec![1; 100])
+                .await
+                .unwrap()
+                .unwrap();
+            host
+        }
+
+        /// Starts a POST with header `x-token: token` and a complete 2 MiB
+        /// body, and drives it: the error its future then holds.
+        async fn send(host: &mut TurnHost, token: &str) -> HttpErr {
+            let future = host
+                .table
+                .push(HostFutureIncomingResponse::Pending(
+                    wasmtime_wasi::runtime::spawn(std::future::pending()),
+                ))
+                .unwrap();
+            let (parts, ()) = http::Request::post("http://big.example/echo")
+                .header("x-token", token)
+                .body(())
+                .unwrap()
+                .into_parts();
+            host.http.pending.push(Pending {
+                rep: future.rep(),
+                parts,
+                body: Full::new(Bytes::from(vec![7u8; 2 * MIB as usize]))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+                bytes: Vec::new(),
+                writer: None,
+                subject: None,
+                done: false,
+            });
+            host.drive().await.unwrap();
+            match host.table.delete(future).unwrap() {
+                HostFutureIncomingResponse::Ready(Err(code)) => code,
+                _ => panic!("the request was not refused"),
+            }
+        }
+
+        let spent = |host: &TurnHost| (host.blob_state.created, host.blob_state.moved);
+
+        // The body's first MiB is stored and charged; its second passes the
+        // 1.5 MiB quota before the store is asked.
+        let blobs = Arc::new(Parts::default());
+        let mut host = turn(3 * MIB / 2, blobs.clone()).await;
+        assert_eq!(spent(&host), (100, 100));
+        let refused = send(&mut host, "t").await;
+        assert!(
+            matches!(refused, HttpErr::HttpRequestBodySize(Some(q)) if q == 3 * MIB / 2),
+            "{refused:?}"
+        );
+        assert_eq!(spent(&host), (100, 100));
+        // The body's writer is gone with its part file; the kept one is not.
+        assert_eq!(*blobs.held.lock().unwrap(), BTreeMap::from([(1, 100)]));
+        assert_eq!(host.blob_state.open, [1]);
+        // A MiB fits the quota from before the body.
+        let writer = HostWriter::new(&mut host).await.unwrap();
+        HostWriter::write(&mut host, writer, vec![1; MIB as usize])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(spent(&host), (100 + MIB, 100 + MIB));
+
+        // The store takes the whole body, and the request is still not
+        // sent: the effect will not send its header, or the store refuses
+        // the finish (what a scrubber held back passes the quota, the
+        // subject is erased, the blob is too large). None of them traps.
+        for (token, refuse_finish) in [
+            ("{{secret:Upper}}", None),
+            ("t", Some(BlobHostError::Over(MIB))),
+            ("t", Some(BlobHostError::Erased)),
+            ("t", Some(BlobHostError::TooLarge)),
+        ] {
+            let blobs = Arc::new(Parts::default());
+            let mut host = turn(3 * MIB, blobs.clone()).await;
+            *blobs.refuse_finish.lock().unwrap() = refuse_finish.clone();
+            let refused = send(&mut host, token).await;
+            let expected = match &refuse_finish {
+                None | Some(BlobHostError::Erased) => {
+                    matches!(refused, HttpErr::HttpRequestDenied)
+                }
+                Some(BlobHostError::Over(_)) => {
+                    matches!(refused, HttpErr::HttpRequestBodySize(Some(q)) if q == 3 * MIB)
+                }
+                _ => matches!(refused, HttpErr::HttpRequestBodySize(None)),
+            };
+            assert!(expected, "{refuse_finish:?}: {refused:?}");
+            assert_eq!(spent(&host), (100, 100), "{refuse_finish:?}");
+            assert_eq!(
+                *blobs.held.lock().unwrap(),
+                BTreeMap::from([(1, 100)]),
+                "{refuse_finish:?}"
+            );
         }
     }
 }
