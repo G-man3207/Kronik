@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A proposal describes the diff file saved without it (#1708).** A
+  proposal's `diff.json` and `proposal.json` are replaced one after the
+  other. A process that stopped between the two, which a promote's
+  catch-up can since #1607, left the new diff beside the previous
+  proposal: `proposal show` and `diff show` printed the earlier diff's
+  hash over the new diff, so `kronik approve --diff-hash` of that hash was
+  refused with `APPROVAL_DIFF_MISMATCH`, and an approve without it
+  recorded the file in the log while the proposal kept the earlier hash.
+  An approval appended just before such a stop was recovered with the
+  earlier diff's hash and sample, and a later catch-up diff could then be
+  promoted on a sample the approval never covered. A proposal now takes
+  its diff file's hash, summary and verified LSN, and no sample, when the
+  proposals load and before it is read, approved or promoted. A recovered
+  approval names the file, with the proposal's sample only when the
+  proposal described that file, and an approval request records the
+  verified LSN of the file whose hash it records.
+
 - **A gVisor checkpoint counts the blocks of its data's directories and
   symlinks against `[log] disk_reserve` (#1699).** A `fork_mode =
   "sandbox"` actor's checkpoint compared the room above the reserve with
