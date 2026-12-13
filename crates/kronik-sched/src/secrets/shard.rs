@@ -128,39 +128,52 @@ impl Node {
         if self.epoch() < query.epoch {
             return Err(unavailable());
         }
-        let config = self.config_at(query.epoch);
+        let mut config = self.config_at(query.epoch);
         let scope = Scope::config(&query.name, &config);
         let mut version = (query.version > 0).then_some(query.version);
-        if version.is_none() && scope.backend == "file" {
-            // The version in force at the turn's epoch, which may be older
-            // than the newest. Epoch 0 is not an epoch (ADR 0178): without
-            // a version of an epoch in range, the answer is the newest
-            // version from before the cluster had several shards. A
-            // reserved version a start finished behind a newer one is
-            // epoch 0 too, but was never in force (#1468). One of another
-            // scope is first used under this one, after an unlink, and
-            // recorded by the resolver.
+        if scope.backend == "file" {
             let rows = self.secret_rows(Some(&query.name)).await?;
-            let row = rows
-                .iter()
-                .rev()
-                .find(|row| {
-                    active(row)
-                        && row.backend == "file"
-                        && row.epoch > 0
-                        && row.epoch <= query.epoch
-                })
-                .or_else(|| {
-                    rows.iter().rev().find(|row| {
-                        active(row) && row.backend == "file" && row.epoch == 0 && !row.superseded
+            let row = match version {
+                // A version the turn was given, which it names again.
+                Some(version) => rows.iter().find(|row| row.version == version),
+                // The version in force at the turn's epoch, which may be older
+                // than the newest. Epoch 0 is not an epoch (ADR 0178): without
+                // a version of an epoch in range, the answer is the newest
+                // version from before the cluster had several shards. A
+                // reserved version a start finished behind a newer one is
+                // epoch 0 too, but was never in force (#1468).
+                None => match rows
+                    .iter()
+                    .rev()
+                    .find(|row| {
+                        active(row)
+                            && row.backend == "file"
+                            && row.epoch > 0
+                            && row.epoch <= query.epoch
                     })
-                })
-                .cloned();
-            match row {
-                Some(row) if row.deleted => return Ok(None),
-                Some(row) if Scope::row(&row) == scope => version = Some(row.version),
-                Some(_) => {}
-                None => return Ok(None),
+                    .or_else(|| {
+                        rows.iter().rev().find(|row| {
+                            active(row)
+                                && row.backend == "file"
+                                && row.epoch == 0
+                                && !row.superseded
+                        })
+                    }) {
+                    Some(row) if row.deleted => return Ok(None),
+                    None => return Ok(None),
+                    row => row,
+                },
+            };
+            // A built-in version is read in the scope it was recorded under.
+            // After an unlink, the version in force is one from before the
+            // link until a set or delete of the name has an epoch the turn
+            // has: the newest version of the unlink's generation may be later
+            // than the turn, and is not its answer (#1672).
+            if let Some(row) = row.filter(|row| row.backend == "file") {
+                version = Some(row.version);
+                if Scope::row(row) != scope {
+                    config = Arc::new(self.recorded_config(row).await?);
+                }
             }
         }
         self.resolve_secret(
