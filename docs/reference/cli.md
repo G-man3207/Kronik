@@ -3119,7 +3119,9 @@ every request, it fails with `UNAVAILABLE` only when the daemon stays
 silent for an hour, while it counts or between two parts of the body.
 `--json` prints the hash, path and bytes written, with `-o` only. Only
 blobs that a record within retention or the state references can be read:
-`BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an erased subject's blob.
+`BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an erased subject's blob,
+`KEYSTORE_INCOMPLETE` for a sealed blob whose key the keystore lacks (the
+error does not name the subject).
 A blob file that fails its check is `STORAGE_CORRUPT`; one the daemon
 cannot read is `INTERNAL`, with the I/O error. On a cluster of several
 shards, a blob that shard 0's node does not know is read from the shard

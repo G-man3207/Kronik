@@ -637,7 +637,10 @@ fork spaces are not resealed (a fork's blobs go with the fork). Progress:
 
 A `--no-pii` fork reads a subject's blob as its pseudonym (M25 §9). The API
 shows a reference's subject only with `pii:read`; its hash is shown to every
-`read` caller: for a subject's blob it is keyed and reveals nothing.
+`read` caller: for a subject's blob it is keyed and reveals nothing. An
+error names no subject either: a sealed blob whose key the keystore lacks
+is `KEYSTORE_INCOMPLETE`, on a download and in an inspection's
+`verify_error`, without its subject, for every caller (#1713).
 
 ### 9.6 Keys at restore
 

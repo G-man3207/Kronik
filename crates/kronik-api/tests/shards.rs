@@ -1,8 +1,9 @@
 //! The API's lists on a cluster of several shards (M16, #1074): every
 //! shard's actors, dead letters and events, and a resend on the dead
 //! letter's own shard; the connections of every shard, with an operator's
-//! close (#1075); the blobs an actor of another shard holds (#1621); and a
-//! blob that only another shard stores, inspected and read (#1622).
+//! close (#1075); the blobs an actor of another shard holds (#1621); a
+//! blob that only another shard stores, inspected and read (#1622); and a
+//! sealed blob whose key is missing, reported without its subject (#1713).
 //! Two local nodes stand in for the nodes of shards 0 and 1; `Shards` sends
 //! shard 0's requests to shard 1's node as the cluster's members do over the
 //! cluster port.
@@ -910,6 +911,8 @@ async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
             v["error"]["message"].as_str().unwrap().contains("pii:read"),
             "{v}"
         );
+        // The refusal does not name the subject either (#1713).
+        assert!(!v.to_string().contains("user:1"), "{v}");
         let (s, body) = download(&api, &unknown).await;
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
@@ -923,6 +926,113 @@ async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
     }
     #[cfg(not(feature = "server"))]
     let _ = hash;
+}
+
+/// #1713: a sealed blob whose key the keystore lacks is `KEYSTORE_INCOMPLETE`
+/// on inspect with `verify` and on a download, on its own shard and through
+/// shard 0's API, with the code's hint; neither names the subject to a
+/// caller without `pii:read`.
+#[test]
+fn a_sealed_blob_without_its_key_does_not_name_its_subject() {
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let start = |shard: u32, dir: std::path::PathBuf| async move {
+        let config = NodeConfig {
+            shard,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        };
+        let env = Env::real(tokio::runtime::Handle::current());
+        start_local(env, &dir, config).await.unwrap()
+    };
+    // With privacy mode on, media/one-a seals a blob of user:1 on shard 1.
+    // Dropping the runtime drops the node: a crash.
+    let hash = runtime().block_on(async {
+        let api = Api::new(start(1, dir1.path().to_path_buf()).await);
+        for (path, body) in [
+            (
+                "/v1/deployments",
+                json!({"wasm_base64": wasm("media"), "reason": "deploy"}),
+            ),
+            ("/v1/privacy/mode", json!({"mode": "on", "reason": "seal"})),
+            (
+                "/v1/actors/media/one-a/messages",
+                json!({"name": "put?size=3000", "subject": "user:1", "reason": "put"}),
+            ),
+        ] {
+            let (s, v) = settled(&api, "POST", path, body).await;
+            assert_eq!(s, 200, "{path}: {v}");
+        }
+        let (_, held) = settled(&api, "GET", "/v1/actors/media/one-a/blobs", Value::Null).await;
+        let hash = held["blobs"][0]["hash"].as_str().unwrap().to_owned();
+        let (_, v) = settled(&api, "GET", &format!("/v1/blobs/{hash}"), Value::Null).await;
+        assert_eq!(v["sealed"], true, "{v}");
+        hash
+    });
+    // The keystore is lost (not erased): the subject's key is missing.
+    for entry in std::fs::read_dir(dir1.path().join("keys")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("keystore.db"))
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    runtime().block_on(async {
+        let node0 = start(0, dir0.path().to_path_buf()).await;
+        let node1 = start(1, dir1.path().to_path_buf()).await;
+        let shards = Arc::new(Shards {
+            nodes: vec![node0.clone(), node1.clone()],
+            records: AtomicUsize::new(0),
+        });
+        let reader = |node: &Arc<Node>| {
+            Arc::new(
+                Api::new(node.clone())
+                    .with_shards(shards.clone())
+                    .with_authenticator(Arc::new(common::Reader(node.clone()))),
+            )
+        };
+        let admin = Arc::new(Api::new(node0.clone()).with_shards(shards.clone()));
+        let inspect = format!("/v1/blobs/{hash}?verify=true");
+        for (who, api, pii) in [
+            ("a reader on shard 1", reader(&node1), false),
+            ("a reader through shard 0", reader(&node0), false),
+            ("pii:read through shard 0", admin, true),
+        ] {
+            let (s, v) = settled(&api, "GET", &inspect, Value::Null).await;
+            let subject = if pii { json!("user:1") } else { Value::Null };
+            assert_eq!(
+                (s, &v["subject"], &v["verified"]),
+                (200, &subject, &json!(false)),
+                "{who}: {v}"
+            );
+            let error = v["verify_error"].as_str().unwrap();
+            assert!(error.starts_with("KEYSTORE_INCOMPLETE"), "{who}: {v}");
+            assert!(pii || !v.to_string().contains("user:1"), "{who}: {v}");
+            #[cfg(feature = "server")]
+            {
+                let (s, body) = download(&api, &hash).await;
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    (s, &v["error"]["code"], &v["error"]["hint"]),
+                    (
+                        409,
+                        &json!("KEYSTORE_INCOMPLETE"),
+                        &json!(kronik_core::error::ErrorCode::KeystoreIncomplete.hint())
+                    ),
+                    "{who}: {v}"
+                );
+                assert!(pii || !v.to_string().contains("user:1"), "{who}: {v}");
+            }
+        }
+    });
 }
 
 /// The status and the body of `kronik blobs get <hash>` through `api`.

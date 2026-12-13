@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A sealed blob whose key the keystore lacks no longer names its subject
+  (#1713).** `kronik blobs inspect --verify` reports such a blob in
+  `verify_error`, and `kronik blobs get` fails with `KEYSTORE_INCOMPLETE`,
+  and both messages named the blob's subject. A token with `read` and
+  without `pii:read`, which sees `subject` as null, could so learn the
+  subject of any hash it can list, on the blob's own shard or through
+  shard 0's API, as #1518 had stopped on `GET /v1/integrity`. The message
+  now names no subject, for every caller and wherever it shows, an HTTP
+  answer whose blob cannot be opened included. The code and its hint are
+  unchanged, and `inspect` still shows the subject in `subject` to a token
+  with `pii:read`.
+
 - **A sandbox copy's catch-up reads an answer up to the limit production
   read it with (#1709).** A continuous fork brings each `fork_mode =
   "sandbox"` copy to the fork point by sending it main's recorded
