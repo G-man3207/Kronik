@@ -3091,7 +3091,9 @@ and its identity; a file that does not check out exits 1. A blob this node
 does not know is `BLOB_NOT_FOUND`. On a cluster of several shards, a blob
 that shard 0's node does not know is looked up on every other shard's node,
 and the first that has its index row (else its file) answers: a blob an
-actor of another shard wrote is in that shard's store.
+actor of another shard wrote is in that shard's store. Unless one of them
+has its index row, a shard that has no leader at the moment fails the
+search with `NOT_LEADER`, which can be retried: the row may be that shard's.
 
 ```text
 $ kronik blobs inspect b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9
@@ -3131,8 +3133,9 @@ shards, a blob that shard 0's node does not know is read from the shard
 whose node has it, as `inspect` finds it: from that shard's node when this
 member leads the shard, else from a copy of the file that the shard's
 leader sends, checked and deleted once it is read. A shard that has no
-leader at the moment fails the search with `NOT_LEADER`, and a copy that
-cannot be fetched with `UNAVAILABLE`; both can be retried.
+leader at the moment fails the search with `NOT_LEADER` when no other shard
+has the blob's index row, and a copy that cannot be fetched with
+`UNAVAILABLE`; both can be retried.
 
 ```text
 $ kronik blobs get b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9 -o report.pdf

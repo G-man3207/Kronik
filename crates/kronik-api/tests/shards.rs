@@ -2,11 +2,12 @@
 //! shard's actors, dead letters and events, and a resend on the dead
 //! letter's own shard; the connections of every shard, with an operator's
 //! close (#1075); the blobs an actor of another shard holds (#1621); a
-//! blob that only another shard stores, inspected and read (#1622); and a
+//! blob that only another shard stores, inspected and read (#1622), and a
+//! loose file that does not hide a shard without a leader (#1714); and a
 //! sealed blob whose key is missing, reported without its subject (#1713).
 //! Two local nodes stand in for the nodes of shards 0 and 1; `Shards` sends
 //! shard 0's requests to shard 1's node as the cluster's members do over the
-//! cluster port.
+//! cluster port, and `Leaderless` adds a shard 2 that has no leader.
 
 // Test helpers outside #[test] functions may unwrap too, and tests poll
 // with tokio's sleep.
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use kronik_api::events::{Events, ShardRecords, shard_records};
 use kronik_api::{Api, ApiResponse, ApiShards, BlobReader, BlobRow, SecretInventory};
 use kronik_core::env::{BoxFuture, Env};
-use kronik_core::error::ApiError;
+use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::ActorRef;
 use kronik_fleet::events::Identity;
 use kronik_proto::log::v1 as pb;
@@ -92,6 +93,74 @@ impl ApiShards for Shards {
     ) -> BoxFuture<'static, Result<(BlobRow, BlobReader), ApiError>> {
         let node = self.nodes[shard as usize].clone();
         Box::pin(async move { node.blob_content(&row.hash).await })
+    }
+}
+
+/// The shards of `Shards` and one more after them, which has no leader now:
+/// a read of it is `NOT_LEADER`, as a member answers it for such a shard.
+struct Leaderless(Arc<Shards>);
+
+impl ApiShards for Leaderless {
+    fn count(&self) -> u32 {
+        self.0.count() + 1
+    }
+
+    fn remote(&self, actor: &ActorRef) -> Option<u32> {
+        self.0.remote(actor)
+    }
+
+    fn read(
+        &self,
+        shard: u32,
+        path: String,
+        query: String,
+        pii: bool,
+        secrets: SecretInventory,
+    ) -> BoxFuture<'static, ApiResponse> {
+        if shard < self.0.count() {
+            return self.0.read(shard, path, query, pii, secrets);
+        }
+        let e = ApiError::new(
+            ErrorCode::NotLeader,
+            format!("shard {shard} has no leader now; retry shortly"),
+        );
+        Box::pin(async move {
+            ApiResponse {
+                status: e.code.http_status(),
+                content_type: "application/json",
+                body: e.to_json().to_string().into_bytes(),
+            }
+        })
+    }
+
+    fn resend(
+        &self,
+        shard: u32,
+        id: String,
+        audit: pb::Audit,
+        dry_run: bool,
+    ) -> BoxFuture<'static, ApiResponse> {
+        self.0.resend(shard, id, audit, dry_run)
+    }
+
+    fn records(
+        &self,
+        shard: u32,
+        next: Option<u64>,
+    ) -> BoxFuture<'static, Result<ShardRecords, ApiError>> {
+        self.0.records(shard, next)
+    }
+
+    fn committed(&self, shard: u32) -> Option<u64> {
+        self.0.committed(shard)
+    }
+
+    fn blob(
+        &self,
+        shard: u32,
+        row: BlobRow,
+    ) -> BoxFuture<'static, Result<(BlobRow, BlobReader), ApiError>> {
+        self.0.blob(shard, row)
     }
 }
 
@@ -926,6 +995,111 @@ async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
     }
     #[cfg(not(feature = "server"))]
     let _ = hash;
+}
+
+/// #1714: a loose file on one shard does not hide a shard that has no
+/// leader. Shard 1 has one blob's index row and another's loose file only,
+/// and shard 2 has no leader. Inspect and get of the loose file's hash are
+/// `NOT_LEADER`, since shard 2 may have its row; they answered with the
+/// loose file and with `BLOB_NOT_FOUND`. The blob whose row shard 1 has is
+/// still inspected and read. With every shard answering, inspect still
+/// answers with the loose file, and get is still `BLOB_NOT_FOUND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loose_file_does_not_hide_a_shard_without_a_leader() {
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut nodes = Vec::new();
+    for (shard, dir) in [(0, &dir0), (1, &dir1)] {
+        let config = NodeConfig {
+            shard,
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        };
+        let env = Env::real(tokio::runtime::Handle::current());
+        let node = start_local(env, dir.path(), config).await.unwrap();
+        let local = Arc::new(Api::new(node.clone()));
+        let deploy = json!({"wasm_base64": wasm("media"), "reason": "deploy"});
+        let (s, v) = call(&local, "POST", "/v1/deployments", deploy).await;
+        assert_eq!(s, 200, "{v}");
+        nodes.push((node, local));
+    }
+    // On shard 1, media/one-a puts a blob, which gets its index row, and
+    // media/one-b writes one and fails its turn: a loose file, with no row.
+    let one = &nodes[1].1;
+    for (actor, name) in [("one-a", "put?size=3000"), ("one-b", "fail-after-write")] {
+        let path = format!("/v1/actors/media/{actor}/messages");
+        let body = json!({"name": name, "reason": "write"});
+        call(one, "POST", &path, body).await;
+    }
+    let (_, held) = settled(one, "GET", "/v1/actors/media/one-a/blobs", Value::Null).await;
+    let row = held["blobs"][0]["hash"].as_str().unwrap().to_owned();
+    let (_, plan) = settled(one, "GET", "/v1/blobs/gc", Value::Null).await;
+    let loose: Vec<&Value> = plan["blobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["reason"] == "loose")
+        .collect();
+    assert_eq!(loose.len(), 1, "{plan}");
+    let loose = loose[0]["hash"].as_str().unwrap().to_owned();
+    let inspect = |hash: &str| format!("/v1/blobs/{hash}");
+
+    // Shard 0's node knows neither hash; shard 1's has the loose file.
+    let (s, v) = settled(&nodes[0].1, "GET", &inspect(&loose), Value::Null).await;
+    assert_eq!(
+        (s, &v["error"]["code"]),
+        (404, &json!("BLOB_NOT_FOUND")),
+        "{v}"
+    );
+    let (s, loose_on_one) = call(one, "GET", &inspect(&loose), Value::Null).await;
+    assert_eq!(
+        (s, &loose_on_one["state"]),
+        (200, &json!("loose")),
+        "{loose_on_one}"
+    );
+
+    let shards = Arc::new(Shards {
+        nodes: nodes.iter().map(|(node, _)| node.clone()).collect(),
+        records: AtomicUsize::new(0),
+    });
+    let node0 = nodes[0].0.clone();
+    let answering = Arc::new(Api::new(node0.clone()).with_shards(shards.clone()));
+    let leaderless = Arc::new(Api::new(node0).with_shards(Arc::new(Leaderless(shards))));
+
+    // Every shard answered: the loose file is the inspection.
+    let (s, v) = settled(&answering, "GET", &inspect(&loose), Value::Null).await;
+    assert_eq!((s, &v), (200, &loose_on_one));
+    // Shard 2 could not say whether it has the row.
+    let (s, v) = settled(&leaderless, "GET", &inspect(&loose), Value::Null).await;
+    assert_eq!((s, &v["error"]["code"]), (503, &json!("NOT_LEADER")), "{v}");
+    // A row on a shard that answered is the answer all the same.
+    let (s, v) = call(&leaderless, "GET", &inspect(&row), Value::Null).await;
+    let (_, local) = call(one, "GET", &inspect(&row), Value::Null).await;
+    assert_eq!((s, &v), (200, &local));
+    assert_eq!(
+        (&v["state"], &v["size"]),
+        (&json!("live"), &json!(3000)),
+        "{v}"
+    );
+
+    #[cfg(feature = "server")]
+    {
+        // get fails as inspect does, not with BLOB_NOT_FOUND.
+        let (s, body) = download(&leaderless, &loose).await;
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((s, &v["error"]["code"]), (503, &json!("NOT_LEADER")), "{v}");
+        // Every shard answered: a loose file has no row to serve it with.
+        let (s, body) = download(&answering, &loose).await;
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (s, &v["error"]["code"]),
+            (404, &json!("BLOB_NOT_FOUND")),
+            "{v}"
+        );
+        // The row's bytes are shard 1's.
+        let (s, bytes) = download(&leaderless, &row).await;
+        assert_eq!((s, bytes.len()), (200, 3000));
+        assert_eq!(bytes, download(one, &row).await.1);
+    }
 }
 
 /// #1713: a sealed blob whose key the keystore lacks is `KEYSTORE_INCOMPLETE`

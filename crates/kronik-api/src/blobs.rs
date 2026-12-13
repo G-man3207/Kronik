@@ -328,9 +328,10 @@ impl Api {
     /// Blob `hash` as the first other shard's node that knows it inspects
     /// it, on a cluster of several shards (#1622): a blob an actor of that
     /// shard wrote is in its store, not shard 0's. A shard that has its
-    /// index row comes before one that has a loose file only. `None` when
-    /// no shard knows it; a shard that cannot answer (no leader now, say)
-    /// fails the search, since the blob may be its.
+    /// index row comes before one that has a loose file only. Unless one
+    /// has that row, a shard that cannot answer (no leader now, say) fails
+    /// the search, since the row may be its: a loose file elsewhere does
+    /// not answer for it (#1714). `None` when no shard knows it.
     pub(crate) async fn other_shard_blob(
         &self,
         hash: &str,
@@ -362,8 +363,9 @@ impl Api {
         // Stable: in shard order within each.
         found.sort_by_key(|(_, i)| i.state == "loose");
         match (found.into_iter().next(), failed) {
-            (None, Some(e)) => Err(e),
-            (found, _) => Ok(found),
+            (Some(row), _) if row.1.state != "loose" => Ok(Some(row)),
+            (_, Some(e)) => Err(e),
+            (found, None) => Ok(found),
         }
     }
 }
@@ -453,8 +455,10 @@ mod content {
 
     /// Blob `hash`'s index row and a reader of its bytes from another shard,
     /// on a cluster of several shards, when shard 0's node does not know it
-    /// (#1622); `missing` when no shard has its row. The row comes with its
-    /// subject: the caller's `pii:read` is checked against it after.
+    /// (#1622); `missing` when no shard has its row, unless a shard could not
+    /// answer: then that shard's failure, as inspect has it (#1714). The row
+    /// comes with its subject: the caller's `pii:read` is checked against it
+    /// after.
     async fn other_shard(
         api: &Api,
         hash: &str,
