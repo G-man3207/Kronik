@@ -173,7 +173,12 @@ systemd and stays.
   rootfs. Device nodes and FIFOs are skipped. An image that unpacks to more
   than 8 GiB or 1 000 000 entries is rejected; a file counts its logical
   size, so the holes of a GNU sparse file, which the layer does not hold,
-  count too, and a file over what is left fails before it is written. The
+  count too, and a file over what is left fails before it is written. A
+  directory, implicit parents included, and a symlink count the blocks the
+  file system allocates for them on top of their header, which is all the
+  layer holds of them (on ext4 an empty directory, or a symlink whose
+  target does not fit in the inode, takes 4 KiB; a short target takes
+  nothing), and one over what is left is removed again. The
   same count is held to the free space above `[log] disk_reserve` on the
   bundle's file system, read just before the unpack: the add counted
   compressed layers, so a layer that fits there can still unpack to more.
