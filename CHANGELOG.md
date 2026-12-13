@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A contract fake no longer answers a schema with an empty `enum`,
+  `oneOf` or `anyOf` (#1692).** No value satisfies such a schema, but an
+  empty `enum` was skipped: the fake answered the schema's `const`, or
+  generated its `type`, such as an ordinary string that is not in the
+  enum, or `{}` without one. An empty `oneOf` or `anyOf`, which has no
+  first branch, was skipped too, and the rest of the schema was generated,
+  `{}` when there was nothing else. Such a schema now gives no contract
+  answer, as other schemas that cannot be satisfied do, and the next
+  simulator answers. A non-empty `enum` still picks one of its values and
+  a non-empty `oneOf` or `anyOf` still takes its first branch; answers of
+  schemas without an empty `enum`, `oneOf` or `anyOf` keep their bytes.
+
 - **A contract fake no longer answers `{}` for a `$ref` that does not
   resolve (#1691).** A `$ref` that is not a `#` pointer, points at nothing
   or at something that is no schema (such as the `null` of an empty YAML

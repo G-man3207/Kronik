@@ -134,9 +134,10 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
   such as `1.5` or 2^63, a number range wider than f64, `minLength` above
   `maxLength`, a `$ref` that is not a `#` pointer or does not point at a
   schema (an object, or `true`), a chain of `$ref`s that is still a `$ref`
-  at depth 16) gives no answer rather than an invalid one. Choices come
-  from a stream keyed by BLAKE3 of `"kronik.contract.v1"`, the target and
-  the request fingerprint, so the same request always gets the same bytes.
+  at depth 16, an empty `enum`, `oneOf` or `anyOf`) gives no answer rather
+  than an invalid one. Choices come from a stream keyed by BLAKE3 of
+  `"kronik.contract.v1"`, the target and the request fingerprint, so the
+  same request always gets the same bytes.
 - Headers: `content-type: application/json`.
 - An operation without a usable response, or a path without a match, is no
   answer.
