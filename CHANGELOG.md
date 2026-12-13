@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The MCP `propose_change` tool's dry run lists no approve or promote
+  (#1719).** A dry run saves nothing, but its answer has a proposal id and
+  a policy outcome, and `next` named that id: `kronik diff show` and
+  `kronik promote` for `allow`, and `kronik approve` as well for
+  `require_approval`. Each of those commands answered `FORK_NOT_FOUND` or
+  `PROPOSAL_NOT_FOUND`. A dry run's `next` now has one step, to call
+  `propose_change` again with the same arguments, without `dry_run`, as the
+  CLI's dry run says to run `kronik propose` again without `--dry-run`. A
+  saved proposal's `next` is unchanged.
+
 - **A send or resend whose reply is too large for a JSON response says
   that its turn has run (#1716).** `POST /v1/actors/{kind}/{key}/messages`
   and `POST /v1/dead-letters/{id}/resend` (`kronik send`, `kronik
