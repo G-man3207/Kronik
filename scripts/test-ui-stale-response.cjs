@@ -11,6 +11,10 @@
  *   Next actors and First actors keep the open history;
  * - a dead-letter Next that was in flight when a resend reloaded the list
  *   does not replace that reload, so "Resent as" stays as the server has it;
+ * - a history load, actor page or dead-letter page that fails after a newer
+ *   load replaced it leaves the error, the status line and focus alone; a
+ *   failure of the latest load still reports and focuses the error (issue
+ *   1720);
  * - a 401 (with a JSON body or without one) to a real resend sent with the
  *   previous bearer does not clear the bearer submitted since.
  * Run: node scripts/test-ui-stale-response.cjs
@@ -68,9 +72,10 @@ function answer(req, url, body) {
   }
   if (url.pathname === '/v1/actors') {
     const kind = url.searchParams.get('kind') || 'counter';
-    // Two pages of one actor each: a1, then a2 after Next.
-    const key = url.searchParams.get('after') ? 'a2' : 'a1';
-    return { status: 200, body: { actors: [{ kind, key, schema_version: 1, turns: 2, last_turn_id: 'main:2', sql: false }], next: key === 'a1' ? `${kind}/a1` : null } };
+    // Three pages of one actor each: a1, then a2 and a3 after Next.
+    const after = url.searchParams.get('after');
+    const n = after ? Number(after.slice(-1)) + 1 : 1;
+    return { status: 200, body: { actors: [{ kind, key: `a${n}`, schema_version: 1, turns: 2, last_turn_id: 'main:2', sql: false }], next: n < 3 ? `${kind}/a${n}` : null } };
   }
   const history = url.pathname.match(/^\/v1\/actors\/([^/]+)\/([^/]+)\/history$/);
   if (history) {
@@ -165,6 +170,17 @@ async function main() {
     document.getElementById('resend-form').requestSubmit();
   })()`);
   const loaded = (x) => x.status === 'Dead letters loaded.' && x.rows && x.rows.length > 0;
+  // Holds a request to answer it with a failure that names `what`.
+  const failing = (name, what) => hold(name, { status: 500, body: { error: { code: 'INTERNAL', message: `Synthetic failure of ${what}.` } } });
+  // What reporting a failure changes: the error, the status line and focus.
+  const REPORT = `(() => {
+    const box = document.getElementById('error');
+    return { error: box.textContent, hidden: box.hidden, status: document.getElementById('status').textContent, focus: document.activeElement?.id || null };
+  })()`;
+  const reported = (what) => ({ error: `INTERNAL\nSynthetic failure of ${what}.`, hidden: false, status: 'Operation failed. See the error above.', focus: 'error' });
+  // Clicks a control as a pointer does, which focuses it first.
+  const press = (control) => evaluate(`(() => { const node = ${control}; node.focus(); node.click(); })()`);
+  const actorButton = (name) => `[...document.querySelectorAll('[data-testid="actor-open"]')].find((b) => b.textContent === ${JSON.stringify(name)})`;
   try {
     // An older actor filter's answer arrives after the newer one's.
     let v = await shown('actors', (x) => x.status === 'History loaded.' && x.rows && x.rows.length > 0, 'history');
@@ -214,6 +230,46 @@ async function main() {
     await release(older, '/fast/a1/history');
     assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'an older history answer filled the section after the filter');
 
+    // A history load that fails after a filter replaced it reports nothing.
+    await filter('fast');
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'fast/a1', 'fast filter before a failing history load');
+    let late = failing('GET /v1/actors/fast/a1/history?limit=50', 'a history load a filter replaced');
+    await press(actorButton('fast/a1'));
+    await late.arrived;
+    await filter('other');
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'filter during a failing history load');
+    let before = await evaluate(REPORT);
+    await release(late, '/fast/a1/history');
+    assert.deepEqual(await evaluate(REPORT), before, 'a history load a filter replaced reported its failure');
+    assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT);
+
+    // An actor page that fails after First replaced it reports nothing: Next
+    // from the middle page, then First.
+    await press(`document.getElementById('actors-next')`);
+    v = await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a2', 'the middle actor page');
+    assert.deepEqual(v.buttons, ['actors-first', 'actors-next']);
+    late = failing('GET /v1/actors?limit=50&kind=other&after=other%2Fa2', 'an actor page First replaced');
+    await press(`document.getElementById('actors-next')`);
+    await late.arrived;
+    await press(`document.getElementById('actors-first')`);
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'First during a failing Next');
+    before = await evaluate(REPORT);
+    await release(late, 'after=other%2Fa2');
+    assert.deepEqual(await evaluate(REPORT), before, 'an actor page First replaced reported its failure');
+    assert.deepEqual((await evaluate(READ('actors'))).rows.map((row) => row[0]), ['other/a1']);
+
+    // The failure of the latest actor page or history load still reports.
+    late = failing('GET /v1/actors?limit=50&kind=other&after=other%2Fa1', 'the latest actor page');
+    await press(`document.getElementById('actors-next')`);
+    await late.arrived;
+    await release(late, 'after=other%2Fa1');
+    assert.deepEqual(await evaluate(REPORT), reported('the latest actor page'));
+    late = failing('GET /v1/actors/other/a1/history?limit=50', 'the latest history load');
+    await press(actorButton('other/a1'));
+    await late.arrived;
+    await release(late, '/other/a1/history');
+    assert.deepEqual(await evaluate(REPORT), reported('the latest history load'));
+
     // A Next in flight while a resend reloads the first page.
     await evaluate(`location.hash = '#deadletters'`);
     v = await shown('deadletter-list', loaded, 'dead letters');
@@ -230,6 +286,24 @@ async function main() {
     assert.equal(v.rows[0][4], letters().dead_letters[0].resent_as, 'Resent as differs from GET /v1/dead-letters');
     assert.deepEqual(v.buttons, ['deadletters-next']);
     assert.equal(v.error, '');
+
+    // A dead-letter page that fails after a resend's reload replaced it
+    // reports nothing; the failure of the latest page still reports.
+    await openLetter('dl003');
+    late = failing('GET /v1/dead-letters?limit=50&after=dl049', 'a dead-letter page a reload replaced');
+    await press(`document.getElementById('deadletters-next')`);
+    await late.arrived;
+    await resendNow();
+    await shown('deadletter-list', (x) => x.rows?.[3]?.[4] === resent.get('dl003') && x.status === 'Resend dead letter completed.', 'the reload after the second resend');
+    before = await evaluate(REPORT);
+    await release(late, 'after=dl049');
+    assert.deepEqual(await evaluate(REPORT), before, 'a dead-letter page a reload replaced reported its failure');
+    assert.equal((await evaluate(READ('deadletter-list'))).rows[0][0], 'dl000');
+    late = failing('GET /v1/dead-letters?limit=50&after=dl049', 'the latest dead-letter page');
+    await press(`document.getElementById('deadletters-next')`);
+    await late.arrived;
+    await release(late, 'after=dl049');
+    assert.deepEqual(await evaluate(REPORT), reported('the latest dead-letter page'));
 
     // A real resend sent with one bearer is refused after the next bearer is in.
     let bearer = 'first';
