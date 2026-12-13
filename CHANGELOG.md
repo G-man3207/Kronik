@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Audit verification limits S3 reads (#1733).** `kronik audit verify`
+  now refuses an `s3://` object over 4 GiB and names it in the error.
+  The same limit already applied to each `file://` sink file.
+
 - **Restore checks blob sizes before downloading (#1730).** An oversized
   object in the backup bucket could fill the data disk before `kronik
   restore` rejected it. Restore now compares the object's size with the

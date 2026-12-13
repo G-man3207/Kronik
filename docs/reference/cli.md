@@ -3314,10 +3314,11 @@ first retained one, `--to` to the audit cursor in `export.json`. It prints
 the report, and exits 1 unless the sink is complete. Run as root against a
 data directory that the nonroot service owns, it reads the master key and
 the credentials of an `s3://` sink as root, then gives up root and reads the
-log, `export.json`, the stores and a `file://` sink as that user. A segment,
-`export.json` or file of a `file://` sink that is not a regular file with one
-link, or is larger than 4 GiB, fails the command, and so does a store in
-`keys` that is not a regular file with one link or is larger than 64 GiB.
+log, `export.json`, the stores and the sink as that user. The command refuses
+any segment, `export.json`, `file://` sink file or `s3://` sink object larger
+than 4 GiB. This limit applies to each object under both `audit/` and
+`audit/v2/`. A store in `keys` may be at most 64 GiB. All of these local
+files must be regular files with one link.
 
 ```text
 $ kronik audit verify --sink file:///var/log/kronik/audit/

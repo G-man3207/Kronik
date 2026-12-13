@@ -20,7 +20,7 @@ use kronik_otel::audit::{Ctx as LineCtx, Item, Line, Report};
 use kronik_otel::sink::Sink;
 use kronik_otel::spans::ActorKeys;
 use kronik_privacy::key_source::{KeySource, Keys};
-use kronik_ship::RemoteCredentials;
+use kronik_ship::{RemoteCredentials, ShipError};
 
 use super::render::{next, table};
 use super::{Ctx, Error, units};
@@ -319,12 +319,12 @@ async fn compare(
     ))
 }
 
-/// The largest segment, `export.json` or `file://` sink file that `verify`
-/// reads. A segment is closed once it holds `[log] segment_max_mb` and the
-/// batch that crossed it, far below this with the default of 64 MiB, and a
-/// sink file once it holds `[audit] file_max_bytes` (at most 1 GiB) and one
-/// batch; the cap bounds what a file planted in their place can make the
-/// command read into memory.
+/// The largest segment, `export.json`, sink file or S3 object that `verify`
+/// reads. A segment closes after `[log] segment_max_mb` (default 64 MiB)
+/// plus the batch that crossed it. A sink file closes after `[audit]
+/// file_max_bytes` (at most 1 GiB) plus one batch. An S3 object holds one
+/// batch. The cap limits how much a single file or object can make the
+/// command buffer.
 const MAX_FILE: u64 = 1 << 32;
 
 /// The file system as `verify` and `cluster init --dry-run` read the data
@@ -487,9 +487,17 @@ async fn read_sink(sink: &Sink, credentials: &RemoteCredentials) -> Result<Vec<L
                 // Historical wall-time objects precede the create-only numeric namespace.
                 names.sort_unstable();
                 for name in names {
-                    let body = remote.get(&format!("{prefix}/{name}")).await.map_err(|e| {
-                        unavailable(format!("reading the audit bucket: {}", e.code()))
-                    })?;
+                    let key = format!("{prefix}/{name}");
+                    let body = remote
+                        .get_bounded(&key, MAX_FILE)
+                        .await
+                        .map_err(|e| match e {
+                            ShipError::Restore(message) => {
+                                ApiError::new(ErrorCode::BadRequest, message)
+                                    .with_hint("Check the named object in the audit bucket.")
+                            }
+                            _ => unavailable(format!("reading the audit bucket: {}", e.code())),
+                        })?;
                     bodies.push(body);
                 }
             }

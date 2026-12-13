@@ -26,6 +26,8 @@ mod common;
 
 #[path = "../../kronik-api/tests/common/oidc_provider.rs"]
 mod oidc_provider;
+#[path = "support/s3_stub.rs"]
+mod s3_stub;
 
 use common::{command, wait_until_shipped};
 
@@ -1290,6 +1292,77 @@ fn a_torn_line_is_truncated_at_start() {
     );
     let (code, report) = verify(&d, &data);
     assert_eq!(code, 0, "{report}");
+}
+
+/// Both S3 namespaces use the size of the GET, even if the listing said
+/// the object was small. The stub closes after a short body, so trying to
+/// read an oversized object would give a transport error instead (#1733).
+#[test]
+fn verify_refuses_an_oversized_s3_object_before_reading_its_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let d = Daemon::start(dir.path(), &data, "");
+    let grant = json!({"kind": "counter", "capability": "http:example.com", "reason": "one"});
+    assert_eq!(d.api("POST", "/v1/grants", &grant).0, 200);
+    d.wait_exported();
+    d.stop();
+    let lines = sink_text(dir.path());
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir_all(bucket.join("audit/v2")).unwrap();
+    let stub = s3_stub::Stub::start(s3_stub::Settings {
+        bucket: "proof".into(),
+        root: bucket.clone(),
+        region: "us-east-1".into(),
+        access_key: String::new(),
+        secret_key: String::new(),
+        session_token: None,
+        endpoint_token: String::new(),
+        anonymous: true,
+    });
+    let config = dir.path().join("verify.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[audit]\nsink = \"s3://proof\"\nendpoint = {:?}\n",
+            stub.endpoint()
+        ),
+    )
+    .unwrap();
+    let verify = || -> common::Out {
+        command()
+            .args(["--json", "audit", "verify", "--config"])
+            .arg(&config)
+            .arg("--data-dir")
+            .arg(&data)
+            .env("AWS_SKIP_SIGNATURE", "true")
+            .output()
+            .unwrap()
+            .into()
+    };
+    const LIMIT: u64 = 1 << 32;
+    for key in ["audit/legacy", "audit/v2/00000000000000000001.jsonl"] {
+        let path = bucket.join(key);
+        std::fs::write(&path, &lines).unwrap();
+        stub.set_object_length(None);
+        let complete = verify();
+        assert_eq!(complete.code, 0, "{complete:?}");
+        assert_eq!(complete.json()["complete"], true, "{complete:?}");
+
+        stub.set_object_length(Some(LIMIT + 1));
+        let refused = verify();
+        assert_eq!(refused.code, 1, "{refused:?}");
+        let error = &refused.json()["error"];
+        assert_eq!(error["code"], "BAD_REQUEST", "{refused:?}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(key), "{message}");
+        assert!(message.contains(&LIMIT.to_string()), "{message}");
+
+        // Exactly at the cap, the read proceeds and detects the short body.
+        stub.set_object_length(Some(LIMIT));
+        let short = verify();
+        assert_eq!(short.json()["error"]["code"], "UNAVAILABLE", "{short:?}");
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 /// A line that shares an exported line's LSN but not its record is a
