@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A loose blob file on one shard no longer hides a shard without a leader
+  (#1714).** On a cluster of several shards, `kronik blobs inspect` and
+  `kronik blobs get` of a hash that shard 0's node does not know ask every
+  other shard's node, and a shard that cannot answer, having no leader at
+  the moment, fails the search with `NOT_LEADER`, since the blob's index
+  row may be on it. A loose file on another shard dropped that failure:
+  `inspect` answered with the loose file, and `get`, which has no row to
+  serve a loose file with, said `BLOB_NOT_FOUND`. Both are now
+  `NOT_LEADER`, which can be retried. An index row on a shard that answered
+  is still returned while another shard has no leader, and with every
+  shard answering, `inspect` still shows a loose file and `get` of it is
+  still `BLOB_NOT_FOUND`.
+
 - **The MCP `rollback` tool refuses `mode` and `threads` without
   `by_replay` (#1718).** They are arguments of the rollback via replay,
   and the CLI's `--mode` and `--threads` require `--by-replay`. With
