@@ -62,8 +62,10 @@ pub enum BlobError {
     #[error("SUBJECT_ERASED: the blob belonged to an erased subject")]
     Erased,
     /// A sealed blob's key is not in this node's keystore (`KEYSTORE_INCOMPLETE`).
+    /// Holds the subject; the message does not name it, since it reaches
+    /// callers without `pii:read` (#1713).
     #[error(
-        "KEYSTORE_INCOMPLETE: a sealed blob of subject {0} cannot be opened: its key is not in this node's privacy keystore"
+        "KEYSTORE_INCOMPLETE: a sealed blob cannot be opened: its subject's key is not in this node's privacy keystore"
     )]
     KeyMissing(String),
     /// A writer went over its limit.
