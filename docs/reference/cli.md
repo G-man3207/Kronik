@@ -914,10 +914,12 @@ does not lead it, or the leader cannot be connected to. A leader that loses
 the shard before the message's turn began says so, and the daemon sends the
 message to the next leader, unless it hears from that leader first. A leader
 that refuses before queueing the turn returns that error, and the command does
-not say the message may have run. If the answer is lost after the message
-may have reached the leader, the command says it may have run and does not
-send it again. Check `kronik history <KIND/KEY>`: running `send` again
-creates a new message, even if the first turn is still in progress.
+not say the message may have run: `UNAUTHENTICATED` when the token it was sent
+with was revoked by then, which that leader checks again (ADR 0186). If the
+answer is lost after the message may have reached the leader, the command
+says it may have run and does not send it again. Check `kronik history
+<KIND/KEY>`: running `send` again creates a new message, even if the first
+turn is still in progress.
 
 ```text
 $ kronik send counter/a increment --reason "try it"
@@ -1234,13 +1236,14 @@ Next     kronik dead-letters resend main:7 --reason "..."
 Runs a dead letter's input again as a new root input and waits for its
 turn. A dead letter can be resent once (`DEAD_LETTER_ALREADY_RESENT`); if the
 new turn fails too, it is a dead letter of its own, and the command exits
-with 1. On a cluster, the dead letter's shard runs the resend; if the
-command fails with `NOT_LEADER`, `RESENT AS` in `kronik dead-letters list`
-shows whether it ran. The reply and the error message show secret values as
-`kronik send` shows them, and the command fails with `SECRET_UNAVAILABLE`
-after the turn has run when the node cannot load its secret values, or with
-`INTERNAL` when the reply is too large for a JSON response; `RESENT AS` then
-shows the turn.
+with 1. On a cluster, the dead letter's shard runs the resend and checks
+the caller's token again: a token revoked before the turn starts there is
+`UNAUTHENTICATED` (ADR 0186). If the command fails with `NOT_LEADER`,
+`RESENT AS` in `kronik dead-letters list` shows whether it ran. The reply
+and the error message show secret values as `kronik send` shows them, and
+the command fails with `SECRET_UNAVAILABLE` after the turn has run when the
+node cannot load its secret values, or with `INTERNAL` when the reply is too
+large for a JSON response; `RESENT AS` then shows the turn.
 
 ```text
 $ kronik dead-letters resend main:6 --reason "retry after the fix"

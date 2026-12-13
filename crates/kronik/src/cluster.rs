@@ -21,6 +21,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use kronik_api::tokens::TokenCopy;
 use kronik_cluster::group::{BeforeWrite, GroupStatus};
 use kronik_cluster::member::{Member, MemberConfig, Network};
 use kronik_cluster::raft::{NodeId, Role};
@@ -1761,6 +1762,13 @@ struct ApiResend {
     audit: Option<pb::Audit>,
     #[prost(bool, tag = "3")]
     dry_run: bool,
+    /// The caller's token, which the shard checks again
+    /// ([`kronik_sched::RemoteJob::token`]); empty for the local operator.
+    #[prost(string, tag = "4")]
+    token: String,
+    /// A commit of shard 0 whose token store has the token.
+    #[prost(uint64, tag = "5")]
+    commit: u64,
 }
 
 /// `/records/<shard>`: the shard's records from LSN `next` on, for a page
@@ -2305,6 +2313,18 @@ impl kronik_sched::ClusterLink for Link {
         })
     }
 
+    /// `send` and `resend` need the scope `operate`, as in the API.
+    fn operator(
+        &self,
+        token: &str,
+        execution: kronik_core::authority::AuthLease,
+    ) -> Result<kronik_core::authority::AuthLease, kronik_core::error::ApiError> {
+        let operate = kronik_api::auth::Scope::Operate;
+        self.prerequisites
+            .tokens
+            .authority(token, operate, execution)
+    }
+
     fn pace(&self, key: String, rate: kronik_effects::Rate) -> BoxFuture<'static, ()> {
         let (member, pacer, tls) = (
             self.member.clone(),
@@ -2626,11 +2646,12 @@ impl kronik_api::ApiShards for Router {
         id: String,
         audit: pb::Audit,
         dry_run: bool,
+        token: String,
     ) -> BoxFuture<'static, kronik_api::ApiResponse> {
         use prost::Message as _;
         if let Some(node) = self.running.node(shard) {
             return Box::pin(async move {
-                kronik_api::Api::resend_shard(node, &id, audit, dry_run).await
+                kronik_api::Api::resend_shard(node, &id, audit, dry_run, &token).await
             });
         }
         let leader = self
@@ -2646,6 +2667,8 @@ impl kronik_api::ApiShards for Router {
                 id,
                 audit: Some(audit),
                 dry_run,
+                token,
+                commit: member.meta().commit(),
             };
             let path = format!("/resend/{shard}");
             // No answer timeout: the resend waits for its turn, as an input
@@ -2967,6 +2990,20 @@ async fn wait_keys(member: &Member, slot: &KeystoreSlot, keys: KeyNames, lsn: u6
     }
 }
 
+/// Waits until this member's copy of the token store has the tokens
+/// `names`, which a member whose log of shard 0 had committed through `lsn`
+/// accepted: a token made since this copy comes with those entries.
+async fn wait_tokens<'a>(
+    member: &Member,
+    tokens: &TokenCopy,
+    mut names: impl Iterator<Item = &'a str>,
+    lsn: u64,
+) {
+    if names.any(|name| !name.is_empty() && !tokens.knows(name)) {
+        member.wait_committed(lsn).await;
+    }
+}
+
 fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -2975,6 +3012,7 @@ struct MemberHandler {
     links: Arc<Links>,
     pacer: Arc<Pacer>,
     running: Arc<Running>,
+    tokens: Arc<TokenCopy>,
     reports: Arc<Reports>,
     data: PathBuf,
     windows: Arc<snapshots::Windows>,
@@ -3025,6 +3063,7 @@ impl Handler for MemberHandler {
         let node = self.node_slot.get().cloned();
         let data = self.data.clone();
         let running = self.running.clone();
+        let tokens = self.tokens.clone();
         let reports = self.reports.clone();
         let pacer = self.pacer.clone();
         let links = self.links.clone();
@@ -3058,7 +3097,17 @@ impl Handler for MemberHandler {
                     let sender = links
                         .address(from)
                         .map(|a| blob_from(a, links.client_config()));
-                    run_jobs(&member, &slot, &running, &data, sender, &p[5..], body).await
+                    run_jobs(
+                        &member,
+                        &slot,
+                        &tokens,
+                        &running,
+                        &data,
+                        sender,
+                        &p[5..],
+                        body,
+                    )
+                    .await
                 }
                 (p, Some(_)) if p.starts_with("/privacy/") => {
                     answer_privacy(&running, &p[9..], body).await
@@ -3068,7 +3117,7 @@ impl Handler for MemberHandler {
                 }
                 (p, Some(_)) if p.starts_with("/api/") => serve_read(&running, &p[5..], body).await,
                 (p, Some(_)) if p.starts_with("/resend/") => {
-                    serve_resend(&running, &p[8..], body).await
+                    serve_resend(&member, &tokens, &running, &p[8..], body).await
                 }
                 (p, Some(_)) if p.starts_with("/records/") => {
                     serve_records(&running, &p[9..], body).await
@@ -3152,10 +3201,14 @@ async fn handle_join(
 /// `/run/<shard>`: inputs for actors of a shard this member's node runs.
 /// `/run/<shard>`: inputs another shard's node sent, run here once the
 /// blobs they reference are in this node's store, fetched with `sender`
-/// from the member that sent them (#1073).
+/// from the member that sent them (#1073), and once `tokens`, this
+/// member's copy of the token store, has the tokens operators sent them
+/// with (#1717).
+#[allow(clippy::too_many_arguments)]
 async fn run_jobs(
     member: &Member,
     slot: &KeystoreSlot,
+    tokens: &TokenCopy,
     running: &Running,
     data: &Path,
     sender: Option<BlobFrom>,
@@ -3169,6 +3222,7 @@ async fn run_jobs(
     };
     let Jobs { mut jobs, keys } = Jobs::decode(body).context("jobs")?;
     wait_keys(member, slot, keys_of_jobs(&mut jobs), keys).await;
+    wait_tokens(member, tokens, jobs.iter().map(|j| j.token.as_str()), keys).await;
     let dones = run_brought(&node, data, jobs, sender, shard).await;
     let keys = member.meta().commit();
     Ok((200, Bytes::from(Dones { dones, keys }.encode_to_vec())))
@@ -3565,15 +3619,23 @@ fn wire_response(res: kronik_api::ApiResponse) -> WireResponse {
 }
 
 /// `/resend/<shard>`: a resend of one of the shard's dead letters, which
-/// shard 0's API authorized and audited.
-async fn serve_resend(running: &Running, shard: &str, body: Bytes) -> anyhow::Result<(u16, Bytes)> {
+/// shard 0's API authorized and audited, for the caller whose token
+/// `tokens`, this member's copy of the token store, has (#1717).
+async fn serve_resend(
+    member: &Member,
+    tokens: &TokenCopy,
+    running: &Running,
+    shard: &str,
+    body: Bytes,
+) -> anyhow::Result<(u16, Bytes)> {
     use prost::Message as _;
     let Some(node) = shard.parse().ok().and_then(|s| running.node(s)) else {
         return Ok((503, Bytes::from_static(b"not the shard's leader")));
     };
     let r = ApiResend::decode(body).context("resend")?;
     let audit = r.audit.context("a resend without its audit")?;
-    let res = kronik_api::Api::resend_shard(node, &r.id, audit, r.dry_run).await;
+    wait_tokens(member, tokens, std::iter::once(r.token.as_str()), r.commit).await;
+    let res = kronik_api::Api::resend_shard(node, &r.id, audit, r.dry_run, &r.token).await;
     Ok((200, Bytes::from(wire_response(res).encode_to_vec())))
 }
 
@@ -3707,6 +3769,14 @@ fn export_tokens(data: &Path) -> anyhow::Result<(u16, Bytes)> {
     Ok((200, Bytes::copy_from_slice(&image)))
 }
 
+/// Reads this member's copy of the token store again. One that cannot be
+/// read refuses every forwarded token until a later copy can be.
+fn reload_tokens(tokens: &TokenCopy) {
+    if let Err(e) = tokens.reload() {
+        tracing::warn!(error = %e, "the token store's copy is not read: forwarded tokens are refused");
+    }
+}
+
 /// Replaces this follower's `keys/<name>` (an SQLite database) with the
 /// leader's copy. Shard 0's node does not run here, and the nodes of other
 /// shards read the secret store under the lock that its caller holds.
@@ -3797,6 +3867,9 @@ struct Prerequisites {
     /// Held while this follower's copy of the secret store is replaced or
     /// opened, and its copy of the token store replaced.
     secrets: std::sync::Mutex<()>,
+    /// This member's copy of the token store, as `keys/tokens.db` has it:
+    /// what its nodes check an operator's forwarded token against (#1717).
+    tokens: Arc<TokenCopy>,
     /// Held while a fetched code file is written.
     code_files: std::sync::Mutex<()>,
     /// Held while a store is copied from a leader: an older copy never
@@ -3930,6 +4003,7 @@ impl Prerequisites {
                 let _held = locked(&self.secrets);
                 install_db(&self.data, "tokens.db", &bytes)
                     .map_err(|e| format!("installing the token store: {e:#}"))?;
+                reload_tokens(&self.tokens);
                 tracing::debug!(bytes = bytes.len(), "token store synced from the leader");
                 Ok(())
             }
@@ -4177,6 +4251,8 @@ impl Cluster {
         let boot = u64::from_le_bytes(boot);
         let running = Arc::new(Running::default());
         let reports = Arc::new(Reports::default());
+        let tokens = Arc::new(TokenCopy::new(data.join("keys").join("tokens.db")));
+        reload_tokens(&tokens);
         let pacer = Arc::new(Pacer {
             env: env.clone(),
             current: std::sync::Mutex::new(None),
@@ -4185,6 +4261,7 @@ impl Cluster {
             links: links.clone(),
             pacer: pacer.clone(),
             running: running.clone(),
+            tokens: tokens.clone(),
             reports: reports.clone(),
             data: data.clone(),
             windows: Arc::default(),
@@ -4218,6 +4295,7 @@ impl Cluster {
             erased: std::sync::Mutex::default(),
             states: (0..file.shards).map(|_| Arc::default()).collect(),
             secrets: std::sync::Mutex::default(),
+            tokens,
             code_files: std::sync::Mutex::default(),
             copies: tokio::sync::Mutex::default(),
         });
@@ -4473,7 +4551,11 @@ impl Cluster {
     /// or revocation the API confirmed is on a majority (#1073).
     pub fn token_replication(&self) -> kronik_api::tokens::Replicate {
         let member = self.member.clone();
+        let tokens = self.ctx.prerequisites.tokens.clone();
         Arc::new(move |revision| {
+            // This member's nodes of other shards check forwarded tokens
+            // in its copy: the store itself here (#1717).
+            reload_tokens(&tokens);
             let member = member.clone();
             Box::pin(async move {
                 member
@@ -5534,7 +5616,8 @@ mod tests {
 
     /// #1073: the leader's token store, open and in use, copies whole to a
     /// follower, whose copy authenticates the token and knows the
-    /// revocation; a leader without one sends nothing.
+    /// revocation; a leader without one sends nothing. The member's
+    /// [`TokenCopy`] reads it too (#1717).
     #[test]
     fn a_followers_token_store_is_the_leaders_copy() {
         use kronik_api::tokens::{Change, TokenStore, parse_scopes};
@@ -5562,6 +5645,10 @@ mod tests {
         assert_eq!(status, 200);
         install_db(follower.path(), "tokens.db", &image).unwrap();
         assert!(!follower.path().join("keys/tokens.db-wal").exists());
+        // The copy its nodes check forwarded tokens in reads it (#1717).
+        let tokens = TokenCopy::new(follower.path().join("keys/tokens.db"));
+        tokens.reload().unwrap();
+        assert!(tokens.knows("kept") && tokens.knows("gone") && !tokens.knows("other"));
         let copy = TokenStore::open_file(&follower.path().join("keys/tokens.db")).unwrap();
         assert_eq!(copy.revision().unwrap(), 3);
         assert_eq!(
@@ -6965,9 +7052,11 @@ mod tests {
         let sender: BlobFrom =
             Arc::new(|_, _| Box::pin(async { Err("connection refused".to_owned()) }));
         let slot = KeystoreSlot::default();
+        let tokens = TokenCopy::new(data.join("keys/tokens.db"));
         let (status, reply) = run_jobs(
             &member,
             &slot,
+            &tokens,
             &running,
             &data,
             Some(sender),

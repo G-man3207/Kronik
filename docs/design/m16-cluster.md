@@ -406,7 +406,15 @@ ADR 0171 records the decisions; this is how they run.
    `GET /v1/dead-letters` lists shard 0's dead letters, then shard 1's,
    and so on, and goes on after the shard and LSN of its `after` id; a
    resend goes to the dead letter's shard (`/resend/<s>`), audited on
-   shard 0. Each shard `s > 0` is the event source `actor-<s>`: its leader
+   shard 0. An operator's send to another shard's actor and a resend
+   there carry the name of the caller's token, which that shard's leader
+   looks up in its member's copy of the token store (§5) before it queues
+   the turn, and again when the turn starts and commits: a revoked token
+   is `UNAUTHENTICATED`, before any turn ran. A name the copy lacks waits
+   for the sender's commit of shard 0; the API socket's caller is that
+   node's local operator, and shard 0 checks the caller's own lease before
+   each try ([ADR 0186](../adr/0186-a-shard-checks-a-forwarded-operators-token.md),
+   #1717). Each shard `s > 0` is the event source `actor-<s>`: its leader
    reads its records (`/records/<s>`), and shard 0's API makes the events
    with its own keys and secrets. A page of events without a `source` is
    the first source's, in order, that has anything at the cursor, and the
@@ -546,6 +554,12 @@ ADR 0171 records the decisions; this is how they run.
   waits, and a shard above 0 that changed leaders does not start (ADR 0181).
 - With more than one shard, refused with `NOT_IMPLEMENTED`:
   `rollback --by-replay` (#1071).
+- A send or resend that another shard runs is checked there against the
+  caller's token only (ADR 0186): a browser session's logout and a fleet
+  binding are checked by shard 0 before each try, not by that shard. A
+  member that has not written a token's revocation yet, outside the
+  majority that the revocation waited for, accepts the token until it
+  has.
 - A request for an actor whose shard another member leads carries its body
   whole over the cluster port: the leader of shard 0 holds it in memory,
   and a body over 63 MiB is `PAYLOAD_TOO_LARGE` whatever the kind's upload

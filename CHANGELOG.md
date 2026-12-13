@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Revoking a token stops its send or resend on another shard (#1717).**
+  On a cluster of several shards, `POST /v1/actors/{kind}/{key}/messages`
+  for an actor of another shard and `POST /v1/dead-letters/{id}/resend` of
+  another shard's dead letter (`kronik send`, `kronik dead-letters resend`)
+  ran there as an internal input and as that node's local operator. A token
+  revoked after shard 0's API had accepted the request did not stop it,
+  though it stops one still queued on shard 0. The request now carries the
+  token's name, and the shard's leader looks it up in its member's copy of
+  the token store before it queues the turn and again when the turn starts
+  and commits: a revoked token is `UNAUTHENTICATED`, and no turn runs. Shard
+  0 checks the caller again before each try, and a request through the API
+  socket still runs as the local operator. A browser session's request is
+  checked there against the token it maps to (ADR 0186).
+
 - **Enter after a real approve or promote in the admin UI no longer sends
   it again (#1721).** Only a resend left its form done. After a real
   approve or promote that succeeded, the button was enabled again and had

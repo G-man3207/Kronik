@@ -4,7 +4,9 @@
 //! close (#1075); the blobs an actor of another shard holds (#1621); a
 //! blob that only another shard stores, inspected and read (#1622), and a
 //! loose file that does not hide a shard without a leader (#1714); and a
-//! sealed blob whose key is missing, reported without its subject (#1713).
+//! sealed blob whose key is missing, reported without its subject (#1713);
+//! and a send and a resend that another shard refuses once their token is
+//! revoked (#1717).
 //! Two local nodes stand in for the nodes of shards 0 and 1; `Shards` sends
 //! shard 0's requests to shard 1's node as the cluster's members do over the
 //! cluster port, and `Leaderless` adds a shard 2 that has no leader.
@@ -13,11 +15,13 @@
 // with tokio's sleep.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use kronik_api::auth::Scope;
 use kronik_api::events::{Events, ShardRecords, shard_records};
-use kronik_api::{Api, ApiResponse, ApiShards, BlobReader, BlobRow, SecretInventory};
+use kronik_api::tokens::{Change, TokenCopy, TokenStore};
+use kronik_api::{Api, ApiRequest, ApiResponse, ApiShards, BlobReader, BlobRow, SecretInventory};
 use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::ActorRef;
@@ -67,9 +71,10 @@ impl ApiShards for Shards {
         id: String,
         audit: pb::Audit,
         dry_run: bool,
+        token: String,
     ) -> BoxFuture<'static, ApiResponse> {
         let node = self.nodes[shard as usize].clone();
-        Box::pin(async move { Api::resend_shard(node, &id, audit, dry_run).await })
+        Box::pin(async move { Api::resend_shard(node, &id, audit, dry_run, &token).await })
     }
 
     fn records(
@@ -139,8 +144,72 @@ impl ApiShards for Leaderless {
         id: String,
         audit: pb::Audit,
         dry_run: bool,
+        token: String,
     ) -> BoxFuture<'static, ApiResponse> {
-        self.0.resend(shard, id, audit, dry_run)
+        self.0.resend(shard, id, audit, dry_run, token)
+    }
+
+    fn records(
+        &self,
+        shard: u32,
+        next: Option<u64>,
+    ) -> BoxFuture<'static, Result<ShardRecords, ApiError>> {
+        self.0.records(shard, next)
+    }
+
+    fn committed(&self, shard: u32) -> Option<u64> {
+        self.0.committed(shard)
+    }
+
+    fn blob(
+        &self,
+        shard: u32,
+        row: BlobRow,
+    ) -> BoxFuture<'static, Result<(BlobRow, BlobReader), ApiError>> {
+        self.0.blob(shard, row)
+    }
+}
+
+/// `Shards`, whose next resend awaits `.1` once shard 0's API has handed
+/// it over, before the shard's node has it.
+struct BeforeResend(Arc<Shards>, Mutex<Option<BoxFuture<'static, ()>>>);
+
+impl ApiShards for BeforeResend {
+    fn count(&self) -> u32 {
+        self.0.count()
+    }
+
+    fn remote(&self, actor: &ActorRef) -> Option<u32> {
+        self.0.remote(actor)
+    }
+
+    fn read(
+        &self,
+        shard: u32,
+        path: String,
+        query: String,
+        pii: bool,
+        secrets: SecretInventory,
+    ) -> BoxFuture<'static, ApiResponse> {
+        self.0.read(shard, path, query, pii, secrets)
+    }
+
+    fn resend(
+        &self,
+        shard: u32,
+        id: String,
+        audit: pb::Audit,
+        dry_run: bool,
+        token: String,
+    ) -> BoxFuture<'static, ApiResponse> {
+        let before = self.1.lock().unwrap().take();
+        let resend = self.0.resend(shard, id, audit, dry_run, token);
+        Box::pin(async move {
+            if let Some(before) = before {
+                before.await;
+            }
+            resend.await
+        })
     }
 
     fn records(
@@ -380,6 +449,169 @@ async fn a_pre_queue_refusal_is_not_reported_as_may_have_run() {
         "{v}"
     );
     absent(&two.one, "one-stopped");
+}
+
+/// The status and the JSON answer of a request with the bearer `token`.
+async fn call_as(api: &Api, token: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let r = api
+        .handle(ApiRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            body: body.to_string().into_bytes(),
+            token_id: "tcp:test".into(),
+            bearer: Some(token.into()),
+        })
+        .await;
+    (r.status, serde_json::from_slice(&r.body).unwrap())
+}
+
+/// #1717: shard 0's API accepts an operator's send to an actor of shard 1,
+/// and a resend of shard 1's dead letter, and the caller's token is revoked
+/// before shard 1's node has the request. Shard 1 looks the token up before
+/// it queues the turn: the request is `UNAUTHENTICATED`, and no turn runs.
+/// A live token's send and resend still run there. A send revoked between
+/// two tries is not tried again, even where shard 1's copy of the tokens
+/// does not have the revocation yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_revoked_before_another_shard_queues_its_request_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = two::Two::start(dir.path()).await;
+    let counter = std::fs::read(format!("{}/counter.wasm", common::GUESTS)).unwrap();
+    let audit = pb::Audit {
+        token_id: "test".into(),
+        reason: "deploy".into(),
+        ..Default::default()
+    };
+    let authority = two.zero.local_operator_authority().unwrap();
+    two.zero
+        .deploy(&counter, audit, false, authority)
+        .await
+        .unwrap();
+    two.copy().await;
+    let path = dir.path().join("keys/tokens.db");
+    let mut tokens = TokenStore::open_file(&path).unwrap();
+    tokens
+        .bind_before_any_issuer(two.zero.publication_domain())
+        .unwrap();
+    let tokens = Arc::new(tokens);
+    // The member's copy, which shard 1's node checks the tokens in: the
+    // leader of shard 0 reads it again before a change is answered.
+    let copy = Arc::new(TokenCopy::new(path.clone()));
+    let reload = copy.clone();
+    tokens.replicate_with(Arc::new(move |_| {
+        let read = reload.reload();
+        Box::pin(async move { read })
+    }));
+    let operators = copy.clone();
+    *two.link.operators.lock().unwrap() = Some(Arc::new(move |name, execution| {
+        operators.authority(name, Scope::Operate, execution)
+    }));
+    let shards = Arc::new(BeforeResend(
+        Arc::new(Shards {
+            nodes: vec![two.zero.clone(), two.one.clone()],
+            records: AtomicUsize::new(0),
+        }),
+        Mutex::new(None),
+    ));
+    let api = Arc::new(
+        Api::new(two.zero.clone())
+            .with_tokens(tokens.clone())
+            .unwrap()
+            .with_shards(shards.clone()),
+    );
+    let mut made = 0u8;
+    let mut token = |name: &str| {
+        made += 1;
+        let change = Change {
+            wall_ms: 0,
+            by: "unix:uid=0",
+            reason: "test",
+        };
+        let scopes = [Scope::Operate].into();
+        let (_, secret) = tokens
+            .create(name, scopes, [made; 32], &change, false)
+            .unwrap();
+        copy.reload().unwrap();
+        secret.unwrap()
+    };
+    // Revokes `name` through the API, as an operator would.
+    let revoke = |name: &str| -> BoxFuture<'static, ()> {
+        let (api, path) = (api.clone(), format!("/v1/tokens/{name}/revoke"));
+        Box::pin(async move {
+            let (s, v) = call(&api, "POST", &path, json!({"reason": "revoked"})).await;
+            assert_eq!(s, 200, "{v}");
+        })
+    };
+    let message = json!({"name": "increment", "reason": "test"});
+    let turns = |key: &str| two.one.store().db().actor("counter", key).unwrap();
+
+    let live = token("live");
+    let path = "/v1/actors/counter/one-live/messages";
+    let (s, v) = call_as(&api, &live, "POST", path, message.clone()).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["turn_id"].as_str().unwrap().starts_with("main:1:"), "{v}");
+
+    let send = token("send");
+    *two.link.before_next_run.lock().unwrap() = Some(revoke("send"));
+    let path = "/v1/actors/counter/one-send/messages";
+    let (s, v) = call_as(&api, &send, "POST", path, message.clone()).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (401, Some("UNAUTHENTICATED")),
+        "{v}"
+    );
+    assert!(two.link.before_next_run.lock().unwrap().is_none());
+    assert!(turns("one-send").is_none(), "shard 1 ran the revoked send");
+
+    // Shard 1's dead letter, resent with a token revoked on the way.
+    let failed = send_fail(&api, "counter/one-dead").await;
+    let dead = kronik_core::ids::TurnId::parse(&failed).unwrap().lsn;
+    let resend = token("resend");
+    *shards.1.lock().unwrap() = Some(revoke("resend"));
+    let path = format!("/v1/dead-letters/{failed}/resend");
+    let retry = json!({"reason": "retry"});
+    let (s, v) = call_as(&api, &resend, "POST", &path, retry.clone()).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (401, Some("UNAUTHENTICATED")),
+        "{v}"
+    );
+    assert!(shards.1.lock().unwrap().is_none());
+    let letter = two.one.store().db().dead_letter(dead).unwrap().unwrap();
+    assert_eq!(letter.resent_as, None, "shard 1 ran the revoked resend");
+    assert_eq!(turns("one-dead").unwrap().turns, 1);
+
+    let (s, v) = call_as(&api, &live, "POST", &path, retry).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["turn_id"].as_str().unwrap().starts_with("main:1:"), "{v}");
+
+    // Shard 1's copy lags and takes every token; its leader does not take
+    // the first try, after which the token is revoked.
+    *two.link.operators.lock().unwrap() = Some(Arc::new(|_, execution| Ok(execution)));
+    let retried = token("retried");
+    *two.link.before_next_run.lock().unwrap() = Some(revoke("retried"));
+    *two.link.next_run_fault.lock().unwrap() = Some(two::RunFault::NoLeader);
+    let path = "/v1/actors/counter/one-retried/messages";
+    let (s, v) = call_as(&api, &retried, "POST", path, message).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (401, Some("UNAUTHENTICATED")),
+        "{v}"
+    );
+    assert!(two.link.next_run_fault.lock().unwrap().is_none());
+    assert!(
+        turns("one-retried").is_none(),
+        "the revoked send went again"
+    );
+}
+
+/// Sends `fail` to `actor` as the local operator: its turn fails, and the
+/// message is a dead letter. Returns the turn's id.
+async fn send_fail(api: &Api, actor: &str) -> String {
+    let v = send(api, actor, "fail").await;
+    assert_eq!(v["outcome"]["kind"], "failed", "{v}");
+    v["turn_id"].as_str().unwrap().to_owned()
 }
 
 /// #1427: shard 1's leader loses the shard with an operator's message

@@ -1431,9 +1431,13 @@ handing over shard 0 causes, and prints what it is waiting for. API tokens made 
 the blobs the log refers to, are on a majority of members before the request
 that made them is answered, so they outlast a failover: a token keeps
 working, and a revoked token stays refused, through any member that becomes
-the leader. If the leader loses shard 0 during `kronik token create` or
-`revoke`, the command fails with `UNAVAILABLE`; run `kronik token list` on
-the new leader to see whether the change is there.
+the leader. A send to another shard's actor, and a resend of another shard's
+dead letter, carry the token's name; that shard's leader looks it up in its
+member's copy of the token store before it queues the turn, so revoking the
+token stops one that has not started there too (ADR 0186). If the leader
+loses shard 0 during `kronik token create` or `revoke`, the command fails
+with `UNAVAILABLE`; run `kronik token list` on the new leader to see whether
+the change is there.
 
 The leader of shard 0's API lists every shard (ADR 0176): `kronik actors
 list` in `kind/key` order, and `kronik dead-letters list` with shard 0's

@@ -81,7 +81,7 @@ impl TokenStore {
         let authority = Arc::new(TokenAuthority {
             store: self.clone(),
             execution,
-            identity: TokenIdentity::Hash(digest),
+            identity: TokenIdentity::Hash(digest, name.clone()),
             required,
         });
         Ok(crate::CapturedRequest {
@@ -170,7 +170,7 @@ impl TokenStore {
         let ordinary: AuthLease = Arc::new(TokenAuthority {
             store: self.clone(),
             execution,
-            identity: TokenIdentity::Hash(*digest),
+            identity: TokenIdentity::Hash(*digest, revocation.token_name.clone()),
             required,
         });
         let session = kronik_core::authority::guard_session(original_session, ordinary);

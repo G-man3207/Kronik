@@ -1226,6 +1226,11 @@ impl kronik_core::authority::Authority for FleetLease {
             effect()
         })
     }
+
+    /// The managed token: another shard checks it, not the fleet's binding.
+    fn principal(&self) -> Option<kronik_core::authority::Principal> {
+        self.inner.principal()
+    }
 }
 
 impl crate::Api {

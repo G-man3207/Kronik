@@ -58,7 +58,9 @@ use kronik_store::sql::{FileOpener, SqlPool};
 pub use connections::remote::{GatewayAnswer, GatewayCall};
 pub use erasure::Born;
 pub use gate::Drain;
-pub use node::cluster::{Cluster, ClusterLink, RemoteDone, RemoteJob, copied_epoch};
+pub use node::cluster::{
+    Cluster, ClusterLink, RemoteDone, RemoteJob, copied_epoch, forwarded_token,
+};
 pub use node::{
     BodyPolicy, CodeSwitch, DeployResult, ExportResume, Ingress, IngressExtras, METHODS, Node,
     NodeParts, Probe, ReplaceSegment, RouteEntry, ShardReadPoint, ShardReader, ShardRecordPage,
