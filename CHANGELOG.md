@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Snapshots: a replacement that fails or is interrupted keeps the
+  snapshot it replaces (#1663).** A snapshot request, the interval and a
+  stop replace a newest snapshot at the applied LSN that still holds SQL
+  rows an erasure deletes (#1457, #1661). The old snapshot was deleted
+  durably before the new one had its manifest. When the new one failed
+  after that, for example on a failed directory sync, or the node stopped
+  before its manifest was written, no snapshot was left at that LSN: the
+  old one was gone, and the next start deleted the new one as partial.
+  That snapshot is often the newest one retention kept, and the log may
+  already have been compacted to it, so a start that needed a snapshot
+  found none. The old snapshot now moves out of the snapshot names, to
+  `.old-<lsn>`, and its files go only once the new manifest is durable.
+  After a failure before then it is put back at once, and after a crash
+  the next start puts it back before it reads the snapshots.
+
 - **Store: an erasure's deferred SQL delete that failed runs again on the
   snapshot interval (#1662).** An erasure applied while a turn of an actor
   had its SQL savepoint open deletes the subject's rows when that turn ends.
