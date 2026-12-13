@@ -4,9 +4,10 @@
  * Admin UI keyboard focus for actor and dead-letter paging (issue 251).
  * Next and First must leave focus on that section, not the document.
  * Opening a view still focuses the heading. Choosing a row still focuses
- * its detail. A dry run or a real approve, promote or resend submitted
- * with Enter leaves focus on its button, or on the result once the form
- * is done, and a second Enter acts on the form (issue 1182).
+ * its detail. A dry run of approve, promote or resend submitted with
+ * Enter leaves focus on its button, and a second Enter acts on the form
+ * (issue 1182). A real one leaves its form done, with focus on the
+ * result, and a further Enter sends nothing (issue 1721).
  * Run: node scripts/test-ui-paging-focus.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -82,8 +83,10 @@ async function waitFor(fn, detail) {
 }
 // Submits the mutation form name with Enter, as a dry run or a real change,
 // and waits for its result. The first submit focuses the button; a second
-// presses Enter wherever the first left focus. A form that is done (a
-// resend) leaves focus on its result's heading, any other on its button.
+// presses Enter wherever the first left focus. A dry run leaves focus on
+// its button. A real change leaves its form done: the button disabled and
+// focus on the result's heading, where another Enter sends nothing (issue
+// 1721).
 async function submit(name, label, dryRun, first) {
   const dry = document.getElementById(name + '-dry-run');
   const button = document.getElementById(name + '-button');
@@ -94,18 +97,25 @@ async function submit(name, label, dryRun, first) {
   }
   await activate(first ? { id: name + '-button' } : {});
   const heading = dryRun ? 'Dry run result — nothing changed' : label + ' result';
-  const shown = () => document.querySelector('#' + name + '-result h3')?.textContent === heading;
-  if (name === 'resend' && !dryRun) {
-    await waitFor(() => shown() && document.activeElement === document.querySelector('#resend-result h3'), name + ' result focus');
-    if (!button.disabled) throw new Error('a resent dead letter left its button enabled');
-    if (document.activeElement.getAttribute('tabindex') !== '-1') throw new Error('resend result heading tabindex');
+  const result = () => document.querySelector('#' + name + '-result h3');
+  const shown = () => result()?.textContent === heading;
+  if (!dryRun) {
+    await waitFor(() => shown() && document.activeElement === result(), name + ' result focus');
+    if (!button.disabled) throw new Error('a real ' + name + ' left its button enabled');
+    if (document.activeElement.getAttribute('tabindex') !== '-1') throw new Error(name + ' result heading tabindex');
+    await activate({});
+    await sleep(300);
+    const active = document.activeElement;
+    if (status() !== label + ' completed.' || active !== result() || !button.disabled || !document.getElementById('error').hidden) {
+      throw new Error('Enter after a real ' + name + ' acted status=' + status() + ' active=' + (active && (active.id || active.tagName)));
+    }
     return;
   }
   // The button is enabled again in the handler's last step, so the focus
   // is final once it is.
-  await waitFor(() => shown() && !button.disabled, name + (dryRun ? ' dry run' : ' real') + ' result');
+  await waitFor(() => shown() && !button.disabled, name + ' dry run result');
   const active = document.activeElement;
-  if (active !== button) throw new Error(name + (dryRun ? ' dry run' : ' real') + ' dropped focus active=' + (active && (active.id || active.tagName)));
+  if (active !== button) throw new Error(name + ' dry run dropped focus active=' + (active && (active.id || active.tagName)));
 }
 function assertFocus(id, detail) {
   const node = document.getElementById(id);
@@ -305,7 +315,8 @@ async function main() {
   try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
   fs.rmSync(profile, { recursive: true, force: true });
   server.close();
-  // One dry run, then one real change from a second Enter, for each form.
+  // One dry run, then one real change from a second Enter, for each form;
+  // the Enter after the real change sends nothing.
   const posts = seen.filter((line) => line.startsWith('POST'));
   const expected = ['/v1/proposals/p-1/approve', '/v1/proposals/p-1/promote', '/v1/dead-letters/dl0/resend'].flatMap((url) => [`POST ${url} dry run`, `POST ${url} real`]);
   if (outcome.ok && JSON.stringify(posts) !== JSON.stringify(expected)) Object.assign(outcome, { ok: false, detail: `mutations sent: ${JSON.stringify(posts)}` });

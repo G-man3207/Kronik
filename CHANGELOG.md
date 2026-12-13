@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Enter after a real approve or promote in the admin UI no longer sends
+  it again (#1721).** Only a resend left its form done. After a real
+  approve or promote that succeeded, the button was enabled again and had
+  focus, so the next Enter submitted the form again: a second promote was
+  refused as already promoted, and the status said "Operation failed. See
+  the error above." while the first result was still on the page, and a
+  second approve recorded another approval. A real approve or promote that
+  succeeds now leaves its form done, as a resend does: the result stays,
+  the button stays disabled with a note that says what was done, and focus
+  moves to the result's heading. A dry run and a refusal leave the form
+  usable, as before.
+
 - **The admin UI no longer reports the failure of a load that a newer one
   replaced (#1720).** The history view ignores the answer to an actor's
   turns once a filter or another load of turns replaced it, and the actor
