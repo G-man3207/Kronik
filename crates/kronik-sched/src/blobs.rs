@@ -704,11 +704,14 @@ impl BlobHost for TurnBlobs {
                 let stored = bytes.len() as u64;
                 if stored > room {
                     // The scrubber has taken the chunk in, and the blob
-                    // cannot go on without it: the part file goes too.
+                    // cannot go on without it: the part file goes too, with
+                    // what the earlier writes stored, and the turn host
+                    // gives back what they counted (#1683).
                     if slot.scrub.is_some() {
                         slot.refused = Some(BlobHostError::TooLarge);
                         slot.scrub = None;
                         slot.writer = None;
+                        return Err(BlobHostError::Discarded(stored));
                     }
                     return Err(BlobHostError::Over(stored));
                 }
@@ -1008,11 +1011,11 @@ mod tests {
         assert_eq!(tail, (70_000 - 65_536) * placeholder);
         assert_eq!(blob.size, 70_000 * placeholder);
         // One byte less of room: nothing is stored, and the writer, whose
-        // scrubber took the chunk in, stores nothing more.
+        // scrubber took the chunk in, is discarded and stores nothing more.
         let id = blobs.create(None).await.unwrap();
         assert_eq!(
             blobs.write(id, chunk, at_once - 1).await,
-            Err(BlobHostError::Over(at_once))
+            Err(BlobHostError::Discarded(at_once))
         );
         assert_eq!(
             blobs.write(id, b"x".to_vec(), u64::MAX).await,
@@ -1024,6 +1027,59 @@ mod tests {
         );
         assert_eq!(lock(&blobs.0.created).len(), named + 1);
         blobs.ensure_durable().await.unwrap();
+    }
+
+    /// Issue #1683: the store's half of a scrubbed `write` past its room
+    /// after a write it stored. The writer, whose scrubber has taken the
+    /// chunk in, cannot go on: the store discards it, with its part file and
+    /// the 64 KiB of a one-byte value grown 73 times that the first write
+    /// stored there, and says so, so the turn host gives back what that
+    /// write counted (the runtime's
+    /// `a_scrubbed_write_that_ends_its_writer_gives_back_its_charge`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_scrubbed_write_discards_its_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: Secrets = Arc::default();
+        let (blobs, store) = host(dir.path(), &secrets).await;
+        lock(&secrets).push(secret(&"n".repeat(64), &[1]));
+        let at_once = 65_536 * 73;
+        let id = blobs.create(None).await.unwrap();
+        assert_eq!(
+            blobs.write(id, vec![1; 70_000], u64::MAX).await,
+            Ok(at_once)
+        );
+        let tmp = dir.path().join("blobs/tmp");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+        assert_eq!(
+            blobs.write(id, vec![1; 70_000], at_once - 1).await,
+            Err(BlobHostError::Discarded(at_once))
+        );
+        // The writer ends once its part file is deleted, in the background.
+        for _ in 0..200 {
+            if store.live_writers().is_empty() {
+                break;
+            }
+            store
+                .env()
+                .clock
+                .sleep(std::time::Duration::from_millis(10))
+                .await;
+        }
+        assert_eq!(store.live_writers(), []);
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "a part file is left"
+        );
+        assert_eq!(
+            blobs.write(id, vec![1], u64::MAX).await,
+            Err(BlobHostError::TooLarge)
+        );
+        assert_eq!(
+            blobs.finish(id, u64::MAX).await,
+            Err(BlobHostError::TooLarge)
+        );
+        assert!(lock(&blobs.0.created).is_empty());
     }
 
     /// Issue #1682: the store's half of a spooled `wasi:http` request body

@@ -73,9 +73,13 @@ pub enum BlobHostError {
     TooLarge,
     /// A `write` or `finish` would store this many bytes, once the turn's
     /// secrets are scrubbed, more than the room the turn gave it: nothing
-    /// was stored. A writer that scrubs has taken the chunk in, so it stores
-    /// nothing more: its later writes and its finish answer `TooLarge`.
+    /// was stored, and a `write` leaves its writer as it was.
     Over(u64),
+    /// [`BlobHostError::Over`] from a `write` whose writer scrubs: the
+    /// scrubber has taken the chunk in, so the writer cannot go on. The store
+    /// has discarded it, with its part file and the bytes its earlier writes
+    /// stored there; its later writes and its finish answer `TooLarge`.
+    Discarded(u64),
     /// A committed reference's bytes are not in the store (`BLOB_MISSING`):
     /// the turn fails.
     Missing(String),
@@ -101,9 +105,10 @@ pub trait BlobHost: Send + Sync {
     /// Starts a blob of `subject`; returns the writer's id.
     fn create(&self, subject: Option<String>) -> BoxFuture<'static, Result<u64, BlobHostError>>;
     /// Appends `chunk`, scrubbed of the turn's secrets, to writer `writer`
-    /// when what that stores is at most `room` bytes, else `Over`. Returns
-    /// the bytes it stored: a scrubber may hold some back for its next call
-    /// or replace a value by a longer placeholder.
+    /// when what that stores is at most `room` bytes, else `Over`, or
+    /// `Discarded` for a writer that scrubs. Returns the bytes it stored: a
+    /// scrubber may hold some back for its next call or replace a value by a
+    /// longer placeholder.
     fn write(
         &self,
         writer: u64,
@@ -362,7 +367,7 @@ impl TurnHost {
                 self.fatal = Some(RunError::BlobMissing(message.clone()));
                 wasmtime::format_err!("BLOB_MISSING: {message}")
             }
-            BlobHostError::TooLarge | BlobHostError::Over(_) => {
+            BlobHostError::TooLarge | BlobHostError::Over(_) | BlobHostError::Discarded(_) => {
                 self.host_failure("a blob too large where nothing was written".into())
             }
             BlobHostError::Io(message) => {
@@ -659,7 +664,8 @@ impl wit::Host for TurnHost {
         };
         let (blob, kept) = match kept {
             Ok(kept) => kept,
-            Err(BlobHostError::Over(needed)) => {
+            // `put` counts nothing before its finish.
+            Err(BlobHostError::Over(needed) | BlobHostError::Discarded(needed)) => {
                 self.over(needed)?;
                 return Ok(Err(wit::BlobError::QuotaExceeded));
             }
@@ -761,6 +767,18 @@ impl wit::HostWriter for TurnHost {
                 self.over(needed)?;
                 Ok(Err(wit::BlobError::QuotaExceeded))
             }
+            // The store deleted the part file, with what the writer's
+            // earlier chunks stored: they stop counting here, as for a
+            // refused `finish` (#1481), since a guest may drop the writer
+            // instead, and a later `finish` has nothing left to give back
+            // (#1683). `over` decides quota against fuel before the refund.
+            Err(BlobHostError::Discarded(needed)) => {
+                self.over(needed)?;
+                let charged = std::mem::take(&mut self.table.get_mut(&writer)?.charged);
+                self.blob_state.created = self.blob_state.created.saturating_sub(charged);
+                self.blob_state.moved = self.blob_state.moved.saturating_sub(charged);
+                Ok(Err(wit::BlobError::QuotaExceeded))
+            }
             Err(BlobHostError::Erased) => Ok(Err(wit::BlobError::Erased)),
             Err(BlobHostError::TooLarge) => Ok(Err(wit::BlobError::QuotaExceeded)),
             Err(error) => Err(self.blob_failure(error)),
@@ -817,7 +835,8 @@ impl wit::HostWriter for TurnHost {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use pb::blob_ref_op::Kind;
@@ -1456,13 +1475,18 @@ mod tests {
 
     /// A store whose next answers are scripted, then succeed. Like a
     /// scrubbing writer, it can store `grow` bytes for each byte written,
-    /// and `tail` more at the finish, within the room it is given.
+    /// and `tail` more at the finish, within the room it is given. With
+    /// `scrubs`, a write past its room ends its writer, as the store ends
+    /// one whose scrubber took the chunk in: its part goes, and its later
+    /// writes and its finish are `TooLarge`.
     struct Scripted {
         writes: Mutex<Vec<Result<(), BlobHostError>>>,
         reads: Mutex<Vec<Result<Vec<u8>, BlobHostError>>>,
         finishes: Mutex<Vec<Result<(), BlobHostError>>>,
         grow: AtomicU64,
         tail: AtomicU64,
+        scrubs: AtomicBool,
+        ended: Mutex<BTreeSet<u64>>,
         write_calls: AtomicU64,
         create_calls: AtomicU64,
         read_calls: AtomicU64,
@@ -1479,6 +1503,8 @@ mod tests {
                 finishes: Mutex::new(Vec::new()),
                 grow: AtomicU64::new(1),
                 tail: AtomicU64::new(0),
+                scrubs: AtomicBool::new(false),
+                ended: Mutex::new(BTreeSet::new()),
                 write_calls: AtomicU64::new(0),
                 create_calls: AtomicU64::new(0),
                 read_calls: AtomicU64::new(0),
@@ -1542,7 +1568,13 @@ mod tests {
                 .flat_map(|b| std::iter::repeat_n(*b, grow))
                 .collect();
             let answer = match refused {
+                _ if self.ended.lock().unwrap().contains(&writer) => Err(BlobHostError::TooLarge),
                 Some(Err(error)) => Err(error),
+                _ if stored.len() as u64 > room && self.scrubs.load(Ordering::Relaxed) => {
+                    self.parts.lock().unwrap().remove(&writer);
+                    self.ended.lock().unwrap().insert(writer);
+                    Err(BlobHostError::Discarded(stored.len() as u64))
+                }
                 _ if stored.len() as u64 > room => Err(BlobHostError::Over(stored.len() as u64)),
                 _ => {
                     let n = stored.len() as u64;
@@ -1577,6 +1609,9 @@ mod tests {
                 .unwrap()
                 .remove(&writer)
                 .unwrap_or_default();
+            if self.ended.lock().unwrap().remove(&writer) {
+                return Box::pin(async { Err(BlobHostError::TooLarge) });
+            }
             if let Some(Err(error)) = refused {
                 return Box::pin(async move { Err(error) });
             }
@@ -1595,6 +1630,7 @@ mod tests {
         }
         fn discard(&self, writer: u64) {
             self.parts.lock().unwrap().remove(&writer);
+            self.ended.lock().unwrap().remove(&writer);
         }
     }
 
@@ -1900,6 +1936,81 @@ mod tests {
         assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 64);
         assert_eq!(spent(&host), (64, 64 + BLOB_FINISH_BYTES));
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
+    }
+
+    /// Issue #1683: a scrubbed `write` whose bytes pass its room ends the
+    /// writer, and the store deletes its part file with what the earlier
+    /// writes stored. Those bytes stop counting against the create quota and
+    /// the I/O budget at that write, and only once, whether the guest then
+    /// drops the writer or finishes it, as for a refused `finish` (#1481). A
+    /// writer that does not scrub keeps its part file and its charge.
+    #[tokio::test]
+    async fn a_scrubbed_write_that_ends_its_writer_gives_back_its_charge() {
+        // Each byte written stores ten, as a one-byte secret becomes a
+        // ten-byte placeholder.
+        let store = |scrubs: bool| {
+            let blobs = Scripted::new();
+            blobs.grow.store(10, Ordering::Relaxed);
+            blobs.scrubs.store(scrubs, Ordering::Relaxed);
+            blobs
+        };
+        for finish in [false, true] {
+            let blobs = store(true);
+            let mut host = host_budget(1_000, crate::engine::DEFAULT_FUEL, blobs.clone(), None);
+            // Another writer's 100 bytes keep their charge throughout.
+            let kept = open_writer(&mut host).await;
+            write_to(&mut host, &kept, vec![1; 10]).await.unwrap();
+            let writer = open_writer(&mut host).await;
+            write_to(&mut host, &writer, vec![1; 60]).await.unwrap();
+            assert_eq!(spent(&host), (700, 700));
+            // 400 bytes pass the 300 left, not the quota from before the
+            // writer: `over` decides quota against fuel before the refund.
+            let refused = write_to(&mut host, &writer, vec![1; 40]).await.unwrap_err();
+            assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+            assert_eq!(spent(&host), (100, 100));
+            let parts: Vec<u64> = blobs.parts.lock().unwrap().keys().copied().collect();
+            assert_eq!(parts, [1], "only the kept writer's part is left");
+            // The writer stores nothing more, and gives nothing more back.
+            let refused = write_to(&mut host, &writer, vec![1]).await.unwrap_err();
+            assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+            if finish {
+                let refused = finish_to(&mut host, &writer).await.unwrap_err();
+                assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+            }
+            wit::HostWriter::drop(&mut host, writer).await.unwrap();
+            assert_eq!(spent(&host), (100, 100));
+            // The first chunk fits again, in a new writer.
+            let writer = open_writer(&mut host).await;
+            write_to(&mut host, &writer, vec![1; 60]).await.unwrap();
+            assert_eq!(spent(&host), (700, 700));
+        }
+
+        // Past the I/O budget (fuel 1: 64 bytes) rather than the quota, the
+        // turn still runs out of fuel.
+        let mut host = host_budget(1 << 20, 1, store(true), None);
+        let writer = open_writer(&mut host).await;
+        write_to(&mut host, &writer, vec![1; 6]).await.unwrap();
+        let over = wit::HostWriter::write(
+            &mut host,
+            wasmtime::component::Resource::new_borrow(writer.rep()),
+            vec![1],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(over.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+
+        // A writer that does not scrub keeps its part file past a refused
+        // write, and what it stored keeps its charge, also once dropped.
+        let blobs = store(false);
+        let mut host = host_budget(1_000, crate::engine::DEFAULT_FUEL, blobs.clone(), None);
+        let writer = open_writer(&mut host).await;
+        write_to(&mut host, &writer, vec![1; 60]).await.unwrap();
+        let refused = write_to(&mut host, &writer, vec![1; 50]).await.unwrap_err();
+        assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+        assert_eq!(spent(&host), (600, 600));
+        assert_eq!(blobs.parts.lock().unwrap()[&1].len(), 600);
+        wit::HostWriter::drop(&mut host, writer).await.unwrap();
+        assert_eq!(spent(&host), (600, 600));
     }
 
     /// Issue #1482: the store writes a header and syncs a file for every

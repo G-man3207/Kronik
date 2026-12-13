@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A scrubbed blob write the store refuses no longer spends the turn's
+  blob budgets (#1683).** Once a turn has used a secret, a blob writer's
+  bytes are scrubbed of it, and a value can grow into its longer
+  placeholder. A `write` whose scrubbed bytes fitted the writer's own limit
+  of `blob_bytes_per_actor` but not what the turn's blobs had left of it
+  was `quota-exceeded`, and the store dropped the writer with every chunk
+  its earlier writes had stored. Those chunks stayed counted against the
+  quota and the turn's I/O budget (fuel × 64) unless the guest called
+  `finish`, which the SDKs do not do after a failed write, so a later `put`
+  or writer in the turn that fitted its budget was `quota-exceeded`. They
+  now stop counting at that write, as for a refused writer `finish`
+  (#1481). A writer that keeps its chunks until it is dropped keeps their
+  charge: one that scrubs nothing, or one whose scrubbed bytes passed its
+  own limit.
+
 - **A `wasi:http` request body that is not sent no longer spends the
   turn's blob budgets (#1682).** A request body above the blob threshold
   is stored as a blob while the guest writes it, and each piece the store

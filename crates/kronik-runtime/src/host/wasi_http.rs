@@ -538,7 +538,9 @@ impl TurnHost {
                     self.charge_stored(stored)?;
                     *self.http.spooled.entry(writer).or_default() += stored;
                 }
-                Err(BlobHostError::Over(needed)) => {
+                // The refused body is not sent: `discard_spool` gives back
+                // what its pieces counted.
+                Err(BlobHostError::Over(needed) | BlobHostError::Discarded(needed)) => {
                     self.over(needed)?;
                     return Ok(Some(self.over_quota()));
                 }
