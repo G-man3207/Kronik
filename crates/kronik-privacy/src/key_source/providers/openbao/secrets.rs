@@ -1,6 +1,7 @@
 use super::*;
-use crate::secret_backend::{Fetched, SecretBackend, VersionPage};
+use crate::secret_backend::{Fetched, SecretBackend, UnreadableVersion, VersionPage};
 use kronik_core::env::BoxFuture;
+use kronik_core::time::parse_rfc3339;
 
 pub(crate) struct Secrets {
     env: Env,
@@ -271,7 +272,8 @@ fn fetched(
     })
 }
 
-fn catalogue(path: &str, r: &Value) -> Result<VersionPage, BackendError> {
+/// The versions of a KV v2 metadata answer at `now_ms`, the node's clock.
+fn catalogue(path: &str, r: &Value, now_ms: u64) -> Result<VersionPage, BackendError> {
     let data = &r["data"];
     let current = data["current_version"]
         .as_u64()
@@ -287,6 +289,7 @@ fn catalogue(path: &str, r: &Value) -> Result<VersionPage, BackendError> {
         return Err(BackendError::Invalid);
     }
     let mut ids = Vec::with_capacity(versions.len());
+    let mut unreadable = Vec::new();
     for (id, version) in versions {
         if !config::positive_version(id) {
             return Err(BackendError::Invalid);
@@ -298,11 +301,24 @@ fn catalogue(path: &str, r: &Value) -> Result<VersionPage, BackendError> {
         let destroyed = version["destroyed"]
             .as_bool()
             .ok_or(BackendError::Invalid)?;
-        version["deletion_time"]
+        let deletion_time = version["deletion_time"]
             .as_str()
             .ok_or(BackendError::Invalid)?;
-        // Soft deletion is reversible: its retained value must not disappear from coverage.
-        if !destroyed {
+        if destroyed {
+            continue;
+        }
+        // KV v2 serves a version until its deletion time (`kv delete`, or
+        // `delete_version_after` ahead) and answers 404 from then on. Soft
+        // deletion is reversible, so the page still names the version: its
+        // scrub copy keeps it in coverage, and an undelete lists it again.
+        if !deletion_time.is_empty()
+            && parse_rfc3339(deletion_time).ok_or(BackendError::Invalid)? <= now_ms
+        {
+            unreadable.push(UnreadableVersion {
+                id: id.clone(),
+                error: BackendError::VersionGone,
+            });
+        } else {
             ids.push(id.clone());
         }
     }
@@ -310,7 +326,7 @@ fn catalogue(path: &str, r: &Value) -> Result<VersionPage, BackendError> {
         canonical_ref: path.to_owned(),
         ids,
         next: None,
-        unreadable: Vec::new(),
+        unreadable,
     })
 }
 
@@ -337,7 +353,7 @@ impl SecretBackend for Secrets {
             let r = self
                 .read(reference.url(&self.config, "metadata"), &original)
                 .await?;
-            catalogue(path, &r)
+            catalogue(path, &r, self.env.clock.wall_ms())
         })
     }
 }
@@ -581,17 +597,43 @@ mod tests {
         ));
     }
 
+    /// KV v2 serves a version until its `deletion_time` and answers 404 for
+    /// it from then on, while the metadata still lists it (#1673).
     #[test]
-    fn catalogue_keeps_soft_deleted_versions_and_rejects_holes() {
-        let mut r = json!({"data":{"current_version":3,"oldest_version":0,"versions":{
+    fn catalogue_names_versions_past_their_deletion_time_unreadable_and_rejects_holes() {
+        let path = "secret/a#k";
+        let mut r = json!({"data":{"current_version":4,"oldest_version":0,"versions":{
             "1":{"destroyed":false,"deletion_time":"2026-01-01T00:00:00Z"},
-            "2":{"destroyed":true,"deletion_time":""},
-            "3":{"destroyed":false,"deletion_time":""}}}});
-        let page = catalogue("secret/a#k", &r).unwrap();
-        assert_eq!(page.ids, ["1", "3"]);
+            "2":{"destroyed":true,"deletion_time":"2025-12-01T00:00:00Z"},
+            "3":{"destroyed":false,"deletion_time":"2026-12-31T23:59:59.999999999Z"},
+            "4":{"destroyed":false,"deletion_time":""}}}});
+        // At 2026-06-01T00:00:00Z version 1 is deleted and version 3 not yet.
+        let page = catalogue(path, &r, 1_780_272_000_000).unwrap();
+        assert_eq!(page.ids, ["3", "4"]);
+        assert_eq!(
+            page.unreadable,
+            [UnreadableVersion {
+                id: "1".into(),
+                error: BackendError::VersionGone
+            }]
+        );
+        // The node's clock decides: version 1 is gone from its deletion time
+        // on, and served until then.
+        let page = catalogue(path, &r, 1_767_225_600_000).unwrap();
+        assert_eq!(page.ids, ["3", "4"]);
+        assert_eq!(page.unreadable.len(), 1);
+        let page = catalogue(path, &r, 1_767_225_599_999).unwrap();
+        assert_eq!(page.ids, ["1", "3", "4"]);
+        assert!(page.unreadable.is_empty());
+        r["data"]["versions"]["4"]["deletion_time"] = json!("tomorrow");
+        assert!(matches!(
+            catalogue(path, &r, 1_780_272_000_000),
+            Err(BackendError::Invalid)
+        ));
+        r["data"]["versions"]["4"]["deletion_time"] = json!("");
         r["data"]["versions"].as_object_mut().unwrap().remove("2");
         assert!(matches!(
-            catalogue("secret/a#k", &r),
+            catalogue(path, &r, 1_780_272_000_000),
             Err(BackendError::Invalid)
         ));
     }

@@ -1197,6 +1197,52 @@ fn a_destroyed_version_is_scrubbed_from_its_copy_after_a_restart() {
     bao.set_mode(Mode::Up);
 }
 
+/// #1673: OpenBao no longer serves a version whose `deletion_time` has
+/// passed (`vault kv delete`). A read of it answers 404, as for a destroyed
+/// one, while the metadata still lists it with that time. The catalogue that
+/// a `secret-reveal` grant makes the inventory list took such a version as
+/// one to fetch, and the 404 failed the catalogue: after a restart the
+/// inventory was never certified, and every read that scrubs answered 503
+/// `SECRET_UNAVAILABLE` although the current version was fine. The catalogue
+/// now names that version unreadable, as it does a destroyed or disabled GCP
+/// version (#1300): the start certifies the inventory with the node's copy
+/// of it (ADR 0142) and does not ask for it, and an effect still gets the
+/// current value. The current version has a deletion time in the future
+/// (`delete_version_after`), and the catalogue still reads it by its id.
+#[test]
+fn a_soft_deleted_old_version_of_a_revealed_name_leaves_the_reads_and_the_current_value() {
+    let Linked { mut d, bao, dir } = linked();
+    d.grant("counter", "secret-reveal:stripe", None);
+    // Only the views' scrubbing hides version 1's value in actor state.
+    let stored = d.send("counter/s", "store", VALUE_1);
+    assert_eq!(stored["outcome"]["kind"], "committed", "{stored}");
+    assert_eq!(bao.put("payments", "stripe", VALUE_2), 2);
+    bao.delete_later("payments", 2);
+    assert_eq!(d.refresh("stripe"), 2);
+    bao.soft_delete("payments", 1);
+    d.kill9();
+    let asked = |version: &str| bao.count(&format!("/v1/secret/data/payments?version={version}"));
+    let (v1, v2) = (asked("1"), asked("2"));
+
+    d = Daemon::start(dir.path(), Some(&bao), "2s");
+    let after = d.get("/v1/actors/counter/s");
+    let kept = after["state"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "stored")
+        .unwrap_or_else(|| panic!("no state `stored`: {after}"));
+    assert_eq!(kept["text"], "[secret:stripe]", "{after}");
+    assert_eq!(asked("1"), v1, "the soft-deleted version was asked for");
+    assert!(asked("2") > v2, "the catalogue did not read version 2");
+    let used = d.send("counter/a", "hmac", "stripe\npayload");
+    assert_eq!(
+        used["reply"]["text"],
+        hmac_hex(VALUE_2.as_bytes(), b"payload"),
+        "{used}"
+    );
+}
+
 /// #1161: a node restored from a bucket whose newest snapshot predates an
 /// external version has no scrub-only copy of it (ADR 0142, point 6). Once
 /// the backend has destroyed the version, every read that scrubs answers 503

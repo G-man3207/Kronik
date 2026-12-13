@@ -129,7 +129,16 @@ pub enum Mode {
 struct Version {
     fields: BTreeMap<String, String>,
     destroyed: bool,
+    /// KV v2's `deletion_time`: empty, [`DELETED_AT`] or [`DELETES_AT`].
+    deletion_time: &'static str,
 }
+
+/// The `deletion_time` of a version that [`Bao::soft_delete`] deleted: in the
+/// past, with nanoseconds as OpenBao writes it.
+const DELETED_AT: &str = "2021-06-01T12:34:56.789012345Z";
+/// The `deletion_time` that [`Bao::delete_later`] gives a version: in the
+/// future, so the version is still served.
+const DELETES_AT: &str = "9999-01-01T00:00:00Z";
 
 struct BaoState {
     mode: Mode,
@@ -200,7 +209,7 @@ impl Bao {
                 .map(|(i, v)| {
                     (
                         (i + 1).to_string(),
-                        json!({"destroyed": v.destroyed, "deletion_time": ""}),
+                        json!({"destroyed": v.destroyed, "deletion_time": v.deletion_time}),
                     )
                 })
                 .collect();
@@ -223,18 +232,22 @@ impl Bao {
             let Some(version) = wanted.checked_sub(1).and_then(|i| versions.get(i)) else {
                 return Resp::json(404, &json!({"errors": []}));
             };
-            if version.destroyed {
+            // OpenBao answers 404, with the metadata, for a version that is
+            // destroyed or whose deletion time has passed.
+            if version.destroyed || version.deletion_time == DELETED_AT {
                 return Resp::json(
                     404,
                     &json!({"data": {"data": null, "metadata": {
-                        "version": wanted, "destroyed": true, "deletion_time": ""
+                        "version": wanted, "destroyed": version.destroyed,
+                        "deletion_time": version.deletion_time
                     }}}),
                 );
             }
             return Resp::json(
                 200,
                 &json!({"data": {"data": version.fields, "metadata": {
-                    "version": wanted, "destroyed": false, "deletion_time": ""
+                    "version": wanted, "destroyed": false,
+                    "deletion_time": version.deletion_time
                 }}}),
             );
         }
@@ -249,6 +262,7 @@ impl Bao {
         versions.push(Version {
             fields: BTreeMap::from([(field.to_owned(), value.to_owned())]),
             destroyed: false,
+            deletion_time: "",
         });
         versions.len()
     }
@@ -259,6 +273,20 @@ impl Bao {
         let v = &mut g.kv.get_mut(path).unwrap()[version - 1];
         v.destroyed = true;
         v.fields.clear();
+    }
+
+    /// `vault kv delete -versions=N`: the version is no longer served, but
+    /// the metadata still lists it, with its deletion time ([`DELETED_AT`]).
+    pub fn soft_delete(&self, path: &str, version: usize) {
+        self.state.0.lock().unwrap().kv.get_mut(path).unwrap()[version - 1].deletion_time =
+            DELETED_AT;
+    }
+
+    /// `delete_version_after`: the version has a deletion time in the future
+    /// ([`DELETES_AT`]) and is served until then.
+    pub fn delete_later(&self, path: &str, version: usize) {
+        self.state.0.lock().unwrap().kv.get_mut(path).unwrap()[version - 1].deletion_time =
+            DELETES_AT;
     }
 
     pub fn set_mode(&self, mode: Mode) {
