@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A sandbox copy's catch-up reads an answer up to the limit production
+  read it with (#1709).** A continuous fork brings each `fork_mode =
+  "sandbox"` copy to the fork point by sending it main's recorded
+  `foreign.http` calls, and since #1606 an answer too large for the call
+  fails the replay or proposal with `FOREIGN_UNAVAILABLE`. That cap was a
+  fixed 10 MiB, not the actor type's `effect_response_bytes`, so after
+  the limit was raised an answer production had accepted, 12 MiB under
+  20 MiB for example, failed the replay and stopped every copy. A
+  catch-up call now reads its answer up to the calling actor type's
+  `effect_response_bytes` as of the call, within what one turn records,
+  as production could. The answer is still dropped, and a larger one
+  still fails the replay.
+
 - **A proposal describes the diff file saved without it (#1708).** A
   proposal's `diff.json` and `proposal.json` are replaced one after the
   other. A process that stopped between the two, which a promote's
