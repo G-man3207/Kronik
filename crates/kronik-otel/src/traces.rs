@@ -90,22 +90,26 @@ impl TraceSink {
         Ok(sink)
     }
 
+    /// Messages and connection frames or closes can be resent (#1396).
+    fn resend_id(input: Option<&pb::Input>) -> Option<&str> {
+        let id = match input?.kind.as_ref()? {
+            pb::input::Kind::Message(message) => &message.resend_of,
+            pb::input::Kind::Connection(connection) => &connection.resend_of,
+            _ => return None,
+        };
+        (!id.is_empty()).then_some(id)
+    }
+
     /// The span of the dead-lettered turn a resend names (`branch:<lsn>`),
     /// read from the log; none once retention deleted it. The id carries the
     /// source namespace and LSN; the optional shard is a property of the
     /// [`pb::ActorSource`] this stream reads, not of the turn id.
     async fn resend_of(
-        &self,
-        input: Option<&pb::Input>,
+        open: &OpenTurns,
+        resend_of: &str,
         source: &pb::ActorSource,
         reader: &kronik_sched::ShardReader,
     ) -> Result<Option<SpanRef>, String> {
-        // A message or a connection's frame or close (#1396) can be resent.
-        let resend_of = match input.and_then(|input| input.kind.as_ref()) {
-            Some(pb::input::Kind::Message(message)) => &message.resend_of,
-            Some(pb::input::Kind::Connection(connection)) => &connection.resend_of,
-            _ => return Ok(None),
-        };
         let Some(id) = kronik_core::ids::TurnId::parse(resend_of) else {
             return Ok(None);
         };
@@ -141,14 +145,14 @@ impl TraceSink {
             return Ok(None);
         }
         Ok(match &committed.record {
-            Record::TurnRecord(record) => Some(spans::turn_ref(record, &self.open)),
+            Record::TurnRecord(record) => Some(spans::turn_ref(record, open)),
             _ => None,
         })
     }
 
     /// The record with a sealed `traceparent` opened with the node's
     /// sealer; left sealed (no link) once its subject is erased.
-    fn unseal_traceparent(&self, r: &pb::TurnRecord) -> Option<pb::TurnRecord> {
+    fn unseal_traceparent(node: &Node, r: &pb::TurnRecord) -> Option<pb::TurnRecord> {
         let Some(pb::input::Kind::Http(h)) = r.input.as_ref().and_then(|i| i.kind.as_ref()) else {
             return None;
         };
@@ -166,7 +170,7 @@ impl TraceSink {
         if let Some(pb::input::Kind::Http(h)) = r.input.as_mut().and_then(|i| i.kind.as_mut()) {
             for header in h.headers.iter_mut().filter(|h| sealed(h)) {
                 if let Some(v) = header.value.as_mut() {
-                    let _ = self.node.sealer().unseal_value(v);
+                    let _ = node.sealer().unseal_value(v);
                 }
             }
         }
@@ -187,9 +191,10 @@ impl Sink for TraceSink {
         original: AuthLease,
     ) -> Result<Self::Batch, String> {
         original.check().map_err(|e| e.code.as_str().to_owned())?;
-        let secrets = kronik_sched::effects::secret_patterns(&snapshot.values);
-        let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
-        let mut out = Vec::new();
+        // The follower retries a failed prepare without rewinding. Validate
+        // every source before changing the set. Only a resend can still fail
+        // after that, so ordinary batches need no copy of the kept turns.
+        let mut has_resends = false;
         for (source, c) in records {
             tokio::task::consume_budget().await;
             source
@@ -198,20 +203,29 @@ impl Sink for TraceSink {
             if source.lsn != c.lsn || source.shard.is_some() {
                 return Err("STORAGE_CORRUPT".into());
             }
+            if let Record::TurnRecord(r) = &c.record {
+                has_resends |= Self::resend_id(r.input.as_ref()).is_some();
+            }
+        }
+        let mut staged = has_resends.then(|| self.open.clone());
+        let open = staged.as_mut().unwrap_or(&mut self.open);
+        let mut hit_cap = false;
+        let secrets = kronik_sched::effects::secret_patterns(&snapshot.values);
+        let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
+        let mut out = Vec::new();
+        for (source, c) in records {
+            tokio::task::consume_budget().await;
             match &c.record {
                 Record::TurnBegin(b) => {
                     let Some(key) = &b.causal_key else { continue };
-                    if !self.open.begin(key, b.input.as_ref()) && !self.capped {
-                        self.capped = true;
-                        tracing::warn!(
-                            cap = OpenTurns::CAP,
-                            "otel: too many open turns to track; their callees start traces of their own"
-                        );
-                    }
+                    hit_cap |= !open.begin(key, b.input.as_ref());
                 }
                 Record::TurnRecord(r) => {
-                    let resend_of = self.resend_of(r.input.as_ref(), source, reader).await?;
-                    let unsealed = self.unseal_traceparent(r);
+                    let resend_of = match Self::resend_id(r.input.as_ref()) {
+                        Some(id) => Self::resend_of(open, id, source, reader).await?,
+                        None => None,
+                    };
+                    let unsealed = Self::unseal_traceparent(&self.node, r);
                     let record = unsealed.as_ref().unwrap_or(r);
                     let hash = |kind: &str, key: &str| self.hasher.label(kind, key);
                     let keys = match self.settings.keys {
@@ -223,15 +237,25 @@ impl Sink for TraceSink {
                         record,
                         lsn: c.lsn,
                         branch: &source.branch,
-                        open: &self.open,
+                        open,
                         resend_of,
                         scrubber: &scrubber,
                     };
                     out.extend(spans::spans(&turn, &keys));
-                    self.open.commit(r);
+                    open.commit(r);
                 }
                 _ => {}
             }
+        }
+        if let Some(open) = staged {
+            self.open = open;
+        }
+        if hit_cap && !self.capped {
+            self.capped = true;
+            tracing::warn!(
+                cap = OpenTurns::CAP,
+                "otel: too many open turns to track; their callees start traces of their own"
+            );
         }
         if self.open.len() < OpenTurns::CAP {
             self.capped = false;
@@ -386,3 +410,6 @@ pub(crate) fn otlp_delivery(
         },
     }
 }
+
+#[cfg(test)]
+mod tests;
