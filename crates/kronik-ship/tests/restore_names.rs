@@ -258,6 +258,88 @@ fn damaged(result: Result<RestoreReport, ShipError>, what: &str) -> String {
     }
 }
 
+/// A stray prefix cannot stop a restore or appear as a skipped snapshot.
+fn restore_ignores_non_snapshot_prefixes(flow: Flow) {
+    let shipped = shipped(flow);
+    let bucket = shipped.copy();
+    let put = |dir: &str, bytes| {
+        let object = format!("main/snapshots/{dir}/manifest.json");
+        shipped
+            .rt
+            .block_on(bucket.remote.put(&object, bytes))
+            .unwrap();
+    };
+    for dir in ["notes", "7", "+0000000000000000007", "18446744073709551616"] {
+        put(dir, b"{".to_vec());
+    }
+    let mut future = shipped.manifest.clone();
+    future.lsn = u64::MAX;
+    put("extra", serde_json::to_vec(&future).unwrap());
+
+    let (_area, data) = shipped.destination();
+    let report = shipped.restore(&bucket, &data, false).unwrap();
+    assert_eq!(report.snapshot_lsn, shipped.manifest.lsn);
+    assert!(report.snapshots_skipped.is_empty(), "{report:?}");
+}
+
+/// The log reaches the snapshot's marker. A stray manifest at that LSN
+/// must not supply a shorter file list for an incomplete snapshot (#1815).
+fn a_stray_manifest_cannot_choose_the_snapshot_files(flow: Flow) {
+    let shipped = shipped(flow);
+    let bucket = shipped.copy();
+    let mut stray = shipped.manifest.clone();
+    stray.lsn += 1;
+    stray.files.retain(|f| f.path == "state.db");
+    let snapshots = bucket._dir.path().join("main/snapshots");
+    let incomplete = snapshots.join(format!("{:020}", stray.lsn));
+    std::fs::create_dir(&incomplete).unwrap();
+    std::fs::copy(
+        bucket._dir.path().join(&shipped.base).join("state.db.zst"),
+        incomplete.join("state.db.zst"),
+    )
+    .unwrap();
+    shipped
+        .rt
+        .block_on(bucket.remote.put(
+            "main/snapshots/notes/manifest.json",
+            serde_json::to_vec(&stray).unwrap(),
+        ))
+        .unwrap();
+
+    let (_area, data) = shipped.destination();
+    let report = shipped.restore(&bucket, &data, false).unwrap();
+    assert!(report.log_last_lsn >= stray.lsn);
+    assert_eq!(report.snapshot_lsn, shipped.manifest.lsn);
+    let installed = data
+        .join("snapshots/main")
+        .join(format!("{:020}", report.snapshot_lsn));
+    for file in &shipped.manifest.files {
+        assert!(installed.join(&file.path).is_file(), "{}", file.path);
+    }
+}
+
+/// Even beside a complete snapshot, a manifest under the wrong LSN is
+/// damage. A forced restore must leave the previous installation intact.
+fn a_snapshot_manifest_must_match_its_directory(flow: Flow) {
+    let shipped = shipped(flow);
+    let bucket = shipped.copy();
+    let (area, data) = shipped.destination();
+    shipped.restore(&bucket, &data, false).unwrap();
+    let before = tree(area.path());
+    let lsn = shipped.manifest.lsn;
+    let object = format!("main/snapshots/{:020}/manifest.json", lsn + 1);
+    let bytes = serde_json::to_vec(&shipped.manifest).unwrap();
+    shipped
+        .rt
+        .block_on(bucket.remote.put(&object, bytes))
+        .unwrap();
+
+    let error = damaged(shipped.restore(&bucket, &data, true), &object);
+    assert!(error.contains(&object), "{error}");
+    assert!(error.contains(&format!("lsn {lsn}")), "{error}");
+    assert_eq!(tree(area.path()), before, "the area changed");
+}
+
 /// The path a manifest names in each case. The snapshot directory is
 /// `<data>/.restore/snapshots/<lsn>`, four levels below the area that holds
 /// the data directory, so a path that leaves it lands inside the area, where
@@ -1034,6 +1116,9 @@ macro_rules! in_both_flows {
 }
 
 in_both_flows!(
+    restore_ignores_non_snapshot_prefixes,
+    a_stray_manifest_cannot_choose_the_snapshot_files,
+    a_snapshot_manifest_must_match_its_directory,
     a_manifest_with_unsound_paths_is_refused_and_nothing_is_written,
     a_refused_restore_leaves_existing_state_as_it_was,
     a_snapshot_file_that_does_not_match_the_manifest_is_refused,

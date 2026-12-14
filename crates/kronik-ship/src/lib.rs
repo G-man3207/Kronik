@@ -1309,10 +1309,10 @@ pub async fn ship_once_with_fault(
     let snapshots = format!("{branch}/snapshots");
     let (_, dirs) = remote.list(&snapshots).await?;
     for dir in dirs {
-        let Ok(lsn) = dir.parse::<Lsn>() else {
+        let Some(lsn) = names::snapshot_lsn(&dir) else {
             continue;
         };
-        if dir != format!("{lsn:020}") || kept.contains(&lsn) {
+        if kept.contains(&lsn) {
             continue;
         }
         let base = format!("{snapshots}/{dir}");
@@ -2260,20 +2260,31 @@ async fn stage_after_keys(
     //    reaches it (step 2 below): a snapshot past the log's end would leave
     //    state.db applied beyond the last record, which `kronik serve`
     //    refuses to start.
-    let (_, lsns) = remote.list(&format!("{branch}/snapshots")).await?;
+    let (_, dirs) = remote.list(&format!("{branch}/snapshots")).await?;
     let mut all: Vec<Manifest> = Vec::new();
-    for l in lsns {
+    for dir in dirs {
+        let Some(lsn) = names::snapshot_lsn(&dir) else {
+            continue;
+        };
         // A manifest the listing names but the store no longer has is
         // skipped (retention deletes the manifest first, and listings are
         // eventually consistent); any other failure to fetch or parse one
         // fails the restore instead of silently installing an older
         // snapshot.
-        let rel = format!("{branch}/snapshots/{l}/manifest.json");
+        let rel = format!("{branch}/snapshots/{dir}/manifest.json");
         let Some(bytes) = Bucket::Remote(remote).get(&rel, MANIFEST_MAX_BYTES).await? else {
             continue;
         };
         let m = serde_json::from_slice::<Manifest>(&bytes)
-            .map_err(|e| ShipError::Restore(format!("the manifest of snapshot {l}: {e}")))?;
+            .map_err(|e| ShipError::Restore(format!("the manifest of snapshot {dir}: {e}")))?;
+        // download_snapshot builds the file prefix from the manifest's LSN.
+        // It must lead back to the directory we read this manifest from.
+        if m.lsn != lsn {
+            return Err(ShipError::Damaged(format!(
+                "{rel} declares lsn {} but its directory names lsn {lsn}",
+                m.lsn
+            )));
+        }
         all.push(m);
     }
     let oldest = all

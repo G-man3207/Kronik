@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore checks snapshot directory names (#1815).** A stray directory
+  in the bucket could stop a restore or supply another snapshot's file
+  list. `kronik restore` now ignores directories outside the shipper's
+  20-digit LSN format and reports `STORAGE_CORRUPT` if a manifest's LSN
+  disagrees with its directory.
+
 - **An unrelated open turn no longer blocks a connection close (#1747).**
   When a close fails before writing a record, the owner queues one host
   close with cause `unavailable` and code 1013, even if it cannot read the
