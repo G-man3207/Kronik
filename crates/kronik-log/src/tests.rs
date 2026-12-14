@@ -1576,6 +1576,50 @@ fn effect_result_with(body: Vec<u8>) -> Record {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_old_subject_key_decodes_but_cannot_be_appended() {
+    let h = harness();
+    let (log, _, _rx) = h.open().await.unwrap();
+    for mut record in [begin("a"), finished("a")] {
+        let input = match &mut record {
+            Record::TurnBegin(t) => &mut t.input,
+            Record::TurnRecord(t) => &mut t.input,
+            _ => unreachable!(),
+        };
+        *input = Some(pb::Input {
+            kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                idempotency_key: "key".into(),
+                headers: vec![pb::Header {
+                    name: "Idempotency-Key".into(),
+                    value: Some(pb::Sealable::new_plain(Some("user:1".into()), "key")),
+                }],
+                body: Some(pb::Body {
+                    value: Some(pb::body::Value::Inline(pb::Sealable::new_plain(
+                        Some("user:1".into()),
+                        "",
+                    ))),
+                }),
+                ..Default::default()
+            })),
+        });
+        assert_eq!(
+            Record::decode(record.kind(), &record.encode()).unwrap(),
+            record
+        );
+        assert!(matches!(
+            log.append(record.clone()).await,
+            Err(LogError::PlainIngressKey)
+        ));
+        assert!(
+            log.append_all(vec![begin("b"), record])
+                .await
+                .unwrap_err()
+                .is_refusal()
+        );
+    }
+    assert_eq!(log.append(begin("a")).await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_append_over_the_limit_is_refused_and_writes_nothing() {
     let mut h = harness();
     h.cfg.max_record_bytes = 4096;

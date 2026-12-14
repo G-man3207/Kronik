@@ -891,8 +891,7 @@ impl Node {
         )
         .await?;
         let sealer = sealer.unwrap_or_else(|| Arc::new(Sealer::plain()));
-        // The store opens sealed SQL changesets while it replays the log
-        // (docs/design/m8-privacy.md §4).
+        // Log replay opens sealed SQL changesets and ingress headers.
         store.set_sealer(sealer.clone());
         let (committed_tx, committed_rx) = mpsc::unbounded_channel();
         let (fatal_tx, fatal_rx) = oneshot::channel();
@@ -1276,7 +1275,15 @@ impl Node {
         // skip them, so each still gets exactly one (M24 §4.8).
         let mut rerun_closes = HashSet::new();
         let rerun_count = reruns.len();
-        for (actor, begin, recorded, begun_at) in reruns {
+        for (actor, mut begin, recorded, begun_at) in reruns {
+            if let Some(pb::input::Kind::Http(h)) =
+                begin.input.as_mut().and_then(|i| i.kind.as_mut())
+            {
+                // The re-run writes a new TurnRecord, even for an old TurnBegin.
+                node.sealer
+                    .migrate_ingress_key(h)
+                    .map_err(|e| node.start_failure(StartError::Corrupt(e.to_string())))?;
+            }
             let input = begin.input.clone().unwrap_or_default();
             let mut reply = None;
             let mut subject = None;
@@ -1291,19 +1298,34 @@ impl Node {
                         rerun_closes.insert(c.connection.clone());
                     }
                 }
-                Some(pb::input::Kind::Http(h)) if !h.idempotency_key.is_empty() => {
-                    let waiter = Arc::new(Waiter::default());
-                    let entry = (actor.clone(), h.idempotency_key.clone());
-                    lock(&node.inflight).insert(
-                        entry.clone(),
-                        Inflight {
-                            request_hash: h.request_hash.clone(),
-                            waiter: waiter.clone(),
-                        },
-                    );
-                    let (tx, rx) = oneshot::channel();
-                    reply = Some(tx);
-                    node.complete_later(rx, waiter, Some(entry), None);
+                Some(pb::input::Kind::Http(h)) => {
+                    subject = h.subject().map(str::to_owned);
+                    // Even a plain, not yet resealed input must not reclaim
+                    // the erased key in the in-flight map.
+                    let erased = subject.as_ref().is_some_and(|s| {
+                        lock(&node.erasure_marks)
+                            .predates(s, Born::Lsn(begun_at))
+                            .is_some()
+                    });
+                    if !erased
+                        && let Some(key) = node
+                            .sealer
+                            .ingress_key(h)
+                            .map_err(|e| node.start_failure(StartError::Corrupt(e.to_string())))?
+                    {
+                        let waiter = Arc::new(Waiter::default());
+                        let entry = (actor.clone(), key);
+                        lock(&node.inflight).insert(
+                            entry.clone(),
+                            Inflight {
+                                request_hash: h.request_hash.clone(),
+                                waiter: waiter.clone(),
+                            },
+                        );
+                        let (tx, rx) = oneshot::channel();
+                        reply = Some(tx);
+                        node.complete_later(rx, waiter, Some(entry), None);
+                    }
                 }
                 _ => {}
             }

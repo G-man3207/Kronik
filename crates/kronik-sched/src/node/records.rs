@@ -141,7 +141,7 @@ fn source_error(error: LogError) -> ApiError {
             ErrorCode::Unavailable
         }
         // Only appends refuse a body; a read never returns this.
-        LogError::TooLarge { .. } => ErrorCode::Internal,
+        LogError::TooLarge { .. } | LogError::PlainIngressKey => ErrorCode::Internal,
     };
     ApiError::new(code, error.to_string())
 }

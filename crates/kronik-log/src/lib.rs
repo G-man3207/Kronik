@@ -180,6 +180,9 @@ pub enum LogError {
     /// fsync, and recover at the next start ([`rewrite_segment_marked`]).
     #[error("the rename of a rewritten segment is not durable: {0}")]
     RenameNotDurable(io::Error),
+    /// Older logs contain these duplicates. Only reject a new write.
+    #[error("a subject request must keep its ingress key only in the header")]
+    PlainIngressKey,
     /// An append whose body is over the record limit. Nothing was written,
     /// no LSN was used and the writer goes on: this is a refusal, not a
     /// storage failure.
@@ -193,9 +196,10 @@ pub enum LogError {
 
 impl LogError {
     /// Whether the error refused one record and left the log as it was
-    /// ([`LogError::TooLarge`]), so the writer is still healthy.
+    /// ([`LogError::TooLarge`] or [`LogError::PlainIngressKey`]), so the
+    /// writer is still healthy.
     pub fn is_refusal(&self) -> bool {
-        matches!(self, LogError::TooLarge { .. })
+        matches!(self, LogError::TooLarge { .. } | LogError::PlainIngressKey)
     }
 
     /// What this error stops, with its text: a writer stopped by a lost
@@ -1252,9 +1256,12 @@ impl Log {
         self.max_record
     }
 
-    /// Refuses a body over the record limit before it reaches the writer, so
+    /// Refuses an inadmissible record before it reaches the writer, so
     /// nothing is written and no LSN is used.
-    fn admit_size(&self, record: &Record) -> Result<(), LogError> {
+    fn admit_record(&self, record: &Record) -> Result<(), LogError> {
+        if record.plain_ingress_subject().is_some() {
+            return Err(LogError::PlainIngressKey);
+        }
         let bytes = record.encoded_len();
         if bytes > self.max_record {
             return Err(LogError::TooLarge {
@@ -1315,7 +1322,7 @@ impl Log {
     /// written.
     pub async fn append_all(&self, records: Vec<Record>) -> Result<Option<Lsn>, LogError> {
         for record in &records {
-            self.admit_size(record)?;
+            self.admit_record(record)?;
         }
         let mut waiting = Vec::with_capacity(records.len());
         for record in records {
@@ -1343,7 +1350,7 @@ impl Log {
     /// Appends a record; resolves with its LSN once it is fsynced. A body
     /// over the limit is refused ([`LogError::TooLarge`]) and not written.
     pub async fn append(&self, record: Record) -> Result<Lsn, LogError> {
-        self.admit_size(&record)?;
+        self.admit_record(&record)?;
         let (done, rx) = oneshot::channel();
         self.tx
             .send(Append {
@@ -1380,7 +1387,7 @@ impl Log {
         record: Record,
         authority: AuthLease,
     ) -> Result<Lsn, AuthorizedAppendError> {
-        self.admit_size(&record)?;
+        self.admit_record(&record)?;
         let slot = tokio::select! {
             biased;
             () = authority.cancelled() => return Err(AuthorizedAppendError::Authority(ApiError::new(

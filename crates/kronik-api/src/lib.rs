@@ -820,7 +820,7 @@ fn http_request_json(h: &pb::HttpInput) -> serde_json::Map<String, serde_json::V
         "params": h.param_values(),
         "headers": headers_json(&h.headers),
         "body": body_json(h.body.as_ref()),
-        "idempotency_key": h.idempotency_key,
+        "idempotency_key": h.idempotency_key_text(),
     });
     match v {
         serde_json::Value::Object(m) => m,

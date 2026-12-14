@@ -1763,6 +1763,7 @@ impl World {
             return self.violation(format!("node {node_id}: reading the log: {e}"));
         }
         let rebuilt = Self::new_store().and_then(|s| {
+            s.set_sealer(node.sealer().clone());
             s.apply(&records).map_err(|e| e.to_string())?;
             derived_state(&s, floor)
         });
@@ -1831,7 +1832,27 @@ impl World {
             }
             *last = t.logical_time_ms;
             match t.input.as_ref().and_then(|i| i.kind.as_ref()) {
-                Some(pb::input::Kind::Http(h)) if !h.idempotency_key.is_empty() => {
+                Some(pb::input::Kind::Http(h)) => {
+                    let key = match node.sealer().ingress_key(h) {
+                        Ok(Some(key)) => key,
+                        Ok(None) if h.idempotency_header.is_some() => {
+                            let key = self
+                                .st()
+                                .blobs
+                                .subject_requests
+                                .get(&h.request_hash)
+                                .cloned();
+                            let Some(key) = key else {
+                                return self
+                                    .violation(format!("unknown erased request at lsn {}", c.lsn));
+                            };
+                            key
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            return self.violation(format!("ingress key at lsn {}: {e}", c.lsn));
+                        }
+                    };
                     // The subject of the saved response, as the store takes
                     // it: the response's, else the request's.
                     let tagged = |body: Option<&pb::Body>, headers: &[pb::Header]| {
@@ -1853,7 +1874,7 @@ impl World {
                     .or_else(|| tagged(h.body.as_ref(), &h.headers));
                     let turn = (c.lsn, t.execution_id.clone(), t.logical_time_ms, subject);
                     if let Some((first, execution, time, subject)) =
-                        keys.insert((actor.to_string(), h.idempotency_key.clone()), turn)
+                        keys.insert((actor.to_string(), key.clone()), turn)
                     {
                         // An erasure deletes its subject's saved responses
                         // (docs/design/m8-privacy.md §6.3): a retry after it
@@ -1864,15 +1885,14 @@ impl World {
                             .is_some_and(|at| *at > first);
                         if forgotten {
                             self.event(format!(
-                                "{actor} key {} ran again at lsn {} after its subject's erasure",
-                                h.idempotency_key, c.lsn
+                                "{actor} key {key} ran again at lsn {} after its subject's erasure",
+                                c.lsn
                             ));
                         } else {
                             self.violation(format!(
-                                "{actor} key {} has turns at lsn {first} (execution {execution}, \
+                                "{actor} key {key} has turns at lsn {first} (execution {execution}, \
                                  time {time}, subject {subject:?}, its erasure at {:?}) and {} \
                                  (execution {}, time {})",
-                                h.idempotency_key,
                                 subject.as_ref().and_then(|s| erased.get(s)),
                                 c.lsn,
                                 t.execution_id,
@@ -1911,6 +1931,7 @@ impl World {
             Ok(s) => s,
             Err(e) => return self.violation(e),
         };
+        rebuilt.set_sealer(node.sealer().clone());
         if let Err(e) = rebuilt.apply(&records) {
             return self.violation(format!("rebuild: {e}"));
         }

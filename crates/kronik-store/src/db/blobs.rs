@@ -582,8 +582,7 @@ fn pin(
 /// The index work of one record (M26 §5.2), in the applier's transaction:
 /// every reference into `blobs`; the pins of an open turn's input (6) and of
 /// its recorded effects (7), unless the turn begins and ends in the batch
-/// (`closed`); a turn's record deletes them and replaces the pins of its
-/// saved idempotent response (4).
+/// (`closed`); a turn's record deletes them.
 pub(super) fn apply(
     tx: &Connection,
     lsn: Lsn,
@@ -611,22 +610,27 @@ pub(super) fn apply(
         Record::TurnRecord(t) => {
             apply_holds(tx, lsn, t)?;
             unpin_execution(tx, &t.execution_id)?;
-            if let (Some(actor), Some(pb::input::Kind::Http(h))) = (
-                t.actor.as_ref(),
-                t.input.as_ref().and_then(|input| input.kind.as_ref()),
-            ) && !h.idempotency_key.is_empty()
-            {
-                let owner = ingress_owner(&actor.kind, &actor.key, &h.idempotency_key);
-                tx.prepare_cached("DELETE FROM blob_pins WHERE source = ?1 AND owner = ?2")?
-                    .execute(params![source::INGRESS_KEY, owner])?;
-                let mut saved = Vec::new();
-                kronik_proto::blobs::outcome(t.outcome.as_ref(), &mut saved);
-                for r in saved {
-                    pin(tx, &r.hash, source::INGRESS_KEY, &owner, lsn, None)?;
-                }
-            }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Replaces the pins of a saved response (4) with the same key as its row.
+pub(super) fn pin_ingress(
+    tx: &Connection,
+    lsn: Lsn,
+    actor: &pb::ActorRef,
+    key: &str,
+    outcome: &pb::Outcome,
+) -> Result<(), StoreError> {
+    let owner = ingress_owner(&actor.kind, &actor.key, key);
+    tx.prepare_cached("DELETE FROM blob_pins WHERE source = ?1 AND owner = ?2")?
+        .execute(params![source::INGRESS_KEY, owner])?;
+    let mut saved = Vec::new();
+    kronik_proto::blobs::outcome(Some(outcome), &mut saved);
+    for r in saved {
+        pin(tx, &r.hash, source::INGRESS_KEY, &owner, lsn, None)?;
     }
     Ok(())
 }

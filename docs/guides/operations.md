@@ -3203,12 +3203,15 @@ daemon started on the directory with the log's hash and the state hash of
 v0.4.1 unchanged, isolated and continuous replays of the same root inputs
 showed no change, and a key-backed effect gave its recorded result.
 
-- **With privacy mode on.** The upgrade changes nothing of privacy: sealed
-  values stay sealed under the same keys, an erased subject stays unreadable
-  in the log, `state.db`, the snapshots, the bucket and a restore from it
-  with the new binary, `privacy status` reads the same, and `kronik privacy
-  reseal` works on the new binary. Turns that met an erased subject's data
-  are not verified: the check passes and counts them (`Unverifiable N
+- **With privacy mode on.** Sealed values stay sealed under the same keys.
+  Older versions also logged subject requests' `Idempotency-Key` in plain
+  text, even with privacy mode on (#1658). After upgrading, run
+  `kronik privacy reseal --reason 'remove old ingress keys'` to remove
+  these copies from closed segments. If the active segment holds any,
+  repeat after it closes. `kronik privacy status` now counts an erased
+  subject as pending while any of these copies remain. Turns that met an
+  erased subject's data are not verified: the check passes and counts them
+  (`Unverifiable N
   turns`), and the identity replays of the runbook count them the same way
   (`Unverifiable` in their summary, `summary.unverifiable` in the diff),
   however the replay is authorized. Those are expected; read the count, and

@@ -130,8 +130,8 @@ pub struct ErasureResponse {
     pub epoch: u64,
     /// The record's LSN; `null` for a dry run.
     pub lsn: Option<u64>,
-    /// The subject's values written in `off` mode that are still plain in
-    /// the log, until a reseal (§8).
+    /// The subject's values still plain in the log until a reseal (§8):
+    /// `off`-mode values and older records' plain ingress keys.
     pub plain_values: u64,
     /// When shipped keystore backups of this erasure expire
     /// (`erased_at + privacy.keystore_backup_retention`, §6.7). For a dry

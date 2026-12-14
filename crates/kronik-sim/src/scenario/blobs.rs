@@ -392,6 +392,12 @@ fn plain_hash(bytes: &[u8]) -> String {
 /// and 32 bytes), the same for every retry of a request.
 fn request_hash(input: &pb::HttpInput) -> Vec<u8> {
     let mut h = blake3::Hasher::new();
+    // Give each simulated client request its own fingerprint, even when
+    // two operations have the same body and the header is later erased.
+    if input.idempotency_header.is_some() {
+        h.update(input.idempotency_key_text().as_bytes());
+        h.update(b"\0");
+    }
     h.update(input.method.as_bytes());
     h.update(b"\0");
     h.update(input.path.as_bytes());
@@ -440,6 +446,9 @@ fn answer_text(r: &TurnResult) -> Result<String, String> {
 pub(super) struct BlobState {
     /// The blob store of the node that runs now.
     pub(super) store: Option<Arc<BlobStore>>,
+    /// The client's record of subject requests. The log check still needs
+    /// to count them after erasure, when it can no longer read the header.
+    pub(super) subject_requests: BTreeMap<Vec<u8>, String>,
     /// The first answer to each request.
     answers: BTreeMap<String, String>,
     /// The workload's collector passes, and the checks after them.
@@ -698,7 +707,11 @@ impl World {
             Ok(Ingress::Done(r)) => return Attempt::Answer(r),
             Ok(Ingress::Started(w) | Ingress::Joined(w)) => w,
             Err(e) => {
-                self.event(format!("ingress {}: {}", input.idempotency_key, e.code));
+                self.event(format!(
+                    "ingress {}: {}",
+                    input.idempotency_key_text(),
+                    e.code
+                ));
                 return Attempt::Again;
             }
         };
@@ -714,7 +727,7 @@ impl World {
                         Err(e) => {
                             self.event(format!(
                                 "{}: {} {}",
-                                input.idempotency_key, e.code, e.message
+                                input.idempotency_key_text(), e.code, e.message
                             ));
                             Attempt::Again
                         }
@@ -739,8 +752,22 @@ impl World {
         subject: Option<&str>,
     ) -> Option<Box<TurnResult>> {
         let mut input = op.input(actor);
-        input.idempotency_key = idem.to_owned();
+        if let Some(subject) = subject {
+            input.headers.push(pb::Header {
+                name: "Idempotency-Key".into(),
+                value: Some(pb::Sealable::new_plain(Some(subject.into()), idem)),
+            });
+            input.idempotency_header = Some(0);
+        } else {
+            input.idempotency_key = idem.to_owned();
+        }
         input.request_hash = request_hash(&input);
+        if subject.is_some() {
+            self.st()
+                .blobs
+                .subject_requests
+                .insert(input.request_hash.clone(), idem.to_owned());
+        }
         self.st().requests += 1;
         let mut attempt = 0u32;
         loop {

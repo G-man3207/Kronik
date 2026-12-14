@@ -231,10 +231,12 @@ async fn the_subject_from_a_header_or_jwt_tags_the_root_input() {
             ..GatewayConfig::default()
         },
     );
-    let mut req = post("/counter/a/increment", None, b"hello");
+    let mut req = post("/counter/a/increment", Some("key"), b"hello");
     req.peer = Some("10.1.2.3".parse().unwrap());
     req.headers.push(("X-User-Id".into(), "user:123".into()));
     let http = recorded(&by_header.handle(req).await).await;
+    assert!(http.idempotency_key.is_empty());
+    assert_eq!(http.idempotency_key_text(), "key");
     let pb::body::Value::Inline(body) = http.body.unwrap().value.unwrap() else {
         panic!("not inline")
     };
@@ -686,10 +688,18 @@ async fn a_configured_idempotency_header_is_the_only_one_read() {
         node.clone(),
         GatewayConfig {
             idempotency_header: "X-Idem".into(),
+            subject_from: SubjectFrom::parse("header:x-user-id"),
+            trusted_proxies: vec![kronik_gateway::IpNet::parse("10.0.0.0/8").unwrap()],
             ..GatewayConfig::default()
         },
     );
-    let mut first = post("/counter/a/increment", None, b"same");
+    let request = |body: &[u8]| {
+        let mut req = post("/counter/a/increment", Some("ignored"), body);
+        req.peer = Some("10.1.2.3".parse().unwrap());
+        req.headers.push(("X-User-Id".into(), "user:123".into()));
+        req
+    };
+    let mut first = request(b"same");
     first.headers.push(("X-Idem".into(), "k".into()));
     let a = gw.handle(first).await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
@@ -700,7 +710,7 @@ async fn a_configured_idempotency_header_is_the_only_one_read() {
         .unwrap()
         .unwrap()
         .turns;
-    let mut again = post("/counter/a/increment", None, b"same");
+    let mut again = request(b"same");
     again.headers.push(("x-idem".into(), "k".into()));
     let b = gw.handle(again).await;
     assert_eq!(b.body, a.body);
@@ -715,9 +725,7 @@ async fn a_configured_idempotency_header_is_the_only_one_read() {
         "a repeat with the configured header created another turn"
     );
     // The default name is not the configured header, so it is ignored.
-    let ignored = gw
-        .handle(post("/counter/a/increment", Some("k"), b"other"))
-        .await;
+    let ignored = gw.handle(request(b"other")).await;
     assert_eq!(
         ignored.status,
         200,

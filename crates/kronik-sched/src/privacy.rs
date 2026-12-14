@@ -266,11 +266,15 @@ impl Node {
         Ok(n)
     }
 
-    /// Plain (never sealed) values of `subject` in the log (§6.5).
+    /// Plain values in the log (§6.5), including the extra string older
+    /// writers stored even when the ingress header was sealed (#1658).
     async fn plain_values_of(&self, subject: &str) -> Result<u64, ApiError> {
         let mut n = 0u64;
         self.reader()
             .read(1, self.applied_lsn(), |mut c| {
+                if c.record.plain_ingress_subject() == Some(subject) {
+                    n += 1;
+                }
                 kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
                     if s.subject.as_deref() == Some(subject)
                         && matches!(s.value, Some(pb::sealable::Value::Plain(_)))
@@ -364,6 +368,11 @@ impl Node {
         }
         self.reader()
             .read(1, upto, |mut c| {
+                if let Some(subject) = c.record.plain_ingress_subject()
+                    && erased.contains(subject)
+                {
+                    pending.insert(subject.to_owned());
+                }
                 kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
                     if let Some(subject) = s.subject.as_ref()
                         && erased.contains(subject)

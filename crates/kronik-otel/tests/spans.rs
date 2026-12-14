@@ -1231,6 +1231,7 @@ fn no_needle_leaves_in_an_export_request() {
                 body: body(&format!("body-{N}")),
                 route: "/counter/{key}".into(),
                 idempotency_key: format!("idem-{N}"),
+                idempotency_header: None,
                 request_hash: N.as_bytes().to_vec(),
                 sealed_path: sealed(&format!("/counter/{N}")),
                 sealed_query: sealed(&format!("q={N}")),

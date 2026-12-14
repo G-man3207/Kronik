@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Subject requests no longer log a second, plain `Idempotency-Key`
+  (#1658).** Privacy mode now seals the only copy in the log. On upgrade,
+  run `kronik privacy reseal --reason 'remove old ingress keys'` on closed
+  segments to remove older copies, including those of erased subjects.
+  `privacy status` counts an erasure as pending while a copy remains.
+  Requests without a subject still record their keys in plain text.
+
 - **The cluster port limits connections and join requests (#1742).** The
   listener now shares the daemon's open-file budget, including during TLS,
   and closes idle connections after 3 seconds. Clients without certificates

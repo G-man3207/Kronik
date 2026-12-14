@@ -341,9 +341,6 @@ pub struct Store {
     /// Moves around a deferred SQL erasure ([`SqlCut`]). Separate from
     /// [`Self::apply_epoch`]: that one is the apply lock.
     sql_cut: Arc<SqlCut>,
-    /// Reads sealed SQL changesets (docs/design/m8-privacy.md §4, §6);
-    /// plain until the node sets its own.
-    sealer: Mutex<Arc<kronik_privacy::sealer::Sealer>>,
     /// Set by a `--no-pii` fork. Subject-tagged SQL changesets are
     /// pseudonymized with this as they are applied. Production leaves it
     /// unset, so recorded cells are applied as they are.
@@ -376,7 +373,6 @@ impl Store {
             apply_lock: Mutex::new(()),
             apply_epoch: AtomicU64::new(0),
             sql_cut,
-            sealer: Mutex::new(Arc::new(kronik_privacy::sealer::Sealer::plain())),
             sql_rewrite: Mutex::new(None),
             cow,
         });
@@ -394,9 +390,9 @@ impl Store {
         )
     }
 
-    /// The sealer that opens sealed SQL changesets when they are applied.
+    /// The sealer that opens SQL changesets and ingress keys at apply.
     pub fn set_sealer(&self, sealer: Arc<kronik_privacy::sealer::Sealer>) {
-        *lock(&self.sealer) = sealer;
+        self.db().sealer = sealer;
     }
 
     /// Pseudonymizes text and blob cells of subject-tagged SQL changesets
@@ -412,13 +408,9 @@ impl Store {
         lock(&self.sql_rewrite).clone()
     }
 
-    /// The sealer this store opens SQL changesets with.
+    /// The sealer this store opens SQL changesets and ingress keys with.
     pub fn sealer_arc(&self) -> Arc<kronik_privacy::sealer::Sealer> {
-        self.sealer()
-    }
-
-    fn sealer(&self) -> Arc<kronik_privacy::sealer::Sealer> {
-        lock(&self.sealer).clone()
+        self.db().sealer.clone()
     }
 
     /// Starts an overlay over `state.db` and every actor database used
@@ -859,7 +851,7 @@ impl Store {
                     )));
                 }
             };
-            match sealer.get_or_insert_with(|| self.sealer()).open(s) {
+            match sealer.get_or_insert_with(|| self.sealer_arc()).open(s) {
                 Opened::Value(b) => changesets.push((s.subject.clone(), b.into_owned())),
                 // An erased subject's changes are gone; its Erasure record,
                 // later in the log, deletes whatever rows remain (§6.3).
