@@ -1,8 +1,8 @@
 # 0159. Erasure defers foreign keys and refuses another subject's reference
 
 - **Status:** Accepted
-- **Date:** 2026-11-19, amended 2026-12-03 (points 4 to 7), 2026-12-07 (point 1)
-  and 2026-12-10 (point 1)
+- **Date:** 2026-11-19, amended 2026-12-03 (points 4 to 7), 2026-12-07,
+  2026-12-10 and 2026-12-14 (point 1)
 
 ## Context
 
@@ -33,6 +33,15 @@ Neither is an erasure of the subject.
    tables' deletes, so a child of the same subject is gone by then, whatever
    the tables are called (#1451). A failure that no table order avoids,
    such as a cycle of those actions, is a constraint (point 3).
+
+   An action that *succeeds* can also hide the child from its own delete
+   if the foreign key includes `_subject` (#1859). A child retagged with
+   NULL or a surviving default can even pass `foreign_key_check`. While
+   compiling the erasure deletes, the SQL authorizer returns `SQLITE_IGNORE`
+   for the assignment to `_subject` in SQLite's implicit updates. The
+   original tag still selects the child for deletion, even when the default
+   has no parent. Foreign keys stay on, and the check in point 2 still
+   protects other subjects' rows.
 2. Before the keys are destroyed, and before an `Erasure` record is
    appended, the same actors the apply would open are checked. If a row that
    is not the subject's references a row the erasure would delete, the call
@@ -119,6 +128,7 @@ Tests: `a_reference_committed_after_the_check_blocks_the_erasure`,
 `a_reference_an_open_turn_deletes_still_blocks_the_erasure` in `kronik-sched`
 (each restarts the node afterwards),
 `an_open_turn_that_may_hide_a_reference_blocks_the_erasure`,
-`trying_a_turns_sql_changes_nothing` and
-`a_same_subject_set_null_child_erases_in_any_table_order` in `kronik-store`, and
+`trying_a_turns_sql_changes_nothing`,
+`a_same_subject_set_null_child_erases_in_any_table_order` and the
+`erasure_set_` tests in `kronik-store`, and
 `a_turn_failed_by_an_erasure_is_unverifiable` in `kronik-fork`.

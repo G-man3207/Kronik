@@ -120,6 +120,8 @@ struct Stmt {
 
 struct Shared {
     host: bool,
+    /// A host DELETE must still find its subject after a foreign-key action.
+    erasing: bool,
     migrate: bool,
     dml_seen: bool,
     stmt: Stmt,
@@ -348,6 +350,15 @@ fn authorize(s: &mut Shared, ctx: &AuthContext<'_>) -> Authorization {
         }
     }
     if s.host {
+        // SQLite compiles SET NULL and SET DEFAULT as UPDATEs even with
+        // triggers off. Ignore just the assignment to `_subject`, so the
+        // child's own DELETE still matches it in either table order (#1859).
+        if s.erasing
+            && let AuthAction::Update { column_name, .. } = &ctx.action
+            && is_subject_column(column_name)
+        {
+            return Authorization::Ignore;
+        }
         return Authorization::Allow;
     }
     let internal = is_kronik_reserved;
@@ -648,6 +659,7 @@ impl SqlActor {
 
         let shared = Arc::new(Mutex::new(Shared {
             host: true,
+            erasing: false,
             migrate: false,
             dml_seen: false,
             stmt: Stmt::default(),
@@ -1933,7 +1945,10 @@ impl SqlActor {
                     .map_err(|e| e.to_string())?;
                 // Nested RELEASE does not check; a violation already present is not this erasure's.
                 let before = foreign_key_violations(&self.conn)?;
-                let mut n = delete_subject_rows(&self.conn, &tables, subject)?;
+                lock(&self.shared).erasing = true;
+                let deleted = delete_subject_rows(&self.conn, &tables, subject);
+                lock(&self.shared).erasing = false;
+                let mut n = deleted?;
                 n += rows_without_subject_column(&self.conn, subject)?;
                 self.conn
                     .execute(
