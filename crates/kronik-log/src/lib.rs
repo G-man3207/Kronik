@@ -663,7 +663,7 @@ fn scan_entries<E: From<LogError>>(
         last,
     })
 }
-/// The callback of a scan that decodes no record (`from` past the end).
+/// The callback of a scan that needs only the segment metadata.
 fn no_records(_: Committed) -> Result<(), LogError> {
     Ok(())
 }
@@ -1043,6 +1043,79 @@ async fn create_segment(env: &Env, cfg: &LogConfig, start_lsn: Lsn) -> Result<Se
     })
 }
 
+/// What recovery can use of the active segment, without changing it.
+/// Only a torn create returns `None`. Recovery recreates it at `start`.
+fn scan_active(
+    cfg: &LogConfig,
+    path: &Path,
+    start: Lsn,
+    image: &[u8],
+) -> Result<Option<SegmentScan>, LogError> {
+    let Some(header) = parse_header(image) else {
+        if start <= cfg.acknowledged_through {
+            // A segment is created, header fsynced, before its
+            // first record; this one held an acknowledged record.
+            return Err(corrupt(format!(
+                "segment {} has no valid header, but lsn {start} in it was \
+                 acknowledged and applied; nothing was truncated",
+                path.display()
+            )));
+        }
+        let header_len = header_len(&cfg.branch);
+        if image.len() > header_len {
+            // A longer file can hold records apply has not reached.
+            return Err(corrupt(format!(
+                "segment {} has no valid header and is {} bytes, longer than a header \
+                 ({header_len} bytes); a header failure on a file that can hold a \
+                 record is corruption, not a torn create, and nothing was truncated",
+                path.display(),
+                image.len()
+            )));
+        }
+        return Ok(None);
+    };
+    if header.start_lsn != start || header.branch != cfg.branch {
+        return Err(corrupt(format!(
+            "segment {} has start lsn {} and branch {:?}",
+            path.display(),
+            header.start_lsn,
+            header.branch
+        )));
+    }
+    // A CRC-valid body that does not decode is corrupt, not a
+    // torn tail, including below the applied LSN. Decode every
+    // entry so open refuses it and leaves the file alone.
+    let scan = scan_entries(image, &header, header.start_lsn, Lsn::MAX, no_records)?;
+    // Kind 255 consumes no LSN, so a CRC-valid one must not
+    // license truncating an acknowledged suffix.
+    if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {
+        return Err(corrupt(format!(
+            "the active segment {} is invalid at offset {} (lsn {}), \
+             but records through lsn {} were acknowledged and \
+             applied: an acknowledged record is damaged, not a torn \
+             tail, and nothing was truncated. Keep the data \
+             directory; restore it from a shipped copy or a backup",
+            path.display(),
+            scan.valid_end,
+            scan.next_lsn,
+            cfg.acknowledged_through
+        )));
+    }
+    Ok(Some(scan))
+}
+
+/// The next LSN as [`Log::open`] would find it, for offline snapshot
+/// selection. Read only the active segment from [`segment_starts`] and
+/// leave any torn header or tail for the open to repair.
+pub fn recovery_next_lsn(cfg: &LogConfig, starts: &[Lsn]) -> Result<Lsn, LogError> {
+    let Some(&start) = starts.last() else {
+        return Ok(cfg.first_lsn);
+    };
+    let path = cfg.dir.join(segment_name(start));
+    let image = std::fs::read(&path)?;
+    Ok(scan_active(cfg, &path, start, &image)?.map_or(start, |scan| scan.next_lsn))
+}
+
 /// Opens the segments in `cfg.dir`, makes what the page cache holds durable
 /// and truncates a torn tail durably (see the module comment): the active
 /// segment and what was found.
@@ -1084,30 +1157,7 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
         Some(&start) => {
             let path = cfg.dir.join(segment_name(start));
             let image = read_file(env, path.clone()).await?;
-            // A complete header is this long. Anything past it can be a record.
-            let header_len = header_len(&cfg.branch);
-            match parse_header(&image) {
-                None if start <= cfg.acknowledged_through => {
-                    // A segment is created, header fsynced, before its
-                    // first record; this one held an acknowledged record.
-                    return Err(corrupt(format!(
-                        "segment {} has no valid header, but lsn {start} in it was \
-                             acknowledged and applied; nothing was truncated",
-                        path.display()
-                    )));
-                }
-                None if image.len() > header_len => {
-                    // Fsynced before the first record. A longer file whose
-                    // header does not check can hold records apply has not
-                    // reached; do not replace it or reuse its start LSN.
-                    return Err(corrupt(format!(
-                        "segment {} has no valid header and is {} bytes, longer than a header \
-                             ({header_len} bytes); a header failure on a file that can hold a \
-                             record is corruption, not a torn create, and nothing was truncated",
-                        path.display(),
-                        image.len()
-                    )));
-                }
+            match scan_active(cfg, &path, start, &image)? {
                 None => {
                     // Not longer than a header, so it cannot hold a record:
                     // a torn create, or a header-sized file whose check
@@ -1120,19 +1170,7 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                     }
                     (create_segment(env, cfg, start).await?, start)
                 }
-                Some(h) => {
-                    if h.start_lsn != start || h.branch != cfg.branch {
-                        return Err(corrupt(format!(
-                            "segment {} has start lsn {} and branch {:?}",
-                            path.display(),
-                            h.start_lsn,
-                            h.branch
-                        )));
-                    }
-                    // A CRC-valid body that does not decode is corrupt, not a
-                    // torn tail, including below the applied LSN. Decode every
-                    // entry so open refuses it and leaves the file alone.
-                    let scan = scan_entries(&image, &h, h.start_lsn, Lsn::MAX, no_records)?;
+                Some(scan) => {
                     last_record = scanned_last(start, &scan);
                     // Header fsynced, no record yet: the applied head is still
                     // the previous segment's. A later apply does not publish it.
@@ -1140,21 +1178,6 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                         && let Some(&prev) = starts.iter().rev().nth(1)
                     {
                         last_record = last_record_in(env, &cfg.dir, prev).await?;
-                    }
-                    // Kind 255 consumes no LSN, so a CRC-valid one must not
-                    // license truncating an acknowledged suffix.
-                    if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {
-                        return Err(corrupt(format!(
-                            "the active segment {} is invalid at offset {} (lsn {}), \
-                                 but records through lsn {} were acknowledged and \
-                                 applied: an acknowledged record is damaged, not a torn \
-                                 tail, and nothing was truncated. Keep the data \
-                                 directory; restore it from a shipped copy or a backup",
-                            path.display(),
-                            scan.valid_end,
-                            scan.next_lsn,
-                            cfg.acknowledged_through
-                        )));
                     }
                     if scan.ends_with_footer {
                         // Junk past the applied LSN: truncate it so a later
