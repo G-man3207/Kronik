@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL erasure keeps a child's subject until it deletes the row (#1859).**
+  When a foreign key includes `_subject`, `ON DELETE SET NULL` or `SET
+  DEFAULT` could leave the child under no subject or another subject, or
+  stop recovery if the default had no parent. Erasure now deletes the
+  child in either table order. This does not identify rows already
+  retagged by an earlier release.
+
 - **Idle nodes retry snapshot cleanup after erasure (#1858).** A clean
   snapshot could hide older copies that still held erased SQL rows.
   The daemon now checks for those copies at startup and when it reuses

@@ -457,6 +457,105 @@ fn a_same_subject_set_null_child_erases_in_any_table_order() {
     }
 }
 
+/// Issue #1859: a successful action must not move a child out of reach of
+/// its own DELETE. Read all rows, not just those still tagged `user:1`.
+fn check_subject_action(child: &str, schema: &[&str], inserts: &[&str]) {
+    let sealer = sealer_on(5);
+    let turns = guest_turns(&[schema, inserts]);
+    let mut log = vec![
+        turn(1, &turns[0].ddl, Vec::new()),
+        turn(2, &[], sealable_changes(turns[1].changesets.clone())),
+    ];
+    sealer
+        .seal_record(&mut log[1].record, &|b| b.fill(9), 2)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let live = file_store(dir.path());
+    live.set_sealer(sealer.clone());
+    live.apply(&log).unwrap();
+    let lines = format!("SELECT body, _subject FROM {child} ORDER BY id");
+    let kept = [
+        ("other".to_owned(), Some("user:2".to_owned())),
+        ("unowned".to_owned(), None),
+    ];
+    let before = select::<String, Option<String>>(&live, &lines);
+    assert_eq!(before[0], ("line-secret".into(), Some("user:1".into())));
+    assert_eq!(before[1..], kept);
+    assert_eq!(live.erasure_blocked("user:1").unwrap(), None);
+
+    let version = sealer.erase("user:1", 3).unwrap();
+    log.push(erasure_of(3, "user:1", version));
+    live.apply(&log[2..]).unwrap();
+    assert_eq!(
+        select::<String, Option<String>>(&live, &lines),
+        kept,
+        "{schema:?}"
+    );
+    assert_eq!(
+        select::<String, i64>(
+            &live,
+            "SELECT _subject, count(*) FROM account GROUP BY _subject"
+        ),
+        [("user:2".into(), 1)]
+    );
+    assert_eq!(actor_applied(&live), 3);
+    let hash = actor_hash(&live);
+    drop(live);
+
+    let restarted = file_store(dir.path());
+    restarted.set_sealer(sealer.clone());
+    restarted.apply(&from_log(&log[2..])).unwrap();
+    assert_eq!(actor_hash(&restarted), hash);
+    let rebuilt = store_after(&sealer, &from_log(&log));
+    assert_eq!(actor_hash(&rebuilt), hash);
+    assert_eq!(actor_applied(&rebuilt), 3);
+}
+
+#[test]
+fn erasure_set_null_keeps_the_subject_until_the_child_is_deleted() {
+    for child in ["line", "a_line"] {
+        let schema = [
+            "CREATE TABLE account (id INTEGER, _subject TEXT, PRIMARY KEY (id, _subject))",
+            &format!(
+                "CREATE TABLE {child} (id INTEGER PRIMARY KEY, account_id INTEGER, body TEXT, \
+                 _subject TEXT, FOREIGN KEY (account_id, _subject) \
+                 REFERENCES account(id, _subject) ON DELETE SET NULL)"
+            ),
+        ];
+        let inserts = [
+            "INSERT INTO account VALUES (1, 'user:1'), (2, 'user:2')",
+            &format!(
+                "INSERT INTO {child} VALUES (10, 1, 'line-secret', 'user:1'), \
+                 (20, 2, 'other', 'user:2'), (30, NULL, 'unowned', NULL)"
+            ),
+        ];
+        check_subject_action(child, &schema, &inserts);
+    }
+}
+
+#[test]
+fn erasure_set_default_neither_retags_the_child_nor_needs_a_default_parent() {
+    for child in ["line", "a_line"] {
+        for default in ["nobody", "user:2"] {
+            let schema = [
+                "CREATE TABLE account (id TEXT PRIMARY KEY, _subject TEXT)",
+                &format!(
+                    "CREATE TABLE {child} (id INTEGER PRIMARY KEY, body TEXT, \
+                     _Subject TEXT DEFAULT '{default}' REFERENCES account(id) ON DELETE SET DEFAULT)"
+                ),
+            ];
+            let inserts = [
+                "INSERT INTO account VALUES ('user:1', 'user:1'), ('user:2', 'user:2')",
+                &format!(
+                    "INSERT INTO {child} VALUES (10, 'line-secret', 'user:1'), \
+                     (20, 'other', 'user:2'), (30, 'unowned', NULL)"
+                ),
+            ];
+            check_subject_action(child, &schema, &inserts);
+        }
+    }
+}
+
 type FkRows = (Vec<(i64, String)>, Vec<(i64, i64, String)>);
 
 fn guest_turns(turns: &[&[&str]]) -> Vec<TurnSql> {

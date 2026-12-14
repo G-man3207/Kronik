@@ -1026,6 +1026,35 @@ const FK_SCHEMA: &[&str] = &[
 /// and stays up.
 #[test]
 fn a_parent_child_erasure_survives_restart() {
+    check_parent_child_erasure(
+        FK_SCHEMA,
+        &[
+            "INSERT INTO account(id, _subject) VALUES (1, 'user:1')",
+            "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:1')",
+            "INSERT INTO account(id, _subject) VALUES (2, 'user:2')",
+            "INSERT INTO line(id, account_id, _subject) VALUES (2, 2, 'user:2')",
+        ],
+    );
+}
+
+/// Issue #1859: there is no account for the default. Applying the durable
+/// Erasure must delete the child, not leave a dangling reference and stop.
+#[test]
+fn a_missing_default_parent_does_not_stop_erasure_or_restart() {
+    check_parent_child_erasure(
+        &[
+            "CREATE TABLE account (id TEXT PRIMARY KEY, _subject TEXT)",
+            "CREATE TABLE line (id INTEGER PRIMARY KEY, _subject TEXT DEFAULT 'nobody' \
+             REFERENCES account(id) ON DELETE SET DEFAULT)",
+        ],
+        &[
+            "INSERT INTO account VALUES ('user:1', 'user:1'), ('user:2', 'user:2')",
+            "INSERT INTO line VALUES (1, 'user:1'), (2, 'user:2')",
+        ],
+    );
+}
+
+fn check_parent_child_erasure(schema: &[&str], inserts: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     {
         let rt = fk_runtime();
@@ -1038,17 +1067,7 @@ fn a_parent_child_erasure_survives_restart() {
             .await
             .unwrap();
             let authority = node.local_operator_authority().unwrap();
-            load_fk(
-                &node,
-                FK_SCHEMA,
-                &[
-                    "INSERT INTO account(id, _subject) VALUES (1, 'user:1')",
-                    "INSERT INTO line(id, account_id, _subject) VALUES (1, 1, 'user:1')",
-                    "INSERT INTO account(id, _subject) VALUES (2, 'user:2')",
-                    "INSERT INTO line(id, account_id, _subject) VALUES (2, 2, 'user:2')",
-                ],
-            )
-            .await;
+            load_fk(&node, schema, inserts).await;
             node.erase_subject("user:1", audit(), false, authority)
                 .await
                 .unwrap();

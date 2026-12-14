@@ -4753,7 +4753,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "integer"
     },
     "plain_values": {
-      "description": "The subject's values written in `off` mode that are still plain in\nthe log, until a reseal (§8).",
+      "description": "The subject's values still plain in the log until a reseal (§8):\n`off`-mode values and older records' plain ingress keys.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
