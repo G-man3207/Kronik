@@ -31,6 +31,8 @@ pub const SERVER_NAME: &str = "kronik-cluster";
 /// The largest body on every path except `POST /raft`, and the largest
 /// answer except `/records/<shard>`'s ([`answer_limit`]).
 pub const MAX_BODY: usize = 64 << 20;
+/// The port's 400 response when the request exceeds its body limit.
+pub const BODY_TOO_LARGE: &[u8] = b"body too large";
 /// Requests one connection may have open at once, in either direction. A
 /// member's link posts one frame at a time and every call has a connection
 /// of its own, so a peer uses one. Without a bound, one connection without a
@@ -354,7 +356,7 @@ async fn request(
     };
     let body = match read_body(req.into_body(), limit).await {
         Ok(b) => b,
-        Err(TransportError::TooLarge(_)) => return (400, Bytes::from_static(b"body too large")),
+        Err(TransportError::TooLarge(_)) => return (400, Bytes::from_static(BODY_TOO_LARGE)),
         Err(e) => return (400, Bytes::from(e.to_string())),
     };
     match (path.as_str(), from) {

@@ -404,8 +404,12 @@ ADR 0171 records the decisions; this is how they run.
    ask every shard ([ADR 0176](../adr/0176-lists-ask-every-shard.md)):
    `GET /v1/actors` merges each shard's page after the same `kind/key`;
    `GET /v1/dead-letters` lists shard 0's dead letters, then shard 1's,
-   and so on, and goes on after the shard and LSN of its `after` id; a
-   resend goes to the dead letter's shard (`/resend/<s>`), audited on
+   and so on, and goes on after the shard and LSN of its `after` id.
+   Reads of an actor, a turn or a page of dead letters on another member
+   carry shard 0's full scrub inventory. Shard 0 checks the encoded size of
+   `/api/<s>` before sending it. A request over 64 MiB, counting names and
+   framing as well as values, gets `PAYLOAD_TOO_LARGE` (#1740). A resend
+   goes to the dead letter's shard (`/resend/<s>`), audited on
    shard 0. An operator's send to another shard's actor and a resend
    there carry the name of the caller's token, which that shard's leader
    looks up in its member's copy of the token store (§5) before it queues

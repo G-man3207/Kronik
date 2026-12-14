@@ -2542,6 +2542,40 @@ fn api_error(e: &ApiError) -> kronik_api::ApiResponse {
     }
 }
 
+/// A read of a shard another member leads (`/api/<shard>`). The inventory
+/// limit counts only values. The port also counts their names, the rest of
+/// the read and the protobuf framing (#1740).
+async fn forward_read(
+    shard: u32,
+    read: ApiRead,
+    post: impl AsyncFnOnce(Bytes) -> Result<(u16, Bytes), Unanswered>,
+) -> kronik_api::ApiResponse {
+    use prost::Message as _;
+    let too_large = || {
+        api_error(
+            &ApiError::new(
+                ErrorCode::PayloadTooLarge,
+                format!("the read of shard {shard} is too large for the cluster port"),
+            )
+            .with_hint(
+                "The whole request must fit in 64 MiB, including shard 0's scrub inventory. \
+                 Sending the same read again with this inventory will fail.",
+            ),
+        )
+    };
+    if read.encoded_len() > transport::MAX_BODY {
+        return too_large();
+    }
+    let body = Bytes::from(read.encode_to_vec());
+    drop(read);
+    let answer = post(body).await;
+    if matches!(&answer, Ok((400, body)) if body.as_ref() == transport::BODY_TOO_LARGE) {
+        return too_large();
+    }
+    let lost = format!("the leader of shard {shard} did not answer; retry shortly");
+    api_reply(shard, answer, lost)
+}
+
 /// What the API answers for `answer` of the leader of `shard` to a read or
 /// a resend it sent there (`/api/<shard>`, `/resend/<shard>`): one too large
 /// for the cluster port is `PAYLOAD_TOO_LARGE` (#1647), and none at all is
@@ -2731,7 +2765,6 @@ impl kronik_api::ApiShards for Router {
         pii: bool,
         secrets: kronik_api::SecretInventory,
     ) -> BoxFuture<'static, kronik_api::ApiResponse> {
-        use prost::Message as _;
         if let Some(node) = self.running.node(shard) {
             return Box::pin(async move {
                 kronik_api::Api::read_shard(node, &path, &query, pii, secrets).await
@@ -2758,12 +2791,12 @@ impl kronik_api::ApiShards for Router {
                     })
                     .collect(),
             };
-            let body = Bytes::from(read.encode_to_vec());
             let path = format!("/api/{shard}");
             let wait = Some(REQUEST_TIMEOUT);
-            let answer = call_leader(&member, tls, shard, &leader, &path, body, wait).await;
-            let lost = format!("the leader of shard {shard} did not answer; retry shortly");
-            api_reply(shard, answer, lost)
+            forward_read(shard, read, async |body| {
+                call_leader(&member, tls, shard, &leader, &path, body, wait).await
+            })
+            .await
         })
     }
 }
@@ -6860,6 +6893,77 @@ mod tests {
         let refused = run_body(jobs(transport::MAX_BODY - 9), 1).map(|b| b.len());
         let refused = refused.unwrap_err();
         assert_eq!(refused.code, ErrorCode::PayloadTooLarge, "{refused:?}");
+    }
+
+    /// #1740: the inventory cap counts values only. Names and framing can
+    /// put a read over the port's limit even below that cap.
+    #[tokio::test]
+    async fn a_shard_read_must_fit_with_its_whole_scrub_inventory() {
+        use kronik_sched::scrub::MAX_SECRET_PATTERN_BYTES;
+        use prost::Message as _;
+        let read = |size| ApiRead {
+            path: "/v1/actors/counter/a/history".into(),
+            query: "limit=1".into(),
+            pii: true,
+            secrets: vec![WireSecret {
+                name: "token".into(),
+                value: vec![7; size],
+            }],
+        };
+        let ok = || {
+            let reply = WireResponse {
+                status: 200,
+                body: b"{}".to_vec(),
+                ..Default::default()
+            };
+            Ok((200, Bytes::from(reply.encode_to_vec())))
+        };
+        let res = forward_read(1, read(16), async |body| {
+            assert_eq!(ApiRead::decode(body).unwrap(), read(16));
+            ok()
+        })
+        .await;
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, b"{}");
+
+        let full = read(MAX_SECRET_PATTERN_BYTES);
+        let overhead = full.encoded_len() - MAX_SECRET_PATTERN_BYTES;
+        let fits = transport::MAX_BODY - overhead;
+        for oversized in [full, read(fits + 1)] {
+            let res =
+                forward_read(1, oversized, async |_| panic!("posted an oversized read")).await;
+            assert_eq!(res.status, 413);
+            let e: ApiError = serde_json::from_slice(&res.body).unwrap();
+            assert_eq!(e.code, ErrorCode::PayloadTooLarge);
+            assert!(!e.message.contains("retry"), "{e:?}");
+        }
+        let res = forward_read(1, read(fits), async |body| {
+            assert_eq!(body.len(), transport::MAX_BODY);
+            ok()
+        })
+        .await;
+        assert_eq!(res.status, 200);
+    }
+
+    /// #1740: recognize the port's refusal even if the sender thought
+    /// the request would fit. A lost leader still gets its own error.
+    #[tokio::test]
+    async fn a_shard_read_refused_for_size_is_payload_too_large() {
+        let res = forward_read(1, ApiRead::default(), async |_| {
+            Ok((400, Bytes::from_static(b"body too large")))
+        })
+        .await;
+        assert_eq!(res.status, 413);
+        let e: ApiError = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(e.code, ErrorCode::PayloadTooLarge);
+
+        let lost = forward_read(1, ApiRead::default(), async |_| {
+            Ok((503, Bytes::from_static(b"not the shard's leader")))
+        })
+        .await;
+        assert_eq!(lost.status, 503);
+        let e: ApiError = serde_json::from_slice(&lost.body).unwrap();
+        assert_eq!(e.code, ErrorCode::NotLeader);
     }
 
     /// #1647: a leader that answers a forwarded request with a response of
