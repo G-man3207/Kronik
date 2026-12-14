@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The log reader checks the deployment epoch in a rebase switch (#1753).**
+  A missing or zero epoch in the `Deployment` inside a `RebaseSwitch` now
+  gives `STORAGE_CORRUPT` before recovery can reset the configuration epoch.
+
 - **`kronik cluster leave` checks each shard's leader (#1738).** An empty
   or lagging replica on the leader of shard 0 could make the command tell
   the operator to stop another shard's only voter. The command now waits

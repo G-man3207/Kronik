@@ -154,9 +154,8 @@ fn state_rebase_turn_v1() {
 }
 
 /// `StateRebase`, kind 16: the switch.
-#[test]
-fn state_rebase_switch_v1() {
-    let record = Record::StateRebase(pb::StateRebase {
+fn state_rebase_switch(epoch: u64) -> Record {
+    Record::StateRebase(pb::StateRebase {
         rebase_id: "r-0123456789ab".into(),
         part: Some(pb::state_rebase::Part::Switch(pb::RebaseSwitch {
             base_lsn: 10,
@@ -166,7 +165,7 @@ fn state_rebase_switch_v1() {
             last_turn_lsn: 70,
             turns: 30,
             deployment: Some(pb::Deployment {
-                epoch: 5,
+                epoch,
                 kinds: vec![pb::KindVersion {
                     kind: "billing".into(),
                     code_hash: vec![7; 32],
@@ -190,8 +189,12 @@ fn state_rebase_switch_v1() {
                 wall_time_ms: 1_793_000_000_000,
             }),
         })),
-    });
-    let decoded = decoded("state-rebase-switch-v1", &record);
+    })
+}
+
+#[test]
+fn state_rebase_switch_v1() {
+    let decoded = decoded("state-rebase-switch-v1", &state_rebase_switch(5));
     assert!(decoded.turn().is_none());
     assert_eq!(
         decoded.rebase_switch().map(|(id, s)| (id, s.turns)),
@@ -668,6 +671,8 @@ fn configuration_records_need_a_positive_epoch() {
                 cause: pb::DeploymentCause::Deploy as i32,
                 ..Default::default()
             }),
+            // A rebase switch sets config_epoch from its deployment (#1753).
+            state_rebase_switch(epoch),
             Record::Grant(pb::Grant {
                 epoch,
                 op: pb::GrantOp::Grant as i32,
@@ -712,7 +717,7 @@ fn configuration_records_need_a_positive_epoch() {
     for record in records(0) {
         let err = Record::decode(record.kind(), &record.encode()).unwrap_err();
         assert!(
-            matches!(err, kronik_proto::DecodeError::Invalid { .. }),
+            matches!(err, kronik_proto::DecodeError::Invalid { what, .. } if what.ends_with(".epoch")),
             "{record:?}: {err}"
         );
     }

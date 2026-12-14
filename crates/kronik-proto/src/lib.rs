@@ -152,10 +152,7 @@ impl Record {
             }
             Record::EffectResult(m) => effect(m.effect.as_ref(), "EffectResult.effect"),
             Record::TurnRecord(m) => turn_record(m),
-            Record::Deployment(m) => {
-                epoch(m.epoch, "Deployment.epoch")?;
-                deployment(m)
-            }
+            Record::Deployment(m) => deployment(m),
             Record::Grant(m) => {
                 epoch(m.epoch, "Grant.epoch")?;
                 enum_value::<pb::GrantOp>(m.op, "Grant.op")?;
@@ -536,6 +533,7 @@ pub fn validate_secret_link(m: &pb::SecretLink) -> Result<(), DecodeError> {
 }
 
 fn deployment(m: &pb::Deployment) -> Result<(), DecodeError> {
+    epoch(m.epoch, "Deployment.epoch")?;
     enum_value::<pb::DeploymentCause>(m.cause, "Deployment.cause")?;
     for k in &m.kinds {
         if k.kind.is_empty() || k.code_hash.len() != 32 {
