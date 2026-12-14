@@ -218,9 +218,8 @@ pub struct MailboxRow {
     pub causal_key: pb::CausalKey,
     /// The lsn of the sending turn.
     pub lsn: Lsn,
-    /// The logical time the message was released at: its record's
-    /// `released_logical_time_ms` (#1653). `None` for a record from before
-    /// that field, whose message is ordered by its sent time.
+    /// The releasing record's `released_logical_time_ms` (#1653). Older
+    /// records and recomputed turns give `None`, so the sent time applies.
     pub released_ms: Option<u64>,
 }
 
@@ -2891,6 +2890,11 @@ pub fn message_input(
     }
 }
 
+/// A zero release time leaves the mailbox row ordered by its sent time.
+fn mailbox_release_ms(released: u64) -> Option<i64> {
+    (released > 0).then(|| i(released))
+}
+
 /// `released`: the record's `released_logical_time_ms`, 0 for none.
 fn mailbox_insert(
     tx: &Connection,
@@ -2917,7 +2921,7 @@ fn mailbox_insert(
         input.encode_to_vec(),
         causal.encode_to_vec(),
         input_subject(input),
-        (released > 0).then(|| i(released))
+        mailbox_release_ms(released)
     ])?;
     blobs::pin_message(tx, &m.message_id, input, lsn)?;
     Ok(())
@@ -3081,10 +3085,10 @@ fn resolve_timed_out_call(
                 "UPDATE timed_out_calls SET released_lsn = ?2 WHERE call_message_id = ?1",
             )?
             .execute(params![call_message_id, lsn])?;
-            if released > 0 {
-                tx.prepare_cached("UPDATE mailbox SET released_ms = ?2 WHERE message_id = ?1")?
-                    .execute(params![compensation, i(released)])?;
-            }
+            // Even a callee with no release time replaces the caller's
+            // provisional time on the held row (#1763).
+            tx.prepare_cached("UPDATE mailbox SET released_ms = ?2 WHERE message_id = ?1")?
+                .execute(params![compensation, mailbox_release_ms(released)])?;
             return Ok(());
         }
     } else if let Some(compensation) = &compensation {
@@ -4034,6 +4038,75 @@ mod tests {
             assert_eq!(db.orphans(false).unwrap().len(), 0, "{root}: resolved");
             assert!(db.released_compensation(&call_id, 2).unwrap().is_none());
         }
+    }
+
+    /// #1763: the base snapshot holds the caller's compensation. The callee
+    /// releases it on main and again in the shadow, where the recomputed
+    /// turn has no release time.
+    #[test]
+    fn a_recomputed_callee_clears_the_callers_release_time() {
+        let main = crate::Store::memory().unwrap();
+        let (mut caller, call_id, callee) = timed_out_caller("rebase-ok", true);
+        let failed = caller.turn_mut().unwrap();
+        failed.logical_time_ms = 3;
+        failed.released_logical_time_ms = 10;
+        main.apply(&[committed(1, caller)]).unwrap();
+        assert!(main.db().mailbox().unwrap().is_empty());
+        let base = tempfile::tempdir().unwrap();
+        main.snapshot_to(base.path()).unwrap();
+
+        let Record::TurnRecord(mut callee) = callee else {
+            unreachable!()
+        };
+        callee.logical_time_ms = 15;
+        callee.released_logical_time_ms = 20;
+        let original = committed(2, Record::TurnRecord(callee.clone()));
+        callee.released_logical_time_ms = 0;
+        let rebased = |part| {
+            Record::StateRebase(pb::StateRebase {
+                rebase_id: "r-1".into(),
+                part: Some(part),
+            })
+        };
+        let staged = pb::state_rebase::Part::Turn(pb::RebasedTurn {
+            fork_lsn: 1,
+            record: Some(callee),
+        });
+        let records = [original, committed(3, rebased(staged))];
+        main.apply(&records).unwrap();
+        assert_eq!(main.db().mailbox().unwrap()[0].released_ms, Some(20));
+
+        let switch = pb::state_rebase::Part::Switch(pb::RebaseSwitch {
+            base_lsn: 1,
+            first_turn_lsn: 3,
+            last_turn_lsn: 3,
+            turns: 1,
+            deployment: Some(pb::Deployment {
+                epoch: 2,
+                cause: pb::DeploymentCause::Rollback as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        main.apply_with(&[committed(4, rebased(switch))], &mut |c| {
+            let (id, sw) = c.record.rebase_switch().unwrap();
+            crate::rebase::shadow_for(
+                id,
+                sw,
+                c.lsn,
+                Some((1, base.path())),
+                &records,
+                main.sealer_arc(),
+            )
+        })
+        .unwrap();
+        let mailbox = main.db().mailbox().unwrap();
+        assert_eq!(mailbox.len(), 1);
+        assert_eq!(mailbox[0].released_ms, None);
+        assert_eq!(
+            main.db().released_compensation(&call_id, 3).unwrap(),
+            mailbox.into_iter().next()
+        );
     }
 
     /// #80/ADR 0124: a callee committed, then its subject was erased, then
