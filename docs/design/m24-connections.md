@@ -517,10 +517,13 @@ connection. It comes after the connection's admitted frames:
   needs is missing before its `TurnBegin`, or its output cannot be
   scrubbed) is followed at once by a host close with the cause
   `unavailable` (1013), which the owner's node admits from the row in
-  `state.db` (#1550). A close that left its `TurnBegin` open gets none: its
-  re-run at the next start closes the connection. Neither does a host close
-  that fails the same way: the next start, or on a shard above 0 the next
-  catch-up, closes that connection.
+  `state.db` (#1550). This replacement keeps the failed input's
+  `frames_written`, `frames_written_known` and `frames_received` (#1748).
+  History still shows which frames the gateway wrote and which it dropped.
+  If the turn left its `TurnBegin` open, its re-run at the next start
+  closes the connection instead. If the replacement itself fails without
+  a record, the connection closes at the next start or, on a shard above
+  0, at the next catch-up.
 - **After a restart:**
   - `Node::start` admits a host close (reason `restart`, code 1012,
     `frames_written` unknown, `restart_after_lsn` = the log's last LSN at

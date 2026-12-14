@@ -9,14 +9,16 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
-use common::{Reader, call, start_node, wasm};
+use common::{Reader, call, wasm};
 use kronik_api::Api;
+use kronik_core::env::Env;
 use kronik_core::ids::ActorRef;
 use kronik_proto::log::v1 as pb;
-use kronik_sched::Node;
 use kronik_sched::connections::RecordingTransport;
+use kronik_sched::{Node, NodeConfig, start_local};
 use serde_json::{Value, json};
 
 async fn get(api: &Api, path: &str) -> Value {
@@ -33,8 +35,18 @@ struct Room {
 }
 
 async fn room() -> Room {
+    room_with(NodeConfig::default()).await
+}
+
+async fn room_with(config: NodeConfig) -> Room {
     let dir = tempfile::tempdir().unwrap();
-    let node = start_node(dir.path()).await;
+    let node = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        dir.path(),
+        config,
+    )
+    .await
+    .unwrap();
     let api = Api::new(node.clone());
     let reader = Api::new(node.clone()).with_authenticator(Arc::new(Reader(node.clone())));
     let (status, v) = call(
@@ -297,6 +309,68 @@ async fn connections_are_listed_and_inspected() {
     )
     .await;
     assert_eq!(v["error"]["code"], "CONNECTION_NOT_FOUND", "{v}");
+}
+
+/// The welcome was written and two echoes were still queued when the client
+/// left. A close that fails before its record must not lose that distinction
+/// in the replacement close, the connection view or history (#1748).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unavailable_close_keeps_the_hubs_frame_counts() {
+    let r = room_with(NodeConfig {
+        test_fail_closes: Some(Arc::new(AtomicU32::new(1))),
+        ..NodeConfig::default()
+    })
+    .await;
+    let (id, client) = r.join("lobby", "ada").await;
+    let hub = r.node.hub();
+    r.until(&id, "the welcome", |v| v["frames"]["written"] == 1)
+        .await;
+    client.stall(true);
+    for text in ["echo one", "echo two"] {
+        hub.incoming(
+            &id,
+            pb::Frame {
+                kind: pb::frame::Kind::Text as i32,
+                data: Some(pb::Sealable::new_plain(None, text.as_bytes())),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    r.until(&id, "the queued echoes", |v| v["frames"]["queued"] == 2)
+        .await;
+    let written = hub.live_stats(&id).unwrap().frames_written;
+    client.client_close(Some((1000, "done".into())));
+    let v = r
+        .until(&id, "the replacement close", |v| v["state"] == "closed")
+        .await;
+    assert_eq!(v["closed"]["cause"], "unavailable");
+    assert_eq!(v["closed"]["code"], 1013);
+    let turn = get(
+        &r.api,
+        &format!("/v1/turns/{}", v["closed"]["turn_id"].as_str().unwrap()),
+    )
+    .await;
+    let close = &turn["input"]["close"];
+    assert_eq!(close["frames_written"], written);
+    assert_eq!(close["frames_received"], 2);
+    assert_eq!(close["reason"]["subject"], "user:ada");
+    assert_eq!(close["reason"]["value"]["text"], "");
+    assert_eq!(
+        v["frames"],
+        json!({"in": 2, "out": 3, "written": 1, "queued": 0, "dropped": 2, "unknown": 0})
+    );
+    let h = get(
+        &r.api,
+        &format!("/v1/actors/room/lobby/history?connection={id}"),
+    )
+    .await;
+    // Newest first: close, two echoes, welcome.
+    let turns = h["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 4, "{h}");
+    assert_eq!(turns[1]["connection_ops"][0]["fates"]["dropped"], 1);
+    assert_eq!(turns[2]["connection_ops"][0]["fates"]["dropped"], 1);
+    assert_eq!(turns[3]["connection_ops"][0]["fates"]["written"], 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

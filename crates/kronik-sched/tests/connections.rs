@@ -593,6 +593,19 @@ fn a_close_that_fails_without_a_record_closes_as_unavailable_once() {
     let closes = reply(&p.send("room/lobby", "closes", ""));
     assert!(closes.contains(&format!("{a} host 1013")), "{closes}");
 
+    // A restart close has no written count. If it needs a replacement,
+    // that count stays unknown, and the restart LSN stays off it (#1748).
+    let (c, _tc) = p.join("lobby", "cid");
+    fail.store(1, Ordering::SeqCst);
+    p.node.hub().close_host(&c, pb::CloseCause::Restart);
+    p.until("cid's replacement close", || {
+        p.row(&c).is_some_and(|r| r.closed_lsn.is_some())
+    });
+    let row = p.row(&c).unwrap();
+    assert_eq!(row.cause, Some(pb::CloseCause::Unavailable as i32));
+    assert_eq!(row.frames_written, None);
+    assert_eq!(row.restart_after_lsn, None);
+
     let (b, tb) = p.join("lobby", "bob");
     fail.store(2, Ordering::SeqCst);
     tb.client_close(Some((1000, "done".into())));
@@ -648,6 +661,7 @@ fn a_restart_closes_every_connection_the_last_process_held() {
     let Some(pb::connection_input::Event::Close(cl)) = c.event else {
         panic!()
     };
+    assert!(!cl.frames_written_known);
     assert_eq!(
         cl.reason.and_then(|r| r.subject).as_deref(),
         Some("user:ada")
