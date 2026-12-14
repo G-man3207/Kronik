@@ -920,14 +920,17 @@ fn doctor_queries_live_exports_and_warns_on_real_api_failures() {
 
 /// `GET path` on plain HTTP: the status line's code and the body.
 fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = TcpStream::connect(addr)
+        .unwrap_or_else(|e| panic!("connecting to {addr} for GET {path}: {e}"));
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
     )
-    .unwrap();
+    .unwrap_or_else(|e| panic!("writing GET {path} to {addr}: {e}"));
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream
+        .read_to_string(&mut response)
+        .unwrap_or_else(|e| panic!("reading GET {path} from {addr}: {e}"));
     let status = response.split_whitespace().nth(1).unwrap().parse().unwrap();
     let body = response
         .split_once("\r\n\r\n")
@@ -1046,24 +1049,25 @@ fn healthz_answers_while_the_node_runs() {
     let manifest = data.join(kronik_otel::cursor::Cursors::FILE);
     let unknown = b"{unknown truncated export state";
     std::fs::write(&manifest, unknown).unwrap();
-    let _serve = Serve::start(&[
-        "--data-dir",
-        data.to_str().unwrap(),
-        "--api-socket",
-        socket.to_str().unwrap(),
-        "--http-listen",
-        &format!("127.0.0.1:{}", free_port()),
-        "--admin-listen",
-        &admin,
-    ]);
-    let health = (0..600).find_map(|_| match TcpStream::connect(&admin) {
-        Ok(_) => Some(http_get(&admin, "/healthz")),
-        Err(_) => {
-            std::thread::sleep(Duration::from_millis(100));
-            None
-        }
-    });
-    let (status, body) = health.expect("the admin listener did not come up");
+
+    // A TCP connect can reach a different listener before this daemon binds
+    // the port. Wait for /v1/health on its private socket instead (#1795).
+    let mut serve = command();
+    serve
+        .args(["serve", "--data-dir"])
+        .arg(&data)
+        .arg("--api-socket")
+        .arg(&socket)
+        .args(["--http-listen", "127.0.0.1:0", "--admin-listen", &admin])
+        .env("KRONIK_LOG", "warn")
+        .stdout(Stdio::null());
+    let daemon = common::Daemon::spawn(dir.path(), serve);
+    // The node can serve its API even if the auxiliary admin bind failed.
+    let log = daemon.log();
+    assert!(!log.contains("cannot bind the admin listener"), "{log}");
+    assert!(log.contains("export_state"), "{log}");
+
+    let (status, body) = http_get(&admin, "/healthz");
     assert_eq!(status, 200, "{body}");
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["status"], "ok");
