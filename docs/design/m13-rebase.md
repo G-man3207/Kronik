@@ -64,6 +64,8 @@ parts:
   first_turn_lsn, last_turn_lsn, turns, deployment, diff_hash, audit}`: the
   switch. `deployment` is the code from here on (cause `ROLLBACK`,
   `rollback_of_epoch`, `proposal_id` = the rebase id, a new epoch).
+  As for a top-level `Deployment`, the log reader rejects an epoch of 0
+  with `STORAGE_CORRUPT` before the switch can reset `config_epoch`.
   `[first_turn_lsn, last_turn_lsn]` and `turns` name this rebase's
   `RebasedTurn` records.
 
