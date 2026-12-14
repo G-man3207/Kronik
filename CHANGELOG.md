@@ -23,6 +23,12 @@ until the v1.0 compatibility promise takes effect.
   and grounding table. The text diff lists targets even when every call
   was live. These calls already counted toward confidence.
 
+- **Recovered proposals show the policy for the saved diff (#1798).**
+  If a restart finds a newer diff beside an older proposal, Kronik
+  evaluates the saved diff under the current rules. When it requires
+  approval, `proposal status` suggests `kronik approve` even if the
+  previous diff was approved.
+
 - **Snapshots expire saved responses at the copied logical time
   (#1762).** A turn that committed during a snapshot could leave an
   expired response in the copy after retention deleted it from live

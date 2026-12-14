@@ -209,7 +209,7 @@ impl Proposals {
                 )
                 .await?;
             let (d, bytes, hash) = this.build(&id, &live, &options)?;
-            let policy = this.evaluate(&bytes)?;
+            let policy = evaluate(&this.node, &bytes)?;
             let denied = policy["outcome"] == "deny";
             let meta = Proposal {
                 id: id.clone(),

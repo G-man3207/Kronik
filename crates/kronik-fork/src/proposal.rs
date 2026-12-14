@@ -208,26 +208,29 @@ impl Proposal {
     /// describes another diff (#1708). `save` replaces `diff.json`, then
     /// `proposal.json`, so a process that stops between the two, or a diff
     /// write that fails once the record moved on, leaves them apart. The
-    /// record takes the file's hash, summary and verified LSN. Its sample
+    /// record takes the file's hash, summary and verified LSN. A proposal
+    /// evaluates that file under the rules in force, as `approve` does
+    /// (#1798). A plain fork still has no policy. The record's sample
     /// was the other diff's, so it keeps none, and an approval of the file
     /// holds for that diff alone. A file that does not parse is left to its
     /// readers, which refuse it. True when the record changed.
-    fn adopt_diff(&mut self, diff: &[u8]) -> bool {
+    fn adopt_diff(&mut self, node: &Node, diff: &[u8]) -> Result<bool, ApiError> {
         let hash = diff::diff_hash(diff);
         if hash == self.diff_hash {
-            return false;
+            return Ok(false);
         }
         let Ok(d) = serde_json::from_slice::<diff::Diff>(diff) else {
-            return false;
+            return Ok(false);
         };
-        let Ok(summary) = serde_json::to_value(&d.summary) else {
-            return false;
-        };
+        let summary = serde_json::to_value(&d.summary).map_err(internal)?;
+        if !self.plain_fork {
+            self.policy = evaluate(node, diff)?;
+        }
         self.diff_hash = hash;
         self.summary = summary;
         self.verified_through_lsn = d.summary.verified_through_lsn;
         self.sampled = None;
-        true
+        Ok(true)
     }
 
     /// What retention kept the replay from covering, and a saved diff that
@@ -482,6 +485,25 @@ fn approval_holds(
             && changed.iter().all(|t| a.targets.contains(t)))
 }
 
+/// The latest `Policy` record, or the defaults. Recovery needs the same
+/// rules as approval before `Proposals::open` has built the entries.
+fn current_rules(node: &Node) -> Result<(RuleSet, Option<pb::Policy>), ApiError> {
+    match node.store().db().policy().map_err(internal)? {
+        Some((_, p)) => {
+            let rules = RuleSet::parse_toml(&p.rules_toml)
+                .map_err(|e| internal(format!("the recorded policy no longer parses: {e}")))?;
+            Ok((rules, Some(p)))
+        }
+        None => Ok((RuleSet::defaults(), None)),
+    }
+}
+
+fn evaluate(node: &Node, diff_bytes: &[u8]) -> Result<Value, ApiError> {
+    let (rules, _) = current_rules(node)?;
+    let v: Value = serde_json::from_slice(diff_bytes).map_err(internal)?;
+    serde_json::to_value(rules.evaluate(&v)).map_err(internal)
+}
+
 impl Proposals {
     /// Loads the proposals and forks recorded under `data/branches/*`.
     pub fn open(node: Arc<Node>, data: PathBuf) -> Result<Proposals, ApiError> {
@@ -524,9 +546,13 @@ impl Proposals {
                 // (#1708): what is listed describes the diff on disk. A
                 // promoted record is final, with its deployment's verified
                 // LSN (#1608).
-                let adopted = meta.status != "promoted"
-                    && std::fs::read(e.path().join("diff.json"))
-                        .is_ok_and(|diff| meta.adopt_diff(&diff));
+                let adopted = if meta.status != "promoted"
+                    && let Ok(diff) = std::fs::read(e.path().join("diff.json"))
+                {
+                    meta.adopt_diff(&node, &diff)?
+                } else {
+                    false
+                };
                 if failed || adopted {
                     let bytes = serde_json::to_vec_pretty(&meta).map_err(internal)?;
                     write_atomic(&path, &bytes)?;
@@ -756,20 +782,7 @@ impl Proposals {
 
     /// The rules in force: the latest `Policy` record, else the defaults.
     pub fn rules(&self) -> Result<(RuleSet, Option<pb::Policy>), ApiError> {
-        match self.node.store().db().policy().map_err(internal)? {
-            Some((_, p)) => {
-                let rules = RuleSet::parse_toml(&p.rules_toml)
-                    .map_err(|e| internal(format!("the recorded policy no longer parses: {e}")))?;
-                Ok((rules, Some(p)))
-            }
-            None => Ok((RuleSet::defaults(), None)),
-        }
-    }
-
-    fn evaluate(&self, diff_bytes: &[u8]) -> Result<Value, ApiError> {
-        let (rules, _) = self.rules()?;
-        let v: Value = serde_json::from_slice(diff_bytes).map_err(internal)?;
-        serde_json::to_value(rules.evaluate(&v)).map_err(internal)
+        current_rules(&self.node)
     }
 
     /// Main's index over `(fork_lsn, to]`, read from the newest usable
@@ -1641,7 +1654,7 @@ impl Proposals {
             .await?;
         live.window_cut = p.window_cut.clone();
         let (d, bytes, hash) = self.build(id, &live, &p.options)?;
-        let policy = self.evaluate(&bytes)?;
+        let policy = evaluate(&self.node, &bytes)?;
         let denied = policy["outcome"] == "deny";
         if denied {
             // A rejected proposal keeps no copies (review M13).
@@ -1727,7 +1740,11 @@ impl Proposals {
             return Ok(());
         }
         let saved = std::fs::read(self.dir(&meta.id).join("diff.json")).ok();
-        let mut changed = saved.as_deref().is_some_and(|diff| meta.adopt_diff(diff));
+        let adopted = match &saved {
+            Some(diff) => meta.adopt_diff(&self.node, diff)?,
+            None => false,
+        };
+        let mut changed = adopted;
         // What the log recorded about the proposal, read under state.db's
         // guard, which goes before the policy is evaluated (the rules are
         // read from state.db too).
@@ -1783,7 +1800,9 @@ impl Proposals {
                 // As `approve` would have: under the policy in force, for
                 // the file the log's approval names, with the proposal's
                 // sample only when the proposal describes that file.
-                let policy = self.evaluate(bytes)?;
+                if !adopted {
+                    meta.policy = evaluate(&self.node, bytes)?;
+                }
                 let current = diff::diff_hash(bytes);
                 let sampled = (meta.diff_hash == current)
                     .then(|| meta.sampled.clone())
@@ -1791,11 +1810,10 @@ impl Proposals {
                 meta.approved = Some(Approved {
                     lsn,
                     diff_hash: current,
-                    outcome: policy["outcome"].as_str().unwrap_or("deny").to_owned(),
+                    outcome: meta.policy["outcome"].as_str().unwrap_or("deny").to_owned(),
                     targets: changed_targets(&d).into_iter().collect(),
                     sampled,
                 });
-                meta.policy = policy;
                 if meta.status == "evaluated" {
                     meta.status = "approved".into();
                 }
@@ -1832,7 +1850,7 @@ impl Proposals {
         markdown_format: bool,
         hide_credentials: bool,
     ) -> Result<Vec<u8>, ApiError> {
-        let (meta, bytes) = self.diff_bytes(id).await?;
+        let (meta, bytes) = self.diff_bytes(id, markdown_format).await?;
         if !markdown_format && !hide_credentials {
             return Ok(bytes);
         }
@@ -1851,7 +1869,7 @@ impl Proposals {
     /// bodies, state values or URL paths ([`markdown::summary`], M10); hosts
     /// show as the current `http:` grant patterns that match them.
     pub async fn diff_summary(&self, id: &str) -> Result<Vec<u8>, ApiError> {
-        let (meta, bytes) = self.diff_bytes(id).await?;
+        let (meta, bytes) = self.diff_bytes(id, true).await?;
         let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
         let policy = (!meta.policy.is_null()).then_some(&meta.policy);
         let config = self.node.config_now();
@@ -1862,9 +1880,13 @@ impl Proposals {
         Ok(markdown::summary(&d, policy, &grants).into_bytes())
     }
 
-    async fn diff_bytes(&self, id: &str) -> Result<(Proposal, Vec<u8>), ApiError> {
+    async fn diff_bytes(
+        &self,
+        id: &str,
+        with_policy: bool,
+    ) -> Result<(Proposal, Vec<u8>), ApiError> {
         self.refresh_preview_diff(id).await?;
-        let meta = self.get_any(id).await?;
+        let mut meta = self.get_any(id).await?;
         if let Some(e) = unfinished(&meta) {
             return Err(e);
         }
@@ -1876,6 +1898,12 @@ impl Proposals {
             ));
         }
         let bytes = std::fs::read(path).map_err(internal)?;
+        // A direct diff read need not follow a proposal read. Catch-up can
+        // also replace the file after get_any. Render the policy for these
+        // bytes without writing back a possibly superseded record.
+        if with_policy && !meta.plain_fork && meta.status != "promoted" {
+            meta.adopt_diff(&self.node, &bytes)?;
+        }
         Ok((meta, bytes))
     }
 
@@ -1944,7 +1972,7 @@ impl Proposals {
         // one the proposal was evaluated under: a policy set since then
         // (stricter, say) is what `promote` evaluates, and what the
         // approver saw (`kronik approve` after `kronik policy set`).
-        let policy = self.evaluate(&bytes)?;
+        let policy = evaluate(&self.node, &bytes)?;
         let mut approved = Approved {
             lsn: 0,
             diff_hash: current,
@@ -1995,7 +2023,7 @@ impl Proposals {
         rebase: bool,
     ) -> Result<(diff::Diff, Vec<u8>, Value), ApiError> {
         let (d, bytes, hash) = self.build(id, live, options)?;
-        let policy = self.evaluate(&bytes)?;
+        let policy = evaluate(&self.node, &bytes)?;
         let outcome = policy["outcome"].as_str().unwrap_or("deny").to_owned();
         let sampled = live.sampled();
         meta.verified_through_lsn = d.summary.verified_through_lsn;

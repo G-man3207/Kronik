@@ -574,8 +574,12 @@ This section is the contract for `kronik-policy`.
   between the two leaves the new diff beside the previous record. When
   the proposals load, and before one is read, approved or promoted, a
   record not yet promoted that names another diff takes the file's hash,
-  summary and `verified_through_lsn`, and no sample: its sample was the
-  other diff's (#1708). An approval the log holds for the file, recovered
+  summary and `verified_through_lsn`. It drops the other diff's sample
+  (#1708) and evaluates the file under the rules in force, as `approve`
+  does (#1798). Both Markdown views show that evaluation. If it requires
+  approval and no approval names the file's hash, `proposal status`
+  suggests `kronik approve` even if an earlier diff was approved.
+  An approval the log holds for the file, recovered
   after the process stopped before the proposal recorded it, names the
   file the same way, with the proposal's sample only when the proposal
   described the file. Without a sample, an approval holds for that exact
