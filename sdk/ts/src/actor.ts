@@ -23,9 +23,11 @@ export interface Timer {
 export interface ConnectionHandlers {
   /**
    * A client asks to open a connection: return `ctx.accept(...)` to accept
-   * it, or an HTTP response such as `ctx.status(403)` to refuse it. Frames
-   * sent here go out right after the handshake. Without this handler,
-   * opens are refused with 404.
+   * it, or an HTTP response such as `ctx.status(403)` to refuse it. If you
+   * accept, frames buffered with `ctx.connections.send` for this connection
+   * go out just after the handshake. Calling `ctx.connections.sendNow` on
+   * this connection traps and fails the turn. Without this handler, opens
+   * are refused with 404.
    */
   open?(req: OpenRequest, ctx: Ctx): OpenReply | Output | Promise<OpenReply | Output>;
   /** A frame from the client (WebSocket only). Without this handler, frames are rejected and become dead letters. */

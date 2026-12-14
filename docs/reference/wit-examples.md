@@ -172,26 +172,31 @@ state::set("label", b"known fixture data");
 
 ## connections
 
-These calls come from a component built for the world `actor-connections`
-(M24), in a turn that holds the connection: its `open` input's, or one this
-actor accepted earlier. `send`, `broadcast` and `close` are buffered until
-the turn commits. `send-now` sends at once and needs a grant of
-`connection:send-now`; after a crash it is never sent again, so handle
-`outcome-unknown`.
+In the `actor-connections` world (M24), `send`, `broadcast` and `close` are
+buffered until the turn commits. On the connection this turn opens,
+`send-now` traps and fails the turn. Use `send` in the
+[`open` handler](#connection-handler) to queue a welcome frame for delivery
+after the handshake. For any other well-formed id that does not name a
+live connection of this actor, `send-now` returns `closed`.
+
+In a `frame` handler, the actor has already accepted `event.connection`.
+With a grant of `connection:send-now`, you can stream a token before the
+buffered frames go out. After a crash the host never resends the token,
+so handle `outcome-unknown`.
 
 ```rust
-let conn = event.connection.clone();
-connections::send(&conn, &Frame::Text("welcome".into()));
-let message = Frame::Event(SseEvent {
-    event: "message".into(), id: "7".into(), data: "{\"seq\":7}".into(),
-});
-connections::broadcast(&members, &message);
+let conn = event.connection;
 match connections::send_now(&conn, &Frame::Text("tok 0".into())) {
     Ok(()) => {}
     Err(SendError::Closed) => { /* not sent: the client is gone or too slow */ }
     Err(SendError::OutcomeUnknown) => { /* after a crash: maybe sent, never resent */ }
     Err(SendError::Denied(reason)) => return Err(HandlerError::Failed(reason)),
 }
+connections::send(&conn, &Frame::Text("done".into()));
+let message = Frame::Event(SseEvent {
+    event: "message".into(), id: "7".into(), data: "{\"seq\":7}".into(),
+});
+connections::broadcast(&members, &message);
 connections::close(&conn, 1000, "bye");
 ```
 

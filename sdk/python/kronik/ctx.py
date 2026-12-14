@@ -422,13 +422,16 @@ class Timers:
 
 class ConnectionOps:
     """The WebSocket and SSE connections this actor accepted: `ctx.connections`
-    (see `kronik explain connections`). Only the actor whose open accepted a
-    connection sends on it or closes it. A frame to an id that is not a live
-    connection of this actor (it closed, was never accepted, or another actor
-    holds it) is recorded as dropped and never delivered, and shows in the
-    history; closing it does nothing, and send_now returns False. To reach
-    another actor's clients, send that actor a message. A frame is a Frame,
-    a str (text) or bytes (binary)."""
+    (see `kronik explain connections`). Only the actor that accepts a connection
+    can send on it or close it. On the connection this turn opens, `send_now`
+    traps and fails the turn. Use `send` to buffer a frame until after the
+    handshake. A frame is a Frame, a str (text) or bytes (binary).
+
+    For any other well-formed id that does not name a live connection of this
+    actor (it closed, was never accepted, or another actor holds it),
+    `send_now` returns False and `close` does nothing. History shows frames
+    to these ids as dropped. To reach another actor's clients, send that
+    actor a message."""
 
     def __init__(self, h):
         self._h = h

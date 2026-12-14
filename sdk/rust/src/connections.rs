@@ -183,12 +183,16 @@ impl OpenReply {
 
 /// The WebSocket and SSE connections this actor accepted: [`Ctx::connections`](crate::Ctx::connections).
 ///
-/// Only the actor whose open accepted a connection sends on it or closes it.
-/// A frame to an id that is not a live connection of this actor (it closed,
-/// was never accepted, or another actor holds it) is recorded as dropped and
-/// never delivered, and shows in the history; closing it does nothing, and
-/// [`send_now`](Connections::send_now) answers `Ok(false)`. To reach another
-/// actor's clients, send that actor a message.
+/// Only the actor that accepts a connection can send on it or close it.
+/// On the connection this turn opens, [`send_now`](Connections::send_now)
+/// traps and fails the turn. Use [`send`](Connections::send) to buffer a
+/// frame until after the handshake.
+///
+/// For any other well-formed id that does not name a live connection of this
+/// actor (it closed, was never accepted, or another actor holds it),
+/// `send_now` returns `Ok(false)` and `close` does nothing. History shows
+/// frames to these ids as dropped. To reach another actor's clients, send
+/// that actor a message.
 pub struct Connections {
     _private: (),
 }
