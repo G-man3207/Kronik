@@ -260,13 +260,7 @@ fn mapped(value: &Val, skip: bool, rewrite: &mut impl FnMut(&[u8]) -> Vec<u8>) -
         return value.clone();
     }
     match value {
-        Val::Text(text) => {
-            let bytes = rewrite(text.as_bytes());
-            match String::from_utf8(bytes) {
-                Ok(text) => Val::Text(text),
-                Err(err) => Val::Text(String::from_utf8_lossy(err.as_bytes()).into_owned()),
-            }
-        }
+        Val::Text(bytes) => Val::Text(rewrite(bytes)),
         Val::Blob(bytes) => Val::Blob(rewrite(bytes)),
         other => other.clone(),
     }

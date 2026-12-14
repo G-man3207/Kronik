@@ -2444,7 +2444,7 @@ fn note_sql_subjects(
         let Some(subject) = change
             .changeset
             .as_ref()
-            .and_then(|s| s.subject.as_deref())
+            .and_then(crate::sql::changeset_subject)
             .filter(|s| !s.is_empty())
         else {
             continue;

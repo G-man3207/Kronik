@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL erasure recognizes subject ids stored as blobs (#1759).**
+  A turn now fails if `_subject` is neither valid UTF-8 text nor NULL.
+  Erasure also removes rows that older writers tagged with the subject
+  id's bytes as a blob. Replay, reseal and `--no-pii` forks recognize
+  those rows under the subject id.
+
 - **SQL erasure keeps a child's subject until it deletes the row (#1859).**
   When a foreign key includes `_subject`, `ON DELETE SET NULL` or `SET
   DEFAULT` could leave the child under no subject or another subject, or

@@ -292,6 +292,7 @@ fn reseal_record(
             sealer.migrate_ingress_key(h).map_err(|e| e.to_string())?;
         }
     }
+    kronik_store::sql::repair_legacy_subjects(record);
     let mut sealed = 0u64;
     let mut tombs = 0u64;
     let mut err = None;
@@ -615,6 +616,7 @@ impl Node {
     ) -> Result<BTreeSet<String>, ApiError> {
         let mut out = BTreeSet::new();
         let read = self.reader().read(from, upto, |mut c| {
+            kronik_store::sql::repair_legacy_subjects(&mut c.record);
             kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
                 if let (Some(subject), Some(pb::sealable::Value::Plain(_))) = (&s.subject, &s.value)
                     && !erased.contains_key(subject)

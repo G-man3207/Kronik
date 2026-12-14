@@ -2315,12 +2315,13 @@ impl SqlActor {
             );
             let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = st
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| r.get::<_, Value>(0))
                 .map_err(|e| e.to_string())?;
             for row in rows {
-                let subject = row.map_err(|e| e.to_string())?;
+                let value = row.map_err(|e| e.to_string())?;
+                let subject = stored_subject(&value)?;
                 if !subject.is_empty() {
-                    out.insert(subject);
+                    out.insert(subject.to_owned());
                 }
             }
         }
@@ -2366,11 +2367,13 @@ pub struct TableRows {
     pub rows: Vec<Vec<Value>>,
 }
 
-fn val_text(v: Option<Val>) -> Option<String> {
-    match v {
-        Some(Val::Text(s)) => Some(s),
-        Some(Val::Null) | None => None,
-        Some(other) => Some(format!("{other:?}")),
+/// A stored, non-NULL tag. Older writers admitted a blob of the id's
+/// UTF-8 bytes. Index and mask those rows under the same id as text rows.
+fn stored_subject(value: &Value) -> Result<&str, String> {
+    match value {
+        Value::Text(s) => Ok(s),
+        Value::Blob(b) => std::str::from_utf8(b).map_err(|e| format!("invalid _subject: {e}")),
+        _ => Err("invalid _subject storage class".into()),
     }
 }
 
@@ -2423,9 +2426,10 @@ fn rewrite_subject_table(
     drop(st);
     let data_at = usize::from(!without_rowid);
     for row in rows {
-        let Some(Value::Text(subject)) = row.get(data_at + subject_at) else {
-            continue;
-        };
+        let tag = row
+            .get(data_at + subject_at)
+            .ok_or_else(|| format!("missing _subject in {table}"))?;
+        let subject = stored_subject(tag)?;
         let mut sets = Vec::new();
         let mut params: Vec<Value> = Vec::new();
         for (i, (name, _)) in cols.iter().enumerate() {
@@ -2504,8 +2508,22 @@ impl SqlActor {
             return Ok(self.default_subject.clone());
         };
         match c.op {
-            Op::Insert => Ok(val_text(c.new.get(i).cloned().flatten())),
-            Op::Delete => Ok(val_text(c.old.get(i).cloned().flatten())),
+            Op::Insert | Op::Delete => {
+                let image = if c.op == Op::Insert { &c.new } else { &c.old };
+                let invalid = || {
+                    format!(
+                        "subjects/invalid-subject: _subject in {} must be UTF-8 text or NULL",
+                        c.table
+                    )
+                };
+                match image.get(i).and_then(Option::as_ref) {
+                    Some(Val::Null) => Ok(None),
+                    Some(Val::Text(bytes)) => std::str::from_utf8(bytes)
+                        .map(|s| Some(s.to_owned()))
+                        .map_err(|_| invalid()),
+                    _ => Err(invalid()),
+                }
+            }
             Op::Update => {
                 // A REPLACE, or a DELETE and INSERT of the same key, is
                 // recorded as one UPDATE whose old values are one subject's
@@ -2644,9 +2662,16 @@ pub fn canonical_hash_raw(conn: &Connection) -> rusqlite::Result<String> {
     Ok(format!("b3:{}", &h.finalize().to_hex()[..16]))
 }
 
+/// Match both storage classes without casting the indexed column (#1759).
+/// Erasure, snapshot checks and foreign-key preflight must agree.
+const SUBJECT_IDS: &str = "(?1, CAST(?1 AS BLOB))";
+
 /// The statement [`SqlActor::erase_subject_at`] runs. Tests explain it.
 pub(crate) fn subject_delete_sql(table: &str) -> String {
-    format!("DELETE FROM {} WHERE _subject = ?1", quote_ident(table))
+    format!(
+        "DELETE FROM {} WHERE _subject IN {SUBJECT_IDS}",
+        quote_ident(table)
+    )
 }
 
 /// Deletes `subject`'s rows from every table in `tables`. A delete that fails
@@ -2740,14 +2765,8 @@ fn tables_with_subject_column(conn: &Connection) -> Result<Vec<String>, String> 
 /// Whether `conn` still has a row of `subject` in a table with `_subject`.
 pub(crate) fn connection_holds_subject(conn: &Connection, subject: &str) -> Result<bool, String> {
     for table in tables_with_subject_column(conn)? {
-        let sql = format!(
-            "SELECT 1 FROM {} WHERE _subject = ?1 LIMIT 1",
-            quote_ident(&table)
-        );
-        match conn.query_row(&sql, [subject], |r| r.get::<_, i64>(0)) {
-            Ok(_) => return Ok(true),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {}
-            Err(e) => return Err(e.to_string()),
+        if has_rows_of(conn, &table, subject)? {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -2952,8 +2971,8 @@ fn hidden_reference(
                 continue;
             }
             let (from, to): (Vec<String>, Vec<String>) = fk.pairs.into_iter().unzip();
-            let theirs = |old: Option<&str>| old.is_none_or(|s| s == subject);
-            let others = |old: Option<&str>| old.is_none_or(|s| s != subject);
+            let theirs = |old: Option<&[u8]>| old.is_none_or(|s| s == subject.as_bytes());
+            let others = |old: Option<&[u8]>| old.is_none_or(|s| s != subject.as_bytes());
             let changed = if key_changes(conn, changes, &fk.parent, &to, theirs)? {
                 &fk.parent
             } else if key_changes(conn, changes, &child, &from, others)?
@@ -2981,7 +3000,7 @@ fn key_changes(
     changes: &[Change],
     table: &str,
     key: &[String],
-    of: impl Fn(Option<&str>) -> bool,
+    of: impl Fn(Option<&[u8]>) -> bool,
 ) -> Result<bool, String> {
     let mut changes = changes
         .iter()
@@ -3003,8 +3022,8 @@ fn key_changes(
             .position(|n| is_subject_column(n))
             .and_then(|i| c.old.get(column(i))?.as_ref())
             .map(|v| match v {
-                Val::Text(s) => s.as_str(),
-                _ => "",
+                Val::Text(b) | Val::Blob(b) => b.as_slice(),
+                _ => &[],
             });
         // An update has new values of the columns it changes only.
         let changed = c.op == Op::Delete
@@ -3018,7 +3037,7 @@ fn key_changes(
 
 fn has_rows_of(conn: &Connection, table: &str, subject: &str) -> Result<bool, String> {
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM {} WHERE _subject = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM {} WHERE _subject IN {SUBJECT_IDS})",
         quote_ident(table)
     );
     conn.query_row(&sql, [subject], |r| r.get(0))
@@ -3039,12 +3058,13 @@ fn references_other(
         .collect::<Vec<_>>()
         .join(" AND ");
     let child_filter = if child_has_subject {
-        " AND (c._subject IS NULL OR c._subject != ?1)"
+        format!(" AND (c._subject IS NULL OR c._subject NOT IN {SUBJECT_IDS})")
     } else {
-        ""
+        String::new()
     };
     let sql = format!(
-        "SELECT 1 FROM {} AS c JOIN {} AS p ON {on} WHERE p._subject = ?1{child_filter} LIMIT 1",
+        "SELECT 1 FROM {} AS c JOIN {} AS p ON {on} \
+         WHERE p._subject IN {SUBJECT_IDS}{child_filter} LIMIT 1",
         quote_ident(child),
         quote_ident(&fk.parent)
     );

@@ -275,6 +275,7 @@ impl Node {
                 if c.record.plain_ingress_subject() == Some(subject) {
                     n += 1;
                 }
+                kronik_store::sql::repair_legacy_subjects(&mut c.record);
                 kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
                     if s.subject.as_deref() == Some(subject)
                         && matches!(s.value, Some(pb::sealable::Value::Plain(_)))
@@ -373,6 +374,7 @@ impl Node {
                 {
                     pending.insert(subject.to_owned());
                 }
+                kronik_store::sql::repair_legacy_subjects(&mut c.record);
                 kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
                     if let Some(subject) = s.subject.as_ref()
                         && erased.contains(subject)

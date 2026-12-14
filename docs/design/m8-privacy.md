@@ -328,13 +328,24 @@ the previous schema, and only applying the logged DDL changes it for
 later turns.
 
 `rows_without_subject_column` stays a no-op because new writes are refused.
-Erasure of rows that already have a `_subject` value is unchanged
-(`DELETE FROM t WHERE _subject = ?`). Existing rows written before this
-decision are not rewritten. Old rows in tables without `_subject`, or with
-a NULL `_subject`, belong to nobody and survive erasure. An existing table
-gets the column with `ALTER TABLE … ADD COLUMN _subject TEXT DEFAULT
-(kronik_subject())`; rows already in it stay NULL until rewritten by the
-application.
+
+When a table has `_subject`, its stored value must be valid UTF-8 text or
+NULL (#1759). This is checked after SQLite applies column affinity: a blob
+in a `TEXT` column is still a blob. An invalid tag fails the whole turn
+before a changeset is logged. Bind the id as text, not bytes. A NULL tag
+belongs to nobody, as do old rows in tables without `_subject`.
+
+Older writers could store a blob of the id's UTF-8 bytes. Erasure matches
+both storage classes (`_subject IN (?1, CAST(?1 AS BLOB))`), including when
+checking foreign keys and snapshots. It also checks the old actor index
+entry so an upgrade does not need to scan every actor. Replay, resealing
+and `--no-pii` forks use the id recovered from the bytes, not the old
+`Blob([…])` debug spelling. As with other plain changesets, erasure removes
+the rows; reseal replaces the logged plaintext with a tombstone (§8).
+
+An existing table gets the column with `ALTER TABLE … ADD COLUMN _subject
+TEXT DEFAULT (kronik_subject())`; rows already in it stay NULL until
+rewritten by the application.
 
 ## 8. Reseal via compaction
 

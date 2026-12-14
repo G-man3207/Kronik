@@ -1015,6 +1015,46 @@ async fn load_fk(node: &Node, schema: &[&str], inserts: &[&str]) {
         .unwrap();
 }
 
+/// #1759: a plain changeset filed under the old blob spelling counts for
+/// the id, and a fork copying it after erasure gets a tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_blob_subject_counts_for_erasure_and_fork_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = counter_node(dir.path()).await;
+    // Capture with the column names swapped: SQLite records their positions.
+    let (ddl, mut changes) = fk_changes(
+        &["CREATE TABLE notes (id INTEGER PRIMARY KEY, _subject TEXT, body TEXT)"],
+        &["INSERT INTO notes VALUES (1, 'private', CAST('user:1' AS BLOB))"],
+    );
+    changes[0].0 = Some("Blob([117, 115, 101, 114, 58, 49])".into());
+    let schema = ddl[0].replace("_subject TEXT, body", "body TEXT, _subject");
+    let mut record = sql_record("legacy", vec![schema], changes);
+    node.commit(record.clone()).await.unwrap();
+    assert_eq!(indexed_actors(&node, "user:1"), ["notes/n"]);
+    let erased = node
+        .erase_subject(
+            "user:1",
+            audit(),
+            false,
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(erased.plain_values, 1);
+    assert_eq!(node.pending_erasures().await.unwrap(), 1);
+    assert!(fk_subjects(&node, "notes").is_empty());
+    assert_eq!(
+        node.tombstone_fork_record(&mut record, Born::Lsn(erased.lsn.unwrap() - 1)),
+        1
+    );
+    let value = record.turn().unwrap().sql_changes[0]
+        .changeset
+        .as_ref()
+        .unwrap();
+    assert_eq!(value.subject.as_deref(), Some("user:1"));
+    assert!(kronik_privacy::sealer::is_tombstone(value, 0));
+}
+
 const FK_SCHEMA: &[&str] = &[
     "CREATE TABLE account (id INTEGER PRIMARY KEY, _subject TEXT)",
     "CREATE TABLE line (id INTEGER PRIMARY KEY, \

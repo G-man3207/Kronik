@@ -916,7 +916,7 @@ fn subject_rows(a: &mut SqlActor) -> Vec<(i64, String, String)> {
 /// an UPDATE's `_subject` is its unchanged old one, absent from the record.
 fn subject_changes(cs: &[u8]) -> Vec<(ffi::Op, Option<String>, Option<String>)> {
     let text = |v: Option<&Option<ffi::Val>>| match v {
-        Some(Some(ffi::Val::Text(t))) => Some(t.clone()),
+        Some(Some(ffi::Val::Text(t))) => Some(String::from_utf8(t.clone()).unwrap()),
         _ => None,
     };
     ffi::changes(cs)
@@ -1062,6 +1062,83 @@ fn an_unapplied_migration_does_not_move_the_next_turns_subject() {
     // end_turn rolled back both the drop and the create.
     let next = commit_ok(&mut a, &opts(4, 4, false), &[insert], 3);
     assert_eq!(next.changesets[0].0.as_deref(), Some("user:1"));
+}
+
+/// #1759: validate the storage class after SQLite applies column affinity.
+/// A bad tag fails the whole turn, not just its row or its changeset.
+#[test]
+fn a_subject_must_be_utf8_text_or_null() {
+    for affinity in ["TEXT", "BLOB", ""] {
+        let mut a = actor("subject-type");
+        let schema =
+            format!("CREATE TABLE notes (id INTEGER PRIMARY KEY, body, _subject {affinity})");
+        commit_ok(&mut a, &opts(1, 1, true), &[&schema], 1);
+        let mut bad = vec![
+            "CAST('user:1' AS BLOB)",
+            "x'757365723a31'",
+            "CAST(x'FF' AS TEXT)",
+        ];
+        if affinity != "TEXT" {
+            bad.extend(["123", "1.5"]);
+        }
+        let before = a.canonical_hash().unwrap();
+        for value in bad {
+            a.begin_turn(&as_subject(2, "user:1")).unwrap();
+            a.query("INSERT INTO notes VALUES (1, 'first', 'user:1')", &[])
+                .unwrap();
+            let insert = format!("INSERT INTO notes VALUES (2, 'second', {value})");
+            a.query(&insert, &[]).unwrap();
+            let error = a.end_turn(true).unwrap_err();
+            assert!(
+                error.contains("subjects/invalid-subject"),
+                "{affinity}: {insert}: {error}"
+            );
+            assert_eq!(a.canonical_hash().unwrap(), before);
+        }
+        // A genuine replacement character is valid; ordinary blob cells
+        // and a NULL tag are not subject to the UTF-8 check.
+        let good = commit_ok(
+            &mut a,
+            &opts(3, 3, false),
+            &["INSERT INTO notes VALUES (1, x'FF', NULL), (2, 'body', '\u{fffd}')"],
+            2,
+        );
+        assert_eq!(good.changesets[0].0, None);
+        assert_eq!(good.changesets[1].0.as_deref(), Some("\u{fffd}"));
+    }
+}
+
+/// The foreign-key preflight and the delete must agree about legacy tags.
+#[test]
+fn a_legacy_blob_subject_is_checked_before_a_cascade() {
+    let mut a = actor("legacy-fk");
+    commit_ok(
+        &mut a,
+        &opts(1, 1, true),
+        &[
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, _subject TEXT)",
+            "CREATE TABLE child (id INTEGER PRIMARY KEY REFERENCES parent ON DELETE CASCADE, _subject)",
+        ],
+        1,
+    );
+    a.set_host();
+    a.conn
+        .execute_batch(
+            "INSERT INTO parent VALUES (1, CAST('user:1' AS BLOB));
+                          INSERT INTO child VALUES (1, 'user:2');",
+        )
+        .unwrap();
+    assert!(connection_holds_subject(&a.conn, "user:1").unwrap());
+    assert_eq!(a.distinct_subjects().unwrap(), ["user:1", "user:2"]);
+    assert!(a.erasure_blocked_by("user:1").unwrap().is_some());
+    assert!(a.erase_subject("user:1", 2).is_err());
+    a.set_host();
+    a.conn
+        .execute("UPDATE child SET _subject = 'user:1'", [])
+        .unwrap();
+    assert!(a.erasure_blocked_by("user:1").unwrap().is_none());
+    a.erase_subject("user:1", 2).unwrap();
+    assert!(a.distinct_subjects().unwrap().is_empty());
 }
 
 /// `subjects/move-detected` (ADR 0005 §6): a row cannot move to another
