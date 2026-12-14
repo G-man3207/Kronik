@@ -149,6 +149,83 @@ fn holds(bytes: &[u8], needle: &str) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
+/// Warm the connection's column cache in an ordinary turn, then migrate
+/// and insert in one turn on the same connection (#1758).
+fn check_migration_subject(migration: &[&str], expected: &[(String, String)]) {
+    let sealer = sealer_on(7);
+    let live = store_after(&sealer, &[]);
+    let db = live.sql.get("notes/n").unwrap();
+    let schema =
+        ["CREATE TABLE notes (id INTEGER PRIMARY KEY, extra TEXT, body TEXT, _subject TEXT)"];
+    let first = ["INSERT INTO notes(body, _subject) VALUES ('first', 'user:1')"];
+    let mut log = Vec::new();
+    for (lsn, migrate, statements) in [
+        (1, true, schema.as_slice()),
+        (2, false, &first),
+        (3, true, migration),
+    ] {
+        let mut actor = db.lock().unwrap();
+        actor
+            .begin_turn(&turn_opts(lsn as u8, None, migrate))
+            .unwrap();
+        for statement in statements {
+            actor
+                .query(statement, &[])
+                .unwrap_or_else(|e| panic!("{statement}: {e:?}"));
+        }
+        let t = actor.end_turn(true).unwrap();
+        drop(actor);
+        if lsn > 1 {
+            assert_eq!(subject_names(&t.changesets), [Some("user:1")]);
+        }
+        let record = turn(lsn, &t.ddl, seal_changes(&sealer, &t.changesets, lsn));
+        live.apply(std::slice::from_ref(&record)).unwrap();
+        log.push(record);
+    }
+    assert_eq!(rows(&live), expected);
+
+    let version = sealer.erase("user:1", 4).unwrap();
+    log.push(erasure_of(4, "user:1", version));
+    live.apply(&log[3..]).unwrap();
+    assert!(rows(&live).is_empty());
+
+    // Stop before the erasure record so its DELETE cannot hide an insert
+    // that was still readable under another subject's key.
+    let records = from_log(&log);
+    let Record::TurnRecord(migrated) = &records[2].record else {
+        panic!("expected the migration turn");
+    };
+    let value = migrated.sql_changes[0].changeset.as_ref().unwrap();
+    assert!(matches!(sealer.open(value), Opened::Erased { subject } if subject == "user:1"));
+    let rebuilt = store_after(&sealer, &records[..3]);
+    assert!(rows(&rebuilt).is_empty());
+    rebuilt.apply(&records[3..]).unwrap();
+    assert_eq!(actor_hash(&rebuilt), actor_hash(&live));
+}
+
+#[test]
+fn a_migration_dropping_a_column_reads_the_new_subject_position() {
+    check_migration_subject(
+        &[
+            "ALTER TABLE notes DROP COLUMN extra",
+            "INSERT INTO notes(body, _subject) VALUES ('second', 'user:1')",
+        ],
+        &[row("first", "user:1"), row("second", "user:1")],
+    );
+}
+
+#[test]
+fn a_migration_recreating_a_table_reads_the_new_subject_position() {
+    check_migration_subject(
+        &[
+            "ALTER TABLE notes RENAME TO old_notes",
+            "CREATE TABLE notes (_subject TEXT, id INTEGER PRIMARY KEY, extra TEXT, body TEXT)",
+            "INSERT INTO notes(body, _subject) VALUES ('second', 'user:1')",
+        ],
+        &[row("second", "user:1")],
+    );
+}
+
 #[test]
 fn erasing_one_subject_of_a_turn_keeps_the_other_subjects_rows_live_and_rebuilt() {
     let sealer = sealer_on(5);
