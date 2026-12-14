@@ -1203,13 +1203,7 @@ impl Gateway {
         };
         match self.node.env().timeout(BODY_TIMEOUT, read).await {
             Ok(read) => read,
-            Err(_) => Err(ApiError::new(
-                ErrorCode::BadRequest,
-                format!(
-                    "the request body did not arrive within {} s",
-                    BODY_TIMEOUT.as_secs()
-                ),
-            )),
+            Err(_) => Err(body::inline_timeout()),
         }
     }
 
@@ -1252,7 +1246,7 @@ impl Gateway {
             RequestBody::Inline(b) => Box::new(BytesSource::new(bytes::Bytes::from(b))),
             RequestBody::Stream(source) => source,
         };
-        let mut pace = self.pace();
+        let mut pace = self.cfg.pace(self.node.env());
         let mut out = Vec::new();
         while let Some(chunk) = self.next_chunk(&mut source, &mut pace).await? {
             if (out.len() + chunk.len()) as u64 > max {
@@ -1271,45 +1265,12 @@ impl Gateway {
         source: &mut Box<dyn BodySource>,
         pace: &mut pace::Pace,
     ) -> Result<Option<bytes::Bytes>, ApiError> {
-        let idle = self.cfg.body_idle_timeout;
-        let chunk = match self.node.env().timeout(idle, source.next()).await {
-            Ok(chunk) => chunk.map_err(unreadable)?,
-            Err(_) => {
-                return Err(ApiError::new(
-                    ErrorCode::BadRequest,
-                    format!(
-                        "the request body stopped arriving: nothing for {} s",
-                        idle.as_secs()
-                    ),
-                ));
-            }
-        };
+        let env = self.node.env();
+        let chunk = self.cfg.read_chunk(env, source.as_mut()).await?;
         if let Some(chunk) = &chunk {
-            let now = self.node.env().clock.monotonic();
-            if let Err(slow) = pace.arrived(now, chunk.len() as u64) {
-                let span = slow.span.as_secs().max(1);
-                return Err(ApiError::new(
-                    ErrorCode::UploadTooSlow,
-                    format!(
-                        "the request body arrived at {} bytes/s over the last {span} s, below \
-                         [gateway] upload_min_rate of {} bytes/s",
-                        slow.bytes / span,
-                        self.cfg.upload_min_rate
-                    ),
-                ));
-            }
+            pace.check(env.clock.monotonic(), chunk.len() as u64)?;
         }
         Ok(chunk)
-    }
-
-    /// A body's pace, from now.
-    fn pace(&self) -> pace::Pace {
-        pace::Pace::new(
-            self.cfg.upload_min_rate,
-            self.cfg.upload_rate_window,
-            self.cfg.upload_rate_grace,
-            self.node.env().clock.monotonic(),
-        )
     }
 
     /// The body phase of a kind whose code reads blobs (M25 §6.2): a body
@@ -1332,7 +1293,7 @@ impl Gateway {
         budget: Option<Arc<kronik_blob::SpaceBudget>>,
     ) -> Result<ReadBody, ApiError> {
         let kind = who.actor.kind.as_str();
-        let mut pace = self.pace();
+        let mut pace = self.cfg.pace(self.node.env());
         let too_large = |size: String| upload_too_large(kind, upload_bytes, &size);
         if let Some(len) = content_length(req)
             && len > upload_bytes

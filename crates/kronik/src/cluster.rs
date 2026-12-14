@@ -4588,16 +4588,17 @@ impl Cluster {
             .context("sharing the gateway's listener with the follower")?;
         let hop = gateway_hop_tls(config)?;
         let key = cluster_key(&cluster_dir(config))?;
-        let wait = config.gateway.timeout.0 + FORWARD_SLACK;
         let front = follow(
-            self.member.clone(),
+            FollowerGateway {
+                member: self.member.clone(),
+                env: self.ctx.env.clone(),
+                config: self.ctx.gateway.clone(),
+                tls: hop,
+                key,
+            },
             config.http_listen(),
             early,
-            hop,
-            key,
-            wait,
             max_connections,
-            self.ctx.gateway.body_idle_timeout,
         );
         tokio::pin!(front);
         loop {
@@ -5129,24 +5130,28 @@ fn under_replicated(s: &GroupStatus) -> Option<bool> {
     })
 }
 
-/// A follower's gateway: plain requests go to the leader's gateway. A
-/// WebSocket upgrade or an SSE route is refused (#1230). When the gateway
-/// speaks TLS, the dial checks the leader's member certificate. `wait` is
-/// how long response headers may take. As on the leader's gateway, at most
-/// `max_connections` are open, a request head must come within the
-/// gateway's header timeout, and each frame of a body within `idle` (#1542).
-// The listener, the hop, and the follower's limits.
-#[allow(clippy::too_many_arguments)]
-async fn follow(
+/// A follower reads the client under the gateway's limits before it
+/// opens a hop to the leader (#1831).
+struct FollowerGateway {
     member: Arc<Member>,
-    listen: SocketAddr,
-    early: Option<std::net::TcpListener>,
+    env: Env,
+    config: kronik_gateway::GatewayConfig,
     tls: Option<Arc<rustls::ClientConfig>>,
     key: [u8; 32],
-    wait: Duration,
+}
+
+/// A follower's gateway: plain requests go to the leader's gateway. A
+/// WebSocket upgrade or an SSE route is refused (#1230). When the gateway
+/// speaks TLS, the dial checks the leader's member certificate. As on the
+/// leader's gateway, at most `max_connections` are open and a request head
+/// must come within the gateway's header timeout (#1542).
+async fn follow(
+    gateway: FollowerGateway,
+    listen: SocketAddr,
+    early: Option<std::net::TcpListener>,
     max_connections: usize,
-    idle: Duration,
 ) -> anyhow::Result<()> {
+    let gateway = Arc::new(gateway);
     let listener = match early {
         Some(listener) => tokio::net::TcpListener::from_std(listener),
         None => tokio::net::TcpListener::bind(listen).await,
@@ -5154,7 +5159,7 @@ async fn follow(
     .with_context(|| format!("binding the follower's gateway on {listen}"))?;
     tracing::info!(
         %listen,
-        tls = tls.is_some(),
+        tls = gateway.tls.is_some(),
         "following: gateway requests go to the leader"
     );
     let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
@@ -5174,17 +5179,12 @@ async fn follow(
             }
         };
         failures = 0;
-        let member = member.clone();
-        let tls = tls.clone();
+        let gateway = gateway.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let service = service_fn(move |req| {
-                let member = member.clone();
-                let tls = tls.clone();
-                let key = key;
-                async move {
-                    Ok::<_, Infallible>(forward(&member, req, peer, tls, &key, wait, idle).await)
-                }
+                let gateway = gateway.clone();
+                async move { Ok::<_, Infallible>(forward(&gateway, req, peer).await) }
             });
             // Without a timer hyper has no header timeout at all.
             let mut builder = http1::Builder::new();
@@ -5325,14 +5325,11 @@ fn refuses_long_lived(
 }
 
 async fn forward(
-    member: &Member,
+    gateway: &FollowerGateway,
     req: hyper::Request<hyper::body::Incoming>,
     peer: SocketAddr,
-    tls: Option<Arc<rustls::ClientConfig>>,
-    key: &[u8; 32],
-    wait: Duration,
-    idle: Duration,
 ) -> hyper::Response<Full<Bytes>> {
+    let member = &gateway.member;
     if refuses_long_lived(
         &member.routes(),
         req.method().as_str(),
@@ -5355,7 +5352,7 @@ async fn forward(
         return not_leader("no leader is known; retry shortly");
     };
     let (mut parts, body) = req.into_parts();
-    let body = match request_body(body, idle).await {
+    let body = match request_body(body, &gateway.env, &gateway.config).await {
         Ok(b) => b,
         Err(e) => return error_response(e),
     };
@@ -5374,12 +5371,13 @@ async fn forward(
     // A leader cut off from this member, or deposed, while it holds the
     // request answers nothing this member would hear: the request ends
     // when this member stops hearing from it (#1077).
-    let pin = client.map(|c| (key, c));
+    let pin = client.map(|c| (&gateway.key, c));
+    let wait = gateway.config.timeout + FORWARD_SLACK;
     match member
         .while_leads(
             0,
             leader.node,
-            relay(&leader.gateway, req, tls.as_ref(), pin, wait),
+            relay(&leader.gateway, req, gateway.tls.as_ref(), pin, wait),
         )
         .await
     {
@@ -5391,28 +5389,19 @@ async fn forward(
     }
 }
 
-/// A request body to forward, up to [`MAX_FORWARD_BYTES`]. Each frame must
-/// come within `idle`, so a client that stops sending does not keep what
-/// it has sent in memory (#1542).
-async fn request_body(body: hyper::body::Incoming, idle: Duration) -> Result<Bytes, ApiError> {
-    take_forward_body(body, MAX_FORWARD_BYTES, idle)
+/// Hyper knows the exact length for a Content-Length body. For a chunked
+/// request the gateway decides from the bytes as they arrive.
+async fn request_body(
+    body: hyper::body::Incoming,
+    env: &Env,
+    config: &kronik_gateway::GatewayConfig,
+) -> Result<Bytes, ApiError> {
+    use hyper::body::Body as _;
+    let length = body.size_hint().exact();
+    let mut source = kronik_gateway::server::IncomingSource(body);
+    config
+        .read_for_leader(env, &mut source, length, MAX_FORWARD_BYTES)
         .await
-        .map_err(|e| match e {
-            ForwardBody::TooLarge => ApiError::new(
-                ErrorCode::PayloadTooLarge,
-                "the request is too large to forward",
-            ),
-            ForwardBody::Stalled => ApiError::new(
-                ErrorCode::BadRequest,
-                format!(
-                    "the request body stopped arriving: nothing for {} s",
-                    idle.as_secs()
-                ),
-            ),
-            ForwardBody::Failed => {
-                ApiError::new(ErrorCode::BadRequest, "the request body could not be read")
-            }
-        })
 }
 
 /// Aborts a task when dropped: the connection of a forward ends with it.
@@ -8154,17 +8143,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let wait = Duration::from_secs(5);
-        let idle = Duration::from_secs(1);
         let front = tokio::spawn(follow(
-            member,
+            FollowerGateway {
+                member,
+                env: Env::real(tokio::runtime::Handle::current()),
+                config: kronik_gateway::GatewayConfig::default(),
+                tls: None,
+                key: [7; 32],
+            },
             addr,
             Some(listener),
-            None,
-            [7; 32],
-            wait,
             2,
-            idle,
         ));
         let started = std::time::Instant::now();
         let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -8204,6 +8193,120 @@ mod tests {
         front.abort();
     }
 
+    /// Drive the follower's body read on the member's clock. Each pair is
+    /// the seconds since the last chunk and the number of bytes to send.
+    async fn follower_body(
+        config: &kronik_gateway::GatewayConfig,
+        length: Option<u64>,
+        chunks: &'static [(u64, usize)],
+    ) -> (Result<Bytes, ApiError>, Duration) {
+        use kronik_core::env::BodySource;
+        use kronik_testhost::ManualClock;
+
+        struct Chunks {
+            clock: Arc<ManualClock>,
+            chunks: std::slice::Iter<'static, (u64, usize)>,
+        }
+
+        impl BodySource for Chunks {
+            fn next(&mut self) -> BoxFuture<'_, std::io::Result<Option<Bytes>>> {
+                Box::pin(async {
+                    let Some(&(gap, size)) = self.chunks.next() else {
+                        return Ok(None);
+                    };
+                    self.clock.sleep(Duration::from_secs(gap)).await;
+                    Ok(Some(Bytes::from(vec![7; size])))
+                })
+            }
+        }
+
+        let clock = ManualClock::new(0);
+        let mut env = Env::real(tokio::runtime::Handle::current());
+        env.clock = clock.clone();
+        let mut source = Chunks {
+            clock: clock.clone(),
+            chunks: chunks.iter(),
+        };
+        let read = config.read_for_leader(&env, &mut source, length, 128);
+        tokio::pin!(read);
+        // Poll every second, including when a timeout falls between chunks.
+        for _ in 0..=90 {
+            tokio::select! {
+                biased;
+                result = &mut read => return (result, clock.monotonic()),
+                () = std::future::ready(()) => clock.advance(Duration::from_secs(1)),
+            }
+        }
+        panic!("the follower held the body for over 90 seconds");
+    }
+
+    /// #1831: new chunks reset the idle timeout, never the deadline of
+    /// the whole inline body, with or without a Content-Length.
+    #[tokio::test]
+    async fn a_follower_limits_the_whole_inline_read() {
+        let config = kronik_gateway::GatewayConfig {
+            max_body: 3,
+            ..Default::default()
+        };
+        for length in [Some(3), None] {
+            let (late, elapsed) =
+                follower_body(&config, length, &[(10, 1), (10, 1), (11, 1)]).await;
+            assert_eq!(elapsed, kronik_gateway::BODY_TIMEOUT);
+            assert_eq!(late.unwrap_err().code, ErrorCode::BadRequest);
+            let (on_time, _) = follower_body(&config, length, &[(10, 1), (10, 1), (9, 1)]).await;
+            assert_eq!(on_time.unwrap(), &[7; 3][..]);
+        }
+    }
+
+    /// #1831: the upload clock starts at the client, even when only a
+    /// later chunk shows that this body is larger than max_body.
+    #[tokio::test]
+    async fn a_follower_paces_uploads_from_the_first_chunk() {
+        let config = kronik_gateway::GatewayConfig {
+            max_body: 8,
+            upload_min_rate: 2,
+            upload_rate_window: Duration::from_secs(10),
+            upload_rate_grace: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let (slow, elapsed) = follower_body(&config, Some(40), &[(4, 1), (1, 1), (1, 38)]).await;
+        assert_eq!(elapsed, config.upload_rate_grace);
+        assert_eq!(slow.unwrap_err().code, ErrorCode::UploadTooSlow);
+        let (chunked, _) = follower_body(&config, None, &[(5, 1), (1, 39)]).await;
+        assert_eq!(chunked.unwrap_err().code, ErrorCode::UploadTooSlow);
+
+        // A fast start cannot pay for a later slow window.
+        let (late, _) = follower_body(&config, None, &[(1, 100), (11, 1)]).await;
+        assert_eq!(late.unwrap_err().code, ErrorCode::UploadTooSlow);
+        // A steady upload may take longer than the inline deadline.
+        for length in [Some(128), None] {
+            let (body, elapsed) = follower_body(&config, length, &[(8, 32); 4]).await;
+            assert!(elapsed > kronik_gateway::BODY_TIMEOUT);
+            assert_eq!(body.unwrap(), &[7; 128][..]);
+        }
+        // The size of a steady chunked upload can remain unknown at
+        // the deadline. It must still finish above the inline limit.
+        let large_inline = kronik_gateway::GatewayConfig {
+            max_body: 100,
+            ..config.clone()
+        };
+        let (body, _) = follower_body(&large_inline, None, &[(8, 32); 4]).await;
+        assert_eq!(body.unwrap(), &[7; 128][..]);
+        let (late, _) = follower_body(&large_inline, None, &[(8, 24); 4]).await;
+        assert_eq!(late.unwrap_err().code, ErrorCode::BadRequest);
+        let (over, _) = follower_body(&config, None, &[(1, 128), (1, 1)]).await;
+        assert_eq!(over.unwrap_err().code, ErrorCode::PayloadTooLarge);
+        let (over, elapsed) = follower_body(&config, Some(129), &[]).await;
+        assert_eq!(over.unwrap_err().code, ErrorCode::PayloadTooLarge);
+        assert!(elapsed.is_zero());
+        let off = kronik_gateway::GatewayConfig {
+            upload_min_rate: 0,
+            ..config
+        };
+        let (body, _) = follower_body(&off, Some(9), &[(20, 1), (20, 8)]).await;
+        assert_eq!(body.unwrap(), &[7; 9][..]);
+    }
+
     /// #1542: a request body that stops arriving for longer than the idle
     /// bound is refused instead of held, and one whose frames keep coming
     /// is read whole.
@@ -8217,8 +8320,12 @@ mod tests {
             tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async {
-                    let idle = Duration::from_millis(300);
-                    let res = match request_body(req.into_body(), idle).await {
+                    let env = Env::real(tokio::runtime::Handle::current());
+                    let config = kronik_gateway::GatewayConfig {
+                        body_idle_timeout: Duration::from_millis(300),
+                        ..Default::default()
+                    };
+                    let res = match request_body(req.into_body(), &env, &config).await {
                         Ok(body) => hyper::Response::new(Full::new(body)),
                         Err(e) => error_response(e),
                     };

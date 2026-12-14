@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Followers check the client's upload speed (#1831).** A follower of
+  shard 0 now enforces the 30-second inline deadline and the configured
+  minimum rate for larger uploads before forwarding a request. Previously
+  the leader measured only how fast the follower sent the buffered body.
+
 - **Cross-shard resends report when to retry (#1830).** `kronik dead-letters
   resend` warns that a resend may have run only when the shard's reply
   was lost or unreadable. A failed connection, a refusal before the

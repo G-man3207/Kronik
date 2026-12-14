@@ -1381,11 +1381,22 @@ route, is `NOT_LEADER`: connect those clients to the member that leads shard
 0. A follower's gateway holds as many connections as the leader's gateway
 does under the same open-file limit, and a connection past that waits until
 another one closes. A request head must arrive within 10 seconds, or the
-connection is closed. The follower reads the request body into memory before
-it forwards it: a body larger than 64 MiB is `PAYLOAD_TOO_LARGE`, and one that
-sends nothing for 30 seconds is `BAD_REQUEST`. A forwarded response larger
-than 64 MiB is `PAYLOAD_TOO_LARGE`. If the
-leader's gateway sends no response headers within `[gateway] timeout` plus 5
+connection is closed.
+
+The follower checks the client's upload before contacting the leader. A
+gap of 30 seconds stops any request body with `400 BAD_REQUEST`. An inline
+body (up to 1 MiB) must also finish within 30 seconds in total. For a
+larger body, the follower checks `[gateway] upload_min_rate` over
+`upload_rate_window` after `upload_rate_grace`. A slow upload gets
+`408 UPLOAD_TOO_SLOW`. Use the same settings on every member.
+
+Send `Content-Length` when you know the size. For a chunked body, the
+follower measures the rate from the start. At the inline deadline, a
+body still within the inline limit can continue only if it keeps pace
+and ultimately exceeds that limit. The follower buffers at most 64 MiB
+per request or response. A larger body gets `PAYLOAD_TOO_LARGE`.
+
+If the leader's gateway sends no response headers within `[gateway] timeout` plus 5
 seconds, or its body stalls for 10 seconds, the forward is `NOT_LEADER` even
 while this member still hears the leader on the cluster port.
 

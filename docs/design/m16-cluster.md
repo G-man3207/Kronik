@@ -181,6 +181,10 @@ Before the hop, the follower admits a request as the leader's gateway does
 (#1542): at most the gateway's connection cap for the open-file limit, a
 request head within 10 s, and a body of at most 64 MiB whose frames come
 within the gateway's body idle timeout of 30 s (`BAD_REQUEST` otherwise).
+The follower measures the client's whole inline read against `BODY_TIMEOUT`
+and a larger body's pace against the gateway's upload rate. Measuring at
+the leader alone would time only the buffered hop
+([ADR 0187](../adr/0187-follower-upload-timing.md), #1831).
 
 The API socket and the API's listener are the leader's
 alone;

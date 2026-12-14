@@ -12,6 +12,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use kronik_core::error::{ApiError, ErrorCode};
+
 /// One body's pace.
 pub(crate) struct Pace {
     /// Bytes per second; 0: no check.
@@ -46,6 +48,23 @@ impl Pace {
             total: 0,
             samples,
         }
+    }
+
+    /// Enforce the same upload rate on the gateway and on a follower
+    /// reading the client before it forwards the request.
+    pub(crate) fn check(&mut self, now: Duration, bytes: u64) -> Result<(), ApiError> {
+        self.arrived(now, bytes).map_err(|slow| {
+            let span = slow.span.as_secs().max(1);
+            ApiError::new(
+                ErrorCode::UploadTooSlow,
+                format!(
+                    "the request body arrived at {} bytes/s over the last {span} s, below \
+                     [gateway] upload_min_rate of {} bytes/s",
+                    slow.bytes / span,
+                    self.rate
+                ),
+            )
+        })
     }
 
     /// Counts `bytes` that arrived at `now`. Past the grace, too few bytes

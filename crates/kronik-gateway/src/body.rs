@@ -12,7 +12,116 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use kronik_blob::{BlobError, BlobReader, Lease};
-use kronik_core::env::BodySource;
+use kronik_core::env::{BodySource, Env};
+use kronik_core::error::{ApiError, ErrorCode};
+
+use crate::{BODY_TIMEOUT, GatewayConfig, pace::Pace, unreadable};
+
+pub(crate) fn inline_timeout() -> ApiError {
+    ApiError::new(
+        ErrorCode::BadRequest,
+        format!(
+            "the request body did not arrive within {} s",
+            BODY_TIMEOUT.as_secs()
+        ),
+    )
+}
+
+impl GatewayConfig {
+    pub(crate) fn pace(&self, env: &Env) -> Pace {
+        Pace::new(
+            self.upload_min_rate,
+            self.upload_rate_window,
+            self.upload_rate_grace,
+            env.clock.monotonic(),
+        )
+    }
+
+    /// The idle timeout starts anew for each chunk.
+    pub(crate) async fn read_chunk(
+        &self,
+        env: &Env,
+        source: &mut dyn BodySource,
+    ) -> Result<Option<Bytes>, ApiError> {
+        let idle = self.body_idle_timeout;
+        match env.timeout(idle, source.next()).await {
+            Ok(chunk) => chunk.map_err(unreadable),
+            Err(_) => Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "the request body stopped arriving: nothing for {} s",
+                    idle.as_secs()
+                ),
+            )),
+        }
+    }
+
+    /// Read a client's body on a follower of shard 0, before opening the
+    /// hop to the leader. The leader will see only the speed of that hop.
+    pub async fn read_for_leader(
+        &self,
+        env: &Env,
+        source: &mut dyn BodySource,
+        length: Option<u64>,
+        limit: usize,
+    ) -> Result<Bytes, ApiError> {
+        let too_large = || {
+            ApiError::new(
+                ErrorCode::PayloadTooLarge,
+                "the request is too large to forward",
+            )
+        };
+        if length.is_some_and(|n| n > limit as u64) {
+            return Err(too_large());
+        }
+        // A Content-Length chooses the bound at once. A chunked body
+        // can still finish inline or grow into an upload, so track both
+        // from the start. A later burst cannot undo an earlier slow window.
+        let mut upload = length.is_some_and(|n| n > self.max_body as u64);
+        let mut deadline = env.clock.sleep(BODY_TIMEOUT);
+        let mut expired = false;
+        let mut pace = self.pace(env);
+        let mut slow = None;
+        let mut buf = bytes::BytesMut::new();
+        loop {
+            let read = self.read_chunk(env, source);
+            tokio::pin!(read);
+            let chunk = tokio::select! {
+                biased;
+                chunk = &mut read => chunk?,
+                () = &mut deadline, if !upload && !expired => {
+                    // Only a chunked upload still keeping pace can go
+                    // on. Keep the pending read and its original idle timer.
+                    if length.is_some() || slow.is_some() || pace.check(env.clock.monotonic(), 0).is_err() {
+                        return Err(inline_timeout());
+                    }
+                    expired = true;
+                    read.await?
+                }
+            };
+            let Some(chunk) = chunk else {
+                if !upload && expired {
+                    return Err(inline_timeout());
+                }
+                return Ok(buf.freeze());
+            };
+            let size = buf.len().saturating_add(chunk.len());
+            if size > limit {
+                return Err(too_large());
+            }
+            upload |= size > self.max_body;
+            if slow.is_none() && (upload || length.is_none()) {
+                slow = pace.check(env.clock.monotonic(), chunk.len() as u64).err();
+            }
+            if (upload || expired)
+                && let Some(error) = slow
+            {
+                return Err(error);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+    }
+}
 
 /// A request body as the server hands it over (M25 §6.1).
 pub enum RequestBody {
