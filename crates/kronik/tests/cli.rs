@@ -1300,6 +1300,58 @@ fn approve_names_the_diff_it_read() {
     );
 }
 
+/// Issue #1798: an approval of the first diff is still in the log after
+/// catch-up. Status asks for approval until one names the new diff.
+#[test]
+fn proposal_status_suggests_approval_for_the_current_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    let run = |args: &[&str]| {
+        let out = d.run(args);
+        assert_eq!(out.code, 0, "{out:?}");
+        out
+    };
+    run(&["deploy", COUNTER, "--reason", "first deploy"]);
+    let rules = d.dir.join("rules.toml");
+    std::fs::write(
+        &rules,
+        r#"
+        [[rule]]
+        name = "review-larger-window"
+        when = "diff.summary.root_inputs > 1"
+        action = "require_approval"
+        "#,
+    )
+    .unwrap();
+    run(&[
+        "policy",
+        "set",
+        rules.to_str().unwrap(),
+        "--reason",
+        "review",
+    ]);
+    let traffic = || run(&["send", "counter/a", "increment", "--reason", "traffic"]);
+    traffic();
+    let made = run(&["--json", "propose", STEP2, "--reason", "step by 2"]).json();
+    let id = made["proposal"]["id"].as_str().unwrap();
+    let approve = || run(&["approve", id, "--reason", "reviewed"]);
+    approve();
+    traffic();
+    assert_error(
+        &d.run(&["promote", id, "--reason", "ship"]),
+        "APPROVAL_REQUIRED",
+    );
+    let status = || run(&["proposal", "status", id]).stdout;
+    let hint = format!("kronik approve {id} --reason");
+    let before = status();
+    assert!(before.contains("APPROVAL REQUIRED"), "{before}");
+    assert!(before.contains(&hint), "{before}");
+    approve();
+    let after = status();
+    assert!(!after.contains(&hint), "{after}");
+    assert!(after.contains(&format!("kronik promote {id}")), "{after}");
+}
+
 /// M9: a directory proposes every component in it as one system proposal;
 /// a component main already runs is skipped.
 #[test]

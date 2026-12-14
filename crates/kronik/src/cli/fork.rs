@@ -1153,8 +1153,12 @@ fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
         "rejected" | "stale" => {
             cmds.push("kronik propose <wasm> --reason \"...\"".to_owned());
         }
-        status => {
-            if outcome == "require_approval" && status != "approved" {
+        _ => {
+            // Catch-up can replace the diff while the proposal still
+            // records an approval of the previous one (#1798).
+            if outcome == "require_approval"
+                && !p.approvals.iter().any(|a| a.diff_hash == p.diff_hash)
+            {
                 cmds.push(format!("kronik approve {id} --reason \"...\""));
             }
             cmds.push(format!(
