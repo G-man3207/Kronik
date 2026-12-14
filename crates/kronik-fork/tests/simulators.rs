@@ -235,20 +235,27 @@ fn simulators_label_every_synthetic_answer() {
         first
     );
 
-    // Neither amount satisfies the minimum. The contract declines the
-    // whole response, so the extra requests reach the fallback (#1776).
-    let mut options = overrides(vec![], Some(CONTRACT), false, false);
-    let doc = options.simulator_overrides[0].contract.as_mut().unwrap();
-    let op = &mut doc["paths"]["/v1/charges/{id}/extra"]["get"];
-    let schema = &mut op["responses"]["200"]["content"]["application/json"]["schema"];
-    schema["properties"]["amount"]["enum"] = json!([-2, -1]);
-    let d: Value = serde_json::from_slice(&replay_with(&p, &props, "try", options)).unwrap();
-    assert_eq!(
-        d["summary"]["synthetic_by"],
-        json!({"fail-closed": 3}),
-        "{d}"
-    );
-    assert!(all_synthetic_by(&d, "fail-closed"), "{d}");
+    // Neither an enum without a legal amount (#1776) nor an allOf merge
+    // that overwrites it with a negative amount (#1777) can answer.
+    let check_fallback = |change: fn(&mut Value)| {
+        let mut options = overrides(vec![], Some(CONTRACT), false, false);
+        let doc = options.simulator_overrides[0].contract.as_mut().unwrap();
+        let op = &mut doc["paths"]["/v1/charges/{id}/extra"]["get"];
+        change(&mut op["responses"]["200"]["content"]["application/json"]["schema"]);
+        let d: Value = serde_json::from_slice(&replay_with(&p, &props, "try", options)).unwrap();
+        assert_eq!(
+            d["summary"]["synthetic_by"],
+            json!({"fail-closed": 3}),
+            "{d}"
+        );
+        assert!(all_synthetic_by(&d, "fail-closed"), "{d}");
+    };
+    check_fallback(|schema| schema["properties"]["amount"]["enum"] = json!([-2, -1]));
+    check_fallback(|schema| {
+        *schema = json!({"allOf": [
+            schema, {"type": "object", "properties": {"amount": {"const": -1}}}
+        ]});
+    });
 
     // A target stub comes before the contract.
     let stub = StubRule {

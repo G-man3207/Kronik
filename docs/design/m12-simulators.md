@@ -128,7 +128,14 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
   `date`, `uuid`, `email`, `uri`, `url`) and `minLength`/`maxLength`,
   `integer`/`number` stay within `minimum`/`maximum` (0 to 1000 without
   either; up to 1000 below a negative `maximum` alone), `boolean`;
-  `oneOf`/`anyOf` take the first branch, `allOf` merges object branches.
+  `oneOf`/`anyOf` take the first branch. `allOf` merges object branches in
+  document order. When several branches supply the same property, the
+  last value wins. The generator checks the merged object against every
+  branch without drawing new values. A replacement can have more children
+  than the value it replaced, so these checks have a separate limit of
+  160 000 schema visits per answer (10 000 values × 16 nesting levels).
+  If any branch rejects the object or the checks exceed that limit, the
+  contract gives no answer and the next simulator can answer.
 - Bounds: at most 10 000 values and 1 MiB per answer (strings, keys,
   scalars, and `const`/`enum` values at their serialized size, so a large
   `const` repeated by `minItems` cannot allocate more), and strings of at
