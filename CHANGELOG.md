@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL changeset readers report errors even after reading complete rows
+  (#1764).** A turn now rolls back if SQLite stops partway through
+  reading its changes for secret scrubbing or capture.
+  A `--no-pii` fork that encounters a truncated changeset stops with
+  `STORAGE_CORRUPT` before applying any rows from that turn.
+
 - **Rollback via replay orders a held compensation by its sent time
   when the replayed callee releases it (#1763).** The compensation could
   keep the failed caller's release time after the switch. That let a timer

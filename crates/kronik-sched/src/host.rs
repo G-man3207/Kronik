@@ -145,8 +145,7 @@ impl SqlTurn {
     /// Ends the turn's SQL: the changes when `commit`, nothing otherwise.
     /// Values of `secrets` the turn wrote are scrubbed first. The first write
     /// that sees a secret value also scans that actor's cells once (ADR 0158).
-    /// `Ok(None)` when the turn never used SQL; `Err` when SQLite rolled the
-    /// transaction back (the turn must fail).
+    /// `Ok(None)` when the turn never used SQL. An error fails the turn.
     pub fn end<N: AsRef<str>, V: AsRef<[u8]>>(
         &mut self,
         commit: bool,
@@ -156,8 +155,14 @@ impl SqlTurn {
             return Ok(None);
         };
         let mut g = lock(&db);
-        if commit && !secrets.is_empty() {
-            g.scrub(secrets)?;
+        if commit
+            && !secrets.is_empty()
+            && let Err(error) = g.scrub(secrets)
+        {
+            // Scrub reads the changeset before capture. If that read fails,
+            // close the savepoint before the next turn uses this connection.
+            g.end_turn(false)?;
+            return Err(error);
         }
         g.end_turn(commit).map(Some)
     }
@@ -240,5 +245,41 @@ impl SqlHost for SqlHandle {
     ) -> Result<Result<u64, SqlError>, SqlHostError> {
         let params: Vec<Value> = params.into_iter().map(to_value).collect();
         self.with(subject, |db| db.execute(statement, &params))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scrub_error_discards_the_open_sql_turn() {
+        let opts = TurnOpts {
+            seed: [0; 32],
+            time_ms: 0,
+            default_subject: None,
+            migrate: true,
+            sql_budget: 1_000_000,
+            max_bytes: 0,
+        };
+        let actor = ActorRef::parse("notes/n").unwrap();
+        let mut turn = SqlTurn::new(Store::memory().unwrap(), &actor, opts);
+        let db = turn.begin().unwrap();
+        let before = lock(&db).canonical_hash().unwrap();
+        // Make scrub fail deterministically: the replacement breaks CHECK.
+        lock(&db)
+            .execute(
+                "CREATE TABLE notes (body TEXT CHECK(length(body) = 5))",
+                &[],
+            )
+            .unwrap();
+        lock(&db)
+            .execute("INSERT INTO notes VALUES ('value')", &[])
+            .unwrap();
+        let err = turn.end(true, &[("token", b"value")]).unwrap_err();
+        assert!(err.contains("CHECK"), "{err}");
+        let db = lock(&db);
+        assert!(db.conn.is_autocommit());
+        assert_eq!(db.canonical_hash().unwrap(), before);
     }
 }
