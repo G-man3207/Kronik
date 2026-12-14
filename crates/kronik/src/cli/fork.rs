@@ -1203,6 +1203,18 @@ fn by_simulator(m: &BTreeMap<String, u64>) -> String {
     format!(" ({})", parts.join(", "))
 }
 
+/// Text reports name live and forked answers only when present.
+fn live_and_forked(live: u64, forked: u64) -> String {
+    let mut out = String::new();
+    if live > 0 {
+        let _ = write!(out, ", {live} live");
+    }
+    if forked > 0 {
+        let _ = write!(out, ", {forked} forked");
+    }
+    out
+}
+
 /// Which shards a diff covers, where no proposal's warnings say it.
 fn shards_line(out: &mut String, d: &Diff) {
     if let Some(shards) = &d.base.shards {
@@ -1337,26 +1349,17 @@ fn diff_block(d: &Diff) -> String {
         "",
     );
 
-    let forked = |n: u64| match n {
-        0 => String::new(),
-        n => format!(", {n} forked"),
-    };
     let mut grounding = vec![format!(
-        "{} exact, {} approximate, {} synthetic{}{}{} (confidence {})",
+        "{} exact, {} approximate, {} synthetic{}{} (confidence {})",
         s.exact,
         s.approximate,
         s.synthetic,
         by_simulator(&s.synthetic_by),
-        if s.live > 0 {
-            format!(", {} live", s.live)
-        } else {
-            String::new()
-        },
-        forked(s.forked),
+        live_and_forked(s.live, s.forked),
         ratio(s.confidence)
     )];
     for g in &d.grounding {
-        if g.approximate + g.synthetic + g.forked > 0 {
+        if g.approximate + g.synthetic + g.live + g.forked > 0 {
             grounding.push(format!(
                 "{} {} {}: {} exact, {} approximate, {} synthetic{}{}",
                 g.host,
@@ -1366,7 +1369,7 @@ fn diff_block(d: &Diff) -> String {
                 g.approximate,
                 g.synthetic,
                 by_simulator(&g.synthetic_by),
-                forked(g.forked)
+                live_and_forked(g.live, g.forked)
             ));
         }
     }
@@ -1427,19 +1430,15 @@ fn summary_lines(out: &mut String, summary: &Value) {
         )],
         "",
     );
-    // `forked` (M14) only when a copy answered, so older output is unchanged.
-    let forked = match s.forked {
-        0 => String::new(),
-        n => format!(", {n} forked"),
-    };
     field(
         out,
         "Grounding",
         &[format!(
-            "{} exact, {} approximate, {} synthetic{forked} (confidence {})",
+            "{} exact, {} approximate, {} synthetic{} (confidence {})",
             s.exact,
             s.approximate,
             s.synthetic,
+            live_and_forked(s.live, s.forked),
             ratio(s.confidence)
         )],
         "",

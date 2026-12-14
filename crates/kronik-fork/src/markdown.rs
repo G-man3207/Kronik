@@ -291,7 +291,7 @@ pub fn summary(d: &Diff, policy: Option<&Value>, http_grants: &[&str]) -> String
         }
     }
     let mut rows: Vec<_> = targets.into_iter().collect();
-    rows.sort_by_key(|(_, [_, a, s, _, f])| a + s + f == 0);
+    rows.sort_by_key(|(_, [_, a, s, l, f])| a + s + l + f == 0);
     if !rows.is_empty() {
         // Forked answers (M14) get a column only when there are some.
         let forked = rows.iter().any(|(_, [.., f])| *f > 0);
@@ -459,10 +459,11 @@ fn overview(o: &mut String, d: &Diff, policy: Option<&Value>, title: &str, publi
     }
     let _ = writeln!(
         o,
-        "| Effects | exact {}, approximate {}, synthetic {}{} (confidence {}) |",
+        "| Effects | exact {}, approximate {}, synthetic {}, live {}{} (confidence {}) |",
         num(s.exact),
         num(s.approximate),
         synthetic(s.synthetic, &s.synthetic_by),
+        num(s.live),
         if s.forked > 0 {
             format!(", forked {}", num(s.forked))
         } else {
@@ -536,15 +537,18 @@ fn render_details(o: &mut String, d: &Diff) {
         let _ = writeln!(o, "\n## Grounding\n");
         let _ = writeln!(
             o,
-            "| Kind | Method | Host | Route | Exact | Approximate | Synthetic |{head} Confidence |"
+            "| Kind | Method | Host | Route | Exact | Approximate | Synthetic | Live |{head} Confidence |"
         );
-        let _ = writeln!(o, "| --- | --- | --- | --- | --- | --- | --- |{rule} --- |");
+        let _ = writeln!(
+            o,
+            "| --- | --- | --- | --- | --- | --- | --- | --- |{rule} --- |"
+        );
         let mut rows: Vec<_> = d.grounding.iter().collect();
-        rows.sort_by_key(|g| g.approximate + g.synthetic + g.forked == 0);
+        rows.sort_by_key(|g| g.approximate + g.synthetic + g.live + g.forked == 0);
         for g in rows {
             let _ = writeln!(
                 o,
-                "| {} | {} | {} | {} | {} | {} | {} |{} {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} |{} {} |",
                 g.kind,
                 g.method,
                 g.host,
@@ -552,6 +556,7 @@ fn render_details(o: &mut String, d: &Diff) {
                 num(g.exact),
                 num(g.approximate),
                 synthetic(g.synthetic, &g.synthetic_by),
+                num(g.live),
                 if forked {
                     format!(" {} |", num(g.forked))
                 } else {
@@ -1168,6 +1173,32 @@ mod tests {
             assert!(s.contains(want), "{want}:\n{s}");
         }
         assert!(!s.contains("h10.example.com"), "{s}");
+    }
+
+    /// A target with a live GET belongs ahead of exact-only targets, even
+    /// when the public summary would otherwise cut it off (#1799).
+    #[test]
+    fn live_targets_precede_exact_only_targets() {
+        let mut d = leaky_diff();
+        let hosts: Vec<String> = (0..11).map(|i| format!("h{i:02}.example.com")).collect();
+        d.grounding = hosts
+            .iter()
+            .map(|host| GroundingRow {
+                approximate: 0,
+                synthetic: 0,
+                live: 0,
+                confidence: 1.0,
+                ..row("http.fetch", "GET", host, "/")
+            })
+            .collect();
+        d.grounding[10].live = 1;
+        d.grounding[10].confidence = 0.5;
+        let grants: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        for md in [render(&d, None), summary(&d, None, &grants)] {
+            let live = md.find("h10.example.com").unwrap();
+            let exact = md.find("h00.example.com").unwrap();
+            assert!(live < exact, "{md}");
+        }
     }
 
     #[test]
