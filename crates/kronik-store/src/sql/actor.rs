@@ -1079,7 +1079,10 @@ impl SqlActor {
         }
         let _cut = self.sql_cut.as_ref().map(crate::SqlCut::begin);
         while let Some((subject, lsn)) = self.deferred_erasures.first().cloned() {
-            self.erase_subject(&subject, lsn)?;
+            // A later erasure can be draining this queue under the apply
+            // lock. Leave the WAL checkpoint to the caller, outside it.
+            let (_, checkpoint) = self.delete_subject_at(&subject, lsn)?;
+            self.erasure_checkpoint |= checkpoint;
             // A later delete of the subject still queued keeps the actor
             // indexed until it commits too.
             if let Some(cut) = &self.sql_cut
@@ -1102,7 +1105,9 @@ impl SqlActor {
         if !self.conn.is_autocommit() {
             return Ok(());
         }
-        self.run_deferred_erasures()
+        let result = self.run_deferred_erasures();
+        self.checkpoint_pending_erasure();
+        result
     }
 
     /// Replaces exact occurrences of each secret with `[secret:<name>]`
@@ -1887,16 +1892,6 @@ impl SqlActor {
     /// The deletes of [`erase_subject`] without the WAL checkpoint.
     /// `checkpoint` is true when the deletes ran and the connection is idle,
     /// so the caller can truncate the WAL after it releases the apply lock.
-    ///
-    /// A parent deleted before its child fails an immediate foreign-key
-    /// check. Checks are deferred until every delete of this subject has
-    /// run, then the savepoint is released only if they pass. The deferral
-    /// does not outlive that savepoint, including when an outer savepoint
-    /// is open. A row of another subject that references a row this would
-    /// delete is refused before any delete: `ON DELETE CASCADE` or
-    /// `SET NULL` would change that row, and turning foreign keys off would
-    /// leave it dangling. An action that fails on a child row of this subject
-    /// runs again once that child is deleted ([`delete_subject_rows`]).
     pub(crate) fn erase_subject_at(
         &mut self,
         subject: &str,
@@ -1906,6 +1901,22 @@ impl SqlActor {
             self.deferred_erasures.push((subject.to_owned(), lsn));
             return Ok((0, false));
         }
+        // A failed delete survives only in this queue. A newer marker
+        // would make a restart skip its record (#1757).
+        self.run_deferred_erasures()?;
+        self.delete_subject_at(subject, lsn)
+    }
+
+    /// A parent deleted before its child fails an immediate foreign-key
+    /// check. Checks are deferred until every delete of this subject has
+    /// run, then the savepoint is released only if they pass. The deferral
+    /// does not outlive that savepoint, including when an outer savepoint
+    /// is open. A row of another subject that references a row this would
+    /// delete is refused before any delete: `ON DELETE CASCADE` or
+    /// `SET NULL` would change that row, and turning foreign keys off would
+    /// leave it dangling. An action that fails on a child row of this subject
+    /// runs again once that child is deleted ([`delete_subject_rows`]).
+    fn delete_subject_at(&mut self, subject: &str, lsn: u64) -> Result<(u64, bool), String> {
         self.set_triggers(false)?;
         let result = (|| {
             lock(&self.shared).host = true;
@@ -1926,7 +1937,7 @@ impl SqlActor {
                 n += rows_without_subject_column(&self.conn, subject)?;
                 self.conn
                     .execute(
-                        "UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn'",
+                        "UPDATE _kronik_meta SET v = max(v, ?1) WHERE k = 'applied_lsn'",
                         [lsn as i64],
                     )
                     .map_err(|e| e.to_string())?;

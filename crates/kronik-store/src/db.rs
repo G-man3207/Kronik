@@ -3379,6 +3379,38 @@ fn erase_rows(
     Ok(())
 }
 
+/// A deferred SQL delete keeps its actor indexed until it commits (#1562).
+/// The same entry can also be a new write after the erasure. Only return
+/// (actor, subject, erasure LSN) when no turn could have written it since.
+/// The turn whose delete failed can itself be in the index as failed. Use
+/// that history only if retention still covers the interval (#1757).
+pub(crate) fn unfulfilled_sql_erasures(
+    conn: &Connection,
+) -> Result<Vec<(String, String, Lsn)>, StoreError> {
+    // Snapshots from before the subject index also predate deferred deletes.
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'sql_subjects')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare(
+        "SELECT s.kind || '/' || s.key, e.subject, e.lsn \
+         FROM erasures e CROSS JOIN sql_subjects s USING (subject) \
+         JOIN actors a USING (kind, key) \
+         WHERE a.last_lsn <= e.lsn OR (\
+           (SELECT min(lsn) FROM turn_index) <= e.lsn + 1 AND NOT EXISTS (\
+             SELECT 1 FROM turn_index t WHERE t.kind = s.kind AND t.key = s.key \
+             AND t.lsn > e.lsn AND t.outcome = ?1)) \
+         ORDER BY e.lsn",
+    )?;
+    let rows = st.query_map([pb::OutcomeKind::Committed as i32], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as Lsn))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// H9: databases from before `subject` on `deliveries`, `ingress_keys`
 /// and `dead_letters` gain the column, filled from the stored blobs, and
 /// lose the rows of subjects erased before (one transaction).
