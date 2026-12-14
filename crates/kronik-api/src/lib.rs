@@ -116,7 +116,7 @@ impl std::ops::Deref for AuthorizedRequest {
 
 /// What the API reaches of a cluster's other shards (M16). The API runs on
 /// the leader of shard 0: `GET /v1/actors/{kind}/{key}[/…]` and
-/// `GET /v1/turns/{id}` for another shard go to the node that leads it,
+/// `GET /v1/turns/{id}[/trace]` for another shard go to the node that leads it,
 /// which answers with [`Api::read_shard`]; the lists of actors and dead
 /// letters ask every shard's node the same way and merge the answers, a
 /// resend goes to the dead letter's shard ([`Api::resend_shard`]), and the
@@ -555,15 +555,14 @@ fn blob_references(t: &pb::TurnRecord) -> Vec<BlobReference> {
         .collect()
 }
 
-fn turn_summary(branch: &str, lsn: u64, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
-    turn_summary_at(&TurnId::new(branch, lsn), t, pii)
+fn turn_summary_at(id: &TurnId, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
+    turn_summary(id.to_string(), id.lsn, t, pii)
 }
 
-/// [`turn_summary`] of a turn on any shard.
-fn turn_summary_at(id: &TurnId, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
-    let lsn = id.lsn;
+/// A trace can also name an isolated fork turn, whose id is not a [`TurnId`].
+fn turn_summary(turn_id: String, lsn: u64, t: &pb::TurnRecord, pii: bool) -> TurnSummary {
     TurnSummary {
-        turn_id: id.to_string(),
+        turn_id,
         lsn,
         logical_time_ms: t.logical_time_ms,
         code_hash: short_hash(&t.code_hash),
@@ -1087,8 +1086,8 @@ impl Api {
 
     /// A read shard 0's API sent to `node`, a shard above 0's
     /// ([`ApiShards::read`]), already authorized there: an actor's state,
-    /// history, timers or blob holds, a turn, a blob, a connection, or a page
-    /// of the shard's actors, dead letters or connections, scrubbed of
+    /// history, timers or blob holds, a turn or its trace, a blob, a connection,
+    /// or a page of the shard's actors, dead letters or connections, scrubbed of
     /// `secrets`.
     pub async fn read_shard(
         node: Arc<Node>,
@@ -1118,6 +1117,7 @@ impl Api {
                 ["v1", "actors", kind, key, "blobs"] => self.actor_blobs(kind, key, &q, pii),
                 ["v1", "blobs", hash] => self.blob_inspect(hash, &q, pii).await,
                 ["v1", "turns", id] => self.main_turn(id, pii).await,
+                ["v1", "turns", id, "trace"] => self.main_trace(id, pii).await,
                 ["v1", "actors"] => self.actors(&q),
                 ["v1", "dead-letters"] => self.dead_letters(&q, pii),
                 ["v1", "connections"] => self.connections(&q, pii).await,
@@ -1710,7 +1710,7 @@ impl Api {
                 ["v1", "actors", kind, key, ..] => Self::actor_ref(kind, key)
                     .ok()
                     .and_then(|a| shards.remote(&a)),
-                ["v1", "turns", id] => TurnId::parse(id)
+                ["v1", "turns", id] | ["v1", "turns", id, "trace"] => TurnId::parse(id)
                     .map(|t| t.shard)
                     .filter(|s| *s != self.node.shard()),
                 _ => None,

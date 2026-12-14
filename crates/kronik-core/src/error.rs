@@ -326,7 +326,7 @@ codes! {
         "Inspect the turn with `kronik history <kind/key>`; resend failed messages with `kronik dead-letters resend`.";
     TurnNotFound = "TURN_NOT_FOUND", 404, "M1",
         "No turn with that id",
-        "Check the turn id (`<branch>:<lsn>`) with `kronik history <kind/key>`.";
+        "Check the full turn id, including the shard when present, with `kronik history <kind/key>`.";
     TurnTooLarge = "TURN_TOO_LARGE", 500, "M1",
         "The turn's record or host buffers would not fit its limits",
         "Split the work over several turns, or fetch and write less in one turn; see `kronik history <kind/key>`.";

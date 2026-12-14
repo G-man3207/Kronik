@@ -1443,9 +1443,9 @@ See also: [`turn`](concepts/glossary.md#turn), [`dead-letters`](concepts/glossar
 
 HTTP status 404, milestone M1. No turn with that id.
 
-Default hint: Check the turn id (`<branch>:<lsn>`) with `kronik history <kind/key>`.
+Default hint: Check the full turn id, including the shard when present, with `kronik history <kind/key>`.
 
-No turn record has this id on the branch that the daemon serves. A turn id is `<branch>:<lsn>` of the turn's turn record, for example `main:1482331`; an LSN that holds another kind of record is not a turn. This code exists, apart from `ACTOR_NOT_FOUND`, because turn ids address positions in the log, not actors.
+No turn record has this id on the requested branch and shard. On a single node or shard 0, the turn id is `<branch>:<lsn>`, for example `main:1482331`. On other shards, keep the shard in the id when opening a turn or its trace, for example `main:1:1482331` on shard 1. Each shard has its own log. An LSN can also hold another kind of record.
 
 If the turn's LSN is below the first LSN the log still holds, retention has deleted that segment. The message says the turn is outside retention and names `log_first_lsn`.
 

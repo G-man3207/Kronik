@@ -625,46 +625,65 @@ impl Api {
     }
 
     async fn trace(&self, id: &str, caller: &Caller) -> Result<ApiResponse> {
-        use std::collections::BTreeMap;
         let pii = caller.has(Scope::PiiRead);
-        let not_found = || ApiError::new(ErrorCode::TurnNotFound, format!("no turn {id}"));
-        let branch = id.split_once(':').map_or("", |(b, _)| b).to_owned();
-        // (turn id, lsn, record) of the target's causal tree.
-        let (target, turns): (pb::TurnRecord, Vec<(String, u64, pb::TurnRecord)>) =
-            if branch != self.node.branch() && self.proposals.is_some() {
-                self.require_fork_pii(&branch, caller).await?;
-                let tree = self
-                    .proposals()?
-                    .fork_tree(id)
-                    .await?
-                    .ok_or_else(not_found)?;
-                (tree.target, tree.turns)
-            } else {
-                let lsn = self.turn_id(id)?;
-                let c = match self.node.read_record(lsn).await? {
-                    Some(c) => c,
-                    None => return Err(self.missing_turn(id, lsn).await),
-                };
-                let kronik_proto::Record::TurnRecord(target) = c.record else {
-                    return Err(not_found());
-                };
-                let root = target
-                    .causal_key
-                    .as_ref()
-                    .map(|k| k.root.clone())
-                    .ok_or_else(|| internal("turn without causal key"))?;
-                let refs = self.node.store().db().tree(&root).map_err(internal)?;
-                let mut turns = Vec::with_capacity(refs.len());
-                for r in refs {
-                    if let Some(c) = self.node.read_record(r.lsn).await?
-                        && let kronik_proto::Record::TurnRecord(t) = c.record
-                    {
-                        turns.push((format!("{branch}:{}", c.lsn), c.lsn, t));
-                    }
-                }
-                (target, turns)
-            };
-        let (mut target, mut turns) = (target, turns);
+        let branch = id.split_once(':').map_or("", |(b, _)| b);
+        if branch != self.node.branch()
+            && let Some(props) = &self.proposals
+        {
+            self.require_fork_pii(branch, caller).await?;
+            let tree = props
+                .fork_tree(id)
+                .await?
+                .ok_or_else(|| ApiError::new(ErrorCode::TurnNotFound, format!("no turn {id}")))?;
+            let lsn = tree
+                .turns
+                .iter()
+                .find(|(i, _, _)| i == id)
+                .map_or(0, |t| t.1);
+            return self.trace_response(id.to_owned(), lsn, tree.target, tree.turns, pii);
+        }
+        self.main_trace(id, pii).await
+    }
+
+    /// The part of the causal tree held in this shard's log and index.
+    pub(super) async fn main_trace(&self, id: &str, pii: bool) -> Result<ApiResponse> {
+        let lsn = self.turn_id(id)?;
+        let c = match self.node.read_record(lsn).await? {
+            Some(c) => c,
+            None => return Err(self.missing_turn(id, lsn).await),
+        };
+        let kronik_proto::Record::TurnRecord(target) = c.record else {
+            return Err(ApiError::new(
+                ErrorCode::TurnNotFound,
+                format!("no turn {id}"),
+            ));
+        };
+        let key = target
+            .causal_key
+            .as_ref()
+            .ok_or_else(|| internal("turn without causal key"))?;
+        let refs = self.node.store().db().tree(&key.root).map_err(internal)?;
+        let mut turns = Vec::with_capacity(refs.len());
+        for r in refs {
+            if let Some(c) = self.node.read_record(r.lsn).await?
+                && let kronik_proto::Record::TurnRecord(t) = c.record
+            {
+                turns.push((self.node.turn_id(c.lsn).to_string(), c.lsn, t));
+            }
+        }
+        let selected = self.node.turn_id(c.lsn);
+        self.trace_response(selected.to_string(), selected.lsn, target, turns, pii)
+    }
+
+    fn trace_response(
+        &self,
+        id: String,
+        lsn: u64,
+        mut target: pb::TurnRecord,
+        mut turns: Vec<(String, u64, pb::TurnRecord)>,
+        pii: bool,
+    ) -> Result<ApiResponse> {
+        use std::collections::BTreeMap;
         // Summaries show a sealed request's route pattern, not its path, to
         // a caller without pii:read (decided before redaction drops the
         // seal; also for records from before path became sealable).
@@ -702,17 +721,12 @@ impl Api {
                 .map(|a| format!("{}/{}", a.kind, a.key))
                 .unwrap_or_default()
         };
-        let summary = |id: &str, lsn: u64, t: &pb::TurnRecord| {
-            let mut s = crate::turn_summary(&branch, lsn, t, pii);
-            s.turn_id = id.to_owned();
-            s
-        };
         let mut ancestors = Vec::new();
         let mut cur = parent(&key);
         while let Some(p) = cur {
             let Some(&i) = by_key.get(&p) else { break };
             let (tid, l, t) = &turns[i];
-            ancestors.push(summary(tid, *l, t));
+            ancestors.push(crate::turn_summary(tid.clone(), *l, t, pii));
             cur = t.causal_key.as_ref().and_then(parent);
         }
         ancestors.reverse();
@@ -765,9 +779,8 @@ impl Api {
             out
         }
         let descendants = build(&enc(&key), &turns, &children, &mut budget, &mut truncated);
-        let lsn = turns.iter().find(|(i, _, _)| i == id).map_or(0, |t| t.1);
         self.ok_scrubbed(TraceResponse {
-            turn: summary(id, lsn, &target),
+            turn: crate::turn_summary(id, lsn, &target, pii),
             actor: actor(&target),
             root,
             ancestors,
