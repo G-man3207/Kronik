@@ -313,10 +313,13 @@ and new components.
   gave it, it has discarded the writer, with its part file and what the
   earlier chunks stored there, so the bytes they counted stop counting
   against either at that `write`, once, whether the guest then drops the
-  writer or finishes it (#1683). A writer that still has its part file
-  keeps the charge of its chunks when it is dropped: one that scrubs
-  nothing, and one whose scrubber stopped first, at the writer's own limit
-  of `blob_bytes_per_actor` bytes. A `finish` the store refuses
+  writer or finishes it (#1683). The turn host remembers the discard.
+  `finish` then closes the writer and returns `quota-exceeded` without
+  reserving a frame of I/O, since there is no file to sync (#1773).
+  A writer that still has its part file keeps the charge of its chunks
+  when it is dropped. This covers both a writer that scrubs nothing and
+  one whose scrubber stopped first at the writer's own limit of
+  `blob_bytes_per_actor` bytes. A `finish` the store refuses
   (`erased` or `quota-exceeded`) keeps no blob, so, as for a refused `put`,
   the bytes the writer's chunks counted no longer count against either;
   the writer stays finished. The same holds for a spooled `wasi:http`

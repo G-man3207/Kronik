@@ -163,8 +163,11 @@ pub trait BlobHost: Send + Sync {
 pub struct GuestWriter {
     id: u64,
     /// What its accepted chunks counted against the turn's create quota and
-    /// I/O budget: given back when the store refuses its `finish` (#1481).
+    /// I/O budget, refunded on discard or a refused `finish`.
     charged: u64,
+    /// The store discarded the part file during a scrubbed `write`.
+    /// A live writer with zero charged bytes still has a file to sync.
+    discarded: bool,
 }
 
 /// The turn's blob state.
@@ -731,7 +734,11 @@ impl wit::HostWriter for TurnHost {
             Err(error) => return Err(self.blob_failure(error)),
         };
         self.blob_state.open.push(id);
-        Ok(self.table.push(GuestWriter { id, charged: 0 })?)
+        Ok(self.table.push(GuestWriter {
+            id,
+            charged: 0,
+            discarded: false,
+        })?)
     }
 
     async fn write(
@@ -774,7 +781,9 @@ impl wit::HostWriter for TurnHost {
             // (#1683). `over` decides quota against fuel before the refund.
             Err(BlobHostError::Discarded(needed)) => {
                 self.over(needed)?;
-                let charged = std::mem::take(&mut self.table.get_mut(&writer)?.charged);
+                let state = self.table.get_mut(&writer)?;
+                state.discarded = true;
+                let charged = std::mem::take(&mut state.charged);
                 self.blob_state.created = self.blob_state.created.saturating_sub(charged);
                 self.blob_state.moved = self.blob_state.moved.saturating_sub(charged);
                 Ok(Err(wit::BlobError::QuotaExceeded))
@@ -790,15 +799,23 @@ impl wit::HostWriter for TurnHost {
         writer: Resource<GuestWriter>,
     ) -> wasmtime::Result<Result<BlobRef, wit::BlobError>> {
         let host = self.blob_host("blobs.writer")?;
-        let id = self.writer_id(&writer)?;
+        let state = self.table.get(&writer)?;
+        let id = state.id;
         if !self.blob_state.open.contains(&id) {
             return Ok(Err(invalid("the writer is finished".into())));
+        }
+        // Only the store's refused slot remains. Close it without reserving
+        // a sync or refunding the writes again (#1773).
+        if state.discarded {
+            self.blob_state.open.retain(|open| *open != id);
+            host.discard(id);
+            return Ok(Err(wit::BlobError::QuotaExceeded));
         }
         // The store syncs a file even for a writer that wrote nothing
         // (#1482); past the budget the writer stays open for the turn's end.
         self.ensure_blob_io(BLOB_FINISH_BYTES)?;
         self.blob_state.open.retain(|open| *open != id);
-        let charged = self.table.get(&writer)?.charged;
+        let charged = state.charged;
         let refused = match host.finish(id, self.blob_room(BLOB_FINISH_BYTES)).await {
             Ok((blob, tail)) => {
                 self.charge_finished(tail)?;
@@ -2011,6 +2028,49 @@ mod tests {
         assert_eq!(blobs.parts.lock().unwrap()[&1].len(), 600);
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
         assert_eq!(spent(&host), (600, 600));
+    }
+
+    /// Issue #1773: after a scrubbed write discards its writer, the store
+    /// has no file to sync. Only live writers need a frame to finish.
+    #[tokio::test]
+    async fn a_discarded_writer_needs_no_io_to_finish() {
+        let blobs = Scripted::new();
+        let mut host = host_budget(100_000, 2_000, blobs.clone(), None);
+        let kept = open_writer(&mut host).await;
+        write_to(&mut host, &kept, vec![1; 80_000]).await.unwrap();
+        let writer = open_writer(&mut host).await;
+        write_to(&mut host, &writer, vec![2; 10_000]).await.unwrap();
+        assert_eq!(spent(&host), (90_000, 90_000));
+
+        // The chunk fits until scrubbing grows it to 50,000 bytes.
+        blobs.scrubs.store(true, Ordering::Relaxed);
+        blobs.grow.store(5, Ordering::Relaxed);
+        let refused = write_to(&mut host, &writer, vec![3; 10_000])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+        assert_eq!(spent(&host), (80_000, 80_000));
+
+        // Only 48,000 bytes of I/O remain. Finish closes the writer without
+        // spending a frame or refunding the discarded bytes a second time.
+        let refused = finish_to(&mut host, &writer).await.unwrap_err();
+        assert!(matches!(refused, wit::BlobError::QuotaExceeded));
+        assert_eq!(spent(&host), (80_000, 80_000));
+        assert!(blobs.ended.lock().unwrap().is_empty());
+        let again = finish_to(&mut host, &writer).await.unwrap_err();
+        assert!(matches!(again, wit::BlobError::Invalid(_)));
+        wit::HostWriter::drop(&mut host, writer).await.unwrap();
+
+        let empty = open_writer(&mut host).await;
+        for live in [&kept, &empty] {
+            let over = wit::HostWriter::finish(&mut host, Resource::new_borrow(live.rep()))
+                .await
+                .unwrap_err();
+            assert_eq!(over.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        }
+        assert_eq!(blobs.finish_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(host.blob_state.open.len(), 2);
+        assert_eq!(spent(&host), (80_000, 80_000));
     }
 
     /// Issue #1482: the store writes a header and syncs a file for every
