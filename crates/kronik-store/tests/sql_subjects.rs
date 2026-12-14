@@ -610,6 +610,41 @@ fn a_cross_subject_parent_delete_commits_and_survives_restart() {
     assert!(expect.1.is_empty());
 }
 
+/// A --no-pii fork decodes rows before applying them. An iterator error
+/// after the first row must not turn it into the entire changeset (#1764).
+#[test]
+fn a_truncated_changeset_does_not_advance_the_applied_lsn() {
+    let turns = guest_turns(&[
+        &[SCHEMA],
+        &["INSERT INTO notes(body) VALUES ('first'), ('second')"],
+    ]);
+    let mut changes = turns[1].changesets.clone();
+    changes[0].1.pop();
+    let bad = from_log(&[turn(2, &[], sealable_changes(changes))]);
+    let good = turn(2, &[], sealable_changes(turns[1].changesets.clone()));
+    for rewrite in [false, true] {
+        let store = Store::memory().unwrap();
+        if rewrite {
+            store.set_sql_rewrite(|_, _| b"masked".to_vec());
+        }
+        store.apply(&[turn(1, &turns[0].ddl, vec![])]).unwrap();
+        let err = store.apply(&bad).unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt(_)), "{err}");
+        assert!(rows(&store).is_empty());
+        assert_eq!(actor_applied(&store), 1);
+        assert_eq!(store.db().applied_lsn().unwrap(), 1);
+
+        store.apply(std::slice::from_ref(&good)).unwrap();
+        let bodies = if rewrite {
+            ["masked", "masked"]
+        } else {
+            ["first", "second"]
+        };
+        assert_eq!(rows(&store), bodies.map(|body| row(body, "user:1")));
+        assert_eq!(actor_applied(&store), 2);
+    }
+}
+
 /// Issue #242: combining the changesets must not hide a conflict that is
 /// still there. The apply rolls back, and a restart of that record fails
 /// the same way.

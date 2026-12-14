@@ -166,8 +166,8 @@ pub fn install_utc_localtime() {
 
 // --------------------------------------------------------------- session
 
-fn rc_err(rc: c_int, what: &str) -> rusqlite::Error {
-    rusqlite::Error::SqliteFailure(ffi::Error::new(rc), Some(what.to_string()))
+fn rc_err(rc: c_int, what: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(ffi::Error::new(rc), Some(what.into()))
 }
 
 unsafe extern "C" fn skip_kronik_tables(_ctx: *mut c_void, tab: *const c_char) -> c_int {
@@ -317,6 +317,19 @@ pub struct Change {
 
 struct Iter(*mut ffi::sqlite3_changeset_iter);
 
+impl Iter {
+    /// Only SQLITE_DONE ends the changeset. An error after a valid row
+    /// must discard the prefix, including any groups built from it.
+    fn advance(&mut self) -> rusqlite::Result<bool> {
+        // SAFETY: start created this iterator and its input is still live.
+        match unsafe { ffi::sqlite3changeset_next(self.0) } {
+            ffi::SQLITE_ROW => Ok(true),
+            ffi::SQLITE_DONE => Ok(false),
+            rc => Err(rc_err(rc, format!("sqlite3changeset_next: {rc}"))),
+        }
+    }
+}
+
 impl Drop for Iter {
     fn drop(&mut self) {
         // SAFETY: started by sqlite3changeset_start, finalized once.
@@ -382,13 +395,11 @@ unsafe fn decode(it: *mut ffi::sqlite3_changeset_iter) -> rusqlite::Result<Chang
 
 /// Decodes every change of a changeset.
 pub fn changes(cs: &[u8]) -> rusqlite::Result<Vec<Change>> {
-    let it = start(cs)?;
+    let mut it = start(cs)?;
     let mut out = Vec::new();
-    // SAFETY: standard iterate-until-not-ROW loop.
-    unsafe {
-        while ffi::sqlite3changeset_next(it.0) == ffi::SQLITE_ROW {
-            out.push(decode(it.0)?);
-        }
+    while it.advance()? {
+        // SAFETY: advance returned SQLITE_ROW for this iterator.
+        out.push(unsafe { decode(it.0)? });
     }
     Ok(out)
 }
@@ -406,11 +417,11 @@ pub fn split<K: Ord + Clone>(
             unsafe { ffi::sqlite3changegroup_delete(self.0) }
         }
     }
-    let it = start(cs).map_err(|e| e.to_string())?;
+    let mut it = start(cs).map_err(|e| e.to_string())?;
     let mut groups: BTreeMap<K, Group> = BTreeMap::new();
     // SAFETY: the iterator is valid while `cs` lives; groups are freed in Drop.
     unsafe {
-        while ffi::sqlite3changeset_next(it.0) == ffi::SQLITE_ROW {
+        while it.advance().map_err(|e| e.to_string())? {
             let change = decode(it.0).map_err(|e| e.to_string())?;
             let k = key(&change)?;
             if !groups.contains_key(&k) {
@@ -578,11 +589,12 @@ pub fn reset_last_insert_rowid(conn: &Connection) {
 
 /// The tables a changeset touches (without decoding values).
 pub fn tables(cs: &[u8]) -> rusqlite::Result<std::collections::BTreeSet<String>> {
-    let it = start(cs)?;
+    let mut it = start(cs)?;
     let mut out = std::collections::BTreeSet::new();
-    // SAFETY: standard iterate-until-not-ROW loop; the name is copied.
+    // SAFETY: advance returned SQLITE_ROW and the name is copied before
+    // the iterator moves again.
     unsafe {
-        while ffi::sqlite3changeset_next(it.0) == ffi::SQLITE_ROW {
+        while it.advance()? {
             let mut tab: *const c_char = ptr::null();
             let (mut ncol, mut op, mut indirect) = (0, 0, 0);
             if ffi::sqlite3changeset_op(it.0, &mut tab, &mut ncol, &mut op, &mut indirect)

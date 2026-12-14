@@ -100,6 +100,44 @@ fn ddl_is_recorded_and_a_rebuild_has_the_same_hash() {
 }
 
 #[test]
+fn changeset_readers_reject_a_truncated_second_row() {
+    let mut a = actor("truncated");
+    commit_ok(&mut a, &opts(1, 1, true), SCHEMA, 1);
+    let t = commit_ok(
+        &mut a,
+        &opts(2, 2, false),
+        &["INSERT INTO notes(body) VALUES ('first'), ('second')"],
+        2,
+    );
+    let cs = &t.changesets[0].1;
+    assert_eq!(ffi::changes(cs).unwrap().len(), 2);
+    assert_eq!(ffi::tables(cs).unwrap(), BTreeSet::from(["notes".into()]));
+    assert_eq!(ffi::split(cs, |_| Ok(())).unwrap().len(), 1);
+
+    // The first row is complete. None of the readers may return that prefix.
+    let short = &cs[..cs.len() - 1];
+    let mut seen = 0;
+    let split = ffi::split(short, |_| {
+        seen += 1;
+        Ok(())
+    });
+    assert_eq!(seen, 1);
+    for err in [
+        ffi::changes(short).unwrap_err(),
+        ffi::tables(short).unwrap_err(),
+    ] {
+        assert_eq!(
+            err.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CORRUPT
+        );
+    }
+    assert_eq!(
+        split.unwrap_err(),
+        format!("sqlite3changeset_next: {}", rusqlite::ffi::SQLITE_CORRUPT)
+    );
+}
+
+#[test]
 fn ddl_outside_migrate_or_after_dml_is_denied() {
     let mut a = actor("ddl");
     commit(&mut a, &opts(1, 1, true), &SCHEMA[..1], 1);
