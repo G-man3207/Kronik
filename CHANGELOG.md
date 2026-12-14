@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A built-in secret keeps its epoch after `secret unlink` (#1865).**
+  On a cluster of several shards, reading or refreshing the name on shard 0
+  could record the same value again without an epoch. A shard that had not
+  copied the set could then read it. Shard 0 now reuses the recorded version
+  and no longer treats such duplicate records as pre-cluster versions.
+
 - **A silent second voter no longer strands a shard during promotion
   (#1828).** If the learner does not acknowledge the promotion in time,
   the sole voter continues in a new term and can commit writes alone.

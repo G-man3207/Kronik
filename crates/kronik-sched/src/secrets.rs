@@ -225,6 +225,22 @@ impl Scope {
             .map(Self::link)
             .unwrap_or_else(|| Self::file(name, 0))
     }
+    /// On several shards a built-in version belongs to its set, not to
+    /// each generation that reads it after an unlink (ADR 0178). Only the
+    /// generation can differ, never the source or an external binding.
+    fn matches(&self, row: &pb::SecretVersion, sharded: bool) -> bool {
+        let generation_matches = if sharded && self.backend == "file" {
+            !row.superseded
+        } else {
+            self.generation == row.link_generation
+        };
+        generation_matches
+            && self.name == row.name
+            && self.backend == row.backend
+            && self.binding == row.binding
+            && self.reference == row.r#ref
+            && self.canonical == row.canonical_ref
+    }
     fn row(row: &pb::SecretVersion) -> Self {
         Self {
             name: row.name.clone(),
@@ -627,12 +643,20 @@ impl SecretCache {
         drop(retired);
     }
     fn row(&self, scope: &Scope, version: Option<u64>) -> Option<pb::SecretVersion> {
+        self.lookup(scope, version, false)
+    }
+    fn lookup(
+        &self,
+        scope: &Scope,
+        version: Option<u64>,
+        sharded: bool,
+    ) -> Option<pb::SecretVersion> {
         let state = lock(&self.state);
         match version {
             Some(version) => state
                 .registry
                 .get(&(scope.name.clone(), version))
-                .filter(|row| Scope::row(row) == *scope)
+                .filter(|row| scope.matches(row, sharded))
                 .cloned(),
             None if scope.backend != "file" => state
                 .current
@@ -644,7 +668,7 @@ impl SecretCache {
                 .range((scope.name.clone(), 0)..=(scope.name.clone(), MAX_SECRET_VERSION))
                 .rev()
                 .map(|(_, row)| row)
-                .find(|row| active(row) && Scope::row(row) == *scope)
+                .find(|row| active(row) && scope.matches(row, sharded))
                 .cloned(),
         }
     }
@@ -916,11 +940,18 @@ impl SecretCache {
         config: &Config,
     ) -> Result<Option<SecretValue>, ApiError> {
         invalid_name(name)?;
-        let scope = Scope::config(name, config);
-        if !self.trusted(&scope) {
+        self.cached_in(&Scope::config(name, config), version, false)
+    }
+    fn cached_in(
+        &self,
+        scope: &Scope,
+        version: Option<u64>,
+        sharded: bool,
+    ) -> Result<Option<SecretValue>, ApiError> {
+        if !self.trusted(scope) {
             return Err(gone());
         }
-        let Some(row) = self.row(&scope, version) else {
+        let Some(row) = self.lookup(scope, version, sharded) else {
             return if version.is_some() {
                 Err(gone())
             } else {
@@ -938,9 +969,9 @@ impl SecretCache {
             return Err(unavailable());
         }
         let stale = match if version.is_some() {
-            self.negative_version(&scope, Some(&row.source_version))
+            self.negative_version(scope, Some(&row.source_version))
         } else {
-            self.negative(&scope)
+            self.negative(scope)
         } {
             Some(BackendError::Unavailable) => true,
             Some(error) => return Err(backend_error(error)),
@@ -3156,28 +3187,10 @@ impl Node {
         let config = self.config_now();
         let rows = self.secret_rows(None).await?;
         let mut current: BTreeMap<&str, &pb::SecretVersion> = BTreeMap::new();
+        let sharded = self.sharded().is_some();
         for row in &rows {
-            if !active(row) {
-                continue;
-            }
-            let link = config.secret_link(&row.name);
-            let matches = match link.filter(|link| !link.backend.is_empty()) {
-                Some(link) => {
-                    row.backend == link.backend
-                        && row.binding == link.binding
-                        && row.r#ref == link.r#ref
-                        && row.canonical_ref == link.canonical_ref
-                        && row.link_generation == link.generation
-                }
-                None => {
-                    row.backend == "file"
-                        && row.binding == "file"
-                        && row.r#ref == row.name
-                        && row.canonical_ref == row.name
-                        && row.link_generation == link.map_or(0, |link| link.generation)
-                }
-            };
-            if matches
+            if active(row)
+                && Scope::config(&row.name, &config).matches(row, sharded)
                 && current
                     .get(row.name.as_str())
                     .is_none_or(|previous| previous.version < row.version)
@@ -3239,12 +3252,13 @@ impl Node {
         if scope.backend != "file" {
             return Ok(None);
         }
+        let sharded = self.sharded().is_some();
         let row = self
             .secret_rows(Some(&scope.name))
             .await?
             .into_iter()
             .rev()
-            .find(|row| active(row) && row.backend == "file");
+            .find(|row| active(row) && row.backend == "file" && (!sharded || !row.superseded));
         match row {
             Some(row) if !row.deleted => Ok(Some(row.source_version)),
             _ => Err(ApiError::new(
@@ -3262,14 +3276,16 @@ impl Node {
         runtime
             .validate(scope, fetched, None)
             .map_err(backend_error)?;
+        let sharded = self.sharded().is_some();
         let existing = self
             .secret_rows(Some(&scope.name))
             .await?
             .into_iter()
+            .rev()
             .find(|row| {
                 active(row)
                     && !row.deleted
-                    && Scope::row(row) == *scope
+                    && scope.matches(row, sharded)
                     && row.source_version == fetched.source_version
             });
         if let Some(row) = &existing
@@ -3310,7 +3326,7 @@ impl Node {
         }
         Ok(())
     }
-    async fn observe_secret(
+    async fn hold_or_observe_secret(
         &self,
         scope: &Scope,
         fetched: StampedFetched,
@@ -3338,6 +3354,25 @@ impl Node {
             }
             return Ok(row);
         }
+        self.observe_secret(scope, fetched, audit, operational, original)
+            .await
+    }
+
+    async fn observe_secret(
+        &self,
+        scope: &Scope,
+        fetched: StampedFetched,
+        audit: pb::Audit,
+        operational: bool,
+        original: AuthLease,
+    ) -> Result<pb::SecretVersion, ApiError> {
+        // A sharded file fetch is pinned to a committed version. A missing
+        // match cannot be a new observation: only a set or delete can
+        // publish a built-in version, with its own epoch (#1865).
+        if scope.backend == "file" && self.sharded().is_some() {
+            return Err(gone());
+        }
+        let runtime = self.runtime()?;
         let version = self.next_secret_version(&scope.name).await?;
         let hash = runtime
             .file
@@ -3390,25 +3425,14 @@ impl Node {
                 })
                 .await;
         }
-        let runtime = self.runtime()?;
-        let version = self.next_secret_version(&scope.name).await?;
-        let hash = runtime
-            .file
-            .version_hash(&scope.name, version, &fetched.value)
-            .map_err(|_| unavailable())?;
-        let row = self.secret_record(
+        self.observe_secret(
             scope,
-            version,
-            fetched.source_version.clone(),
-            hash,
-            false,
+            fetched,
             system_audit(&self.env, "explicit secret refresh observation"),
-        );
-        let admitted = self.admit_secret(row, auth).await?;
-        runtime.keep_scrub_copy(&admitted.0, &fetched.value).await;
-        let row = self.finish_secret(admitted, true).await?;
-        self.hold_secret_observation(scope, &row, Arc::new(fetched.value), true, &fetched.stamp)?;
-        Ok(row)
+            true,
+            auth,
+        )
+        .await
     }
 
     /// Exact replay uses the recorded ledger identity and the admitted epoch;
@@ -3437,13 +3461,14 @@ impl Node {
             runtime.cache.failure(&scope, BackendError::Invalid);
             return Err(gone());
         }
-        if let Ok(Some(value)) = runtime.cache.cached(name, version, config) {
+        let sharded = self.sharded().is_some();
+        if let Ok(Some(value)) = runtime.cache.cached_in(&scope, version, sharded) {
             return Ok(Some(value));
         }
         let exact_source = version.and_then(|_| {
             runtime
                 .cache
-                .row(&scope, version)
+                .lookup(&scope, version, sharded)
                 .map(|row| row.source_version)
         });
         let started = self.env.clock.monotonic();
@@ -3511,7 +3536,9 @@ impl Node {
             .map_err(|_| unavailable())?;
         original.check()?;
         let name = &scope.name;
-        let row = runtime.cache.row(&scope, version);
+        let row = runtime
+            .cache
+            .lookup(&scope, version, self.sharded().is_some());
         if version.is_some() && row.as_ref().is_none_or(|row| !active(row) || row.deleted) {
             return Err(gone());
         }
@@ -3628,7 +3655,7 @@ impl Node {
             }
             row
         } else {
-            self.observe_secret(
+            self.hold_or_observe_secret(
                 &scope,
                 fetched,
                 system_audit(&self.env, "secret source observation"),
@@ -4280,7 +4307,7 @@ impl Node {
                     .validate(scope, &fetched, Some(&id))
                     .map_err(|_| unavailable())?;
                 let row = self
-                    .observe_secret(
+                    .hold_or_observe_secret(
                         scope,
                         fetched,
                         system_audit(&self.env, "retained secret catalogue observation"),
@@ -4582,7 +4609,7 @@ impl Node {
                                     continue;
                                 }
                                 let _ = node
-                                    .observe_secret(
+                                    .hold_or_observe_secret(
                                         &scope,
                                         fetched,
                                         system_audit(&env, "background secret refresh"),

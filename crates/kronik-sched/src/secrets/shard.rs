@@ -152,12 +152,14 @@ impl Node {
                             && row.epoch <= query.epoch
                     })
                     .or_else(|| {
-                        rows.iter().rev().find(|row| {
-                            active(row)
-                                && row.backend == "file"
-                                && row.epoch == 0
-                                && !row.superseded
-                        })
+                        // Versions are ordered by number. An epoch-0 alias
+                        // recorded by an older build after a sharded set
+                        // cannot predate the shards (#1865). Keep it for
+                        // exact replay, not for this fallback.
+                        rows.iter()
+                            .take_while(|row| row.epoch == 0)
+                            .filter(|row| active(row) && row.backend == "file" && !row.superseded)
+                            .last()
                     }) {
                     Some(row) if row.deleted => return Ok(None),
                     None => return Ok(None),

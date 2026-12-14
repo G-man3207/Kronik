@@ -208,3 +208,18 @@ after the unlink removes the value before its epoch, as every deletion does
 for that version, as for a deletion in the same generation, and not "no
 secret". This replaces point 4's "and gives its newest version, as on one
 node". Shard 0's own turns are unchanged (point 6).
+
+## Amendment (2026-12-14): observing a built-in value after an unlink
+
+Point 6 gives shard 0's turns the newest built-in version. An unlink changes
+the link generation, not that version. A read or refresh on shard 0 used to
+record the same value again under the new generation, without an epoch. A
+shard behind the set could then receive the value as if it predated the
+cluster (#1865).
+
+On several shards, shard 0 now holds the built-in value under its existing
+version and checks its hash against that version, even across an unlink.
+External versions still belong to their link generation. In histories from
+earlier builds, only versions numbered before the name's first built-in
+epoch can predate the shards. Later epoch-0 duplicates remain available by
+number for replay, but not as the fallback for a turn behind the first set.

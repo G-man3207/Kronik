@@ -1571,6 +1571,12 @@ every member that can lead shard 0. While shard 0 has no leader, such an
 effect waits for `[secrets] fetch_timeout` and then answers
 `SECRET_UNAVAILABLE`.
 
+On a cluster of several shards, `kronik secret unlink` returns the name to
+its built-in version, if any. Reading or refreshing it does not create a new
+version. A turn on a shard that has not yet copied the first `secret set`
+for that name sees the value from before the cluster had several shards,
+or no secret if there was none.
+
 Upgrade every member of a cluster of several shards before its first secret
 is set: an older version ignores the epoch in a secret version's record, and
 would not use the version that a turn's configuration names. A cluster that a

@@ -642,6 +642,148 @@ async fn a_shard_at_the_older_epoch_is_not_given_a_superseded_version() {
     }
 }
 
+/// A read on shard 0 after an unlink must not give the set a second,
+/// epoch-0 identity that a shard behind the set can see (#1865).
+#[tokio::test]
+async fn a_read_after_an_unlink_keeps_the_epoch_of_the_set() {
+    for pre_cluster in [false, true] {
+        let s = Shards::start_with(true).await;
+        let before = if pre_cluster {
+            s.set("token", "old-value").await;
+            some("old-value")
+        } else {
+            Ok(None)
+        };
+        s.link.shards.store(2, Ordering::Relaxed);
+        let version = s.set("token", "new-value").await;
+        let reference = s.reference("token", version).await;
+        let history = s.zero.secret_history("token").await.unwrap();
+        s.link_and_unlink("token").await;
+        assert_eq!((s.zero.epoch(), s.one.epoch()), (3, 0));
+
+        if pre_cluster {
+            // Exercise the cold path too, not just reuse of a held value.
+            s.zero
+                .secret_cache()
+                .unwrap()
+                .invalidate_file_operational("token", version);
+        }
+        let config = s.zero.config_now();
+        let authority = s.zero.local_operator_authority().unwrap();
+        let given = s
+            .zero
+            .resolve_secret("token", None, &config, authority.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.both("token", None).await, before);
+        assert_eq!(given.value, b"new-value");
+        assert_eq!(given.meta.version, version);
+        assert_eq!(given.meta.version_hash, reference.version_hash);
+        assert_eq!(s.zero.secret_list().await.unwrap().0, vec![given.meta]);
+        // A re-run names the same version under the unlink's configuration.
+        let again = s
+            .zero
+            .resolve_secret("token", Some(version), &config, authority)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.value, b"new-value");
+        assert_eq!(s.both_scrub(&reference).await, Ok(b"new-value".to_vec()));
+        let rows = s.zero.secret_history("token").await.unwrap();
+        assert_eq!(
+            rows.into_iter()
+                .filter(|row| row.backend == "file")
+                .collect::<Vec<_>>(),
+            history
+        );
+        s.copy().await;
+        assert_eq!(s.both("token", None).await, some("new-value"));
+    }
+}
+
+/// Neither kind of refresh may publish the built-in version again (#1865).
+#[tokio::test]
+async fn a_refresh_after_an_unlink_keeps_the_epoch_of_the_set() {
+    for background in [false, true] {
+        let s = Shards::start_with(true).await;
+        s.link.shards.store(2, Ordering::Relaxed);
+        let version = s.set("token", "new-value").await;
+        s.link_and_unlink("token").await;
+        if background {
+            // Demand a fresh pass instead of waiting for the periodic tick.
+            s.zero.secret_cache().unwrap().clear_coverage();
+            s.zero.wake_rebuild();
+            s.zero
+                .env
+                .timeout(Duration::from_secs(30), s.zero.secret_cycle_settled())
+                .await
+                .expect("the inventory was not certified");
+        } else {
+            let authority = s.zero.local_operator_authority().unwrap();
+            let audit = system_audit(&s.zero.env, "test");
+            let refreshed = s
+                .zero
+                .secret_refresh("token", &audit, false, authority)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(refreshed.version, version);
+        }
+        let cache = s.zero.secret_cache().unwrap();
+        let scope = Scope::config("token", &s.zero.config_now());
+        let held = cache.cached_in(&scope, None, true).unwrap().unwrap();
+        assert_eq!(held.meta.version, version);
+        assert_eq!(held.value, b"new-value");
+        let rows = s.zero.secret_history("token").await.unwrap();
+        let files: Vec<_> = rows
+            .iter()
+            .filter(|row| row.backend == "file" && active(row))
+            .map(|row| (row.version, row.epoch))
+            .collect();
+        assert_eq!(files, [(version, 1)], "background: {background}");
+        assert_eq!(s.both("token", None).await, Ok(None));
+        s.copy().await;
+        assert_eq!(s.both("token", None).await, some("new-value"));
+    }
+}
+
+/// An earlier build could already have recorded an epoch-0 alias of a
+/// sharded set. It is not a version from before the shards (#1865).
+#[tokio::test]
+async fn an_existing_unlink_alias_is_not_a_pre_cluster_version() {
+    let s = Shards::start_with(true).await;
+    s.set("token", "old-value").await;
+    s.link.shards.store(2, Ordering::Relaxed);
+    let set = s.set("token", "new-value").await;
+    s.link_and_unlink("token").await;
+
+    let scope = Scope::config("token", &s.zero.config_now());
+    let version = s.zero.next_secret_version("token").await.unwrap();
+    let hash = s
+        .zero
+        .secrets()
+        .unwrap()
+        .version_hash("token", version, b"new-value")
+        .unwrap();
+    let row = s.zero.secret_record(
+        &scope,
+        version,
+        set.to_string(),
+        hash,
+        false,
+        system_audit(&s.zero.env, "test"),
+    );
+    let authority = s.zero.local_operator_authority().unwrap();
+    let admitted = s.zero.admit_secret(row, authority).await.unwrap();
+    s.zero.finish_secret(admitted, true).await.unwrap();
+
+    assert_eq!(s.both("token", None).await, some("old-value"));
+    s.copy().await;
+    assert_eq!(s.both("token", None).await, some("new-value"));
+    assert_eq!(s.both("token", Some(version)).await, some("new-value"));
+}
+
 /// After an unlink, a shard at the unlink's epoch is given the built-in
 /// version from before the link, the newest whose epoch is not above its
 /// own, until it copies a later set or delete of the name: not that later
