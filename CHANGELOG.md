@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Foreign actors share the space above the disk reserve (#1789).**
+  Concurrent starts could each count the same free space. With a nonzero
+  `[log] disk_reserve`, starts now take turns fetching missing layers and
+  unpacking images. If the rootfs does not fit, the start keeps neither
+  a partial bundle nor the layers it just fetched.
+
 - **Followers check the client's upload speed (#1831).** A follower of
   shard 0 now enforces the 30-second inline deadline and the configured
   minimum rate for larger uploads before forwarding a request. Previously

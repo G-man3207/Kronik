@@ -1421,6 +1421,117 @@ fn foreign_add_from_a_registry_and_by_ref_name() {
     }
 }
 
+/// Reconcile starts both actors together. Give their images a file system
+/// of their own so the room above the reserve moves only with their writes.
+#[test]
+fn concurrent_starts_share_the_room_above_the_disk_reserve() {
+    use kronik_foreign::{blobs::BlobStore, fetch, oci};
+
+    if !should_run() {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("kronik-room-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
+        .keep();
+    let _cleanup = Cleanup(dir.clone());
+    let images = dir.join("data/foreign");
+    std::fs::create_dir_all(&images).unwrap();
+    struct Mount(PathBuf);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+    run(Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "size=96m", "tmpfs"])
+        .arg(&images));
+    let _mount = Mount(images.clone());
+    let free = || {
+        let s = rustix::fs::statvfs(&images).unwrap();
+        s.f_bavail * s.f_frsize
+    };
+
+    // Two distinct, uncompressed layers: fetching each costs about as
+    // much as unpacking it. Both run the real echo server.
+    let source = BlobStore::new(dir.join("source"));
+    let echo =
+        fetch::import_layout_limited(&source, &layout(), None, None, &Default::default()).unwrap();
+    let echo = oci::Image::open(&source, &echo.manifest_digest).unwrap();
+    let root = dir.join("root");
+    oci::unpack(&source, &echo, &root, &Default::default()).unwrap();
+    let spec = oci::ImageSpec {
+        entrypoint: vec!["/bin/foreign-echo".into()],
+        cmd: vec!["--listen".into(), "0.0.0.0:8080".into()],
+        user: "nobody".into(),
+        ..Default::default()
+    };
+    let store = BlobStore::new(images.join("blobs"));
+    let mut d = Daemon::start(&dir);
+    let actors = ["first", "second"].map(|name| {
+        let out = dir.join(name);
+        std::fs::write(root.join("padding"), vec![name.as_bytes()[0]; 4 << 20]).unwrap();
+        let layer = oci::LayerSource {
+            dir: root.clone(),
+            gzip: false,
+        };
+        let digest = oci::pack(&out, &[layer], &spec).unwrap();
+        let image = format!("oci-layout:{}", out.display());
+        let v = d.ok(
+            "POST",
+            "/v1/foreign",
+            json!({"name": name, "image": image, "port": 8080, "reason": "reserve test"}),
+        );
+        assert_eq!(v["foreign"]["status"]["state"], "running", "{v}");
+        let layer = oci::Image::open(&store, &digest).unwrap().layers.remove(0);
+        (name, images.join("actors").join(name).join("bundle"), layer)
+    });
+    d.term();
+
+    // Room for 1½ unpacks; then for a refetch and unpack but not the
+    // other refetch; then for both refetches but only one unpack.
+    let size = actors[0].2.size;
+    for (cached, room, error) in [
+        (true, 3 * size / 2, "unpacks"),
+        (false, 5 * size / 2, "new layers"),
+        (false, 7 * size / 2, "unpacks"),
+    ] {
+        for (_, bundle, layer) in &actors {
+            if bundle.exists() {
+                std::fs::remove_dir_all(bundle).unwrap();
+            }
+            if !cached && store.has(layer) {
+                std::fs::remove_file(store.path(&layer.digest).unwrap()).unwrap();
+            }
+        }
+        let reserve = free() - room;
+        let mut d = Daemon::start_with(&dir, &["--disk-reserve", &format!("{reserve}B")]);
+        let statuses = actors
+            .each_ref()
+            .map(|(name, ..)| d.foreign(name)["status"].clone());
+        d.term();
+        let mut running = 0;
+        for ((_, bundle, layer), status) in actors.iter().zip(&statuses) {
+            if status["state"] == "running" {
+                running += 1;
+                assert!(bundle.join(".kronik-bundle").exists());
+                store.verify(layer).unwrap();
+            } else {
+                let why = status["error"].as_str().unwrap_or_default();
+                assert!(
+                    why.contains("disk_reserve") && why.contains(error),
+                    "{statuses:?}"
+                );
+                assert!(!bundle.exists());
+                assert_eq!(store.has(layer), cached, "a refused start kept a new layer");
+            }
+        }
+        assert_eq!(running, 1, "{statuses:?}");
+        assert!(free() >= reserve);
+    }
+}
+
 /// runsc resolves a container id by prefix and refuses an id that is a
 /// prefix of another (`pay` of `payments`), or acts on the longer one when
 /// the shorter is gone. Actors whose names are prefixes of each other each
