@@ -1472,15 +1472,25 @@ impl StateDb {
             .optional()?)
     }
 
-    /// Every pending message, in commit order. A compensation held for a
-    /// timed-out call whose callee's turn is not applied yet (#30) is not
-    /// pending: it waits in the mailbox until that turn commits.
+    /// Every pending message, ordered by the record that released it.
+    /// A compensation held for a timed-out call waits until the callee
+    /// commits (#30), then follows that turn's own messages (#1745).
     pub fn mailbox(&self) -> Result<Vec<MailboxRow>, StoreError> {
+        // Keep the mailbox_order scan for messages released by their own
+        // record, including a caller's immediate compensations. Merge in
+        // later releases with a NULL ordinal so they follow the callee's
+        // sends. Erasure still needs the original m.lsn (ADR 0123).
         let mut st = self.conn.prepare_cached(
-            "SELECT message_id, to_kind, to_key, input, causal, lsn, released_ms FROM mailbox \
+            "SELECT message_id, to_kind, to_key, input, causal, lsn, released_ms, \
+                    lsn AS release_lsn, ordinal AS release_ordinal FROM mailbox \
              WHERE message_id NOT IN (SELECT compensation_id FROM timed_out_calls \
-             WHERE released_lsn IS NULL AND compensation_id IS NOT NULL) \
-             ORDER BY lsn, ordinal",
+                 WHERE compensation_id IS NOT NULL AND released_lsn IS NOT caller_lsn) \
+             UNION ALL \
+             SELECT m.message_id, m.to_kind, m.to_key, m.input, m.causal, m.lsn, m.released_ms, \
+                    t.released_lsn, NULL \
+             FROM timed_out_calls t JOIN mailbox m ON m.message_id = t.compensation_id \
+             WHERE t.released_lsn > t.caller_lsn \
+             ORDER BY release_lsn, release_ordinal NULLS LAST",
         )?;
         let rows = st.query_map([], mailbox_columns)?;
         let mut out = Vec::new();

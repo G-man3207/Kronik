@@ -415,10 +415,15 @@ start.
   queued, as in the process that queued both (#1429, #1653, #1654). A
   turn releases its messages and compensations when it commits, and its
   record keeps that logical time (`released_logical_time_ms`, read just
-  before the append); a timed-out call's held compensation is released by
-  the record that releases it. So a timer that came due while the sending
-  turn ran stays ahead of that turn's messages. A message of a record from
-  before the field is ordered by its sent time.
+  before the append). So a timer that came due while the sending turn ran
+  stays ahead of that turn's messages. A message of a record from before
+  the field is ordered by its sent time.
+- **Mailbox order.** At start and on a rebase reload, the node reads
+  messages in release order. When a callee commits and releases a held
+  compensation, the node queues it after the callee's own messages at
+  `timed_out_calls.released_lsn` (#1745). Its release time therefore cannot
+  move a timer ahead of an earlier message. The compensation keeps the
+  caller's `mailbox.lsn` for erasure checks (ADR 0123).
 
 ## 8. API additions (`/v1`, same conventions as m1-core §4)
 
