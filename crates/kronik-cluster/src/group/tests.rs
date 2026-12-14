@@ -535,6 +535,96 @@ async fn follower_drops_a_silent_leader() {
     );
 }
 
+/// #1828: even when the learner wrote the promotion, losing its reply
+/// cannot strand the old voter. Exercise each owner of the leader's log.
+#[tokio::test]
+async fn a_silent_second_voter_leaves_both_logs_usable() {
+    for attached in [false, true] {
+        within(lost_promotion_reply(attached))
+            .await
+            .expect("in time");
+    }
+}
+
+async fn lost_promotion_reply(attached: bool) {
+    let mut c = Cluster::start_cached(1, 0, |_| None).await;
+    let g = c.group(c.leader().await);
+    let dir = tempfile::tempdir().unwrap();
+    let learner = open(&c.env, &c.net, dir.path(), 2, 0, None).await;
+    c.dirs.push(dir);
+    c.net.groups.lock().unwrap().insert(2, learner.clone());
+    let before = Membership {
+        voters: [1].into(),
+        learners: [2].into(),
+    };
+    let added = g.change_membership(before.clone()).await.unwrap();
+    committed_until(&learner, added).await;
+    c.net.still.store(true, Ordering::Relaxed);
+    let (tx, mut applied) = mpsc::unbounded_channel();
+    let (fatal, _rx) = oneshot::channel();
+    if attached {
+        let writer = Arc::new(std::sync::OnceLock::<kronik_log::Log>::new());
+        let slot = writer.clone();
+        let append: AppendFn = Arc::new(move |record| {
+            let log = slot.get().unwrap().clone();
+            Box::pin(async move { log.append(record).await.map_err(|e| e.to_string()) })
+        });
+        let mut cfg = log_cfg(c.dirs[0].path());
+        cfg.replication = Some(g.attach_writer(append).await.unwrap());
+        let (log, _) = kronik_log::Log::open(&c.env, cfg, tx, fatal).await.unwrap();
+        assert!(writer.set(log).is_ok());
+    }
+    let after = Membership::voters([1, 2]);
+    c.net.hold.lock().unwrap().insert(1);
+    let attempt = tokio::spawn({
+        let g = g.clone();
+        let after = after.clone();
+        async move { g.change_membership(after).await }
+    });
+    let at = added + 1;
+    learner.wait_for(|s| s.membership_index == at).await;
+    assert_eq!(c.records(1).await.last().unwrap().0, added);
+    assert_eq!(learner.status().commit, added);
+    let term = g.status().term;
+    for _ in 0..20 {
+        g.tick();
+    }
+    assert!(
+        attempt
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("did not acknowledge")
+    );
+    committed_until(&g, at).await;
+    let s = g.status();
+    assert!(s.ready && s.term > term);
+    assert_eq!((s.membership, s.membership_index), (before.clone(), added));
+    assert_eq!(g.propose(policy(42)).await, Ok(at + 1));
+    if attached {
+        let replaced = applied.recv().await.unwrap();
+        assert_eq!(replaced.lsn, at);
+        assert!(matches!(replaced.record, Record::ClusterTerm(_)));
+    }
+    // Release the old success too. The new term conflicts with the
+    // learner's configuration even though the LSN is the same.
+    c.net.release(1);
+    c.net.still.store(false, Ordering::Relaxed);
+    committed_until(&learner, at + 1).await;
+    // The test clock runs ten times faster than a member's. No ticks
+    // between proposal and reply this time, regardless of disk speed.
+    c.net.still.store(true, Ordering::Relaxed);
+    assert_eq!(learner.status().membership, before);
+    let log = c.records(1).await;
+    assert_eq!(log, c.records(2).await);
+    assert!(matches!(log[added as usize].1, Record::ClusterTerm(_)));
+    assert_eq!(g.change_membership(after.clone()).await, Ok(at + 2));
+    c.net.still.store(false, Ordering::Relaxed);
+    committed_until(&learner, at + 2).await;
+    assert_eq!(g.status().membership, after);
+    assert_eq!(learner.status().membership, after);
+}
+
 /// #1540: a leader's status shows a configuration from when it appends it,
 /// with its index, and its commit stays below that index until a majority of
 /// the new voters holds the entry. `kronik cluster leave` waits for that.

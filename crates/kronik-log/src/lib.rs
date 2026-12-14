@@ -64,7 +64,7 @@ pub use readset::CapturedLogReadset;
 
 mod replica;
 pub use replica::{
-    Commits, EnvelopeReader, Replica, Replicated, Replication, Stop, envelopes_valid,
+    Commits, EnvelopeReader, Replica, Replicated, Replication, Reservation, Stop, envelopes_valid,
     split_envelopes,
 };
 
@@ -174,6 +174,9 @@ pub enum LogError {
     Io(#[from] io::Error),
     #[error("log writer stopped: {0}")]
     Stopped(Stop),
+    /// Only the proposed configuration was refused. The writer goes on.
+    #[error("the second voter did not acknowledge its promotion in time")]
+    PromotionTimeout,
     /// A rewritten segment was renamed into place, but the fsync of its
     /// directory failed: whether the old image or the new one survives a
     /// power loss is unknown. The caller must stop, as after a failed log
@@ -987,7 +990,7 @@ struct Append {
     /// None: a barrier, which is answered with the log's head but written
     /// nowhere.
     record: Option<Record>,
-    done: oneshot::Sender<Result<Lsn, Stop>>,
+    done: oneshot::Sender<Result<Lsn, LogError>>,
     _admission: AppendAdmission,
 }
 
@@ -1340,8 +1343,7 @@ impl Log {
         for rx in waiting {
             let lsn = rx
                 .await
-                .map_err(|_| LogError::Stopped("writer task ended".into()))?
-                .map_err(LogError::Stopped)?;
+                .map_err(|_| LogError::Stopped("writer task ended".into()))??;
             last = Some(lsn);
         }
         Ok(last)
@@ -1361,7 +1363,6 @@ impl Log {
             .map_err(|_| LogError::Stopped("writer task ended".into()))?;
         rx.await
             .map_err(|_| LogError::Stopped("writer task ended".into()))?
-            .map_err(LogError::Stopped)
     }
 
     /// Waits for every append queued before it and resolves with the log's
@@ -1378,7 +1379,6 @@ impl Log {
             .map_err(|_| LogError::Stopped("writer task ended".into()))?;
         rx.await
             .map_err(|_| LogError::Stopped("writer task ended".into()))?
-            .map_err(LogError::Stopped)
     }
 
     /// Capacity waits precede the revocation fence; an admitted writer owns the effect.
@@ -1438,7 +1438,6 @@ impl Log {
         receive
             .await
             .map_err(|_| LogError::Stopped("writer task ended".into()))?
-            .map_err(LogError::Stopped)
             .map_err(AuthorizedAppendError::Storage)
     }
 }
@@ -1467,10 +1466,17 @@ async fn writer(
         .replication
         .as_ref()
         .map(|r| (r.take_commits(), Pending::new(next_lsn.saturating_sub(1))));
+    // A promotion may wait for a remote fsync, then give its LSN to a
+    // new term. Finish the preceding entries first and reserve no suffix.
+    let configuration = |a: &Append| {
+        cfg.replication.is_some() && matches!(a.record, Some(Record::ClusterConfig(_)))
+    };
+    let mut next = None;
     loop {
-        let first = match replicated.as_mut() {
-            None => rx.recv().await,
-            Some((commits, pending)) => {
+        let first = match (next.take(), replicated.as_mut()) {
+            (Some(a), _) => Some(a),
+            (None, None) => rx.recv().await,
+            (None, Some((commits, pending))) => {
                 tokio::select! {
                     biased;
                     update = recv_commit(commits) => {
@@ -1486,7 +1492,7 @@ async fn writer(
                                 rx.close();
                                 pending.fail(&msg);
                                 while let Ok(a) = rx.try_recv() {
-                                    let _ = a.done.send(Err(msg.clone()));
+                                    let _ = a.done.send(Err(LogError::Stopped(msg.clone())));
                                 }
                                 let _ = fatal.send(msg);
                                 return;
@@ -1503,9 +1509,16 @@ async fn writer(
         if !cfg.group_commit_window.is_zero() {
             env.clock.sleep(cfg.group_commit_window).await;
         }
+        let alone = configuration(&first);
         batch.push(first);
-        while let Ok(a) = rx.try_recv() {
-            batch.push(a);
+        if !alone {
+            while let Ok(a) = rx.try_recv() {
+                if configuration(&a) {
+                    next = Some(a);
+                    break;
+                }
+                batch.push(a);
+            }
         }
         let result = write_batch(
             &env,
@@ -1529,14 +1542,14 @@ async fn writer(
         if let Err(msg) = result {
             rx.close();
             // Never retry a failed write or fsync: fail every waiter and stop.
-            for a in batch.drain(..) {
-                let _ = a.done.send(Err(msg.clone()));
+            for a in batch.drain(..).chain(next.take()) {
+                let _ = a.done.send(Err(LogError::Stopped(msg.clone())));
             }
             if let Some((_, pending)) = replicated.as_mut() {
                 pending.fail(&msg);
             }
             while let Ok(a) = rx.try_recv() {
-                let _ = a.done.send(Err(msg.clone()));
+                let _ = a.done.send(Err(LogError::Stopped(msg.clone())));
             }
             let _ = fatal.send(msg);
             return;
@@ -1558,7 +1571,15 @@ async fn recv_commit(commits: &mut Option<replica::Commits>) -> Result<Lsn, Stop
 /// yet, in LSN order: records with their waiters, and barriers.
 struct Pending {
     commit: Lsn,
-    queue: std::collections::VecDeque<(Lsn, Option<Committed>, Append)>,
+    queue: std::collections::VecDeque<PendingWrite>,
+}
+
+struct PendingWrite {
+    lsn: Lsn,
+    record: Option<Committed>,
+    append: Append,
+    /// The term record commits, but the configuration it replaced did not.
+    replaced: bool,
 }
 
 impl Pending {
@@ -1569,8 +1590,13 @@ impl Pending {
         }
     }
 
-    fn push(&mut self, lsn: Lsn, record: Option<Committed>, append: Append) {
-        self.queue.push_back((lsn, record, append));
+    fn barrier(&mut self, lsn: Lsn, append: Append) {
+        self.queue.push_back(PendingWrite {
+            lsn,
+            record: None,
+            append,
+            replaced: false,
+        });
     }
 
     /// Applies and answers everything through `commit`.
@@ -1578,24 +1604,25 @@ impl Pending {
         if commit > self.commit {
             self.commit = commit;
         }
-        while self
-            .queue
-            .front()
-            .is_some_and(|(lsn, _, _)| *lsn <= self.commit)
-        {
-            let Some((lsn, record, append)) = self.queue.pop_front() else {
+        while self.queue.front().is_some_and(|w| w.lsn <= self.commit) {
+            let Some(w) = self.queue.pop_front() else {
                 break;
             };
-            if let Some(c) = record {
+            if let Some(c) = w.record {
                 let _ = committed.send(c);
             }
-            let _ = append.done.send(Ok(lsn));
+            let result = if w.replaced {
+                Err(LogError::PromotionTimeout)
+            } else {
+                Ok(w.lsn)
+            };
+            let _ = w.append.done.send(result);
         }
     }
 
     fn fail(&mut self, msg: &Stop) {
-        for (_, _, append) in self.queue.drain(..) {
-            let _ = append.done.send(Err(msg.clone()));
+        for w in self.queue.drain(..) {
+            let _ = w.append.done.send(Err(LogError::Stopped(msg.clone())));
         }
     }
 }
@@ -1627,7 +1654,7 @@ async fn write_batch(
         let head = next_lsn.saturating_sub(1);
         for a in batch.drain(..) {
             match pending.as_mut() {
-                Some(p) => p.push(head, None, a),
+                Some(p) => p.barrier(head, a),
                 None => {
                     let _ = a.done.send(Ok(head));
                 }
@@ -1677,22 +1704,42 @@ async fn write_batch(
             None => barriers.push((done, lsn.saturating_sub(1))),
         }
     }
-    let len = buf.len() as u64;
     let written = records.len() as u64;
-    let buf = Bytes::from(buf);
-    if let Some(r) = &cfg.replication
-        && let Err(e) = r.hook.reserve(first_lsn, written, buf.clone()).await
-    {
-        // Not the leader any more: nothing was written and no LSN used.
-        let message = e.map(|e| format!("the log may not append: {e}"));
-        for a in records.drain(..) {
-            let _ = a.done.send(Err(message.clone()));
+    let mut buf = Bytes::from(buf);
+    let mut replaced = false;
+    if let Some(r) = &cfg.replication {
+        match r.hook.reserve(first_lsn, written, buf.clone()).await {
+            Ok(Reservation::Append) => {}
+            Ok(Reservation::ReplacePromotion(term)) => {
+                let [a] = records.as_mut_slice() else {
+                    return Err("a promotion shared a batch".into());
+                };
+                if !matches!(a.record, Some(Record::ClusterConfig(_))) {
+                    return Err("a promotion would replace another record".into());
+                }
+                // Neither record contributes to the turn index. The applier
+                // gets the term, but it is not the caller's configuration.
+                let record = Record::ClusterTerm(term);
+                let mut bytes = Vec::new();
+                encode_entry(first_lsn, &record, &mut bytes);
+                buf = Bytes::from(bytes);
+                a.record = Some(record);
+                replaced = true;
+            }
+            Err(e) => {
+                // Not the leader any more: nothing was written and no LSN used.
+                let message = e.map(|e| format!("the log may not append: {e}"));
+                for a in records.drain(..) {
+                    let _ = a.done.send(Err(LogError::Stopped(message.clone())));
+                }
+                for (done, _) in barriers.drain(..) {
+                    let _ = done.send(Err(LogError::Stopped(message.clone())));
+                }
+                return Err(message);
+            }
         }
-        for (done, _) in barriers.drain(..) {
-            let _ = done.send(Err(message.clone()));
-        }
-        return Err(message);
     }
+    let len = buf.len() as u64;
     let mut res = seg.file.write_at(seg.offset, buf).await;
     if cfg.mutation == Some(Mutation::AckBeforeFsync) && pending.is_none() && res.is_ok() {
         deliver(
@@ -1715,10 +1762,10 @@ async fn write_batch(
     if let Err(e) = res {
         let message = Stop::Failed(format!("log write/fsync failed: {e}"));
         for a in records.drain(..) {
-            let _ = a.done.send(Err(message.clone()));
+            let _ = a.done.send(Err(LogError::Stopped(message.clone())));
         }
         for (done, _) in barriers.drain(..) {
-            let _ = done.send(Err(message.clone()));
+            let _ = done.send(Err(LogError::Stopped(message.clone())));
         }
         return Err(message);
     }
@@ -1738,12 +1785,16 @@ async fn write_batch(
                 },
                 record,
             });
-            p.push(lsn, c, a);
+            p.queue.push_back(PendingWrite {
+                lsn,
+                record: c,
+                append: a,
+                replaced,
+            });
         }
         for (done, head) in barriers {
-            p.push(
+            p.barrier(
                 head,
-                None,
                 Append {
                     record: None,
                     done,

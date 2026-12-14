@@ -626,9 +626,10 @@ impl kronik_log::Replication for Leader {
         _first: u64,
         _count: u64,
         _entries: bytes::Bytes,
-    ) -> kronik_core::env::BoxFuture<'static, Result<(), kronik_log::Stop>> {
+    ) -> kronik_core::env::BoxFuture<'static, Result<kronik_log::Reservation, kronik_log::Stop>>
+    {
         let refused = self.refuse.lock().unwrap().clone();
-        Box::pin(async move { refused.map_or(Ok(()), Err) })
+        Box::pin(async move { refused.map_or(Ok(kronik_log::Reservation::Append), Err) })
     }
 
     fn persisted(&self, last: u64) {

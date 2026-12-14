@@ -32,6 +32,8 @@ struct Replica {
     log: Vec<Entry>,
     /// The fsynced prefix of `log`; a crash keeps only this much.
     durable: Index,
+    /// A promotion in the send buffer, not eligible for local fsync yet.
+    staged: Option<(Index, Term)>,
     commit_seen: Index,
 }
 
@@ -96,6 +98,7 @@ impl Sim {
                     saved,
                     log: Vec::new(),
                     durable: 0,
+                    staged: None,
                     commit_seen: 0,
                 },
             );
@@ -134,6 +137,7 @@ impl Sim {
                     saved: Persistent::default(),
                     log: Vec::new(),
                     durable: 0,
+                    staged: None,
                     commit_seen: 0,
                 },
             );
@@ -156,6 +160,18 @@ impl Sim {
         let Some(raft) = rep.raft.as_mut() else {
             return;
         };
+        // The simulated log includes the leader's send buffer. Discard only
+        // that reservation if the leader gave up before the learner's ack.
+        if let Some((at, term)) = rep.staged.take()
+            && (raft.term() != term || raft.role() != Role::Leader)
+        {
+            assert_eq!(rep.log.len() as Index, at);
+            assert!(rep.durable < at);
+            rep.log.pop();
+        }
+        if raft.waiting_for_promotion() {
+            rep.staged = Some((raft.last_index(), raft.term()));
+        }
         if let Step::Write { truncate, entries } = step {
             if let Some(t) = truncate {
                 rep.log.truncate((t - 1) as usize);
@@ -432,7 +448,7 @@ impl Sim {
             self.next_payload += 1;
         }
         if fsync {
-            rep.durable = rep.log.len() as u64;
+            rep.durable = rep.log.len() as u64 - u64::from(raft.waiting_for_promotion());
             raft.local_persisted(rep.durable);
         }
         self.drive(id, Step::None, &[], 0);
@@ -441,6 +457,7 @@ impl Sim {
     fn crash(&mut self, id: NodeId) {
         if let Some(rep) = self.nodes.get_mut(&id) {
             rep.raft = None;
+            rep.staged = None;
             rep.log.truncate(rep.durable as usize);
         }
     }
@@ -777,13 +794,118 @@ fn a_leader_changes_the_membership_once_ready_and_one_change_at_a_time() {
     assert_eq!(raft.check_config(&promoted), Err(RaftError::ConfigPending));
     raft.local_persisted(2);
     assert_eq!(raft.propose_config(promoted), Ok(3));
-    // Two voters now: its own fsync does not commit the promotion.
-    raft.local_persisted(3);
+    // Neither another change nor an ordinary record can follow the held
+    // reservation until the second voter acknowledges it.
+    assert!(raft.waiting_for_promotion());
+    assert_eq!(raft.propose(1), Err(RaftError::ConfigPending));
     assert_eq!(raft.commit(), 2);
     assert_eq!(
         raft.propose_config(Membership::voters([1])),
         Err(RaftError::ConfigPending)
     );
+}
+
+/// A sole leader and a caught-up learner, just as the planner promotes it.
+fn promoting_second_voter() -> Raft {
+    let p = Persistent {
+        configs: vec![(
+            0,
+            Membership {
+                voters: [1].into(),
+                learners: [2].into(),
+            },
+        )],
+        ..Persistent::default()
+    };
+    let mut raft = Raft::new(Config::new(1, 1), p, 0, 0);
+    while raft.role() != Role::Leader {
+        raft.tick();
+    }
+    assert_eq!(raft.take_noop(), Some(1));
+    raft.local_persisted(1);
+    raft.step(success(1)).unwrap();
+    raft.take_messages();
+    assert_eq!(raft.propose_config(Membership::voters([1, 2])), Ok(2));
+    assert_eq!(appends(&mut raft), [(1, 1)]);
+    raft
+}
+
+/// #1828: activity, votes and replies through the old log are not an ack
+/// of the promotion. Even a delayed success cannot match the reused LSN.
+#[test]
+fn a_silent_second_voter_does_not_strand_the_leader() {
+    for responsive in [false, true] {
+        let mut raft = promoting_second_voter();
+        for _ in 0..2 * raft.cfg.election_ticks {
+            if responsive {
+                for msg in [Msg::HeartbeatReply, Msg::VoteReply { granted: true }] {
+                    raft.step(Envelope { msg, ..success(1) }).unwrap();
+                }
+                raft.step(success(1)).unwrap();
+            }
+            raft.tick();
+        }
+        assert_eq!(raft.role(), Role::Leader);
+        assert_eq!(raft.voters(), [1].into());
+        assert_eq!(raft.membership().learners, [2].into());
+        assert_eq!(raft.membership_index(), 0);
+        assert_eq!(raft.take_noop(), Some(2));
+        assert_eq!(raft.term_at(2), Some(2));
+        raft.step(success(2)).unwrap();
+        assert_eq!(raft.peers()[0].matched, 0);
+        raft.local_persisted(2);
+        assert_eq!(raft.propose(1), Ok(3));
+        raft.local_persisted(3);
+        assert_eq!(raft.commit(), 3);
+        assert_eq!(raft.check_config(&Membership::voters([1, 2])), Ok(()));
+    }
+}
+
+#[test]
+fn a_restart_discards_only_an_unwritten_promotion() {
+    let mut raft = promoting_second_voter();
+    let state = raft.take_persistent().unwrap();
+    // The state is persisted before the envelope, but until the learner's
+    // ack arrives the sole voter's durable log ends at the previous entry.
+    let mut before = Raft::new(Config::new(1, 1), state.clone(), 1, 0);
+    for _ in 0..2 * before.cfg.election_ticks {
+        before.tick();
+    }
+    assert_eq!(before.take_noop(), Some(2));
+    before.local_persisted(2);
+    assert_eq!(before.commit(), 2);
+    assert_eq!(before.voters(), [1].into());
+
+    // Conversely, never infer a pending promotion from a low applied
+    // index. A configuration on disk may already have committed.
+    let mut after = Raft::new(Config::new(1, 1), state, 2, 0);
+    for _ in 0..4 * after.cfg.election_ticks {
+        after.tick();
+    }
+    assert_ne!(after.role(), Role::Leader);
+    assert_eq!(after.voters(), [1, 2].into());
+    assert_eq!(after.last_index(), 2);
+}
+
+#[test]
+fn an_acknowledged_second_voter_is_required_from_then_on() {
+    let mut raft = promoting_second_voter();
+    for _ in 1..raft.cfg.election_ticks {
+        raft.tick();
+    }
+    raft.step(success(2)).unwrap();
+    assert_eq!(raft.commit(), 1);
+    raft.local_persisted(2);
+    assert_eq!(raft.commit(), 2);
+    assert_eq!(raft.propose(1), Ok(3));
+    raft.local_persisted(3);
+    for _ in 0..2 * raft.cfg.election_ticks {
+        raft.tick();
+    }
+    assert_ne!(raft.role(), Role::Leader);
+    assert_eq!(raft.voters(), [1, 2].into());
+    assert_eq!(raft.commit(), 2);
+    assert_eq!(raft.last_index(), 3);
 }
 
 /// A vote is persisted before its answer goes out and holds after a restart.
@@ -1112,6 +1234,7 @@ fn membership_changes_one_voter_at_a_time() {
             saved: Persistent::default(),
             log: Vec::new(),
             durable: 0,
+            staged: None,
             commit_seen: 0,
         },
     );
@@ -1197,6 +1320,7 @@ fn history_before_the_cluster_has_term_zero_and_replicates() {
             saved: Persistent::default(),
             log: Vec::new(),
             durable: 0,
+            staged: None,
             commit_seen: 0,
         },
     );
@@ -1239,6 +1363,7 @@ fn a_learner_catches_up_without_counting_and_is_promoted() {
         saved: Persistent::default(),
         log: Vec::new(),
         durable: 0,
+        staged: None,
         commit_seen: 0,
     };
     sim.nodes.insert(4, empty(4));
@@ -1294,15 +1419,28 @@ fn a_learner_catches_up_without_counting_and_is_promoted() {
         .get_mut(&leader)
         .and_then(|r| r.raft.as_mut())
         .expect("up");
-    raft.propose_config(Membership::voters([1, 2, 3, 4]))
+    let promotion = raft
+        .propose_config(Membership::voters([1, 2, 3, 4]))
         .expect("promote 4");
+    assert!(!raft.waiting_for_promotion());
     let term = raft.term();
     sim.nodes
         .get_mut(&leader)
         .expect("leader")
         .log
         .push((term, 0));
+    // Three voters still form a majority of four. Even a silent fourth
+    // cannot cause a committed change to be discarded (#1828).
+    sim.crash(4);
     sim.drive(leader, Step::None, &[], 0);
+    for _ in 0..100 {
+        sim.step();
+    }
+    assert_eq!(
+        sim.nodes[&leader].raft.as_ref().unwrap().commit(),
+        promotion
+    );
+    sim.restart(4);
     for _ in 0..100 {
         sim.step();
     }

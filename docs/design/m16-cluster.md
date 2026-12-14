@@ -109,7 +109,11 @@ the base, until the follower holds that entry: from a snapshot, which it
 fetches itself.
 
 `ClusterConfig` records carry the voters and learners of a group. A
-configuration takes effect when a replica appends it.
+configuration takes effect when a replica appends it. A sole voter sends a
+second voter's promotion before writing it locally. If the second voter
+does not acknowledge that entry within an election interval, the sole
+voter starts a new term in its place
+([ADR 0189](../adr/0189-a-sole-voter-waits-for-the-second.md)).
 
 A leadership transfer waits until the target has the leader's whole log,
 sends it `TimeoutNow` with the leader's last index, and refuses new entries
