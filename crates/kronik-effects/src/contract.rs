@@ -2,7 +2,7 @@
 //! schema-valid JSON answers from an OpenAPI 3 document for one target,
 //! the same bytes for the same request fingerprint.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -40,7 +40,7 @@ pub struct ContractAnswer {
 
 /// Choices drawn from BLAKE3's output stream: deterministic per seed. Also
 /// the budget of one answer and the `$ref`s on the current path.
-struct Draw {
+struct Draw<'a> {
     xof: blake3::OutputReader,
     nodes: usize,
     /// The bytes left of [`MAX_BYTES`].
@@ -52,9 +52,18 @@ struct Draw {
     /// Filter it once per answer. The immutable schema's address is only
     /// a lookup key. Choices stay in document order.
     choices: BTreeMap<*const Value, Vec<usize>>,
+    /// Each enclosing allOf can revisit a generated node. Bound the work
+    /// even when the replacement has more children than the original.
+    checks: usize,
+    /// Membership only, never draw order. A repeated branch with a large
+    /// enum should not scan the whole list for each item of an array.
+    members: BTreeMap<*const Value, HashSet<&'a Value>>,
+    /// An allOf that returned a non-object used just one branch. Keep
+    /// that choice when checking a surrounding object merge.
+    unmerged: BTreeMap<*const Value, &'a Value>,
 }
 
-impl Draw {
+impl Draw<'_> {
     fn next(&mut self) -> u64 {
         let mut b = [0u8; 8];
         self.xof.fill(&mut b);
@@ -181,6 +190,9 @@ impl Contract {
             over: false,
             path: Vec::new(),
             choices: BTreeMap::new(),
+            checks: MAX_NODES * MAX_DEPTH,
+            members: BTreeMap::new(),
+            unmerged: BTreeMap::new(),
         };
         let value = self.generate(schema, &mut draw, 0);
         if draw.over {
@@ -242,7 +254,7 @@ impl Contract {
         matches!(s, Value::Object(_) | Value::Bool(true)).then_some(s)
     }
 
-    fn generate(&self, schema: &Value, draw: &mut Draw, depth: usize) -> Value {
+    fn generate<'a>(&'a self, schema: &'a Value, draw: &mut Draw<'a>, depth: usize) -> Value {
         // Past a bound the schema gets no answer rather than an invalid one.
         if depth >= MAX_DEPTH || draw.nodes == 0 {
             draw.over = true;
@@ -265,7 +277,12 @@ impl Contract {
         self.generate_resolved(schema, draw, depth)
     }
 
-    fn generate_resolved(&self, schema: &Value, draw: &mut Draw, depth: usize) -> Value {
+    fn generate_resolved<'a>(
+        &'a self,
+        schema: &'a Value,
+        draw: &mut Draw<'a>,
+        depth: usize,
+    ) -> Value {
         // An empty `enum`, `oneOf` or `anyOf` allows no value, whatever the
         // schema's other keywords say (#1692).
         if ["enum", "oneOf", "anyOf"].into_iter().any(|k| {
@@ -301,11 +318,25 @@ impl Contract {
             for part in all {
                 match self.generate(part, draw, depth + 1) {
                     Value::Object(m) => out.extend(m),
-                    other if out.is_empty() => return other,
+                    other if out.is_empty() => {
+                        draw.unmerged.insert(std::ptr::from_ref(schema), part);
+                        return other;
+                    }
                     _ => {}
                 }
             }
-            return Value::Object(out);
+            // A later branch may have replaced an earlier property. Check
+            // the final object without changing the order or number of draws.
+            let merged = Value::Object(out);
+            if draw.over
+                || !all
+                    .iter()
+                    .all(|part| self.fits_branch(part, &merged, draw, depth + 1))
+            {
+                draw.over = true;
+                return Value::Null;
+            }
+            return merged;
         }
         let ty = match schema.get("type") {
             Some(Value::String(t)) => t.as_str(),
@@ -434,6 +465,81 @@ impl Contract {
             "boolean" => Value::Bool(draw.below(2) == 1),
             _ => Value::Null,
         }
+    }
+
+    /// Check a merged value against one branch, including constraints on
+    /// children that may have been replaced along with their parent.
+    fn fits_branch<'a>(
+        &'a self,
+        schema: &'a Value,
+        value: &Value,
+        draw: &mut Draw<'a>,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_DEPTH || draw.checks == 0 {
+            return false;
+        }
+        draw.checks -= 1;
+        let Some(schema) = self.resolve(schema, depth) else {
+            return false;
+        };
+        if !fits_literal(schema, value) || schema.get("const").is_some_and(|c| c != value) {
+            return false;
+        }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            let members = draw
+                .members
+                .entry(std::ptr::from_ref(schema))
+                .or_insert_with(|| values.iter().collect());
+            if !members.contains(value) {
+                return false;
+            }
+        }
+        // A non-object can also be a replacement for a nested object.
+        // Only skip branches if generation itself stopped at a non-object.
+        if !value.is_object()
+            && let Some(&part) = draw.unmerged.get(&std::ptr::from_ref(schema))
+        {
+            return self.fits_branch(part, value, draw, depth + 1);
+        }
+        let mut fits = |sub: &'a Value, v: &Value| self.fits_branch(sub, v, draw, depth + 1);
+        for key in ["oneOf", "anyOf"] {
+            if let Some(parts) = schema.get(key).and_then(Value::as_array)
+                && !parts.iter().any(|part| fits(part, value))
+            {
+                return false;
+            }
+        }
+        if let Some(parts) = schema.get("allOf").and_then(Value::as_array) {
+            return parts.iter().all(|part| fits(part, value));
+        }
+        if let Some(object) = value.as_object() {
+            if let Some(required) = schema.get("required").and_then(Value::as_array)
+                && required
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|name| !object.contains_key(name))
+            {
+                return false;
+            }
+            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                return props
+                    .iter()
+                    .all(|(name, sub)| object.get(name).is_none_or(|v| fits(sub, v)));
+            }
+        }
+        if let Some(items) = value.as_array() {
+            return within(
+                schema,
+                "minItems",
+                "maxItems",
+                items.len() as u64,
+                Value::as_u64,
+            ) && schema
+                .get("items")
+                .is_none_or(|sub| items.iter().all(|v| fits(sub, v)));
+        }
+        true
     }
 }
 
@@ -887,6 +993,14 @@ mod tests {
             let v: Value = serde_json::from_slice(&r.body).unwrap();
             valid(&doc, refund, &v).unwrap_or_else(|e| panic!("{e}: {v}"));
         }
+        // The disjoint allOf branches keep their original draws and bytes.
+        let refund = c
+            .answer("POST", "https://payments.internal/v1/refunds", b"seed")
+            .unwrap();
+        assert_eq!(
+            refund.body,
+            br#"{"id":"f46ef262-ae30-4df2-a478-20a6602dadbe","ok":true}"#
+        );
         // Different requests differ.
         let a = c
             .answer("GET", "https://payments.internal/v1/charges/a", b"1")
@@ -1076,6 +1190,101 @@ mod tests {
             fake(serde_json::json!({"type": "integer", "minimum": 5, "maximum": 1})),
             None
         );
+    }
+
+    /// #1777: a later branch can replace a value the first one generated.
+    #[test]
+    fn an_all_of_merge_must_satisfy_every_object_branch() {
+        use serde_json::json;
+
+        let five = json!({"type": "object", "properties": {
+            "n": {"type": "integer", "minimum": 5, "maximum": 5}
+        }});
+        let range = json!({"type": "object", "properties": {
+            "n": {"type": "integer", "minimum": 0, "maximum": 10}
+        }});
+        // This seed draws 9 for the second branch. Reversing the branches
+        // leaves 5, which both accept.
+        assert_eq!(fake(json!({"allOf": [five, range]})), None);
+        let compatible = json!({"allOf": [range, five]});
+        let answer = fake(compatible.clone()).unwrap();
+        assert_eq!(answer, json!({"n": 5}));
+        valid(&Value::Null, &compatible, &answer).unwrap();
+        // Only the final value matters. A third branch can restore it.
+        assert_eq!(fake(json!({"allOf": [five, range, five]})), Some(answer));
+
+        // The second branch generates {} for name without a type.
+        assert_eq!(
+            fake(json!({"allOf": [
+                {"type": "object", "properties": {"name": {"type": "string"}}},
+                {"type": "object", "properties": {"name": {"minLength": 1}}}
+            ]})),
+            None
+        );
+
+        // Only object branches merge. Scalar generation still takes the first.
+        let scalar = json!({"allOf": [
+            {"type": "integer", "minimum": 10}, {"type": "integer", "maximum": 5}
+        ]});
+        assert_eq!(fake(scalar.clone()), Some(json!(301)));
+        assert_eq!(
+            fake(json!({"allOf": [
+                {"properties": {"n": scalar}}, {"properties": {"ok": {"const": true}}}
+            ]})),
+            Some(json!({"n": 301, "ok": true}))
+        );
+    }
+
+    #[test]
+    fn all_of_checks_replaced_properties_through_refs_and_nested_schemas() {
+        use serde_json::json;
+
+        for (constraint, replacement) in [
+            (json!({"const": "ok"}), json!("other")),
+            (json!({"enum": ["one", "two"]}), json!("three")),
+            (json!({"type": "string", "format": "date"}), json!("today")),
+            (json!({"type": "array", "minItems": 1}), json!([])),
+            (
+                json!({"type": "array", "items": {"type": "integer"}}),
+                json!(["x"]),
+            ),
+            (json!({"type": "object", "required": ["id"]}), json!({})),
+            (json!({"allOf": [{}, {"type": "object"}]}), json!(false)),
+            (
+                json!({"allOf": [{"properties": {"id": {"const": 1}}}]}),
+                json!({"id": 2}),
+            ),
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+                json!(false),
+            ),
+        ] {
+            let schemas = json!({
+                "N": {"allOf": [
+                    {"$ref": "#/components/schemas/First"},
+                    {"properties": {"value": {"const": replacement}}}
+                ]},
+                "First": {"properties": {"value": constraint}}
+            });
+            assert_eq!(fake_among(schemas, b"seed"), None, "{constraint}");
+        }
+    }
+
+    #[test]
+    fn checking_a_merge_does_not_spend_the_generation_budget_twice() {
+        use serde_json::json;
+
+        // Five generated nodes per item. The second branch replaces the
+        // first choice, but either of its choices belongs to the first enum.
+        let count = (MAX_NODES - 1) / 5;
+        let schema = json!({"type": "array", "minItems": count, "items": {"allOf": [
+            {"properties": {"n": {"enum": [1, 2, 3]}}},
+            {"properties": {"n": {"enum": [2, 3]}}}
+        ]}});
+        let answer = fake(schema).unwrap();
+        let items = answer.as_array().unwrap();
+        assert_eq!(items.len(), count);
+        assert!(items.iter().all(|item| item["n"] == 2 || item["n"] == 3));
     }
 
     /// #1776: a literal must satisfy the other keywords too. Check the

@@ -33,9 +33,12 @@ order (I1).
   (required recursion, a format that does not fit its length bounds,
   `minimum` above `maximum`, a bound the type cannot hold, a `$ref` that
   does not resolve to a schema, an empty `enum`, `oneOf` or `anyOf`, a
-  `const` outside its `enum`, or no literal that satisfies the type,
-  bounds, length and format) gives no answer. The next simulator answers. An
-  `operate` token cannot make the daemon generate without bound.
+  `const` outside its `enum`, no literal that satisfies the type,
+  bounds, length and format, or an `allOf` merge that violates an object
+  branch) gives no answer. Checking a merge can revisit a value at each
+  enclosing `allOf`, so validation has a separate budget of 10 000 × 16
+  schema visits per answer. The next simulator answers if that runs out.
+  An `operate` token cannot make the daemon generate without bound.
 - Validity is tested with an independent validator for the same subset in
   the test code, and the keyword edges with direct assertions.
 

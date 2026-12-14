@@ -268,6 +268,11 @@ until the v1.0 compatibility promise takes effect.
   the partial bundle is removed. A short symlink, which takes no block,
   and regular files count as before.
 
+- **Contract fakes check merged objects against every `allOf` branch
+  (#1777).** If a later branch replaces a property with a value that an
+  earlier branch rejects, the next simulator gets the request. Valid
+  merges keep the same response bytes.
+
 - **Contract fakes check `const` and `enum` against the schema (#1776).**
   They now choose only values that match the type, bounds, length and
   format. If the constant is outside the enum or no value qualifies, the
