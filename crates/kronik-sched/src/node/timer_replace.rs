@@ -1,17 +1,19 @@
 //! #228: a fire already taken must not run, or delete, a later schedule of
 //! the same timer id. Cancel still suppresses the taken fire. Also what a
 //! start and a rebase reload do with the timers `state.db` holds (#1243,
-//! #1653, #1654).
+//! #1653, #1654, #1745).
 
 use std::time::Duration;
 
+use kronik_core::causal;
 use kronik_core::env::Env;
 use kronik_core::ids::ActorRef;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 
 use super::Node;
-use crate::test_support::{COUNTER, audit};
+use crate::secrets::recovery::compensation;
+use crate::test_support::{COUNTER, audit, env, run};
 use crate::{NodeConfig, start_local};
 
 fn plain(bytes: &[u8]) -> Option<pb::Sealable> {
@@ -492,12 +494,16 @@ fn a_start_orders_an_overdue_timer_by_when_a_message_was_released() {
 }
 
 /// A job's input as a queue or the log shows it: a timer by its due time,
-/// a message another turn sent by its sent time, else by its causal root.
+/// a message another turn sent by its sent time, a compensation by its
+/// source, else by its causal root.
 fn label(input: Option<&pb::Input>, key: Option<&pb::CausalKey>) -> String {
     match input.and_then(|i| i.kind.as_ref()) {
         Some(pb::input::Kind::Timer(t)) => format!("timer@{}", t.due_ms),
         Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Actor as i32 => {
             format!("message@{}", m.sent_logical_time_ms)
+        }
+        Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Compensation as i32 => {
+            "compensation".into()
         }
         _ => key.map(|k| k.root.clone()).unwrap_or_default(),
     }
@@ -529,6 +535,137 @@ async fn ran_since(node: &Node, from: u64, key: &str) -> Vec<String> {
         .await
         .unwrap();
     out
+}
+
+/// #1745: while counter/a is busy, counter/c times out calling it and
+/// fails. The busy turn releases a message before the timer is due. The
+/// callee commits after it is due, sending its own message and releasing
+/// the compensation. A later turn releases a message in that same
+/// millisecond. Leave all inputs pending and return the caller's LSN.
+async fn pending_compensation(node: &Node) -> u64 {
+    node.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let timer = schedule(7, 2_000, "increment", "");
+    node.commit(turn("schedule", "a", 1, vec![timer]))
+        .await
+        .unwrap();
+
+    let a = ActorRef::parse("counter/a").unwrap();
+    let c = ActorRef::parse("counter/c").unwrap();
+    let Record::TurnRecord(mut caller) = turn("caller", "c", 900, vec![]) else {
+        unreachable!()
+    };
+    let key = caller.causal_key.clone().unwrap();
+    let increment = pb::Message {
+        name: "increment".into(),
+        body: plain(b""),
+        ..Default::default()
+    };
+    caller.effects.push(pb::EffectRecord {
+        ordinal: 0,
+        kind: "actor.call".into(),
+        target: "actor:counter/a".into(),
+        status: pb::EffectStatus::Timeout as i32,
+        grounding: pb::Grounding::Live as i32,
+        error: "CALL_TIMEOUT".into(),
+        ..Default::default()
+    });
+    caller
+        .compensations
+        .push(compensation(&c, &key, 0, &a, increment.clone()));
+    caller.outcome.as_mut().unwrap().kind = pb::OutcomeKind::Failed as i32;
+    caller.released_logical_time_ms = 1_000;
+    let lsn = node.commit(Record::TurnRecord(caller)).await.unwrap();
+    assert!(node.store().db().mailbox().unwrap().is_empty());
+    node.commit(sending("busy", "a", 500, 1_500)).await.unwrap();
+
+    let Record::TurnRecord(mut callee) = sending("callee", "a", 3_000, 5_000) else {
+        unreachable!()
+    };
+    let child = causal::child(&key, &c, 0);
+    callee.messages[0].message_id = causal::message_id(&child, 1);
+    callee.causal_key = Some(child);
+    callee.input = Some(pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: pb::MessageSource::Call as i32,
+            sender: Some(c.to_pb()),
+            message_id: causal::message_id(&key, 0),
+            sent_logical_time_ms: 900,
+            msg: Some(increment),
+            ..Default::default()
+        })),
+    });
+    node.commit(Record::TurnRecord(callee)).await.unwrap();
+    node.commit(sending("later", "a", 5_000, 5_000))
+        .await
+        .unwrap();
+    lsn
+}
+
+// The compensation's ordinal is lower than the callee's message ordinal,
+// but it follows that message in the live queue.
+const RELEASE_ORDER: [&str; 5] = [
+    "message@500",
+    "timer@2000",
+    "message@3000",
+    "compensation",
+    "message@5000",
+];
+
+#[test]
+fn a_start_restores_a_held_compensation_after_the_callees_messages() {
+    for rebuild in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let from = run(async {
+            let node = start_local(env(), dir.path(), NodeConfig::default())
+                .await
+                .unwrap();
+            pending_compensation(&node).await;
+            node.applied_lsn() + 1
+        });
+        if rebuild {
+            std::fs::remove_file(dir.path().join("branches/main/state.db")).unwrap();
+            let _ = std::fs::remove_file(dir.path().join("branches/main/state.db-wal"));
+        }
+        run(async {
+            let node = start_local(env(), dir.path(), NodeConfig::default())
+                .await
+                .unwrap();
+            until(&node, "the released compensation", || {
+                node.store().db().mailbox().unwrap().is_empty()
+                    && node.store().db().timers(None).unwrap().is_empty()
+                    && node.actors_idle()
+            })
+            .await;
+            assert_eq!(
+                ran_since(&node, from, "a").await,
+                RELEASE_ORDER,
+                "state.db rebuilt: {rebuild}"
+            );
+            assert!(node.store().db().orphans(false).unwrap().is_empty());
+        });
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebase_reload_restores_a_held_compensation_with_its_original_lsn() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(env(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let caller_lsn = pending_compensation(&node).await;
+    let _drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    node.reload_after_rebase().unwrap();
+    let a = ActorRef::parse("counter/a").unwrap();
+    assert_eq!(queued(&node, &a), RELEASE_ORDER);
+    let actors = super::lock(&node.actors);
+    assert_eq!(actors[&a].queue[3].born, super::Born::Lsn(caller_lsn));
 }
 
 /// #1654: a rebase reload queues the rebased mailbox and the timers already
