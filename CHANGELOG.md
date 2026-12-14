@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Rollback via replay orders a held compensation by its sent time
+  when the replayed callee releases it (#1763).** The compensation could
+  keep the failed caller's release time after the switch. That let a timer
+  due between the two times run ahead of the compensation.
+
 - **An unfinished turn keeps its place in the actor's queue (#1746).**
   If a first attempt stops after writing `TurnBegin` and leaves the turn
   open, later inputs now wait for recovery. Previously they could change

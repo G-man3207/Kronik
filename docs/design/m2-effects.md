@@ -421,14 +421,17 @@ count as an exhausted `UNAVAILABLE` re-run.
   turn releases its messages and compensations when it commits, and its
   record keeps that logical time (`released_logical_time_ms`, read just
   before the append). So a timer that came due while the sending turn ran
-  stays ahead of that turn's messages. A message of a record from before
-  the field is ordered by its sent time.
+  stays ahead of that turn's messages. Older records and turns a fork
+  recomputes have no release time, so the node uses the message's sent time.
 - **Mailbox order.** At start and on a rebase reload, the node reads
   messages in release order. When a callee commits and releases a held
   compensation, the node queues it after the callee's own messages at
   `timed_out_calls.released_lsn` (#1745). Its release time therefore cannot
-  move a timer ahead of an earlier message. The compensation keeps the
-  caller's `mailbox.lsn` for erasure checks (ADR 0123).
+  move a timer ahead of an earlier message. The callee's release time
+  replaces the caller's provisional time. If the callee has no release
+  time, the store clears `mailbox.released_ms` and the node orders the
+  compensation against timers by its sent time (#1763). The compensation
+  keeps the caller's `mailbox.lsn` for erasure checks (ADR 0123).
 
 ## 8. API additions (`/v1`, same conventions as m1-core §4)
 

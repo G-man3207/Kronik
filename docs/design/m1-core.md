@@ -214,10 +214,10 @@ Decisions beyond the brief:
   `schema_version` (22); `TurnBegin` adds `config_epoch` (9).
 - `TurnRecord` adds `released_logical_time_ms` (35, #1653): the logical
   time just before the record was appended, when the turn released its
-  messages and compensations. A start orders a queued message against its
-  receiver's overdue timers by it ([m2-effects §7](m2-effects.md)). Timing,
-  not behavior: the turn budget does not charge it. 0 in records from
-  before it.
+  messages and compensations. At startup the node uses this time to order
+  queued messages against the receiver's overdue timers ([m2-effects
+  §7](m2-effects.md)). The turn budget excludes this timing field.
+  Older records and turns a fork recomputes give 0.
 - `EffectRecord` keeps the brief's string `kind` and `delivery` and adds the
   enums `status` (9) and `grounding` (10).
 - `Outcome` is `{kind, error_code, message, reply | http}`; neither output
@@ -251,7 +251,7 @@ Derived from the log (I4); one SQLite file per branch, WAL,
 | `actors` | `kind, key, schema_version, first_lsn, last_lsn, turns, sql` |
 | `kv` | `kind, key, k, value, subject, lsn` |
 | `turn_index` | `lsn → kind, key, segment, offset, outcome` for `history` (details are read from the log) |
-| `mailbox` | messages committed by a sender and not yet consumed: `message_id, to_kind, to_key, lsn, ordinal, input, causal` (the receiver's input and causal key), `released_ms` (when the sender released it, from its record; NULL for a record from before that, #1653) |
+| `mailbox` | messages committed by a sender and not yet consumed: `message_id, to_kind, to_key, lsn, ordinal, input, causal` (the receiver's input and causal key), `released_ms` (the releasing record's logical release time, NULL when that field is 0, #1653) |
 | `deliveries` | `message_id → lsn` of the consuming turn (dedup; saved `call` responses from M2) |
 | `ingress_keys` | `kind, key, idem_key → request_hash, lsn, logical_time_ms, outcome` |
 | `dead_letters` | `lsn → kind, key, input, error_code, message, resent_as` |
