@@ -183,10 +183,11 @@ without it.
    separate `Sealable`s under other keys, their SQL changesets are separate,
    and `DELETE … WHERE _subject = ?` touches only the erased subject's rows.
 5. **Plain values** that the subject wrote in `off` mode and that were never
-   resealed are still readable in old segments. Erasure counts them,
-   reports them as `plain_values`, and schedules a compaction of the
-   affected segments that replaces them with tombstones (§8). Until then the
-   erasure is `pending`.
+   resealed remain readable in the log after erasure. `kronik privacy erase`
+   reports their count as `plain_values`. While any remain,
+   `kronik privacy status` counts the erasure as pending. With privacy mode
+   `on`, run `kronik privacy reseal` to replace them with tombstones in
+   closed segments (§8).
 6. **Snapshots** hold the actors' SQL files in plaintext. After an erasure,
    a new snapshot is taken, and the local and shipped snapshots older than
    the erasure are deleted once a newer one exists, from shipping storage

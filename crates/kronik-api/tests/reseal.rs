@@ -198,6 +198,59 @@ async fn reseal_seals_off_mode_history_and_an_identity_replay_is_empty() {
     );
 }
 
+/// Erasure counts plain values in closed segments. Only an explicit
+/// reseal replaces them with tombstones (M8 §6.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasure_leaves_plain_history_pending_until_reseal() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let (_, api) = counter_node_with(dir.path(), env).await;
+    for (path, req) in [
+        (
+            "/v1/actors/counter/a/messages",
+            json!({"name": "store", "text": "personal", "subject": "user:1", "reason": "r"}),
+        ),
+        // The mode change closes the segment with the plain values.
+        (
+            "/v1/privacy/mode",
+            json!({"mode": "on", "reason": "seal new writes"}),
+        ),
+    ] {
+        let (s, v) = call(&api, "POST", path, req).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    let segments = closed_segments(dir.path());
+    let (s, erased) = call(
+        &api,
+        "POST",
+        "/v1/privacy/erase",
+        json!({"subject": "user:1", "reason": "erasure request"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{erased}");
+    assert!(erased["plain_values"].as_u64().unwrap() > 0, "{erased}");
+    assert!(contains_personal(&segments));
+    let status = call(&api, "GET", "/v1/privacy", Value::Null).await.1;
+    assert_eq!(status["pending_erasures"], 1, "{status}");
+    assert_eq!(status["reseal"]["segments_total"], 0, "{status}");
+
+    let (s, done) = call(
+        &api,
+        "POST",
+        "/v1/privacy/reseal",
+        json!({"reason": "rewrite history"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{done}");
+    assert!(!contains_personal(&segments));
+    let status = call(&api, "GET", "/v1/privacy", Value::Null).await.1;
+    assert_eq!(
+        status["reseal"]["tombstones"], erased["plain_values"],
+        "{status}"
+    );
+    assert_eq!(status["pending_erasures"], 0, "{status}");
+}
+
 /// v0.1 review H9: reseal also seals what `state.db` keeps of the rewritten
 /// records, here a dead letter written in `off` mode, and leaves no plain
 /// copy in `state.db`'s files.
