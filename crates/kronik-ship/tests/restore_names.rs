@@ -502,8 +502,8 @@ fn a_snapshot_file_that_decodes_past_its_manifest_size_is_refused(flow: Flow) {
     }
 }
 
-/// A sparse manifest one byte over the limit must fail on size, before
-/// restore tries to parse its contents (#1729).
+/// A sparse manifest one byte over the limit fails on the GET, before
+/// parsing (#1729). Beyond the end of the log there is no GET (#1816).
 fn an_oversized_manifest_fails_the_restore(flow: Flow) {
     const MAX: u64 = 256 << 20;
     let shipped = shipped(flow);
@@ -523,6 +523,19 @@ fn an_oversized_manifest_fails_the_restore(flow: Flow) {
         "{error}"
     );
     assert_eq!(tree(area.path()), before, "the area changed");
+
+    // Put the very same object beyond the log, beside the intact snapshot.
+    let intact = shipped.copy();
+    let newer = u64::MAX;
+    let dir = intact
+        ._dir
+        .path()
+        .join(format!("main/snapshots/{newer:020}"));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::rename(bucket._dir.path().join(&object), dir.join("manifest.json")).unwrap();
+    let report = shipped.restore(&intact, &data, false).unwrap();
+    assert_eq!(report.snapshot_lsn, shipped.manifest.lsn);
+    assert_eq!(report.snapshots_skipped, [newer]);
 }
 
 /// A small frame that expands past the component limit fails on size

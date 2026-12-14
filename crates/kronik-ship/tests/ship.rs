@@ -85,13 +85,9 @@ fn bucket_starts(rt: &Runtime, remote: &Remote) -> Vec<u64> {
 /// a snapshot taken after that read can be in the same round, ahead of the
 /// log. A bucket can therefore hold a snapshot whose records no segment
 /// object does. Restore must take the newest snapshot the staged log
-/// reaches, report the last LSN it applied and name the ones it skipped; an
-/// installed state ahead of the log is one `kronik serve` refuses to start
+/// reaches and name the ones it skipped without fetching their manifests
 /// (m6-storage §6 step 2).
-#[test]
-fn restore_keeps_the_snapshot_the_bucket_log_reaches() {
-    let bucket = tempdir("ship-covered-bucket-");
-    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+fn restore_covered_snapshot(remote: &Remote) {
     let src = tempdir("ship-covered-src-");
     let p = start(src.path(), None);
     p.deploy("counter");
@@ -100,7 +96,7 @@ fn restore_keeps_the_snapshot_the_bucket_log_reaches() {
         count = p.send("counter/a", "increment", "").parse().unwrap();
     }
     let old = p.snapshot();
-    p.ship(&remote, src.path());
+    p.ship(remote, src.path());
 
     // Roll the log into a segment after the snapshot's marker: that segment
     // holds every record the snapshot does not.
@@ -118,8 +114,8 @@ fn restore_keeps_the_snapshot_the_bucket_log_reaches() {
         assert!(sent < 1000, "the log never rolled past lsn {}", old.lsn);
     }
     let new = p.snapshot();
-    p.ship(&remote, src.path());
-    let starts = bucket_starts(&p.rt, &remote);
+    p.ship(remote, src.path());
+    let starts = bucket_starts(&p.rt, remote);
     let next = starts
         .iter()
         .position(|s| *s > old.lsn)
@@ -130,6 +126,14 @@ fn restore_keeps_the_snapshot_the_bucket_log_reaches() {
         "the new snapshot at {} is covered by the log through {through}",
         new.lsn
     );
+    // Both snapshots are covered. Restore installs the newest one.
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let complete = destination("ship-complete-dst-", &key);
+    let report = restore_main(remote, complete.path()).unwrap();
+    assert_eq!(report.snapshot_lsn, new.lsn, "{report:?}");
+    assert_eq!(report.state_hash, new.state_hash);
+    assert!(report.snapshots_skipped.is_empty(), "{report:?}");
+
     // Simulate the lost round: the segments holding the records after the
     // old snapshot are not in the bucket, the rest of it and both snapshots
     // are.
@@ -140,14 +144,28 @@ fn restore_keeps_the_snapshot_the_bucket_log_reaches() {
         )))
         .unwrap();
     }
-    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    // Reading the newer manifest would now fail the restore. Its directory
+    // alone must suffice to report the skipped LSN (#1816).
+    p.rt.block_on(remote.put(
+        &format!("main/snapshots/{:020}/manifest.json", new.lsn),
+        b"{".to_vec(),
+    ))
+    .unwrap();
+    // A later directory with only a data file also appears in the listing.
+    let partial = new.lsn + 1;
+    p.rt.block_on(remote.put(
+        &format!("main/snapshots/{partial:020}/state.db.zst"),
+        Vec::new(),
+    ))
+    .unwrap();
     drop(p);
 
     let dst = destination("ship-covered-dst-", &key);
-    let report = restore_main(&remote, dst.path()).unwrap();
+    let report = restore_main(remote, dst.path()).unwrap();
     assert_eq!(report.snapshot_lsn, old.lsn, "{report:?}");
+    assert_eq!(report.state_hash, old.state_hash);
     assert_eq!(report.log_last_lsn, through, "{report:?}");
-    assert_eq!(report.snapshots_skipped, vec![new.lsn], "{report:?}");
+    assert_eq!(report.snapshots_skipped, [new.lsn, partial], "{report:?}");
     assert_eq!(report.log_first_lsn, starts[0], "{report:?}");
 
     // The installation is one the daemon starts, and it applied exactly the
@@ -158,7 +176,87 @@ fn restore_keeps_the_snapshot_the_bucket_log_reaches() {
     assert_eq!(q.send("counter/a", "increment", ""), count.to_string());
 }
 
-/// A manifest the bucket still lists but cannot serve intact — a corrupt
+#[test]
+fn restore_keeps_the_snapshot_the_bucket_log_reaches() {
+    let bucket = tempdir("ship-covered-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    restore_covered_snapshot(&remote);
+}
+
+#[test]
+fn restore_keeps_the_snapshot_the_bucket_log_reaches_on_s3() {
+    let Some(url) = s3_url() else {
+        return;
+    };
+    let url = format!(
+        "{}/covered-{}",
+        url.trim_end_matches('/'),
+        std::process::id()
+    );
+    let endpoint = std::env::var("KRONIK_TEST_S3_ENDPOINT").ok();
+    let remote = Remote::open(&url, endpoint.as_deref()).unwrap();
+    restore_covered_snapshot(&remote);
+}
+
+/// A switch after the newest covered snapshot needs the earlier snapshot
+/// from which the restored node can rebuild the shadow (m13-rebase §6).
+#[test]
+fn restore_keeps_the_snapshot_needed_by_a_later_rebase() {
+    let bucket = tempdir("ship-rebase-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let src = tempdir("ship-rebase-src-");
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    let original = p.node.deployed("counter").unwrap();
+    let old = p.snapshot();
+    let base_lsn = p.node.applied_lsn();
+    p.deploy("counter-step2");
+    let new = p.snapshot();
+    assert!(old.lsn <= base_lsn && base_lsn < new.lsn);
+    p.rt.block_on(async {
+        let owner = || p.node.local_operator_authority().unwrap();
+        let id = "r-restore";
+        p.node.rebase_prepare(id, base_lsn, owner()).await.unwrap();
+        let pause = p
+            .node
+            .rebase_pause(Duration::from_secs(5), owner())
+            .await
+            .unwrap();
+        let through = p.node.applied_lsn();
+        let switch = kronik_proto::log::v1::RebaseSwitch {
+            base_lsn,
+            rolled_back_epoch: p.node.epoch(),
+            verified_through_lsn: through,
+            ..Default::default()
+        };
+        p.node
+            .rebase_switch(
+                pause,
+                id,
+                switch,
+                vec![original],
+                through,
+                common::audit(),
+                owner(),
+            )
+            .await
+            .unwrap();
+    });
+    p.ship(&remote, src.path());
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    drop(p);
+
+    let dst = destination("ship-rebase-dst-", &key);
+    let report = restore_main(&remote, dst.path()).unwrap();
+    assert_eq!(report.snapshot_lsn, new.lsn);
+    assert!(report.snapshots_skipped.is_empty());
+    let installed = kronik_sched::snapshots::list(dst.path(), "main");
+    assert!(installed.iter().any(|(_, m)| m == &old));
+    let q = start(dst.path(), None);
+    assert_eq!(q.send("counter/a", "increment", ""), "1");
+}
+
+/// A covered manifest the bucket cannot serve intact — a corrupt
 /// byte, a failed GET — fails the restore instead of silently installing the
 /// previous snapshot: the restored `snapshot_lsn` would regress exactly when
 /// the bucket is degraded, the moment an operator most needs to know. Only a
