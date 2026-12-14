@@ -3,8 +3,8 @@
 //! rootfs, generating the runtime spec (`config.json`) for runsc or runc,
 //! and packing deterministic test images.
 //!
-//! Unpacking follows the OCI image spec (layer.md): layers are applied in
-//! order, `.wh.<name>` removes `<name>` from lower layers, `.wh..wh..opq`
+//! Unpacking follows the OCI image spec (layer.md). Layers apply in order.
+//! `.wh.<name>` matches `<name>` byte for byte in lower layers. `.wh..wh..opq`
 //! hides every lower-layer entry of its directory, and entries of one layer
 //! are never hidden by whiteouts in the same layer, whatever their order in
 //! the stream. Paths are resolved as if the rootfs were `/`: symlinks
@@ -15,9 +15,10 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as _;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown, lchown, symlink};
 use std::path::{Component, Path, PathBuf};
 
@@ -52,9 +53,9 @@ const OCI_NONDIST_GZIP: &str = "application/vnd.oci.image.layer.nondistributable
 const OCI_NONDIST_ZSTD: &str = "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd";
 /// The annotation holding an image's name in a layout's `index.json`.
 pub const REF_NAME: &str = "org.opencontainers.image.ref.name";
-const OPAQUE: &str = ".wh..wh..opq";
-const META_PREFIX: &str = ".wh..wh.";
-const WHITEOUT_PREFIX: &str = ".wh.";
+const OPAQUE: &[u8] = b".wh..wh..opq";
+const META_PREFIX: &[u8] = b".wh..wh.";
+const WHITEOUT_PREFIX: &[u8] = b".wh.";
 
 /// The largest index, manifest or image config Kronik reads.
 pub const MAX_JSON_BYTES: u64 = 8 << 20;
@@ -796,7 +797,7 @@ fn apply_layer_inner(
         }
         let raw = entry.path().map_err(tar_err)?.into_owned();
         let rel = sanitize(&raw)?;
-        let Some(name) = rel.file_name().map(|n| n.to_os_string()) else {
+        let Some(name) = rel.file_name() else {
             if entry.header().entry_type() != tar::EntryType::Directory {
                 return Err(invalid("the image root entry must be a directory"));
             }
@@ -818,9 +819,9 @@ fn apply_layer_inner(
             continue;
         };
         let parent_rel = rel.parent().unwrap_or(Path::new("")).to_path_buf();
-        let name_str = name.to_string_lossy();
+        let name_bytes = name.as_bytes();
 
-        if name_str == OPAQUE {
+        if name_bytes == OPAQUE {
             let dir = resolve(root, &parent_rel, None, &mut created)?;
             match fs::read_dir(root.join(&dir)) {
                 Ok(children) => {
@@ -838,20 +839,22 @@ fn apply_layer_inner(
             stats.opaque_dirs += 1;
             continue;
         }
-        if name_str.starts_with(META_PREFIX) {
-            // Other AUFS meta entries (`.wh..wh.plnk`, `.wh..wh.aufs`).
-            stats.skipped += 1;
-            continue;
-        }
-        if let Some(hidden) = name_str.strip_prefix(WHITEOUT_PREFIX) {
-            if hidden.is_empty() || hidden == "." || hidden == ".." {
+        if name_bytes.starts_with(META_PREFIX) {
+            // Skip AUFS metadata such as `.wh..wh.plnk`. A non-UTF-8
+            // name with this prefix is an ordinary entry (#1788).
+            if name.to_str().is_some() {
+                stats.skipped += 1;
+                continue;
+            }
+        } else if let Some(hidden) = name_bytes.strip_prefix(WHITEOUT_PREFIX) {
+            if hidden.is_empty() || hidden == b"." || hidden == b".." {
                 return Err(invalid(format!(
                     "whiteout {} hides no valid name",
                     raw.display()
                 )));
             }
             let dir = resolve(root, &parent_rel, None, &mut created)?;
-            let target = dir.join(hidden);
+            let target = dir.join(OsStr::from_bytes(hidden));
             if !created.contains(&target) && remove_any(&root.join(&target))? {
                 directories.retain(|path, _| !path.starts_with(&target));
             }
@@ -892,7 +895,7 @@ fn apply_layer_inner(
         }
 
         let dir = resolve(root, &parent_rel, Some(&charge), &mut created)?;
-        let dest_rel = dir.join(&name);
+        let dest_rel = dir.join(name);
         let dest = root.join(&dest_rel);
         let what = dest_rel.display().to_string();
         let io_ctx = |e: io::Error| io_error(&what, e);
@@ -1547,7 +1550,7 @@ mod tests {
         Hard(&'a str, &'a str),
         Fifo(&'a str),
         /// A regular file whose raw header name is written verbatim.
-        Raw(&'a str),
+        Raw(&'a [u8]),
         /// A regular file with mode and owner.
         Owned(&'a str, u32, u64, u64),
         /// A directory with a mode.
@@ -1594,7 +1597,7 @@ mod tests {
                 E::Raw(name) => {
                     h.set_entry_type(tar::EntryType::Regular);
                     h.set_size(0);
-                    h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+                    h.as_old_mut().name[..name.len()].copy_from_slice(name);
                     h.set_cksum();
                     b.append(&h, io::empty()).unwrap();
                 }
@@ -1664,13 +1667,40 @@ mod tests {
     }
 
     #[test]
+    fn whiteout_matches_the_exact_filename_bytes() {
+        let tmp = temp_dir();
+        let root = tmp.path();
+        let target = root.join(OsStr::from_bytes(b"etc/f\xff"));
+        apply(
+            root,
+            &[E::Raw(b"etc/f\xff"), E::File("etc/f\u{fffd}", "keep")],
+        )
+        .unwrap();
+        assert!(target.is_file());
+
+        apply(root, &[E::Raw(b"etc/.wh.f\xff")]).unwrap();
+        assert!(!target.try_exists().unwrap());
+        assert_eq!(fs::read(root.join("etc/f\u{fffd}")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_non_utf8_name_with_the_meta_prefix_is_an_ordinary_file() {
+        let tmp = temp_dir();
+        let name = b".wh..wh.plnk\xff";
+        apply(tmp.path(), &[E::Raw(name)]).unwrap();
+        assert!(tmp.path().join(OsStr::from_bytes(name)).is_file());
+    }
+
+    #[test]
     fn empty_and_dot_whiteouts_are_rejected() {
         let tmp = temp_dir();
         let root = tmp.path();
         apply(root, &[E::Dir("etc/"), E::File("etc/keep", "k")]).unwrap();
         // `.wh.` hides nothing, `.wh..` hides `.`, `.wh...` hides `..`.
         for bad in ["etc/.wh.", "etc/.wh..", "etc/.wh..."] {
-            let err = apply(root, &[E::Raw(bad)]).unwrap_err().to_string();
+            let err = apply(root, &[E::Raw(bad.as_bytes())])
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("hides no valid name"), "{bad}: {err}");
         }
         assert_eq!(names(&root.join("etc")), ["keep"]);
@@ -1768,7 +1798,7 @@ mod tests {
     #[test]
     fn parent_dir_entries_are_rejected() {
         let tmp = temp_dir();
-        let err = apply(tmp.path(), &[E::Raw("../escape.txt")]).unwrap_err();
+        let err = apply(tmp.path(), &[E::Raw(b"../escape.txt")]).unwrap_err();
         assert!(err.to_string().contains("escapes the rootfs"), "{err}");
         let err = apply(tmp.path(), &[E::Hard("x", "../../etc/passwd")]).unwrap_err();
         assert!(err.to_string().contains("escapes the rootfs"), "{err}");
