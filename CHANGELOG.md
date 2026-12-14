@@ -289,6 +289,12 @@ until the v1.0 compatibility promise takes effect.
   none, including required recursion, whose `{}` was invalid. Answers
   whose `$ref`s all resolved to a schema keep their bytes.
 
+- **Finishing a discarded blob writer returns `quota-exceeded` (#1773).**
+  When a scrubbed write exceeded the remaining quota, the store deleted
+  the writer's file. Calling `finish` with less than 64 KiB of blob I/O
+  left could still fail the turn with `FUEL_EXHAUSTED`. Kronik now reserves
+  that I/O only for live writers, including empty ones.
+
 - **A scrubbed blob write the store refuses no longer spends the turn's
   blob budgets (#1683).** Once a turn has used a secret, a blob writer's
   bytes are scrubbed of it, and a value can grow into its longer

@@ -322,9 +322,13 @@ the receiver, and stops counting at the actor's first turn after its row
 goes (the message taken, the timer fired or cancelled, the dead letter
 resent). A blob several actors keep counts for each.
 
-`blobs.put`, `blobs.retain` and a writer's `write` answer `quota-exceeded`
-to the guest; nothing was held or written by that call, and the turn goes
-on. The call does not count against the bytes the turn may create or move.
+`blobs.put`, `blobs.retain` and a writer's `write` or `finish` answer
+`quota-exceeded` to the guest. The turn continues and the refused call
+does not count against the bytes the turn may create or move. If scrubbing
+expands a chunk beyond the remaining quota and the store discards the
+writer, `finish` also answers `quota-exceeded` even when the turn has
+less than 64 KiB of blob I/O left.
+
 The SDKs turn the answer into an error with this code; a turn that does
 not handle it fails with it. A `send`, `schedule` or `call` that would pass
 the quota with its blobs fails the turn with this code, because those calls
