@@ -6,7 +6,8 @@
 //! loose file that does not hide a shard without a leader (#1714); and a
 //! sealed blob whose key is missing, reported without its subject (#1713);
 //! and a send and a resend that another shard refuses once their token is
-//! revoked (#1717).
+//! revoked (#1717). A turn and its causal tree come from the same shard
+//! (#1809).
 //! Two local nodes stand in for the nodes of shards 0 and 1; `Shards` sends
 //! shard 0's requests to shard 1's node as the cluster's members do over the
 //! cluster port, and `Leaderless` adds a shard 2 that has no leader.
@@ -256,6 +257,80 @@ async fn send(api: &Api, actor: &str, name: &str) -> Value {
     .await;
     assert_eq!(s, 200, "{v}");
     v
+}
+
+/// #1809: the caller and callee are both on shard 1. Follow the links
+/// down from the caller and back up from the callee through shard 0's API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trace_and_its_turn_links_stay_on_the_requested_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = two::Two::start(dir.path()).await;
+    let api = Api::new(two.zero.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![two.zero.clone(), two.one.clone()],
+        records: AtomicUsize::new(0),
+    }));
+    let counter = std::fs::read(format!("{}/counter.wasm", common::GUESTS)).unwrap();
+    let audit = pb::Audit {
+        token_id: "test".into(),
+        reason: "trace a call".into(),
+        ..Default::default()
+    };
+    let owner = || two.zero.local_operator_authority().unwrap();
+    two.zero
+        .deploy(&counter, audit.clone(), false, owner())
+        .await
+        .unwrap();
+    two.copy().await;
+
+    let (s, sent) = call(
+        &api,
+        "POST",
+        "/v1/actors/counter/one-parent/messages",
+        json!({"name": "call", "text": "counter/one-child increment", "reason": "test"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{sent}");
+    let parent = sent["turn_id"].as_str().unwrap();
+    assert!(parent.starts_with("main:1:"), "{sent}");
+
+    // Only shard 0 knows this value, registered after both turns ran.
+    two.zero
+        .secret_set("op", b"increment".to_vec(), &audit, false, owner())
+        .await
+        .unwrap();
+    let get = |path: String| {
+        let api = &api;
+        async move {
+            let (s, v) = settled(api, "GET", &path, Value::Null).await;
+            assert_eq!(s, 200, "{path}: {v}");
+            v
+        }
+    };
+    let root = get(format!("/v1/turns/{parent}")).await;
+    assert_eq!(root["actor"], "counter/one-parent");
+    let trace = get(format!("/v1/turns/{parent}/trace")).await;
+    assert_eq!(trace["turn"]["turn_id"], parent);
+    assert_eq!(trace["turn"]["lsn"], root["lsn"]);
+    assert_eq!(trace["root"]["lsn"], root["lsn"]);
+    assert_eq!(trace["root"]["root_id"], root["causal_key"]["root"]);
+    let child = &trace["descendants"][0];
+    assert_eq!(child["actor"], "counter/one-child", "{trace}");
+    assert_eq!(
+        child["input"]["summary"],
+        "[secret:op] from counter/one-parent"
+    );
+    let id = child["turn_id"].as_str().unwrap();
+    assert!(id.starts_with("main:1:"), "{child}");
+    let turn = get(format!("/v1/turns/{id}")).await;
+    assert_eq!(turn["actor"], child["actor"]);
+    assert_eq!(turn["turn_id"], id);
+    let trace = get(format!("/v1/turns/{id}/trace")).await;
+    assert_eq!(trace["turn"]["turn_id"], id);
+    assert_eq!(trace["turn"]["lsn"], turn["lsn"]);
+    assert_eq!(trace["turn"]["input"], child["input"]);
+    assert_eq!(trace["ancestors"][0]["turn_id"], parent);
+    assert_eq!(trace["ancestors"][0]["lsn"], root["lsn"]);
+    assert_eq!(trace["root"]["lsn"], root["lsn"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

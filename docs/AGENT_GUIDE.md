@@ -67,8 +67,9 @@ personal data unless your token has `pii:read`.
   after it show a higher version and the turns before it keep theirs. Pass a
   result's `next` as `before` for older turns.
 - `trace_turn` with `{"turn_id": "main:42"}` gives the causal tree around a
-  turn. You get the root input that started it, the turns from the root down
-  to it, and every turn it caused. Use it to see why something happened.
+  turn. You get the root input, ancestors and descendants retained on
+  that turn's shard. Use the full id from history, including the shard
+  when present, for example `main:1:42`.
 - `list_dead_letters` lists inputs that failed and effects with an uncertain
   outcome, with their error codes. Pass a result's `next` as `after` for
   more; it is null on the last page.

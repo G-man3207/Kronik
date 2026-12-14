@@ -397,16 +397,18 @@ ADR 0171 records the decisions; this is how they run.
    cannot read is that code as well, not `NOT_LEADER`: the leader did what
    was asked, and asking again gets the same answer (#1647). Followers of shard 0 forward their gateway to its
    leader (§5). WebSocket and SSE connections are shard 0's gateway's
-   (item 10). The API is the leader of shard 0's: reads of another
-   shard's actor (state, history, timers) or turn go to that shard's leader
-   (`/api/<s>`), scrubbed of shard 0's secrets; other requests act through
-   shard 0's node, and `kronik send` reaches any actor (item 6). The lists
+   (item 10). The leader of shard 0 serves the API. It sends reads of
+   another shard's actor (state, history, timers), turn or trace to that
+   shard's leader (`/api/<s>`). A trace shows the causal tree in the
+   requested turn's shard, with that shard's turn ids. It does not join
+   trees across shards. Other requests act through shard 0's node, and
+   `kronik send` reaches any actor (item 6). The lists
    ask every shard ([ADR 0176](../adr/0176-lists-ask-every-shard.md)):
    `GET /v1/actors` merges each shard's page after the same `kind/key`;
    `GET /v1/dead-letters` lists shard 0's dead letters, then shard 1's,
    and so on, and goes on after the shard and LSN of its `after` id.
-   Reads of an actor, a turn or a page of dead letters on another member
-   carry shard 0's full scrub inventory. Shard 0 checks the encoded size of
+   Reads of an actor, a turn, a trace or a page of dead letters on another
+   member carry shard 0's full scrub inventory. Shard 0 checks the encoded size of
    `/api/<s>` before sending it. A request over 64 MiB, counting names and
    framing as well as values, gets `PAYLOAD_TOO_LARGE` (#1740). A resend
    goes to the dead letter's shard (`/resend/<s>`), audited on
