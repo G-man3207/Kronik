@@ -1,6 +1,29 @@
 //! Long-lived connections (M24): their opens, frames and closes as root inputs of their owner.
 use super::*;
 
+/// The transport counts on a close input. Once the hub lets a connection
+/// go, its row cannot tell us what the transport wrote or read (#1748).
+pub(super) struct CloseCounts {
+    frames_written: u64,
+    frames_written_known: bool,
+    frames_received: u64,
+}
+
+/// Save only the facts a replacement close needs before the turn consumes
+/// the input. The host supplies its own cause, code and empty reason.
+pub(super) fn close_counts(input: &pb::Input) -> Option<(String, CloseCounts)> {
+    let c = kronik_proto::connection::input(Some(input))?;
+    let pb::connection_input::Event::Close(close) = c.event.as_ref()? else {
+        return None;
+    };
+    let counts = CloseCounts {
+        frames_written: close.frames_written,
+        frames_written_known: close.frames_written_known,
+        frames_received: close.frames_received,
+    };
+    Some((c.connection.clone(), counts))
+}
+
 impl Node {
     /// The live connections of this node (M24).
     pub fn hub(&self) -> &Arc<crate::connections::Hub> {
@@ -29,35 +52,38 @@ impl Node {
 
     /// Closes the connections `ids` of this shard that no hub holds (ADR
     /// 0180): for `Restart` as a start closes those its last process held,
-    /// for `Abandoned` those that never had a client, for `Unavailable`
-    /// one whose close input left no record (#1550).
+    /// for `Abandoned` those that never had a client.
     pub(crate) fn close_lost(&self, ids: &[String], cause: pb::CloseCause) {
         for id in ids {
-            let row = match self.store.db().connection(id) {
-                Ok(Some(row)) => row,
-                Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(connection = %id, error = %e, "cannot read a connection the gateway does not hold");
-                    continue;
-                }
-            };
-            // Not again while its close is queued: the turns before it can
-            // name it too, and its own turn can fail.
-            if !lock(&self.closing).insert(id.clone()) {
-                continue;
-            }
-            tracing::info!(connection = %id, owner = %row.actor, cause = kronik_proto::connection::cause_name(cause as i32), "closing a connection no hub holds");
-            let done = self.admit_host_close(row, cause, self.applied_lsn());
-            let (node, id) = (self.me.clone(), id.clone());
-            drop(self.env.spawn("connection-lost", async move {
-                if let Some(done) = done {
-                    let _ = done.await;
-                }
-                if let Some(node) = node.upgrade() {
-                    lock(&node.closing).remove(&id);
-                }
-            }));
+            self.close_one_lost(id, cause, None);
         }
+    }
+
+    fn close_one_lost(&self, id: &str, cause: pb::CloseCause, counts: Option<CloseCounts>) {
+        let row = match self.store.db().connection(id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(connection = %id, error = %e, "cannot read a connection the gateway does not hold");
+                return;
+            }
+        };
+        // Not again while its close is queued: the turns before it can
+        // name it too, and its own turn can fail.
+        if !lock(&self.closing).insert(id.to_owned()) {
+            return;
+        }
+        tracing::info!(connection = %id, owner = %row.actor, cause = kronik_proto::connection::cause_name(cause as i32), "closing a connection no hub holds");
+        let done = self.admit_host_close(row, cause, self.applied_lsn(), counts);
+        let (node, id) = (self.me.clone(), id.to_owned());
+        drop(self.env.spawn("connection-lost", async move {
+            if let Some(done) = done {
+                let _ = done.await;
+            }
+            if let Some(node) = node.upgrade() {
+                lock(&node.closing).remove(&id);
+            }
+        }));
     }
 
     /// The close input of `conn` ended in an error and wrote no record
@@ -66,9 +92,9 @@ impl Node {
     /// back to it, so it gets one host close `unavailable` (1013), as a
     /// refused frame does (ADR 0180). Not when the turn left its
     /// `TurnBegin` open, whose re-run at the next start closes it, nor for
-    /// a failed close from [`Node::close_lost`]: the next start or catch-up
+    /// a failed close from [`Node::close_one_lost`]: the next start or catch-up
     /// closes that one.
-    pub(crate) async fn close_unrecorded(&self, actor: &ActorRef, conn: &str) {
+    pub(super) async fn close_unrecorded(&self, actor: &ActorRef, conn: &str, counts: CloseCounts) {
         // A `TurnBegin` this attempt appended is open once it is applied.
         if self
             .wait_applied_or_fatal(self.committed_head())
@@ -85,7 +111,7 @@ impl Node {
                 return;
             }
         }
-        self.close_lost(&[conn.to_owned()], pb::CloseCause::Unavailable);
+        self.close_one_lost(conn, pb::CloseCause::Unavailable, Some(counts));
     }
 
     /// Admits the open of a long-lived connection (M24 §5.3, §5.4): a root
@@ -265,7 +291,7 @@ impl Node {
     }
 
     pub(super) fn admit_restart_close(&self, row: kronik_store::db::ConnectionRow, last: Lsn) {
-        self.admit_host_close(row, pb::CloseCause::Restart, last);
+        self.admit_host_close(row, pb::CloseCause::Restart, last, None);
     }
 
     fn admit_host_close(
@@ -273,8 +299,14 @@ impl Node {
         row: kronik_store::db::ConnectionRow,
         cause: pb::CloseCause,
         last: Lsn,
+        counts: Option<CloseCounts>,
     ) -> Option<oneshot::Receiver<Result<TurnResult, ApiError>>> {
         let restart = cause == pb::CloseCause::Restart;
+        let counts = counts.unwrap_or(CloseCounts {
+            frames_written: 0,
+            frames_written_known: !restart,
+            frames_received: 0,
+        });
         let input = pb::ConnectionInput {
             connection: row.id.clone(),
             protocol: row.protocol,
@@ -285,9 +317,9 @@ impl Node {
                 // Empty, tagged with the connection's subject: the close
                 // turn's default subject (§4.10).
                 reason: Some(pb::Sealable::new_plain(row.subject.clone(), Vec::new())),
-                frames_written: 0,
-                frames_written_known: !restart,
-                frames_received: 0,
+                frames_written: counts.frames_written,
+                frames_written_known: counts.frames_written_known,
+                frames_received: counts.frames_received,
                 restart_after_lsn: if restart { last } else { 0 },
             })),
             ..Default::default()

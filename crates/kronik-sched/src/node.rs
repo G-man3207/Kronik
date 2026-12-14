@@ -588,8 +588,8 @@ pub struct Node {
     /// The way to the gateway's hub, which holds the connections of this
     /// node's actors, on a shard above 0 (M16).
     edge: Option<Arc<crate::connections::remote::Edge>>,
-    /// The connections whose host close from [`Node::close_lost`] has not
-    /// run yet.
+    /// Connections with a host close queued after a lost connection or an
+    /// unrecorded close.
     closing: Mutex<HashSet<String>>,
     /// Messages on their way to other shards (M16).
     outboxes: cluster::Outboxes,
@@ -1791,9 +1791,7 @@ impl Node {
                     )
             );
             let was_rerun = job.rerun.is_some();
-            let close_of = kronik_proto::connection::input(Some(&job.input))
-                .filter(|c| matches!(c.event, Some(pb::connection_input::Event::Close(_))))
-                .map(|c| c.connection.clone());
+            let close = connections::close_counts(&job.input);
             // What an unchanged run needs, should the turn meet a full blob
             // store (ADR 0117 §9).
             let blob_retry = self.blobs.as_ref().map(|_| BlobRetry {
@@ -1949,12 +1947,12 @@ impl Node {
             }
             // A close that wrote no record still ends its connection, once
             // (M24 §4.8, #1550). A held turn is open: its re-run closes it.
-            if let Some(conn) = close_of
+            if let Some((conn, counts)) = close
                 && result.is_err()
                 && !hold
                 && self.fatal().is_none()
             {
-                Box::pin(self.close_unrecorded(&actor, &conn)).await;
+                Box::pin(self.close_unrecorded(&actor, &conn, counts)).await;
             }
             if let Some(reply) = job.reply {
                 let _ = reply.send(result);

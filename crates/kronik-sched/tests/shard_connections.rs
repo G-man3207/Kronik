@@ -460,6 +460,11 @@ async fn a_close_that_fails_without_a_record_closes_as_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let two = start(dir.path()).await;
     let (id, client) = open(&two).await;
+    two.zero.hub().incoming(&id, text("echo a")).await;
+    until("the welcome and echo", || {
+        two.zero.hub().live_stats(&id).unwrap().frames_written == 2
+    })
+    .await;
     two.link.fail_closes.store(1, Ordering::SeqCst);
     client.client_close(Some((1000, "done".into())));
     until("the close", || row(&two, &id).closed_lsn.is_some()).await;
@@ -467,6 +472,7 @@ async fn a_close_that_fails_without_a_record_closes_as_unavailable() {
     let closed = row(&two, &id);
     assert_eq!(closed.cause, Some(pb::CloseCause::Unavailable as i32));
     assert_eq!(closed.code, Some(1013));
+    assert_eq!(closed.frames_written, Some(2));
     pause(200).await;
     let unavailable = pb::CloseCause::Unavailable as i32;
     assert_eq!(recorded_closes(&two, &id).await, [unavailable]);
