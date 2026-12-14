@@ -577,3 +577,25 @@ engine configuration is unchanged and a guest sees what it saw before, so
 recorded turns replay as recorded. A cap of 1M would make every pooled
 table slot ten times larger and let a grow succeed that a recorded turn saw
 refused.
+
+## Amendment (2026-12-14) for concurrent code publication
+
+Two deploys or two turns recovering the same code hash could open the
+same temporary file (#1772). One writer could rename the file while the
+other still held it open for writing. Wasmtime's compatibility checks in
+§4 cannot establish that the file is a complete, unmodified output of
+`Engine::precompile_component`. It must also stay unchanged for as long
+as Wasmtime maps it.
+
+`CodeStore` admits one publisher per hash through the file checks,
+compilation, publication, loading and insertion of the linked program.
+The same guard covers recompilation when Wasmtime refuses a cached file.
+Other hashes can load during a long compile. A dry run still writes
+nothing. A later deploy persists both files even when it reuses the
+program that the dry run loaded.
+
+Each write of a `.wasm` or `.cwasm` file exclusively creates its own
+temporary file in the code directory, syncs and closes it, renames it
+into place and syncs the directory. Replacing a cache entry leaves any
+earlier mapping on its original inode. The engine configuration, file
+names and trust boundary in §4 are unchanged.

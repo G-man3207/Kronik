@@ -4,9 +4,9 @@
 // This module calls `Component::deserialize_file`, which is `unsafe`.
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use kronik_core::ids::CodeHash;
 use kronik_core::sync::lock;
@@ -119,6 +119,22 @@ pub struct CodeStore {
     dir: Option<PathBuf>,
     programs: Mutex<HashMap<CodeHash, Arc<Program>>>,
     bytes: Mutex<HashMap<CodeHash, Arc<Vec<u8>>>>,
+    publishing: Mutex<HashSet<CodeHash>>,
+    published: Condvar,
+}
+
+/// One publisher per hash, including on a cache miss during recovery.
+/// Release the hash on errors too, so another caller can retry.
+struct Publication<'a> {
+    store: &'a CodeStore,
+    hash: CodeHash,
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        lock(&self.store.publishing).remove(&self.hash);
+        self.store.published.notify_all();
+    }
 }
 
 impl CodeStore {
@@ -131,7 +147,23 @@ impl CodeStore {
             dir,
             programs: Mutex::new(HashMap::new()),
             bytes: Mutex::new(HashMap::new()),
+            publishing: Mutex::new(HashSet::new()),
+            published: Condvar::new(),
         })
+    }
+
+    /// Release the set's mutex before compiling, writing or linking so
+    /// other hashes can load in parallel.
+    fn begin_publication(&self, hash: CodeHash) -> Publication<'_> {
+        let mut busy = lock(&self.publishing);
+        while !busy.insert(hash) {
+            #[cfg(test)]
+            if let Some(waiting) = tests::ON_WAIT.take() {
+                let _ = waiting.send(());
+            }
+            busy = self.published.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        Publication { store: self, hash }
     }
 
     pub fn engine(&self) -> &Engine {
@@ -174,30 +206,18 @@ impl CodeStore {
             return Err(CodeError::ImportNotAllowed(bad));
         }
         let hash = CodeHash::of(bytes);
+        let _publication = self.begin_publication(hash);
         if persist {
             if let Some(path) = self.wasm_path(&hash)
                 && !path.exists()
             {
                 write_durable(&path, bytes)?;
             }
-            self.precompile(&hash, bytes)?;
-        }
-        let program = if !persist {
-            // `load_bytes` would write the .cwasm cache through `component`;
-            // a dry run must leave the code directory as it is.
-            if let Some(p) = lock(&self.programs).get(&hash) {
-                p.clone()
-            } else {
-                let component = Component::new(&self.engine, bytes).map_err(wt)?;
-                let program = Arc::new(Program::new(&self.engine, &component, hash).map_err(wt)?);
-                lock(&self.programs).insert(hash, program.clone());
-                program
-            }
-        } else {
             // A dry run may already have loaded this program; make sure the
             // files a later restart reads are there even then.
-            self.load_bytes(hash, bytes)?
-        };
+            self.precompile(&hash, bytes)?;
+        }
+        let program = self.load_bytes(hash, bytes, persist)?;
         lock(&self.bytes).insert(hash, Arc::new(bytes.to_vec()));
         Ok((hash, program))
     }
@@ -221,8 +241,9 @@ impl CodeStore {
         if let Some(p) = lock(&self.programs).get(hash) {
             return Ok(p.clone());
         }
+        let _publication = self.begin_publication(*hash);
         let bytes = self.bytes(hash)?;
-        self.load_bytes(*hash, &bytes)
+        self.load_bytes(*hash, &bytes, true)
     }
 
     /// The component bytes for `hash`.
@@ -263,11 +284,23 @@ impl CodeStore {
         lock(&self.bytes).retain(|h, _| !droppable(h));
     }
 
-    fn load_bytes(&self, hash: CodeHash, bytes: &[u8]) -> Result<Arc<Program>, CodeError> {
+    /// Called under the hash's publication guard. A caller that waited
+    /// for the previous publisher reuses the program it linked.
+    fn load_bytes(
+        &self,
+        hash: CodeHash,
+        bytes: &[u8],
+        persist: bool,
+    ) -> Result<Arc<Program>, CodeError> {
         if let Some(p) = lock(&self.programs).get(&hash) {
             return Ok(p.clone());
         }
-        let component = self.component(&hash, bytes)?;
+        let component = if persist {
+            self.component(&hash, bytes)?
+        } else {
+            // A dry run must leave the code directory as it is.
+            Component::new(&self.engine, bytes).map_err(wt)?
+        };
         let program = Arc::new(Program::new(&self.engine, &component, hash).map_err(wt)?);
         lock(&self.programs).insert(hash, program.clone());
         Ok(program)
@@ -280,10 +313,12 @@ impl CodeStore {
             return Component::new(&self.engine, bytes).map_err(wt);
         };
         if path.exists() {
-            // SAFETY: the file lives in Kronik's own code directory, was
-            // written by `precompile_component` of this engine version (the
-            // version is in the file name), and Wasmtime validates the
-            // artifact header and engine fingerprint before using it.
+            // SAFETY: only Kronik publishes in this trusted local cache
+            // (ADR 0001 §4). Each file is the unmodified output of
+            // Engine::precompile_component. write_durable closes the sole
+            // writer before rename. Even a replacement leaves the mapped
+            // inode unchanged for the Component's lifetime. Wasmtime's
+            // header checks alone cannot establish this.
             match unsafe { Component::deserialize_file(&self.engine, &path) } {
                 Ok(c) => return Ok(c),
                 Err(e) => tracing::warn!(
@@ -295,20 +330,37 @@ impl CodeStore {
         }
         let artifact = self.engine.precompile_component(bytes).map_err(wt)?;
         write_durable(&path, &artifact)?;
-        // SAFETY: as above; the file was just written by this process.
+        // SAFETY: as above. We still hold the hash's publication guard.
         unsafe { Component::deserialize_file(&self.engine, &path) }.map_err(wt)
     }
 }
 
-/// Write to a temporary file, fsync, rename, fsync the directory.
+/// Publish a fresh inode even on replacement. Never truncate another
+/// attempt's temporary file, including one left behind by a crash.
 fn write_durable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_added_extension(format!("{id}.tmp"));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(test)]
+    if let Some(hook) = tests::BEFORE_WRITE.take() {
+        hook();
+    }
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Some(dir) = path.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
@@ -317,7 +369,16 @@ fn write_durable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use super::*;
+
+    thread_local! {
+        pub(super) static BEFORE_WRITE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        pub(super) static ON_WAIT: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
 
     const COUNTER: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -414,6 +475,109 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn overlapping_writes_publish_separate_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = store(dir.path());
+        let hash = CodeHash::of(COUNTER);
+        for path in [code.wasm_path(&hash), code.cwasm_path(&hash)] {
+            let path = path.unwrap();
+            let other = path.clone();
+            let previous = path.with_added_extension("previous");
+            let saved = previous.clone();
+            // Publish a second file while the first writer still has
+            // its descriptor open. Keep a link as a reader would a map.
+            BEFORE_WRITE.set(Some(Box::new(move || {
+                write_durable(&other, b"second").unwrap();
+                std::fs::hard_link(&other, saved).unwrap();
+            })));
+            write_durable(&path, b"first").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            assert_eq!(std::fs::read(&previous).unwrap(), b"second");
+        }
+    }
+
+    #[test]
+    fn a_failed_rename_cleans_up_and_releases_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = store(dir.path());
+        let path = code.wasm_path(&CodeHash::of(COUNTER)).unwrap();
+        // Make the destination a directory after the existence check.
+        BEFORE_WRITE.set(Some(Box::new(move || std::fs::create_dir(path).unwrap())));
+        assert!(matches!(code.add(COUNTER), Err(CodeError::Io(_))));
+        assert!(lock(&code.publishing).is_empty());
+        assert!(lock(&code.programs).is_empty());
+        assert_eq!(names(dir.path()).len(), 1);
+        std::fs::remove_dir(code.wasm_path(&CodeHash::of(COUNTER)).unwrap()).unwrap();
+        code.add(COUNTER).unwrap();
+    }
+
+    fn assert_artifact(path: &std::path::Path, expected: &[u8]) {
+        let actual = std::fs::read(path).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(blake3::hash(&actual), blake3::hash(expected));
+    }
+
+    #[test]
+    fn concurrent_deploys_publish_one_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = store(dir.path());
+        let hash = CodeHash::of(COUNTER);
+        let expected = code.engine().precompile_component(COUNTER).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let add = || {
+            start.wait();
+            code.add(COUNTER).unwrap().1
+        };
+        let (first, second) = std::thread::scope(|s| {
+            let other = s.spawn(add);
+            (add(), other.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &code.get(&hash).unwrap()));
+        assert_eq!(
+            std::fs::read(code.wasm_path(&hash).unwrap()).unwrap(),
+            COUNTER
+        );
+        assert_artifact(&code.cwasm_path(&hash).unwrap(), &expected);
+        assert_eq!(names(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn a_second_loader_waits_while_replacing_incompatible_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = &store(dir.path());
+        let hash = CodeHash::of(COUNTER);
+        std::fs::write(code.wasm_path(&hash).unwrap(), COUNTER).unwrap();
+        // A genuine precompile output, but without fuel metering.
+        let incompatible = Engine::default().precompile_component(COUNTER).unwrap();
+        let path = code.cwasm_path(&hash).unwrap();
+        std::fs::write(&path, &incompatible).unwrap();
+        let expected = code.engine().precompile_component(COUNTER).unwrap();
+
+        // Hold the writer inside write_durable until the second get is
+        // waiting for this hash. No timing assumption about compilation.
+        let (writing, started) = mpsc::channel();
+        let (waiting, blocked) = mpsc::channel();
+        let timeout = Duration::from_secs(30);
+        std::thread::scope(|s| {
+            let first = s.spawn(move || {
+                BEFORE_WRITE.set(Some(Box::new(move || {
+                    writing.send(()).unwrap();
+                    blocked.recv_timeout(timeout).unwrap();
+                })));
+                code.get(&hash).unwrap()
+            });
+            started.recv_timeout(timeout).unwrap();
+            assert_artifact(&path, &incompatible);
+            ON_WAIT.set(Some(waiting));
+            let second = code.get(&hash).unwrap();
+            assert!(Arc::ptr_eq(&second, &first.join().unwrap()));
+        });
+        assert_artifact(&path, &expected);
+        assert_eq!(names(dir.path()).len(), 2);
     }
 
     #[test]
