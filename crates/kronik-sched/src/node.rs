@@ -1228,6 +1228,7 @@ impl Node {
         // a stop may have left: the collector's first pass (M26 §9.3).
         node.wake_for_loose_erasures().await;
         node.erasure_snapshot_at_start()
+            .await
             .map_err(|e| node.start_failure(StartError::Erasure(e.message)))?;
         node.initialize_secret_versions(last == 0, node.native_recovery.clone())
             .await

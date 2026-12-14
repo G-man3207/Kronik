@@ -797,6 +797,107 @@ fn a_shutdown_replaces_a_head_behind_its_marker_that_holds_erased_sql() {
     });
 }
 
+/// A snapshot at the erasure's LSN with the pre-erasure actor file, then
+/// a clean one followed only by its marker (#1858).
+async fn mixed_then_clean(node: &Node, data: &Path) -> (PathBuf, Manifest) {
+    let (mixed, first, older) = erased_note(node, data).await;
+    assert_eq!(
+        node.store().db().last_erasure_lsn().unwrap(),
+        Some(first.lsn)
+    );
+    let clean = node.take_snapshot("manual").await.unwrap();
+    node.wait_applied_or_fatal(clean.lsn + 1).await.unwrap();
+    let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+    std::fs::copy(older, mixed.join(notes)).unwrap();
+    relabel(&mixed, first.lsn);
+    assert!(kronik_store::snapshot::holds_erased_sql(&mixed).unwrap());
+    (mixed, clean)
+}
+
+/// Reusing a clean head at the applied LSN leaves every clean snapshot
+/// alone, but not the mixed one. No new cut or marker is needed (#1858).
+#[test]
+fn reusing_a_clean_head_discards_older_snapshots_holding_erased_sql() {
+    use crate::durable::test_ops::watch;
+    for reason in ["manual", "interval", "shutdown"] {
+        let dir = tempfile::tempdir().unwrap();
+        run(async {
+            let node = start(dir.path()).await;
+            let (mixed, clean) = mixed_then_clean(&node, dir.path()).await;
+            let root = snapshots_dir(dir.path(), node.branch());
+            // Publish the manifest, but not its marker.
+            let (head, _) = node
+                .write_snapshot(
+                    node.storage().unwrap(),
+                    node.branch(),
+                    &root.join(".tmp-cut"),
+                    "manual",
+                )
+                .unwrap();
+            assert_eq!(head.lsn, node.applied_lsn());
+            let watching = watch(&root, |_| false);
+            match reason {
+                "manual" => assert_eq!(node.take_snapshot(reason).await.unwrap(), head),
+                "interval" => assert!(node.snapshot_if_changed(reason).await.unwrap().is_none()),
+                _ => assert!(node.shutdown_snapshot().await.unwrap().is_none()),
+            }
+            assert_eq!(
+                node.committed_head(),
+                head.lsn,
+                "{reason} appended a marker"
+            );
+            assert_discarded(&watching.ops(), &root, &mixed);
+            assert_eq!(node.snapshots().unwrap(), [clean, head]);
+            for (path, _) in list(dir.path(), node.branch()) {
+                assert!(!kronik_store::snapshot::holds_erased_sql(&path).unwrap());
+            }
+        });
+    }
+}
+
+/// A failed discard behind a clean head and its marker is retried even
+/// when the next shutdown has nothing to copy (#1858).
+#[test]
+fn a_shutdown_retries_a_failed_discard_behind_a_clean_head() {
+    use crate::durable::test_ops::{Op, watch};
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        let (mixed, clean) = mixed_then_clean(&node, dir.path()).await;
+        let failing = watch(&mixed, |op| matches!(op, Op::Rename(..)));
+        assert!(node.shutdown_snapshot().await.unwrap().is_none());
+        drop(failing);
+        assert!(mixed.exists());
+        assert!(node.shutdown_snapshot().await.unwrap().is_none());
+        assert!(!mixed.exists());
+        assert_eq!(node.committed_head(), clean.lsn + 1);
+        assert_eq!(node.snapshots().unwrap(), [clean]);
+    });
+}
+
+/// Stop with the new marker committed but the mixed directory still in
+/// place. The next start must finish the cleanup before shipping (#1858).
+#[test]
+fn a_start_retries_a_failed_discard_behind_a_clean_head() {
+    use crate::durable::test_ops::{Op, watch};
+    let dir = tempfile::tempdir().unwrap();
+    let (mixed, clean, head) = run(async {
+        let node = start(dir.path()).await;
+        let (mixed, clean) = mixed_then_clean(&node, dir.path()).await;
+        let _failing = watch(&mixed, |op| matches!(op, Op::Rename(..)));
+        let head = node.take_snapshot("manual").await.unwrap();
+        assert_eq!(node.committed_head(), head.lsn + 1);
+        assert!(mixed.exists());
+        (mixed, clean, head)
+    });
+    run(async {
+        let node = start(dir.path()).await;
+        assert!(!mixed.exists());
+        assert_eq!(node.committed_head(), head.lsn + 1);
+        assert_eq!(node.snapshots().unwrap(), [clean, head]);
+    });
+}
+
 /// Turns after a mixed snapshot can move the next cut well past its
 /// marker. Every such snapshot must leave the list the shipper reads,
 /// even one behind a clean snapshot (#1761).
