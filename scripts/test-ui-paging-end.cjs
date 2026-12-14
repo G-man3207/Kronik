@@ -6,9 +6,10 @@
  * exactly one or two pages of 50 offers no further page; 51 dead letters
  * page to the last one. A continuation that comes back empty anyway (the
  * list changed between pages) keeps the rows on screen, drops the control
- * and says no further entries, never that the list has none. Next actors
- * and First actors page the kind the last Filter submitted, not an edit of
- * the field since (issue 1724).
+ * and says no further entries. History announces this in the status
+ * line too, while a page with turns announces its count (issue 1810).
+ * Next actors and First actors page the kind the last Filter submitted,
+ * not an edit of the field since (issue 1724).
  * Run: node scripts/test-ui-paging-end.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -174,6 +175,16 @@ async function main() {
     assert.equal(v.rows.length, 50);
     assert.deepEqual(v.buttons, [], 'a full last history page offers another');
 
+    // A nonempty older page announces its own count.
+    counts.turns = PAGE + 2;
+    await open('history', 'actors', 'History');
+    await evaluate(`document.querySelector('[data-testid="actor-open"]').click()`);
+    await shown('actor-history', (x) => x.buttons.includes('history-next'), 'actor history page 1');
+    await click('history-next');
+    v = await shown('actor-history', (x) => x.buttons.includes('history-newest'), 'actor history page 2');
+    assert.deepEqual(v.rows, ['main:2', 'main:1']);
+    assert.equal(v.status, 'Loaded 2 turns.');
+
     // Empty continuations of both keep their rows.
     counts.actors = 51;
     counts.turns = 51;
@@ -186,12 +197,14 @@ async function main() {
     assert.equal(emptyList(v), false, v.text);
     await evaluate(`document.querySelector('[data-testid="actor-open"]').click()`);
     v = await shown('actor-history', (x) => x.buttons.includes('history-next'), 'actor history page 1');
+    const firstPage = v.rows;
     await click('history-next');
     v = await shown('actor-history', (x) => x.text.includes('no further entries'), 'history empty continuation');
-    assert.equal(v.rows.length, 50);
-    assert.equal(v.rows[0], 'main:51');
+    assert.equal(v.rows.length, PAGE);
+    assert.deepEqual(v.rows, firstPage);
     assert.deepEqual(v.buttons, []);
     assert.equal(emptyList(v), false, v.text);
+    assert.equal(v.status, 'No further turns.');
     assert.equal(await evaluate(`document.activeElement.id`), 'actor-history', 'focus left the history');
     assert.equal(v.error, '');
 

@@ -517,9 +517,11 @@ the kind field applies only when the filter is submitted.
 The actor list, an actor's turns and the dead-letter list offer a next or
 older page only when another entry follows the one on screen: the API's
 `next` is null on the last page, also when the list's length is a multiple
-of the page. A further page that comes back empty all the same, because the
-list changed in between, leaves the entries on screen and says that no
-further entries follow, not that the list is empty.
+of the page. If the list changes between requests and the next page is
+empty, the entries stay on screen with a note that no further entries
+follow. In actor history, choosing Older turns moves focus back to the
+history section. The status line announces how many turns were loaded
+or, if the older page was empty, "No further turns."
 
 A proposal's diff groups its responses, effects and state changes by what
 changed, not by the values. A response's change is its route, its status,

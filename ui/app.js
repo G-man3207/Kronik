@@ -427,7 +427,8 @@
       // A load a newer one replaced neither fills the section nor reports its failure (#1720).
       const data = await request(`/v1/actors/${encodeURIComponent(actor.kind)}/${encodeURIComponent(actor.key)}/history?${query}`, { signal }).catch((error) => { if (current === selection) throw error; });
       if (current !== selection) return;
-      if (before !== undefined && !data.turns.length) {
+      const noOlderTurns = before !== undefined && !data.turns.length;
+      if (noOlderTurns) {
         selected.replaceChildren(...shown);
         noFurther(selected, "history-next", "Turns (newest first)");
       } else {
@@ -442,7 +443,7 @@
       }
       selected.setAttribute("tabindex", "-1");
       selected.focus();
-      $("status").textContent = `Loaded ${data.turns.length} turns.`;
+      $("status").textContent = noOlderTurns ? "No further turns." : `Loaded ${data.turns.length} turns.`;
     }
     // Only the latest load fills the list or reports a failure: a filter, Next and First can be in flight together (#1364, #1720).
     // `filter` is the kind the page is loaded with. Next and First keep it: an edit of the field waits for Filter (#1724).

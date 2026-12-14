@@ -88,6 +88,10 @@ until the v1.0 compatibility promise takes effect.
   manifest larger than 256 MiB before parsing it. Previously either object
   could exhaust memory before restore checked its contents.
 
+- **The admin UI announces the end of actor history (#1810).** When
+  the page requested with "Older turns" is empty, the status line now
+  says "No further turns." The previous page stays on screen.
+
 - **An admin UI resend that returns after its form was replaced marks its
   letter resent (#1722).** A real resend is not cancelled when its form
   leaves the page (#250), but when it returned after the operator had
