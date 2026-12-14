@@ -112,8 +112,20 @@ restore, a lost disk) or the log no longer holds the records after
 `applied_lsn` (compacted), the newest snapshot whose LSN is within the log
 (first retained LSN - 1 ≤ L ≤ last LSN) is installed (copied into
 `branches/main/`), then the log is applied from `L + 1`. A snapshot past
-the log's last record is not this log's history and is not installed
-(#1630). Without one: `STORAGE_CORRUPT` naming the gap.
+the log's last record is skipped (#1630). If none is in range, startup
+reports `STORAGE_CORRUPT` and names the gap.
+
+When choosing a snapshot, startup and `kronik upgrade check` scan the
+active segment with the same checks as log recovery (#1760). A torn
+tail ends the usable log at the preceding record. If recovery would
+recreate a torn header, the log ends one LSN before that segment's
+start. With no segments, only a snapshot at LSN 0 is in range. A read
+error or a record that passes its CRC but fails to decode stops the
+install before any database is replaced.
+
+Only startup repairs a torn header. The separate replay in
+`kronik upgrade check` can still report an invalid header until the
+current binary has recovered the log.
 
 The install stages `state.db` and the actor databases, fsyncs each file and
 its directory, and only then replaces the live tree. A failure before that

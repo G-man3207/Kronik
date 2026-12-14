@@ -589,10 +589,12 @@ pub struct StatePlan {
 ///
 /// An error is a start that cannot succeed, or a check that cannot tell:
 /// the log starts after what the databases hold and no snapshot reaches it,
-/// or an actor database the check needed could not be read.
+/// or the active segment or an actor database the check needed could not
+/// be read.
 pub fn plan_state(data: &Path, branch: &str, read_only: bool) -> Result<StatePlan, String> {
     let branch_dir = data.join("branches").join(branch);
-    let starts = kronik_log::segment_starts(&branch_dir.join("log")).map_err(|e| e.to_string())?;
+    let mut log = kronik_log::LogConfig::new(branch_dir.join("log"), branch);
+    let starts = kronik_log::segment_starts(&log.dir).map_err(|e| e.to_string())?;
     let log_first = starts.first().copied();
     let markers = kronik_store::snapshot::read_markers(&branch_dir, read_only, log_first)
         .map_err(|e| e.to_string())?;
@@ -620,20 +622,24 @@ pub fn plan_state(data: &Path, branch: &str, read_only: bool) -> Result<StatePla
     // Within the log: one past its last record is not this log's history
     // (a later snapshot a forced restore once left beside an older log,
     // #1630), and the start would refuse the state it installs.
-    let next = log_next(&branch_dir.join("log"), branch, &starts);
+    // Measure the end before replacing any database. A failed scan cannot
+    // establish that the log reaches even the oldest snapshot (#1760).
+    log.acknowledged_through = markers.map_or(0, |m| m.state);
+    let next = kronik_log::recovery_next_lsn(&log, &starts)
+        .map_err(|e| crate::node::log_err(e).message)?;
+    let first = log_first.unwrap_or(log.first_lsn);
     let usable = list(data, branch).into_iter().rev().find(|(_, m)| {
-        let past = next.is_some_and(|n| m.lsn >= n);
+        let past = m.lsn >= next;
         if past {
             tracing::warn!(
                 snapshot = m.lsn,
-                log_last = next.map(|n| n - 1),
+                log_last = next.saturating_sub(1),
                 "not installing a snapshot past the log's last record"
             );
         }
-        !past && log_first.is_none_or(|f| m.lsn + 1 >= f)
+        !past && m.lsn + 1 >= first
     });
     let Some(found) = usable else {
-        let first = log_first.unwrap_or(1);
         return Err(match state {
             Some((_, lowest)) => format!(
                 "state is at lsn {lowest}, but the log starts at {first} (compacted) and no \
@@ -650,18 +656,6 @@ pub fn plan_state(data: &Path, branch: &str, read_only: bool) -> Result<StatePla
         state,
         unread,
     })
-}
-
-/// The LSN the log's next record takes, as its open finds it: after the
-/// newest segment's last whole record. `None` without a segment, or when
-/// that segment cannot be read or scanned, which the open reports itself.
-fn log_next(log: &Path, branch: &str, starts: &[Lsn]) -> Option<Lsn> {
-    let start = *starts.last()?;
-    let image = std::fs::read(log.join(kronik_log::segment_name(start))).ok()?;
-    kronik_log::scan_segment_image(&image, branch, start, Lsn::MAX, Lsn::MAX, true, |_| {
-        Ok::<_, kronik_log::LogError>(())
-    })
-    .ok()
 }
 
 /// Why a read-only plan cannot answer the start's question.
