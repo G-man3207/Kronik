@@ -3482,6 +3482,8 @@ impl EffectGate for Gate {
         compensate: Option<pb::Message>,
     ) -> BoxFuture<'static, Result<CallOutcome, GateError>> {
         let fx = self.0.clone();
+        #[cfg(test)]
+        let msg = fx.node.cfg.test_call_message.clone().unwrap_or(msg);
         Box::pin(async move { fx.call(ordinal, to, msg, compensate).await })
     }
 

@@ -253,12 +253,17 @@ whose node failed does not count either: the next start has to run the
 turn.
 
 Until its turn record is applied, an open turn is its actor's next input
-(ADR 0148). A start that leaves the re-run open, or whose re-run or close
-stops on another error (its recorded effects cannot be read, its input or
-causal key is missing, the closing record is not written), runs none of
-that actor's later inputs until the process stops, and the next start
-runs the open turn first (#1235, #1430). Such an error does not count as a
-start.
+(ADR 0148). If the first attempt stops after writing `TurnBegin` and
+leaves the turn open, the caller gets the error and the actor's later
+inputs wait until restart (#1746). The worker uses the effect gate's
+acknowledgement of the append because `open_turns` may still be catching
+up. The first attempt does not spend one of the three recovery starts.
+
+The next start runs the open turn first. If a re-run or its close leaves
+the turn open, later inputs again wait until restart (#1235, #1430).
+Errors such as a failure to read the recorded effects, a missing input
+or causal key, or a failure to write the closing record do not themselves
+count as an exhausted `UNAVAILABLE` re-run.
 
 ## 5. `call`, compensations and orphans
 
