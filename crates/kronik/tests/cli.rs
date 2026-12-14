@@ -945,6 +945,7 @@ fn m3_commands_against_a_daemon() {
     );
     let o = d.run(&["diff", "show", "try", "--md"]);
     assert!(o.stdout.starts_with("# Behavior diff: try\n"), "{o:?}");
+    assert!(o.stdout.contains("live 0 (confidence 100.0 %)"), "{o:?}");
     let v = d.run(&["--json", "diff", "show", "try"]).json();
     assert_eq!(v["schema"], "kronik.diff/v1");
     assert_json_error(
@@ -2010,6 +2011,96 @@ fn gateway_post(addr: &str, path: &str, body: &str) -> String {
     let mut response = String::new();
     s.read_to_string(&mut response).unwrap();
     response
+}
+
+/// An HTTP input fails before the GET in production, so replay can only
+/// answer it live. A message to the same build does record the GET, giving
+/// the same target one exact answer too (#1799).
+#[test]
+fn live_gets_are_counted_in_diffs_and_dry_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = "[fork]\nlive_allowlist = [\"127.0.0.1\"]\n";
+    let d = Daemon::spawn(
+        dir.path(),
+        Daemon::command(KRONIK, dir.path(), Some(config)),
+    );
+    let (target, hits) = common::http_target("127.0.0.1", "pong");
+    let fetch = format!("GET http://{target}/ping");
+    let fail = format!("{}/counter-fail-line.wasm", guests());
+    let run = |args: &[&str]| {
+        let o = d.run(args);
+        assert_eq!(o.code, 0, "{args:?}: {o:?}");
+        o.stdout
+    };
+    run(&["deploy", &fail, "--reason", "live test"]);
+    run(&[
+        "grant",
+        "counter",
+        "http:127.0.0.1",
+        "--reason",
+        "live test",
+    ]);
+    let response = gateway_post(&d.http, "/counter/a/fetch-ok", &fetch);
+    assert!(response.contains("TURN_FAILED"), "{response}");
+
+    let check = |exact: u64, ratio: &str, pct: &str| {
+        let args = [
+            "propose",
+            COUNTER,
+            "--mode",
+            "isolated",
+            "--reason",
+            "live test",
+        ];
+        let dry = run(&[&args[..], &["--dry-run"]].concat());
+        let proposal = d.run(&[&args[..], &["--json"]].concat()).json();
+        let id = proposal["proposal"]["id"].as_str().unwrap();
+        let text = run(&["diff", "show", id]);
+        let counts = format!("{exact} exact, 0 approximate, 0 synthetic, 1 live");
+        for out in [&dry, &text] {
+            assert!(
+                out.contains(&format!("Grounding     {counts} (confidence {ratio})")),
+                "{out}"
+            );
+        }
+        assert!(
+            text.contains(&format!("127.0.0.1 GET /ping: {counts}")),
+            "{text}"
+        );
+
+        let full = run(&["diff", "show", id, "--md"]);
+        let public = run(&["diff", "show", id, "--summary"]);
+        let overview = format!(
+            "| Effects | exact {exact}, approximate 0, synthetic 0, live 1 (confidence {pct}) |"
+        );
+        for md in [&full, &public] {
+            assert!(md.contains(&overview), "{md}");
+            assert!(md.contains("| Synthetic | Live | Confidence |"), "{md}");
+        }
+        let cells = format!("| {exact} | 0 | 0 | 1 | {pct} |");
+        assert!(
+            full.contains(&format!("| http.fetch | GET | 127.0.0.1 | /ping {cells}")),
+            "{full}"
+        );
+        assert!(
+            public.contains(&format!("| `http.fetch` | `GET` | `127.0.0.1` {cells}")),
+            "{public}"
+        );
+        assert!(!public.contains("/ping"), "{public}");
+    };
+    check(0, "0.00", "0.0 %");
+    run(&[
+        "send",
+        "counter/a",
+        "fetch-ok",
+        "--text",
+        &fetch,
+        "--reason",
+        "record",
+    ]);
+    check(1, "0.50", "50.0 %");
+    // One live GET per replay, including each dry run, plus the recording.
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
 /// `--stub` files answer effects that have no recording; such an effect

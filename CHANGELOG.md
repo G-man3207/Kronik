@@ -17,6 +17,11 @@ until the v1.0 compatibility promise takes effect.
   Erasing the intended subject could then leave those changesets readable.
   This fix applies to newly captured turns. It does not retag existing logs.
 
+- **Diffs and dry-run proposals show live GETs alongside confidence
+  (#1799).** Both Markdown views now include live counts in the overview
+  and grounding table. The text diff lists targets even when every call
+  was live. These calls already counted toward confidence.
+
 - **Snapshots expire saved responses at the copied logical time
   (#1762).** A turn that committed during a snapshot could leave an
   expired response in the copy after retention deleted it from live
