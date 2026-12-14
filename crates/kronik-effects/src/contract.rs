@@ -2,6 +2,8 @@
 //! schema-valid JSON answers from an OpenAPI 3 document for one target,
 //! the same bytes for the same request fingerprint.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value};
 
 use crate::http::parse_url;
@@ -46,6 +48,10 @@ struct Draw {
     /// The schema cannot be satisfied within the bounds: no answer.
     over: bool,
     path: Vec<String>,
+    /// An array or repeated `$ref` can draw from a large enum many times.
+    /// Filter it once per answer. The immutable schema's address is only
+    /// a lookup key. Choices stay in document order.
+    choices: BTreeMap<*const Value, Vec<usize>>,
 }
 
 impl Draw {
@@ -79,6 +85,30 @@ impl Draw {
         };
         self.charge(n);
         if self.over { Value::Null } else { v.clone() }
+    }
+
+    fn enumeration(&mut self, schema: &Value, values: &[Value]) -> Value {
+        let constant = schema.get("const");
+        // A const consumes no randomness. An enum consumes exactly one
+        // draw, even when only one value qualifies.
+        let bits = if constant.is_some() { 0 } else { self.next() };
+        let choices = self
+            .choices
+            .entry(std::ptr::from_ref(schema))
+            .or_insert_with(|| {
+                values
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| constant.is_none_or(|c| c == *v) && fits_literal(schema, v))
+                    .map(|(i, _)| i)
+                    .collect()
+            });
+        if choices.is_empty() {
+            self.over = true;
+            return Value::Null;
+        }
+        let i = choices[(bits % choices.len() as u64) as usize];
+        self.literal(constant.unwrap_or(&values[i]))
     }
 
     /// Whether `schema` is a `$ref` already being generated (recursion).
@@ -150,6 +180,7 @@ impl Contract {
             bytes: MAX_BYTES,
             over: false,
             path: Vec::new(),
+            choices: BTreeMap::new(),
         };
         let value = self.generate(schema, &mut draw, 0);
         if draw.over {
@@ -246,14 +277,15 @@ impl Contract {
             draw.over = true;
             return Value::Null;
         }
-        if let Some(c) = schema.get("const") {
-            return draw.literal(c);
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            return draw.enumeration(schema, values);
         }
-        if let Some(e) = schema.get("enum").and_then(Value::as_array)
-            && !e.is_empty()
-        {
-            let pick = &e[draw.below(e.len() as u64) as usize];
-            return draw.literal(pick);
+        if let Some(c) = schema.get("const") {
+            if !fits_literal(schema, c) {
+                draw.over = true;
+                return Value::Null;
+            }
+            return draw.literal(c);
         }
         for key in ["oneOf", "anyOf"] {
             if let Some(first) = schema
@@ -405,6 +437,112 @@ impl Contract {
     }
 }
 
+/// A literal already has a type. Apply bounds of that type even without
+/// an explicit `type`, and allow any member of a 3.1 type list.
+fn fits_literal(schema: &Value, value: &Value) -> bool {
+    let fits = |ty: &str| match ty {
+        "integer" => value
+            .as_i64()
+            .is_some_and(|n| within(schema, "minimum", "maximum", n, Value::as_i64)),
+        "number" => {
+            number_key(value).is_some_and(|n| within(schema, "minimum", "maximum", n, number_key))
+        }
+        "string" => value.as_str().is_some_and(|s| {
+            within(
+                schema,
+                "minLength",
+                "maxLength",
+                s.chars().count() as u64,
+                Value::as_u64,
+            ) && fits_format(schema.get("format").and_then(Value::as_str), s)
+        }),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    };
+    match schema.get("type") {
+        Some(Value::String(t)) => fits(t),
+        Some(Value::Array(types)) => types.iter().filter_map(Value::as_str).any(fits),
+        _ if value.is_string() => fits("string"),
+        _ if value.is_number() => fits("number"),
+        _ => true,
+    }
+}
+
+/// Adjacent integer literals above 2^53 can round to the same f64.
+/// Break ties with the exact integer. A float that ties an integer
+/// already has an integral value, so the cast loses no fraction.
+fn number_key(value: &Value) -> Option<(f64, i128)> {
+    let number = value.as_number()?;
+    let f = number.as_f64()?;
+    Some((f, number.as_i128().unwrap_or(f as i128)))
+}
+
+fn within<T: PartialOrd>(
+    schema: &Value,
+    min: &str,
+    max: &str,
+    n: T,
+    read: fn(&Value) -> Option<T>,
+) -> bool {
+    bound(schema, min, read).is_ok_and(|lo| lo.is_none_or(|lo| lo <= n))
+        && bound(schema, max, read).is_ok_and(|hi| hi.is_none_or(|hi| n <= hi))
+}
+
+fn fits_format(format: Option<&str>, s: &str) -> bool {
+    match format {
+        Some("uuid") => {
+            s.len() == 36
+                && s.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+        }
+        Some("date") => {
+            s.len() == 10
+                && time::Date::parse(s, time::macros::format_description!("[year]-[month]-[day]"))
+                    .is_ok()
+        }
+        Some("date-time") => {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).is_ok()
+        }
+        Some("email") => s.split_once('@').is_some_and(|(local, domain)| {
+            local.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
+            }) && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        }),
+        Some("uri" | "url") => {
+            // A parser can repair invalid escapes or missing slashes.
+            let invalid = std::cell::Cell::new(false);
+            url::Url::options()
+                .syntax_violation_callback(Some(&|violation| {
+                    if violation != url::SyntaxViolation::EmbeddedCredentials {
+                        invalid.set(true);
+                    }
+                }))
+                .parse(s)
+                .is_ok()
+                && !invalid.get()
+        }
+        _ => true,
+    }
+}
+
 /// `schema[key]` as `read` gives it: `Ok(None)` when absent, `Err` when
 /// present but not a bound the draw can honor (`1.5` or 2^63 for an
 /// integer), which gives no answer rather than an unbounded one (#1492).
@@ -543,11 +681,13 @@ mod tests {
             Some(r) => doc.pointer(&r[1..]).ok_or("dangling ref")?,
             None => schema,
         };
-        if let Some(e) = schema.get("enum").and_then(Value::as_array) {
-            return e
-                .contains(v)
-                .then_some(())
-                .ok_or(format!("{v} not in enum"));
+        if schema.get("const").is_some_and(|c| c != v) {
+            return Err(format!("{v} differs from const"));
+        }
+        if let Some(e) = schema.get("enum").and_then(Value::as_array)
+            && !e.contains(v)
+        {
+            return Err(format!("{v} not in enum"));
         }
         if let Some(one) = schema.get("oneOf").and_then(Value::as_array) {
             return one
@@ -559,7 +699,22 @@ mod tests {
         if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
             return all.iter().try_for_each(|s| valid(doc, s, v));
         }
-        match schema.get("type").and_then(Value::as_str) {
+        if let Some(types) = schema.get("type").and_then(Value::as_array) {
+            let mut branch = schema.clone();
+            for ty in types.iter().filter(|t| t.is_string()) {
+                branch["type"] = ty.clone();
+                if valid(doc, &branch, v).is_ok() {
+                    return Ok(());
+                }
+            }
+            return Err(format!("{v} matches no type"));
+        }
+        let ty = schema.get("type").and_then(Value::as_str).or(match v {
+            Value::String(_) => Some("string"),
+            Value::Number(_) => Some("number"),
+            _ => None,
+        });
+        match ty {
             Some("object") => {
                 let o = v.as_object().ok_or(format!("{v} is not an object"))?;
                 for r in schema
@@ -598,25 +753,47 @@ mod tests {
                 let n = s.chars().count() as u64;
                 if schema
                     .get("minLength")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|m| n < m)
+                    .is_some_and(|m| m.as_u64().is_none_or(|m| n < m))
                     || schema
                         .get("maxLength")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|m| n > m)
+                        .is_some_and(|m| m.as_u64().is_none_or(|m| n > m))
                 {
                     return Err(format!("{s:?} has the wrong length"));
                 }
                 match schema.get("format").and_then(Value::as_str) {
-                    Some("uuid") if s.len() != 36 || s.matches('-').count() != 4 => {
+                    Some("uuid")
+                        if !s.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+                            || !s.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) =>
+                    {
                         Err(format!("{s} is not a uuid"))
                     }
-                    Some("date-time")
-                        if !(s.len() == 20 && s.ends_with('Z') && s.contains('T')) =>
-                    {
-                        Err(format!("{s} is not a date-time"))
+                    Some("date" | "date-time") => {
+                        let timestamp = if schema["format"] == "date" {
+                            format!("{s}T00:00:00Z")
+                        } else {
+                            s.to_owned()
+                        };
+                        time::OffsetDateTime::parse(
+                            &timestamp,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                     }
-                    Some("email") if !s.contains('@') => Err(format!("{s} is not an email")),
+                    Some("email")
+                        if s.matches('@').count() != 1
+                            || s.starts_with('@')
+                            || s.ends_with('@')
+                            || s.contains("..")
+                            || s.contains(char::is_whitespace) =>
+                    {
+                        Err(format!("{s} is not an email"))
+                    }
+                    Some("uri" | "url")
+                        if url::Url::parse(s).is_err() || s.contains(char::is_whitespace) =>
+                    {
+                        Err(format!("{s} is not a URI"))
+                    }
                     _ => Ok(()),
                 }
             }
@@ -624,12 +801,12 @@ mod tests {
                 let n = v.as_i64().ok_or(format!("{v} is not an integer"))?;
                 let lo = schema
                     .get("minimum")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MIN);
+                    .map_or(Some(i64::MIN), Value::as_i64)
+                    .ok_or("invalid integer minimum")?;
                 let hi = schema
                     .get("maximum")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MAX);
+                    .map_or(Some(i64::MAX), Value::as_i64)
+                    .ok_or("invalid integer maximum")?;
                 (lo..=hi)
                     .contains(&n)
                     .then_some(())
@@ -637,22 +814,30 @@ mod tests {
             }
             Some("number") => {
                 let n = v.as_f64().ok_or(format!("{v} is not a number"))?;
-                let lo = schema
-                    .get("minimum")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(f64::MIN);
-                let hi = schema
-                    .get("maximum")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(f64::MAX);
-                (lo <= n && n <= hi)
-                    .then_some(())
-                    .ok_or(format!("{n} out of range"))
+                for key in ["minimum", "maximum"] {
+                    let Some(limit) = schema.get(key) else {
+                        continue;
+                    };
+                    let bound = limit.as_f64().ok_or("invalid number bound")?;
+                    let order = if n == bound {
+                        let exact = |x: &Value| x.as_number().and_then(serde_json::Number::as_i128);
+                        exact(v)
+                            .unwrap_or(n as i128)
+                            .cmp(&exact(limit).unwrap_or(bound as i128))
+                    } else {
+                        n.total_cmp(&bound)
+                    };
+                    if (key == "minimum" && order.is_lt()) || (key == "maximum" && order.is_gt()) {
+                        return Err(format!("{v} violates {key} {limit}"));
+                    }
+                }
+                Ok(())
             }
             Some("boolean") => v
                 .is_boolean()
                 .then_some(())
                 .ok_or(format!("{v} is not a bool")),
+            Some("null") if !v.is_null() => Err(format!("{v} is not null")),
             _ => Ok(()),
         }
     }
@@ -891,6 +1076,121 @@ mod tests {
             fake(serde_json::json!({"type": "integer", "minimum": 5, "maximum": 1})),
             None
         );
+    }
+
+    /// #1776: a literal must satisfy the other keywords too. Check the
+    /// validator separately, including values that belong to the enum.
+    #[test]
+    fn a_literal_outside_the_schema_gives_no_answer() {
+        use serde_json::json;
+
+        for (schema, bad) in [
+            (json!({"type": "integer"}), json!("x")),
+            (json!({"type": "integer", "minimum": 10}), json!(1)),
+            (json!({"type": "integer", "minimum": 1.5}), json!(1)),
+            (
+                json!({"type": "integer", "maximum": 9_007_199_254_740_992u64}),
+                json!(9_007_199_254_740_993u64),
+            ),
+            (
+                json!({"type": "number", "maximum": 9_007_199_254_740_992u64}),
+                json!(9_007_199_254_740_993u64),
+            ),
+            (
+                json!({"minimum": 9_007_199_254_740_993u64}),
+                json!(9_007_199_254_740_992u64),
+            ),
+            (json!({"type": "number", "maximum": 0.5}), json!(0.6)),
+            (json!({"type": "string", "minLength": 10}), json!("hi")),
+            (json!({"type": "string", "maxLength": 1}), json!("ab")),
+            (
+                json!({"type": "string", "format": "uuid"}),
+                json!("not-a-uuid"),
+            ),
+            (
+                json!({"type": "string", "format": "date"}),
+                json!("2025-02-29"),
+            ),
+            (
+                json!({"type": "string", "format": "date-time"}),
+                json!("2026-01-01T25:00:00Z"),
+            ),
+            (
+                json!({"type": "string", "format": "email"}),
+                json!("no-domain@"),
+            ),
+            (
+                json!({"type": "string", "format": "uri"}),
+                json!("relative/path"),
+            ),
+            (json!({"type": "boolean"}), json!(1)),
+            (json!({"type": "null"}), json!(false)),
+            (json!({"type": "array"}), json!({})),
+            (json!({"type": "object"}), json!([])),
+            (json!({"minimum": 1}), json!(0)),
+            (json!({"maxLength": 0}), json!("x")),
+        ] {
+            for (key, literal) in [("const", bad.clone()), ("enum", json!([bad]))] {
+                let mut schema = schema.clone();
+                schema[key] = literal;
+                assert_eq!(fake(schema.clone()), None, "{schema}");
+                assert!(valid(&Value::Null, &schema, &bad).is_err(), "{schema}");
+            }
+        }
+        assert_eq!(fake(json!({"const": "a", "enum": ["b"]})), None);
+        assert_eq!(
+            fake(json!({"type": "integer", "minimum": 10, "enum": [1, 2, 3]})),
+            None
+        );
+        assert_eq!(
+            fake(json!({"type": "object", "properties": {
+                "id": {"type": "integer", "const": false}
+            }})),
+            None
+        );
+    }
+
+    #[test]
+    fn enum_draws_only_from_valid_literals_in_document_order() {
+        use serde_json::json;
+
+        let mixed = json!({"type": "integer", "minimum": 10, "maximum": 20,
+            "enum": [9, 20, "x", 10, 21]});
+        let allowed = json!({"enum": [20, 10]});
+        for i in 0..64u32 {
+            let seed = i.to_le_bytes();
+            let answer = fake_seeded(mixed.clone(), &seed).unwrap();
+            valid(&Value::Null, &mixed, &answer).unwrap();
+            assert_eq!(Some(answer), fake_seeded(allowed.clone(), &seed));
+        }
+        // The original pick for b"seed" when both choices are valid.
+        assert_eq!(
+            fake(json!({"type": "string", "enum": ["pending", "succeeded"]})),
+            Some(json!("succeeded"))
+        );
+        assert_eq!(
+            fake(json!({"type": ["string", "null"], "minLength": 1,
+            "maxLength": 1, "enum": ["", "é", 2]})),
+            Some(json!("é"))
+        );
+        assert_eq!(
+            fake(json!({"type": ["integer", "null"], "minimum": 1,
+            "const": null, "enum": [1, null]})),
+            Some(Value::Null)
+        );
+        for (format, good) in [
+            ("date-time", "2024-02-29T11:23:00.1+02:00"),
+            ("date", "2024-02-29"),
+            ("uuid", "00112233-4455-4677-8899-aabbccddeeff"),
+            ("email", "billing+test@example.com"),
+            ("uri", "urn:example:charge"),
+            ("url", "https://example.com/charges"),
+        ] {
+            let schema = json!({"type": "string", "format": format, "enum": ["?", good]});
+            let answer = fake(schema.clone()).unwrap();
+            assert_eq!(answer, good, "{schema}");
+            valid(&Value::Null, &schema, &answer).unwrap();
+        }
     }
 
     /// #1692: an empty `enum`, `oneOf` or `anyOf` allows no value, so the

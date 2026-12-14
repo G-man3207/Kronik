@@ -113,15 +113,19 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
 - The operation is the path item's lower-case method. Its response is the
   lowest 2xx code with an `application/json` schema (else `default`); the
   status is that code (200 for `default` or `2XX`).
-- The body is generated from the schema, resolving `$ref` to
-  `#/components/schemas/...` (depth at most 16): `enum` and `const` pick a
-  value; `type` `object` fills every property in name order (required ones
+- The generator follows `$ref` to `#/components/schemas/...` up to depth 16.
+  A `const` must belong to the `enum` if both are present. Without a
+  `const`, the generator draws once from the `enum` values that satisfy
+  the schema's type, numeric bounds, string length and format. It keeps
+  them in document order so an already valid list gives the same answer
+  for the same request.
+- An `object` fills every property in name order (required ones
   and optional ones alike, except an optional property that refers back to
   a `$ref` being generated) and gives a `required` name without a property
   schema an empty object, `array` gives `minItems` items, or one when
   `minItems` is absent or 0 (none when `maxItems` is 0 or the items refer
   back to a `$ref` being generated), `string` honors `format` (`date-time`,
-  `date`, `uuid`, `email`, `uri`) and `minLength`/`maxLength`,
+  `date`, `uuid`, `email`, `uri`, `url`) and `minLength`/`maxLength`,
   `integer`/`number` stay within `minimum`/`maximum` (0 to 1000 without
   either; up to 1000 below a negative `maximum` alone), `boolean`;
   `oneOf`/`anyOf` take the first branch, `allOf` merges object branches.
@@ -134,8 +138,11 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
   such as `1.5` or 2^63, a number range wider than f64, `minLength` above
   `maxLength`, a `$ref` that is not a `#` pointer or does not point at a
   schema (an object, or `true`), a chain of `$ref`s that is still a `$ref`
-  at depth 16, an empty `enum`, `oneOf` or `anyOf`) gives no answer rather
-  than an invalid one. Choices come from a stream keyed by BLAKE3 of
+  at depth 16, an empty `enum`, `oneOf` or `anyOf`) gives no answer. The
+  same applies when a `const` falls outside the `enum` or when the `const`
+  or every `enum` value fails `type`, `minimum`, `maximum`, `minLength`,
+  `maxLength` or a supported `format`. The next simulator can then answer.
+  Choices come from a stream keyed by BLAKE3 of
   `"kronik.contract.v1"`, the target and the request fingerprint, so the
   same request always gets the same bytes.
 - Headers: `content-type: application/json`.
