@@ -360,9 +360,13 @@ before anything moves into place.
 DIR]` (offline: the daemon must not run on `DIR`; an existing `state.db`
 is refused unless `--force`):
 
-1. List `<prefix>/main/snapshots/`, take the newest manifest the branch's
-   log reaches (step 2, [ADR 0146](../adr/0146-restore-installs-the-newest-snapshot-its-log-reaches.md));
-   download its files into `DIR/snapshots/main/<L>/` and check sizes and
+1. List `<prefix>/main/snapshots/`. As in pruning, ignore directories
+   whose names are not LSNs padded to 20 decimal digits. A manifest's
+   `lsn` must match its directory or restore stops with `STORAGE_CORRUPT`
+   (#1815). Take the newest manifest the branch's log reaches
+   (step 2, [ADR 0146](../adr/0146-restore-installs-the-newest-snapshot-its-log-reaches.md)).
+   Download its files from that same directory into
+   `DIR/snapshots/main/<L>/` and check sizes and
    BLAKE3 against the manifest. Each object is decoded into its file as it
    arrives, hashed as it is written, and refused as damaged once it decodes
    past the manifest's size, so a restore holds neither a whole file nor its

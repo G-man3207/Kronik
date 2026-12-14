@@ -2621,6 +2621,12 @@ reports the log's first and last LSN, and names a newer snapshot it skipped
 when the source died before shipping the segments that hold it, rather
 than writing a directory `serve` would refuse.
 
+Under `main/snapshots/`, `restore` reads only directories named by an LSN
+padded to 20 decimal digits. A snapshot with a matching manifest remains
+eligible even if the source lost `ship.json`. If the manifest's `lsn`
+differs from the directory's LSN, `restore` stops with `STORAGE_CORRUPT`
+before replacing any files.
+
 Each snapshot's `manifest.json` may be at most 256 MiB. Each deployed
 component may be at most 64 MiB after decompression. If either exceeds
 its limit, `restore` names the object and the limit in bytes and stops
