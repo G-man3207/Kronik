@@ -337,8 +337,8 @@ history the replay covered, shard 0's until replays are distributed (M18).
 | `turns_fork` | int | fork turns of the replayed trees |
 | `divergent_turns` | int | turns that differ (§4) and are not `pii_masked` or `unverifiable`, both modes deduplicated by causal key |
 | `origins`, `consequences` | int | §4 |
-| `exact`, `approximate`, `synthetic`, `live` | int | effect groundings over all fork effects (`live`: §11) |
-| `confidence` | number | `exact / (exact + approximate + synthetic + live)`; 1.0 without effects |
+| `exact`, `approximate`, `synthetic`, `live`, `forked` | int | totals across all grounding rows (§5.3). `live` counts allowlisted GETs (§11) and `forked` counts answers from copies of foreign actors (ADR 0020) |
+| `confidence` | number | `exact / (exact + approximate + synthetic + live + forked)`, or `1.0` without effects |
 | `verified_through_lsn` | int | the last main LSN whose root inputs ran through the fork's code: the window's end when continuous replay ran or isolated replay ran every root input, the fork point when isolated replay alone ran a sample (§6) |
 | `changed` | bool | any difference the replay verified: not one of a turn that read pseudonyms or met erased data, nor of a production turn missing below one (S-16, ADR 0109); a policy's approval floor reads `pii_masked + pii_unverified` instead (ADR 0031) |
 | `pii_masked` | int | differing turns that read pseudonyms (a `--no-pii` fork, M8) or met erased data, and production turns missing below them; not counted as divergent; always written |
@@ -355,10 +355,25 @@ Sorted by origins descending, then kind, then input:
 
 ### 5.3 `grounding`
 
-One entry per external target, sorted by kind, host, route:
-`[{"kind": "http.fetch", "method": "POST", "host": "payments.internal", "route": "/v1/charges/{}", "exact": 120, "approximate": 4, "synthetic": 0, "live": 0, "confidence": 0.967742}]`.
-For crypto and reveal: `method` is `""`, `host` is the secret name, `route`
-is `""`.
+The diff lists one row per external target, sorted by kind, method, host
+and route. For crypto and reveal, `method` and `route` are `""` and `host` is
+the secret name. The summary and every row always include `forked`, which
+is `0` when the fork has no copy. Readers treat a missing `forked` in diffs
+from before M14 as `0`.
+
+```json
+[
+  {"kind": "foreign.http", "method": "POST", "host": "pg", "route": "/sql",
+   "exact": 5, "approximate": 0, "synthetic": 0, "live": 0, "forked": 3, "confidence": 0.625},
+  {"kind": "http.fetch", "method": "POST", "host": "payments.internal", "route": "/v1/charges/{}",
+   "exact": 120, "approximate": 4, "synthetic": 0, "live": 0, "forked": 0, "confidence": 0.967742}
+]
+```
+
+Each row's `confidence` uses that target's counts in
+`exact / (exact + approximate + synthetic + live + forked)`. The five exact
+answers and three answers from the copy of `pg` give `5 / 8 = 0.625`.
+With no effects, `grounding` is empty and `summary.confidence` is `1.0`.
 
 The rows count the fork's effects only. A production call the fork no
 longer makes has no row, so it does not lower a row's `confidence` or
@@ -782,14 +797,15 @@ differs from it:
   "error": "network" | "timeout" | "too-large" | "denied"}`), are checked
   in order for an effect without a recording, count as synthetic, and are
   recorded in the diff's `options.stubs`.
-- **`[fork] live_allowlist`** (kronik.toml): an effect without a
-  recording that is a `GET` without secret headers to a listed host, and
-  whose grant's effective delivery class is `replay-safe` (`unsafe` and
-  `idempotency-keyed` grants never do), goes out live from the fork
-  (grounding `live`, a fourth count next to exact, approximate and
-  synthetic in `summary` and `grounding`; `confidence =
-  exact / (exact + approximate + synthetic + live)`). Anything else, POSTs
-  and `foreign://` included, never leaves (stub or `FailClosed`). A listed
+- **`[fork] live_allowlist`** in `kronik.toml` lets the fork send an
+  unrecorded `GET` to a listed host only if the request has no secret
+  headers and the grant's effective delivery class is `replay-safe`.
+  Grants classed as `unsafe` or `idempotency-keyed` never qualify. The
+  diff counts these live GETs as `live` and answers from copies of foreign
+  actors as `forked`. Both enter the denominator of `confidence` in
+  `summary` and `grounding` (§5.1, §5.3). The formula is
+  `exact / (exact + approximate + synthetic + live + forked)`, or `1.0`
+  without effects. POSTs and `foreign://` calls never go out live. A listed
   host matches as an `http:` grant does: lowercase, an IPv6 literal without
   brackets (`::1` is `http://[::1]/`). The hosts in force are recorded in
   `options.live_allowlist` in that spelling.
