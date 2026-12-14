@@ -1007,16 +1007,20 @@ impl Member {
             self.env.clock.sleep(Duration::from_secs(1)).await;
             let book: Vec<pb::ClusterMember> =
                 current_book(&self.book).members.values().cloned().collect();
-            // A member that leaves leads nothing: the shards' new leaders
-            // take it out of their groups.
-            if self.is_removed() {
+            let leaving = book.iter().any(|m| m.node == self.id && m.removed);
+            if leaving {
                 self.hand_over();
-                continue;
             }
             for s in 0..self.shards() {
                 let Some(g) = self.group(s) else { continue };
                 let status = g.status();
                 if status.role != Some(Role::Leader) || !status.ready || status.fatal.is_some() {
+                    continue;
+                }
+                // Only another voter can take over and remove us. Where we
+                // are the sole voter, keep adding and promoting learners
+                // until the next handover has a target (#1739).
+                if leaving && status.membership.voters.len() != 1 {
                     continue;
                 }
                 if let Some(next) = next_membership(self.id, &status, &book) {
@@ -1632,6 +1636,31 @@ mod tests {
         ));
         assert!(!joiner.install(0, base, Some(&book)).await.unwrap());
         assert_eq!(joiner.trim(0, 10_000).await.unwrap().index, lsn);
+    }
+
+    /// #1739: the book can already name the successor when a shard has
+    /// not yet added it. The departing voter must still add the learner,
+    /// but cannot promote it until it hears from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_sole_voter_still_adds_a_missing_learner() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = initial_book(vec![member(1, true), member(2, false)], 1, Vec::new());
+        std::fs::write(dir.path().join("members"), book).unwrap();
+        let leader = alone(dir.path(), &[1]).await;
+        let group = leader.meta();
+        let added = leader
+            .env
+            .timeout(
+                Duration::from_secs(5),
+                group.wait_for(|s| {
+                    s.membership.learners.contains(&2) && s.commit >= s.membership_index
+                }),
+            )
+            .await
+            .expect("the departing leader did not add the learner");
+        assert_eq!(added.membership.voters, [1].into());
+        assert_eq!(added.role, Some(Role::Leader));
+        settled(&leader, dir.path()).await;
     }
 
     /// A group of one voter commits a change in the step that appends it,

@@ -537,10 +537,11 @@ ADR 0171 records the decisions; this is how they run.
    node of a shard above 0 starts once shard 0's leader has confirmed that the
    member's copy has every key granted.
 13. **`kronik cluster leave`** marks the member removed on shard 0. The
-    member then hands over every shard it leads, and each shard's leader
-    takes it out of the group; the command returns once that removal has
-    committed on every shard, not when a leader has only appended it
-    (#1540).
+    member hands over each shard it leads to another voter. Where it is
+    the only voter, it still adds learners from the book and promotes a
+    learner that has caught up so it can hand over (#1739). The new leader
+    removes the departing member from the group. The command waits for
+    that removal to commit on every shard (#1540).
 
 ## 9. Not covered yet
 
