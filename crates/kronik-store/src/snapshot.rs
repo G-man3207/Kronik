@@ -1139,17 +1139,29 @@ pub fn erasures(snapshot: &Path) -> Result<Vec<(String, u32)>, StoreError> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Whether an actor file is still behind an erasure and still holds that
-/// subject's rows. A subject who writes again after the erasure has an
-/// applied LSN at or above it; those rows are new and are not this mix
-/// (#1277, ADR 0123).
+/// Whether an actor file still holds rows from before an erasure. An older
+/// writer could stamp the file past a deferred delete (#1757). In that
+/// case check only the indexed pairs with no possible later write: a
+/// subject can come back with new rows (#1277, ADR 0123).
 pub fn holds_erased_sql(snapshot: &Path) -> Result<bool, StoreError> {
-    let points = erasure_points(snapshot)?;
+    let state = Connection::open_with_flags(
+        snapshot.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let points = erasure_points(&state)?;
     if points.is_empty() {
         return Ok(false);
     }
+    let root = snapshot.join("sql");
+    let mut pending = std::collections::BTreeMap::new();
+    for (name, subject, _) in crate::db::unfulfilled_sql_erasures(&state)? {
+        pending
+            .entry(actor_file(&root, &name))
+            .or_insert_with(std::collections::BTreeSet::new)
+            .insert(subject);
+    }
     let mut held = false;
-    for_each_db(&snapshot.join("sql"), &mut |path| {
+    for_each_db(&root, &mut |path| {
         if held {
             return Ok(());
         }
@@ -1163,8 +1175,9 @@ pub fn holds_erased_sql(snapshot: &Path) -> Result<bool, StoreError> {
             )
             .map_err(sqlite)?;
         let applied = applied as Lsn;
+        let queued = pending.get(path);
         for (subject, elsn) in &points {
-            if *elsn <= applied {
+            if *elsn <= applied && !queued.is_some_and(|subjects| subjects.contains(subject)) {
                 continue;
             }
             if crate::sql::connection_holds_subject(&conn, subject).map_err(StoreError::Corrupt)? {
@@ -1177,12 +1190,7 @@ pub fn holds_erased_sql(snapshot: &Path) -> Result<bool, StoreError> {
     Ok(held)
 }
 
-fn erasure_points(snapshot: &Path) -> Result<Vec<(String, Lsn)>, StoreError> {
-    let conn = Connection::open_with_flags(
-        snapshot.join("state.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(sqlite)?;
+fn erasure_points(conn: &Connection) -> Result<Vec<(String, Lsn)>, StoreError> {
     let mut st = conn
         .prepare("SELECT subject, lsn FROM erasures")
         .map_err(sqlite)?;
@@ -1423,7 +1431,10 @@ impl Drop for FailInstallDirSync {
 /// itself is not touched (its manifest hashes the files).
 fn stamp_installed(snapshot: &Path, sql: &Path) -> Result<(), StoreError> {
     let lsn = snapshot_lsn(snapshot)?;
-    let points = erasure_points(snapshot)?;
+    let points = erasure_points(&Connection::open_with_flags(
+        snapshot.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)?;
     for_each_db(sql, &mut |path| {
         let conn = Connection::open(path).map_err(sqlite)?;
         let applied: i64 = conn
@@ -2421,10 +2432,14 @@ mod tests {
     }
 
     fn erasure_of(lsn: u64) -> kronik_log::Committed {
+        erase(lsn, "user:1")
+    }
+
+    fn erase(lsn: u64, subject: &str) -> kronik_log::Committed {
         crate::committed(
             lsn,
             kronik_proto::Record::Erasure(kronik_proto::log::v1::Erasure {
-                subject: "user:1".into(),
+                subject: subject.into(),
                 key_version: 1,
                 ..Default::default()
             }),
@@ -2452,13 +2467,23 @@ mod tests {
 
     /// The record of a turn of `notes/{key}` that inserts a row of `user:1`.
     fn row_turn(store: &Store, key: &str, lsn: u64, body: &str) -> kronik_log::Committed {
+        insert_note(store, key, lsn, body, "user:1")
+    }
+
+    fn insert_note(
+        store: &Store,
+        key: &str,
+        lsn: u64,
+        body: &str,
+        subject: &str,
+    ) -> kronik_log::Committed {
         let db = store.sql.get(&format!("notes/{key}")).unwrap();
         let bytes = {
             let mut actor = db.lock().unwrap();
             actor.begin_turn(&erasure_opts(lsn as u8)).unwrap();
             actor
                 .query(
-                    &format!("INSERT INTO notes(body, _subject) VALUES ('{body}', 'user:1')"),
+                    &format!("INSERT INTO notes(body, _subject) VALUES ('{body}', '{subject}')"),
                     &[],
                 )
                 .unwrap();
@@ -2487,7 +2512,7 @@ mod tests {
                     ..Default::default()
                 }),
                 sql_changes: vec![pb::SqlChangeset {
-                    changeset: Some(pb::Sealable::new_plain(Some("user:1".into()), bytes)),
+                    changeset: Some(pb::Sealable::new_plain(Some(subject.into()), bytes)),
                 }],
                 ..Default::default()
             }),
@@ -2877,6 +2902,140 @@ mod tests {
         store.state_hash().unwrap();
     }
 
+    // Issue #1757: the turn ends, its deferred delete fails and its failed
+    // turn record advances state.db, but the actor file is still at 3.
+    fn failed_delete(store: &Store) {
+        notes(store);
+        commit_row(store, 2, "one");
+        store
+            .apply(&[insert_note(store, "n", 3, "two", "user:2")])
+            .unwrap();
+        begin_on(store, "notes/n", 4);
+        store.apply(&[erasure_of(4)]).unwrap();
+        let db = store.sql.get("notes/n").unwrap();
+        let mut actor = db.lock().unwrap();
+        actor.conn.pragma_update(None, "query_only", true).unwrap();
+        let err = actor.end_turn(false).unwrap_err();
+        assert!(err.contains("readonly"), "{err}");
+        assert!(actor.erasure_queued("user:1"));
+        assert_eq!(actor.applied_lsn().unwrap(), 3);
+        drop(actor);
+        store.apply(&[failed_turn(5)]).unwrap();
+    }
+
+    fn failed_turn(lsn: Lsn) -> kronik_log::Committed {
+        let mut failed = crate::sql_turn(lsn, "n", "");
+        let kronik_proto::Record::TurnRecord(t) = &mut failed.record else {
+            unreachable!()
+        };
+        t.sql_schema.clear();
+        t.outcome.as_mut().unwrap().kind = pb::OutcomeKind::Failed as i32;
+        failed
+    }
+
+    #[test]
+    fn a_later_erasure_cannot_pass_a_failed_deferred_delete() {
+        for subject in ["user:2", "user:1"] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = crate::file_store(dir.path(), 4);
+                failed_delete(&store);
+                let db = store.sql.get("notes/n").unwrap();
+                let err = store.apply(&[erase(6, subject)]).unwrap_err();
+                assert!(err.to_string().contains("readonly"), "{err}");
+                assert_eq!(store.applied.get(), 5);
+                assert_eq!(store.replay_from().unwrap(), 3);
+                assert_eq!(indexed(store.db().conn()), ["notes/n"]);
+                {
+                    let actor = db.lock().unwrap();
+                    assert!(actor.erasure_queued("user:1"));
+                    assert!(crate::sql::connection_holds_subject(&actor.conn, "user:2").unwrap());
+                    actor.conn.pragma_update(None, "query_only", false).unwrap();
+                }
+                store.apply(&[erase(6, subject)]).unwrap();
+                let actor = db.lock().unwrap();
+                assert_eq!(actor.applied_lsn().unwrap(), 6);
+                assert!(!actor.erasure_deferred());
+                assert!(!crate::sql::connection_holds_subject(&actor.conn, "user:1").unwrap());
+                assert!(indexed(store.db().conn()).is_empty());
+            }
+            // Stop before any periodic retry. No record remains to replay.
+            let store = crate::file_store(dir.path(), 4);
+            assert_eq!(store.replay_from().unwrap(), 6);
+            let snap = dir.path().join("snap");
+            store.snapshot_to(&snap).unwrap();
+            let file = actor_file(&snap.join("sql"), "notes/n");
+            assert_eq!(note_rows(&file), 0);
+            let left: i64 = Connection::open(file)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM notes WHERE _subject = 'user:2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, i64::from(subject == "user:1"));
+        }
+    }
+
+    #[test]
+    fn a_retry_deletes_the_rows_without_lowering_an_already_higher_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        failed_delete(&store);
+        let db = store.sql.get("notes/n").unwrap();
+        let mut actor = db.lock().unwrap();
+        actor.conn.pragma_update(None, "query_only", false).unwrap();
+        actor.stamp_applied(6).unwrap();
+        actor.retry_deferred_erasures().unwrap();
+        assert_eq!(actor.applied_lsn().unwrap(), 6);
+        assert!(!crate::sql::connection_holds_subject(&actor.conn, "user:1").unwrap());
+        assert!(crate::sql::connection_holds_subject(&actor.conn, "user:2").unwrap());
+    }
+
+    #[test]
+    fn a_restart_repairs_an_erasure_skipped_by_a_later_marker() {
+        // Stop before either database applies the second erasure, between
+        // the two commits, or after both. No periodic retry runs.
+        for from in [3, 5, 6] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = crate::file_store(dir.path(), 4);
+                failed_delete(&store);
+                if from > 3 {
+                    // Reproduce the old actor file without the fixed applier.
+                    let db = store.sql.get("notes/n").unwrap();
+                    let mut actor = db.lock().unwrap();
+                    actor.conn.pragma_update(None, "query_only", false).unwrap();
+                    actor
+                        .conn
+                        .execute("DELETE FROM notes WHERE _subject = 'user:2'", [])
+                        .unwrap();
+                    actor.stamp_applied(6).unwrap();
+                }
+                if from == 6 {
+                    store.db().apply(&[erase(6, "user:2")]).unwrap();
+                }
+            }
+            let file = actor_file(&dir.path().join("sql"), "notes/n");
+            assert_eq!(note_rows(&file), 1);
+            assert!(holds_erased_sql(dir.path()).unwrap());
+            let store = crate::file_store(dir.path(), 4);
+            assert_eq!(store.replay_from().unwrap(), from);
+            if from < 6 {
+                assert_eq!(indexed(store.db().conn()), ["notes/n"]);
+                let log = [erasure_of(4), failed_turn(5), erase(6, "user:2")];
+                store.apply(&log[(from - 3) as usize..]).unwrap();
+                store.recover_sql_erasures().unwrap();
+            }
+            assert_eq!(store.replay_from().unwrap(), 6);
+            assert!(indexed(store.db().conn()).is_empty());
+            drop(store);
+            assert_eq!(note_rows(&file), 0);
+            assert!(!holds_erased_sql(dir.path()).unwrap());
+        }
+    }
+
     /// Issue #1662: a full disk fails the commit that releases a turn's
     /// savepoint after the rollback to it, and SQLite leaves the transaction
     /// open. Inside it the deferred delete would leave the queue without
@@ -2969,6 +3128,17 @@ mod tests {
         let snap = dir.path().join("snap");
         store.snapshot_to(&snap).unwrap();
         assert!(!holds_erased_sql(&snap).unwrap());
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 1);
+
+        // A failure is now the only turn in history. Its presence does
+        // not prove there was no write after the erasure (#1757).
+        store.apply(&[failed_turn(5)]).unwrap();
+        store.db().compact(5, 0).unwrap();
+        drop(store);
+        let store = crate::file_store(dir.path(), 4);
+        assert_eq!(store.replay_from().unwrap(), 4);
+        let snap = dir.path().join("compacted");
+        store.snapshot_to(&snap).unwrap();
         assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 1);
     }
 

@@ -952,6 +952,7 @@ impl Node {
         if from < last {
             tracing::info!(from = from + 1, to = last, "replaying the log");
             replay_unapplied(&env, &rebase, &store, from, last, &config).await?;
+            store.recover_sql_erasures()?;
         }
         if store.applied.get() != last {
             return Err(StartError::Corrupt(format!(

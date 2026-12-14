@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25
-- **Updated:** 2026-12-07 (guest triggers stay off during scrub and erasure)
+- **Updated:** 2026-12-14 (order SQL erasures across a failed delete)
 
 ## Current decision
 
@@ -750,3 +750,30 @@ the turn's end now rolls the transaction back, so the turn still fails, and
 the deferred delete runs in a transaction of its own, fails on the full disk
 and stays queued for the interval's retry. Nested in an overlay, the release
 does not commit. Issue #1662.
+
+## Amendment (2026-12-14) on erasure order after a failed delete
+
+A later erasure on the same actor used to advance the file's applied LSN
+past a failed deferred delete. A crash lost the queue and replay skipped
+the delete. Retrying it before the crash could instead move the marker
+backwards (#1757).
+
+Once the turn ends, any later erasure drains the queue in order before
+running its own delete. A failure stops it there. Each delete takes the
+greater of the file's applied LSN and the erasure's in the same savepoint.
+The caller checkpoints the WAL after releasing the apply lock (ADR 0157).
+
+For files an older writer already stamped past a delete, the subject
+index still names the actor (#1562). A returning subject can have the
+same index entry (ADR 0123), so deleting every indexed subject with an
+erasure would lose new rows. The store checks whether the actor's last
+turn predates the erasure or the retained turn index covers the interval
+and shows only unsuccessful turns since. A failed turn can itself be the
+one that held the delete. A snapshot that still has such rows is refused.
+
+On open, the store repeats those deletes whose markers already cover
+the erasure. It checkpoints the actor before removing the index entry.
+An actor behind the erasure needs ordinary replay first. An actor ahead
+of `state.db` may have newer writes, so the node checks again after replay
+has caught up. This uses the existing index and log, with no second
+persistent queue.

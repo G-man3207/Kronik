@@ -381,6 +381,7 @@ impl Store {
             cow,
         });
         store.backfill_sql_subjects(false)?;
+        store.recover_sql_erasures()?;
         Ok(store)
     }
 
@@ -980,6 +981,35 @@ impl Store {
         }
         actors.extend(self.sql.open_sessions());
         Ok(actors)
+    }
+
+    /// Before serving turns, finish deletes that an older writer skipped
+    /// when a later erasure advanced the same actor's marker (#1757).
+    /// A file behind the erasure still needs ordinary replay in log order.
+    /// One ahead of `state.db` may hold newer rows its turn index does not
+    /// know about yet, so check again after startup replay catches up.
+    pub fn recover_sql_erasures(&self) -> Result<(), StoreError> {
+        let pending = db::unfulfilled_sql_erasures(self.db().conn())?;
+        for (name, subject, lsn) in pending {
+            if !self.sql.exists(&name) {
+                continue;
+            }
+            let db = self.sql.get(&name)?;
+            let mut actor = lock(&db);
+            let applied = actor.applied_lsn()?;
+            if applied < lsn || applied > self.applied.get() {
+                continue;
+            }
+            actor
+                .erase_subject_at(&subject, lsn)
+                .map_err(|e| erasure_store_error(&format!("erasure in {name} at lsn {lsn}"), e))?;
+            // The marker already skips this record. Keep the index entry
+            // until the delete itself survives a power loss.
+            if actor.checkpoint_durable()? {
+                self.db().forget_sql_subject(&subject, &name, lsn)?;
+            }
+        }
+        Ok(())
     }
 
     /// Databases written before `sql_subjects` existed: one scan, outside

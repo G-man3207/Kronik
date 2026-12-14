@@ -2447,7 +2447,13 @@ holds the erasure's deletes: run them again once that turn has ended. When
 those deletes fail as the turn ends, for example on a full disk, they say
 instead that the deferred delete has not committed: the daemon log has the
 error, and the daemon runs the delete again at every `snapshot_interval`,
-before the actor's next turn and at a start (#1662). A snapshot lives in
+before the actor's next turn and at a start (#1662). A later erasure on
+the same actor also retries the pending deletes first. If an older build
+advanced past a delete, startup removes the remaining rows when the
+indexes show that the actor could not have written them after the erasure.
+Kronik refuses to install a snapshot that still holds those rows (#1757).
+
+A snapshot lives in
 `<data_dir>/snapshots/main/<lsn>/`, with a `manifest.json` listing every
 file's size and BLAKE3 hash. The daemon takes one:
 

@@ -260,6 +260,11 @@ without it.
      failed and is retried, not that a turn holds it. A turn's end whose
      commit fails, as on a full disk, rolls its transaction back first, so
      the delete never runs inside it and is lost with it (#1662).
+     A later erasure on the actor retries the queue first, even for a
+     different subject. Its marker cannot pass a failed delete, and a
+     retry cannot lower the marker. For older files, startup and snapshot
+     checks use the subject and turn indexes to distinguish a skipped
+     delete from a subject's new writes (ADR 0005, #1757).
    - A turn that ended its SQL before the erasure and is recorded after it
      may reference a row that went, or change one. Its record is tried in a
      savepoint that is rolled back, under the fence, and if it does not apply
