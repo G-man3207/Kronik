@@ -17,6 +17,12 @@ until the v1.0 compatibility promise takes effect.
   Erasing the intended subject could then leave those changesets readable.
   This fix applies to newly captured turns. It does not retag existing logs.
 
+- **Kronik removes local snapshots that still hold erased SQL rows
+  (#1761).** Earlier releases could record an erasure in a snapshot
+  before deleting the rows. If more turns ran before the next snapshot,
+  those copies could stay listed and reach the shipper. Kronik now
+  checks every other local snapshot after publishing a new one.
+
 - **SQL changeset readers report errors even after reading complete rows
   (#1764).** A turn now rolls back if SQLite stops partway through
   reading its changes for secret scrubbing or capture.

@@ -1125,20 +1125,12 @@ impl Node {
         // again would keep it forever when nothing more is applied. A new
         // cut replaces it; `snapshot_to` refuses one until the delete has
         // committed (#1457). One that cannot be checked is replaced too.
-        // One with only its own marker after it, which the interval and a
-        // shutdown cut for as well (#1661), cannot be replaced in place: the
-        // cut is past the marker. It goes once the cut is published, so
-        // that `list` does not return it.
         let applied = self.store().applied.get();
-        let mut stale = None;
         if let Some((dir, newest)) = list(&storage.data_dir, &branch).pop()
-            && (newest.lsn == applied || newest.lsn + 1 == applied)
+            && newest.lsn == applied
+            && matches!(kronik_store::snapshot::holds_erased_sql(&dir), Ok(false))
         {
-            match kronik_store::snapshot::holds_erased_sql(&dir) {
-                Ok(false) if newest.lsn == applied => return Ok(newest),
-                Ok(true) if newest.lsn < applied => stale = Some((dir, newest.lsn)),
-                _ => {}
-            }
+            return Ok(newest);
         }
         // The saved responses past the TTL go before the copy, not in the
         // retention pass after it: the snapshot must not keep an outcome
@@ -1179,7 +1171,37 @@ impl Node {
             reason,
             "snapshot taken"
         );
-        if let Some((dir, lsn)) = stale {
+        self.discard_erased_snapshots(&storage, manifest.lsn).await;
+        self.retain(&storage);
+        // Foreign actors for forks, in step with snapshots (M14).
+        self.checkpoint_foreign().await;
+        Ok(manifest)
+    }
+
+    /// The copy can finish past the LSN sampled for reuse. Once published,
+    /// it replaced only the directory at its own LSN. Check every other
+    /// snapshot the shipper can still see, even behind a clean one (#1761).
+    async fn discard_erased_snapshots(&self, storage: &StorageConfig, published: Lsn) {
+        let data = storage.data_dir.clone();
+        let branch = self.branch().to_owned();
+        // Checking all the actor files can take time. Keep the deletes
+        // under the snapshot lock even if the caller stops waiting.
+        let checked = self.env.blocking("check-snapshot-erasures", move || {
+            let mut stale = Vec::new();
+            for (dir, m) in list(&data, &branch) {
+                if m.lsn == published {
+                    continue;
+                }
+                match kronik_store::snapshot::holds_erased_sql(&dir) {
+                    Ok(true) => stale.push((dir, m.lsn)),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(lsn = m.lsn, error = %e, "could not check a snapshot for erased SQL rows"),
+                }
+            }
+            stale
+        });
+        let Some(stale) = checked.await else { return };
+        for (dir, lsn) in stale {
             match discard(&dir) {
                 Ok(()) => tracing::info!(lsn, "deleted a snapshot that held erased SQL rows"),
                 Err(e) => {
@@ -1187,10 +1209,6 @@ impl Node {
                 }
             }
         }
-        self.retain(&storage);
-        // Foreign actors for forks, in step with snapshots (M14).
-        self.checkpoint_foreign().await;
-        Ok(manifest)
     }
 
     /// Copies the state into `tmp`, renames it to the snapshot's directory
