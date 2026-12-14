@@ -263,6 +263,12 @@ until the v1.0 compatibility promise takes effect.
   the partial bundle is removed. A short symlink, which takes no block,
   and regular files count as before.
 
+- **Contract fakes check `const` and `enum` against the schema (#1776).**
+  They now choose only values that match the type, bounds, length and
+  format. If the constant is outside the enum or no value qualifies, the
+  next simulator gets the request. An enum whose values all qualify gives
+  the same answer as before.
+
 - **A contract fake no longer answers a schema with an empty `enum`,
   `oneOf` or `anyOf` (#1692).** No value satisfies such a schema, but an
   empty `enum` was skipped: the fake answered the schema's `const`, or
