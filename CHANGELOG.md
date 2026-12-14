@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster members can leave together (#1827).** Two departing voters
+  could keep handing a shard to each other. A departing leader now hands
+  it only to a voter that is staying and has caught up. Until then it
+  can remove another departing voter and promote a learner.
+
 - **Restore skips manifests beyond the log (#1816).** `kronik restore`
   now reads the bucket's log before fetching snapshot manifests. It
   reports newer snapshots by directory name, so a large or damaged

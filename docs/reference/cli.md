@@ -720,11 +720,13 @@ kronik cluster status --config /etc/kronik/kronik.toml
 `kronik cluster leave --reason <REASON> [--config <PATH>] [--dry-run]`
 
 Takes this member out of the cluster. Keep its daemon running. The leader of
-shard 0 marks the member removed, then the member hands over every shard it
-leads. If it is a shard's only voter, it first adds a learner if needed and
-promotes one that has caught up. Keep the joining member's daemon running
-so it can catch up. Each shard's leader takes the departing member out of
-the group. The command waits up to three minutes for this to finish, printing
+shard 0 marks the member removed, then the member hands each shard it leads
+to an active voter that has caught up and is staying in the cluster. If
+several members leave together and no such voter is ready, the leader
+can still remove other departing members. A sole voter adds a learner if
+needed and promotes one that has caught up. Keep the joining member's daemon
+running so it can catch up. Each shard's leader takes the departing member
+out of the group. The command waits up to three minutes for this, printing
 what it is waiting for, then tells you to stop the daemon. A shard has the
 member until the configuration that takes it out has committed: a leader
 shows that configuration in `voters` and `learners` once it has appended it,

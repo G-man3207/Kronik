@@ -255,16 +255,10 @@ fn a_sole_voter_leaves_once_its_learner_takes_over_and_removes_it() {
     );
 }
 
-/// A member that leaves no longer hears shard 0's leader once shard 0 has
-/// taken it out, which comes before the shards it led have: `leave` asks the
-/// others which shards still have it, returns, and does not give up after
-/// three minutes saying that the member is still in some shard (#1190).
-#[test]
-fn a_member_that_leaves_is_told_once_every_shard_took_it_out() {
-    let root = root();
-    let mut members = three_members(root.path(), "4");
-    // Member 1 keeps shard 0, and shard `s` moves to its `s mod 3`-th voter:
-    // member 3 leads shard 2.
+/// Wait for the four shards to settle on their preferred leaders before
+/// asking members 2 or 3 to give up the shards they lead.
+fn four_shards(root: &Path) -> [Member; 3] {
+    let mut members = three_members(root, "4");
     until(
         &mut members,
         "the shards have their preferred leaders",
@@ -273,15 +267,62 @@ fn a_member_that_leaves_is_told_once_every_shard_took_it_out() {
             let shards = status["shards"]
                 .as_array()
                 .ok_or_else(|| status.to_string())?;
-            let led = |s: usize| shards.get(s).map(|g| g["leader_member_id"].clone());
-            let voters = shards
-                .iter()
-                .all(|g| g["local"]["voters"] == serde_json::json!([1, 2, 3]));
-            (voters && led(0) == Some(1.into()) && led(2) == Some(3.into()))
-                .then_some(())
-                .ok_or_else(|| status.to_string())
+            let settled = shards.len() == 4
+                && shards.iter().zip([1, 2, 3, 1]).all(|(g, leader)| {
+                    g["local"]["voters"] == serde_json::json!([1, 2, 3])
+                        && g["leader_member_id"] == leader
+                });
+            settled.then_some(()).ok_or_else(|| status.to_string())
         },
     );
+    members
+}
+
+/// #1827: with every voter caught up, members 2 and 3 used to hand their
+/// shards to each other forever. Both must hand them to member 1 instead.
+#[test]
+fn two_members_leave_while_each_leads_a_shard() {
+    let root = root();
+    let mut members = four_shards(root.path());
+    let leaving = [1, 2].map(|i| {
+        let mut leave = members[i].cluster(&["leave", "--reason", "two members leave"]);
+        std::thread::spawn(move || common::Out::from(leave.output().unwrap()))
+    });
+    let status = until(&mut members, "both members leave", |members| {
+        if leaving.iter().all(|leave| leave.is_finished()) {
+            members[0].status()
+        } else {
+            Err(members[0].status()?.to_string())
+        }
+    });
+    for leave in leaving {
+        let out = leave.join().unwrap();
+        assert_eq!(out.code, 0, "cluster leave: {out:?}");
+    }
+
+    let shards = status["shards"].as_array().unwrap();
+    assert_eq!(shards.len(), 4);
+    for shard in shards {
+        let local = &shard["local"];
+        assert_eq!(local["role"], "LEADER", "{shard}");
+        assert_eq!(local["voters"], serde_json::json!([1]), "{shard}");
+        assert_eq!(local["learners"], serde_json::json!([]), "{shard}");
+        assert!(
+            local["configuration_index"].as_u64().unwrap()
+                <= local["commit_index"].as_u64().unwrap(),
+            "leave returned before the removal committed: {shard}"
+        );
+    }
+}
+
+/// A member that leaves no longer hears shard 0's leader once shard 0 has
+/// taken it out, which comes before the shards it led have: `leave` asks the
+/// others which shards still have it, returns, and does not give up after
+/// three minutes saying that the member is still in some shard (#1190).
+#[test]
+fn a_member_that_leaves_is_told_once_every_shard_took_it_out() {
+    let root = root();
+    let mut members = four_shards(root.path());
     // #1196: the dry run names the shards that have member 3 and the one it
     // leads, and changes nothing.
     let mut plan = members[2].cluster(&["leave", "--reason", "plan", "--dry-run"]);

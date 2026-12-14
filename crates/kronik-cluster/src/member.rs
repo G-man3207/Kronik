@@ -767,25 +767,6 @@ impl Member {
             .is_some_and(|m| m.removed)
     }
 
-    /// Hands every leadership this member holds to another voter.
-    pub fn hand_over(&self) {
-        for g in &self.groups {
-            let g = lock(g).clone();
-            let s = g.status();
-            if s.role != Some(Role::Leader) {
-                continue;
-            }
-            if let Some(to) = s
-                .peers
-                .iter()
-                .filter(|p| s.membership.voters.contains(&p.id) && p.active)
-                .max_by_key(|p| p.matched)
-            {
-                g.transfer_leadership(to.id);
-            }
-        }
-    }
-
     /// Applies the committed cluster records of shard 0 to the book and
     /// saves it with the LSN it covers.
     async fn apply_records(&self) {
@@ -1008,19 +989,17 @@ impl Member {
             let book: Vec<pb::ClusterMember> =
                 current_book(&self.book).members.values().cloned().collect();
             let leaving = book.iter().any(|m| m.node == self.id && m.removed);
-            if leaving {
-                self.hand_over();
-            }
             for s in 0..self.shards() {
                 let Some(g) = self.group(s) else { continue };
                 let status = g.status();
                 if status.role != Some(Role::Leader) || !status.ready || status.fatal.is_some() {
                     continue;
                 }
-                // Only another voter can take over and remove us. Where we
-                // are the sole voter, keep adding and promoting learners
-                // until the next handover has a target (#1739).
-                if leaving && status.membership.voters.len() != 1 {
+                // Until a voter that is staying can take over, we must still
+                // remove other departing members and bring learners to a
+                // vote. Only the new leader can remove us (#1739, #1827).
+                if leaving && let Some(to) = handover_target(&status, &book) {
+                    g.transfer_leadership(to);
                     continue;
                 }
                 if let Some(next) = next_membership(self.id, &status, &book) {
@@ -1041,7 +1020,7 @@ impl Member {
                 // One move a second at most: a node starts on the member
                 // that takes a shard.
                 let now = self.env.clock.monotonic();
-                if now < moved_at + Duration::from_secs(1) {
+                if leaving || now < moved_at + Duration::from_secs(1) {
                     continue;
                 }
                 if let Some(to) = preferred_leader(s, &status)
@@ -1054,6 +1033,21 @@ impl Member {
             }
         }
     }
+}
+
+/// Two departing voters must not hand the shard back and forth. Keep the
+/// old tie-break (last peer) among voters that can take over immediately.
+fn handover_target(status: &GroupStatus, book: &[pb::ClusterMember]) -> Option<NodeId> {
+    status
+        .peers
+        .iter()
+        .rfind(|p| {
+            p.active
+                && p.matched >= status.last
+                && status.membership.voters.contains(&p.id)
+                && book.iter().any(|m| m.node == p.id && !m.removed)
+        })
+        .map(|p| p.id)
 }
 
 /// A shard's preferred leader: the `shard mod n`-th of its voters, when it is
@@ -1472,6 +1466,39 @@ mod tests {
         let book = [member(1, false), member(2, false), member(3, false)];
         let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
         assert_eq!(next_membership(1, &s, &book), None);
+    }
+
+    /// #1827: the highest id is leaving too. The voter that stays must
+    /// have the leader's whole log, even the entries yet to commit.
+    #[test]
+    fn a_departing_leader_hands_over_only_to_a_ready_voter_that_stays() {
+        let book = [member(1, false), member(2, true), member(3, true)];
+        let mut s = status(&[1, 2, 3], &[], &[(1, 100), (3, 100)]);
+        s.leader = Some(2);
+        assert_eq!(handover_target(&s, &book), Some(1));
+        s.peers[0].active = false;
+        assert_eq!(handover_target(&s, &book), None);
+        s.peers[0].active = true;
+        s.last = 101;
+        assert_eq!(handover_target(&s, &book), None);
+    }
+
+    /// #1827: neither voter is staying. The leader can remove the other
+    /// voter, promote the learner and hand over, but never remove itself.
+    #[test]
+    fn two_departing_voters_make_way_for_a_learner() {
+        let book = [member(1, true), member(2, true), member(3, false)];
+        let mut s = status(&[1, 2], &[3], &[(2, 100), (3, 100)]);
+        assert_eq!(handover_target(&s, &book), None);
+        s.membership = next_membership(1, &s, &book).unwrap();
+        assert_eq!(s.membership.voters, [1].into());
+        assert_eq!(s.membership.learners, [3].into());
+        assert_eq!(handover_target(&s, &book), None);
+        s.membership = next_membership(1, &s, &book).unwrap();
+        assert_eq!(s.membership.voters, [1, 3].into());
+        assert_eq!(handover_target(&s, &book), Some(3));
+        assert_eq!(next_membership(1, &s, &book), None);
+        assert_eq!(next_membership(3, &s, &book).unwrap().voters, [3].into());
     }
 
     struct Deaf;
