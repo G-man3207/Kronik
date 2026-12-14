@@ -127,8 +127,8 @@ codes! {
         "The actor would hold more blob bytes than its quota",
         "Release blobs the actor no longer needs (blobs.release), or raise the quota with `kronik limits set <kind> --blob-size-per-actor <size> --reason '...'`.";
     BlobStoreFull = "BLOB_STORE_FULL", 503, "M25",
-        "The blob store's disk is below its reserve",
-        "Free disk space on the data directory's file system, or lower [blobs] disk_reserve, then retry; turns that write blobs wait and run again.";
+        "The blob store has too little space above its disk reserve",
+        "Free disk space on the data directory's file system or lower [blobs] disk_reserve, then retry.";
     CapabilityNotGranted = "CAPABILITY_NOT_GRANTED", 403, "M2",
         "The actor type lacks a capability for this effect",
         "Grant it with `kronik grant <kind> <capability> --reason '...'`.";

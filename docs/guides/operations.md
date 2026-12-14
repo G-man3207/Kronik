@@ -2904,18 +2904,22 @@ On disk, a file is its content, plus a 512-byte header, plus 4 bytes per
 `[blobs] disk_reserve` keeps free space for the rest of the node. It
 defaults to twice `[log] disk_reserve` (`"2x"`, or a size). The daemon reads
 free space every second and subtracts each frame it writes in between.
-Below the reserve:
-- uploads that would become blobs get 503 `BLOB_STORE_FULL`;
-- a turn that writes a blob is not recorded and runs again later, backing
-  off from 100 ms to 30 s (`kronik_blob_turn_retries_total`);
-- a turn that by itself fills the store past the reserve stops with
-  `BLOB_STORE_FULL` after five attempts in a row that each began with room
-  above the reserve and still met it. Nothing of it is recorded: a message
-  or a timer stays queued, and an open turn runs again at the next start,
-  ahead of that actor's later inputs, which wait until that input commits.
+Below the reserve, uploads that would become blobs get 503 `BLOB_STORE_FULL`.
+A turn whose blob write hits the reserve runs again later, backing off
+from 100 ms to 30 s (`kronik_blob_turn_retries_total`).
 
 `kronik_blob_store_below_reserve` is 1 meanwhile, and `/v1/health` and
 `/healthz` say `"blobs_low_disk": true`. Turns without blobs are not affected.
+
+If five attempts in a row each start with room above the reserve and
+still fill the store, the worker stops retrying and returns
+`BLOB_STORE_FULL`. No `TurnRecord` is written. A mailbox message or timer
+stays queued. For a request, check the error message.
+
+- If the turn was not recorded, retry the request after making room.
+- If the turn is open, its `TurnBegin` is already in the log. Do not resend
+  the request. Make room and restart the node. It runs the open turn again
+  with its recorded effects before that actor's later inputs.
 
 Memory does not grow with a blob's size. In the M25 acceptance a 300 MB
 upload, a 40 MB fetch and a 1 GB response each raised the release build's
