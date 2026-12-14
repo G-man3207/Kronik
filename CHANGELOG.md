@@ -12,6 +12,11 @@ until the v1.0 compatibility promise takes effect.
   before publishing it. A caller waiting for the same component reuses
   the loaded program.
 
+- **Turn traces work on every shard (#1809).** `kronik trace`, MCP
+  `trace_turn` and the admin UI now show the causal tree held by the
+  turn's shard. Links to ancestors and descendants keep the shard in
+  the turn id.
+
 - **OCI whiteouts match filenames byte for byte (#1788).** When unpacking
   a foreign actor's image, Kronik could leave a file with a non-UTF-8
   name in place and remove a different file containing the Unicode

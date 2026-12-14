@@ -1470,6 +1470,12 @@ cursor, so paging with the returned cursor reads them all, and `kronik
 events tail` follows every shard. A list fails with `NOT_LEADER` while a
 shard it needs has no leader.
 
+`kronik trace main:1:42` reads the causal tree for turn 42 on shard 1.
+Use the full turn id from history. The same LSN on shard 0 (`main:42`)
+can name a different turn. The trace shows only the turns indexed on
+the requested shard, so a call to another shard can have its caller
+and callee in separate traces.
+
 A fork and its replay (`kronik propose`, `replay`, `promote`'s catch-up) have
 shard 0's history only, until replays are distributed (M18). `kronik propose`
 and `promote` say so: `Warning: the replay covers only shard 0 of the

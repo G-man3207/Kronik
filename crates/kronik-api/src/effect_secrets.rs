@@ -403,7 +403,9 @@ mod tests {
         let shown = |pii| {
             let mut t = turn.clone();
             crate::redact::redact_turn(&mut t, &sealer, pii);
-            crate::turn_summary("main", 7, &t, pii).effects.remove(0)
+            crate::turn_summary("main:7".into(), 7, &t, pii)
+                .effects
+                .remove(0)
         };
         let without = shown(false);
         assert!(without.secrets.is_empty() && without.request.is_none());
