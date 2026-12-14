@@ -1461,9 +1461,16 @@ the change is there.
 The leader of shard 0's API lists every shard (ADR 0176): `kronik actors
 list` in `kind/key` order, and `kronik dead-letters list` with shard 0's
 dead letters first, then shard 1's, and so on, each page going on after
-the id `--after` names. `kronik dead-letters resend` runs on the dead
-letter's shard; if it fails with `NOT_LEADER`, the dead letter's `RESENT
-AS` column shows whether it ran. The events of shard `s` above 0 are the
+the id `--after` names.
+
+`kronik dead-letters resend` runs on the dead letter's shard. If
+`NOT_LEADER` reports a connection failure or a refusal before the resend
+started, retry once the leader is reachable. If the message says the
+resend may have run, check `kronik dead-letters list` first. The `RESENT AS`
+column gives the new turn id if the resend ran. A dry run never sends the
+letter, so you can repeat it even if the reply was lost.
+
+The events of shard `s` above 0 are the
 source `actor-<s>` (`kronik events list --source actor-3`); without
 `--source`, a page is the first shard's, in order, with events at the
 cursor, so paging with the returned cursor reads them all, and `kronik

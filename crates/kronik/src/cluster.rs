@@ -2050,7 +2050,7 @@ fn records_answer(
 }
 
 /// [`Unanswered`] as [`kronik_sched::ClusterLink::run`] and [`call_shard`]
-/// answer it (#1170, #1741).
+/// answer it (#1170, #1741). [`resend_answer`] handles lost answers itself.
 /// A request that was not sent is the link's own `NOT_LEADER`, which says
 /// no job was dispatched: the scheduler sends it again, as when no leader
 /// was known. One the leader may have had is `UNAVAILABLE`: for an
@@ -2600,31 +2600,70 @@ async fn forward_read(
     if matches!(&answer, Ok((400, body)) if body.as_ref() == transport::BODY_TOO_LARGE) {
         return too_large();
     }
-    let lost = format!("the leader of shard {shard} did not answer; retry shortly");
-    api_reply(shard, answer, lost)
+    read_answer(shard, answer)
 }
 
-/// What the API answers for `answer` of the leader of `shard` to a read or
-/// a resend it sent there (`/api/<shard>`, `/resend/<shard>`): one too large
-/// for the cluster port is `PAYLOAD_TOO_LARGE` (#1647), and none at all is
-/// `NOT_LEADER` with `lost`.
-fn api_reply(
-    shard: u32,
-    answer: Result<(u16, Bytes), Unanswered>,
-    lost: String,
-) -> kronik_api::ApiResponse {
+/// A read can be repeated after a lost answer. An answer too large for
+/// the cluster port stays `PAYLOAD_TOO_LARGE` (#1647).
+fn read_answer(shard: u32, answer: Result<(u16, Bytes), Unanswered>) -> kronik_api::ApiResponse {
     match answer {
-        Ok((200, reply)) => api_answer(reply),
+        Ok((200, reply)) => api_answer(reply, || {
+            api_not_leader("a shard's leader answered badly; retry shortly".into())
+        }),
         Err(Unanswered::TooLarge(why)) => api_error(&too_large_to_cross(shard, &why)),
-        _ => api_not_leader(lost),
+        _ => api_not_leader(format!(
+            "the leader of shard {shard} did not answer; retry shortly"
+        )),
+    }
+}
+
+/// [`serve_resend`] wraps every result of `resend_shard` in a 200, even
+/// an API error. Any other status on the cluster port is a refusal before
+/// dispatch. Only a lost or unreadable answer leaves a resend in doubt.
+fn resend_answer(
+    shard: u32,
+    dry_run: bool,
+    answer: Result<(u16, Bytes), Unanswered>,
+) -> kronik_api::ApiResponse {
+    let lost = || {
+        if dry_run {
+            return api_not_leader(format!(
+                "the leader of shard {shard} did not return a result for the dry run"
+            ));
+        }
+        api_error(
+            &ApiError::new(
+                ErrorCode::NotLeader,
+                format!(
+                    "the reply from shard {shard} was lost and the resend may have run. \
+                     Check `kronik dead-letters list`"
+                ),
+            )
+            .with_hint("Check the dead letter's RESENT AS column before trying again."),
+        )
+    };
+    match answer {
+        Ok((200, reply)) => api_answer(reply, lost),
+        Ok((503, _)) => api_not_leader(format!(
+            "the member does not lead shard {shard} now. The request did not start"
+        )),
+        Ok((status, _)) => api_not_leader(format!(
+            "the member refused the request for shard {shard} before it started (HTTP {status})"
+        )),
+        Err(Unanswered::Lost(_)) => lost(),
+        Err(e) => api_error(&as_shard_error(shard, e)),
     }
 }
 
 /// The API's answer a shard's leader sent back ([`WireResponse`]).
-fn api_answer(reply: Bytes) -> kronik_api::ApiResponse {
+fn api_answer(
+    reply: Bytes,
+    invalid: impl FnOnce() -> kronik_api::ApiResponse,
+) -> kronik_api::ApiResponse {
     use prost::Message as _;
     match WireResponse::decode(reply) {
-        Ok(r) => kronik_api::ApiResponse {
+        // An empty protobuf decodes with status zero.
+        Ok(r) if (100..=599).contains(&r.status) => kronik_api::ApiResponse {
             status: r.status as u16,
             content_type: if r.headers.iter().any(|h| h.value == "text/markdown") {
                 "text/markdown"
@@ -2633,7 +2672,7 @@ fn api_answer(reply: Bytes) -> kronik_api::ApiResponse {
             },
             body: r.body,
         },
-        Err(_) => api_not_leader("a shard's leader answered badly; retry shortly".into()),
+        _ => invalid(),
     }
 }
 
@@ -2737,14 +2776,7 @@ impl kronik_api::ApiShards for Router {
             // for another shard does (ADR 0173).
             let body = Bytes::from(body.encode_to_vec());
             let answer = call_leader(&member, tls, shard, &leader, &path, body, None).await;
-            api_reply(
-                shard,
-                answer,
-                format!(
-                    "the leader of shard {shard} did not answer, and the resend may have \
-                     run; `kronik dead-letters list` shows whether it did"
-                ),
-            )
+            resend_answer(shard, dry_run, answer)
         })
     }
 
@@ -7132,6 +7164,68 @@ mod tests {
         assert_eq!(lost.code, ErrorCode::Unavailable);
     }
 
+    /// #1830: only a lost answer to a real resend leaves the operator
+    /// needing to check the dead letter before trying again.
+    #[test]
+    fn a_resend_distinguishes_a_refusal_from_a_lost_answer() {
+        for dry_run in [false, true] {
+            let error = |answer| {
+                let res = resend_answer(3, dry_run, answer);
+                assert_eq!(res.status, 503);
+                let e: ApiError = serde_json::from_slice(&res.body).unwrap();
+                assert_eq!(e.code, ErrorCode::NotLeader, "{e:?}");
+                e
+            };
+            let connect = error(Err(Unanswered::NotSent("connection refused".into())));
+            assert_eq!(connect.message, "connection refused");
+            for refusal in [
+                (503, Bytes::from_static(b"not the shard's leader")),
+                (500, Bytes::from_static(b"a resend without its audit")),
+            ] {
+                let refused = error(Ok(refusal));
+                assert!(!refused.message.contains("may have run"), "{refused:?}");
+                assert!(refused.message.contains("shard 3"), "{refused:?}");
+            }
+            for answer in [
+                Err(Unanswered::Lost("connection closed".into())),
+                Ok((200, Bytes::from_static(b"bad reply"))),
+                Ok((200, Bytes::new())),
+            ] {
+                let lost = error(answer);
+                if dry_run {
+                    assert!(lost.message.contains("dry run"), "{lost:?}");
+                    assert!(!lost.message.contains("may have run"), "{lost:?}");
+                } else {
+                    assert!(lost.message.contains("resend may have run"), "{lost:?}");
+                    assert!(
+                        lost.message.contains("kronik dead-letters list"),
+                        "{lost:?}"
+                    );
+                    assert!(lost.hint.unwrap().contains("RESENT AS"));
+                }
+            }
+        }
+    }
+
+    /// The status on the cluster port is separate from the API status
+    /// that the shard returned after taking the request.
+    #[test]
+    fn a_resend_keeps_the_shards_api_answer_and_the_size_error() {
+        use prost::Message as _;
+        let response = api_error(&ApiError::new(ErrorCode::Unavailable, "node stopped"));
+        let wire = Bytes::from(wire_response(response).encode_to_vec());
+        let res = resend_answer(3, false, Ok((200, wire)));
+        assert_eq!(res.status, 503);
+        let e: ApiError = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(e.code, ErrorCode::Unavailable);
+        assert_eq!(e.message, "node stopped");
+
+        let res = resend_answer(3, false, Err(Unanswered::TooLarge("oversized".into())));
+        assert_eq!(res.status, 413);
+        let e: ApiError = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(e.code, ErrorCode::PayloadTooLarge);
+    }
+
     /// #1516: a leader's answer over the transport's limit is `TooLarge`,
     /// which a page of another shard's records gives as `PAYLOAD_TOO_LARGE`,
     /// not as a leader that did not answer. A page of one record of
@@ -7346,13 +7440,16 @@ mod tests {
         let res = forward_answer(1, &leader.address, lost());
         assert_eq!(error(res.status, &res.body).1, "NOT_LEADER");
 
-        let res = api_reply(1, too_large(), "did not answer".into());
+        let res = read_answer(1, too_large());
         let (status, code, _) = error(res.status, &res.body);
         assert_eq!((status, code.as_str()), (413, "PAYLOAD_TOO_LARGE"));
-        let res = api_reply(1, lost(), "did not answer".into());
+        let res = read_answer(1, lost());
         let (status, code, message) = error(res.status, &res.body);
         assert_eq!((status, code.as_str()), (503, "NOT_LEADER"));
-        assert_eq!(message, "did not answer");
+        assert_eq!(
+            message,
+            "the leader of shard 1 did not answer; retry shortly"
+        );
 
         let run = as_shard_error(1, Unanswered::TooLarge(why));
         assert_eq!(run.code, ErrorCode::PayloadTooLarge, "{run:?}");
