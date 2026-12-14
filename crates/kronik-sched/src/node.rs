@@ -314,6 +314,23 @@ struct BlobRetry {
     born: Born,
 }
 
+/// The worker keeps this across attempts of one job, including blob retries.
+struct JobProgress {
+    /// The current turn has a durable `TurnBegin`. On error it is still open.
+    begun: bool,
+    /// Only a full blob store needs the begin and the last result's LSN
+    /// to retry in this process (ADR 0117 §9).
+    blob_wait: Option<Box<(pb::TurnBegin, u64)>>,
+}
+
+impl JobProgress {
+    fn stash_blob_wait(&mut self, begin: &pb::TurnBegin, last_result_lsn: u64) {
+        if self.begun {
+            self.blob_wait = Some(Box::new((begin.clone(), last_result_lsn)));
+        }
+    }
+}
+
 /// A `TurnBegin` without a turn record, re-run at startup.
 #[derive(Clone)]
 struct Rerun {
@@ -560,10 +577,6 @@ pub struct Node {
     pub(crate) blobs: Option<Arc<kronik_blob::BlobStore>>,
     /// The blob collector's state (M26 §6).
     pub(crate) blob_gc: crate::blob_gc::GcState,
-    /// The `TurnBegin` (and its last effect result's LSN) of each actor's
-    /// turn that met a full blob store after writing it: the worker runs it
-    /// again as a re-run (ADR 0117 §9).
-    blob_waits: Mutex<HashMap<ActorRef, (pb::TurnBegin, u64)>>,
     /// Effect-result LSN a re-run fsynced before `Unavailable` or
     /// `SecretUnavailable`, so the next attempt waits for it before
     /// `open_effects` (#1241). Dropped when that retry ends.
@@ -1100,7 +1113,6 @@ impl Node {
             keys_settled: tokio::sync::Mutex::new(None),
             blobs,
             blob_gc: Default::default(),
-            blob_waits: Mutex::new(HashMap::new()),
             unavailable_result_lsn: Mutex::new(HashMap::new()),
             rates: RateLimiter::starting_full(env.clock.monotonic()),
             wheel: Mutex::new(Wheel::default()),
@@ -1777,11 +1789,7 @@ impl Node {
             let retry_subject = job.subject.clone();
             let born = job.born;
             // A mailbox or timer row is deleted only when a turn record is
-            // applied (#1429). An open turn is the job's re-run, or a
-            // `TurnBegin` this attempt wrote (`blob_waits` after the blob
-            // retry); whatever error ends its attempt, it has no record. Each
-            // is still the actor's next input at the next start, so later
-            // inputs wait (#1430).
+            // applied (#1429).
             let queued_message = matches!(
                 &job.input.kind,
                 Some(pb::input::Kind::Message(m))
@@ -1790,7 +1798,10 @@ impl Node {
                         Ok(pb::MessageSource::Actor | pb::MessageSource::Compensation)
                     )
             );
-            let was_rerun = job.rerun.is_some();
+            let mut progress = JobProgress {
+                begun: job.rerun.is_some(),
+                blob_wait: None,
+            };
             let close = connections::close_counts(&job.input);
             // What an unchanged run needs, should the turn meet a full blob
             // store (ADR 0117 §9).
@@ -1812,6 +1823,7 @@ impl Node {
                     job.rerun,
                     job.origin,
                     born,
+                    &mut progress,
                 )
                 .await;
             if let Some(begin) = retry_begin {
@@ -1885,6 +1897,7 @@ impl Node {
                             }),
                             OperationOrigin::Internal,
                             born,
+                            &mut progress,
                         )
                         .await;
                 }
@@ -1923,14 +1936,19 @@ impl Node {
             if let Some(again) = blob_retry {
                 // Rare branches on the turn path await boxed futures, so that
                 // the worker's own stays small (tests/worker_size.rs).
-                result =
-                    Box::pin(self.retry_blob_store_full(&actor, result, again, job.parent_time))
-                        .await;
+                result = Box::pin(self.retry_blob_store_full(
+                    &actor,
+                    result,
+                    again,
+                    job.parent_time,
+                    &mut progress,
+                ))
+                .await;
             }
-            // The give-up leaves a `TurnBegin` here so this, not a second
-            // read of `open_turns`, says the turn is open (#1235).
-            let began = lock(&self.blob_waits).remove(&actor).is_some();
-            let hold = (result.is_err() && (was_rerun || began))
+            // A terminal record, including a failed turn, returns Ok. Any
+            // error after TurnBegin leaves this input first at the next
+            // start, even on its first attempt (#1235, #1430, #1746).
+            let hold = (result.is_err() && progress.begun)
                 || (matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull)
                     && (queued_message || timer.is_some()));
             if let Some(lsn) = resend {
@@ -1983,6 +2001,7 @@ impl Node {
         mut result: Result<TurnResult, ApiError>,
         again: BlobRetry,
         parent_time: u64,
+        progress: &mut JobProgress,
     ) -> Result<TurnResult, ApiError> {
         const FIRST: Duration = Duration::from_millis(100);
         const MAX: Duration = Duration::from_secs(30);
@@ -2009,11 +2028,9 @@ impl Node {
             self.env.clock.sleep(delay).await;
             delay = delay.saturating_mul(2).min(MAX);
             let room = self.blobs_below_reserve().is_none();
-            // Left in `blob_waits` until the worker is done: an attempt
-            // that stops before its re-run still holds the actor (#1430).
-            let begun = lock(&self.blob_waits).get(actor).cloned();
-            result = match begun {
-                Some((begin, last_result_lsn)) => {
+            result = match progress.blob_wait.take() {
+                Some(wait) => {
+                    let (begin, last_result_lsn) = *wait;
                     tokio::select! {
                         biased;
                         () = self.store.applied.wait(last_result_lsn) => {}
@@ -2038,6 +2055,7 @@ impl Node {
                         Some(Rerun { begin, recorded }),
                         OperationOrigin::Internal,
                         again.born,
+                        progress,
                     )
                     .await
                 }
@@ -2051,6 +2069,7 @@ impl Node {
                         again.rerun.clone(),
                         again.origin.clone(),
                         again.born,
+                        progress,
                     )
                     .await
                 }
@@ -2064,8 +2083,6 @@ impl Node {
                         "a turn needs more room in the blob store than there is above \
                          [blobs] disk_reserve: it is not run again until the node restarts"
                     );
-                    // Leave `blob_waits`: the worker holds the actor when
-                    // this attempt wrote a `TurnBegin` (#1235).
                     return Err(ApiError::new(
                         ErrorCode::BlobStoreFull,
                         "the turn needs more room in the blob store than there is above \
@@ -2097,20 +2114,6 @@ impl Node {
             .db()
             .open_effects(execution_id)
             .map_err(store_err)
-    }
-
-    /// Remembers the `TurnBegin` of a turn that met a full blob store after
-    /// writing it, for [`Node::retry_blob_store_full`].
-    fn stash_blob_wait(
-        &self,
-        actor: &ActorRef,
-        begun: bool,
-        begin: &pb::TurnBegin,
-        last_result_lsn: u64,
-    ) {
-        if begun {
-            lock(&self.blob_waits).insert(actor.clone(), (begin.clone(), last_result_lsn));
-        }
     }
 
     fn note_unavailable_result(&self, execution_id: &str, lsn: u64) {
@@ -2580,6 +2583,7 @@ impl Node {
         mut rerun: Option<Rerun>,
         origin: OperationOrigin,
         born: Born,
+        progress: &mut JobProgress,
     ) -> Result<TurnResult, ApiError> {
         origin.check()?;
         if let Some(f) = self.fatal() {
@@ -2701,6 +2705,7 @@ impl Node {
                     Some(r),
                     origin.clone(),
                     born,
+                    progress,
                 )
                 .await;
         }
@@ -2737,8 +2742,12 @@ impl Node {
                     None,
                     origin.clone(),
                     born,
+                    progress,
                 )
                 .await?;
+            // The migration has a terminal record. Its begin cannot
+            // belong to the next migration or the input's own turn.
+            progress.begun = false;
             if !r.committed() {
                 return self
                     .record_unrun(
@@ -2784,6 +2793,7 @@ impl Node {
             None,
             origin,
             born,
+            progress,
         )
         .await
     }
@@ -2983,6 +2993,7 @@ impl Node {
         rerun: Option<Rerun>,
         origin: OperationOrigin,
         born: Born,
+        progress: &mut JobProgress,
     ) -> Result<TurnResult, ApiError> {
         origin.check()?;
         let original_execution = match &origin {
@@ -3202,6 +3213,10 @@ impl Node {
             )
             .await;
         drop(permit);
+        // The gate knows the append succeeded even if the applier has
+        // not reached it yet. Capture it before any error can return or
+        // the effect state is taken to build the terminal record.
+        progress.begun = lock(&fx.state).begun;
         let mut out = match run {
             Ok(out) => out,
             Err(kronik_runtime::RunError::Prerequisite(code)) => {
@@ -3212,11 +3227,7 @@ impl Node {
             // store has room (ADR 0117 §9).
             Err(kronik_runtime::RunError::BlobStoreFull(message)) => {
                 let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
-                let (begun, last) = {
-                    let state = lock(&fx.state);
-                    (state.begun, state.last_result_lsn)
-                };
-                self.stash_blob_wait(actor, begun, fx.admitted_begin(), last);
+                progress.stash_blob_wait(fx.admitted_begin(), lock(&fx.state).last_result_lsn);
                 return Err(ApiError::new(ErrorCode::BlobStoreFull, message));
             }
             // The blob store's disk failed: what it holds durably is
@@ -3237,8 +3248,7 @@ impl Node {
             // call again still closes with that call (#1551).
             Err(kronik_runtime::RunError::BlobMissing(message)) => {
                 let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
-                let begun = lock(&fx.state).begun;
-                if begun {
+                if progress.begun {
                     let effects = self.logged_effects(&fx, &execution_id).await?;
                     return Box::pin(self.close_open_turn(
                         fx.admitted_begin().clone(),
@@ -3444,12 +3454,7 @@ impl Node {
         {
             return Err(match error {
                 kronik_blob::BlobError::StoreFull { .. } => {
-                    self.stash_blob_wait(
-                        actor,
-                        fxs.begun,
-                        fx.admitted_begin(),
-                        fxs.last_result_lsn,
-                    );
+                    progress.stash_blob_wait(fx.admitted_begin(), fxs.last_result_lsn);
                     ApiError::new(ErrorCode::BlobStoreFull, error.to_string())
                 }
                 // Naming the blobs failed on disk: the node stops, as for

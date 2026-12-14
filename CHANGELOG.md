@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An unfinished turn keeps its place in the actor's queue (#1746).**
+  If a first attempt stops after writing `TurnBegin` and leaves the turn
+  open, later inputs now wait for recovery. Previously they could change
+  the actor's state before the next start ran the unfinished turn again.
+
 - **The log reader checks the deployment epoch in a rebase switch (#1753).**
   A missing or zero epoch in the `Deployment` inside a `RebaseSwitch` now
   gives `STORAGE_CORRUPT` before recovery can reset the configuration epoch.

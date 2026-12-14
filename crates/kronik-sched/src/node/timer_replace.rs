@@ -1,12 +1,13 @@
 //! #228: a fire already taken must not run, or delete, a later schedule of
 //! the same timer id. Cancel still suppresses the taken fire. Also what a
 //! start and a rebase reload do with the timers `state.db` holds (#1243,
-//! #1653, #1654, #1745).
+//! #1653, #1654, #1745, #1746).
 
 use std::time::Duration;
 
 use kronik_core::causal;
 use kronik_core::env::Env;
+use kronik_core::error::ErrorCode;
 use kronik_core::ids::ActorRef;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -535,6 +536,137 @@ async fn ran_since(node: &Node, from: u64, key: &str) -> Vec<String> {
         .await
         .unwrap();
     out
+}
+
+/// Hold the worker until both durable inputs are behind the call. The
+/// message's release time puts it before the timer on recovery too.
+async fn call_with_queued_inputs(node: &Node, actor: &ActorRef) -> ErrorCode {
+    let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    node.commit(sending("sender", &actor.key, 100, 120))
+        .await
+        .unwrap();
+    let timer = schedule(7, 200, "increment", "");
+    node.commit(turn("schedule", &actor.key, 130, vec![timer]))
+        .await
+        .unwrap();
+    let input = pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: pb::MessageSource::Operator as i32,
+            msg: Some(pb::Message {
+                name: "call".into(),
+                body: plain(b"counter/callee increment"),
+                ..Default::default()
+            }),
+            message_id: "caller".into(),
+            audit: Some(audit()),
+            ..Default::default()
+        })),
+    };
+    let reply = node.start_root(
+        actor.clone(),
+        "caller".into(),
+        input,
+        None,
+        super::OperationOrigin::Internal,
+    );
+    node.enqueue_mailbox(node.store().db().mailbox().unwrap().remove(0));
+    arm(node, actor, 7, 200);
+    until(node, "all three inputs queued", || {
+        node.queued_jobs(actor) == 3
+    })
+    .await;
+    assert_eq!(queued(node, actor), ["caller", "message@100", "timer@200"]);
+    drop(drain);
+
+    node.env()
+        .timeout(Duration::from_secs(5), reply)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err()
+        .code
+}
+
+/// #1746: validating a protected call writes TurnBegin before opening the
+/// body. A seal that cannot be opened stops the turn with UNAVAILABLE.
+/// A missing body stops it with a host error at the same point.
+#[test]
+fn a_first_attempt_left_open_blocks_a_message_and_a_timer_until_restart() {
+    let sealed = pb::Sealable {
+        subject: Some("missing-subject".into()),
+        value: Some(pb::sealable::Value::Sealed(pb::Sealed {
+            key_version: 1,
+            nonce: vec![1; 24],
+            ciphertext: vec![1; 32],
+        })),
+    };
+    for (body, code) in [
+        (Some(sealed), ErrorCode::Unavailable),
+        (None, ErrorCode::Internal),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, execution_id) = run(async {
+            let config = NodeConfig {
+                test_call_message: Some(pb::Message {
+                    name: "increment".into(),
+                    body,
+                    ..Default::default()
+                }),
+                ..NodeConfig::default()
+            };
+            let node = start_local(env(), dir.path(), config).await.unwrap();
+            node.deploy(
+                &std::fs::read(COUNTER).unwrap(),
+                audit(),
+                false,
+                node.local_operator_authority().unwrap(),
+            )
+            .await
+            .unwrap();
+            let actor = ActorRef::parse("counter/a").unwrap();
+            assert_eq!(call_with_queued_inputs(&node, &actor).await, code);
+            node.wait_applied_or_fatal(node.committed_head())
+                .await
+                .unwrap();
+            let open = node.store().db().open_turns().unwrap();
+            assert_eq!(open.len(), 1);
+            let begin = &open[0];
+            assert_eq!(begin.actor, actor);
+            assert_eq!(
+                node.store()
+                    .db()
+                    .rerun_unavailable_starts("main", &begin.execution_id)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(queued(&node, &actor), ["message@100", "timer@200"]);
+            assert!(super::lock(&node.actors)[&actor].held);
+            assert!(ran_since(&node, begin.lsn, "a").await.is_empty());
+            (begin.lsn, begin.execution_id.clone())
+        });
+
+        run(async {
+            let node = start_local(env(), dir.path(), NodeConfig::default())
+                .await
+                .unwrap();
+            until(&node, "the re-run, message and timer", || {
+                kv(&node, "a", "n").as_deref() == Some(b"2") && node.actors_idle()
+            })
+            .await;
+            assert!(node.store().db().open_turns().unwrap().is_empty());
+            assert_eq!(
+                ran_since(&node, from, "a").await,
+                ["caller", "message@100", "timer@200"]
+            );
+            let history = node.store().db().history("counter", "a", None, 3).unwrap();
+            let first = node.reader().read_at(history[2].pos).await.unwrap();
+            let Record::TurnRecord(first) = first.record else {
+                panic!("expected the caller's turn record");
+            };
+            assert_eq!(first.execution_id, execution_id);
+            assert_eq!(kv(&node, "callee", "n").as_deref(), Some(b"1".as_slice()));
+        });
+    }
 }
 
 /// #1745: while counter/a is busy, counter/c times out calling it and
