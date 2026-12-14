@@ -520,7 +520,12 @@ ADR 0171 records the decisions; this is how they run.
    `GET /v1/connections` merges every shard's page after the same id.
 11. **Foreign actors** run on the member that leads shard 0 (ADR 0180). Calls
    from the other shards' actors go there (`/foreign`), until the call's
-   effect timeout.
+   effect timeout. Between members the encoded request and answer must
+   each fit in 64 MiB, including headers and protobuf framing. The caller
+   checks the request before sending it. If the answer is too large,
+   shard 0 sends only the `too-large` error. A caller that receives an
+   oversized answer from an older member records the same `too_large`
+   effect status (#1741). The sandbox has already run in either case.
 12. **Privacy and erasure** ([ADR 0181](../adr/0181-privacy-mode-and-erasure-in-a-cluster.md)).
    The keystore is shard 0's; the nodes of other shards read their member's
    copy of it (§5) and seal only under keys that shard 0's leader has granted

@@ -285,7 +285,8 @@ pub enum NetError {
     Connect(String),
     /// The request may have been delivered; the outcome is unknown.
     Io(String),
-    /// The response body exceeded `max_response_bytes`.
+    /// The response body exceeded `max_response_bytes`, or a foreign
+    /// exchange exceeded the cluster port's limit.
     TooLarge,
 }
 

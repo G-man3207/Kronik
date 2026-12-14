@@ -12,44 +12,17 @@
 #[path = "support/blob_fixtures.rs"]
 mod blob_fixtures;
 mod common;
+#[path = "support/two_shards.rs"]
+mod two_shards;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+use two_shards::{first_member, second_member};
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
-const KEY_HEX: &str = "c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25";
-
-/// A member's directory under `root`, with its configuration.
-fn member_dir(root: &Path, name: &str) -> PathBuf {
-    let dir = root.join(name);
-    for sub in ["data", "keys"] {
-        std::fs::create_dir_all(dir.join(sub)).unwrap();
-    }
-    let config = format!(
-        "[server]\ndata_dir = {:?}\napi_socket = {:?}\nhttp_listen = \"127.0.0.1:{}\"\n\
-         admin_listen = \"127.0.0.1:0\"\n\n[keys]\nmaster_key_file = {:?}\n",
-        dir.join("data"),
-        dir.join("api.sock"),
-        common::free_port(),
-        dir.join("keys/master.key"),
-    );
-    std::fs::write(dir.join("kronik.toml"), config).unwrap();
-    dir
-}
-
-/// `kronik cluster <args[0]> --config <dir>/kronik.toml <args[1..]>`.
-fn cluster(dir: &Path, args: &[&str]) -> common::Out {
-    let out = common::command()
-        .args(["cluster", args[0], "--config"])
-        .arg(dir.join("kronik.toml"))
-        .args(&args[1..])
-        .output()
-        .unwrap();
-    common::Out::from(out)
-}
 
 /// `kronik --socket <dir>/api.sock ARGS`.
 fn kronik(dir: &Path, args: &[&str]) -> common::Out {
@@ -89,93 +62,6 @@ fn post(http: &str, path: &str, key: Option<&str>) -> common::Answer {
     )
     .unwrap();
     common::read_answer(s)
-}
-
-/// The first member, `one` under `root`: a new cluster of two shards,
-/// serving. It leads both.
-fn first_member(root: &Path) -> common::Daemon {
-    let one = member_dir(root, "one");
-    std::fs::write(one.join("keys/master.key"), format!("{KEY_HEX}\n")).unwrap();
-    let address = format!("127.0.0.1:{}", common::free_port());
-    let init = cluster(
-        &one,
-        &[
-            "init",
-            "--advertise",
-            &address,
-            "--listen",
-            &address,
-            "--shards",
-            "2",
-            "--reason",
-            "a cluster with blobs",
-        ],
-    );
-    assert_eq!(init.code, 0, "cluster init: {init:?}");
-    let mut serve = common::command();
-    serve
-        .args(["serve", "--config"])
-        .arg(one.join("kronik.toml"))
-        .env("KRONIK_LOG", "info")
-        .stdout(std::process::Stdio::null());
-    common::Daemon::spawn(&one, serve)
-}
-
-/// The second member, `two` under `root`, joined to `first`'s cluster, once
-/// it leads shard 1 and `first` still leads shard 0.
-fn second_member(root: &Path, first: &common::Daemon) -> common::Daemon {
-    let one = &first.dir;
-    let two = member_dir(root, "two");
-    let token = cluster(one, &["token"]);
-    assert_eq!(token.code, 0, "cluster token: {token:?}");
-    let address = format!("127.0.0.1:{}", common::free_port());
-    let join = cluster(
-        &two,
-        &[
-            "join",
-            "--advertise",
-            &address,
-            "--listen",
-            &address,
-            "--reason",
-            "a second member",
-            token.stdout.trim(),
-        ],
-    );
-    assert_eq!(join.code, 0, "cluster join: {join:?}");
-    // A follower of shard 0 does not answer `/v1/health` with 200, so it is
-    // started without waiting for that.
-    let log = std::fs::File::create(two.join("serve.log")).unwrap();
-    let second = common::command()
-        .args(["serve", "--config"])
-        .arg(two.join("kronik.toml"))
-        .env("KRONIK_LOG", "info")
-        .stdout(std::process::Stdio::null())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    let second = common::Daemon {
-        dir: two,
-        child: Some(second),
-        http: String::new(),
-    };
-    // Shard 1's preferred leader is the second member; shard 0 stays.
-    first.wait_until("the second member leads shard 1", |_| {
-        let Ok(status) = serde_json::from_str::<Value>(&cluster(one, &["status"]).stdout) else {
-            return false;
-        };
-        let leader = |shard: u64| {
-            status["shards"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|g| g["shard_id"] == shard)
-                .and_then(|g| g["leader_member_id"].as_u64())
-        };
-        let me = status["local_member_id"].as_u64();
-        leader(0) == me && leader(1).is_some_and(|l| Some(l) != me)
-    });
-    second
 }
 
 #[test]

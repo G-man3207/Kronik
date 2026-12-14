@@ -2049,18 +2049,18 @@ fn records_answer(
     }
 }
 
-/// [`Unanswered`] as [`kronik_sched::ClusterLink::run`] answers it (#1170).
+/// [`Unanswered`] as [`kronik_sched::ClusterLink::run`] and [`call_shard`]
+/// answer it (#1170, #1741).
 /// A request that was not sent is the link's own `NOT_LEADER`, which says
 /// no job was dispatched: the scheduler sends it again, as when no leader
 /// was known. One the leader may have had is `UNAVAILABLE`: for an
 /// operator's message, it says the message may have run. An answer too
 /// large to read is `PAYLOAD_TOO_LARGE`, which the scheduler does not send
 /// again (#1647).
-fn as_run_error(shard: u32, unanswered: Unanswered) -> kronik_core::error::ApiError {
-    use kronik_core::error::ErrorCode;
+fn as_shard_error(shard: u32, unanswered: Unanswered) -> ApiError {
     match unanswered {
-        Unanswered::NotSent(why) => kronik_core::error::ApiError::new(ErrorCode::NotLeader, why),
-        Unanswered::Lost(why) => kronik_core::error::ApiError::new(ErrorCode::Unavailable, why),
+        Unanswered::NotSent(why) => ApiError::new(ErrorCode::NotLeader, why),
+        Unanswered::Lost(why) => ApiError::new(ErrorCode::Unavailable, why),
         Unanswered::TooLarge(why) => too_large_to_cross(shard, &why),
     }
 }
@@ -2085,38 +2085,59 @@ fn run_body(jobs: Jobs, shard: u32) -> Result<Bytes, kronik_core::error::ApiErro
     Ok(Bytes::from(jobs.encode_to_vec()))
 }
 
-/// [`call_leader`] of `shard`, for what its node answers: `NOT_LEADER` when
-/// the request did not get there, another error when it may have.
+/// [`call_leader`] of `shard`, for what its node answers. A size refusal
+/// in either direction is final, even when the request never got there.
 async fn call_shard(
     member: &Member,
     tls: Arc<rustls::ClientConfig>,
     shard: u32,
     path: &str,
-    body: Bytes,
+    request: impl prost::Message,
     wait: Option<Duration>,
-) -> Result<Bytes, kronik_core::error::ApiError> {
-    use kronik_core::error::{ApiError, ErrorCode};
-    let not_leader = |why| ApiError::new(ErrorCode::NotLeader, why);
+) -> Result<Bytes, ApiError> {
+    if request.encoded_len() > transport::MAX_BODY {
+        return Err(shard_request_too_large(path));
+    }
     let leader = member
         .leader_of(shard)
         .filter(|m| m.node != member.id)
-        .ok_or_else(|| not_leader(format!("shard {shard} has no leader now")))?;
-    let call = transport::call_within(&leader.address, tls, path, body, wait);
-    match member.while_leads(shard, leader.node, call).await {
-        Some(Ok((200, reply))) => Ok(reply),
-        Some(Ok((503, _))) => Err(not_leader(format!(
-            "member {} does not lead shard {shard}",
-            leader.address
-        ))),
-        Some(Ok((_, reply))) => Err(ApiError::new(
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotLeader,
+                format!("shard {shard} has no leader now"),
+            )
+        })?;
+    let body = Bytes::from(request.encode_to_vec());
+    drop(request);
+    let answer = call_leader(member, tls, shard, &leader, path, body, wait).await;
+    shard_answer(shard, &leader.address, path, answer)
+}
+
+fn shard_request_too_large(path: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::PayloadTooLarge,
+        format!("the request to {path} exceeds the cluster port's 64 MiB limit"),
+    )
+}
+
+/// A size refusal from the leader has the same result as the local check.
+fn shard_answer(
+    shard: u32,
+    leader: &str,
+    path: &str,
+    answer: Result<(u16, Bytes), Unanswered>,
+) -> Result<Bytes, ApiError> {
+    let (status, reply) = answer.map_err(|e| as_shard_error(shard, e))?;
+    match status {
+        200 => Ok(reply),
+        400 if reply.as_ref() == transport::BODY_TOO_LARGE => Err(shard_request_too_large(path)),
+        503 => Err(ApiError::new(
+            ErrorCode::NotLeader,
+            format!("member {leader} does not lead shard {shard}"),
+        )),
+        _ => Err(ApiError::new(
             ErrorCode::Internal,
             String::from_utf8_lossy(&reply).into_owned(),
-        )),
-        Some(Err(e @ transport::TransportError::Connect(_))) => Err(not_leader(e.to_string())),
-        Some(Err(e)) => Err(ApiError::new(ErrorCode::Unavailable, e.to_string())),
-        None => Err(ApiError::new(
-            ErrorCode::Unavailable,
-            format!("member {} no longer leads shard {shard}", leader.node),
         )),
     }
 }
@@ -2187,7 +2208,7 @@ impl kronik_sched::ClusterLink for Link {
             let (status, reply) =
                 call_leader(&member, tls.clone(), shard, &leader, &path, body, None)
                     .await
-                    .map_err(|unanswered| as_run_error(shard, unanswered))?;
+                    .map_err(|unanswered| as_shard_error(shard, unanswered))?;
             match status {
                 200 => {
                     let Dones { mut dones, keys } = Dones::decode(reply)
@@ -2276,8 +2297,7 @@ impl kronik_sched::ClusterLink for Link {
                 None => {
                     let path = format!("/privacy/{shard}");
                     let wait = query.is_short().then_some(REQUEST_TIMEOUT);
-                    let body = Bytes::from(query.encode_to_vec());
-                    let reply = call_shard(&member, tls, shard, &path, body, wait).await?;
+                    let reply = call_shard(&member, tls, shard, &path, query, wait).await?;
                     kronik_sched::PrivacyAnswer::decode(reply).map_err(|e| {
                         kronik_core::error::ApiError::new(
                             kronik_core::error::ErrorCode::Internal,
@@ -2302,8 +2322,7 @@ impl kronik_sched::ClusterLink for Link {
         let (member, tls) = (self.member.clone(), self.links.client_config());
         let wait = Some(REQUEST_TIMEOUT + call.wait());
         Box::pin(async move {
-            let body = Bytes::from(call.encode_to_vec());
-            let reply = call_shard(&member, tls, 0, "/connections", body, wait).await?;
+            let reply = call_shard(&member, tls, 0, "/connections", call, wait).await?;
             kronik_sched::GatewayAnswer::decode(reply).map_err(|e| {
                 kronik_core::error::ApiError::new(
                     kronik_core::error::ErrorCode::Internal,
@@ -2388,6 +2407,7 @@ struct ForeignAnswer {
 
 impl ForeignAnswer {
     fn new(answered: Result<HttpResponse, NetError>) -> ForeignAnswer {
+        use prost::Message as _;
         let mut answer = ForeignAnswer::default();
         match answered {
             Ok(r) => {
@@ -2398,6 +2418,14 @@ impl ForeignAnswer {
             Err(NetError::Connect(e)) => answer.connect = Some(e),
             Err(NetError::Io(e)) => answer.io = Some(e),
             Err(NetError::TooLarge) => answer.too_large = true,
+        }
+        // The sandbox has run. Count the status, headers and framing too,
+        // before allocating a wire copy the caller cannot read (#1741).
+        if answer.encoded_len() > transport::MAX_BODY {
+            return ForeignAnswer {
+                too_large: true,
+                ..Default::default()
+            };
         }
         answer
     }
@@ -2511,14 +2539,14 @@ impl ForeignHost for Link {
                 max_response_bytes: req.max_response_bytes,
                 timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             };
-            let body = Bytes::from(call.encode_to_vec());
             // The call's effect timeout, around this, bounds the wait.
-            let reply = call_shard(&member, tls, 0, "/foreign", body, None)
+            let reply = call_shard(&member, tls, 0, "/foreign", call, None)
                 .await
                 .map_err(|e| match e.code {
-                    kronik_core::error::ErrorCode::NotLeader => {
-                        kronik_effects::foreign::unavailable(&name, &e.message)
-                    }
+                    ErrorCode::NotLeader => kronik_effects::foreign::unavailable(&name, &e.message),
+                    // A member running an earlier version can still send
+                    // the whole oversized answer.
+                    ErrorCode::PayloadTooLarge => NetError::TooLarge,
                     _ => NetError::Io(e.message),
                 })?;
             ForeignAnswer::decode(reply)
@@ -5614,6 +5642,69 @@ mod tests {
         }
     }
 
+    /// #1741: framing alone can put a request over the limit. Refuse it
+    /// even before looking for a remote leader (there is none here).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_oversized_foreign_call_is_refused_before_sending() {
+        let root = tempfile::tempdir().unwrap();
+        let (member, _) = first_member(root.path()).await;
+        let tls = transport::pinned_config([0; 32]).unwrap();
+        let call = ForeignCall {
+            body: Bytes::from(vec![0; transport::MAX_BODY]),
+            ..Default::default()
+        };
+        let e = call_shard(&member, tls, 0, "/foreign", call, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PayloadTooLarge);
+    }
+
+    /// #1741: a transport refusal in either direction is final. A different
+    /// bad request or a change of leader keeps its own classification.
+    #[test]
+    fn a_shard_call_distinguishes_size_refusals_from_other_failures() {
+        let code = |answer| {
+            shard_answer(0, "one.test", "/foreign", answer)
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(
+            code(Ok((400, Bytes::from_static(transport::BODY_TOO_LARGE)))),
+            ErrorCode::PayloadTooLarge
+        );
+        assert_eq!(
+            code(Err(Unanswered::TooLarge("oversized answer".into()))),
+            ErrorCode::PayloadTooLarge
+        );
+        assert_eq!(
+            code(Ok((400, Bytes::from_static(b"bad request")))),
+            ErrorCode::Internal
+        );
+        assert_eq!(code(Ok((503, Bytes::new()))), ErrorCode::NotLeader);
+    }
+
+    /// #1741: only the encoded limit matters. A response that fits exactly
+    /// crosses unaltered. One byte more sends just the size error.
+    #[test]
+    fn a_foreign_answer_counts_its_headers_and_framing() {
+        use prost::Message as _;
+        let body = Bytes::from(vec![0; transport::MAX_BODY]);
+        let answer = |n| {
+            ForeignAnswer::new(Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: body.slice(..n),
+            }))
+        };
+        // At this size the body's length takes four bytes, plus its tag.
+        let fits = transport::MAX_BODY - answer(0).encoded_len() - 5;
+        let exact = answer(fits);
+        assert_eq!(exact.encoded_len(), transport::MAX_BODY);
+        assert_eq!(exact.answered().unwrap().body.len(), fits);
+        let refused = answer(fits + 1);
+        assert_eq!(refused, ForeignAnswer::new(Err(NetError::TooLarge)));
+    }
+
     /// #1070: a follower copies a keystore when the leader it follows has
     /// another one than it copied, also one that has reached no more than
     /// the same revision.
@@ -7036,8 +7127,8 @@ mod tests {
             panic!("a port nobody listens at answered");
         };
         assert!(matches!(unanswered, Unanswered::NotSent(_)), "{unanswered}");
-        assert_eq!(as_run_error(0, unanswered).code, ErrorCode::NotLeader);
-        let lost = as_run_error(0, Unanswered::Lost("the answer was lost".into()));
+        assert_eq!(as_shard_error(0, unanswered).code, ErrorCode::NotLeader);
+        let lost = as_shard_error(0, Unanswered::Lost("the answer was lost".into()));
         assert_eq!(lost.code, ErrorCode::Unavailable);
     }
 
@@ -7263,7 +7354,7 @@ mod tests {
         assert_eq!((status, code.as_str()), (503, "NOT_LEADER"));
         assert_eq!(message, "did not answer");
 
-        let run = as_run_error(1, Unanswered::TooLarge(why));
+        let run = as_shard_error(1, Unanswered::TooLarge(why));
         assert_eq!(run.code, ErrorCode::PayloadTooLarge, "{run:?}");
     }
 
