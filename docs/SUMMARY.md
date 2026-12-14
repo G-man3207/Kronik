@@ -185,3 +185,4 @@
 - [ADR 0183: A member forward is not the client](adr/0183-a-member-forward-is-not-the-client.md)
 - [ADR 0184: An isolated sample is not promoted](adr/0184-an-isolated-sample-is-not-promoted.md)
 - [ADR 0186: A shard checks a forwarded operator's token](adr/0186-a-shard-checks-a-forwarded-operators-token.md)
+- [ADR 0187: A follower measures uploads at the client connection](adr/0187-follower-upload-timing.md)

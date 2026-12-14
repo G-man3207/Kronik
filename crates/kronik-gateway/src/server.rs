@@ -68,7 +68,7 @@ fn head_of(parts: &hyper::http::request::Parts, peer: std::net::IpAddr) -> HttpR
 
 /// hyper's request body as a [`BodySource`] (M25 §6.1): its data frames as
 /// they arrive; trailers are ignored.
-struct IncomingSource(Incoming);
+pub struct IncomingSource(pub Incoming);
 
 impl BodySource for IncomingSource {
     fn next(&mut self) -> BoxFuture<'_, std::io::Result<Option<Bytes>>> {
