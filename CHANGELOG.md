@@ -23,6 +23,11 @@ until the v1.0 compatibility promise takes effect.
   before publishing it. A caller waiting for the same component reuses
   the loaded program.
 
+- **A full blob store reports open turns (#1844).** When a turn fills the
+  store on five consecutive retries, `BLOB_STORE_FULL` now tells callers
+  whether to retry after making room or let the node resume the open turn
+  at its next start.
+
 - **Trace export retries preserve pending links (#1817).** If preparing
   a batch failed after a caller committed, each retry could add another
   copy of the same compensation link. The exporter now releases the

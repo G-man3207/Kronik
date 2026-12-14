@@ -42,7 +42,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | [`BLOB_NOT_FOUND`](#blob_not_found) | 404 | M25 | This node knows no such blob |
 | [`BLOB_NOT_HELD`](#blob_not_held) | 403 | M25 | The turn used a blob reference it neither holds nor received |
 | [`BLOB_QUOTA_EXCEEDED`](#blob_quota_exceeded) | 409 | M26 | The actor would hold more blob bytes than its quota |
-| [`BLOB_STORE_FULL`](#blob_store_full) | 503 | M25 | The blob store's disk is below its reserve |
+| [`BLOB_STORE_FULL`](#blob_store_full) | 503 | M25 | The blob store has too little space above its disk reserve |
 | [`CAPABILITY_NOT_GRANTED`](#capability_not_granted) | 403 | M2 | The actor type lacks a capability for this effect |
 | [`CERTIFICATE_INVALID`](#certificate_invalid) | 400 | M6 | The TLS certificate cannot be used |
 | [`CONNECTION_LIMIT`](#connection_limit) | 503 | M24 | The gateway holds as many connections as it may |
@@ -342,23 +342,26 @@ See also: [`blob`](concepts/glossary.md#blob).
 
 ## BLOB_STORE_FULL
 
-HTTP status 503, milestone M25. The blob store's disk is below its reserve.
+HTTP status 503, milestone M25. The blob store has too little space above its disk reserve.
 
-Default hint: Free disk space on the data directory's file system, or lower [blobs] disk_reserve, then retry; turns that write blobs wait and run again.
+Default hint: Free disk space on the data directory's file system or lower [blobs] disk_reserve, then retry.
 
-The blob store's file system has less free space than `[blobs]
-disk_reserve` (twice `[log] disk_reserve` by default), so no new blob is
-written: an upload or response that would become a blob is refused with
-`503 BLOB_STORE_FULL`. The reserve keeps room for the log, so a full disk
-never stops turns that write no blobs.
+`[blobs] disk_reserve` keeps room for the log and defaults to twice
+`[log] disk_reserve`. Below the reserve, the store stops writing new blobs.
+The gateway refuses an upload that would become a blob with
+`503 BLOB_STORE_FULL` before starting a turn.
 
-A turn whose blob write meets the reserve is not recorded and does not fail:
-it runs again from the start, with backoff (from 100 ms up to 30 s), until
-there is room, and the metric `kronik_blob_turn_retries_total` counts the
-attempts. A turn that had already written its `TurnBegin` runs again as a
-re-run, with its recorded effects.
+When a turn's blob write hits the reserve, the worker retries with backoff
+from 100 ms up to 30 s while the store is below the reserve.
+`kronik_blob_turn_retries_total` counts the retries. The worker stops
+retrying after five consecutive attempts that each start with room above
+the reserve and still fill the store. The caller gets `BLOB_STORE_FULL`.
 
-Free disk space, or lower `[blobs] disk_reserve`.
+Free disk space or lower `[blobs] disk_reserve`. If the error says the turn
+was not recorded, retry the request. If the turn is open, do not resend it.
+Its `TurnBegin` is in the log. At the next start the node runs that turn
+again with its recorded effects, ahead of the actor's later inputs.
+Check the result with `kronik history <kind/key>`.
 
 See also: [`blob`](concepts/glossary.md#blob).
 

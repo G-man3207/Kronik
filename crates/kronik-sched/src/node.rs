@@ -2006,7 +2006,7 @@ impl Node {
     /// Runs a turn that met a full blob store again until there is room
     /// (ADR 0117 §9, M25 §4.7): with backoff from 100 ms to 30 s, as a
     /// re-run of its `TurnBegin` and recorded effects when it wrote one,
-    /// else unchanged. Nothing of a failed attempt was recorded.
+    /// else unchanged. No attempt that hits the reserve writes a TurnRecord.
     async fn retry_blob_store_full(
         &self,
         actor: &ActorRef,
@@ -2019,7 +2019,7 @@ impl Node {
         const MAX: Duration = Duration::from_secs(30);
         // Attempts in a row that began with room above the reserve and met
         // it anyway: the turn fills the store itself, and waiting cannot
-        // help it. The caller then gets BLOB_STORE_FULL; nothing is recorded.
+        // help it. The caller then gets BLOB_STORE_FULL.
         const OWN_FULL_ATTEMPTS: u32 = 5;
         let mut delay = FIRST;
         let mut attempts = 0u32;
@@ -2089,17 +2089,25 @@ impl Node {
             if room && matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull) {
                 own_full += 1;
                 if own_full >= OWN_FULL_ATTEMPTS {
-                    tracing::error!(
-                        actor = %actor,
-                        attempts,
-                        "a turn needs more room in the blob store than there is above \
-                         [blobs] disk_reserve: it is not run again until the node restarts"
-                    );
-                    return Err(ApiError::new(
-                        ErrorCode::BlobStoreFull,
-                        "the turn needs more room in the blob store than there is above \
-                         [blobs] disk_reserve; it was not recorded",
-                    ));
+                    let error = if progress.begun {
+                        ApiError::new(
+                            ErrorCode::BlobStoreFull,
+                            "the blob store ran out of room above [blobs] disk_reserve. \
+                             The turn is open and runs again at the next start",
+                        )
+                        .with_hint(
+                            "Do not resend the request. Free disk space or lower [blobs] \
+                             disk_reserve, then restart the node and check the turn in history.",
+                        )
+                    } else {
+                        ApiError::new(
+                            ErrorCode::BlobStoreFull,
+                            "the turn needs more room in the blob store than there is above \
+                             [blobs] disk_reserve; it was not recorded",
+                        )
+                    };
+                    tracing::error!(actor = %actor, attempts, %error, "stopped retrying the blob write");
+                    return Err(error);
                 }
             } else {
                 own_full = 0;

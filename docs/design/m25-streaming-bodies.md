@@ -236,24 +236,26 @@ to read has no key there (`KEYSTORE_INCOMPLETE`).
 
 ### 4.7 A full store
 
-As ADR 0117 §9: the gateway refuses a body that would become a blob with 503
-`BLOB_STORE_FULL`; a turn whose blob write hits the reserve is abandoned
-without a record and retried in place by the actor's worker; an effect
-response that cannot be stored is treated like a crash after the request
-left. The worker loop (`Node::worker`) gains the retry: on the internal error
-`BLOB_STORE_FULL` it sleeps with backoff (100 ms doubling to 30 s) and runs
-the job again, as a re-run from its `TurnBegin` and `open_effects` when it
-wrote one, else unchanged, while `kronik_blob_turn_retries_total` counts.
+Below the reserve, the gateway refuses a body that would become a blob
+with 503 `BLOB_STORE_FULL` (ADR 0117 §9). When a turn's blob write hits
+the reserve, the worker retries in place without writing a `TurnRecord`.
+An effect response that cannot be stored is treated like a crash after
+the request left. On `BLOB_STORE_FULL`, `Node::worker` backs off from
+100 ms to 30 s, doubling the delay each time. It re-runs an open turn
+from its `TurnBegin` and `open_effects` and retries any other job unchanged.
+`kronik_blob_turn_retries_total` counts the retries.
+
 The store's free space is read every second, and every frame written in
 between is subtracted from the reading, so concurrent writers stop at the
-reserve rather than one reading later. A turn whose own writes take the
-store below the reserve cannot finish by waiting: after five attempts in a
-row that began with room and met the reserve anyway, its caller gets
-`BLOB_STORE_FULL` and the worker does not run that actor's later inputs;
-nothing is recorded, so an open turn is re-run at the next start, and a
-message stays in the mailbox and a timer in `timers`, ahead of them. A
-retry of a turn that wrote its `TurnBegin` and stops on another error
-(its `open_effects` cannot be read) holds the actor the same way (#1430).
+reserve. After five attempts in a row that each began with room and
+met the reserve anyway, the worker stops retrying and the caller gets
+`BLOB_STORE_FULL`. With a durable `TurnBegin`, the worker tells the caller
+to avoid resending the request and holds the actor for the next start,
+which runs the open turn first. Without one, a caller can retry an
+unrecorded request after making room. A mailbox message or timer stays
+queued and holds the actor in either case. The worker also holds the actor
+if a retry of an open turn stops on another error, such as a failure to
+read `open_effects` (#1430).
 
 ## 5. The WIT and the turn host
 
