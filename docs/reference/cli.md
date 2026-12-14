@@ -354,11 +354,11 @@ the snapshot's LSN.
 A bucket can hold a snapshot newer than its newest segment: a shipping
 round reads the segments, the node then applies records and takes the
 snapshot it uploads in that round, and the source can be lost before the
-next round uploads the segments holding them. Restore does not install
-that snapshot; it takes the newest older one the log reaches, lists it
-under `Skipped` (`snapshots_skipped` in the JSON), and reports the log's
-end as `Log last LSN` (`log_last_lsn`). A skipped snapshot means that the
-bucket is incomplete; the
+next round uploads the segments holding them. Restore measures the log
+first and reports its end as `Log last LSN` (`log_last_lsn`). It lists
+snapshot directories beyond that LSN under `Skipped` (`snapshots_skipped`
+in the JSON) without fetching their manifests or files. A skipped
+snapshot means that the bucket is incomplete. The
 [operations guide](../guides/operations.md#shipping-to-object-storage) says
 what to do. When no snapshot in the bucket is
 reached, restore exits non-zero and writes nothing: the bucket has lost

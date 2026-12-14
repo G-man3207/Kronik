@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore skips manifests beyond the log (#1816).** `kronik restore`
+  now reads the bucket's log before fetching snapshot manifests. It
+  reports newer snapshots by directory name, so a large or damaged
+  manifest beyond the log can no longer delay or stop recovery.
+
 - **Restore checks snapshot directory names (#1815).** A stray directory
   in the bucket could stop a restore or supply another snapshot's file
   list. `kronik restore` now ignores directories outside the shipper's

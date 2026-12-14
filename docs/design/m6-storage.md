@@ -360,37 +360,37 @@ before anything moves into place.
 DIR]` (offline: the daemon must not run on `DIR`; an existing `state.db`
 is refused unless `--force`):
 
-1. List `<prefix>/main/snapshots/`. As in pruning, ignore directories
-   whose names are not LSNs padded to 20 decimal digits. A manifest's
-   `lsn` must match its directory or restore stops with `STORAGE_CORRUPT`
-   (#1815). Take the newest manifest the branch's log reaches
-   (step 2, [ADR 0146](../adr/0146-restore-installs-the-newest-snapshot-its-log-reaches.md)).
-   Download its files from that same directory into
-   `DIR/snapshots/main/<L>/` and check sizes and
-   BLAKE3 against the manifest. Each object is decoded into its file as it
-   arrives, hashed as it is written, and refused as damaged once it decodes
-   past the manifest's size, so a restore holds neither a whole file nor its
-   object (#1631), as shipping holds neither (#1379). A bucket can hold a
-   snapshot newer than its newest segment
-   (the shipper reads the segments, then applies and uploads a snapshot
-   taken after that read, and loses the source in between); such a
-   manifest is skipped, named in the restore report's
-   `snapshots_skipped`, and not downloaded. When no manifest is reached,
-   restore fails, naming the log's last LSN and the oldest snapshot. A
-   manifest the listing names but the store cannot serve — a failed GET, or
-   bytes that no longer parse — fails the restore rather than silently
-   selecting an older snapshot; only a manifest that is gone (retention
-   deletes it first) is skipped as absent. Restore checks each manifest's
-   reported size before reading it and counts bytes as it arrives. A
-   manifest over 256 MiB fails the restore before JSON parsing (#1729).
-2. Download every remote segment of the branch (the remote keeps the
-   retention window, so history within it comes back) into
-   `DIR/branches/main/log/`; segments must be contiguous and reach past `L`.
+1. Download every remote segment of the branch into the staged log for
+   `DIR/branches/main/log/`. The remote keeps the retention window, so
+   history within it comes back. Measure the highest record LSN in those
+   segments, or 0 if there are none
+   ([ADR 0146](../adr/0146-restore-installs-the-newest-snapshot-its-log-reaches.md)).
    A segment is held whole while its records are checked, so one that
    decodes to more than 4 GiB is refused as damaged before it is written
-   (#1631): a segment closes at `[log] segment_max_mb` and the batch that
+   (#1631). A segment closes at `[log] segment_max_mb` and the batch that
    crossed it, far below that with the default of 64 MiB, and
    `kronik audit verify` reads a segment up to the same size.
+2. List `<prefix>/main/snapshots/`. As in pruning, ignore directories
+   whose names are not LSNs padded to 20 decimal digits. For each LSN
+   above the log's last LSN, record it in `snapshots_skipped` without
+   fetching the manifest or any other file in that directory (#1816).
+
+   Read the remaining manifests newest first. Retention deletes the
+   manifest first, so skip a directory whose manifest is gone. Any other
+   read or parse failure stops the restore. Check the reported size and
+   count bytes as they arrive, refusing a manifest over 256 MiB before
+   parsing it (#1729). If its `lsn` differs from the directory's LSN,
+   stop with `STORAGE_CORRUPT` (#1815).
+
+   Keep the newest covered manifest at LSN `L` and any older one needed
+   for a [rebase](m13-rebase.md#6-recovery-snapshots-shipping-and-restore-retention).
+   If the log ends before the oldest snapshot, report both LSNs and stop.
+   The log must start no later than `L + 1`. Download each selected
+   snapshot's files from its directory into the staged tree for
+   `DIR/snapshots/main/`.
+   Decode each object into its file as it arrives, check its size and
+   BLAKE3 against the manifest, and refuse it as damaged as soon as it
+   exceeds the listed size (#1631, #1379).
 3. Download every component the snapshot's deployments and the segments'
    deployments name into `DIR/code/`. Restore decodes each component into
    a new staged file and computes its BLAKE3 hash as it writes. If the

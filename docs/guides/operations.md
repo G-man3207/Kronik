@@ -2622,18 +2622,18 @@ kronik restore --from s3://my-bucket/kronik/prod --data-dir /var/lib/kronik
 kronik serve --data-dir /var/lib/kronik
 ```
 
-`restore` installs the newest snapshot the bucket's log reaches; it
-reports the log's first and last LSN, and names a newer snapshot it skipped
-when the source died before shipping the segments that hold it, rather
-than writing a directory `serve` would refuse.
+`restore` reads the bucket's log first and reports its first and last LSN.
+It installs the newest snapshot the log reaches. Under `main/snapshots/`,
+it considers only directories named by an LSN padded to 20 decimal digits.
+It lists newer LSNs under `Skipped` without downloading anything from
+those directories, including their manifests.
 
-Under `main/snapshots/`, `restore` reads only directories named by an LSN
-padded to 20 decimal digits. A snapshot with a matching manifest remains
-eligible even if the source lost `ship.json`. If the manifest's `lsn`
+For directories the log reaches, a snapshot with a matching manifest
+remains eligible even if the source lost `ship.json`. If the manifest's `lsn`
 differs from the directory's LSN, `restore` stops with `STORAGE_CORRUPT`
 before replacing any files.
 
-Each snapshot's `manifest.json` may be at most 256 MiB. Each deployed
+Each `manifest.json` that restore reads may be at most 256 MiB. Each deployed
 component may be at most 64 MiB after decompression. If either exceeds
 its limit, `restore` names the object and the limit in bytes and stops
 before replacing any files, even with `--force`.

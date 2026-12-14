@@ -2256,42 +2256,6 @@ async fn stage_after_keys(
     if check_stores_first && let Some(master) = &master {
         kronik_privacy::key_source::validate_staged_stores(master, &data.join("keys"))?;
     }
-    // 1. The remote snapshots. The newest is installed only when the log
-    //    reaches it (step 2 below): a snapshot past the log's end would leave
-    //    state.db applied beyond the last record, which `kronik serve`
-    //    refuses to start.
-    let (_, dirs) = remote.list(&format!("{branch}/snapshots")).await?;
-    let mut all: Vec<Manifest> = Vec::new();
-    for dir in dirs {
-        let Some(lsn) = names::snapshot_lsn(&dir) else {
-            continue;
-        };
-        // A manifest the listing names but the store no longer has is
-        // skipped (retention deletes the manifest first, and listings are
-        // eventually consistent); any other failure to fetch or parse one
-        // fails the restore instead of silently installing an older
-        // snapshot.
-        let rel = format!("{branch}/snapshots/{dir}/manifest.json");
-        let Some(bytes) = Bucket::Remote(remote).get(&rel, MANIFEST_MAX_BYTES).await? else {
-            continue;
-        };
-        let m = serde_json::from_slice::<Manifest>(&bytes)
-            .map_err(|e| ShipError::Restore(format!("the manifest of snapshot {dir}: {e}")))?;
-        // download_snapshot builds the file prefix from the manifest's LSN.
-        // It must lead back to the directory we read this manifest from.
-        if m.lsn != lsn {
-            return Err(ShipError::Damaged(format!(
-                "{rel} declares lsn {} but its directory names lsn {lsn}",
-                m.lsn
-            )));
-        }
-        all.push(m);
-    }
-    let oldest = all
-        .iter()
-        .map(|m| m.lsn)
-        .min()
-        .ok_or_else(|| ShipError::NoSnapshot("no snapshot in the bucket".into()))?;
     let wrapped_path = if let Some((path, bytes)) = wrapped {
         kronik_privacy::key_source::write_envelope(
             env,
@@ -2303,7 +2267,7 @@ async fn stage_after_keys(
     } else {
         None
     };
-    // 2. Every remote segment, and the subject keys its sealed values need.
+    // 1. Every remote segment, and the subject keys its sealed values need.
     let mut needed = kronik_store::db::SubjectKeys::new();
     let mut erasures: Vec<(String, u32, u64)> = Vec::new();
     // The components the segments' deployment records name (m6-storage §6
@@ -2367,29 +2331,13 @@ async fn stage_after_keys(
         std::fs::write(log.join(seg), bytes)?;
         segments.push(seg.to_owned());
     }
-    // m6-storage §6 step 2: the segments must reach the snapshot. Manifests
-    // the staged log does not reach are skipped, named in the report, and
-    // the newest one it does reach is installed. When none is covered,
-    // restore fails before writing rather than installing a directory
-    // `kronik serve` would refuse.
-    let Some(m) = all
-        .iter()
-        .filter(|m| m.lsn <= through_lsn)
-        .max_by_key(|m| m.lsn)
-        .cloned()
-    else {
-        return Err(ShipError::LogShort(format!(
-            "the bucket's log ends at lsn {through_lsn}, before its oldest snapshot at \
-             {oldest}: no snapshot in the bucket is covered by its log"
-        )));
-    };
-    let mut skipped: Vec<Lsn> = all
-        .iter()
-        .map(|m| m.lsn)
-        .filter(|&lsn| lsn > through_lsn)
-        .collect();
-    skipped.sort_unstable();
-    skipped.dedup();
+    // 2. Only now do we know which snapshot directories the log reaches.
+    let local = kronik_log::segment_starts(&log)?;
+    let RestoreSnapshots {
+        newest: m,
+        older,
+        skipped,
+    } = restore_snapshots(remote, branch, &log, &local, through_lsn).await?;
     if !skipped.is_empty() {
         tracing::warn!(
             taking = m.lsn,
@@ -2397,7 +2345,6 @@ async fn stage_after_keys(
             "the newest snapshot is past the log; restoring the newest covered one"
         );
     }
-    let local = kronik_log::segment_starts(&log)?;
     let first = local.first().copied().unwrap_or(through_lsn + 1);
     if first > m.lsn + 1 {
         return Err(ShipError::Restore(format!(
@@ -2473,14 +2420,6 @@ async fn stage_after_keys(
     // A rebase switch after the snapshot whose base is before it: the first
     // start rebuilds the shadow from a snapshot at or before that base
     // (docs/design/m13-rebase.md section 6).
-    let older = match rebase_base_after(&log, branch, &local, m.lsn)? {
-        Some(base) => all
-            .iter()
-            .filter(|o| o.lsn <= base)
-            .max_by_key(|o| o.lsn)
-            .cloned(),
-        None => None,
-    };
     if let Some(o) = &older {
         let dir = stage.join("snapshots").join(format!("{:020}", o.lsn));
         download_snapshot(remote, &dir, branch, o).await?;
@@ -3010,6 +2949,87 @@ fn install_staged(
         blobs: s.blobs,
     })
 }
+
+/// The snapshots to download and the LSNs to report as skipped (ADR 0146).
+struct RestoreSnapshots {
+    newest: Manifest,
+    /// The newest snapshot at or before the base of a later rebase switch.
+    older: Option<Manifest>,
+    skipped: Vec<Lsn>,
+}
+
+/// Check every covered manifest, newest first. Keep only the ones the
+/// restored node needs, since each can be as large as `MANIFEST_MAX_BYTES`.
+async fn restore_snapshots(
+    remote: &Remote,
+    branch: &str,
+    log: &Path,
+    starts: &[Lsn],
+    through_lsn: Lsn,
+) -> Result<RestoreSnapshots, ShipError> {
+    let (_, dirs) = remote.list(&format!("{branch}/snapshots")).await?;
+    let mut lsns: Vec<_> = dirs
+        .into_iter()
+        .filter_map(|dir| names::snapshot_lsn(&dir))
+        .collect();
+    lsns.sort_unstable();
+    lsns.dedup();
+    // A directory beyond the log tells us all we need without a GET (#1816).
+    let skipped = lsns.split_off(lsns.partition_point(|&lsn| lsn <= through_lsn));
+
+    let mut newest = None;
+    let mut base = None;
+    let mut older = None;
+    for lsn in lsns.into_iter().rev() {
+        let Some(m) = snapshot_manifest(remote, branch, lsn).await? else {
+            continue;
+        };
+        if newest.is_none() {
+            base = rebase_base_after(log, branch, starts, lsn)?;
+            newest = Some(m);
+        } else if older.is_none() && base.is_some_and(|b| lsn <= b) {
+            older = Some(m);
+        }
+    }
+    let newest = newest.ok_or_else(|| match skipped.first() {
+        Some(oldest) => ShipError::LogShort(format!(
+            "the bucket's log ends at lsn {through_lsn}, before its oldest snapshot at \
+             {oldest}: no snapshot in the bucket is covered by its log"
+        )),
+        None => ShipError::NoSnapshot("no snapshot in the bucket".into()),
+    })?;
+    Ok(RestoreSnapshots {
+        newest,
+        older,
+        skipped,
+    })
+}
+
+/// Retention deletes the manifest first, so a listed directory can have
+/// none. Any other read or parse failure stops the restore.
+async fn snapshot_manifest(
+    remote: &Remote,
+    branch: &str,
+    lsn: Lsn,
+) -> Result<Option<Manifest>, ShipError> {
+    let dir = format!("{lsn:020}");
+    let rel = format!("{branch}/snapshots/{dir}/manifest.json");
+    let Some(bytes) = Bucket::Remote(remote).get(&rel, MANIFEST_MAX_BYTES).await? else {
+        return Ok(None);
+    };
+    let m = serde_json::from_slice::<Manifest>(&bytes)
+        .map_err(|e| ShipError::Restore(format!("the manifest of snapshot {dir}: {e}")))?;
+    // download_snapshot builds the file prefix from the manifest's LSN.
+    // It must lead back to the directory we read this manifest from.
+    if m.lsn != lsn {
+        return Err(ShipError::Damaged(format!(
+            "{rel} declares lsn {} but its directory names lsn {lsn}",
+            m.lsn
+        )));
+    }
+    Ok(Some(m))
+}
+
 /// Downloads and checks one remote snapshot into `snap_dir`.
 async fn download_snapshot(
     remote: &Remote,
