@@ -17,6 +17,13 @@ until the v1.0 compatibility promise takes effect.
   before publishing it. A caller waiting for the same component reuses
   the loaded program.
 
+- **OCI whiteouts match filenames byte for byte (#1788).** When unpacking
+  a foreign actor's image, Kronik could leave a file with a non-UTF-8
+  name in place and remove a different file containing the Unicode
+  replacement character in its name. It now removes only the named file.
+  The first start after upgrade rebuilds each actor's cached bundle from
+  the image and keeps its persistent data.
+
 - **SQL migrations read `_subject` from the new table layout (#1758).**
   If a migration moved the column and wrote rows in the same turn, Kronik
   could log those rows without a subject or under another column's value.
