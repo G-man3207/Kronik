@@ -11580,6 +11580,7 @@
             }
           },
           {
+            "description": "For keys `.` and `..`, clients that remove dot segments can send `%2F.` and `%2F..` respectively in the request path.",
             "in": "path",
             "name": "key",
             "required": true,

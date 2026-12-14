@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI opens history for actor keys `.` and `..` (#1723).**
+  Browsers remove those path segments even when the dots are percent-encoded.
+  The history route now also accepts `%2F.` and `%2F..` for these keys.
+  Other keys and the CLI are unchanged.
+
 - **SQL erasure recognizes subject ids stored as blobs (#1759).**
   A turn now fails if `_subject` is neither valid UTF-8 text nor NULL.
   Erasure also removes rows that older writers tagged with the subject

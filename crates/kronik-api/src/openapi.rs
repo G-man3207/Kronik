@@ -1343,9 +1343,16 @@ fn operation(op: &Operation, g: &mut SchemaGenerator, error: &Schema) -> Value {
     let mut parameters = Vec::new();
     for seg in op.path.split('/') {
         if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            parameters.push(json!({
+            let mut parameter = json!({
                 "name": name, "in": "path", "required": true, "schema": {"type": "string"}
-            }));
+            });
+            if op.path == "/v1/actors/{kind}/{key}/history" && name == "key" {
+                parameter["description"] = json!(
+                    "For keys `.` and `..`, clients that remove dot segments can send \
+                    `%2F.` and `%2F..` respectively in the request path."
+                );
+            }
+            parameters.push(parameter);
         }
     }
     for p in op.query {

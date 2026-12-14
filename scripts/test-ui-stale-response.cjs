@@ -25,6 +25,7 @@
  *   that fails after it is reported as its own failure, not the resend's; a
  *   resend that fails reports that and marks nothing; one that returns
  *   after the view was left only says that it completed (issue 1722).
+ * Also checks the history requests Chrome sends for dot keys (issue 1723).
  * Run: node scripts/test-ui-stale-response.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -46,6 +47,12 @@ Response.prototype.json = function () {
   return json.call(this).finally(() => window.__settled.push(url));
 };`;
 
+// Actor key and expected history path segment. The fixture also exercises
+// encoding a space, though the daemon disallows whitespace in actor keys.
+const dotKeys = [
+  ['.', '%2F.'], ['..', '%2F..'], ['history', 'history'],
+  ['%2F.', '%252F.'], ['a+b.', 'a%2Bb.'], ['a b', 'a%20b'],
+];
 const LETTERS = 51;
 const pad = (n) => String(n).padStart(3, '0');
 const resent = new Map();
@@ -81,6 +88,10 @@ function answer(req, url, body) {
   }
   if (url.pathname === '/v1/actors') {
     const kind = url.searchParams.get('kind') || 'counter';
+    if (kind === 'dots') {
+      const actors = dotKeys.map(([key]) => ({ kind, key, schema_version: 1, turns: 2, last_turn_id: 'main:2', sql: false }));
+      return { status: 200, body: { actors, next: null } };
+    }
     // Three pages of one actor each: a1, then a2 and a3 after Next.
     const after = url.searchParams.get('after');
     const n = after ? Number(after.slice(-1)) + 1 : 1;
@@ -225,6 +236,17 @@ async function main() {
     await filter('other');
     await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'other filter');
     assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'the filter left the previous actor\'s history');
+
+    // Chrome removes even percent-encoded dot segments (#1723). The
+    // fixture echoes the actual request path in the turn's input.
+    await filter('dots');
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'dots/.', 'dot keys');
+    for (const [key, segment] of dotKeys) {
+      v = await openActor(`dots/${key}`);
+      assert.equal(v.status, 'Loaded 1 turns.');
+      const history = await evaluate(READ('actor-history'));
+      assert.equal(history.rows[0][2], `message: dots/${segment}`);
+    }
 
     // An "Older turns" answer in flight when a filter is submitted.
     await filter('fast');
