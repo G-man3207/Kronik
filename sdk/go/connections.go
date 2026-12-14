@@ -26,8 +26,10 @@ func SSE(pattern string) Route { return Route{Method: "SSE", Pattern: pattern} }
 // that accepted the connection.
 type Connections struct {
 	// Open accepts a connection with ctx.Accept or refuses it with
-	// ctx.Refuse(ctx.Status(403)). Frames sent here go out right after the
-	// handshake. Without it, opens are refused with 404.
+	// ctx.Refuse(ctx.Status(403)). If you accept, frames buffered with
+	// Send for this connection go out just after the handshake. Calling
+	// SendNow on this connection traps and fails the turn. Without this
+	// handler, opens are refused with 404.
 	Open func(req *OpenRequest, ctx *Ctx) (OpenReply, error)
 	// Frame handles a frame from a client (WebSocket only). Without it,
 	// frames are rejected and become dead letters.
@@ -212,12 +214,15 @@ func (*Ctx) Refuse(out Output, err error) (OpenReply, error) {
 }
 
 // ConnectionOps are the WebSocket and SSE connections this actor accepted:
-// ctx.Connections (see `kronik explain connections`). Only the actor whose
-// open accepted a connection sends on it or closes it. A frame to an id that
-// is not a live connection of this actor (it closed, was never accepted, or
-// another actor holds it) is recorded as dropped and never delivered, and
-// shows in the history; closing it does nothing, and SendNow returns false.
-// To reach another actor's clients, send that actor a message.
+// ctx.Connections (see `kronik explain connections`). Only the actor that
+// accepts a connection can send on it or close it. On the connection this
+// turn opens, SendNow traps and fails the turn. Use Send to buffer a frame
+// until after the handshake.
+//
+// For any other well-formed id that does not name a live connection of this
+// actor (it closed, was never accepted, or another actor holds it), SendNow
+// returns (false, nil) and Close does nothing. History shows frames to these
+// ids as dropped. To reach another actor's clients, send that actor a message.
 type ConnectionOps struct{}
 
 // Send sends frame to connection when this turn commits, in call order;

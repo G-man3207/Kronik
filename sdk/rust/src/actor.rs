@@ -61,8 +61,11 @@ pub trait Actor {
 
     /// A client asks to open a connection on one of the kind's `WEBSOCKET`
     /// or `SSE` routes: accept it with [`OpenReply::accept`], or refuse it
-    /// with [`OpenReply::refuse`]. Frames sent here go out right after the
-    /// handshake. The default refuses with 404.
+    /// with [`OpenReply::refuse`]. If you accept, frames buffered with
+    /// [`send`](crate::Connections::send) for this connection go out just
+    /// after the handshake. Calling [`send_now`](crate::Connections::send_now)
+    /// on this connection traps and fails the turn. The default refuses
+    /// with 404.
     fn connection_open(ctx: &mut Ctx, _request: OpenRequest) -> Result<OpenReply, HandlerError> {
         Ok(OpenReply::refuse(Output::text(
             404,

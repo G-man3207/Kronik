@@ -143,8 +143,12 @@ class Connections:
         connections=Connections(open=join, frame=say, close=leave)
 
     `open(req, ctx)` accepts with `ctx.accept(...)` or refuses with an HTTP
-    response such as `ctx.status(403)`; without it, opens are refused with
-    404. `frame(frame, ctx)` handles a frame from a client; without it,
+    response such as `ctx.status(403)`. Without it, opens are refused with
+    404. If you accept, frames buffered with `ctx.connections.send` for this
+    connection go out just after the handshake. Calling `ctx.connections.send_now`
+    on this connection traps and fails the turn.
+
+    `frame(frame, ctx)` handles a frame from a client; without it,
     frames are rejected and become dead letters. `close(closed, ctx)` runs
     when the connection ends, also after a restart; without it, closes do
     nothing. Each runs as a turn of the actor that accepted the connection.

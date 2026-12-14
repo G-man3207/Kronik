@@ -182,12 +182,15 @@ export class Timers {
 
 /**
  * The WebSocket and SSE connections this actor accepted (see `kronik explain
- * connections`). Only the actor whose open accepted a connection sends on it
- * or closes it. A frame to an id that is not a live connection of this actor
- * (it closed, was never accepted, or another actor holds it) is recorded as
- * dropped and never delivered, and shows in the history; closing it does
- * nothing, and `sendNow` returns false. To reach another actor's clients,
- * send that actor a message.
+ * connections`). Only the actor that accepts a connection can send on it or
+ * close it. On the connection this turn opens, `sendNow` traps and fails the
+ * turn. Use `send` to buffer a frame until after the handshake.
+ *
+ * For any other well-formed id that does not name a live connection of this
+ * actor (it closed, was never accepted, or another actor holds it),
+ * `sendNow` returns `false` and `close` does nothing. History shows frames
+ * to these ids as dropped. To reach another actor's clients, send that
+ * actor a message.
  */
 export class Connections {
   /** Sends `frame` to `connection` when this turn commits, in call order; nothing if the turn fails. */
