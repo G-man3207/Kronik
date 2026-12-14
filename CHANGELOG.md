@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL migrations read `_subject` from the new table layout (#1758).**
+  If a migration moved the column and wrote rows in the same turn, Kronik
+  could log those rows without a subject or under another column's value.
+  Erasing the intended subject could then leave those changesets readable.
+  This fix applies to newly captured turns. It does not retag existing logs.
+
 - **SQL changeset readers report errors even after reading complete rows
   (#1764).** A turn now rolls back if SQLite stops partway through
   reading its changes for secret scrubbing or capture.

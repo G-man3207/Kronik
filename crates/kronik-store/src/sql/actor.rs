@@ -1453,10 +1453,18 @@ impl SqlActor {
                 Ok(TurnSql::default())
             };
         }
-        let changesets = if commit {
+        let changesets = if !commit {
+            Ok(Vec::new())
+        } else if self.ddl.is_empty() {
             self.capture()
         } else {
-            Ok(Vec::new())
+            // The session numbers columns after the DDL. Keep those lookups
+            // local to capture: rollback restores the old schema even if
+            // capture fails or the turn is never applied.
+            let before = std::mem::take(&mut self.subject_cols);
+            let captured = self.capture();
+            self.subject_cols = before;
+            captured
         };
         self.session = None;
         // Always roll back: the changeset (if any) is applied separately.

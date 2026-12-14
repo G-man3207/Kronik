@@ -1037,6 +1037,33 @@ fn subjects_row_subject_wins_over_the_turns_default_subject() {
     );
 }
 
+/// A captured migration can be discarded before apply. Neither schema's
+/// column positions may leak into the other one's changeset (#1758).
+#[test]
+fn an_unapplied_migration_does_not_move_the_next_turns_subject() {
+    let mut a = subject_actor("recreate");
+    let insert = "INSERT INTO notes(body, _subject) VALUES ('body', 'user:1')";
+    commit_ok(&mut a, &opts(2, 2, false), &[insert], 2);
+
+    a.begin_turn(&opts(3, 3, true)).unwrap();
+    // SQLite authorizes DROP TABLE as a DELETE too, so the guest cannot
+    // issue it. Drop it as the host inside the same turn savepoint.
+    a.set_host();
+    a.conn.execute_batch("DROP TABLE notes").unwrap();
+    a.query(
+        "CREATE TABLE notes (_subject TEXT, id INTEGER PRIMARY KEY, body TEXT)",
+        &[],
+    )
+    .unwrap();
+    a.query(insert, &[]).unwrap();
+    let migration = a.end_turn(true).unwrap();
+    assert_eq!(migration.changesets[0].0.as_deref(), Some("user:1"));
+
+    // end_turn rolled back both the drop and the create.
+    let next = commit_ok(&mut a, &opts(4, 4, false), &[insert], 3);
+    assert_eq!(next.changesets[0].0.as_deref(), Some("user:1"));
+}
+
 /// `subjects/move-detected` (ADR 0005 §6): a row cannot move to another
 /// subject. An UPDATE of `_subject`, an upsert's too, is denied when the
 /// statement runs. A REPLACE, or a DELETE and an INSERT of the same key in

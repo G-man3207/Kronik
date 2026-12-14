@@ -313,6 +313,12 @@ the turn with `subjects/table-without-subject` and names the table. Turns
 without a subject may still write anywhere, so configuration tables stay
 possible.
 
+When a migration changes a table and writes rows in the same turn, the
+store looks up `_subject` in the schema after the DDL. It discards those
+column positions when capture ends. The turn's savepoint rolls back to
+the previous schema, and only applying the logged DDL changes it for
+later turns.
+
 `rows_without_subject_column` stays a no-op because new writes are refused.
 Erasure of rows that already have a `_subject` value is unchanged
 (`DELETE FROM t WHERE _subject = ?`). Existing rows written before this
