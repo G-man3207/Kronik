@@ -64,6 +64,12 @@ impl Member {
         out
     }
 
+    fn join(&self, leader: &Member) {
+        let token = common::Out::from(leader.cluster(&["token"]).output().unwrap());
+        assert_eq!(token.code, 0, "cluster token: {token:?}");
+        self.enter("join", &[token.stdout.trim()]);
+    }
+
     fn run(&mut self) {
         if let Some(child) = &mut self.daemon
             && child.try_wait().unwrap().is_none()
@@ -151,10 +157,7 @@ fn lag_of(status: &Value, id: u64) -> Result<u64, String> {
         .ok_or_else(|| status.to_string())
 }
 
-/// Three members of `shards` shards, formed as the operations guide says:
-/// member 1 initializes the cluster and the others join.
-fn three_members(root: &Path, shards: &str) -> [Member; 3] {
-    let mut members = ["one", "two", "three"].map(|name| Member::new(root, name));
+fn init(members: &mut [Member], shards: &str) {
     std::fs::write(
         members[0].dir.join("keys/master.key"),
         format!("{KEY_HEX}\n"),
@@ -163,17 +166,21 @@ fn three_members(root: &Path, shards: &str) -> [Member; 3] {
     members[0].enter("init", &["--shards", shards]);
     members[0].run();
     let socket = members[0].dir.join("api.sock");
-    until(&mut members, "member 1 serves", |_| {
+    until(members, "member 1 serves", |_| {
         common::try_api(&socket, "GET", "/v1/health", &Value::Null, None)
             .filter(|a| a.0 == 200)
             .map(|_| ())
             .ok_or_else(|| "no answer".to_owned())
     });
+}
+
+/// Three members of `shards` shards, formed as the operations guide says:
+/// member 1 initializes the cluster and the others join.
+fn three_members(root: &Path, shards: &str) -> [Member; 3] {
+    let mut members = ["one", "two", "three"].map(|name| Member::new(root, name));
+    init(&mut members, shards);
     for joiner in 1..3 {
-        let token = members[0].cluster(&["token"]).output().unwrap();
-        let token = common::Out::from(token);
-        assert_eq!(token.code, 0, "cluster token: {token:?}");
-        members[joiner].enter("join", &[token.stdout.trim()]);
+        members[joiner].join(&members[0]);
         members[joiner].run();
         until(&mut members, "the joiner votes", |members| {
             let status = members[0].status()?;
@@ -192,6 +199,60 @@ fn root() -> tempfile::TempDir {
         .prefix("kronik-cluster-rejoin-")
         .tempdir_in("/var/tmp")
         .unwrap()
+}
+
+/// #1739: keep the learner offline until the only voter is marked removed.
+/// The voter has to promote it before it can hand over shard 0. As the
+/// service manager would, `until` restarts the old leader after the transfer.
+#[test]
+fn a_sole_voter_leaves_once_its_learner_takes_over_and_removes_it() {
+    let root = root();
+    let mut members = ["one", "two"].map(|name| Member::new(root.path(), name));
+    init(&mut members, "1");
+    members[1].join(&members[0]);
+    let mut leave = members[0].cluster(&["leave", "--reason", "the first member leaves"]);
+    let leaving = std::thread::spawn(move || common::Out::from(leave.output().unwrap()));
+    until(&mut members, "member 1 is leaving", |members| {
+        assert!(!leaving.is_finished(), "left without another voter");
+        let status = members[0].status()?;
+        let removed = status["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["member_id"] == 1 && m["persisted_phase"] == "REMOVED");
+        if !removed {
+            return Err(status.to_string());
+        }
+        let local = &status["metadata"]["local"];
+        assert_eq!(local["voters"], serde_json::json!([1]));
+        assert_eq!(local["learners"], serde_json::json!([2]));
+        Ok(())
+    });
+
+    members[1].run();
+    // Observe the step down during the transfer. Once removed, the old
+    // member stops hearing heartbeats and can start a pre-vote.
+    let mut stepped_down = false;
+    until(&mut members, "the only voter hands over", |members| {
+        let status = members[0].status()?;
+        stepped_down |= status["metadata"]["local"]["role"] == "FOLLOWER";
+        leaving
+            .is_finished()
+            .then_some(())
+            .ok_or_else(|| status.to_string())
+    });
+    let out = leaving.join().unwrap();
+    assert_eq!(out.code, 0, "cluster leave: {out:?}");
+    assert!(stepped_down, "the departing voter never became a follower");
+    let status = members[1].status().unwrap();
+    let local = &status["metadata"]["local"];
+    assert_eq!(local["role"], "LEADER", "{status}");
+    assert_eq!(local["voters"], serde_json::json!([2]));
+    assert_eq!(local["learners"], serde_json::json!([]));
+    assert!(
+        local["configuration_index"].as_u64().unwrap() <= local["commit_index"].as_u64().unwrap(),
+        "leave returned before the removal committed: {status}"
+    );
 }
 
 /// A member that leaves no longer hears shard 0's leader once shard 0 has
