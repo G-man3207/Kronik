@@ -88,7 +88,7 @@ fn simple_http(t: &pb::TurnRecord) -> bool {
         && sql_schema.is_empty()
         && matches!(
             input.as_ref().and_then(|i| i.kind.as_ref()),
-            Some(pb::input::Kind::Http(h)) if h.idempotency_key.is_empty()
+            Some(pb::input::Kind::Http(h)) if h.idempotency_key.is_empty() && h.idempotency_header.is_none()
         )
 }
 

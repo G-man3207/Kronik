@@ -613,6 +613,162 @@ fn gateway(
     (status, head.to_ascii_lowercase(), body.to_owned())
 }
 
+fn post_with_key(d: &Daemon, headers: &[(&str, &str)]) -> String {
+    let (status, head, body) = gateway(d, "POST", "/counter/a/increment", headers, "");
+    assert_eq!(status, 200, "{head} {body}");
+    head.lines()
+        .find_map(|l| l.strip_prefix("kronik-turn-id: "))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn drop_derived_state(dir: &Path) {
+    for file in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(dir.join("data/branches/main").join(file));
+    }
+    let _ = std::fs::remove_dir_all(dir.join("data/snapshots"));
+}
+
+/// A subject's ingress key is only a tagged header, including when a
+/// restart has to rebuild the saved replies from the log (#1658).
+#[test]
+fn a_subjects_ingress_key_dedups_until_erasure_without_a_plain_log_copy() {
+    use kronik_proto::log::v1 as pb;
+
+    const KEY: &str = "secret-token-1658";
+    const PUBLIC: &str = "public-token-1658";
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
+    let dir = tmp.path();
+    let mut d = Daemon::start(dir);
+    deploy(&d, "counter.wasm");
+    d.api_as(
+        "POST",
+        "/v1/privacy/mode",
+        json!({"mode": "on", "reason": "privacy test"}),
+        None,
+    );
+    let subject = [("x-user-id", "user:1"), ("Idempotency-Key", KEY)];
+    let anonymous = [("Idempotency-Key", PUBLIC)];
+    let first = post_with_key(&d, &subject);
+    assert_eq!(post_with_key(&d, &subject), first);
+    let public = post_with_key(&d, &anonymous);
+    assert_eq!(post_with_key(&d, &anonymous), public);
+    assert!(!contains(&log_bytes(dir), KEY));
+    let records = common::log_records(dir);
+    let requests: Vec<_> = records.iter().filter_map(|r| r.http_input()).collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].idempotency_key.is_empty());
+    let header = requests[0].ingress_header().unwrap();
+    assert_eq!(header.subject.as_deref(), Some("user:1"));
+    assert!(matches!(header.value, Some(pb::sealable::Value::Sealed(_))));
+    assert_eq!(requests[1].idempotency_key, PUBLIC);
+
+    d.term();
+    drop_derived_state(dir);
+    d = Daemon::start(dir);
+    assert_eq!(post_with_key(&d, &subject), first);
+    assert_eq!(post_with_key(&d, &anonymous), public);
+    let (status, _, _) = gateway(&d, "POST", "/counter/a/increment", &subject, "changed");
+    assert_eq!(status, 422);
+    let erased = d.api_as(
+        "POST",
+        "/v1/privacy/erase",
+        json!({"subject": "user:1", "reason": "privacy test"}),
+        None,
+    );
+    assert_eq!(erased["plain_values"], 0);
+    // The collector checks for unreferenced blobs asynchronously.
+    d.wait_until("the erasure to finish", |d| {
+        d.api_as("GET", "/v1/privacy", Value::Null, None)["pending_erasures"] == 0
+    });
+    assert!(!contains(&log_bytes(dir), KEY));
+    assert_ne!(post_with_key(&d, &subject), first);
+    assert_eq!(post_with_key(&d, &anonymous), public);
+    assert!(!contains(&log_bytes(dir), KEY));
+}
+
+/// Older writers duplicated the key even with privacy on. A closed segment
+/// with no other plain values must still be selected for reseal (#1658).
+#[test]
+fn reseal_removes_legacy_ingress_keys_and_preserves_live_retries() {
+    const A: &str = "erase-token-1658";
+    const B: &str = "live-token-1658";
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
+    let dir = tmp.path();
+    let mut d = Daemon::start(dir);
+    deploy(&d, "counter.wasm");
+    d.api_as(
+        "POST",
+        "/v1/privacy/mode",
+        json!({"mode": "on", "reason": "privacy test"}),
+        None,
+    );
+    let a = [("x-user-id", "user:1"), ("Idempotency-Key", A)];
+    let b = [("x-user-id", "user:2"), ("Idempotency-Key", B)];
+    let first = post_with_key(&d, &a);
+    let live = post_with_key(&d, &b);
+    d.term();
+
+    // Restore the older encoding offline. The footer closes the segment;
+    // rebuild the offsets and saved replies from the old records on start.
+    let log = dir.join("data/branches/main/log");
+    for start in kronik_log::segment_starts(&log).unwrap() {
+        kronik_log::rewrite_segment(&log.join(kronik_log::segment_name(start)), |_, r| {
+            let Some(h) = r.http_input_mut() else {
+                return Ok(false);
+            };
+            h.idempotency_key = match h.subject() {
+                Some("user:1") => A.into(),
+                Some("user:2") => B.into(),
+                _ => return Ok(false),
+            };
+            h.idempotency_header = None;
+            Ok(true)
+        })
+        .unwrap();
+    }
+    drop_derived_state(dir);
+    d = Daemon::start(dir);
+    assert_eq!(post_with_key(&d, &a), first);
+    let dry = d.api_as(
+        "POST",
+        "/v1/privacy/reseal",
+        json!({"dry_run":true, "reason":"upgrade"}),
+        None,
+    );
+    assert_eq!(dry["segments"], 1);
+    let erased = d.api_as(
+        "POST",
+        "/v1/privacy/erase",
+        json!({"reason":"upgrade", "subject":"user:1"}),
+        None,
+    );
+    assert_eq!(erased["plain_values"], 1);
+    assert!(!d.turn(&first, None).to_string().contains(A));
+    assert_eq!(
+        d.api_as("GET", "/v1/privacy", Value::Null, None)["pending_erasures"],
+        1
+    );
+    let done = d.api_as(
+        "POST",
+        "/v1/privacy/reseal",
+        json!({"reason":"upgrade"}),
+        None,
+    );
+    assert_eq!(done["segments"], 1);
+    d.wait_until("the erasure to finish", |d| {
+        d.api_as("GET", "/v1/privacy", Value::Null, None)["pending_erasures"] == 0
+    });
+    let log = log_bytes(dir);
+    assert!(!contains(&log, A) && !contains(&log, B));
+    d.term();
+    drop_derived_state(dir);
+    d = Daemon::start(dir);
+    assert_eq!(post_with_key(&d, &b), live);
+    assert_ne!(post_with_key(&d, &a), first);
+}
+
 /// H8, H10, M7 (v0.1 privacy review): a saved idempotent response is
 /// replayed only to the requester it was made for; a subject's request
 /// path, query and route parameters are sealed in the log and hidden from

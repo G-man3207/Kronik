@@ -970,6 +970,64 @@ impl Sealer {
         }
     }
 
+    /// The key for admission, open-turn recovery and materializing the saved
+    /// response. An erased header is not a key; an unavailable key must not
+    /// silently turn a retry into a second execution.
+    pub fn ingress_key(&self, h: &pb::HttpInput) -> Result<Option<String>, Unreadable> {
+        let Some(header) = h.ingress_header() else {
+            return Ok((!h.idempotency_key.is_empty()).then(|| h.idempotency_key.clone()));
+        };
+        match self.open(header) {
+            Opened::Value(bytes) => {
+                let key =
+                    String::from_utf8(bytes.into_owned()).map_err(|_| Unreadable::Missing {
+                        subject: header.subject.clone().unwrap_or_default(),
+                        why: "the ingress key is not UTF-8".into(),
+                    })?;
+                Ok((!key.is_empty()).then_some(key))
+            }
+            Opened::Erased { .. } => Ok(None),
+            Opened::Unreadable { subject, why } => Err(Unreadable::Missing { subject, why }),
+        }
+    }
+
+    /// Older gateway records have both copies but no header index. Recover
+    /// the index by value (the header name was configurable), before sealing
+    /// or redacting the headers. No key is needed after erasure.
+    pub fn migrate_ingress_key(&self, h: &mut pb::HttpInput) -> Result<(), Unreadable> {
+        if h.idempotency_key.is_empty() {
+            return Ok(());
+        }
+        let Some(subject) = h.subject() else {
+            return Ok(());
+        };
+        let mut erased = false;
+        for (i, header) in h.headers.iter().enumerate() {
+            let Some(s) = &header.value else { continue };
+            if s.subject.as_deref() != Some(subject) {
+                continue;
+            }
+            match self.open(s) {
+                Opened::Value(bytes) if bytes.as_ref() == h.idempotency_key.as_bytes() => {
+                    h.idempotency_header = Some(i as u32);
+                    h.idempotency_key.zeroize();
+                    return Ok(());
+                }
+                Opened::Erased { .. } => erased = true,
+                _ => {}
+            }
+        }
+        if erased {
+            h.idempotency_key.zeroize();
+            return Ok(());
+        }
+        // Never discard the only usable copy of a live request's key.
+        Err(Unreadable::Missing {
+            subject: subject.to_owned(),
+            why: "no readable header matches the recorded ingress key".into(),
+        })
+    }
+
     /// Unseals one value in place for a guest.
     pub fn unseal_value(&self, s: &mut pb::Sealable) -> Result<(), Unreadable> {
         if !matches!(s.value, Some(pb::sealable::Value::Sealed(_))) {

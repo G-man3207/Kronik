@@ -15,6 +15,7 @@ use kronik_privacy::sealer::{ResealOp, Sealer};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::Node;
 use crate::node::{OperationOrigin, store_err};
@@ -256,6 +257,9 @@ pub fn reseal_progress(data: &Path, fixes: &[(Lsn, String)]) -> ResealProgress {
 }
 
 fn needs_reseal(record: &Record, erased: &HashMap<String, u32>) -> bool {
+    if record.plain_ingress_subject().is_some() {
+        return true;
+    }
     let mut need = false;
     let mut copy = record.clone();
     kronik_proto::sealables::record_mut(&mut copy, &mut |s| {
@@ -280,6 +284,14 @@ fn reseal_record(
     fill: &dyn Fn(&mut [u8]),
     wall_ms: u64,
 ) -> Result<(u64, u64), String> {
+    // Do this even if all the Sealables are already sealed or tombstones.
+    if let Some(h) = record.http_input_mut() {
+        if h.subject().is_some_and(|s| erased.contains_key(s)) {
+            h.idempotency_key.zeroize();
+        } else {
+            sealer.migrate_ingress_key(h).map_err(|e| e.to_string())?;
+        }
+    }
     let mut sealed = 0u64;
     let mut tombs = 0u64;
     let mut err = None;
@@ -712,6 +724,7 @@ impl Node {
                 &path,
                 |lsn, record| {
                     let sealer = granted.as_ref().unwrap_or(self.sealer());
+                    let had_plain_key = record.plain_ingress_subject().is_some();
                     reseal_record(sealer, record, &erased, &fill, wall).map(|(s, t)| {
                         counts.0 += s;
                         counts.1 += t;
@@ -728,7 +741,7 @@ impl Node {
                         {
                             effects.push((r.execution_id.clone(), effect.clone()));
                         }
-                        s + t > 0
+                        had_plain_key || s + t > 0
                     })
                 },
                 mark,

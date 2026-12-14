@@ -97,7 +97,14 @@ impl Node {
         let input = |http| pb::Input {
             kind: Some(pb::input::Kind::Http(http)),
         };
-        if http.idempotency_key.is_empty() {
+        if subject.is_some() && !http.idempotency_key.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "a subject request must keep its ingress key only in the header",
+            ));
+        }
+        let key = self.sealer.ingress_key(&http).map_err(internal)?;
+        let Some(key) = key else {
             if body_withheld {
                 return Err(withheld());
             }
@@ -111,20 +118,20 @@ impl Node {
             );
             self.complete_later(rx, waiter.clone(), None, upload);
             return Ok(Ingress::Started(waiter));
-        }
-        let entry = (actor.clone(), http.idempotency_key.clone());
+        };
+        let entry = (actor.clone(), key);
         let mut inflight = lock(&self.inflight);
         if let Some(e) = inflight.get(&entry) {
             // A turn re-run after an upgrade carries its version-3 hash.
             if !same_request(&e.request_hash) {
-                return Err(reused(&http.idempotency_key));
+                return Err(reused(&entry.1));
             }
             return Ok(Ingress::Joined(e.waiter.clone()));
         }
         let saved = self
             .store
             .db()
-            .ingress(&actor.kind, &actor.key, &http.idempotency_key)
+            .ingress(&actor.kind, &actor.key, &entry.1)
             .map_err(store_err)?;
         // A row saved with an older request hash (v1: without the
         // requester; v2: with cookie values) counts as expired, so its
@@ -144,7 +151,7 @@ impl Node {
             let now = self.env.clock.wall_ms().max(self.clock.high_water());
             if row.logical_time_ms.saturating_add(ttl) > now {
                 if !same_request(&row.request_hash) {
-                    return Err(reused(&http.idempotency_key));
+                    return Err(reused(&entry.1));
                 }
                 let mut outcome = row.outcome;
                 self.unseal_response(&mut outcome);

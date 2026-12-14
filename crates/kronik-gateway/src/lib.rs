@@ -578,9 +578,10 @@ fn error(e: &ApiError) -> HttpResponse {
 }
 
 /// Who a request is for and from ([`Gateway::identify`]).
-struct Identity {
+struct Identity<'a> {
     actor: ActorRef,
-    idempotency_key: String,
+    /// The selected header's position and value, if non-empty.
+    idempotency_key: Option<(usize, &'a str)>,
     subject: Option<String>,
 }
 
@@ -1285,7 +1286,7 @@ impl Gateway {
     async fn read_for_blobs(
         &self,
         req: &HttpRequest,
-        who: &Identity,
+        who: &Identity<'_>,
         body: RequestBody,
         threshold: u64,
         upload_bytes: u64,
@@ -1305,7 +1306,9 @@ impl Gateway {
             RequestBody::Stream(source) => source,
         };
         // A retry of a request running or answered: only its hash matters.
-        if self.node.ingress_peek(&who.actor, &who.idempotency_key)? {
+        if let Some((_, key)) = who.idempotency_key
+            && self.node.ingress_peek(&who.actor, key)?
+        {
             let mut hasher = blake3::Hasher::new();
             let mut size = 0u64;
             while let Some(chunk) = self.next_chunk(&mut source, &mut pace).await? {
@@ -1817,7 +1820,7 @@ impl Gateway {
                 let mut who = self.identify(&req, &m)?;
                 // Previews keep no idempotency keys: nothing to peek at, and
                 // a body is never only hashed.
-                who.idempotency_key.clear();
+                who.idempotency_key = None;
                 match self
                     .read_for_blobs(
                         &req,
@@ -1855,6 +1858,7 @@ impl Gateway {
             ..
         } = self.input(req, m, input_body)?;
         http.idempotency_key.clear();
+        http.idempotency_header = None;
         http.request_hash.clear();
         // On main's origin the browser sends main's credentials (N2): the
         // proposal's code must not see them. The subject is already read.
@@ -1880,7 +1884,7 @@ impl Gateway {
 
     /// Who a request is for and from (M25 §6.2: known before its body is
     /// read): its actor, its idempotency key and its subject.
-    fn identify(&self, req: &HttpRequest, m: &Matched) -> Result<Identity, ApiError> {
+    fn identify<'a>(&self, req: &'a HttpRequest, m: &Matched) -> Result<Identity<'a>, ApiError> {
         let key = m
             .params
             .iter()
@@ -1896,10 +1900,13 @@ impl Gateway {
             kind: m.kind.clone(),
             key: key.to_owned(),
         };
-        let idempotency_key = header_values(req, &self.cfg.idempotency_header)
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let idempotency_key = req
+            .headers
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name.eq_ignore_ascii_case(&self.cfg.idempotency_header))
+            .filter(|(_, (_, value))| !value.is_empty())
+            .map(|(i, (_, value))| (i, value.as_str()));
         let subject = match &self.cfg.subject_from {
             None => None,
             Some(from) => {
@@ -1954,7 +1961,7 @@ impl Gateway {
         // gateway holds the version-3 one of rows saved before it (M25
         // §6.3), never recorded.
         let sealer = self.node.sealer();
-        let (request_hash, legacy_hash) = match (&body, idempotency_key.is_empty()) {
+        let (request_hash, legacy_hash) = match (&body, idempotency_key.is_none()) {
             (_, true) => (Vec::new(), None),
             (InputBody::Inline, false) => (
                 request_hash(&req, subject.as_deref(), sealer),
@@ -1971,6 +1978,13 @@ impl Gateway {
         // user data and stay plain.
         let tagged = |bytes: Vec<u8>| pb::Sealable::new_plain(subject.clone(), bytes);
         let sealed = subject.is_some();
+        // The configured header may change before a replay. Record which
+        // value was selected, not a second, unsealable copy of it.
+        let (idempotency_key, idempotency_header) = match idempotency_key {
+            Some((index, _)) if sealed => (String::new(), Some(index as u32)),
+            Some((_, key)) => (key.to_owned(), None),
+            None => (String::new(), None),
+        };
         let (path, sealed_path) = if sealed {
             (String::new(), Some(tagged(req.path.into_bytes())))
         } else {
@@ -2021,6 +2035,7 @@ impl Gateway {
             }),
             route: m.pattern,
             idempotency_key,
+            idempotency_header,
             request_hash,
             sealed_path,
             sealed_query,

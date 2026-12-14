@@ -202,6 +202,24 @@ fn state_rebase_switch_v1() {
     );
 }
 
+/// `HttpInput.idempotency_header` (field 12, #1658). The earlier writer
+/// put a subject's key in both the tagged header and the plain string.
+#[test]
+fn ingress_header_v1() {
+    let mut r = Record::TurnRecord(turn());
+    let h = r.http_input_mut().unwrap();
+    h.headers.push(pb::Header {
+        name: "Idempotency-Key".into(),
+        value: Some(pb::Sealable::new_plain(Some("user:1".into()), "key")),
+    });
+    h.idempotency_key = "key".into();
+    assert_eq!(decoded("ingress-key-legacy-v1", &r), r);
+    let h = r.http_input_mut().unwrap();
+    h.idempotency_key.clear();
+    h.idempotency_header = Some(0);
+    assert_eq!(decoded("ingress-header-v1", &r), r);
+}
+
 /// `TurnRecord.released_logical_time_ms` (field 35, #1653): when the turn
 /// released the message it sends, after it started. A record from before
 /// the field decodes with 0 (`turn-record-v1`, in the crate's unit tests).

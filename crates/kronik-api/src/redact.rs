@@ -73,6 +73,12 @@ pub fn is_erased(s: &pb::Sealable, sealer: &Sealer) -> bool {
 /// references and a connection accept lose their subject too, as the
 /// connections API drops it (#1517).
 pub fn redact_turn(t: &mut pb::TurnRecord, sealer: &Sealer, pii: bool) {
+    if let Some(pb::input::Kind::Http(h)) = t.input.as_mut().and_then(|i| i.kind.as_mut()) {
+        // Never render the leftover string of an erased legacy request.
+        if h.subject().is_some() && (!pii || sealer.migrate_ingress_key(h).is_err()) {
+            h.idempotency_key.clear();
+        }
+    }
     kronik_proto::sealables::turn_mut(t, &mut |s| redact(s, sealer, pii));
     if !pii {
         kronik_proto::blobs::turn_mut(t, &mut |r| r.subject = None);

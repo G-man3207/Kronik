@@ -33,10 +33,10 @@ message HttpInput {
   Body body = 6;
   // The matched route pattern, e.g. "/counter/{key}/increment".
   string route = 7;
-  // Ingress `Idempotency-Key`, empty when absent. The dedup state in
-  // `ingress_keys` is derived from this field (it is history, I5).
+  // Ingress key for requests without a subject. Older records also have
+  // it here for subject requests, alongside the tagged header (#1658).
   string idempotency_key = 8;
-  // Set when `idempotency_key` is set, to detect IDEMPOTENCY_KEY_REUSED.
+  // Set for a request with an ingress key, to detect IDEMPOTENCY_KEY_REUSED.
   // A version byte and a hash, keyed with a master-derived key, of the
   // method, path, query, body and requester (a saved response is replayed
   // only to the same requester). v3: the requester is the subject, else the
@@ -47,6 +47,10 @@ message HttpInput {
   // headers and body), instead of `path` and `query`.
   Sealable sealed_path = 10;
   Sealable sealed_query = 11;
+  // For a subject request with an ingress key, the zero-based index of
+  // its header. Replay derives `ingress_keys` from that Sealable, even if
+  // the configured header name has changed. No second copy of the value.
+  optional uint32 idempotency_header = 12;
 }
 
 message Param {

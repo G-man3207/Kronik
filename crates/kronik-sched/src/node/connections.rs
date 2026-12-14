@@ -125,6 +125,7 @@ impl Node {
         }
         // Opens are not deduplicated at ingress (§4.2).
         request.idempotency_key.clear();
+        request.idempotency_header = None;
         request.request_hash.clear();
         let root = random_id(&self.env);
         let id = kronik_proto::connection::id_for_root(&root);

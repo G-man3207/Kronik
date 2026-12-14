@@ -7,6 +7,7 @@
 
 use kronik_core::ids::Lsn;
 use kronik_log::{Committed, Position};
+use kronik_privacy::sealer::Sealer;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use prost::Message as _;
@@ -287,6 +288,8 @@ pub struct KindRow {
 
 pub struct StateDb {
     conn: Connection,
+    /// Opens SQL changesets and the headers of saved responses at apply.
+    pub(super) sealer: std::sync::Arc<Sealer>,
     /// Startup catch-up: `trees` rows go to an unindexed stage and
     /// `turn_index_actor` is dropped until [`StateDb::end_bulk_replay`].
     bulk: bool,
@@ -451,6 +454,7 @@ impl StateDb {
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         let db = StateDb {
             conn,
+            sealer: std::sync::Arc::new(Sealer::plain()),
             bulk: false,
             trees_pending: Vec::new(),
             catchup_lsn: None,
@@ -502,6 +506,7 @@ impl StateDb {
         }
         Ok(StateDb {
             conn,
+            sealer: std::sync::Arc::new(Sealer::plain()),
             bulk: false,
             trees_pending: Vec::new(),
             catchup_lsn: None,
@@ -861,6 +866,7 @@ impl StateDb {
                         t,
                         self.bulk,
                         closed.contains(t.execution_id.as_str()),
+                        &self.sealer,
                     )?;
                 }
                 Record::TurnBegin(t) => {
@@ -2010,17 +2016,18 @@ impl StateDb {
                         params![input.encode_to_vec(), lsn],
                     )?;
                 }
-                Some(pb::input::Kind::Http(h)) if !h.idempotency_key.is_empty() => {
+                Some(pb::input::Kind::Http(h)) => {
+                    let Some(key) = self
+                        .sealer
+                        .ingress_key(h)
+                        .map_err(|e| corrupt(e.to_string()))?
+                    else {
+                        continue;
+                    };
                     tx.execute(
                         "UPDATE ingress_keys SET outcome = ?1 \
                          WHERE kind = ?2 AND key = ?3 AND idem_key = ?4 AND lsn = ?5",
-                        params![
-                            outcome.encode_to_vec(),
-                            actor.kind,
-                            actor.key,
-                            h.idempotency_key,
-                            lsn
-                        ],
+                        params![outcome.encode_to_vec(), actor.kind, actor.key, key, lsn],
                     )?;
                 }
                 _ => {}
@@ -2456,6 +2463,7 @@ fn apply_turn(
     t: &pb::TurnRecord,
     bulk: bool,
     skip_open: bool,
+    sealer: &Sealer,
 ) -> Result<(), StoreError> {
     let lsn = i(c.lsn);
     let actor = t
@@ -2516,7 +2524,7 @@ fn apply_turn(
         apply_failed_turn(tx, lsn, kind, key, actor, t)?;
     }
 
-    apply_turn_input(tx, lsn, kind, key, t, outcome, committed)?;
+    apply_turn_input(tx, lsn, actor, t, outcome, committed, sealer)?;
     if !skip_open {
         tx.prepare_cached("DELETE FROM open_turns WHERE execution_id = ?1")?
             .execute([&t.execution_id])?;
@@ -2750,12 +2758,13 @@ fn apply_failed_turn(
 fn apply_turn_input(
     tx: &Connection,
     lsn: i64,
-    kind: &str,
-    key: &str,
+    actor: &pb::ActorRef,
     t: &pb::TurnRecord,
     outcome: &pb::Outcome,
     committed: bool,
+    sealer: &Sealer,
 ) -> Result<(), StoreError> {
+    let (kind, key) = (actor.kind.as_str(), actor.key.as_str());
     let input = t
         .input
         .as_ref()
@@ -2850,7 +2859,11 @@ fn apply_turn_input(
                 dead_letter_insert(tx, lsn, kind, key, input, outcome)?;
             }
         }
-        Some(pb::input::Kind::Http(h)) if !h.idempotency_key.is_empty() => {
+        Some(pb::input::Kind::Http(h)) => {
+            let Some(idem) = sealer.ingress_key(h).map_err(|e| corrupt(e.to_string()))? else {
+                return Ok(());
+            };
+            blobs::pin_ingress(tx, lsn as Lsn, actor, &idem, outcome)?;
             tx.prepare_cached(
                 "INSERT OR REPLACE INTO ingress_keys \
                  (kind, key, idem_key, request_hash, lsn, logical_time_ms, outcome, subject) \
@@ -2859,7 +2872,7 @@ fn apply_turn_input(
             .execute(params![
                 kind,
                 key,
-                h.idempotency_key,
+                idem,
                 h.request_hash,
                 lsn,
                 i(t.logical_time_ms),
@@ -3168,7 +3181,7 @@ fn message_subject(msg: &pb::Message) -> Option<&str> {
 /// connection input (M24), of its request, frame data or close reason.
 fn input_subject(input: &pb::Input) -> Option<&str> {
     let msg = match &input.kind {
-        Some(pb::input::Kind::Http(h)) => return http_subject(&h.headers, h.body.as_ref()),
+        Some(pb::input::Kind::Http(h)) => return h.subject(),
         Some(pb::input::Kind::Message(m)) => m.msg.as_ref(),
         Some(pb::input::Kind::Timer(t)) => t.msg.as_ref(),
         Some(pb::input::Kind::Connection(c)) => return connection_subject(c),

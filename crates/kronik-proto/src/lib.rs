@@ -680,6 +680,14 @@ fn http_input(h: &pb::HttpInput) -> Result<(), DecodeError> {
         }
     }
     headers(&h.headers)?;
+    if h.idempotency_header.is_some()
+        && (h.ingress_header().is_none() || !h.idempotency_key.is_empty())
+    {
+        return Err(invalid(
+            "HttpInput.idempotency_header",
+            "expected a header index and no plain key",
+        ));
+    }
     body(h.body.as_ref(), "HttpInput.body")
 }
 

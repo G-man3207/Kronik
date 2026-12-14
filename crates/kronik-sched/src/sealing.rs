@@ -168,6 +168,12 @@ impl Node {
         record: &mut Record,
         born: Born,
     ) -> Result<(), ApiError> {
+        // A fork can copy a request recorded by an older gateway.
+        if let Some(h) = record.http_input_mut() {
+            self.sealer
+                .migrate_ingress_key(h)
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        }
         // Mode off used to return first, so a copied value landed in the
         // clear after its keys were gone (ADR 0123 §7).
         self.tombstone_fork_record(record, born);

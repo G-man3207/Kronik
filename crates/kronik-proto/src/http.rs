@@ -1,4 +1,4 @@
-//! Reading an [`pb::HttpInput`]'s path, query and route parameters.
+//! Reading the request line and ingress key of a [`pb::HttpInput`].
 //!
 //! A request with a subject keeps them in sealable fields (`sealed_path`,
 //! `sealed_query`, `Param.sealed_value`, I9); older records and requests
@@ -7,7 +7,44 @@
 //! need the plaintext unseal the input first (the host for the guest, the
 //! API's redaction for callers allowed to see it).
 
+use crate::Record;
 use crate::log::v1 as pb;
+
+impl Record {
+    /// A gateway request, including an open turn or a staged rebase.
+    pub fn http_input(&self) -> Option<&pb::HttpInput> {
+        let input = match self {
+            Record::TurnBegin(t) => t.input.as_ref()?,
+            _ => self.turn()?.input.as_ref()?,
+        };
+        match input.kind.as_ref()? {
+            pb::input::Kind::Http(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Mutable counterpart of [`Record::http_input`] for segment rewrites.
+    pub fn http_input_mut(&mut self) -> Option<&mut pb::HttpInput> {
+        let input = match self {
+            Record::TurnBegin(t) => t.input.as_mut()?,
+            _ => self.turn_mut()?.input.as_mut()?,
+        };
+        match input.kind.as_mut()? {
+            pb::input::Kind::Http(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// A plain ingress key that an older writer left outside the header.
+    /// Legal on read, never on a new append.
+    pub fn plain_ingress_subject(&self) -> Option<&str> {
+        let h = self.http_input()?;
+        if h.idempotency_key.is_empty() {
+            return None;
+        }
+        h.subject()
+    }
+}
 
 /// What a still-sealed value reads as.
 pub const SEALED: &str = "[sealed]";
@@ -21,6 +58,42 @@ fn text(s: &pb::Sealable) -> String {
 }
 
 impl pb::HttpInput {
+    /// The gateway tags the entire request, including an empty body.
+    pub fn subject(&self) -> Option<&str> {
+        let body = match self.body.as_ref().and_then(|b| b.value.as_ref()) {
+            Some(pb::body::Value::Inline(s)) => s.subject.as_deref(),
+            Some(pb::body::Value::Blob(b)) => b.subject.as_deref(),
+            None => None,
+        };
+        body.or_else(|| {
+            self.headers
+                .iter()
+                .find_map(|h| h.value.as_ref()?.subject.as_deref())
+        })
+        .or_else(|| self.sealed_path.as_ref()?.subject.as_deref())
+        .or_else(|| self.sealed_query.as_ref()?.subject.as_deref())
+        .or_else(|| {
+            self.params
+                .iter()
+                .find_map(|p| p.sealed_value.as_ref()?.subject.as_deref())
+        })
+    }
+
+    /// The selected header, not a header of the same name on a connection
+    /// open, preview, or request for which deduplication was not requested.
+    pub fn ingress_header(&self) -> Option<&pb::Sealable> {
+        self.headers
+            .get(self.idempotency_header? as usize)?
+            .value
+            .as_ref()
+    }
+
+    /// The ingress key for display after the headers have been redacted.
+    pub fn idempotency_key_text(&self) -> String {
+        self.ingress_header()
+            .map_or_else(|| self.idempotency_key.clone(), text)
+    }
+
     /// The request path.
     pub fn path_text(&self) -> String {
         self.sealed_path

@@ -569,6 +569,20 @@ Where the code differs from the sections above:
   `Param.value` next to a present `sealed_path`, `sealed_query` or
   `Param.sealed_value` (#1444): erasure and reseal visit only the
   sealable, so a plain copy would outlive the subject.
+- **Ingress keys (#1658).** A request with a subject keeps its key only
+  in the tagged header, not in `HttpInput.idempotency_key`. The optional
+  `idempotency_header` (field 12, additive to v1) is the header's index:
+  the configured name may change before replay. Admission, open turns on
+  restart and the rebuild of `ingress_keys` use that value, unsealing it
+  if needed. A tombstone supplies no key. Without a subject the plain
+  string still supplies the key.
+
+  Older records with both copies still decode; only new appends refuse
+  them. `privacy reseal` selects closed segments with the old plain string
+  even if every header is already sealed. It clears the string and, for
+  a live subject, finds the corresponding header by value. For an erased
+  subject the same rewrite tombstones the header. Until the string is gone
+  it counts towards `plain_values` and `pending_erasures`.
 - **Idempotent replays stay with their requester (v0.1).**
   `HttpInput.request_hash` is a version byte
   (`INGRESS_HASH_VERSION` = 3) and a hash of the method, path, query, body
