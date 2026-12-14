@@ -1497,25 +1497,29 @@ fn a_promote_stopped_after_its_switch_is_checked_against_the_deployment() {
     );
 }
 
-/// Issue #1708: a proposal and a real promote's catch-up over it. Under a
-/// policy that wants an approval for any change, the proposal is made, main
-/// moves on, and the promote catches up, saves its diff and is refused for
-/// want of an approval. Returns the proposal as made, its `diff.json` and
-/// `proposal.json` from then, and the catch-up's `diff.json`.
+/// Issues #1708 and #1798: a proposal and a real promote's catch-up over
+/// it. The policy allows the first three inputs and requires approval
+/// once catch-up includes the fourth. The refused promote saves that diff.
+/// Returns the proposal as made, its original `diff.json` and
+/// `proposal.json`, and the catch-up's `diff.json`.
 fn caught_up(
     p: &Proc,
     props: &Arc<Proposals>,
     dir: &std::path::Path,
 ) -> (Proposal, Vec<u8>, Vec<u8>, Vec<u8>) {
-    p.rt.block_on(
-        p.node
-            .set_policy(REVIEW_EVERY_CHANGE, audit(), false, p.owner()),
-    )
-    .unwrap();
+    let rules = r#"
+        [[rule]]
+        name = "review-larger-window"
+        when = "diff.summary.root_inputs > 3"
+        action = "require_approval"
+    "#;
+    p.rt.block_on(p.node.set_policy(rules, audit(), false, p.owner()))
+        .unwrap();
     for _ in 0..3 {
         p.http("a", "increment", "");
     }
     let prop = propose(p, props, "counter-step2", DiffOptions::default());
+    assert_eq!(prop.policy["outcome"], "allow");
     let branch = dir.join("branches").join(&prop.id);
     let made = std::fs::read(branch.join("diff.json")).unwrap();
     let before = std::fs::read(branch.join("proposal.json")).unwrap();
@@ -1533,8 +1537,8 @@ fn caught_up(
 /// Issue #1708: a proposal describes the `diff.json` on disk. A process
 /// that stops after a promote replaced `diff.json` and before it replaced
 /// `proposal.json` leaves the catch-up's diff beside the previous proposal.
-/// The proposal takes that file's hash, summary and verified LSN, and no
-/// sample, since its sample was the other diff's: as loaded, so a list
+/// The proposal takes that file's hash, summary, policy and verified LSN,
+/// and no sample, since its sample was the other diff's: as loaded, so a list
 /// shows it, and on a read in a running process whose record went ahead of
 /// its file. `diff show` then prints the hash of the body it shows, and an
 /// approval and an approval request name that file.
@@ -1545,12 +1549,22 @@ fn a_proposal_takes_the_diff_file_saved_without_it() {
     let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
     let (prop, made, before, diff) = caught_up(&p, &props, dir.path());
     let branch = dir.path().join("branches").join(&prop.id);
+    let policy = props_get(&p, &props, &prop.id).policy;
+    assert_eq!(policy["outcome"], "require_approval");
 
     // In the running process, a record ahead of its file (a diff.json
     // write that failed after promote moved the record on): a read brings
     // the record back to the file, here the one the proposal was made with.
     std::fs::write(branch.join("diff.json"), &made).unwrap();
+    // A direct Markdown read can come before the proposal is reconciled.
+    let md = p.rt.block_on(props.diff(&prop.id, true, false)).unwrap();
+    assert!(
+        String::from_utf8(md)
+            .unwrap()
+            .contains("- Policy: **allow**")
+    );
     let got = props_get(&p, &props, &prop.id);
+    assert_eq!(got.policy, prop.policy);
     assert_eq!(
         (
             got.diff_hash.as_str(),
@@ -1579,6 +1593,7 @@ fn a_proposal_takes_the_diff_file_saved_without_it() {
     let verified = file["summary"]["verified_through_lsn"].as_u64().unwrap();
     assert!(verified > prop.verified_through_lsn, "{}", file["summary"]);
     let on_the_file = |got: &Proposal| {
+        assert_eq!(got.policy, policy);
         assert_eq!(
             (
                 got.diff_hash.as_str(),
@@ -1597,6 +1612,20 @@ fn a_proposal_takes_the_diff_file_saved_without_it() {
     on_the_file(
         &serde_json::from_slice(&std::fs::read(branch.join("proposal.json")).unwrap()).unwrap(),
     );
+    for rendered in [
+        p.rt.block_on(props.diff(&prop.id, true, false)).unwrap(),
+        p.rt.block_on(props.diff_summary(&prop.id)).unwrap(),
+    ] {
+        let markdown = String::from_utf8(rendered).unwrap();
+        let line = markdown
+            .lines()
+            .find(|l| l.starts_with("- Policy:"))
+            .unwrap();
+        assert!(
+            line.contains("require_approval") && line.contains("review-larger-window"),
+            "{line}"
+        );
+    }
     let got = props_get(&p, &props, &prop.id);
     on_the_file(&got);
     assert_eq!(got.status, "evaluated");
@@ -1697,7 +1726,7 @@ fn an_approval_recovered_for_a_diff_saved_without_its_proposal_holds_for_that_di
         ("approved", hash.as_str())
     );
 
-    // Main moves on, and the policy still wants an approval for any change:
+    // Main moves on, and the policy still wants an approval:
     // the catch-up diff is not the approved file, and the approval has no
     // sample to cover it with.
     p.http("a", "increment", "");
