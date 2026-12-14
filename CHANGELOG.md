@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cross-shard resends report when to retry (#1830).** `kronik dead-letters
+  resend` warns that a resend may have run only when the shard's reply
+  was lost or unreadable. A failed connection, a refusal before the
+  resend started and a dry run no longer carry that warning.
+
 - **Cluster members can leave together (#1827).** Two departing voters
   could keep handing a shard to each other. A departing leader now hands
   it only to a voter that is staying and has caught up. Until then it
