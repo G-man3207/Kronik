@@ -55,6 +55,8 @@ prost-build = "0.14.4"
 # Pure-Rust protobuf compiler for build scripts: no `protoc` on build hosts.
 protox = "0.10.0"
 thiserror = "2"
+# Contract literals use the RFC 3339 and calendar parsers already built for X.509.
+time = { version = "0.3", default-features = false, features = ["macros", "parsing"] }
 blake3 = { version = "1.8", features = ["zeroize"] }
 chacha20 = { version = "0.10.2", default-features = false, features = ["rng"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
