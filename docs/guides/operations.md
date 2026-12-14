@@ -2423,10 +2423,12 @@ file's size and BLAKE3 hash. The daemon takes one:
   built-in secret's value reaches the bucket only inside a snapshot (see
   [Shipping to object storage](#shipping-to-object-storage)).
 
-A newest snapshot that still holds SQL rows an erasure deletes, as v0.6.1
-and v0.6.5 could take one while the erasure waited for an open SQL turn,
-counts as a change: the next interval or stop takes a new one once the
-erasure's deletes have committed, and the old one is deleted (#1661).
+In v0.6.1 and v0.6.5 a snapshot could record an erasure while an open SQL
+turn still held up the deletion of the subject's rows. If the newest
+snapshot still holds those rows, the next interval or stop takes a new
+one once the deletes have committed (#1661). After publishing a snapshot,
+the daemon removes all such copies from the local list, even if more
+turns have run since the erasure (#1761).
 
 `kronik snapshot list` shows them, newest first. `kronik integrity` prints
 the applied LSN, the state hash and a hash of the log, which is how a
