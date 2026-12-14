@@ -21,9 +21,9 @@ use crate::manager::Isolation;
 use crate::oci;
 use crate::runtime::{Runtime, container_id, run_quick};
 
-/// Bump when the bundle layout Kronik writes changes, so old bundles are
-/// rebuilt.
-const BUNDLE_FORMAT: u32 = 1;
+/// Bump when the layout or unpacking rules change. Format 1 could apply
+/// a whiteout to the wrong file for a non-UTF-8 name (#1788).
+const BUNDLE_FORMAT: u32 = 2;
 /// The pids limit of every sandbox (not in the record in v0.1).
 pub(crate) const PIDS_LIMIT: i64 = 1024;
 /// Short runtime commands (kill, delete, list).
@@ -1615,6 +1615,23 @@ mod tests {
         for dir in parent.ancestors().take(2) {
             let _ = std::fs::remove_dir(dir);
         }
+    }
+
+    #[test]
+    fn a_bundle_from_before_bytewise_whiteouts_is_stale_even_for_the_same_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            data: tmp.path().join("foreign"),
+            run: tmp.path().join("run"),
+        };
+        let bundle = paths.bundle("echo");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let marker = bundle.join(".kronik-bundle");
+        let digest = crate::blobs::sha256_digest(b"manifest");
+        std::fs::write(&marker, format!("format 1\nimage {digest}\n")).unwrap();
+        assert!(!bundle_current(&paths, "echo", &digest));
+        std::fs::write(&marker, bundle_marker(&digest)).unwrap();
+        assert!(bundle_current(&paths, "echo", &digest));
     }
 
     /// A layer that changed on disk and kept its size: a start that is going
