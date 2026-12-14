@@ -1728,7 +1728,10 @@ impl StateDb {
     /// it, and before it copies a snapshot. At one applied LSN the mark is
     /// fixed, so the result is the same however often it runs.
     pub fn expire_ingress(&mut self, ttl_ms: u64) -> Result<(), StoreError> {
-        let before = self.time_hwm()?.saturating_sub(ttl_ms);
+        self.expire_ingress_before(self.time_hwm()?.saturating_sub(ttl_ms))
+    }
+
+    pub(crate) fn expire_ingress_before(&mut self, before: u64) -> Result<(), StoreError> {
         if !self.has_ingress_before(before)? {
             return Ok(());
         }
