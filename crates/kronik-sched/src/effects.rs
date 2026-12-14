@@ -1797,6 +1797,11 @@ impl TurnFx {
             .monotonic()
             .saturating_sub(started)
             .as_micros() as u64;
+        // On a shard above 0 the same TooLarge can come from the cluster
+        // port, even when the body fits the turn's limit (#1741). Keep the
+        // error code and the limit in the diagnostic for replay.
+        let may_be_port_limit =
+            foreign && self.node.shard() != 0 && matches!(res, Ok(Err(NetError::TooLarge)));
         // The guest sees the answer as a re-run will (from the scrubbed
         // recording): without the values of every secret known so far,
         // inserted or revealed (I8, I1).
@@ -1898,6 +1903,11 @@ impl TurnFx {
                     .min(u64::from(kronik_log::MAX_RECORD)) as usize,
             )?,
         };
+        if may_be_port_limit {
+            rec.error.push_str(
+                " (the foreign request or response may instead be too large for the cluster port)",
+            );
+        }
         // With its headers (or a long error text) the result may still not
         // fit in what is left of the turn's record: then it is too large for
         // this turn, as a body over the cap is, and the guest never sees it.

@@ -203,7 +203,14 @@ fn route(request: &Request, data_dir: &Path) -> (Response, Option<i32>) {
         "/info" if get => info(),
         "/egress" if get => egress(request),
         "/env" if get => env(request),
-        "/data" if get => data(data_dir),
+        "/data" if get => {
+            let mut response = data(data_dir);
+            // A counted call whose answer, with framing, exceeds the cluster port.
+            if response.status == 200 && request.query("large").as_deref() == Some("1") {
+                response.body.resize(64 << 20, b' ');
+            }
+            response
+        }
         "/exit" if method == "POST" => {
             let code = request.query("code").unwrap_or_else(|| "0".into());
             return match code.parse::<i32>() {

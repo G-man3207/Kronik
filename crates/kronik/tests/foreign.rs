@@ -15,6 +15,8 @@
 #[path = "support/bao.rs"]
 mod bao;
 mod common;
+#[path = "support/two_shards.rs"]
+mod two_shards;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -343,6 +345,81 @@ fn actor_cgroup(daemon: &Daemon, runsc_root: &Path, name: &str) -> std::path::Pa
     Path::new("/sys/fs/cgroup")
         .join(parent.trim_start_matches('/'))
         .join(kronik_foreign::container_id(name))
+}
+
+/// #1741: shard 1 calls the sandbox on the other member. The effect limits
+/// allow the body, but the answer with its headers exceeds the cluster port.
+#[test]
+fn a_foreign_answer_too_large_for_the_cluster_port_runs_once() {
+    use kronik_core::ids::{ActorRef, shard_of};
+
+    if !should_run() {
+        return;
+    }
+    let root = tempfile::Builder::new()
+        .prefix("kronik-foreign-shards-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let _cleanup = Cleanup(root.path().join("one"));
+    let mut first = two_shards::first_member(root.path());
+    let _second = two_shards::second_member(root.path(), &first);
+    let wasm = base64::engine::general_purpose::STANDARD
+        .encode(std::fs::read(Path::new(ROOT).join("tests/guests/counter.wasm")).unwrap());
+    first.api(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "foreign test"}),
+    );
+    let image = format!("oci-layout:{}", layout().canonicalize().unwrap().display());
+    first.api(
+        "POST",
+        "/v1/foreign",
+        json!({"name": "echo", "image": image, "port": 8080, "reason": "foreign test"}),
+    );
+    first.api(
+        "POST",
+        "/v1/grants",
+        json!({"kind": "counter", "capability": "foreign:echo", "reason": "foreign test"}),
+    );
+    first.api(
+        "POST",
+        "/v1/limits",
+        json!({"kind": "counter", "effect_response_bytes": 65 << 20,
+               "effect_bytes_per_turn": 66 << 20, "reason": "foreign test"}),
+    );
+    let actor = (0..64)
+        .map(|i| ActorRef::new("counter", format!("k{i}")).unwrap())
+        .find(|actor| shard_of(actor, 2) == 1)
+        .unwrap();
+    let path = format!("/v1/actors/counter/{}", actor.key);
+    let fetch = |url: &str| {
+        let v = first.api(
+            "POST",
+            &format!("{path}/messages"),
+            json!({"name": "fetch-ok", "text": format!("GET foreign://echo/{url}"),
+                   "reason": "foreign test"}),
+        );
+        assert!(v["turn_id"].as_str().unwrap().starts_with("main:1:"), "{v}");
+        v["reply"]["text"].as_str().unwrap().to_owned()
+    };
+    let reply = fetch("data?large=1");
+    assert_eq!(reply, "error FetchError::TooLarge");
+    let history = first.api("GET", &format!("{path}/history"), Value::Null);
+    let effects = &history["turns"][0]["effects"];
+    assert_eq!(effects.as_array().unwrap().len(), 1, "{history}");
+    assert_eq!(effects[0]["kind"], "foreign.http", "{history}");
+    assert_eq!(effects[0]["status"], "too_large", "{history}");
+    assert!(
+        effects[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cluster port"),
+        "{history}"
+    );
+    // Both calls increment the same counter. The small answer comes back
+    // intact, and shows that the large one ran exactly once.
+    assert_eq!(fetch("data"), r#"200 {"count":2}"#);
+    first.term();
 }
 
 #[test]

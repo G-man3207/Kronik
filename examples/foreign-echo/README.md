@@ -21,7 +21,7 @@ foreign-echo [--listen ADDR] [--data-dir DIR]     defaults: 0.0.0.0:8080, /data
 | `POST /exit?code=N` | `200 {"exit":N}`, then the process exits with status N (0 to 255) |
 | `GET /egress[?target=host:port...]` | `{"attempts":[{"target","proto","ok","error"}],"succeeded":N}`: TCP connects to public, IPv6, metadata and Docker bridge addresses and every `target`, UDP DNS queries to 8.8.8.8 and 1.1.1.1, a resolver lookup of example.com. Each attempt times out after 1 s; they run in parallel. Inside a sandbox `succeeded` should be 0. |
 | `GET /env?name=X` | `{"name","set","len","sha256"}`: the length and SHA-256 of the value, never the value |
-| `GET /data` | increments `DIR/count` and answers `{"count":N}`; `500` if the directory is not writable |
+| `GET /data` | Increments `DIR/count` and answers `{"count":N}`. With `?large=1` the JSON is padded with spaces to 64 MiB. Returns `500` if the directory is not writable. |
 
 Anything else is a `404` (or `405` for a known path with another method) with
 a JSON body. Connections are kept alive (`Content-Length` bodies only); a

@@ -977,6 +977,8 @@ A message, a call or `kronik send` for an actor on a shard that another member l
 
 When another member leads the shard, a read of an actor, a turn or a page of dead letters carries shard 0's scrub inventory so the leader can remove secrets from its answer. The whole request must fit in 64 MiB. Secret names and protobuf framing count too, so even values totaling just under 64 MiB can trigger this code. Repeating the same read with the same inventory will fail while it crosses the cluster port. Reads served on the same member avoid this limit.
 
+For a `foreign://` call to another member, the encoded request and response must each fit in 64 MiB, including headers and framing. A size refusal reaches the actor as `too-large` and appears in history as `too_large`. The sandbox has already run if its response was too large. Retrying can repeat its work. Return less data per call. The same port limit applies to requests and answers between members for connections and privacy operations.
+
 A follower forwarding a request to the leader's gateway refuses a response larger than 64 MiB with this code and does not keep reading it. The leader may already have answered. Send that request to the member that leads shard 0 to receive it.
 
 Shard 0's leader reads the records of a shard that another member leads for a page of `GET /v1/events` and for a webhook of that shard's source. That answer may hold one record of the log's 128 MiB record limit. A larger answer gets this code rather than `NOT_LEADER`, and the webhook's stream waits at that record, with this code as its last error in `kronik events webhooks status`, until a replay or a restart instead of asking for it again.

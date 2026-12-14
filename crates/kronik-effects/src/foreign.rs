@@ -51,7 +51,8 @@ pub trait ForeignHost: Send + Sync + 'static {
     /// Sends one request to `req.url` (`foreign://<name>/...`). Errors follow
     /// [`NetError`]: `Connect` when the request never reached the sandbox
     /// (the message starts with `FOREIGN_UNAVAILABLE:`), `Io` when the
-    /// outcome is unknown, `TooLarge` past `max_response_bytes`.
+    /// outcome is unknown, `TooLarge` past `max_response_bytes` or when
+    /// the encoded request or response exceeds the cluster port's limit.
     fn http(
         &self,
         name: &str,
