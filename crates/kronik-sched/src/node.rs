@@ -264,6 +264,14 @@ struct Job {
     born: Born,
 }
 
+/// What identifies a queued message or timer within one actor's rebased
+/// state. A replayed send can have a different LSN.
+#[derive(PartialEq, Eq, Hash)]
+enum StateJob<'a> {
+    Message(&'a str),
+    Timer(u64, u64),
+}
+
 impl Job {
     /// The callee turn of a `call` whose caller still waits for it: it runs
     /// while the turn gate drains so that the calling turn can finish (ADR
@@ -291,16 +299,22 @@ impl Job {
 
     /// A message from the mailbox or a timer: replaced by the rebased
     /// mailbox and timers at a rebase switch.
-    fn is_state_job(&self) -> bool {
-        self.rerun.is_none()
-            && match &self.input.kind {
-                Some(pb::input::Kind::Message(m)) => matches!(
+    fn state_job(&self) -> Option<StateJob<'_>> {
+        if self.rerun.is_some() {
+            return None;
+        }
+        match self.input.kind.as_ref()? {
+            pb::input::Kind::Message(m)
+                if matches!(
                     pb::MessageSource::try_from(m.source),
                     Ok(pb::MessageSource::Actor | pb::MessageSource::Compensation)
-                ),
-                Some(pb::input::Kind::Timer(_)) => true,
-                _ => false,
+                ) =>
+            {
+                Some(StateJob::Message(&m.message_id))
             }
+            pb::input::Kind::Timer(t) => Some(StateJob::Timer(t.timer_id, t.due_ms)),
+            _ => None,
+        }
     }
 }
 
@@ -2326,8 +2340,8 @@ impl Node {
     /// the rebased state no longer has (m13-rebase §3). The rebased messages
     /// and the timers already due are queued as a start queues them: ahead
     /// of each message, the timers due by when it was released (#1653). A
-    /// root input that waited behind a timer the rebased state still has is
-    /// queued right behind it again (#1654).
+    /// root input stays behind the messages and timers it followed that
+    /// the rebased state still has (#1654, #1749).
     pub(crate) fn reload_after_rebase(&self) -> Result<(), ApiError> {
         let resends: Vec<Lsn> = lock(&self.actors)
             .values()
@@ -2374,29 +2388,28 @@ impl Node {
                 order.push(Restored::Message(Box::new(row)));
             }
             order.extend(w.take_due(now).into_iter().map(Restored::Timer));
-            let fires: HashMap<(ActorRef, u64, u64), usize> = order
+            let positions: HashMap<_, _> = order
                 .iter()
                 .enumerate()
-                .filter_map(|(i, restored)| match restored {
-                    Restored::Timer(timer) => Some((timer.clone(), i)),
-                    Restored::Message(_) => None,
+                .map(|(i, restored)| {
+                    let key = match restored {
+                        Restored::Timer((actor, id, due)) => (actor, StateJob::Timer(*id, *due)),
+                        Restored::Message(row) => (&row.to, StateJob::Message(&row.message_id)),
+                    };
+                    (key, i)
                 })
                 .collect();
             // Root inputs to queue right after the item of `order` they follow.
             let mut behind: HashMap<usize, Vec<(ActorRef, Job)>> = HashMap::new();
             for (actor, slot) in lock(&self.actors).iter_mut() {
-                // The last in `order` of the timers queued ahead of this job.
+                // The last in `order` of the messages and timers ahead of this job.
                 let mut after = None;
                 for job in std::mem::take(&mut slot.queue) {
-                    if let Some(pb::input::Kind::Timer(t)) = &job.input.kind
-                        && job.is_state_job()
-                    {
-                        let fire = fires.get(&(actor.clone(), t.timer_id, t.due_ms));
-                        after = after.max(fire.copied());
+                    if let Some(key) = job.state_job() {
+                        after = after.max(positions.get(&(actor, key)).copied());
                         continue;
                     }
                     match job.resend_of() {
-                        _ if job.is_state_job() => {}
                         Some(lsn) if gone_letters.contains(&lsn) => gone.push((lsn, job)),
                         _ => match after {
                             Some(i) => behind.entry(i).or_default().push((actor.clone(), job)),

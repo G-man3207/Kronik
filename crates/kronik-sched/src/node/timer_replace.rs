@@ -1,7 +1,7 @@
 //! #228: a fire already taken must not run, or delete, a later schedule of
 //! the same timer id. Cancel still suppresses the taken fire. Also what a
 //! start and a rebase reload do with the timers `state.db` holds (#1243,
-//! #1653, #1654, #1745, #1746).
+//! #1653, #1654, #1745, #1746, #1749).
 
 use std::time::Duration;
 
@@ -798,6 +798,66 @@ async fn a_rebase_reload_restores_a_held_compensation_with_its_original_lsn() {
     assert_eq!(queued(&node, &a), RELEASE_ORDER);
     let actors = super::lock(&node.actors);
     assert_eq!(actors[&a].queue[3].born, super::Born::Lsn(caller_lsn));
+}
+
+/// #1749: each HTTP read must see exactly the increments that were queued
+/// ahead of it when the switch replaced the mailbox.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebase_reload_keeps_roots_in_order_with_mailbox_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(env(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    node.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    let actor = ActorRef::parse("counter/a").unwrap();
+    node.commit(sending("first", "a", 100, 120)).await.unwrap();
+    node.commit(sending("second", "a", 150, 170)).await.unwrap();
+    let mut messages = node.store().db().mailbox().unwrap().into_iter();
+    let get = |id: &str| {
+        let input = pb::Input {
+            kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                method: "GET".into(),
+                path: "/counter/a".into(),
+                body: Some(pb::Body {
+                    value: Some(pb::body::Value::Inline(pb::Sealable::new_plain(None, b""))),
+                }),
+                ..Default::default()
+            })),
+        };
+        let origin = super::OperationOrigin::Internal;
+        node.start_root(actor.clone(), id.into(), input, None, origin)
+    };
+    let ahead = get("ahead");
+    node.enqueue_mailbox(messages.next().unwrap());
+    let between = get("between");
+    node.enqueue_mailbox(messages.next().unwrap());
+    let behind = get("behind");
+    let order = ["ahead", "message@100", "between", "message@150", "behind"];
+    assert_eq!(queued(&node, &actor), order);
+    node.reload_after_rebase().unwrap();
+    assert_eq!(queued(&node, &actor), order);
+
+    drop(drain);
+    for (reply, expected) in [(ahead, b"0"), (between, b"1"), (behind, b"2")] {
+        let result = reply.await.unwrap().unwrap();
+        let Some(pb::outcome::Output::Http(response)) = result.outcome.output else {
+            panic!("expected an HTTP response: {result:?}");
+        };
+        assert_eq!(
+            response.body.unwrap().value,
+            Some(pb::body::Value::Inline(pb::Sealable::new_plain(
+                None, expected
+            )))
+        );
+    }
 }
 
 /// #1654: a rebase reload queues the rebased mailbox and the timers already
