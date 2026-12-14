@@ -424,8 +424,11 @@
       selected.append(element("p", "Loading turns…"));
       const query = new URLSearchParams({ limit: "50" });
       if (before !== undefined) query.set("before", before);
+      // fetch removes whole dot segments, even %2E and %2E%2E. History
+      // accepts an encoded slash prefix for just these two keys (#1723).
+      const key = actor.key === "." || actor.key === ".." ? `%2F${actor.key}` : encodeURIComponent(actor.key);
       // A load a newer one replaced neither fills the section nor reports its failure (#1720).
-      const data = await request(`/v1/actors/${encodeURIComponent(actor.kind)}/${encodeURIComponent(actor.key)}/history?${query}`, { signal }).catch((error) => { if (current === selection) throw error; });
+      const data = await request(`/v1/actors/${encodeURIComponent(actor.kind)}/${key}/history?${query}`, { signal }).catch((error) => { if (current === selection) throw error; });
       if (current !== selection) return;
       const noOlderTurns = before !== undefined && !data.turns.length;
       if (noOlderTurns) {

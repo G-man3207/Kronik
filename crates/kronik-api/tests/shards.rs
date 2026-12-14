@@ -51,7 +51,7 @@ impl ApiShards for Shards {
     }
 
     fn remote(&self, actor: &ActorRef) -> Option<u32> {
-        actor.key.starts_with("one").then_some(1)
+        (actor.key.starts_with("one") || actor.key == "..").then_some(1)
     }
 
     fn read(
@@ -257,6 +257,54 @@ async fn send(api: &Api, actor: &str, name: &str) -> Value {
     .await;
     assert_eq!(s, 200, "{v}");
     v
+}
+
+/// #1723: a browser cannot send a dot segment, even percent-encoded.
+/// Read `.` locally and `..` through shard 0, with the original keys used
+/// for the writes and the browser spellings for the reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dot_key_history_reaches_the_right_actor_and_shard() {
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node0 = start_node(dir0.path()).await;
+    let node1 = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        dir1.path(),
+        NodeConfig {
+            shard: 1,
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (local, remote) = (Api::new(node0.clone()), Api::new(node1.clone()));
+    for api in [&local, &remote] {
+        let deploy = json!({"wasm_base64": wasm("counter"), "reason": "deploy"});
+        let (s, v) = call(api, "POST", "/v1/deployments", deploy).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    let api = Api::new(node0.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![node0, node1],
+        records: AtomicUsize::new(0),
+    }));
+    for (owner, key, segment) in [
+        (&local, "history", "history"),
+        (&local, ".", "%2F."),
+        (&remote, "..", "%2F.."),
+        (&local, "%252F.", "%252F."), // literal `%2F.`, not `.`
+        (&local, "a+b", "a%2Bb"),
+    ] {
+        let sent = send(owner, &format!("counter/{key}"), "increment").await;
+        let path = format!("/v1/actors/counter/{segment}/history?limit=1");
+        let (s, v) = call(&api, "GET", &path, Value::Null).await;
+        assert_eq!(s, 200, "{path}: {v}");
+        assert_eq!(v["turns"][0]["turn_id"], sent["turn_id"], "{path}: {v}");
+    }
+
+    // No general slash escape, and no new spelling on other routes.
+    for path in ["/v1/actors/counter/%2Fa/history", "/v1/actors/counter/%2F."] {
+        let (s, v) = call(&api, "GET", path, Value::Null).await;
+        assert_eq!(s, 400, "{path}: {v}");
+    }
 }
 
 /// #1809: the caller and callee are both on shard 1. Follow the links

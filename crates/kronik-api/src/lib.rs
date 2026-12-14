@@ -244,6 +244,22 @@ fn decode_path(s: &str) -> Option<String> {
     kronik_core::http::percent_decode(s, false)
 }
 
+/// Browsers remove `.` and `..` path segments even when percent-encoded.
+/// History accepts `%2F.` and `%2F..` instead: `/` cannot occur in a key.
+/// Resolve these after the single percent decode, both before choosing a
+/// shard and when the owning shard reads the original path (#1723).
+fn route_segments(decoded: &[String]) -> Vec<&str> {
+    let mut segments: Vec<_> = decoded.iter().map(String::as_str).collect();
+    if let ["v1", "actors", _, key, "history"] = segments.as_mut_slice() {
+        *key = match *key {
+            "/." => ".",
+            "/.." => "..",
+            other => other,
+        };
+    }
+    segments
+}
+
 /// Percent-decodes a query name or value, where `+` stands for a space
 /// (`application/x-www-form-urlencoded`).
 fn decode_query(s: &str) -> Option<String> {
@@ -1108,7 +1124,7 @@ impl Api {
                 .skip(1)
                 .map(|s| decode_path(s).ok_or_else(|| bad(format!("invalid path segment {s:?}"))))
                 .collect::<Result<_>>()?;
-            let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            let segs = route_segments(&segs);
             let q = Query::parse(query)?;
             match segs.as_slice() {
                 ["v1", "actors", kind, key] => self.inspect(kind, key, pii),
@@ -1229,7 +1245,7 @@ impl Api {
             .skip(1)
             .map(|segment| decode_path(segment).ok_or_else(|| bad("invalid API path")))
             .collect::<Result<Vec<_>>>()?;
-        let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
+        let segments = route_segments(&segments);
         Ok(auth::required_scope(&req.method, &segments))
     }
 
@@ -1701,7 +1717,7 @@ impl Api {
             .skip(1)
             .map(|s| decode_path(s).ok_or_else(|| bad(format!("invalid path segment {s:?}"))))
             .collect::<Result<_>>()?;
-        let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        let segs = route_segments(&segs);
         caller.require(auth::required_scope(&req.method, &segs))?;
         if let Some(shards) = &self.shards
             && req.method == "GET"
