@@ -142,6 +142,13 @@ pub(crate) fn component_hash(name: &str) -> Result<&str, ShipError> {
         })
 }
 
+/// Restore and prune recognize only the 20-digit snapshot directories the
+/// shipper writes. Formatting the LSN again must give the same directory.
+pub(crate) fn snapshot_lsn(dir: &str) -> Option<Lsn> {
+    let lsn = dir.parse::<Lsn>().ok()?;
+    (dir == format!("{lsn:020}")).then_some(lsn)
+}
+
 /// The start LSN in the name of a segment object (without its `.zst`): the
 /// log's own rule, `<20 digits>.seg`, which is what `ship_once` uploads. A
 /// name the log would not open is not part of the restored log, so it is

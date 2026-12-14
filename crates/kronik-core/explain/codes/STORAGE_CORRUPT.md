@@ -10,6 +10,8 @@ To fix it, stop the daemon and keep the data directory as it is; do not delete o
 
     kronik restore --from s3://bucket/kronik
 
+If `kronik restore` reports that a snapshot manifest declares a different LSN from its directory, it stops before replacing any files. Recover the matching manifest and snapshot files from an intact backup before trying again.
+
 The message "state is at lsn N, but the log starts at M (compacted)" is a different case and does not mean corruption: an actor database that has not changed for longer than `[retention] history` is behind the log that retention kept. Releases up to v0.4.0 can stop at the start for this; the fix raises those databases before it deletes log, and repairs such a directory at the next start from the newest snapshot the retained log reaches. `kronik upgrade check` reports it before the restart, including for an actor database a running daemon holds: that applied LSN is read without taking the daemon's lock. If the database cannot be read, the check does not pass. See "A start that stops at the log's start" in the operations guide.
 
 When startup needs a snapshot, it checks the log's end before replacing any database. A torn active header that recovery can recreate leaves the log ending just before that segment. If no snapshot fits the retained log, or the active segment cannot be read or decoded, startup and `kronik upgrade check` report the problem. Keep the existing databases and restore a matching log and snapshot into a fresh directory.

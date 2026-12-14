@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Restore checks snapshot directory names (#1815).** A stray directory
+  in the bucket could stop a restore or supply another snapshot's file
+  list. `kronik restore` now ignores directories outside the shipper's
+  20-digit LSN format and reports `STORAGE_CORRUPT` if a manifest's LSN
+  disagrees with its directory.
+
 - **Deploy and recovery share one program per code hash (#1772).**
   Two callers could write the same temporary file, leaving one writer
   active after Wasmtime had mapped it. Kronik now closes each file
