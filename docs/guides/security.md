@@ -365,15 +365,17 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
   key, so it does not confirm a guess of private text, and checking it
   (`kronik audit verify`) needs the master key. Subject masking handles
   case, percent encoding and identifier boundaries.
-  If the inventory cannot be loaded, privacy-sensitive API projections
-  return 503 `SECRET_UNAVAILABLE` and both exporters stall preparation
-  without cursor advance. A mutation waits for a rebuild in flight (at
-  most `[secrets] fetch_timeout` plus 5 s) and records its reason; only a
-  wait that runs out withholds the audit text, and a mutation does not
-  wait while the rebuilds fail. Unrelated
-  node work remains usable. Complete retained external/deleted-version
-  coverage across restart remains M23 work; current local inventory is
-  not evidence that this is closed.
+  Since v0.5.0 the node can rebuild the secret inventory after a restart
+  using retained copies of deleted built-in versions and encrypted,
+  scrub-only copies of recorded external versions
+  ([ADR 0082, amended 2026-12-04](../adr/0082-what-leaves-the-node.md#amendment-2026-12-04-the-retained-secret-inventory-is-complete)).
+  While the inventory is uncertified, privacy-sensitive API projections
+  return 503 `SECRET_UNAVAILABLE` and both exporters stall without advancing
+  their cursors. A mutation waits for a rebuild in flight for at most
+  `[secrets] fetch_timeout` plus 5 s. If the wait expires, it records
+  `[withheld: secrets could not be loaded]` in place of its reason. While
+  rebuilds keep failing, it records the placeholder without waiting.
+  Unrelated node work remains usable.
   Export rewind also records intent before its effect; intent is not a
   success claim. An owned task preserves the durable replay request after
   caller cancellation. Configuration observations remain source-audited

@@ -1973,10 +1973,10 @@ disk is measured for this with `[log] disk_reserve = "0B"` too. A sink
 that stays down shows in `kronik export status`, in
 `kronik_export_lag_records{stream="audit"}`, and in `kronik doctor`.
 
-**Checking a sink.** `kronik audit verify` (no daemon needed; it reads the
-data directory and the master key, which an erasure's `record_hash` is
-keyed with; as root against a nonroot installation it reads the key as root
-and the rest as the data directory's owner) compares a `file://` or `s3://` sink with the log: every
+**Checking a sink.** `kronik audit verify` reads the data directory and
+the master key without needing a running daemon. As root against a nonroot
+installation it reads the key as root and the rest as the data directory's
+owner. It compares a `file://` or `s3://` sink with the log. Every
 audited record must have its line, with no extra or conflicting line. It
 checks up to the audit cursor by default, prints what is missing, extra or
 conflicting, and exits 1 unless the sink is complete. A webhook cannot be
@@ -2007,8 +2007,8 @@ are not a heap bound. With both cursor exporters off, unreadable
 source-audited even if the cache is unavailable.
 
 The current exporter integration suite and actual binary restore/S3 checks
-exercise these control/checkpoint contracts. Physical fsync repair and
-complete retained external/deleted-version secret coverage are not implied.
+exercise these control/checkpoint contracts. They do not prove physical
+fsync repair.
 
 **What leaves the node** (ADR 0082): the line's action, token id, reason,
 wall time, epoch, record hash and plain facts (kinds and code hashes,
@@ -2017,27 +2017,38 @@ fork and proposal ids, a foreign image's digest). Never a secret value, a
 token, a message body, a subject id or a sealed value: a subject is `s:`
 plus 12 hex of its keyed hash, actor keys follow `[otel] actor_keys`.
 Free text, names and spans are scrubbed for secret values and token
-spellings; canonical audit hashing withholds free text. Subject masking
-handles case, percent encoding and identifier boundaries. Never put
-personal data in `--reason`. If secret inventory is unavailable,
-privacy-sensitive API projections return 503 `SECRET_UNAVAILABLE` and
-both exporters stall preparation without cursor advance. A mutation that
-begins while the inventory is retired and a rebuild is restoring it, as
-right after a change to a secret, waits for that rebuild, for `[secrets]
-fetch_timeout` plus 5 s at most, and records its reason; only a wait that
-runs out records `[withheld: secrets could not be loaded]` in its place.
-While a backend is down and the rebuilds fail, a mutation does not wait:
-once the inventory in use has expired, it records the placeholder at
-once. Unrelated node work remains usable. Complete retained
-external/deleted-version coverage across restart remains M23 work, not a
-guarantee of the current local inventory.
+spellings. Subject masking handles case, percent encoding and identifier
+boundaries. Never put personal data in `--reason`.
 
-Verification accepts exact source-derived legacy v1 lines alongside v2,
-validates known schema/hash/identity, and counts mixed retries as one
-logical item. Only trusted source restores authorize superseding cuts,
-never sink-provided lines. `restore.through_lsn` and `audit.gap.from`/`to`
-are validated action-specific `u64` positions: v2 JSON numbers, legacy
-v1 decimal strings; other text gets no key-name exemption.
+In `kronik.audit/v3`, `record_hash` starts with `b3k:v3:`. This keyed
+BLAKE3 hash covers the record kind byte and the canonical record,
+including the scrubbed free text in reasons and details. The node derives
+the hash key from the master key, so the hash cannot confirm a guess
+about private text. `kronik audit verify` needs the master key to check
+each v3 line.
+
+Since v0.5.0 the node can certify the inventory of every secret version
+the retained log, state and snapshots can hold, even after a restart.
+It keeps deleted built-in versions and an encrypted, scrub-only copy of
+each recorded external version in `keys/secrets.db`
+([ADR 0082, amended 2026-12-04](../adr/0082-what-leaves-the-node.md#amendment-2026-12-04-the-retained-secret-inventory-is-complete)).
+
+While the inventory is uncertified, privacy-sensitive API projections
+return 503 `SECRET_UNAVAILABLE` and both exporters stall without advancing
+their cursors. A mutation waits up to `[secrets] fetch_timeout` plus 5 s
+for a rebuild in progress, for example just after a secret changes.
+If the wait expires, it records `[withheld: secrets could not be loaded]`
+in place of its reason. If a backend outage keeps rebuilds from succeeding,
+mutations record the placeholder without waiting once the previous
+inventory expires. Unrelated node work remains usable.
+
+Verification accepts legacy v1 and v2 lines alongside v3, checks each
+schema, hash and identity against the source record, and counts mixed
+retries as one logical item. Only trusted source restores authorize
+superseding cuts, never sink-provided lines. `restore.through_lsn` and
+`audit.gap.from`/`to` are validated action-specific `u64` positions.
+They are JSON numbers in v3 and v2 and decimal strings in v1. Other text
+gets no key-name exemption.
 
 ### Logs
 

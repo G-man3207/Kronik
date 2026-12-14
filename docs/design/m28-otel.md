@@ -2,8 +2,10 @@
 
 Status: accepted design and implemented hardening. The 102-test exporter
 suite and the actual binary archive/restore proofs are described below.
-Complete retained external/deleted secret inventory across restart remains
-M23 work. Decisions are in ADRs 0080–0084.
+Since v0.5.0 the secret inventory includes deleted built-in versions and
+recorded external versions even after a restart (M23, see §4.3 and the
+[2026-12-04 amendment to ADR 0082](../adr/0082-what-leaves-the-node.md#amendment-2026-12-04-the-retained-secret-inventory-is-complete)).
+Decisions are in ADRs 0080–0084.
 
 B2 (trace and metrics export) is implemented, with these refinements:
 - The open-turn set (§3.1) also decides links into other traces: a link
@@ -624,16 +626,21 @@ One object per line, UTF-8, `\n`-terminated, keys in this order:
     token spellings at recording and export. Subject masking handles
     case, percent encoding and identifier boundaries.
   - `reason` is capped at 4 KiB (`"reason_truncated":true` marks an export
-    cut); the API rejects longer reasons with `BAD_REQUEST`.
-  - Unavailable inventory gives privacy-sensitive API projections HTTP
-    503 `SECRET_UNAVAILABLE` and exporter preparation stalls without
-    cursor advance. A mutation waits for a rebuild in flight (at most
-    `[secrets] fetch_timeout` plus 5 s) and records its reason; only a
-    wait that runs out records the safely withheld text, and it does not
-    wait while the rebuilds fail.
-  - Current LocalSecretStore inventory does not close complete retained
-    external/deleted-version coverage across restart; that remains M23
-    work. Do not put personal data in reasons.
+    cut); the API rejects longer reasons with `BAD_REQUEST`. Do not put
+    personal data in reasons.
+  - Since v0.5.0 the node certifies every secret version the retained log,
+    state and snapshots can hold, including deleted built-in versions.
+    It keeps an encrypted, scrub-only copy of each recorded external
+    version in `keys/secrets.db`. On restart a valid coverage watermark
+    lets it scan only the log after that point
+    ([ADR 0082, amended 2026-12-04](../adr/0082-what-leaves-the-node.md#amendment-2026-12-04-the-retained-secret-inventory-is-complete)).
+  - While the inventory is uncertified, privacy-sensitive API projections
+    return HTTP 503 `SECRET_UNAVAILABLE` and both exporters stall without
+    advancing their cursors. A mutation waits for a rebuild in flight for
+    at most `[secrets] fetch_timeout` plus 5 s. If the wait expires, it
+    records `[withheld: secrets could not be loaded]` in place of its
+    reason. While rebuilds keep failing, it records the placeholder
+    without waiting.
 - **Fixed fields:** `token_id` is the caller's token id (`token:<name>`,
   `unix:uid=<n>`, `kronik`, `system`), as the history shows it today.
   `at_wall_ms` is the audit's own `wall_time_ms`.
