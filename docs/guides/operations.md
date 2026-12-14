@@ -2471,7 +2471,11 @@ turn still held up the deletion of the subject's rows. If the newest
 snapshot still holds those rows, the next interval or stop takes a new
 one once the deletes have committed (#1661). After publishing a snapshot,
 the daemon removes all such copies from the local list, even if more
-turns have run since the erasure (#1761).
+turns have run since the erasure (#1761). It also checks older copies
+at startup and whenever it reuses a clean snapshot. If a check or delete
+fails, the daemon retries at the next snapshot interval, shutdown or
+start, even on an idle node (#1858). The shipper removes the corresponding
+remote copies on its next round.
 
 `kronik snapshot list` shows them, newest first. `kronik integrity` prints
 the applied LSN, the state hash and a hash of the log, which is how a

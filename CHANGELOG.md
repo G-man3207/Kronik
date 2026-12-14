@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Idle nodes retry snapshot cleanup after erasure (#1858).** A clean
+  snapshot could hide older copies that still held erased SQL rows.
+  The daemon now checks for those copies at startup and when it reuses
+  a clean snapshot, without writing a new one. The next shipping round
+  removes the corresponding remote copies.
+
 - **Subject requests no longer log a second, plain `Idempotency-Key`
   (#1658).** Privacy mode now seals the only copy in the log. On upgrade,
   run `kronik privacy reseal --reason 'remove old ingress keys'` on closed

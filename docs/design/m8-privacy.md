@@ -728,7 +728,10 @@ Where the code differs from the sections above:
   follows it (#1661). A turn can advance the applied LSN between that
   check and the copy. After publishing a cut, the node checks every other
   listed snapshot and discards any that still hold SQL rows their own
-  `state.db` records as erased (#1761).
+  `state.db` records as erased (#1761). The node repeats this check when
+  it reuses a clean snapshot, including at an idle interval or shutdown,
+  and at startup before shipping. This retries an interrupted or failed
+  cleanup even for a snapshot at the erasure's own LSN (#1858).
   `pick_base` will not use a snapshot
   from before an erasure. A fork the log itself still holds (the log
   starts at LSN 1) replays that log and is not outside retention. A fork

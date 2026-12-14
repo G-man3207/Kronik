@@ -1128,7 +1128,7 @@ impl Node {
         let applied = self.store().applied.get();
         if let Some((dir, newest)) = list(&storage.data_dir, &branch).pop()
             && newest.lsn == applied
-            && matches!(kronik_store::snapshot::holds_erased_sql(&dir), Ok(false))
+            && self.reuse_clean_head(&storage, &dir, newest.lsn).await
         {
             return Ok(newest);
         }
@@ -1165,6 +1165,17 @@ impl Node {
         // Foreign actors for forks, in step with snapshots (M14).
         self.checkpoint_foreign().await;
         Ok(manifest)
+    }
+
+    /// A clean head is already durable, but a stop after its marker or a
+    /// failed check or delete may have left an older copy to discard. Retry
+    /// under the snapshot lock even if no new cut will follow (#1858).
+    async fn reuse_clean_head(&self, storage: &StorageConfig, dir: &Path, lsn: Lsn) -> bool {
+        if !matches!(kronik_store::snapshot::holds_erased_sql(dir), Ok(false)) {
+            return false;
+        }
+        self.discard_erased_snapshots(storage, lsn).await;
+        true
     }
 
     /// The copy can finish past the LSN sampled for reuse. Once published,
@@ -1369,9 +1380,15 @@ impl Node {
         let store = self.store().clone();
         let retry = move || store.sql.retry_deferred_erasures();
         let _ = self.env.blocking("retry-deferred-erasures", retry).await;
+        let one = self.snapshot_lock.lock().await;
         if let Some((dir, newest)) = list(&storage.data_dir, self.branch()).pop() {
             let applied = self.store().applied.get();
-            let mut idle = applied <= newest.lsn;
+            // A head past the applied LSN (a forced restore can leave one,
+            // #1630) is not checked: a cut would not replace it.
+            if newest.lsn > applied {
+                return Ok(None);
+            }
+            let mut idle = applied == newest.lsn;
             if applied == newest.lsn + 1 {
                 self.reader()
                     .read(applied, applied, |c| {
@@ -1381,15 +1398,11 @@ impl Node {
                     .await
                     .map_err(|e| ApiError::new(ErrorCode::Internal, format!("log: {e}")))?;
             }
-            // A head past the applied LSN (a forced restore can leave one,
-            // #1630) is not checked: a cut would not replace it.
-            if idle && newest.lsn <= applied {
-                idle = matches!(kronik_store::snapshot::holds_erased_sql(&dir), Ok(false));
-            }
-            if idle {
+            if idle && self.reuse_clean_head(storage, &dir, newest.lsn).await {
                 return Ok(None);
             }
         }
+        drop(one);
         self.snapshot_configured(reason).await.map(Some)
     }
 
@@ -1494,7 +1507,7 @@ impl Node {
 
     /// At start: [`Node::after_erasure`] for an erasure whose older snapshots
     /// are still here, as a stop or a lost leadership left them (I7).
-    pub(crate) fn erasure_snapshot_at_start(&self) -> Result<(), ApiError> {
+    pub(crate) async fn erasure_snapshot_at_start(&self) -> Result<(), ApiError> {
         let Some(storage) = self.storage_config() else {
             return Ok(());
         };
@@ -1502,8 +1515,17 @@ impl Node {
         let Some(erased) = last.map_err(crate::node::store_err)? else {
             return Ok(());
         };
-        let older = |(_, m): &(PathBuf, Manifest)| m.lsn < erased;
-        if list(&storage.data_dir, self.branch()).iter().any(older)
+        let _one = self.snapshot_lock.lock().await;
+        let all = list(&storage.data_dir, self.branch());
+        // Finish a published cut's cleanup before the shipper starts. A
+        // mixed snapshot can be at the erasure's LSN, not before it.
+        if all.len() > 1
+            && let Some((dir, newest)) = all.last()
+            && (erased..=self.applied_lsn()).contains(&newest.lsn)
+        {
+            self.reuse_clean_head(storage, dir, newest.lsn).await;
+        }
+        if all.iter().any(|(_, m)| m.lsn < erased)
             && let Some(node) = self.me()
         {
             self.env.spawn("erasure-snapshot", async move {
