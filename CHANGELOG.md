@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Deploy and recovery share one program per code hash (#1772).**
+  Two callers could write the same temporary file, leaving one writer
+  active after Wasmtime had mapped it. Kronik now closes each file
+  before publishing it. A caller waiting for the same component reuses
+  the loaded program.
+
 - **SQL migrations read `_subject` from the new table layout (#1758).**
   If a migration moved the column and wrote rows in the same turn, Kronik
   could log those rows without a subject or under another column's value.
