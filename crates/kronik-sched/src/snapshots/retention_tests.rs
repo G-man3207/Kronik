@@ -108,6 +108,74 @@ async fn age(node: &Node) {
     }
 }
 
+/// A turn can advance the mark after the old, separate expiry step and
+/// another one while the copy is being published (#1762).
+#[test]
+fn ingress_expiry_uses_the_copied_mark_through_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        let storage = node.storage_config().unwrap();
+        node.deploy(
+            &std::fs::read(COUNTER).unwrap(),
+            audit(),
+            false,
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+        let store = node.store();
+        let ttl = node.cfg.ingress_ttl.as_millis() as u64;
+        let at_boundary = |key: &str| {
+            let db = store.db();
+            let mark = db.time_hwm().unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO ingress_keys
+                       (kind, key, idem_key, request_hash, lsn, logical_time_ms, outcome)
+                     VALUES ('counter', 'a', ?1, x'', 1, ?2, x'')",
+                    rusqlite::params![key, (mark - ttl) as i64],
+                )
+                .unwrap();
+            mark
+        };
+        let has = |s: &kronik_store::Store, key: &str| {
+            s.db().ingress("counter", "a", key).unwrap().is_some()
+        };
+        age(&node).await;
+        at_boundary("old");
+        store.db().expire_ingress(ttl).unwrap();
+        assert!(has(store, "old"));
+        age(&node).await;
+        let mark = at_boundary("edge");
+        let tmp = snapshots_dir(dir.path(), "main").join(".tmp-test");
+        let (m, _) = node
+            .write_snapshot(storage, "main", &tmp, "manual")
+            .unwrap();
+        let copy = kronik_store::Store::open_snapshot_in_memory(
+            &snapshots_dir(dir.path(), "main").join(dir_name(m.lsn)),
+        )
+        .unwrap();
+        assert_eq!(m.logical_time_ms, mark);
+        assert_eq!(copy.db().time_hwm().unwrap(), mark);
+        assert!(!has(&copy, "old"));
+        assert!(has(&copy, "edge"));
+        assert_eq!(copy.state_hash().unwrap(), m.state_hash);
+        let compactions = node.db_compactions();
+        node.compact(storage).unwrap();
+        assert_eq!(node.db_compactions(), compactions);
+        assert_eq!(m.state_hash, store.state_hash().unwrap());
+
+        // The pass that publishes the snapshot must not expire a second
+        // batch at a newer mark. An independent pass uses the live mark.
+        age(&node).await;
+        node.retain(storage, Some(m.logical_time_ms));
+        assert!(has(store, "edge"));
+        node.compact(storage).unwrap();
+        assert!(!has(store, "edge"));
+    });
+}
+
 /// Nothing to repair, and the data is there.
 fn assert_hello_survives(dir: &Path) {
     assert_eq!(prepare_state(dir, "main").unwrap(), None);

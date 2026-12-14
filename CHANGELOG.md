@@ -12,6 +12,12 @@ until the v1.0 compatibility promise takes effect.
   Erasing the intended subject could then leave those changesets readable.
   This fix applies to newly captured turns. It does not retag existing logs.
 
+- **Snapshots expire saved responses at the copied logical time
+  (#1762).** A turn that committed during a snapshot could leave an
+  expired response in the copy after retention deleted it from live
+  state. If expiry fails, Kronik now stops the snapshot and keeps the
+  previous one.
+
 - **Kronik removes local snapshots that still hold erased SQL rows
   (#1761).** Earlier releases could record an erasure in a snapshot
   before deleting the rows. If more turns ran before the next snapshot,

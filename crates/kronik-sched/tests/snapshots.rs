@@ -1035,6 +1035,64 @@ fn a_snapshot_holds_no_response_its_pass_deletes() {
     assert_eq!(snapshot.state_hash().unwrap(), m.state_hash);
 }
 
+/// A failed expiry must not publish the expired response under a new
+/// snapshot hash. The next pass can retry, and its copy can rebuild the
+/// state without bringing back the response (#1762).
+#[test]
+fn a_failed_ingress_expiry_leaves_the_previous_snapshot_in_place() {
+    let dir = tempdir();
+    let previous = {
+        let p = start(dir.path(), 48);
+        p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap()
+    };
+    let p = old_and_new_responses(dir.path(), Duration::from_millis(200));
+    let snapshot = || p.rt.block_on(p.node.snapshot("manual", p.owner()));
+    let markers = p.markers();
+    p.node
+        .store()
+        .db()
+        .conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_expiry BEFORE DELETE ON ingress_keys
+             BEGIN SELECT RAISE(ABORT, 'failed ingress expiry'); END;",
+        )
+        .unwrap();
+    let error = snapshot().unwrap_err();
+    assert!(error.message.contains("failed ingress expiry"), "{error:?}");
+    assert_eq!(p.markers(), markers);
+    assert_eq!(
+        p.node.snapshots().unwrap().last().unwrap().lsn,
+        previous.lsn
+    );
+    let root = dir.path().join("snapshots/main");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(idempotency_keys(p.node.store()), ["new", "old"]);
+
+    p.node
+        .store()
+        .db()
+        .conn()
+        .execute_batch("DROP TRIGGER fail_expiry")
+        .unwrap();
+    let m = snapshot().unwrap();
+    assert!(m.lsn > previous.lsn);
+    assert_eq!(idempotency_keys(p.node.store()), ["new"]);
+    assert_eq!(m.state_hash, p.node.store().state_hash().unwrap());
+    drop(p);
+
+    let branch = dir.path().join("branches/main");
+    for file in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(branch.join(file));
+    }
+    assert_eq!(
+        kronik_sched::snapshots::prepare_state(dir.path(), "main").unwrap(),
+        Some(m.lsn)
+    );
+    let p = start(dir.path(), 48);
+    assert_eq!(idempotency_keys(p.node.store()), ["new"]);
+    assert_eq!(p.node.store().state_hash().unwrap(), m.state_hash);
+}
+
 /// A rewind during delivery holds its cut until matching durable completion.
 #[test]
 fn a_rewind_holds_retention_past_a_batch_in_flight() {
