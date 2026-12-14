@@ -18,8 +18,9 @@ order (I1).
   says so.
 - A generator in `kronik-effects` covers the schema keywords listed in
   `docs/design/m12-simulators.md` §3.1 (`$ref` to components, `type`,
-  `properties`, `items`, `enum`, `const`, `format`, length and range bounds,
-  `oneOf`/`anyOf` first branch, `allOf` merge). Unsupported keywords are
+  `properties`, `required`, `items`, `enum`, `const`, `format`, length and range
+  bounds, `oneOf`/`anyOf` first branch, `allOf` merge). The merged object must
+  also satisfy `properties` and `required` beside `allOf`. Unsupported keywords are
   ignored, which can only make a value less specific, not invalid for the
   keywords covered.
 - Every choice draws from a BLAKE3 XOF keyed by `kronik.contract.v1`, the
