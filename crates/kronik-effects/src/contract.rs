@@ -325,14 +325,11 @@ impl Contract {
                     _ => {}
                 }
             }
-            // A later branch may have replaced an earlier property. Check
-            // the final object without changing the order or number of draws.
-            let merged = Value::Object(out);
-            if draw.over
-                || !all
-                    .iter()
-                    .all(|part| self.fits_branch(part, &merged, draw, depth + 1))
-            {
+            // Fill the siblings after the branches so a required name
+            // keeps the value a branch supplied. Check the final object
+            // against both the branches and the sibling properties.
+            let merged = self.fill_object(schema, draw, depth, out);
+            if draw.over || !self.fits_children(schema, &merged, draw, depth) {
                 draw.over = true;
                 return Value::Null;
             }
@@ -351,34 +348,7 @@ impl Contract {
             _ => "object",
         };
         match ty {
-            "object" => {
-                let mut out = Map::new();
-                let required: Vec<&str> = schema
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-                    // serde_json's map is ordered by key: name order.
-                    for (name, sub) in props {
-                        // An optional property that recurses is left out.
-                        if draw.on_path(sub) && !required.contains(&name.as_str()) {
-                            continue;
-                        }
-                        draw.charge(name.len() + 4);
-                        out.insert(name.clone(), self.generate(sub, draw, depth + 1));
-                    }
-                }
-                // Required names without a property schema: any value.
-                for name in required {
-                    if !out.contains_key(name) {
-                        out.insert(name.to_owned(), Value::Object(Map::new()));
-                    }
-                }
-                Value::Object(out)
-            }
+            "object" => self.fill_object(schema, draw, depth, Map::new()),
             "array" => {
                 let min = schema.get("minItems").and_then(Value::as_u64).unwrap_or(0);
                 let max = schema
@@ -467,6 +437,63 @@ impl Contract {
         }
     }
 
+    /// Fill an ordinary object or the result of merging allOf branches.
+    fn fill_object<'a>(
+        &'a self,
+        schema: &'a Value,
+        draw: &mut Draw<'a>,
+        depth: usize,
+        mut out: Map<String, Value>,
+    ) -> Value {
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            // serde_json's map is ordered by key: name order.
+            for (name, sub) in props {
+                if draw.over {
+                    return Value::Null;
+                }
+                // An optional property that recurses is left out.
+                if draw.on_path(sub) && !required.contains(&name.as_str()) {
+                    continue;
+                }
+                // Keep a compatible branch value without drawing again.
+                // A branch that only required the name may have supplied {}.
+                if let Some(value) = out.get(name)
+                    && self.fits_branch(sub, value, draw, depth + 1)
+                {
+                    continue;
+                }
+                draw.charge(name.len() + 4);
+                out.insert(name.clone(), self.generate(sub, draw, depth + 1));
+            }
+        }
+        // A missing required name without a schema gets an empty object.
+        // Charge new siblings to the draw, keeping the original accounting
+        // inside branches so a merge without siblings gets the same answer.
+        let merged = schema.get("allOf").is_some_and(Value::is_array);
+        for name in required {
+            if draw.over {
+                return Value::Null;
+            }
+            if !out.contains_key(name) {
+                let value = if merged {
+                    draw.charge(name.len() + 4);
+                    self.generate(&Value::Bool(true), draw, depth + 1)
+                } else {
+                    Value::Object(Map::new())
+                };
+                out.insert(name.to_owned(), value);
+            }
+        }
+        Value::Object(out)
+    }
+
     /// Check a merged value against one branch, including constraints on
     /// children that may have been replaced along with their parent.
     fn fits_branch<'a>(
@@ -502,6 +529,16 @@ impl Contract {
         {
             return self.fits_branch(part, value, draw, depth + 1);
         }
+        self.fits_children(schema, value, draw, depth)
+    }
+
+    fn fits_children<'a>(
+        &'a self,
+        schema: &'a Value,
+        value: &Value,
+        draw: &mut Draw<'a>,
+        depth: usize,
+    ) -> bool {
         let mut fits = |sub: &'a Value, v: &Value| self.fits_branch(sub, v, draw, depth + 1);
         for key in ["oneOf", "anyOf"] {
             if let Some(parts) = schema.get(key).and_then(Value::as_array)
@@ -511,7 +548,10 @@ impl Contract {
             }
         }
         if let Some(parts) = schema.get("allOf").and_then(Value::as_array) {
-            return parts.iter().all(|part| fits(part, value));
+            let accepted = parts.iter().all(|part| fits(part, value));
+            if !accepted || !value.is_object() {
+                return accepted;
+            }
         }
         if let Some(object) = value.as_object() {
             if let Some(required) = schema.get("required").and_then(Value::as_array)
@@ -803,7 +843,7 @@ mod tests {
                 .ok_or(format!("{v} matches no oneOf branch"));
         }
         if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
-            return all.iter().try_for_each(|s| valid(doc, s, v));
+            all.iter().try_for_each(|s| valid(doc, s, v))?;
         }
         if let Some(types) = schema.get("type").and_then(Value::as_array) {
             let mut branch = schema.clone();
@@ -816,6 +856,7 @@ mod tests {
             return Err(format!("{v} matches no type"));
         }
         let ty = schema.get("type").and_then(Value::as_str).or(match v {
+            Value::Object(_) => Some("object"),
             Value::String(_) => Some("string"),
             Value::Number(_) => Some("number"),
             _ => None,
@@ -1192,6 +1233,95 @@ mod tests {
         );
     }
 
+    /// #1778: the object keywords alongside allOf apply to the merged object.
+    #[test]
+    fn all_of_fills_sibling_properties_and_required_names() {
+        use serde_json::json;
+
+        let schema = json!({
+            "allOf": [{"type": "object", "properties": {"a": {"type": "string", "enum": ["ok"]}}}],
+            "required": ["b"],
+            "properties": {"b": {"type": "integer", "minimum": 1, "maximum": 1}}
+        });
+        let answer = fake(schema.clone()).unwrap();
+        assert_eq!(answer, json!({"a": "ok", "b": 1}));
+        valid(&Value::Null, &schema, &answer).unwrap();
+        assert!(valid(&Value::Null, &schema, &json!({"a": "ok"})).is_err());
+        assert!(valid(&Value::Null, &schema, &json!({"a": "ok", "b": 2})).is_err());
+
+        // A required name alone keeps an existing value or gets an empty object.
+        assert_eq!(
+            fake(json!({
+                "allOf": [{"properties": {"id": {"const": 7}}}],
+                "required": ["id", "extra"]
+            })),
+            Some(json!({"id": 7, "extra": {}}))
+        );
+        // A branch can require a name whose schema only the sibling supplies.
+        // Keep the other field's compatible value instead of drawing a new one.
+        assert_eq!(
+            fake(json!({
+                "allOf": [{"required": ["fee"], "properties": {"id": {"const": 7}}}],
+                "properties": {"fee": {"const": 1}, "id": {"type": "integer"}}
+            })),
+            Some(json!({"fee": 1, "id": 7}))
+        );
+        // Optional siblings follow the same recursion rule as ordinary properties.
+        let schemas = json!({
+            "N": {
+                "allOf": [{"$ref": "#/components/schemas/Base"}],
+                "properties": {
+                    "child": {"$ref": "#/components/schemas/N"},
+                    "label": {"const": "new"}
+                }
+            },
+            "Base": {"properties": {"id": {"const": 7}}}
+        });
+        assert_eq!(
+            fake_among(schemas, b"seed"),
+            Some(json!({"id": 7, "label": "new"}))
+        );
+    }
+
+    #[test]
+    fn all_of_cannot_drop_an_unsatisfiable_sibling() {
+        use serde_json::json;
+
+        for sub in [
+            json!({"$ref": "#/components/schemas/N"}),
+            json!({"type": "integer", "minimum": 2, "maximum": 1}),
+            json!({"type": "array", "minItems": MAX_NODES}),
+            json!(false),
+        ] {
+            assert_eq!(
+                fake(json!({
+                    "allOf": [{"type": "object"}],
+                    "required": ["b"],
+                    "properties": {"b": sub}
+                })),
+                None,
+                "{sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_new_siblings_spend_more_of_the_generation_budget() {
+        use serde_json::json;
+
+        // Two nodes per item still fit. A third for a new sibling does not.
+        let count = MAX_NODES / 3 + 1;
+        let array =
+            |items: Value| fake(json!({"type": "array", "minItems": count, "items": items}));
+        let branch = json!({"required": ["id"]});
+        let answer = array(json!({"allOf": [branch]})).unwrap();
+        assert_eq!(answer.as_array().unwrap().len(), count);
+        assert_eq!(
+            array(json!({"allOf": [branch], "required": ["extra"]})),
+            None
+        );
+    }
+
     /// #1777: a later branch can replace a value the first one generated.
     #[test]
     fn an_all_of_merge_must_satisfy_every_object_branch() {
@@ -1252,6 +1382,11 @@ mod tests {
             (json!({"allOf": [{}, {"type": "object"}]}), json!(false)),
             (
                 json!({"allOf": [{"properties": {"id": {"const": 1}}}]}),
+                json!({"id": 2}),
+            ),
+            (json!({"allOf": [{}], "required": ["id"]}), json!({})),
+            (
+                json!({"allOf": [{}], "properties": {"id": {"const": 1}}}),
                 json!({"id": 2}),
             ),
             (

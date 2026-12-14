@@ -268,6 +268,11 @@ until the v1.0 compatibility promise takes effect.
   the partial bundle is removed. A short symlink, which takes no block,
   and regular files count as before.
 
+- **Contract fakes honor `required` and `properties` alongside `allOf`
+  (#1778).** A replay now fills those fields after merging the object
+  branches. If the result cannot satisfy the schema within the generation
+  limits, the next simulator gets the request.
+
 - **Contract fakes check merged objects against every `allOf` branch
   (#1777).** If a later branch replaces a property with a value that an
   earlier branch rejects, the next simulator gets the request. Valid

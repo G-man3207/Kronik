@@ -235,8 +235,8 @@ fn simulators_label_every_synthetic_answer() {
         first
     );
 
-    // Neither an enum without a legal amount (#1776) nor an allOf merge
-    // that overwrites it with a negative amount (#1777) can answer.
+    // An invalid amount (#1776), a conflicting merge (#1777) or an
+    // impossible required property beside allOf (#1778) must fall through.
     let check_fallback = |change: fn(&mut Value)| {
         let mut options = overrides(vec![], Some(CONTRACT), false, false);
         let doc = options.simulator_overrides[0].contract.as_mut().unwrap();
@@ -255,6 +255,13 @@ fn simulators_label_every_synthetic_answer() {
         *schema = json!({"allOf": [
             schema, {"type": "object", "properties": {"amount": {"const": -1}}}
         ]});
+    });
+    check_fallback(|schema| {
+        *schema = json!({
+            "allOf": [schema],
+            "required": ["fee"],
+            "properties": {"fee": {"type": "integer", "minimum": 1, "maximum": 0}}
+        });
     });
 
     // A target stub comes before the contract.
