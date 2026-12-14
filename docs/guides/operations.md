@@ -596,7 +596,7 @@ transport settings: replay never reads them.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_open` | `4096` | Live connections in total, besides the gateway's HTTP connections. The open-file limit lowers it: `kronik serve` keeps descriptors for the node, the gateway and the TCP API first (with the shipped unit's `LimitNOFILE=65536`, about 63,000 remain), and `kronik doctor` warns when the limit leaves fewer than `max_open` |
+| `max_open` | `4096` | Live connections in total, besides the gateway's HTTP connections. The open-file limit lowers it: `kronik serve` keeps descriptors for the node and its [listeners](security.md#cluster-members) first (with the shipped unit's `LimitNOFILE=65536`, about 63,000 remain), and `kronik doctor` warns when the limit leaves fewer than `max_open` |
 | `max_per_actor` | `2048` | Live connections per owner |
 | `max_per_client` | `256` | Live connections per client address: the peer's, or behind a `[gateway] trusted_proxies` peer the rightmost `X-Forwarded-For` address that is no trusted proxy (a proxy that forwards none is exempt); IPv6 addresses count per /64. Over any of the three caps an open gets `503 CONNECTION_LIMIT` with `retry-after: 5`, before any turn |
 | `max_frame_bytes` | `65536` | The largest incoming message, never above the owner kind's message limit. A larger one closes the connection with `too-large` (1009) |

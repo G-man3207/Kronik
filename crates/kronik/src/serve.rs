@@ -595,26 +595,43 @@ fn raise_open_files() -> usize {
     usize::try_from(limit).unwrap_or(usize::MAX)
 }
 
-/// The gateway's and the TCP API's connection caps under a limit of
-/// `open_files`. Half the limit, at most 1 024, stays with the node: log
-/// segments, `state.db`, open actor databases with their WAL files, the
-/// key stores, snapshots and foreign actors. Of the rest the gateway gets
-/// three quarters, at most 1 024, and the TCP API a quarter, at most 256;
-/// at least 16 and 4. Connections then cannot take the descriptors the log
-/// needs to roll a segment.
-fn connection_caps(open_files: usize) -> (usize, usize) {
-    let reserved = (open_files / 2).min(1024);
-    let spare = open_files.saturating_sub(reserved) / 4;
-    ((spare * 3).clamp(16, 1024), spare.clamp(4, 256))
+pub(crate) struct ConnectionCaps {
+    gateway: usize,
+    api: usize,
+    cluster: Option<usize>,
+    /// What remains for `[connections] max_open` (M24 §5.11).
+    pub(crate) live: usize,
 }
 
-/// How many long-lived connections (M24) the open-file limit leaves after
-/// the node's reserve and the gateway's and TCP API's caps
-/// ([`connection_caps`]): `[connections] max_open` is capped to it.
-pub(crate) fn connection_budget(open_files: usize) -> usize {
-    let reserved = (open_files / 2).min(1024);
-    let (gateway, api) = connection_caps(open_files);
-    open_files.saturating_sub(reserved + gateway + api)
+/// Keep half the descriptors, at most 1 024, for the log, databases, key
+/// stores, snapshots and foreign actors. A member must fit its cluster
+/// port *inside* the remaining budget, not add another cap on top (#1742).
+pub(crate) fn connection_caps(open_files: usize, config: &Config) -> ConnectionCaps {
+    let spare = open_files - (open_files / 2).min(1024);
+    let quarter = spare / 4;
+    if crate::cluster::is_member(config) {
+        // One quarter each for the cluster port, admin and (when enabled)
+        // TCP API. The gateway gets the rest, up to its usual ceiling.
+        let cap = quarter.clamp(1, 256);
+        let listeners = 2 + usize::from(config.server.api_listen.is_some());
+        let left = spare.saturating_sub(listeners * cap);
+        let gateway = left.clamp(1, 1024);
+        ConnectionCaps {
+            gateway,
+            api: cap,
+            cluster: Some(cap),
+            live: left.saturating_sub(gateway),
+        }
+    } else {
+        let gateway = (quarter * 3).clamp(16, 1024);
+        let api = quarter.clamp(4, 256);
+        ConnectionCaps {
+            gateway,
+            api,
+            cluster: None,
+            live: spare.saturating_sub(gateway + api),
+        }
+    }
 }
 
 /// The node's configuration from `[connections]`, `[keys]`, `[secrets]`,
@@ -791,8 +808,12 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         tracing::warn!(error = %e, "could not make the process non-dumpable");
     }
     let open_files = raise_open_files();
-    let (gateway_connections, api_connections) = connection_caps(open_files);
-    let connections_cap = connection_budget(open_files);
+    let ConnectionCaps {
+        gateway: gateway_connections,
+        api: api_connections,
+        cluster: cluster_connections,
+        live: connections_cap,
+    } = connection_caps(open_files, &config);
     if connections_cap < config.connections.max_open {
         tracing::warn!(
             max_open = config.connections.max_open,
@@ -841,6 +862,7 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         &config,
         &node_config,
         gateway_config(&config),
+        cluster_connections,
         &mut early.ownership,
     )
     .await?;
@@ -1657,14 +1679,43 @@ mod tests {
 
     #[test]
     fn connections_leave_the_node_its_descriptors() {
-        assert_eq!(super::connection_caps(65_536), (1024, 256));
-        assert_eq!(super::connection_caps(2048), (768, 256));
-        assert_eq!(super::connection_caps(1024), (384, 128));
-        assert_eq!(super::connection_caps(256), (96, 32));
-        assert_eq!(super::connection_caps(32), (16, 4));
-        // M24 §5.11: the shipped unit's LimitNOFILE=65536 leaves about
-        // 63,000 long-lived connections.
-        assert_eq!(super::connection_budget(65_536), 63_232);
-        assert_eq!(super::connection_budget(1024), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::Config::default();
+        config.server.data_dir = dir.path().to_owned();
+        let caps = |limit| {
+            let c = super::connection_caps(limit, &config);
+            assert_eq!(c.cluster, None);
+            (c.gateway, c.api, c.live)
+        };
+        assert_eq!(caps(65_536), (1024, 256, 63_232));
+        assert_eq!(caps(2048), (768, 256, 0));
+        assert_eq!(caps(1024), (384, 128, 0));
+        assert_eq!(caps(256), (96, 32, 0));
+        assert_eq!(caps(32), (16, 4, 0));
+    }
+
+    #[test]
+    fn cluster_connections_come_out_of_the_same_descriptor_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::Config::default();
+        config.server.data_dir = dir.path().to_owned();
+        std::fs::create_dir(dir.path().join("cluster")).unwrap();
+        std::fs::write(dir.path().join("cluster/member.json"), "{}").unwrap();
+        let c = super::connection_caps(1024, &config);
+        assert_eq!(
+            (c.gateway, c.api, c.cluster, c.live),
+            (256, 128, Some(128), 0)
+        );
+        for tcp in [None, Some("127.0.0.1:0".parse().unwrap())] {
+            config.server.api_listen = tcp;
+            for limit in [32, 256, 1024, 2048, 4096, 65_536, usize::MAX] {
+                let c = super::connection_caps(limit, &config);
+                let cluster = c.cluster.unwrap();
+                assert!((4..=256).contains(&cluster));
+                let other = c.api * (1 + usize::from(tcp.is_some()));
+                let used = c.gateway + other + cluster + c.live;
+                assert_eq!(limit - used, (limit / 2).min(1024));
+            }
+        }
     }
 }

@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The cluster port limits connections and join requests (#1742).** The
+  listener now shares the daemon's open-file budget, including during TLS,
+  and closes idle connections after 3 seconds. Clients without certificates
+  cannot take all the slots after TLS. A `/join` body must fit in 32 KiB
+  and arrive within 10 seconds. Raft's record limit is unchanged.
+
 - **Foreign actors share the space above the disk reserve (#1789).**
   Concurrent starts could each count the same free space. With a nonzero
   `[log] disk_reserve`, starts now take turns fetching missing layers and

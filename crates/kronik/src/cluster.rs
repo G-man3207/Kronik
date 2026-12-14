@@ -340,6 +340,11 @@ fn cluster_dir(config: &Config) -> PathBuf {
     config.server.data_dir.join(DIR)
 }
 
+/// Whether `serve` needs a cluster listener in its descriptor budget.
+pub(crate) fn is_member(config: &Config) -> bool {
+    cluster_dir(config).join("member.json").exists()
+}
+
 fn read(dir: &Path, name: &str) -> anyhow::Result<String> {
     std::fs::read_to_string(dir.join(name)).with_context(|| format!("reading {name}"))
 }
@@ -4361,12 +4366,13 @@ impl Cluster {
         config: &Config,
         template: &kronik_sched::NodeConfig,
         gateway: kronik_gateway::GatewayConfig,
+        cluster_connections: Option<usize>,
         held: &mut Option<kronik_privacy::key_source::DataOwnership>,
     ) -> anyhow::Result<Option<Cluster>> {
-        let dir = cluster_dir(config);
-        if !dir.join("member.json").exists() {
+        let Some(cluster_connections) = cluster_connections else {
             return Ok(None);
-        }
+        };
+        let dir = cluster_dir(config);
         let file = load_member(&dir)?;
         let id = identity(&dir)?;
         let data = config.server.data_dir.clone();
@@ -4481,11 +4487,11 @@ impl Cluster {
         let _ = handler.member.set(member.clone());
         let serving = handler.clone();
         tokio::spawn(async move {
-            if let Err(e) = transport::serve(listener, &id, serving).await {
+            if let Err(e) = transport::serve(listener, &id, serving, cluster_connections).await {
                 tracing::error!(error = %e, "the cluster listener stopped");
             }
         });
-        tracing::info!(member = file.node, cluster = %file.cluster_id, listen = %listen, shards = file.shards, "cluster member started");
+        tracing::info!(member = file.node, cluster = %file.cluster_id, listen = %listen, shards = file.shards, cluster_connections, "cluster member started");
         let code = kronik_sched::shared_code(&data, template.concurrency)
             .map_err(|e| anyhow!("the member's code store: {e}"))?;
         let link = Arc::new(Link {
@@ -6920,7 +6926,7 @@ mod tests {
             });
             let serving = identity(peer.node);
             let peer = peer.clone();
-            tokio::spawn(async move { transport::serve(listener, &serving, peer).await });
+            tokio::spawn(async move { transport::serve(listener, &serving, peer, 16).await });
         }
         write_book(dir, &book, 2).unwrap();
         let log = dir.join("log");
@@ -7088,7 +7094,7 @@ mod tests {
         let handler = Arc::new(Counting::default());
         let serving: Arc<dyn Handler> = handler.clone();
         let identity = Identity { ca, cert, key };
-        server.spawn(async move { transport::serve(listener, &identity, serving).await });
+        server.spawn(async move { transport::serve(listener, &identity, serving, 16).await });
 
         let data = root.path().join("data");
         let master = root.path().join("master.key");
@@ -7246,7 +7252,7 @@ mod tests {
             ..Default::default()
         };
         let serving = identity.clone();
-        tokio::spawn(async move { transport::serve(listener, &serving, Arc::new(Huge)).await });
+        tokio::spawn(async move { transport::serve(listener, &serving, Arc::new(Huge), 16).await });
         let tls = transport::client_config(&identity).unwrap();
         let call = call_leader(&member, tls, 0, &leader, "/status", Bytes::new(), None).await;
         assert!(matches!(call, Err(Unanswered::TooLarge(_))), "{call:?}");
@@ -7407,7 +7413,7 @@ mod tests {
             ..Default::default()
         };
         let serving = identity.clone();
-        tokio::spawn(async move { transport::serve(listener, &serving, Arc::new(Blob)).await });
+        tokio::spawn(async move { transport::serve(listener, &serving, Arc::new(Blob), 16).await });
         let tls = transport::client_config(&identity).unwrap();
         let call = call_leader(&member, tls, 0, &leader, "/gateway/1", Bytes::new(), None).await;
         let Err(Unanswered::TooLarge(why)) = call else {

@@ -323,16 +323,26 @@ Each member's certificate is signed by the cluster CA and carries its
 member id as the serial number; a peer is the member its certificate names,
 whatever its messages say. Only `/join` is served without a client
 certificate, and it needs a valid token; any other path refuses such a
-client with 401 from the request's headers, before reading its body. A
-connection has at most 16 requests open at once, so one without a
-certificate cannot hold a `/join` body on each of an unbounded number
-(#1417). Raft messages travel in batches
-(`POST /raft`), one connection per pair of members. The receiver accepts only
-version 1 of the Raft frame. A frame is cut by bytes under the `/raft` body
-limit (the log's 128 MiB record limit plus 1 MiB of framing), so one entry
-of that size replicates and a rejoining member's backlog is not refused as
-one frame. A message that alone exceeds the limit is sent by itself, so a
-size refusal of that message does not cost other groups their heartbeats.
+client with 401 from the request's headers, before reading its body.
+
+The listener waits for a slot before `accept`, so the port's share of the
+open-file limit includes handshakes (#1742). After TLS, at most half the
+slots can be held by clients without certificates. TLS and HTTP/2 each
+have 3 s to finish the handshake. A connection with no open stream times
+out in 3 s; that deadline does not cut short a `/run` waiting for a turn
+(ADR 0173). A member reconnects a closed idle link before sending its
+next frame. Each connection allows 16 concurrent requests (#1417). A
+`/join` body has 10 s to arrive and a 32 KiB limit, checked before the
+join handler runs. A client without a certificate gets only the default
+HTTP/2 receive windows, not the larger windows for log records.
+
+Raft messages travel in batches (`POST /raft`), one connection per pair
+of members. The receiver accepts only version 1 of the Raft frame. A
+frame is cut by bytes under the `/raft` body limit (the log's 128 MiB
+record limit plus 1 MiB of framing), so one entry of that size replicates
+and a rejoining member's backlog is not refused as one frame. A message
+that alone exceeds the limit is sent by itself, so a size refusal of that
+message does not cost other groups their heartbeats.
 A group's append holds at most 8 MiB of entries unless it holds one: an
 entry that would take the entries before it past that starts the next
 append, so a record of 128 MiB goes alone and stays under the limit

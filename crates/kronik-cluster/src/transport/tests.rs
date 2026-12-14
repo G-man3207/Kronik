@@ -90,7 +90,7 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
     let addr = listener.local_addr().unwrap().to_string();
     let recorder = Arc::new(Recorder::default());
     let serving: Arc<dyn Handler> = recorder.clone();
-    tokio::spawn(async move { serve(listener, &one, serving).await });
+    tokio::spawn(async move { serve(listener, &one, serving, 16).await });
 
     // Member 2's frames arrive as member 2's, whatever the frame says.
     let links = Links::new(client_config(&two).unwrap());
@@ -181,6 +181,18 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
         .await
         .is_err()
     );
+
+    // The listener has closed the idle link. Its first frame after the
+    // quiet period must still arrive, not wait for a Raft retransmission.
+    tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_millis(500)).await;
+    links.send(1, arrived[0].1[0].clone());
+    tokio::time::timeout(CONNECT_TIMEOUT, async {
+        while recorder.frames.lock().unwrap().len() == 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first frame after the idle deadline");
 }
 
 /// A member on loopback that records what it gets, and the TLS of a joiner
@@ -192,7 +204,7 @@ async fn member_and_joiner() -> (String, Arc<Recorder>, Arc<rustls::ClientConfig
     let addr = listener.local_addr().unwrap().to_string();
     let recorder = Arc::new(Recorder::default());
     let serving: Arc<dyn Handler> = recorder.clone();
-    tokio::spawn(async move { serve(listener, &one, serving).await });
+    tokio::spawn(async move { serve(listener, &one, serving, 16).await });
     let joiner = pinned_config(sha256(&ca_der(&cluster.0))).unwrap();
     (addr, recorder, joiner)
 }
@@ -236,6 +248,143 @@ async fn a_connection_has_a_bounded_number_of_streams() {
     assert_eq!(send.current_max_send_streams(), MAX_STREAMS as usize);
 }
 
+// #1742: a joiner cannot take the last member slot. With both slots in
+// use, even a new TLS handshake waits until a connection is dropped.
+#[tokio::test]
+async fn the_connection_cap_includes_handshakes_and_leaves_room_for_members() {
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let two = client_config(&member(&cluster, 2)).unwrap();
+    let joiner = pinned_config(sha256(&ca_der(&cluster.0))).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let serving = Arc::new(Recorder::default());
+    tokio::spawn(async move { serve(listener, &one, serving, 2).await });
+
+    let (mut first, pings) = connect(&addr, joiner.clone()).await.unwrap();
+    let join = Bytes::from_static(br#"{"token":"short"}"#);
+    let answer = post(&mut first, "/join", join.clone(), Some(REQUEST_TIMEOUT))
+        .await
+        .unwrap();
+    assert_eq!(answer.0, 200);
+    assert!(
+        call(&addr, joiner.clone(), "/join", join.clone())
+            .await
+            .is_err()
+    );
+    let (mut peer, _pings) = connect(&addr, two).await.unwrap();
+    let frame = Frame {
+        version: FRAME_VERSION,
+        messages: Vec::new(),
+    };
+    let answer = post(
+        &mut peer,
+        "/raft",
+        frame.encode_to_vec().into(),
+        Some(REQUEST_TIMEOUT),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.0, 200);
+
+    let next = connect(&addr, joiner);
+    tokio::pin!(next);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut next)
+            .await
+            .is_err()
+    );
+    drop((first, pings));
+    let (mut next, _pings) = next.await.unwrap();
+    let answer = post(&mut next, "/join", join, Some(REQUEST_TIMEOUT))
+        .await
+        .unwrap();
+    assert_eq!(answer.0, 200);
+}
+
+// #1742: a TLS client that never sends the HTTP/2 preface and one that
+// completes both handshakes but never sends a request both lose their slot.
+#[tokio::test]
+async fn idle_cluster_connections_expire() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (addr, _, joiner) = member_and_joiner().await;
+    let dial = || async {
+        TlsConnector::from(joiner.clone())
+            .connect(
+                ServerName::try_from(SERVER_NAME).unwrap(),
+                TcpStream::connect(&addr).await.unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let mut tls = dial().await;
+    let (_sender, connection) = h2::client::handshake(dial().await).await.unwrap();
+    tokio::time::timeout(CONNECT_TIMEOUT * 2, async {
+        // Drive both clients until the server closes (possibly without a
+        // TLS close_notify). Keep the HTTP/2 sender alive, but unused.
+        let mut bytes = Vec::new();
+        let _ = tokio::join!(tls.read_to_end(&mut bytes), connection);
+    })
+    .await
+    .expect("an idle client kept its connection");
+}
+
+// A join fits in a short document. Even without Content-Length, all 16
+// streams get a refusal before their bodies finish, not a call to Handler.
+#[tokio::test]
+async fn join_bodies_are_bounded_before_dispatch() {
+    let (addr, _, joiner) = member_and_joiner().await;
+    let (mut send, _pings) = connect(&addr, joiner).await.unwrap();
+    let at_limit = Bytes::from(vec![b' '; 32 << 10]);
+    let (status, body) = post(&mut send, "/join", at_limit, Some(REQUEST_TIMEOUT))
+        .await
+        .unwrap();
+    assert_eq!((status, &body[..]), (200, &b"/join from None"[..]));
+
+    let mut streams = Vec::new();
+    for _ in 0..MAX_STREAMS {
+        let req = Request::post(format!("https://{SERVER_NAME}/join"))
+            .body(())
+            .unwrap();
+        send = send.ready().await.unwrap();
+        let (res, mut body) = send.send_request(req, false).unwrap();
+        body.send_data(Bytes::from(vec![0; (32 << 10) + 1]), false)
+            .unwrap();
+        streams.push((res, body));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (res, _body) in streams {
+            let res = res.await.unwrap();
+            assert_eq!(res.status(), 400);
+            let answer = read_body(res.into_body(), MAX_BODY).await.unwrap();
+            assert_eq!(&answer[..], BODY_TOO_LARGE);
+        }
+    })
+    .await
+    .expect("the server kept reading oversized joins");
+}
+
+#[tokio::test]
+async fn an_unfinished_join_cannot_hold_a_slot_indefinitely() {
+    let (addr, _, joiner) = member_and_joiner().await;
+    let (send, _pings) = connect(&addr, joiner).await.unwrap();
+    let req = Request::post(format!("https://{SERVER_NAME}/join"))
+        .body(())
+        .unwrap();
+    let (res, _body) = send
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, false)
+        .unwrap();
+    let res = tokio::time::timeout(REQUEST_TIMEOUT + CONNECT_TIMEOUT, res)
+        .await
+        .expect("the server kept waiting for a join body")
+        .unwrap();
+    assert_eq!(res.status(), 408);
+}
+
 /// Answers `/slow` after longer than the transport's answer timeout, and
 /// never answers `/hang`; counts the requests it gets.
 #[derive(Default)]
@@ -270,7 +419,7 @@ async fn slow_member() -> (String, Arc<Slow>, Identity) {
     let addr = listener.local_addr().unwrap().to_string();
     let slow = Arc::new(Slow::default());
     let serving: Arc<dyn Handler> = slow.clone();
-    tokio::spawn(async move { serve(listener, &one, serving).await });
+    tokio::spawn(async move { serve(listener, &one, serving, 16).await });
     (addr, slow, member(&cluster, 2))
 }
 
@@ -511,7 +660,7 @@ async fn a_queued_backlog_over_the_body_limit_is_not_refused() {
     let addr = listener.local_addr().unwrap().to_string();
     let recorder = Arc::new(Recorder::default());
     let serving: Arc<dyn Handler> = recorder.clone();
-    tokio::spawn(async move { serve(listener, &one, serving).await });
+    tokio::spawn(async move { serve(listener, &one, serving, 16).await });
 
     let entries = Bytes::from(vec![0u8; 8 << 20]);
     let mut queued = Vec::new();
@@ -604,7 +753,7 @@ async fn a_recall_drops_waiting_appends_and_waits_for_the_frame_on_its_way() {
         go: StdMutex::new(gate),
     });
     let serving: Arc<dyn Handler> = held.clone();
-    tokio::spawn(async move { serve(listener, &one, serving).await });
+    tokio::spawn(async move { serve(listener, &one, serving, 16).await });
     let links = Links::new(client_config(&member(&cluster, 2)).unwrap());
     links.set_address(1, addr);
 
@@ -683,7 +832,7 @@ async fn a_timeout_now_waits_to_go_alone_and_can_be_withdrawn() {
         go: StdMutex::new(gate),
     });
     let serving: Arc<dyn Handler> = held.clone();
-    tokio::spawn(async move { serve(listener, &one, serving).await });
+    tokio::spawn(async move { serve(listener, &one, serving, 16).await });
     let links = Links::new(client_config(&member(&cluster, 2)).unwrap());
     links.set_address(1, addr);
 
@@ -798,7 +947,7 @@ async fn a_records_answer_holds_one_max_record() {
     let one = member(&cluster, 1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    tokio::spawn(async move { serve(listener, &one, Arc::new(Sized)).await });
+    tokio::spawn(async move { serve(listener, &one, Arc::new(Sized), 16).await });
     let tls = client_config(&member(&cluster, 2)).unwrap();
 
     let (status, body) = ask(&addr, &tls, "/records/1", RAFT_MAX_BODY).await.unwrap();
@@ -876,7 +1025,7 @@ async fn a_record_of_about_100_mib_commits_on_three_members() {
             links: Links::new(client_config(&ident).unwrap()),
         });
         let serving: Arc<dyn Handler> = peer.clone();
-        tokio::spawn(async move { serve(listener, &ident, serving).await });
+        tokio::spawn(async move { serve(listener, &ident, serving, 16).await });
         peers.push(peer);
         dirs.push(tempfile::tempdir().unwrap());
     }

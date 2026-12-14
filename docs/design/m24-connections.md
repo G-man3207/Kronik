@@ -870,8 +870,9 @@ shutdown_grace = "2s"
   flight, every reader waits. A broadcast's targets share one copy of the
   frame.
 - The cap that applies is the smaller of `max_open` and what the open-file
-  limit leaves after `serve.rs`'s `connection_caps` reserves (node, HTTP
-  gateway, TCP API). The shipped unit has `LimitNOFILE=65536`, which leaves
+  limit leaves after `serve.rs`'s `connection_caps` reserves for the node
+  and its listeners, including the cluster port on a member (#1742).
+  The shipped unit has `LimitNOFILE=65536`, which leaves
   about 63,000.
 - `kronik doctor` and the startup log warn when the effective cap is below
   `max_open`.
