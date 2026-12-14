@@ -8,13 +8,16 @@
 //! fully control. All I/O is blocking `std::fs`; async callers run it on a
 //! blocking thread.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kronik_core::ids::hex;
+use kronik_core::sync::lock;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -106,6 +109,7 @@ pub(crate) fn io_error(what: impl std::fmt::Display, e: io::Error) -> ImageError
 /// a panic, or when the future writing it is dropped (`pull_timeout`, an
 /// add whose request went away). After the rename to the blob's name the
 /// removal finds nothing.
+#[derive(Debug)]
 pub(crate) struct TempFile(pub PathBuf);
 
 impl Drop for TempFile {
@@ -118,18 +122,60 @@ impl Drop for TempFile {
 #[derive(Clone, Debug)]
 pub struct BlobStore {
     root: PathBuf,
+    staged: Option<Arc<Mutex<BTreeMap<String, TempFile>>>>,
 }
 
 impl BlobStore {
     /// A store rooted at `root`. Nothing is created until the first `put`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            staged: None,
+        }
+    }
+
+    /// A private view for a start that must still fit its unpack (#1789).
+    /// Existing blobs are shared. New ones stay under their temporary names
+    /// until `publish`, so a refused start never deletes another fetch's blob.
+    /// The caller holds the shared fetch lock until then.
+    pub(crate) fn staging(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            staged: Some(Arc::default()),
+        }
+    }
+
+    /// Keeps a verified temporary file for this view only, or returns it
+    /// to the writer for immediate publication in an ordinary store.
+    pub(crate) fn stage(&self, digest: &str, temp: TempFile) -> Option<TempFile> {
+        if let Some(staged) = &self.staged {
+            lock(staged).insert(digest.to_owned(), temp);
+            None
+        } else {
+            Some(temp)
+        }
+    }
+
+    /// After a successful unpack, publish the refetch's verified files.
+    pub(crate) fn publish(&self) -> Result<(), ImageError> {
+        if let Some(staged) = &self.staged {
+            let files = std::mem::take(&mut *lock(staged));
+            for (digest, temp) in files {
+                self.commit(&temp.0, &digest)?;
+            }
+        }
+        Ok(())
     }
 
     /// Where the blob with `digest` lives. Rejects anything but
     /// `sha256:<64 lowercase hex>`, so a digest never names another path.
     pub fn path(&self, digest: &str) -> Result<PathBuf, ImageError> {
         validate_digest(digest)?;
+        if let Some(staged) = &self.staged
+            && let Some(temp) = lock(staged).get(digest)
+        {
+            return Ok(temp.0.clone());
+        }
         Ok(self.dir().join(&digest["sha256:".len()..]))
     }
 
@@ -235,7 +281,11 @@ impl BlobStore {
         fs::create_dir_all(&dir).map_err(|e| io_error(format!("create {}", dir.display()), e))?;
         let temp = TempFile(self.temp_name());
         // Removed on every exit but the rename, also on a panic.
-        self.put_temp(&temp.0, desc, reader)
+        self.put_temp(&temp.0, desc, reader)?;
+        if let Some(temp) = self.stage(&desc.digest, temp) {
+            self.commit(&temp.0, &desc.digest)?;
+        }
+        Ok(())
     }
 
     fn put_temp(
@@ -272,9 +322,7 @@ impl BlobStore {
         let n = hashing.count();
         let actual = hashing.digest();
         check(desc, n, &actual)?;
-        file.sync_all().map_err(|e| io_error(what(), e))?;
-        drop(file);
-        self.commit(temp, &desc.digest)
+        file.sync_all().map_err(|e| io_error(what(), e))
     }
 
     /// Opens a blob for streaming. The caller verifies what it reads (see

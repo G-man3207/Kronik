@@ -494,7 +494,7 @@ async fn write_verified(
     tokio::io::AsyncWriteExt::write_all(&mut file, bytes)
         .await
         .map_err(|e| io_error(format!("write {}", temp.display()), e))?;
-    commit(store, file, temp, &desc.digest).await
+    commit(store, file, guard, &desc.digest).await
 }
 
 async fn create_temp(store: &BlobStore, temp: &Path) -> Result<tokio::fs::File, ImageError> {
@@ -511,20 +511,23 @@ async fn create_temp(store: &BlobStore, temp: &Path) -> Result<tokio::fs::File, 
         .map_err(|e| io_error(format!("create {}", temp.display()), e))
 }
 
-/// fsyncs `file`, renames it to the blob's final name and makes the rename
-/// durable.
+/// fsyncs `file`, then stages it for the unpack or makes the rename to
+/// the blob's final name durable.
 async fn commit(
     store: &BlobStore,
     file: tokio::fs::File,
-    temp: &Path,
+    temp: TempFile,
     digest: &str,
 ) -> Result<(), ImageError> {
     file.sync_all()
         .await
-        .map_err(|e| io_error(format!("fsync {}", temp.display()), e))?;
+        .map_err(|e| io_error(format!("fsync {}", temp.0.display()), e))?;
     drop(file);
+    let Some(temp) = store.stage(digest, temp) else {
+        return Ok(());
+    };
     let path = store.path(digest)?;
-    tokio::fs::rename(temp, &path)
+    tokio::fs::rename(&temp.0, &path)
         .await
         .map_err(|e| io_error(format!("rename {}", path.display()), e))?;
     let dir = store.dir();
@@ -624,7 +627,7 @@ async fn blob(
         }
     }
     verified?;
-    commit(store, out.file, temp, &desc.digest).await
+    commit(store, out.file, guard, &desc.digest).await
 }
 
 /// A temporary blob file that hashes and counts what is written and refuses
@@ -1018,6 +1021,42 @@ mod tests {
             },
         )
         .await
+    }
+
+    /// A refetch must not expose new layers to other readers until the
+    /// rootfs fits, or delete their copy when an unpack fails (#1789).
+    #[tokio::test]
+    async fn a_registry_refetch_is_private_until_the_unpack_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = packed_image(&tmp);
+        let registry = serve([
+            honest(&image.manifest_digest, &image.manifest, MEDIA_MANIFEST),
+            honest(&image.config_digest, &image.config, MEDIA_CONFIG),
+            honest(&image.layer_digest, &image.layer, MEDIA_LAYER_GZIP),
+        ]);
+        let store = BlobStore::new(tmp.path().join("blobs"));
+        let pending = store.staging();
+        pull_pin(&pending, &registry, &image.manifest_digest)
+            .await
+            .unwrap();
+        let img = Image::open(&pending, &image.manifest_digest).unwrap();
+        let layer = &img.layers[0];
+        pending.verify(layer).unwrap();
+        assert!(!store.has(layer));
+
+        // A concurrent add stores the same layer before this start fails.
+        store.put(layer, image.layer.as_slice()).unwrap();
+        drop(pending);
+        assert_eq!(names(&store.dir()), [&image.layer_digest[7..]]);
+        store.verify(layer).unwrap();
+
+        let pending = store.staging();
+        pull_pin(&pending, &registry, &image.manifest_digest)
+            .await
+            .unwrap();
+        pending.publish().unwrap();
+        Image::open(&store, &image.manifest_digest).unwrap();
+        assert_eq!(names(&store.dir()).len(), 3);
     }
 
     #[tokio::test]

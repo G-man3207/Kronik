@@ -364,6 +364,7 @@ impl Foreign {
             },
             microvm_dir: cfg.microvm_dir.clone(),
             disk_reserve: cfg.disk_reserve,
+            image_admission: tokio::sync::Mutex::new(()),
             pull_timeout: cfg.pull_timeout,
             start_timeout: cfg.start_timeout,
             cgroup_parent: match &cfg.privilege {
@@ -740,7 +741,7 @@ impl Foreign {
                 repository,
                 digest,
             } => ctx
-                .pull(&registry, &repository, &digest, budget)
+                .pull(&ctx.blobs, &registry, &repository, &digest, budget)
                 .await
                 .map_err(image_error)?,
             ImageRef::Layout {
@@ -757,7 +758,7 @@ impl Foreign {
                         ),
                     ));
                 }
-                ctx.import_layout(dir, digest, reference, budget)
+                ctx.import_layout(&ctx.blobs, dir, digest, reference, budget)
                     .await
                     .map_err(image_error)?
             }

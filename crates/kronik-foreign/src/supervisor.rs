@@ -97,6 +97,9 @@ pub(crate) struct Ctx {
     pub fetch: FetchOptions,
     pub microvm_dir: PathBuf,
     pub disk_reserve: u64,
+    /// From a start's first free-space reading through its last image write.
+    /// A refetch and an unpack can spend space on the same disk (#1789).
+    pub image_admission: tokio::sync::Mutex<()>,
     /// `[foreign] pull_timeout`.
     pub pull_timeout: Duration,
     /// `[foreign] start_timeout`.
@@ -173,6 +176,7 @@ impl Ctx {
     /// `fetching` shared (until the image is held or declared).
     pub async fn pull(
         &self,
+        blobs: &BlobStore,
         registry: &str,
         repository: &str,
         digest: &str,
@@ -182,7 +186,7 @@ impl Ctx {
             max_new_bytes: budget,
             ..self.fetch.clone()
         };
-        let pull = crate::fetch::pull(&self.blobs, registry, repository, digest, &options);
+        let pull = crate::fetch::pull(blobs, registry, repository, digest, &options);
         match self.env.timeout(self.pull_timeout, pull).await {
             Ok(r) => r,
             Err(_) => Err(crate::image::ImageError::TimedOut(format!(
@@ -201,12 +205,13 @@ impl Ctx {
     /// `fetching` shared.
     pub async fn import_layout(
         &self,
+        blobs: &BlobStore,
         dir: PathBuf,
         digest: Option<String>,
         reference: Option<String>,
         budget: Option<u64>,
     ) -> Result<crate::fetch::Resolved, crate::image::ImageError> {
-        let blobs = self.blobs.clone();
+        let blobs = blobs.clone();
         let shown = dir.display().to_string();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = cancel.clone();
@@ -843,14 +848,14 @@ async fn start(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, Strin
             }
         }
     }
-    ensure_image(ctx, &a.decl).await?;
+    let img = ensure_image(ctx, &a.decl).await?;
     {
         let ctx = ctx.clone();
         let decl = a.decl.clone();
         let cgroup = a.cgroup.clone();
         let spec = env
             .blocking("foreign-prepare", move || {
-                prepare(&ctx, &decl, env_vars, cgroup)
+                prepare(&ctx, &decl, &img, env_vars, cgroup)
             })
             .await
             .ok_or("the prepare task was dropped")??;
@@ -1063,12 +1068,24 @@ pub(crate) fn describe_exit(status: std::io::Result<Option<i32>>) -> String {
     }
 }
 
-/// Makes sure every blob of the image is in the blob store (fetching again
-/// from the recorded source if the store lost it). When `prepare` is going
-/// to unpack the image, the layers are read through SHA-256 first: one that
-/// changed on disk but kept its size is removed and fetched again, instead of
-/// failing every start (#1341). A start that keeps its bundle reads none.
-async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<(), String> {
+/// A complete image in the store. Before an unpack, also detect same-size
+/// corruption (#1341). A start that keeps its bundle reads no layer.
+fn cached_image(blobs: &BlobStore, digest: &str, unpack: bool) -> Option<oci::Image> {
+    oci::Image::open(blobs, digest).ok().filter(|img| {
+        img.layers.iter().all(|l| {
+            if unpack {
+                blobs.has_verified(l)
+            } else {
+                blobs.has(l)
+            }
+        })
+    })
+}
+
+/// Refetch missing blobs and rebuild a stale bundle. With a reserve, a
+/// start that writes image bytes waits for the previous one to finish
+/// before checking what is missing and how much room is left (#1789).
+async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<oci::Image, String> {
     let image = ImageRef::parse(&decl.image).map_err(|e| e.to_string())?;
     let digest = match &image {
         ImageRef::Registry { digest, .. } => digest.clone(),
@@ -1076,35 +1093,76 @@ async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<(), Str
             .clone()
             .ok_or_else(|| format!("the record's image {} has no digest", decl.image))?,
     };
-    let present = {
-        let ctx = ctx.clone();
+    let (unpack, cached) = {
+        let c = ctx.clone();
         let digest = digest.clone();
         let name = decl.name.clone();
         ctx.env
-            .clone()
             .blocking("foreign-image", move || {
-                let unpack = !bundle_current(&ctx.paths, &name, &digest);
-                oci::Image::open(&ctx.blobs, &digest)
-                    .map(|img| {
-                        img.layers.iter().all(|l| {
-                            if unpack {
-                                ctx.blobs.has_verified(l)
-                            } else {
-                                ctx.blobs.has(l)
-                            }
-                        })
-                    })
-                    .unwrap_or(false)
+                create_dirs(&c.paths, &name)?;
+                if bundle_current(&c.paths, &name, &digest) {
+                    Ok::<_, String>((false, cached_image(&c.blobs, &digest, false)))
+                } else {
+                    Ok((true, None))
+                }
             })
             .await
-            .unwrap_or(false)
+            .ok_or("the image task was dropped")??
     };
-    if present {
-        return Ok(());
+    if let Some(img) = cached {
+        return Ok(img);
     }
-    tracing::info!(image = %decl.image, "fetching the image of a foreign actor");
-    // The image is declared, so garbage collection keeps it once fetched.
-    let _fetching = ctx.fetch_shared().await;
+    let _admission;
+    if ctx.disk_reserve != 0 {
+        _admission = ctx.image_admission.lock().await;
+    }
+    // Another start may have supplied a shared layer while this one waited.
+    let cached = {
+        let blobs = ctx.blobs.clone();
+        let digest = digest.clone();
+        ctx.env
+            .blocking("foreign-image", move || {
+                cached_image(&blobs, &digest, unpack)
+            })
+            .await
+            .ok_or("the image task was dropped")?
+    };
+    let mut blobs = ctx.blobs.clone();
+    let _fetching;
+    if cached.is_none() {
+        // Keep garbage collection off the temporary files all the way
+        // through the unpack. A refused unpack drops just this refetch.
+        _fetching = ctx.fetch_shared().await;
+        if ctx.disk_reserve != 0 && unpack {
+            blobs = blobs.staging();
+        }
+        tracing::info!(image = %decl.image, "fetching the image of a foreign actor");
+        refetch(ctx, &blobs, image, &digest).await?;
+    }
+    let c = ctx.clone();
+    let name = decl.name.clone();
+    ctx.env
+        .blocking("foreign-image", move || {
+            let img = match cached {
+                Some(img) => img,
+                None => oci::Image::open(&blobs, &digest).map_err(|e| e.to_string())?,
+            };
+            if unpack {
+                unpack_bundle(&c, &name, &digest, &blobs, &img)?;
+            }
+            Ok(img)
+        })
+        .await
+        .ok_or("the image task was dropped")?
+}
+
+/// Fetches missing or damaged blobs from the recorded source.
+async fn refetch(
+    ctx: &Ctx,
+    blobs: &BlobStore,
+    image: ImageRef,
+    digest: &str,
+) -> Result<(), String> {
     let budget = refetch_budget(ctx).await?;
     let resolved = match image {
         ImageRef::Registry {
@@ -1112,11 +1170,11 @@ async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<(), Str
             repository,
             digest,
         } => ctx
-            .pull(&registry, &repository, &digest, budget)
+            .pull(blobs, &registry, &repository, &digest, budget)
             .await
             .map_err(|e| e.to_string())?,
         ImageRef::Layout { dir, digest, .. } => ctx
-            .import_layout(dir, digest, None, budget)
+            .import_layout(blobs, dir, digest, None, budget)
             .await
             .map_err(|e| e.to_string())?,
     };
@@ -1185,18 +1243,49 @@ fn bundle_current(p: &Paths, name: &str, digest: &str) -> bool {
         == Some(bundle_marker(digest))
 }
 
-/// Blocking: bundle (rebuilt if its marker differs), data directory, network
-/// namespace and `config.json`.
+/// Blocking: replace a stale bundle, publishing any new blobs only once
+/// the rootfs fits. Without the marker the next start tries again.
+fn unpack_bundle(
+    ctx: &Ctx,
+    name: &str,
+    digest: &str,
+    blobs: &BlobStore,
+    img: &oci::Image,
+) -> Result<(), String> {
+    let io = |what: &str, path: &Path, e: std::io::Error| format!("{what} {}: {e}", path.display());
+    let bundle = ctx.paths.bundle(name);
+    if bundle.exists() {
+        std::fs::remove_dir_all(&bundle).map_err(|e| io("removing", &bundle, e))?;
+    }
+    let limits = oci::UnpackLimits {
+        preserve_owners: crate::sys::is_root(),
+        room: unpack_room(ctx.disk_reserve, &ctx.paths.actor(name))?,
+        ..oci::UnpackLimits::default()
+    };
+    std::fs::create_dir_all(&bundle).map_err(|e| io("creating", &bundle, e))?;
+    let stats = oci::unpack(blobs, img, &bundle.join("rootfs"), &limits)
+        .and_then(|stats| blobs.publish().map(|()| stats))
+        .map_err(|e| {
+            // A partial rootfs is not left to hold the disk (#1596).
+            let _ = std::fs::remove_dir_all(&bundle);
+            e.to_string()
+        })?;
+    tracing::info!(foreign = %name, ?stats, "unpacked the image");
+    let marker = bundle.join(".kronik-bundle");
+    std::fs::write(&marker, bundle_marker(digest)).map_err(|e| io("writing", &marker, e))
+}
+
+/// Blocking: data directory, network namespace and `config.json`.
 fn prepare(
     ctx: &Ctx,
     decl: &pb::ForeignActor,
+    img: &oci::Image,
     env_vars: Vec<(String, String)>,
     cgroup: String,
 ) -> Result<Vec<u8>, String> {
     let name = &decl.name;
     let p = &ctx.paths;
     let io = |what: &str, path: &Path, e: std::io::Error| format!("{what} {}: {e}", path.display());
-    create_dirs(p, name)?;
     let sock = p.sock(name);
     let _ = std::fs::remove_dir_all(&sock);
     std::fs::create_dir_all(&sock).map_err(|e| io("creating", &sock, e))?;
@@ -1204,35 +1293,8 @@ fn prepare(
     let log = p.log(name);
     crate::logs::rotate(&log, crate::logs::ROTATE_BYTES).map_err(|e| io("rotating", &log, e))?;
 
-    let image = ImageRef::parse(&decl.image).map_err(|e| e.to_string())?;
-    let digest = match image {
-        ImageRef::Registry { digest, .. } => digest,
-        ImageRef::Layout { digest, .. } => digest.unwrap_or_default(),
-    };
     let bundle = p.bundle(name);
     let rootfs = bundle.join("rootfs");
-    let marker_path = bundle.join(".kronik-bundle");
-    let img = oci::Image::open(&ctx.blobs, &digest).map_err(|e| e.to_string())?;
-    if !bundle_current(p, name, &digest) {
-        if bundle.exists() {
-            std::fs::remove_dir_all(&bundle).map_err(|e| io("removing", &bundle, e))?;
-        }
-        let limits = oci::UnpackLimits {
-            preserve_owners: crate::sys::is_root(),
-            room: unpack_room(ctx.disk_reserve, &p.actor(name))?,
-            ..oci::UnpackLimits::default()
-        };
-        std::fs::create_dir_all(&bundle).map_err(|e| io("creating", &bundle, e))?;
-        let stats = oci::unpack(&ctx.blobs, &img, &rootfs, &limits).map_err(|e| {
-            // A partial rootfs is not left to hold the disk (#1596); the
-            // next start unpacks again, as it would without a marker.
-            let _ = std::fs::remove_dir_all(&bundle);
-            e.to_string()
-        })?;
-        tracing::info!(foreign = %name, ?stats, "unpacked the image");
-        std::fs::write(&marker_path, bundle_marker(&digest))
-            .map_err(|e| io("writing", &marker_path, e))?;
-    }
     set_mode(&bundle, 0o700)?;
 
     let microvm = decl.isolation == pb::Isolation::Microvm as i32;
@@ -1253,7 +1315,7 @@ fn prepare(
         p.data_dir(name),
         (!microvm).then_some(netns),
     );
-    let spec = oci::runtime_spec(&img, &rootfs, &overrides).map_err(|e| e.to_string())?;
+    let spec = oci::runtime_spec(img, &rootfs, &overrides).map_err(|e| e.to_string())?;
     let data = p.data_dir(name);
     if crate::sys::is_root() {
         std::os::unix::fs::chown(&data, Some(spec.uid), Some(spec.gid))
@@ -1675,8 +1737,6 @@ mod tests {
 
         corrupt();
         let bundle = ctx.paths.bundle("echo");
-        std::fs::create_dir_all(&bundle).unwrap();
-        std::fs::write(bundle.join(".kronik-bundle"), bundle_marker(&digest)).unwrap();
         ensure_image(ctx, &decl).await.unwrap();
         assert!(
             ctx.blobs.verify(layer).is_err(),
@@ -1700,6 +1760,7 @@ mod tests {
         .unwrap();
 
         corrupt();
+        std::fs::remove_dir_all(&bundle).unwrap();
         std::fs::remove_dir_all(&layout).unwrap();
         let e = ensure_image(ctx, &decl).await.unwrap_err();
         assert!(e.contains("not an OCI image layout"), "{e}");
@@ -1709,7 +1770,7 @@ mod tests {
     /// A start that unpacks the rootfs is held to the free space above
     /// `[log] disk_reserve`, read before the unpack, and removes the partial
     /// bundle it refused; without a reserve, or with room, it unpacks
-    /// (#1596). A microVM needs no network namespace for `prepare`.
+    /// (#1596).
     #[tokio::test]
     async fn an_unpack_is_bounded_by_the_space_above_the_reserve() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1737,16 +1798,27 @@ mod tests {
             cfg.disk_reserve = reserve;
             crate::manager::Foreign::new(Env::real(tokio::runtime::Handle::current()), cfg)
         };
-        let prepared = |reserve| prepare(&manager(reserve).ctx, &decl, Vec::new(), "c".into());
+        let f = manager(u64::MAX);
+        let bundle = f.ctx.paths.bundle("echo");
         ensure_image(&manager(0).ctx, &decl).await.unwrap();
-        let bundle = manager(0).ctx.paths.bundle("echo");
-
-        let e = prepared(u64::MAX).unwrap_err();
+        // A kept bundle needs neither room nor the admission lock (#1789).
+        {
+            let _busy = f.ctx.image_admission.lock().await;
+            f.ctx
+                .env
+                .timeout(Duration::from_secs(5), ensure_image(&f.ctx, &decl))
+                .await
+                .expect("a current bundle waited for admission")
+                .unwrap();
+        }
+        std::fs::remove_dir_all(&bundle).unwrap();
+        let e = ensure_image(&f.ctx, &decl).await.unwrap_err();
         assert!(e.contains("disk_reserve"), "{e}");
         assert!(!bundle.exists(), "a refused unpack keeps no partial bundle");
+        assert!(f.ctx.image_admission.try_lock().is_ok());
 
         for reserve in [0, 1] {
-            prepared(reserve).unwrap();
+            ensure_image(&manager(reserve).ctx, &decl).await.unwrap();
             assert!(bundle.join("rootfs/file").exists());
             std::fs::remove_dir_all(&bundle).unwrap();
         }
