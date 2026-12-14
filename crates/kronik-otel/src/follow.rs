@@ -602,27 +602,12 @@ mod retained_file_tests {
     use kronik_proto::log::v1 as pb;
     use std::time::Duration;
 
-    /// The node's detached initial secret refresh retires the certificate a
-    /// publication taken before it settles fences on; wait until a fresh
-    /// publication stays current across an idle window.
+    /// Wait for a certified inventory between background passes. A pass
+    /// still in progress can retire a publication or race a manual refresh.
     async fn settled(node: &kronik_sched::Node) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok((_, publication)) = node.native_secret_snapshot_with_publication() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                if publication.check_current().is_ok()
-                    && publication.data_is_current_under_publication()
-                {
-                    return;
-                }
-            } else {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the initial secret refresh did not settle"
-            );
-        }
+        tokio::time::timeout(Duration::from_secs(5), node.secret_cycle_settled())
+            .await
+            .expect("the secret cycle did not settle");
     }
 
     /// A local node on `data` holding the secret `name` = `value`, set by the
@@ -1273,9 +1258,8 @@ mod retained_file_tests {
             .unwrap();
         assert_eq!(mac, expected);
 
-        // Intentionally deny the actual immutable FILE version behind the
-        // still-held cached needles. A second MAC must consult that real source,
-        // never echo a success from its operational/scrub cache.
+        // Delete directly in the FILE store. This retires the publication
+        // and denies signing, but keeps the encrypted value for scrubbing.
         let physical: u64 = identity.source_version.parse().unwrap();
         assert!(
             node.secrets()
@@ -1300,20 +1284,26 @@ mod retained_file_tests {
                 .any(|(name, bytes)| name == "m28-file-mac" && bytes.as_slice() == key)
         );
         original.check().unwrap();
-        // Current production certifies coverage only when every Active ledger
-        // version still has its physical value: losing one retires the
-        // certificate, and no MAC can be admitted through the stale guard.
-        // The held cache is never an operational fallback for that denial.
         assert_eq!(
             owned.check().unwrap_err().code,
             ErrorCode::SecretUnavailable
         );
         assert!(node.native_secret_snapshot().is_err());
+
+        // No deletion was reserved in the ledger, so the store's deletion
+        // floor suffices to recertify the scrub inventory. Let the cycle
+        // woken by the read above record VersionGone before the explicit
+        // refresh captures the cache revision (#1796).
+        settled(&node).await;
+        node.refresh_secret_inventory(original).await.unwrap();
         assert!(
-            node.refresh_secret_inventory(original.clone())
-                .await
-                .is_err()
+            node.secret_values()
+                .unwrap()
+                .iter()
+                .any(|(name, bytes)| name == "m28-file-mac" && bytes.as_slice() == key)
         );
+
+        // A new certificate cannot revive the guard that held the old one.
         let denied = tokio::time::timeout(
             Duration::from_secs(2),
             node.secret_hmac(node.branch(), &identity, b"message", owned.clone()),
@@ -1321,6 +1311,7 @@ mod retained_file_tests {
         .await
         .expect("FILE failure observation must not reenter the retained cache fence");
         assert_eq!(denied.unwrap_err().code, ErrorCode::SecretUnavailable);
+        assert!(held.upgrade().is_some());
         drop(owned);
         assert!(held.upgrade().is_none());
     }
