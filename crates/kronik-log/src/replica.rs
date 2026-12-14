@@ -65,18 +65,26 @@ impl From<&str> for Stop {
     }
 }
 
+/// What a leader's writer must put at the reserved indexes.
+pub enum Reservation {
+    Append,
+    /// A sole voter's promotion timed out before it was written. Its new
+    /// term starts at this index instead; fail only the promotion (#1828).
+    ReplacePromotion(kronik_proto::log::v1::ClusterTerm),
+}
+
 /// A cluster leader's side of its log writer.
 pub trait Replication: Send + Sync + 'static {
     /// Called before a batch is written: `count` entries from `first`,
-    /// encoded in `entries`. An error means this replica may not append any
-    /// more (it is no longer the leader): nothing is written and the writer
-    /// stops with it.
+    /// encoded in `entries`. A configuration always has a batch of its own.
+    /// An error means this replica may no longer append: nothing is
+    /// written and the writer stops with that error.
     fn reserve(
         &self,
         first: Lsn,
         count: u64,
         entries: Bytes,
-    ) -> BoxFuture<'static, Result<(), Stop>>;
+    ) -> BoxFuture<'static, Result<Reservation, Stop>>;
     /// Entries through `last` are durable here.
     fn persisted(&self, last: Lsn);
 }

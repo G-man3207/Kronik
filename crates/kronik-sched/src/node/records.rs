@@ -140,8 +140,10 @@ fn source_error(error: LogError) -> ApiError {
         LogError::Io(_) | LogError::Stopped(_) | LogError::RenameNotDurable(_) => {
             ErrorCode::Unavailable
         }
-        // Only appends refuse a body; a read never returns this.
-        LogError::TooLarge { .. } | LogError::PlainIngressKey => ErrorCode::Internal,
+        // Only appends can fail in these ways, never a read.
+        LogError::TooLarge { .. } | LogError::PlainIngressKey | LogError::PromotionTimeout => {
+            ErrorCode::Internal
+        }
     };
     ApiError::new(code, error.to_string())
 }

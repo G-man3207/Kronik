@@ -22,7 +22,9 @@
 //! persists [`Raft::take_persistent`] before it writes them, and reports
 //! their fsync through [`Raft::local_persisted`]. Messages may name a
 //! leader's entries before its own fsync: the leader counts itself only
-//! after it.
+//! after it. The exception is the addition of a second voter: while
+//! [`Raft::waiting_for_promotion`], keep the reserved entry in memory only.
+//! On timeout a new term's first entry replaces it at the same index.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -279,6 +281,14 @@ pub struct PeerStatus {
     pub needs_snapshot: bool,
 }
 
+/// Only the sole voter proposing a second has this reservation. Never infer
+/// it from a log on restart: an unknown commit index is not proof that a
+/// configuration did not commit.
+struct Promotion {
+    voter: NodeId,
+    acknowledged: bool,
+}
+
 pub struct Raft {
     cfg: Config,
     p: Persistent,
@@ -296,6 +306,7 @@ pub struct Raft {
     rng: u64,
     out: Vec<Envelope>,
     transfer: Option<NodeId>,
+    promotion: Option<Promotion>,
     /// The first entry of this leader's term, for the driver to write.
     noop: Option<Index>,
     term_start: Index,
@@ -350,6 +361,7 @@ impl Raft {
             rng: rng | 1,
             out: Vec::new(),
             transfer: None,
+            promotion: None,
             noop: None,
             term_start: 0,
             #[cfg(test)]
@@ -523,7 +535,27 @@ impl Raft {
         }
     }
 
+    /// The driver must hold this entry out of the local log until the
+    /// second voter has fsynced it. No other entry can follow it meanwhile.
+    pub fn waiting_for_promotion(&self) -> bool {
+        self.promotion.as_ref().is_some_and(|p| !p.acknowledged)
+    }
+
+    fn drop_reservation(&mut self) {
+        if self.waiting_for_promotion() {
+            // The leader was ready before proposing, so the reservation
+            // starts no term run. No other entry could follow it.
+            self.p.configs.pop();
+            self.last -= 1;
+            self.persisted = self.persisted.min(self.last);
+            self.dirty = true;
+            self.out.clear();
+        }
+        self.promotion = None;
+    }
+
     fn become_follower(&mut self, term: Term, leader: Option<NodeId>) {
+        self.drop_reservation();
         self.set_term(term);
         self.role = Role::Follower;
         self.leader = leader;
@@ -547,6 +579,14 @@ impl Raft {
     pub fn tick(&mut self) {
         match self.role {
             Role::Leader => {
+                if self.waiting_for_promotion() && self.elapsed + 1 >= self.cfg.election_ticks {
+                    // The learner may have the entry even though its reply
+                    // never arrived. Reusing the index in this term would
+                    // match that entry, and its delayed replies (#1828).
+                    self.drop_reservation();
+                    self.campaign(false, false);
+                    return;
+                }
                 self.heartbeat_elapsed += 1;
                 if self.heartbeat_elapsed >= self.cfg.heartbeat_ticks {
                     self.heartbeat_elapsed = 0;
@@ -581,7 +621,8 @@ impl Raft {
             }
             pr.active = false;
         }
-        active > voters.len() / 2
+        // The old sole voter suffices until both fsyncs complete.
+        self.promotion.is_some() || active > voters.len() / 2
     }
 
     /// Starts an election: a pre-vote round first unless `pre` is false.
@@ -695,16 +736,35 @@ impl Raft {
         if self.transfer.is_some() {
             return Err(RaftError::Transferring);
         }
+        if self.waiting_for_promotion() {
+            return Err(RaftError::ConfigPending);
+        }
         let first = self.reserve(n);
         self.broadcast_append();
         Ok(first)
     }
 
     /// Reserves one entry that changes the membership to `next`: voters by
-    /// at most one, learners freely. It takes effect at once, on every
-    /// replica that appends it.
+    /// at most one, learners freely. It takes effect on append. The sole
+    /// voter holds a second voter's promotion for its ack before writing it.
     pub fn propose_config(&mut self, next: Membership) -> Result<Index, RaftError> {
         self.check_config(&next)?;
+        let voters = self.voters();
+        if voters.len() == 1 && voters.contains(&self.cfg.id) && next.voters.len() == 2 {
+            let voter = next
+                .voters
+                .difference(&voters)
+                .next()
+                .copied()
+                .ok_or(RaftError::ConfigTooLarge)?;
+            self.promotion = Some(Promotion {
+                voter,
+                acknowledged: false,
+            });
+            // Give the append a full timeout regardless of the previous
+            // quorum check. Heartbeats alone never extend this deadline.
+            self.elapsed = 0;
+        }
         let at = self.reserve(1);
         let members = next.members();
         self.p.configs.push((at, next));
@@ -761,6 +821,9 @@ impl Raft {
         }
         if to == self.cfg.id {
             return Ok(());
+        }
+        if self.promotion.is_some() {
+            return Err(RaftError::ConfigPending);
         }
         if !self.voters().contains(&to) {
             return Err(RaftError::NotVoter(to));
@@ -834,6 +897,9 @@ impl Raft {
         let own_term = own_term || self.planted == Some(Planted::CommitsEarlierTerms);
         if n > self.commit && own_term {
             self.commit = n;
+            if n >= self.membership_index() {
+                self.promotion = None;
+            }
             // A leader that a committed configuration removed steps down.
             if !voters.contains(&self.cfg.id)
                 && self
@@ -1318,6 +1384,12 @@ impl Raft {
                 pr.next = pr.matched + 1;
             }
             let caught_up = pr.matched == last;
+            if caught_up
+                && let Some(p) = &mut self.promotion
+                && p.voter == from
+            {
+                p.acknowledged = true;
+            }
             self.maybe_commit();
             if self.role != Role::Leader {
                 return;

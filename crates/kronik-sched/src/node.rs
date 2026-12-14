@@ -4557,6 +4557,9 @@ impl Node {
         self.seal_granted(&mut record).await?;
         self.decodable(&record)?;
         self.log.append(record).await.map_err(|e| {
+            if matches!(e, LogError::PromotionTimeout) {
+                return ApiError::new(ErrorCode::Unavailable, e.to_string());
+            }
             if e.is_refusal() {
                 return refused(&e);
             }

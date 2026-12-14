@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A silent second voter no longer strands a shard during promotion
+  (#1828).** If the learner does not acknowledge the promotion in time,
+  the sole voter continues in a new term and can commit writes alone.
+  A committed two-voter group still needs both voters.
+
 - **The admin UI opens history for actor keys `.` and `..` (#1723).**
   Browsers remove those path segments even when the dots are percent-encoded.
   The history route now also accepts `%2F.` and `%2F..` for these keys.

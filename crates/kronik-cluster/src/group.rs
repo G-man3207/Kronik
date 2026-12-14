@@ -19,7 +19,7 @@ use std::task::Poll;
 use bytes::{Bytes, BytesMut};
 use kronik_core::env::{BoxFuture, Env};
 use kronik_core::ids::Lsn;
-use kronik_log::{EnvelopeReader, LogConfig, Replica, Stop, split_envelopes};
+use kronik_log::{EnvelopeReader, LogConfig, Replica, Reservation, Stop, split_envelopes};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -142,7 +142,7 @@ enum Input {
         first: Lsn,
         count: u64,
         entries: Bytes,
-        done: oneshot::Sender<Result<(), Stop>>,
+        done: oneshot::Sender<Result<Reservation, Stop>>,
     },
     Persisted(Lsn),
     Propose {
@@ -297,6 +297,7 @@ impl Group {
             fetching: false,
             inputs: tx.downgrade(),
             pending: Vec::new(),
+            promotion: None,
             was_leader: false,
             dropped: BTreeMap::new(),
             fenced: Vec::new(),
@@ -492,7 +493,7 @@ impl kronik_log::Replication for Hook {
         first: Lsn,
         count: u64,
         entries: Bytes,
-    ) -> BoxFuture<'static, Result<(), Stop>> {
+    ) -> BoxFuture<'static, Result<Reservation, Stop>> {
         let (done, rx) = oneshot::channel();
         self.group.send(Input::Reserve {
             first,
@@ -560,6 +561,19 @@ impl Cache {
     }
 }
 
+/// The sole voter's last reservation, not yet in its segment. Keep its
+/// envelope even with a zero-sized cache: there is no disk copy to read.
+struct Promotion {
+    at: Lsn,
+    bytes: Bytes,
+    waiter: PromotionWaiter,
+}
+
+enum PromotionWaiter {
+    Replica(oneshot::Sender<Result<Lsn, String>>),
+    Writer(oneshot::Sender<Result<Reservation, Stop>>),
+}
+
 struct Driver {
     env: Env,
     id: GroupId,
@@ -586,6 +600,7 @@ struct Driver {
     inputs: mpsc::WeakUnboundedSender<Input>,
     /// Proposals waiting for their commit.
     pending: Vec<(Lsn, oneshot::Sender<Result<Lsn, String>>)>,
+    promotion: Option<Promotion>,
     was_leader: bool,
     /// The first entry of the append last reported as dropped, by follower:
     /// a follower that waits at one entry is reported once.
@@ -701,7 +716,7 @@ impl Driver {
                 entries,
                 done,
             } => {
-                if let Err(e) = self.reserve(first, count, entries).await {
+                if let Err(e) = self.reserve(first, count, &entries).await {
                     // The writer stops; this log's writer is gone. Refused
                     // because the leadership goes, the member follows on,
                     // and the writer stops with the same class.
@@ -722,7 +737,15 @@ impl Driver {
                     let _ = done.send(Err(writer));
                     return Err(group);
                 }
-                let _ = done.send(Ok(()));
+                if self.raft.waiting_for_promotion() {
+                    self.promotion = Some(Promotion {
+                        at: first,
+                        bytes: entries,
+                        waiter: PromotionWaiter::Writer(done),
+                    });
+                } else {
+                    let _ = done.send(Ok(Reservation::Append));
+                }
             }
             Input::Persisted(lsn) => self.raft.local_persisted(lsn),
             Input::Propose { record, done } => self.propose(*record, done).await?,
@@ -899,6 +922,16 @@ impl Driver {
                 return Ok(());
             }
         };
+        if self.raft.waiting_for_promotion() {
+            let mut bytes = Vec::new();
+            kronik_log::encode_entry(at, &record, &mut bytes);
+            self.promotion = Some(Promotion {
+                at,
+                bytes: Bytes::from(bytes),
+                waiter: PromotionWaiter::Replica(done),
+            });
+            return Ok(());
+        }
         match self.append_own(at, record).await {
             Ok(lsn) => {
                 self.pending.push((lsn, done));
@@ -911,69 +944,44 @@ impl Driver {
         }
     }
 
-    /// A node writer's batch: reserve it in the core, entry runs and
-    /// configurations alike, and persist the state before it is written.
-    async fn reserve(&mut self, first: Lsn, count: u64, entries: Bytes) -> Result<(), String> {
+    /// Reserve a node writer's batch and persist the state before it writes.
+    /// A configuration has a batch of its own, so a held promotion can be
+    /// replaced without discarding or renumbering any other record.
+    async fn reserve(&mut self, first: Lsn, count: u64, entries: &Bytes) -> Result<(), String> {
         if self.writer.is_none() {
             return Err("no writer is attached".into());
         }
-        let parts = split_envelopes(first, &entries).map_err(|e| e.to_string())?;
+        let parts = split_envelopes(first, entries).map_err(|e| e.to_string())?;
         if parts.len() as u64 != count {
             return Err(format!(
                 "{count} entries announced, {} encoded",
                 parts.len()
             ));
         }
-        let check = |at: Index, want: Lsn| -> Result<(), String> {
-            if at == want {
-                Ok(())
-            } else {
-                Err(format!("the log writes at {want}, the group reserved {at}"))
+        let at = match config_of(entries)? {
+            Some(next) if self.raft.check_config(&next).is_ok() => self.raft.propose_config(next),
+            Some(_) => {
+                // Two changes raced: this one stays a record without
+                // effect, the caller sees the membership unchanged.
+                tracing::warn!(
+                    group = self.id,
+                    lsn = first,
+                    "a membership change was refused"
+                );
+                self.raft.propose(count)
             }
-        };
-        let mut run = 0u64;
-        let mut run_start = first;
-        for (lsn, bytes) in &parts {
-            match config_of(bytes)? {
-                None => {
-                    if run == 0 {
-                        run_start = *lsn;
-                    }
-                    run += 1;
-                }
-                Some(next) => {
-                    if self.raft.check_config(&next).is_err() {
-                        // Two changes raced: this one stays a record without
-                        // effect, the caller sees the membership unchanged.
-                        tracing::warn!(group = self.id, lsn, "a membership change was refused");
-                        if run == 0 {
-                            run_start = *lsn;
-                        }
-                        run += 1;
-                        continue;
-                    }
-                    if run > 0 {
-                        check(
-                            self.raft.propose(run).map_err(|e| e.to_string())?,
-                            run_start,
-                        )?;
-                        run = 0;
-                    }
-                    check(
-                        self.raft.propose_config(next).map_err(|e| e.to_string())?,
-                        *lsn,
-                    )?;
-                }
+            None => self.raft.propose(count),
+        }
+        .map_err(|e| e.to_string())?;
+        if at != first {
+            return Err(format!(
+                "the log writes at {first}, the group reserved {at}"
+            ));
+        }
+        if !self.raft.waiting_for_promotion() {
+            for (lsn, bytes) in parts {
+                self.cache.insert(lsn, bytes);
             }
-        }
-        if run > 0 {
-            check(
-                self.raft.propose(run).map_err(|e| e.to_string())?,
-                run_start,
-            )?;
-        }
-        for (lsn, bytes) in parts {
-            self.cache.insert(lsn, bytes);
         }
         self.persist().await
     }
@@ -1102,6 +1110,72 @@ impl Driver {
         Ok(())
     }
 
+    /// Normally the replica owns the log at an election. Only a sole
+    /// voter's timed-out reservation can carry its writer into a new term:
+    /// the owner did not change, and the term replaces exactly that entry.
+    async fn start_term(&mut self, at: Index) -> Result<(), Stop> {
+        let term = pb::ClusterTerm {
+            term: self.raft.term(),
+            leader: self.raft.id(),
+            wall_time_ms: self.env.clock.wall_ms(),
+        };
+        if let Some(p) = self.promotion.take() {
+            if at != p.at {
+                return Err("the term does not replace the pending promotion".into());
+            }
+            match p.waiter {
+                PromotionWaiter::Writer(done) => {
+                    let mut bytes = Vec::new();
+                    kronik_log::encode_entry(at, &Record::ClusterTerm(term), &mut bytes);
+                    self.cache.insert(at, Bytes::from(bytes));
+                    let _ = done.send(Ok(Reservation::ReplacePromotion(term)));
+                    return Ok(());
+                }
+                PromotionWaiter::Replica(done) => {
+                    let _ = done.send(Err(kronik_log::LogError::PromotionTimeout.to_string()));
+                }
+            }
+        }
+        if self.replica.is_none() {
+            return Err(new_term_under_a_writer());
+        }
+        self.append_own(at, Record::ClusterTerm(term)).await?;
+        Ok(())
+    }
+
+    /// The learner fsynced the configuration, or we lost the leadership.
+    /// Only in the former case can the promotion reach our own log.
+    async fn finish_promotion(&mut self, p: Promotion) -> Result<(), String> {
+        let leader = self.raft.role() == Role::Leader;
+        if leader {
+            self.cache.insert(p.at, p.bytes.clone());
+        }
+        match (leader, p.waiter) {
+            (false, PromotionWaiter::Writer(done)) => {
+                let _ = done.send(Err(Stop::LostLeadership(LOST.into())));
+            }
+            (false, PromotionWaiter::Replica(done)) => {
+                let _ = done.send(Err(LOST.into()));
+            }
+            (true, PromotionWaiter::Writer(done)) => {
+                let _ = done.send(Ok(Reservation::Append));
+            }
+            (true, PromotionWaiter::Replica(done)) => {
+                let replica = self
+                    .replica
+                    .as_mut()
+                    .ok_or("a node's writer owns this log")?;
+                replica
+                    .append(p.at, p.bytes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.raft.local_persisted(p.at);
+                self.pending.push((p.at, done));
+            }
+        }
+        Ok(())
+    }
+
     async fn flush(&mut self) -> Result<(), Stop> {
         // A fetch lasts while its sender leads this replica's term and is
         // heard from: a leader that is cut off or gone answers nothing.
@@ -1117,25 +1191,11 @@ impl Driver {
         }
         self.persist().await?;
         if let Some(at) = self.raft.take_noop() {
-            let record = Record::ClusterTerm(pb::ClusterTerm {
-                term: self.raft.term(),
-                leader: self.raft.id(),
-                wall_time_ms: self.env.clock.wall_ms(),
-            });
-            let Some(replica) = self.replica.as_mut() else {
-                return Err(new_term_under_a_writer());
-            };
-            let (lsn, bytes) = replica
-                .append_record(&record)
-                .await
-                .map_err(|e| e.to_string())?;
-            if lsn != at {
-                return Err(Stop::Failed(format!(
-                    "STORAGE_CORRUPT: term entry at {lsn}, reserved {at}"
-                )));
-            }
-            self.cache.insert(lsn, bytes);
-            self.raft.local_persisted(lsn);
+            self.start_term(at).await?;
+        } else if !self.raft.waiting_for_promotion()
+            && let Some(p) = self.promotion.take()
+        {
+            self.finish_promotion(p).await?;
         }
         for env in self.raft.take_messages() {
             self.send(env).await;
@@ -1227,7 +1287,11 @@ impl Driver {
         let mut lsn = from;
         let fits = |size: usize, b: &Bytes| size == 0 || size + b.len() <= MAX_MESSAGE_BYTES;
         while lsn <= to {
-            if let Some(b) = self.cache.entries.get(&lsn) {
+            let staged = self.promotion.as_ref().filter(|p| p.at == lsn);
+            if let Some(b) = staged
+                .map(|p| &p.bytes)
+                .or_else(|| self.cache.entries.get(&lsn))
+            {
                 if !fits(size, b) {
                     break;
                 }

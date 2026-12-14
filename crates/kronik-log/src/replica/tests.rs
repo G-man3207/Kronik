@@ -39,7 +39,7 @@ impl Replication for Hook {
         first: Lsn,
         count: u64,
         entries: Bytes,
-    ) -> BoxFuture<'static, Result<(), Stop>> {
+    ) -> BoxFuture<'static, Result<Reservation, Stop>> {
         let refuse = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
         if !refuse {
             self.reserved.lock().unwrap().push((first, count, entries));
@@ -48,12 +48,59 @@ impl Replication for Hook {
             if refuse {
                 Err(Stop::LostLeadership("not the leader".into()))
             } else {
-                Ok(())
+                Ok(Reservation::Append)
             }
         })
     }
     fn persisted(&self, last: Lsn) {
         *self.persisted.lock().unwrap() = last;
+    }
+}
+
+/// The writer cannot hand a promotion's LSN to the next term if it has
+/// already reserved other records in the same batch.
+#[tokio::test]
+async fn a_configuration_is_reserved_alone_between_ordinary_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let hook = Arc::new(Hook::default());
+    let (commit_tx, commit_rx) = mpsc::unbounded_channel();
+    let mut c = cfg(dir.path(), 64 << 20);
+    c.replication = Some(Replicated::new(hook.clone(), commit_rx));
+    let (tx, mut applied) = mpsc::unbounded_channel();
+    let (log, _) = Log::open(&env, c, tx, oneshot::channel().0).await.unwrap();
+    let records = vec![
+        policy(1),
+        Record::ClusterConfig(pb::ClusterConfig {
+            voters: vec![1, 2],
+            learners: vec![],
+        }),
+        policy(2),
+        policy(3),
+    ];
+    let write = log.append_all(records.clone());
+    let commit = async {
+        while *hook.persisted.lock().unwrap() < 4 {
+            tokio::task::yield_now().await;
+        }
+        commit_tx.send(Ok(4)).unwrap();
+    };
+    let (last, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(write, commit)
+    })
+    .await
+    .unwrap();
+    assert_eq!(last.unwrap(), Some(4));
+    let batches: Vec<_> = hook
+        .reserved
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(lsn, count, _)| (*lsn, *count))
+        .collect();
+    assert_eq!(batches, [(1, 1), (2, 1), (3, 2)]);
+    for record in records {
+        assert_eq!(applied.recv().await.unwrap().record, record);
     }
 }
 
