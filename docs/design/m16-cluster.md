@@ -544,10 +544,14 @@ ADR 0171 records the decisions; this is how they run.
    node of a shard above 0 starts once shard 0's leader has confirmed that the
    member's copy has every key granted.
 13. **`kronik cluster leave`** marks the member removed on shard 0. The
-    member hands over each shard it leads to another voter. Where it is
-    the only voter, it still adds learners from the book and promotes a
-    learner that has caught up so it can hand over (#1739). The new leader
-    removes the departing member from the group. The command waits for
+    member hands each shard it leads to an active voter that has the
+    leader's whole log and is staying in the cluster. If none can take
+    over, the leader keeps changing membership one member at a time.
+    It removes other departing members first, so two leaving voters
+    cannot keep handing the shard to each other (#1827). Even as the
+    sole voter it adds learners from the book and promotes a learner
+    that has caught up (#1739). Only a new leader can remove the
+    departing leader from the group. The command waits for
     that removal to commit on every shard (#1540). Once the member is out
     of a group it stops hearing its leader, so each poll asks the remaining
     members for `/status` in parallel (#1738). Each member answers once for
