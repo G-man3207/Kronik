@@ -1082,7 +1082,7 @@ impl Node {
                 if node.fatal().is_none()
                     && let Ok(storage) = node.storage()
                 {
-                    node.retain(storage);
+                    node.retain(storage, None);
                 }
                 return Err(error);
             }
@@ -1098,7 +1098,7 @@ impl Node {
                 && let Ok(storage) = self.storage()
             {
                 let _one = self.snapshot_lock.lock().await;
-                self.retain(storage);
+                self.retain(storage, None);
             }
             return Err(e);
         }
@@ -1132,17 +1132,6 @@ impl Node {
         {
             return Ok(newest);
         }
-        // The saved responses past the TTL go before the copy, not in the
-        // retention pass after it: the snapshot must not keep an outcome
-        // the live state has deleted, under a hash that is no longer the
-        // live one (#1563).
-        if let Err(e) = self
-            .store()
-            .db()
-            .expire_ingress(self.cfg.ingress_ttl.as_millis() as u64)
-        {
-            tracing::warn!(error = %e, "deleting the saved responses past the TTL failed");
-        }
         let tmp = root.join(format!(
             ".tmp-{}",
             kronik_core::ids::hex(&self.env.random_bytes::<8>())
@@ -1172,7 +1161,7 @@ impl Node {
             "snapshot taken"
         );
         self.discard_erased_snapshots(&storage, manifest.lsn).await;
-        self.retain(&storage);
+        self.retain(&storage, Some(manifest.logical_time_ms));
         // Foreign actors for forks, in step with snapshots (M14).
         self.checkpoint_foreign().await;
         Ok(manifest)
@@ -1223,12 +1212,16 @@ impl Node {
         let root = snapshots_dir(&storage.data_dir, branch);
         crate::durable::create_dir_all(&storage.data_dir, &root)
             .map_err(|e| io_err("snapshot directory", e))?;
-        let copy = self.store().snapshot_to(tmp).map_err(|e| match e {
-            // An erasure waits for an open SQL turn, or for the retry of a
-            // delete that failed: retry after it (#1459, #1662).
-            kronik_store::StoreError::Busy(m) => ApiError::new(ErrorCode::Unavailable, m),
-            e => ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")),
-        })?;
+        let ttl_ms = self.cfg.ingress_ttl.as_millis() as u64;
+        let copy = self
+            .store()
+            .snapshot_to_with_ingress_ttl(tmp, Some(ttl_ms))
+            .map_err(|e| match e {
+                // An erasure waits for an open SQL turn, or for the retry of a
+                // delete that failed: retry after it (#1459, #1662).
+                kronik_store::StoreError::Busy(m) => ApiError::new(ErrorCode::Unavailable, m),
+                e => ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")),
+            })?;
         let mut rel: Vec<PathBuf> = copy.files.clone();
         if let Some(s) = &self.secrets {
             let stage = s.stage_encrypted_snapshot(tmp).map_err(|e| {
@@ -1272,7 +1265,7 @@ impl Node {
             lsn: copy.lsn,
             engine_version: kronik_runtime::ENGINE_VERSION.to_owned(),
             created_wall_ms: self.env.clock.wall_ms(),
-            logical_time_ms: self.store().db().time_hwm().unwrap_or(0),
+            logical_time_ms: copy.logical_time_ms,
             segments,
             files,
             state_hash: copy.state_hash,
@@ -1312,9 +1305,9 @@ impl Node {
     /// Retention: deletes segments past `history`, snapshots beyond
     /// `snapshots_kept` and partial snapshots. Called with the snapshot
     /// lock held.
-    fn retain(&self, storage: &StorageConfig) {
+    fn retain(&self, storage: &StorageConfig, snapshot_hwm: Option<u64>) {
         sweep_partial(&snapshots_dir(&storage.data_dir, self.branch()));
-        if let Err(e) = self.compact(storage) {
+        if let Err(e) = self.compact_with(storage, true, snapshot_hwm) {
             tracing::warn!(error = %e.message, "compaction failed");
         }
         self.prune_snapshots(storage);
@@ -1343,7 +1336,7 @@ impl Node {
         };
         let _one = self.snapshot_lock.lock().await;
         sweep_partial(&snapshots_dir(&storage.data_dir, self.branch()));
-        if let Err(e) = self.compact_with(storage, false) {
+        if let Err(e) = self.compact_with(storage, false, None) {
             tracing::warn!(error = %e.message, "compaction failed");
         }
         self.prune_snapshots(storage);
@@ -1934,7 +1927,7 @@ impl Node {
     /// turn newer than everything in it and that later segment, too, is
     /// entirely older than the cutoff; without a later turn it is kept.
     pub fn compact(&self, storage: &StorageConfig) -> Result<Lsn, ApiError> {
-        self.compact_with(storage, true)
+        self.compact_with(storage, true, None)
     }
 
     /// [`Node::compact`]; with `always_index` false the index rows are
@@ -1944,7 +1937,12 @@ impl Node {
     /// hourly pass skips them too unless an ingress key is past TTL or a
     /// saved call outcome is below the floor. Those probes use indexes, not
     /// a scan of `trees` (#162, #196).
-    fn compact_with(&self, storage: &StorageConfig, always_index: bool) -> Result<Lsn, ApiError> {
+    fn compact_with(
+        &self,
+        storage: &StorageConfig,
+        always_index: bool,
+        snapshot_hwm: Option<u64>,
+    ) -> Result<Lsn, ApiError> {
         let dir = storage
             .data_dir
             .join("branches")
@@ -2066,7 +2064,12 @@ impl Node {
         if first == was_first && !always_index {
             return Ok(first);
         }
-        let ingress_before = hwm.saturating_sub(self.cfg.ingress_ttl.as_millis() as u64);
+        // A turn may have advanced the live mark while the snapshot was
+        // hashed and published. Its retention pass must keep every response
+        // still inside the TTL in the copy (#1762).
+        let ingress_before = snapshot_hwm
+            .unwrap_or(hwm)
+            .saturating_sub(self.cfg.ingress_ttl.as_millis() as u64);
         // No segment went, no ingress key is past TTL, and no delivery is
         // below the floor: do not hold the store lock for the deletes
         // (#162, #196). A crash after the segment delete and before this

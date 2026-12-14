@@ -77,6 +77,8 @@ const HASHED_COLUMNS: &[(&str, &[&str])] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotCopy {
     pub lsn: Lsn,
+    /// The logical time high-water mark of the copied state.
+    pub logical_time_ms: u64,
     pub state_hash: String,
     /// Paths relative to the snapshot directory: `state.db`, `sql/...`.
     pub files: Vec<PathBuf>,
@@ -372,6 +374,8 @@ type CopyHook = Box<dyn Fn(&Path)>;
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_APPLY_LOCK_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Once between the state copy and the first actor copy, outside the lock.
+    static AFTER_STATE_COPY: std::cell::Cell<Option<fn(&Store)>> = const { std::cell::Cell::new(None) };
     /// Runs once inside `state_hash`, on the hashing thread, not under the apply lock.
     static STATE_HASH_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
     /// Runs inside `copy_db` with the database's path, between its files.
@@ -582,6 +586,16 @@ impl Store {
     /// same: the actor file still has the rows, so the pass waits it out
     /// and does not publish that mix (#1277).
     pub fn snapshot_to(&self, dir: &Path) -> Result<SnapshotCopy, StoreError> {
+        self.snapshot_to_with_ingress_ttl(dir, None)
+    }
+
+    /// Like [`Self::snapshot_to`], expiring saved responses and their blob
+    /// pins at the copied mark when the node supplies its ingress TTL.
+    pub fn snapshot_to_with_ingress_ttl(
+        &self,
+        dir: &Path,
+        ttl_ms: Option<u64>,
+    ) -> Result<SnapshotCopy, StoreError> {
         std::fs::create_dir_all(dir.join("sql")).map_err(io)?;
         let state_path = dir.join("state.db");
         let mut waiting = false;
@@ -591,15 +605,14 @@ impl Store {
                 std::thread::yield_now();
                 continue;
             }
-            let (lsn, actors) = {
+            let (lsn, logical_time_ms, actors) = {
                 let _apply = snapshot_apply_lock(self);
                 if self.sql.erasure_deferred() {
                     waiting = true;
                     continue;
                 }
-                let lsn = self.applied.get();
-                let actors = self.db().sql_actors()?;
-                (lsn, actors)
+                let db = self.db();
+                (self.applied.get(), db.time_hwm()?, db.sql_actors()?)
             };
             {
                 let _apply = snapshot_apply_lock(self);
@@ -607,7 +620,21 @@ impl Store {
                     waiting |= self.sql.erasure_deferred();
                     continue;
                 }
-                self.db().backup_to(&state_path)?;
+                // Ingress expiry changes the hash without a log record.
+                // Keep both locks from the mark check through the copy,
+                // and repeat expiry on every retry at its own mark (#1762).
+                let mut db = self.db();
+                if db.time_hwm()? != logical_time_ms {
+                    continue;
+                }
+                if let Some(ttl) = ttl_ms {
+                    db.expire_ingress_before(logical_time_ms.saturating_sub(ttl))?;
+                }
+                db.backup_to(&state_path)?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = AFTER_STATE_COPY.take() {
+                hook(self);
             }
             let mut files = vec![PathBuf::from("state.db")];
             let mut complete = true;
@@ -649,6 +676,7 @@ impl Store {
             let state_hash = hash_snapshot_at(dir, &state_path, &actors)?;
             return Ok(SnapshotCopy {
                 lsn,
+                logical_time_ms,
                 state_hash,
                 files,
             });
@@ -2200,6 +2228,45 @@ mod tests {
         assert_eq!(copy.state_hash, before);
         // LSN read, `state.db`, two actors — never one hold for copy and hash.
         SNAPSHOT_APPLY_LOCK_HOLDS.with(|c| assert_eq!(c.get(), 4));
+    }
+
+    /// The first state copy keeps a response exactly at the TTL. An apply
+    /// before the actor copy forces a retry one millisecond later (#1762).
+    #[test]
+    fn a_retried_snapshot_expires_ingress_again_at_the_new_mark() {
+        fn commit(store: &Store, lsn: Lsn, ms: u64, key: &str) {
+            let mut row = row_turn(store, "n", lsn, key);
+            let kronik_proto::Record::TurnRecord(t) = &mut row.record else {
+                unreachable!()
+            };
+            t.logical_time_ms = ms;
+            t.input = Some(pb::Input {
+                kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                    idempotency_key: key.into(),
+                    ..Default::default()
+                })),
+            });
+            store.apply(&[row]).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit(&store, 2, 100, "old");
+        commit(&store, 3, 110, "new");
+        AFTER_STATE_COPY.set(Some(|s| {
+            assert!(s.db().ingress("notes", "n", "old").unwrap().is_some());
+            commit(s, 4, 111, "latest");
+        }));
+        let snap = dir.path().join("snap");
+        let copy = store.snapshot_to_with_ingress_ttl(&snap, Some(10)).unwrap();
+        assert_eq!((copy.lsn, copy.logical_time_ms), (4, 111));
+        let saved = Store::open_snapshot_in_memory(&snap).unwrap();
+        for s in [&saved, &store] {
+            assert!(s.db().ingress("notes", "n", "old").unwrap().is_none());
+            assert!(s.db().ingress("notes", "n", "new").unwrap().is_some());
+            assert!(s.db().ingress("notes", "n", "latest").unwrap().is_some());
+            assert_eq!(s.state_hash().unwrap(), copy.state_hash);
+        }
     }
 
     static HASH_ENTERED: AtomicBool = AtomicBool::new(false);

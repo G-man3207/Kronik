@@ -52,6 +52,9 @@ bytes; a manifest without it (v0.4) reads as none.
   reads, when it was taken: those holding LSNs after `L`, and from the one
   holding the `TurnBegin` of a turn open at `L` on (§5, "Open turns").
 - `state_hash`: §8, so a restore can be checked against it.
+- `logical_time_ms` is the high-water mark in the copied `state.db`.
+  The snapshot and its retention pass use that mark to expire saved
+  ingress responses (§5).
 - **Consistency.** The store gets an apply lock that `Store::apply` holds
   for a whole batch (actor databases first, then `state.db`); the snapshot
   takes it, so `state.db` and every actor database are at exactly `L =
@@ -323,14 +326,22 @@ before anything moves into place.
   `kronik.diff/v1`).
 - **Index compaction.** Rows of `turn_index` and `trees` for deleted LSNs
   are deleted; `history` and `trace` end at the oldest retained LSN.
-  Dead letters keep their input (they don't need the segment); ingress
-  keys past their TTL are deleted in the same pass. That delete is not a
-  log record, and a replay inserts the keys and the pins of their saved
-  bodies again, so the start deletes the keys past the TTL at the replayed
-  time mark before the node serves, and a snapshot pass deletes them
-  before it copies the state, not after: a rebuild has the live rows and
-  state hash, and a snapshot keeps no response the live state has deleted
-  (#1563). Saved call outcomes
+  Dead letters keep their input (they don't need the segment).
+  Ingress keys expire when their logical time is strictly below the
+  high-water mark minus `[gateway] idempotency_ttl`. The log has no
+  record of that deletion. Replay can restore the keys and their saved
+  bodies' blob pins, so startup runs expiry at the replayed mark before
+  the node serves (#1563).
+
+  Each snapshot attempt expires the keys and their pins under the apply
+  lock immediately before copying `state.db`. If the applied LSN or the
+  mark moves, the copy retries and runs expiry again. If expiry fails,
+  the snapshot fails and the previous snapshot stays in place. The
+  retention pass after publication uses the copied mark for ingress
+  expiry even if more turns have committed. Independent compaction
+  passes use the live mark (#1762).
+
+  Saved call outcomes
   (`deliveries`) below the history floor are deleted in the same pass,
   except a row an open turn began before (ADR 0120, ADR 0157).
   `DELETE FROM ingress_keys WHERE logical_time_ms < ?` and
