@@ -149,6 +149,92 @@ fn holds(bytes: &[u8], needle: &str) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
+const OLD_TAG: &str = "Blob([117, 115, 101, 114, 58, 49])";
+
+/// A pre-#1759 plain changeset. SQLite records column positions, not
+/// names, so capture the bytes with an ordinary column in the tag's slot.
+fn legacy_blob_turn() -> Committed {
+    let schema = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body BLOB, tag TEXT)";
+    let turns = guest_turns(&[&[
+        schema,
+        "INSERT INTO notes VALUES (1, x'0102', CAST('user:1' AS BLOB))",
+    ]]);
+    let changeset = pb::Sealable::new_plain(Some(OLD_TAG.into()), turns[0].changesets[0].1.clone());
+    turn(
+        1,
+        &[schema.replace("tag", "_subject")],
+        vec![pb::SqlChangeset {
+            changeset: Some(changeset),
+        }],
+    )
+}
+
+#[test]
+fn erasure_finds_an_actor_indexed_only_by_a_legacy_blob_and_rebuilds() {
+    let log = [legacy_blob_turn(), erasure_of(2, "user:1", 0)];
+    let live = Store::memory().unwrap();
+    live.apply(&log[..1]).unwrap();
+    let read = |s: &Store| select::<Vec<u8>, Vec<u8>>(s, "SELECT body, _subject FROM notes");
+    assert_eq!(read(&live), [(vec![1, 2], b"user:1".to_vec())]);
+    // Upgrade in place: the old state.db only indexes the debug spelling.
+    let updated = live
+        .db()
+        .conn()
+        .execute(
+            "UPDATE sql_subjects SET subject = ?1 WHERE subject = 'user:1'",
+            [OLD_TAG],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    live.apply(&log[1..]).unwrap();
+    assert!(read(&live).is_empty());
+    let rebuilt = Store::memory().unwrap();
+    rebuilt.apply(&from_log(&log)).unwrap();
+    assert!(read(&rebuilt).is_empty());
+}
+
+#[test]
+fn a_legacy_blob_subject_is_masked_the_same_from_snapshot_and_log() {
+    let log = [legacy_blob_turn()];
+    let mask = |subject: &str, _: &[u8]| subject.as_bytes().to_vec();
+    let snapshot = Store::memory().unwrap();
+    snapshot.apply(&log).unwrap();
+    let db = snapshot.sql.get("notes/n").unwrap();
+    db.lock().unwrap().pseudonymize_subject_cells(mask).unwrap();
+    let replay = Store::memory().unwrap();
+    replay.set_sql_rewrite(mask);
+    replay.apply(&from_log(&log)).unwrap();
+    for store in [snapshot, replay] {
+        assert_eq!(
+            select::<Vec<u8>, Vec<u8>>(&store, "SELECT body, _subject FROM notes"),
+            [(b"user:1".to_vec(), b"user:1".to_vec())]
+        );
+    }
+}
+
+/// A literal text id can look like the old spelling. An unrelated blob
+/// with those bytes must not put this changeset under somebody else's key.
+#[test]
+fn a_text_subject_that_looks_like_a_blob_is_not_retagged() {
+    let t = guest_turns(&[&[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body BLOB, _subject TEXT)",
+        "INSERT INTO notes VALUES (1, x'41', 'Blob([65])')",
+    ]]);
+    let mut value = turn(
+        1,
+        &t[0].ddl,
+        vec![pb::SqlChangeset {
+            changeset: Some(pb::Sealable::new_plain(
+                t[0].changesets[0].0.clone(),
+                t[0].changesets[0].1.clone(),
+            )),
+        }],
+    );
+    let before = value.record.encode();
+    kronik_store::sql::repair_legacy_subjects(&mut value.record);
+    assert_eq!(value.record.encode(), before);
+}
+
 /// Warm the connection's column cache in an ordinary turn, then migrate
 /// and insert in one turn on the same connection (#1758).
 fn check_migration_subject(migration: &[&str], expected: &[(String, String)]) {

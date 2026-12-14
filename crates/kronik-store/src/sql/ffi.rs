@@ -266,7 +266,9 @@ pub enum Val {
     Null,
     Int(i64),
     Real(f64),
-    Text(String),
+    // SQLite permits invalid UTF-8 in TEXT. Keep the bytes until the
+    // splitter knows which column is the subject (#1759).
+    Text(Vec<u8>),
     Blob(Vec<u8>),
 }
 
@@ -282,7 +284,7 @@ unsafe fn read_value(v: *mut ffi::sqlite3_value) -> Option<Val> {
             ffi::SQLITE_TEXT => {
                 let n = ffi::sqlite3_value_bytes(v) as usize;
                 let p = ffi::sqlite3_value_text(v);
-                Val::Text(String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned())
+                Val::Text(std::slice::from_raw_parts(p, n).to_vec())
             }
             ffi::SQLITE_BLOB => {
                 let n = ffi::sqlite3_value_bytes(v) as usize;

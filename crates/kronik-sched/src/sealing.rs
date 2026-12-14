@@ -112,6 +112,7 @@ impl Node {
     /// subject never seals under a key version newer than the erased ones
     /// (ADR 0123 §6, docs/design/m8-privacy.md §6.8).
     pub fn tombstone_fork_record(&self, record: &mut Record, born: Born) -> usize {
+        kronik_store::sql::repair_legacy_subjects(record);
         lock(&self.erasure_marks).tombstone(born, |f| {
             kronik_proto::sealables::record_mut(record, f);
         })

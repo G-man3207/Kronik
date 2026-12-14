@@ -6,6 +6,7 @@ mod actor;
 mod ffi;
 mod rewrite;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -20,7 +21,70 @@ pub(crate) use ffi::{CowShare, arm_cow_vfs, cow_vfs_name};
 pub use rewrite::pseudonymize_changeset;
 
 use kronik_core::sync::lock;
+use kronik_proto::Record;
+use kronik_proto::log::v1 as pb;
 use rusqlite::types::Value;
+
+/// The id used for indexing, replay and privacy operations. A sealed value
+/// keeps its key id. Older writers filed a blob under its debug spelling
+/// (#1759); recover the id from the original bytes, not by parsing the tag.
+pub(crate) fn changeset_subject(value: &pb::Sealable) -> Option<Cow<'_, str>> {
+    let tag = value.subject.as_deref()?;
+    if tag.starts_with("Blob([")
+        && tag.ends_with("])")
+        && let Some(pb::sealable::Value::Plain(cs)) = &value.value
+        && let Some(id) = legacy_blob_subject(tag, cs)
+    {
+        return Some(Cow::Owned(id));
+    }
+    Some(Cow::Borrowed(tag))
+}
+
+/// The session stores positions, not column names. A literal text id such
+/// as `Blob([65])` is possible too. Require the corresponding blob in every
+/// row and never reinterpret a tag present as text in the row image.
+fn legacy_blob_subject(tag: &str, cs: &[u8]) -> Option<String> {
+    use ffi::{Op, Val};
+    let mut subject = None;
+    for change in ffi::changes(cs).ok()? {
+        let image = match change.op {
+            Op::Insert => change.new,
+            Op::Delete => change.old,
+            // Older writers already required text for the UPDATE lookup.
+            Op::Update => return None,
+        };
+        let mut found = None;
+        for cell in image.into_iter().flatten() {
+            match cell {
+                Val::Text(bytes) if bytes == tag.as_bytes() => return None,
+                Val::Blob(bytes)
+                    if bytes.len() <= kronik_proto::blobs::MAX_SUBJECT_BYTES
+                        && format!("Blob({bytes:?})") == tag =>
+                {
+                    found = Some(bytes)
+                }
+                _ => {}
+            }
+        }
+        subject = Some(found?);
+    }
+    String::from_utf8(subject?).ok().filter(|s| !s.is_empty())
+}
+
+/// Normalize plain SQL changesets before walking a record's sealable values.
+/// The original log is unchanged until a reseal writes a sealed value or
+/// tombstone under the recovered id.
+pub fn repair_legacy_subjects(record: &mut Record) {
+    if let Record::TurnRecord(turn) = record {
+        for change in &mut turn.sql_changes {
+            if let Some(value) = &mut change.changeset
+                && let Some(Cow::Owned(subject)) = changeset_subject(value)
+            {
+                value.subject = Some(subject);
+            }
+        }
+    }
+}
 
 /// One decoded row change of a changeset (behavior diffs).
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +105,10 @@ fn value_of(v: ffi::Val) -> Value {
         ffi::Val::Null => Value::Null,
         ffi::Val::Int(i) => Value::Integer(i),
         ffi::Val::Real(r) => Value::Real(r),
-        ffi::Val::Text(t) => Value::Text(t),
+        ffi::Val::Text(t) => Value::Text(
+            String::from_utf8(t)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        ),
         ffi::Val::Blob(b) => Value::Blob(b),
     }
 }

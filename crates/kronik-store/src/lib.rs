@@ -836,21 +836,16 @@ impl Store {
         let mut omitted = BTreeSet::new();
         let mut sealer = None;
         for c in &t.sql_changes {
-            let s = match c.changeset.as_ref() {
-                Some(pb::Sealable {
-                    subject,
-                    value: Some(pb::sealable::Value::Plain(b)),
-                }) => {
-                    changesets.push((subject.clone(), b.clone()));
-                    continue;
-                }
-                Some(s) if s.value.is_some() => s,
-                _ => {
-                    return Err(StoreError::Corrupt(format!(
-                        "{what} has an empty SQL changeset"
-                    )));
-                }
+            let Some(s) = c.changeset.as_ref().filter(|s| s.value.is_some()) else {
+                return Err(StoreError::Corrupt(format!(
+                    "{what} has an empty SQL changeset"
+                )));
             };
+            if let Some(pb::sealable::Value::Plain(b)) = &s.value {
+                let subject = sql::changeset_subject(s).map(|id| id.into_owned());
+                changesets.push((subject, b.clone()));
+                continue;
+            }
             match sealer.get_or_insert_with(|| self.sealer_arc()).open(s) {
                 Opened::Value(b) => changesets.push((s.subject.clone(), b.into_owned())),
                 // An erased subject's changes are gone; its Erasure record,
@@ -963,9 +958,14 @@ impl Store {
             .sql_actors_for_subject(subject)?
             .into_iter()
             .collect();
+        // An older actor index or a turn earlier in this batch may still
+        // carry the blob's debug spelling. This is only an index probe:
+        // the delete matches the actual bytes, never the spelling (#1759).
+        let legacy = format!("Blob({:?})", subject.as_bytes());
+        actors.extend(self.db().sql_actors_for_subject(&legacy)?);
         for c in records {
             if let Record::TurnRecord(t) = &c.record
-                && changeset_has_subject(t, subject)
+                && (changeset_has_subject(t, subject) || changeset_has_subject(t, &legacy))
                 && let Some(name) = turn_actor(t)
             {
                 actors.insert(name);
