@@ -528,54 +528,64 @@ fn a_turns_lease_ends_with_the_turn() {
     }
 }
 
-/// Review B-M2: a turn that fills the store past its reserve by itself
-/// cannot finish by waiting. After five attempts that began with room, the
-/// caller gets BLOB_STORE_FULL, nothing is recorded, and the actor's next
-/// input runs.
-#[allow(clippy::disallowed_methods)]
+/// Fail only blob writes. The node's disk loop can replace a test reading
+/// of free space between two frames, so inject ENOSPC at the file instead.
+fn give_up_blob_write(dir: &Path, input: pb::HttpInput) -> (Proc, kronik_core::error::ApiError) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let config = NodeConfig {
+        blobs: Some(BlobsConfig::default()),
+        ..NodeConfig::default()
+    };
+    // Every attempt starts with room, then the first blob write hits ENOSPC.
+    let parts = dir.join("blobs/tmp");
+    let writes = Arc::new(AtomicUsize::new(0));
+    let p = start_proc_env(dir, config, |env| {
+        let writes = writes.clone();
+        env.fs = hooked(env.fs.clone(), move |call| match call {
+            FsCall::WriteAt { path, .. } if path.starts_with(&parts) => {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Then::Fail(std::io::ErrorKind::StorageFull.into())
+            }
+            _ => Then::Forward,
+        });
+    });
+    p.deploy_file(MEDIA);
+    p.effect_setup(1 << 20, None);
+    let error = p.rt.block_on(async {
+        let ingress = p
+            .node
+            .ingress(ActorRef::parse("media/a").unwrap(), input, None)
+            .unwrap();
+        p.node
+            .env()
+            .timeout(Duration::from_secs(30), wait_turn(ingress))
+            .await
+            .expect("the worker should stop retrying")
+            .unwrap_err()
+    });
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1 + 5,
+        "first try and five retries"
+    );
+    assert_eq!(error.code, kronik_core::error::ErrorCode::BlobStoreFull);
+    (p, error)
+}
+
+/// Before TurnBegin the request leaves no record and the actor's next
+/// input runs without a restart.
 #[test]
 fn a_turn_that_fills_the_store_itself_stops_waiting() {
     let dir = tempfile::tempdir().unwrap();
-    let p = start(dir.path(), Some(BlobsConfig::default()));
-    let store = p.node.blob_store().unwrap().clone();
-    let reserve = 1u64 << 30;
-    store.set_reserve(reserve);
-    // A disk reading every 20 ms, with less room above the reserve than
-    // one frame: the turn's first frame takes the store below it, and only
-    // a reading between a frame's write and the next frame's check (a few
-    // microseconds) could let a frame more through.
-    let room = reserve + 100;
-    store.set_free(room);
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reading = {
-        let (stop, store) = (stop.clone(), store.clone());
-        std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                store.set_free(room);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        })
-    };
-    let started = std::time::Instant::now();
-    let result = p.rt.block_on(async {
-        wait_turn(
-            p.node
-                .ingress(
-                    ActorRef::parse("media/a").unwrap(),
-                    http("write", "size=1000000", inline(b"")),
-                    None,
-                )
-                .unwrap(),
-        )
-        .await
-    });
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    reading.join().unwrap();
-    let error = result.expect_err("the turn cannot finish");
-    assert_eq!(error.code, kronik_core::error::ErrorCode::BlobStoreFull);
-    assert!(started.elapsed() < std::time::Duration::from_secs(60));
-    store.set_reserve(0);
-    store.set_free(u64::MAX - 1);
+    let input = http("write", "size=1000000", inline(b""));
+    let (p, error) = give_up_blob_write(dir.path(), input);
+    assert!(error.message.contains("it was not recorded"), "{error}");
+    let hint = error.hint.unwrap();
+    assert!(hint.contains("retry") && !hint.contains("wait"), "{hint}");
+    assert_eq!(p.open_turns(), 0);
+    let history = p.node.store().db().history("media", "a", None, 1).unwrap();
+    assert!(history.is_empty());
     let next = p.ingress(http("info", "", inline(b"x")));
     assert_eq!(answer(&next), "inline 1");
     // Nothing of the abandoned turn was recorded: the next turn is the
@@ -583,6 +593,57 @@ fn a_turn_that_fills_the_store_itself_stops_waiting() {
     let record = p.record(&next);
     assert!(record.effects.is_empty());
 }
+
+/// #1844: a fetch has already opened the turn when its later blob write
+/// fills the store. The caller must know the restart will re-run that turn.
+#[test]
+fn a_blob_store_give_up_reports_an_open_turn_and_recovers_it_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, requests) = counting_server();
+    let url = format!("http://{addr}/doc");
+    let input = http("fetch-write", "size=300000", inline(url.as_bytes()));
+    let (p, error) = give_up_blob_write(dir.path(), input);
+    assert!(error.message.contains("turn is open"), "{error}");
+    assert!(error.message.contains("next start"), "{error}");
+    assert!(!error.message.contains("not recorded"), "{error}");
+    let hint = error.hint.unwrap();
+    assert!(
+        hint.contains("Do not resend") && !hint.contains("retry"),
+        "{hint}"
+    );
+    let open = p.node.store().db().open_turns().unwrap();
+    assert_eq!(open.len(), 1);
+    drop(p);
+
+    // With room again, send only a different input, without an idempotency key.
+    let p = start_proc(
+        dir.path(),
+        NodeConfig {
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        },
+    );
+    let next = p.ingress(http("info", "", inline(b"x")));
+    assert_eq!(answer(&next), "inline 1");
+    assert_eq!(p.open_turns(), 0);
+    let turns: Vec<_> = p
+        .records()
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::TurnRecord(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].execution_id, open[0].execution_id);
+    assert_eq!(
+        turns[0].outcome.as_ref().unwrap().kind,
+        pb::OutcomeKind::Committed as i32
+    );
+    assert_eq!(turns[1].execution_id, p.record(&next).execution_id);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// #1235: a mailbox message that fills the store itself stays queued, and
 /// the message behind it does not commit. The next start runs the first
 /// message first.
