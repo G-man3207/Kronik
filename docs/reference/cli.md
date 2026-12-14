@@ -1958,12 +1958,14 @@ interpolated name is inline code ([ADR 0023](../adr/0023-diff-summary.md)).
   only over the window, in continuous replay.
 - **Errors**: errors introduced and fixed, and new orphaned calls.
 - **Resources**: the change in fuel and memory at p99.
-- **Grounding**: how many of the fork's effects rest on exact or
-  approximate recordings, or on a synthetic answer, with the confidence and
-  the targets that are not exact. It counts the fork's effects only: a call
-  production made and the fork no longer makes has no row here and does not
-  lower the confidence. Read it with **Effects**, which pairs by ordinal and
-  also shows removals; `effects.items` is capped at 200, the counts are not.
+- **Grounding** counts exact and approximate recordings, synthetic answers,
+  live GETs and answers from forked copies of foreign actors. Confidence is
+  the fraction of the fork's effects that were exact, or 1.0 without effects.
+  The text diff lists each target with a non-exact answer. Both Markdown
+  views show live counts in the overview and in the grounding table.
+  A call that only production made has no row here and does not lower
+  confidence. **Effects** shows removals and pairs calls by ordinal.
+  The 200-item cap on `effects.items` leaves the counts intact.
 
 A proposal's diff names itself: **Diff hash** is the proposal's `diff_hash`,
 in full, which `kronik approve --diff-hash` approves
@@ -2018,7 +2020,9 @@ default; see `kronik replay`), writes the behavior diff and evaluates the
 policy. The replay options are those of `kronik replay`, `--stub` rule
 files included (stubbed effects count as synthetic). A denied
 proposal gets the status `rejected`. With `--dry-run` the replay runs and
-the policy is evaluated, but nothing is kept. When the window reaches
+the policy is evaluated, but nothing is kept. A dry run can still send
+replay-safe GETs to hosts in `[fork] live_allowlist`. The **Grounding**
+line reports those calls as `live`. When the window reaches
 back before the oldest point the log and snapshots still hold (see
 [snapshots and retention](../guides/operations.md#snapshots-and-retention)),
 the replay starts at the oldest usable snapshot and the output says so in a
