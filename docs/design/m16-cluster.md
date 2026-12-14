@@ -541,7 +541,16 @@ ADR 0171 records the decisions; this is how they run.
     the only voter, it still adds learners from the book and promotes a
     learner that has caught up so it can hand over (#1739). The new leader
     removes the departing member from the group. The command waits for
-    that removal to commit on every shard (#1540).
+    that removal to commit on every shard (#1540). Once the member is out
+    of a group it stops hearing its leader, so each poll asks the remaining
+    members for `/status` in parallel (#1738). Each member answers once for
+    all its shards. Only a shard's own leader in the highest term seen for
+    that shard can confirm the removal. Its configuration must include the
+    leader as a voter, omit the departing member from both lists and have
+    a configuration index no higher than its commit index. A missing
+    answer, an empty group or a follower's older copy on the leader of
+    shard 0 cannot confirm a removal. Each poll starts with every shard
+    unconfirmed.
 
 ## 9. Not covered yet
 

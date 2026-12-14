@@ -1326,11 +1326,11 @@ fn say(wait: &mut LeaveWait, line: &str) -> Option<String> {
 fn leave_gave_up(node: NodeId) -> ApiError {
     ApiError::new(
         ErrorCode::Unavailable,
-        format!("member {node} is still in some shard after 3 minutes"),
+        format!("could not confirm that member {node} left every shard after 3 minutes"),
     )
     .with_hint(
-        "Run `kronik cluster leave` again. `kronik cluster status` names the shards that still \
-         have this member.",
+        "Keep the daemon running and retry `kronik cluster leave`. Check the shard leaders \
+         with `kronik cluster status` on the remaining members.",
     )
 }
 
@@ -3493,8 +3493,8 @@ async fn pace(
 }
 
 /// `/leave` from this member's own CLI: marks it removed through the leader
-/// of shard 0, then answers 200 once no shard has it any more (in the
-/// leader of shard 0's view), 202 with the progress before that. The body
+/// of shard 0, then answers 200 once each shard's leader confirms the
+/// removal, 202 with the progress before that. The body
 /// is the `kronik cluster leave`'s audit, which the removal records.
 async fn leaving(
     member: &Member,
@@ -3534,40 +3534,16 @@ async fn leaving(
             Bytes::from_static(b"removed; handing over this member's shards"),
         ));
     }
-    let status = match &leader {
-        Some(l) if l.node == me => {
-            return Ok((202, Bytes::from_static(b"handing over shard 0")));
-        }
-        Some(l) => {
-            let (code, body) =
-                transport::call(&l.address, links.client_config(), "/status", Bytes::new()).await?;
-            if code != 200 {
-                return Ok((
-                    202,
-                    Bytes::from_static(b"waiting for the leader of shard 0"),
-                ));
-            }
-            serde_json::from_slice::<serde_json::Value>(&body)?
-        }
-        // Once shard 0 has taken this member out, its leader sends it
-        // nothing more, and it hears no leader (#1190): ask the others.
-        None => match shard_0_leader_status(member, me, links).await {
-            Some(status) => status,
-            None => {
-                return Ok((
-                    202,
-                    Bytes::from_static(b"shard 0 has no leader now; waiting"),
-                ));
-            }
-        },
-    };
-    let (left, _) = shards_of(&status, me);
-    if left.is_empty() {
+    if leader.is_some_and(|l| l.node == me) {
+        return Ok((202, Bytes::from_static(b"handing over shard 0")));
+    }
+    let waiting = unconfirmed_shards(member, me, links).await;
+    if waiting == 0 {
         Ok((200, Bytes::new()))
     } else {
         Ok((
             202,
-            Bytes::from(format!("still in {} shard(s)", left.len())),
+            Bytes::from(format!("waiting for {waiting} shard(s) to confirm removal")),
         ))
     }
 }
@@ -3584,29 +3560,93 @@ fn leaving_audit(body: &Bytes) -> anyhow::Result<Option<pb::Audit>> {
         .context("the leaving command's audit")
 }
 
-/// The status of the member that leads shard 0, asked of the other members
-/// in turn, for a member that no longer hears that leader itself.
-async fn shard_0_leader_status(
-    member: &Member,
-    me: NodeId,
-    links: &Links,
-) -> Option<serde_json::Value> {
-    for m in member.members().values() {
+/// The fields of /status that can confirm a removal. A peer too old to
+/// report the configuration index cannot confirm a commit (#1540).
+#[derive(Deserialize)]
+struct LeaveStatus {
+    local_member_id: NodeId,
+    shards: Vec<LeaveReplica>,
+}
+
+#[derive(Deserialize)]
+struct LeaveReplica {
+    shard_id: u32,
+    local: LeaveGroup,
+}
+
+#[derive(Deserialize)]
+struct LeaveGroup {
+    term: u64,
+    role: String,
+    leader_member_id: Option<NodeId>,
+    voters: Vec<NodeId>,
+    learners: Vec<NodeId>,
+    configuration_index: u64,
+    commit_index: u64,
+}
+
+/// A shard's evidence from one poll. A follower can rule out a leader
+/// from an older term, but its own log may lack even a committed addition
+/// of the departing member (#1738).
+struct LeaveShard {
+    term: u64,
+    confirmed: bool,
+}
+
+impl LeaveShard {
+    fn observe(&mut self, local: &LeaveGroup, peer: NodeId, me: NodeId) {
+        if local.term > self.term {
+            self.term = local.term;
+            self.confirmed = false;
+        }
+        if local.term == self.term && local.role == "LEADER" && local.leader_member_id == Some(peer)
+        {
+            // The leader itself must be a voter. An empty set means this
+            // replica has no configuration, even when both indexes are 0.
+            self.confirmed = local.voters.contains(&peer)
+                && !local.voters.contains(&me)
+                && !local.learners.contains(&me)
+                && local.configuration_index <= local.commit_index;
+        }
+    }
+}
+
+/// Once removed, this member stops hearing the shard's leader (#1190).
+/// Ask the remaining members in parallel, once per member even when it
+/// leads many shards. Bound the poll inside the CLI's /leave timeout.
+async fn unconfirmed_shards(member: &Member, me: NodeId, links: &Links) -> usize {
+    let mut shards: Vec<_> = (0..member.shards())
+        .map(|id| LeaveShard {
+            term: member.group(id).map_or(0, |g| g.status().term),
+            confirmed: false,
+        })
+        .collect();
+    let mut calls = tokio::task::JoinSet::new();
+    for m in member.members().into_values() {
         if m.node == me || m.removed {
             continue;
         }
-        let call = transport::call(&m.address, links.client_config(), "/status", Bytes::new());
-        let Ok((200, body)) = call.await else {
+        let tls = links.client_config();
+        calls.spawn(async move {
+            let call = transport::call(&m.address, tls, "/status", Bytes::new());
+            let Ok(Ok((200, body))) = tokio::time::timeout(REQUEST_TIMEOUT / 2, call).await else {
+                return None;
+            };
+            let status = serde_json::from_slice::<LeaveStatus>(&body).ok()?;
+            (status.local_member_id == m.node).then_some(status)
+        });
+    }
+    while let Some(answer) = calls.join_next().await {
+        let Ok(Some(status)) = answer else {
             continue;
         };
-        let Ok(status) = serde_json::from_slice::<serde_json::Value>(&body) else {
-            continue;
-        };
-        if status["metadata"]["local"]["role"] == "LEADER" {
-            return Some(status);
+        for replica in status.shards {
+            if let Some(shard) = shards.get_mut(replica.shard_id as usize) {
+                shard.observe(&replica.local, status.local_member_id, me);
+            }
         }
     }
-    None
+    shards.iter().filter(|s| !s.confirmed).count()
 }
 
 /// `/remove` on the leader of shard 0: the calling member leaves. The body
@@ -6159,7 +6199,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            !api.message.contains("still in some shard"),
+            !api.message.contains("after 3 minutes"),
             "a daemon that never answered is not still in a shard: {}",
             api.message
         );
@@ -6698,6 +6738,195 @@ mod tests {
             .unwrap()
             .remove("configuration_index");
         assert_eq!(shards_of(&old, 3), (vec![], vec![]));
+    }
+
+    /// Serve a peer's two groups over the cluster port. Keep the replicas
+    /// at chosen points in catch-up across successive polls of /leave.
+    struct LeavePeer {
+        node: NodeId,
+        groups: std::sync::Mutex<[GroupStatus; 2]>,
+    }
+
+    impl Handler for LeavePeer {
+        fn raft(&self, _from: NodeId, _messages: Vec<WireMessage>) {}
+
+        fn call(
+            &self,
+            _from: Option<NodeId>,
+            path: String,
+            _body: Bytes,
+        ) -> BoxFuture<'static, (u16, Bytes)> {
+            assert_eq!(path, "/status");
+            let groups = locked(&self.groups);
+            let shards: Vec<_> = groups
+                .iter()
+                .enumerate()
+                .map(|(id, g)| {
+                    serde_json::json!({
+                        "shard_id": id, "leader_member_id": g.leader, "local": group_json(g)
+                    })
+                })
+                .collect();
+            let body = serde_json::json!({
+                "local_member_id": self.node,
+                "metadata": shards[0],
+                "shards": shards,
+            });
+            Box::pin(async move { (200, Bytes::from(body.to_string())) })
+        }
+    }
+
+    // The departing member already has the removal in its book and no
+    // longer hears shard 0. Its peers still answer /status (#1190).
+    async fn departing(
+        dir: &Path,
+        me: NodeId,
+        peers: &[Arc<LeavePeer>],
+    ) -> (Arc<Member>, Arc<Links>) {
+        let cluster = "c1a57e25";
+        let (ca, ca_key) = new_ca(cluster).unwrap();
+        let identity = |node| {
+            let (cert, key) = issue(cluster, &ca_key, node).unwrap();
+            Identity {
+                ca: ca.clone(),
+                cert,
+                key,
+            }
+        };
+        let links = Links::new(transport::client_config(&identity(me)).unwrap());
+        let mut book = vec![pb::ClusterMember {
+            node: me,
+            removed: true,
+            ..Default::default()
+        }];
+        for peer in peers {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            book.push(pb::ClusterMember {
+                node: peer.node,
+                address: listener.local_addr().unwrap().to_string(),
+                ..Default::default()
+            });
+            let serving = identity(peer.node);
+            let peer = peer.clone();
+            tokio::spawn(async move { transport::serve(listener, &serving, peer).await });
+        }
+        write_book(dir, &book, 2).unwrap();
+        let log = dir.join("log");
+        let config = MemberConfig {
+            id: me,
+            dir: dir.to_owned(),
+            shards: 2,
+            tick: Duration::from_millis(10),
+            shard: Arc::new(move |s| kronik_cluster::member::ShardSetup {
+                log: kronik_log::LogConfig::new(log.join(s.to_string()), "main".to_owned()),
+                committed: 0,
+                before_write: None,
+            }),
+        };
+        let env = Env::real(tokio::runtime::Handle::current());
+        (
+            Member::start(&env, config, Arc::new(Deaf)).await.unwrap(),
+            links,
+        )
+    }
+
+    fn leave_group(leader: NodeId, voters: &[NodeId], index: u64) -> GroupStatus {
+        GroupStatus {
+            role: Some(Role::Leader),
+            term: 1,
+            leader: Some(leader),
+            commit: index,
+            membership: kronik_cluster::raft::Membership::voters(voters.iter().copied()),
+            membership_index: index,
+            ..GroupStatus::default()
+        }
+    }
+
+    /// #1738: member 2 took over shard 0 before it received anything on
+    /// shard 1. Stopping member 1 now would stop that shard's only voter.
+    #[tokio::test]
+    async fn leave_waits_when_the_other_shard_is_empty_on_the_new_leader() {
+        let root = tempfile::tempdir().unwrap();
+        let two = Arc::new(LeavePeer {
+            node: 2,
+            groups: std::sync::Mutex::new([leave_group(2, &[2], 8), GroupStatus::default()]),
+        });
+        let state = kronik_cluster::raft::Persistent {
+            configs: vec![(0, kronik_cluster::raft::Membership::voters([1]))],
+            ..Default::default()
+        };
+        write_private(
+            &kronik_cluster::member::state_file(root.path(), 1),
+            &kronik_cluster::wire::encode_state(&state),
+        )
+        .unwrap();
+        let (member, links) = departing(root.path(), 1, &[two]).await;
+        let group = member.group(1).unwrap();
+        let sole = tokio::time::timeout(Duration::from_secs(5), group.wait_for(|s| s.ready))
+            .await
+            .unwrap();
+        assert_eq!(sole.membership.voters, BTreeSet::from([1]));
+        assert_eq!(
+            leaving(&member, 1, &links, Bytes::new()).await.unwrap().0,
+            202
+        );
+    }
+
+    /// #1738: shard 0's leader missed the addition of voter 3 on shard 1.
+    /// Only shard 1's leader can confirm the removal, and only at commit.
+    #[tokio::test]
+    async fn leave_waits_for_the_other_shards_leader_despite_an_older_committed_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let follower = |mut group: GroupStatus| {
+            group.role = Some(Role::Follower);
+            group
+        };
+        let meta = leave_group(2, &[1, 2], 8);
+        let two = Arc::new(LeavePeer {
+            node: 2,
+            groups: std::sync::Mutex::new([meta.clone(), follower(leave_group(1, &[1, 2], 9))]),
+        });
+        let one = Arc::new(LeavePeer {
+            node: 1,
+            groups: std::sync::Mutex::new([follower(meta), leave_group(1, &[1, 2, 3], 10)]),
+        });
+        let (member, links) = departing(root.path(), 3, &[two.clone(), one.clone()]).await;
+        let poll = || leaving(&member, 3, &links, Bytes::new());
+        assert_eq!(poll().await.unwrap().0, 202, "still a voter");
+        locked(&one.groups)[1] = GroupStatus {
+            commit: 10,
+            ..leave_group(1, &[1, 2], 11)
+        };
+        assert_eq!(poll().await.unwrap().0, 202, "removal has not committed");
+        locked(&one.groups)[1].commit = 11;
+        assert_eq!(poll().await.unwrap().0, 200);
+        // The next poll cannot reuse that answer across an election.
+        locked(&two.groups)[1].term = 2;
+        assert_eq!(poll().await.unwrap().0, 202, "old leader");
+        locked(&one.groups)[1].term = 2;
+        assert_eq!(poll().await.unwrap().0, 200);
+    }
+
+    #[test]
+    fn a_shard_cannot_confirm_removal_with_a_learner_or_without_voters() {
+        let mut shard = LeaveShard {
+            term: 0,
+            confirmed: false,
+        };
+        let mut group = leave_group(2, &[2], 0);
+        group.membership.learners.insert(1);
+        let observe = |s: &mut LeaveShard, g: &GroupStatus| {
+            s.observe(&serde_json::from_value(group_json(g)).unwrap(), 2, 1);
+            s.confirmed
+        };
+        assert!(!observe(&mut shard, &group));
+        group.membership.learners.clear();
+        assert!(observe(&mut shard, &group));
+        group.membership.voters.clear();
+        assert!(!observe(&mut shard, &group));
+        let mut old = group_json(&leave_group(2, &[2], 12));
+        old.as_object_mut().unwrap().remove("configuration_index");
+        assert!(serde_json::from_value::<LeaveGroup>(old).is_err());
     }
 
     /// Counts the requests it is asked; answers none.
