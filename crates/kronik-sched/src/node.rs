@@ -1976,15 +1976,13 @@ impl Node {
             }
             if hold {
                 self.hold_actor(&actor);
-            }
-            // A close that wrote no record still ends its connection, once
-            // (M24 §4.8, #1550). A held turn is open: its re-run closes it.
-            if let Some((conn, counts)) = close
+            } else if let Some((conn, counts)) = close
                 && result.is_err()
-                && !hold
                 && self.fatal().is_none()
             {
-                Box::pin(self.close_unrecorded(&actor, &conn, counts)).await;
+                // A close with its own TurnBegin is held above for re-run.
+                // No other open turn can close this connection (#1747).
+                self.close_unrecorded(&conn, counts);
             }
             if let Some(reply) = job.reply {
                 let _ = reply.send(result);

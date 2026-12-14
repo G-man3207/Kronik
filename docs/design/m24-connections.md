@@ -520,10 +520,12 @@ connection. It comes after the connection's admitted frames:
   `state.db` (#1550). This replacement keeps the failed input's
   `frames_written`, `frames_written_known` and `frames_received` (#1748).
   History still shows which frames the gateway wrote and which it dropped.
-  If the turn left its `TurnBegin` open, its re-run at the next start
-  closes the connection instead. If the replacement itself fails without
-  a record, the connection closes at the next start or, on a shard above
-  0, at the next catch-up.
+  If the close wrote its own `TurnBegin` and left it open, the worker
+  parks the actor and the re-run closes the connection at the next start.
+  The worker tracks that append for this turn (#1747). An unrelated open
+  turn or a failure to read `open_turns` cannot suppress the replacement.
+  If the replacement itself fails without a record, the connection closes
+  at the next start or, on a shard above 0, at the next catch-up.
 - **After a restart:**
   - `Node::start` admits a host close (reason `restart`, code 1012,
     `frames_written` unknown, `restart_after_lsn` = the log's last LSN at

@@ -451,6 +451,23 @@ async fn recorded_closes(two: &Two, id: &str) -> Vec<i32> {
     causes
 }
 
+/// Fail the client's close before it writes a record. Once the owner has
+/// drained its queue, only the replacement should be in shard 1's log.
+async fn check_replacement(two: &Two, id: &str, client: &RecordingTransport) {
+    two.link.fail_closes.store(1, Ordering::SeqCst);
+    client.client_close(Some((1000, "done".into())));
+    until("the owner finished processing the close", || {
+        two.link.fail_closes.load(Ordering::SeqCst) == 0 && two.one.actors_idle()
+    })
+    .await;
+    let closed = row(two, id);
+    assert!(closed.closed_lsn.is_some(), "the connection stayed open");
+    let unavailable = pb::CloseCause::Unavailable as i32;
+    assert_eq!(closed.cause, Some(unavailable));
+    assert_eq!(closed.code, Some(1013));
+    assert_eq!(recorded_closes(two, id).await, [unavailable]);
+}
+
 /// A close whose turn fails inside shard 1 without a record still closes
 /// its connection there, once, as `unavailable` (#1550): the gateway's hub
 /// let it go when it sent the close, and shard 1 stays in step with it, so
@@ -465,17 +482,8 @@ async fn a_close_that_fails_without_a_record_closes_as_unavailable() {
         two.zero.hub().live_stats(&id).unwrap().frames_written == 2
     })
     .await;
-    two.link.fail_closes.store(1, Ordering::SeqCst);
-    client.client_close(Some((1000, "done".into())));
-    until("the close", || row(&two, &id).closed_lsn.is_some()).await;
-    assert_eq!(two.link.fail_closes.load(Ordering::SeqCst), 0);
-    let closed = row(&two, &id);
-    assert_eq!(closed.cause, Some(pb::CloseCause::Unavailable as i32));
-    assert_eq!(closed.code, Some(1013));
-    assert_eq!(closed.frames_written, Some(2));
-    pause(200).await;
-    let unavailable = pb::CloseCause::Unavailable as i32;
-    assert_eq!(recorded_closes(&two, &id).await, [unavailable]);
+    check_replacement(&two, &id, &client).await;
+    assert_eq!(row(&two, &id).frames_written, Some(2));
 
     let (id, client) = open(&two).await;
     two.link.fail_closes.store(2, Ordering::SeqCst);
@@ -487,6 +495,42 @@ async fn a_close_that_fails_without_a_record_closes_as_unavailable() {
     pause(300).await;
     assert!(row(&two, &id).closed_lsn.is_none(), "a third close ran");
     assert!(recorded_closes(&two, &id).await.is_empty());
+}
+
+/// #1747: shard 1 stays in step with the gateway. A failed close needs
+/// its replacement even if another execution of the owner is open or the
+/// open turns cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_open_turn_does_not_suppress_a_replacement_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    let (id, client) = open(&two).await;
+    let actor = Two::room_one();
+    // Seed the row directly. A worker that left a message open would
+    // now park the actor before it could take the close (#1746).
+    {
+        let db = two.one.store().db();
+        db.conn()
+            .execute(
+                "INSERT INTO open_turns (execution_id, lsn, kind, key, segment, offset) \
+                 VALUES ('message', 1, ?1, ?2, 1, 0)",
+                [&actor.kind, &actor.key],
+            )
+            .unwrap();
+        assert_eq!(db.open_turns().unwrap()[0].actor, actor);
+    }
+
+    check_replacement(&two, &id, &client).await;
+
+    let (id, client) = open(&two).await;
+    {
+        let db = two.one.store().db();
+        db.conn()
+            .execute("UPDATE open_turns SET offset = 'unreadable'", [])
+            .unwrap();
+        assert!(db.open_turns().is_err());
+    }
+    check_replacement(&two, &id, &client).await;
 }
 
 /// An open's answer waits until the hub has it, or its client would be told

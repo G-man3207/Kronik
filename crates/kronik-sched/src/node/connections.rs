@@ -90,27 +90,10 @@ impl Node {
     /// (#1550): the hub dropped the connection when it admitted that input,
     /// and a shard above 0 that stays in step with its gateway never comes
     /// back to it, so it gets one host close `unavailable` (1013), as a
-    /// refused frame does (ADR 0180). Not when the turn left its
-    /// `TurnBegin` open, whose re-run at the next start closes it, nor for
-    /// a failed close from [`Node::close_one_lost`]: the next start or catch-up
-    /// closes that one.
-    pub(super) async fn close_unrecorded(&self, actor: &ActorRef, conn: &str, counts: CloseCounts) {
-        // A `TurnBegin` this attempt appended is open once it is applied.
-        if self
-            .wait_applied_or_fatal(self.committed_head())
-            .await
-            .is_err()
-        {
-            return;
-        }
-        match self.store.db().open_turns() {
-            Ok(open) if open.iter().all(|t| t.actor != *actor) => {}
-            Ok(_) => return,
-            Err(e) => {
-                tracing::warn!(connection = %conn, error = %e, "cannot read the open turns; the next start closes the connection");
-                return;
-            }
-        }
+    /// refused frame does (ADR 0180). [`Node::close_one_lost`] keeps the
+    /// replacement in `closing` until it ends, so a failed replacement
+    /// cannot queue another one.
+    pub(super) fn close_unrecorded(&self, conn: &str, counts: CloseCounts) {
         self.close_one_lost(conn, pb::CloseCause::Unavailable, Some(counts));
     }
 

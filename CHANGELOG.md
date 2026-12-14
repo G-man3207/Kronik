@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An unrelated open turn no longer blocks a connection close (#1747).**
+  When a close fails before writing a record, the owner queues one host
+  close with cause `unavailable` and code 1013, even if it cannot read the
+  list of open turns. Previously the connection could stay open until restart.
+
 - **SQL migrations read `_subject` from the new table layout (#1758).**
   If a migration moved the column and wrote rows in the same turn, Kronik
   could log those rows without a subject or under another column's value.
