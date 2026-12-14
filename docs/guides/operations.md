@@ -1428,15 +1428,23 @@ leader may have committed the turn although its answer was lost: run
 message, not a retry of the first.
 
 To take a member out, run `kronik cluster leave --reason <REASON>` on it
-while its daemon runs; it returns once every shard's removal of the member
-has committed, and then you stop the daemon. A removal that a leader has
-appended but a majority of the new voters does not hold yet still counts the
-member: stopping it then could leave the shard without a quorum, so the
-command keeps waiting. With `--dry-run` it prints the shards that
-have the member and the ones it leads, which it would hand over first. If that daemon has not answered once, the command fails within
-a few seconds with `UNAVAILABLE` and names the address, instead of waiting
-the three minutes. After a first answer it waits through the restart that
-handing over shard 0 causes, and prints what it is waiting for. API tokens made or revoked through the leader of shard 0, and
+while its daemon runs. Stop the daemon only after the command succeeds.
+Each shard's leader must confirm that its committed voters and learners
+no longer include the member. An empty or lagging replica can omit a
+member the shard still needs. A leader can also show a removal before a
+majority of the new voters holds it. The command waits for confirmation
+in both cases. If it times out, keep the daemon running, check `kronik
+cluster status` on the remaining members and retry. A leader running an
+older version that omits `configuration_index` cannot confirm a removal.
+
+With `--dry-run` the command asks the local daemon which shards include
+the member and which it leads. The member hands over the shards it leads
+before leaving. If the daemon fails to answer the first request, the
+command reports `UNAVAILABLE` within a few seconds and names the address.
+After a first answer it waits through the restart that handing over
+shard 0 causes and prints what it is waiting for.
+
+API tokens made or revoked through the leader of shard 0, and
 the blobs the log refers to, are on a majority of members before the request
 that made them is answered, so they outlast a failover: a token keeps
 working, and a revoked token stays refused, through any member that becomes

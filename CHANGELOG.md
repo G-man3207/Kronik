@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik cluster leave` checks each shard's leader (#1738).** An empty
+  or lagging replica on the leader of shard 0 could make the command tell
+  the operator to stop another shard's only voter. The command now waits
+  for every shard's leader to confirm the member's removal has committed.
+
 - **Audit verification limits S3 reads (#1733).** `kronik audit verify`
   now refuses an `s3://` object over 4 GiB and names it in the error.
   The same limit already applied to each `file://` sink file.
