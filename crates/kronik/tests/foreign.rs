@@ -28,6 +28,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use kronik_proto::log::v1 as pb;
 use serde_json::{Value, json};
 
 use bao::{BAO_TOKEN, Bao, Mode};
@@ -181,24 +182,25 @@ impl Daemon {
         v
     }
 
-    /// The counter guest's `fetch-ok`: one request, the reply is
-    /// `<status> <body>` or `error <e>`.
-    fn fetch(&self, spec: &str) -> String {
-        let v = self.ok(
+    /// Send the counter guest's `fetch-ok` once.
+    fn send_fetch(&self, spec: &str) -> (u16, Value) {
+        self.api(
             "POST",
             "/v1/actors/counter/c1/messages",
             json!({"name": "fetch-ok", "text": spec, "reason": "foreign test"}),
-        );
-        v["reply"]["text"].as_str().unwrap_or_default().to_owned()
+        )
+    }
+
+    /// The counter guest's `fetch-ok`: one request, the reply is
+    /// `<status> <body>` or `error <e>`.
+    fn fetch(&self, spec: &str) -> String {
+        self.fetch_lsn(spec).0
     }
 
     /// Like `fetch`, with the LSN of the turn.
     fn fetch_lsn(&self, spec: &str) -> (String, u64) {
-        let v = self.ok(
-            "POST",
-            "/v1/actors/counter/c1/messages",
-            json!({"name": "fetch-ok", "text": spec, "reason": "foreign test"}),
-        );
+        let (status, v) = self.send_fetch(spec);
+        assert_eq!(status, 200, "{spec}: {v}");
         let lsn = v["turn_id"]
             .as_str()
             .and_then(|t| t.rsplit(':').next())
@@ -880,9 +882,76 @@ impl LinkedEcho {
         );
     }
 
+    /// Backend health is available even when /metrics cannot scrub its labels.
+    fn bao_status(&self) -> Value {
+        self.d.ok("GET", "/v1/secrets/backends", Value::Null)["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == "bao")
+            .unwrap()
+            .clone()
+    }
+
+    /// A cached version can still start the sandbox after the inventory
+    /// for scrubbing replies expires. When the API withholds the answer
+    /// (#1358), read the named turn from the log without resending the message.
+    fn fetch(&self, spec: &str) -> String {
+        let (status, v) = self.d.send_fetch(spec);
+        if status == 200 {
+            return v["reply"]["text"].as_str().unwrap().to_owned();
+        }
+        assert_eq!(
+            (status, v["error"]["code"].as_str()),
+            (503, Some("SECRET_UNAVAILABLE")),
+            "{spec}: {v}"
+        );
+        assert!(v.get("reply").is_none(), "{v}");
+        assert!(
+            matches!(
+                self.bao_status()["last_error"].as_str(),
+                Some("unavailable" | "not_found")
+            ),
+            "unexpected withheld answer for {spec}: {v}"
+        );
+        let lsn = v["error"]["message"]
+            .as_str()
+            .and_then(|m| m.strip_prefix("turn main:"))
+            .and_then(|m| m.split_once(" has run"))
+            .and_then(|(lsn, _)| lsn.parse().ok())
+            .unwrap_or_else(|| panic!("expected a completed turn for {spec}: {v}"));
+        self.recorded_fetch(lsn, spec)
+    }
+
+    fn recorded_fetch(&self, lsn: u64, spec: &str) -> String {
+        let records = common::log_range(&self.files.0, lsn, lsn);
+        let Some(turn) = records.first().and_then(|r| r.turn()) else {
+            panic!("missing turn main:{lsn} for {spec}");
+        };
+        let Some(pb::input::Kind::Message(input)) =
+            turn.input.as_ref().and_then(|i| i.kind.as_ref())
+        else {
+            panic!("turn main:{lsn} was not a message");
+        };
+        let msg = input.msg.as_ref().unwrap();
+        assert_eq!(msg.name, "fetch-ok");
+        assert_eq!(msg.body.as_ref().unwrap().plain(), Some(spec.as_bytes()));
+        let outcome = turn.outcome.as_ref().unwrap();
+        assert_eq!(
+            outcome.kind(),
+            pb::OutcomeKind::Committed,
+            "main:{lsn} {spec}"
+        );
+        let Some(pb::outcome::Output::Reply(reply)) = &outcome.output else {
+            panic!("turn main:{lsn} has no reply for {spec}");
+        };
+        let body = reply.body.as_ref().unwrap().plain().unwrap();
+        std::str::from_utf8(body).unwrap().to_owned()
+    }
+
     /// The program in the sandbox has version `n`.
     fn runs_with(&self, n: usize) {
-        let r = self.d.fetch("GET foreign://echo/env?name=STRIPE");
+        let r = self.fetch("GET foreign://echo/env?name=STRIPE");
         assert!(r.starts_with("200 "), "{r}: {}", self.d.serve_log());
         let env: Value = serde_json::from_str(&r[4..]).unwrap();
         assert_eq!(
@@ -896,7 +965,7 @@ impl LinkedEcho {
     /// the log has one more `line` of that start.
     fn exit_until(&self, line: &str) {
         let before = self.logged(line);
-        let r = self.d.fetch("POST foreign://echo/exit?code=3");
+        let r = self.fetch("POST foreign://echo/exit?code=3");
         assert!(r.starts_with("200 "), "{r}");
         self.wait_for(line, before);
     }
@@ -1021,13 +1090,20 @@ fn a_sandbox_does_not_start_without_an_authorized_value_of_its_linked_secret() {
     std::thread::sleep(Duration::from_secs(3));
     echo.exit_until(ECHO_RUNNING);
     echo.runs_with(1);
-    assert_eq!(echo.metric(r#"kronik_secret_stale{name="stripe"}"#), 1.0);
+    // The same transition sets kronik_secret_stale and logs a warning.
+    // /metrics also needs the inventory to scrub its labels (ADR 0082).
+    let log = echo.d.serve_log();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("secret used stale") && line.contains("name=stripe")),
+        "no warning for the stale start: {log}"
+    );
 
     // Past `max_stale` it does, and who calls the actor is told why.
     std::thread::sleep(Duration::from_secs(16).saturating_sub(down.elapsed()));
     echo.exit_until(&unavailable);
     assert!(echo.sandboxes().is_empty());
-    let r = echo.d.fetch("GET foreign://echo/healthz");
+    let r = echo.fetch("GET foreign://echo/healthz");
     assert!(
         r.contains("FOREIGN_UNAVAILABLE: echo") && r.contains("SECRET_UNAVAILABLE: secret stripe"),
         "{r}"
@@ -1060,9 +1136,10 @@ fn a_sandbox_does_not_start_without_an_authorized_value_of_its_linked_secret() {
     // The end of a current version in the backend, unlike an outage, ends its
     // use when the node next asks for it, long before `max_stale`.
     echo.bao.destroy("payments", 2);
-    let gone = r#"kronik_secret_fetch_total{backend="bao",result="not_found"}"#;
-    echo.d
-        .wait_until("version 2 is gone", |_| echo.metric(gone) > 0.0);
+    echo.d.wait_until("version 2 is gone", |_| {
+        let status = echo.bao_status();
+        status["last_error"] == "not_found" && status["uncached"] == json!(["stripe"])
+    });
     echo.exit_until(&not_found);
     assert!(echo.sandboxes().is_empty());
     let starts = echo.logged(ECHO_RUNNING);
