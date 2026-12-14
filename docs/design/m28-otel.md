@@ -740,6 +740,12 @@ the export cursor equals the applied LSN.
   it does not hold the snapshot lock across that read. A read before that
   offset, as a resend's link to an exported turn or a trace rewind needs,
   opens only the segments it reads (#1533).
+- **Trace retries.** The follower retries a failed preparation from the
+  same cursor without rewinding. The trace exporter validates every source
+  before changing the open-turn set. If a batch includes a resend, reading
+  its original turn can still fail, so the exporter works on a copy until
+  all records succeed. Later spans see earlier commits in the batch, and
+  a retry cannot add a second compensation to a kept callee (#1817).
 - **Native admission (current source, not a new runtime receipt):** startup
   captures the genuine local operator once before exporter awaits; configured
   exporters retain that same original. Operator rewinds use the actual request
