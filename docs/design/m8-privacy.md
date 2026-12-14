@@ -703,10 +703,12 @@ Where the code differs from the sections above:
   does is replaced with a new cut before the older ones go (#1457). Until
   that cut is published the old one is only moved aside, so a replacement
   that fails or is interrupted before then keeps it, and the next attempt
-  replaces it (#1663). The interval and the shutdown snapshot do not take one that
-  still does for "nothing changed" either, also when only its own marker
-  follows it: that cut is past the marker, and the old snapshot is deleted
-  once the cut is published (#1661).
+  replaces it (#1663). The interval and shutdown checks count a snapshot
+  that still holds those rows as a change even when only its own marker
+  follows it (#1661). A turn can advance the applied LSN between that
+  check and the copy. After publishing a cut, the node checks every other
+  listed snapshot and discards any that still hold SQL rows their own
+  `state.db` records as erased (#1761).
   `pick_base` will not use a snapshot
   from before an erasure. A fork the log itself still holds (the log
   starts at LSN 1) replays that log and is not outside retention. A fork

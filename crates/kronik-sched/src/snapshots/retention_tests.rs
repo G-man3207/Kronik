@@ -729,6 +729,54 @@ fn a_shutdown_replaces_a_head_behind_its_marker_that_holds_erased_sql() {
     });
 }
 
+/// Turns after a mixed snapshot can move the next cut well past its
+/// marker. Every such snapshot must leave the list the shipper reads,
+/// even one behind a clean snapshot (#1761).
+#[test]
+fn the_interval_discards_all_snapshots_holding_erased_sql_after_more_turns() {
+    use crate::durable::test_ops::watch;
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        let (_, first, older) = erased_note(&node, dir.path()).await;
+        let root = snapshots_dir(dir.path(), node.branch());
+        let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+        let clean = node.take_snapshot("manual").await.unwrap();
+        send(&node, "counter/tick", "increment", "").await;
+        let last = node.take_snapshot("manual").await.unwrap();
+
+        // Leave the clean snapshot between two with the pre-erasure file.
+        let mixed = [first.lsn, last.lsn];
+        for lsn in mixed {
+            let path = root.join(dir_name(lsn));
+            std::fs::copy(&older, path.join(&notes)).unwrap();
+            relabel(&path, lsn);
+            assert!(kronik_store::snapshot::holds_erased_sql(&path).unwrap());
+        }
+        send(&node, "counter/tick", "increment", "").await;
+        let applied = node.applied_lsn();
+        assert!(applied > last.lsn + 1);
+
+        let watching = watch(&root, |_| false);
+        let cut = node.snapshot_if_changed("interval").await.unwrap().unwrap();
+        let ops = watching.ops();
+        drop(watching);
+        assert_eq!(cut.lsn, applied);
+        let listed = list(dir.path(), node.branch());
+        assert_eq!(
+            listed.iter().map(|(_, m)| m.lsn).collect::<Vec<_>>(),
+            [clean.lsn, cut.lsn]
+        );
+        for (path, _) in listed {
+            assert!(!kronik_store::snapshot::holds_erased_sql(&path).unwrap());
+            assert_eq!(user_rows_at(&path.join(&notes)), 0);
+        }
+        for lsn in mixed {
+            assert_discarded(&ops, &root, &root.join(dir_name(lsn)));
+        }
+    });
+}
+
 /// A replacement of the snapshot at its own LSN (#1457) that fails before
 /// the new manifest is durable leaves the snapshot it was replacing, listed,
 /// and appends no marker (#1663): the LSN never loses its last copy. One
