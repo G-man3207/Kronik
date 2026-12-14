@@ -292,7 +292,11 @@ that a turn generated from `random-bytes`.
   Members use HTTP/2 over mutually authenticated TLS 1.3: the cluster CA
   signs each member's certificate, whose serial number identifies the
   member. Only `/join` accepts a caller without a client certificate, and
-  it requires a valid join token.
+  it requires a valid join token. The cluster port gives each handshake
+  (TLS, then HTTP/2) 3 s and closes idle connections after 3 s without
+  an open request. Once TLS completes, clients without certificates can
+  hold at most half the slots. A `/join` request body must fit in 32 KiB
+  and arrive within 10 s. These limits do not replace the firewall rule.
 - **Admission.** `kronik cluster token` prints a bearer token valid for
   60 minutes by default (`--ttl-minutes`). It names the cluster, the
   issuing member's address, the CA's SHA-256 fingerprint and an expiry.
@@ -424,16 +428,20 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
 - **File descriptors.** `kronik serve` raises its soft limit on open files
   to the hard one at start (the systemd unit sets `LimitNOFILE=65536`) and
   keeps half of them, at most 1 024, for the log, the actor databases and
-  the key stores. Of the rest, the gateway may hold three quarters as
-  connections (between 16 and 1 024) and the TCP API a quarter (between 4
-  and 256): 1 024 and 256 under the unit's limit, 384 and 128 under a hard
-  limit of 1 024. The start-up log line `kronik is serving` names the
-  numbers. A failed `accept()` is logged and tried again after a pause of
-  up to a second. The admin listener gives a client 10 s for a request
-  head. Its public sign-in, callback and session operations take no body:
-  one is refused with `PAYLOAD_TOO_LARGE` before it is buffered, at once
-  when `Content-Length` declares it. A logout with its session and the
-  other API operations, which need a credential, keep the API's 64 MiB.
+  the key stores. On a standalone node the gateway may hold three quarters
+  of the rest (between 16 and 1 024) and the TCP API a quarter (between 4
+  and 256). On a cluster member, the cluster port, admin listener and TCP
+  API (if enabled) each get a quarter, at most 256. The gateway gets what
+  remains, at most 1 024. For example, with a limit of 1 024 and the TCP
+  API off, a member allows 128 cluster, 128 admin and 256 gateway
+  connections. The start-up logs `cluster member started` and
+  `kronik is serving` show the caps. A failed `accept()` is logged and
+  retried after a pause of up to a second. The admin listener gives a
+  client 10 s for a request head. Its public sign-in, callback and session
+  operations take no body: one is refused with `PAYLOAD_TOO_LARGE` before
+  it is buffered, at once when `Content-Length` declares it. A logout with
+  its session and the other API operations, which need a credential, keep
+  the API's 64 MiB.
 
 The MCP server is served at `/mcp` on the Unix socket and, with
 `--api-listen`, on TCP. It makes every tool call as an API request with the

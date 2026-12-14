@@ -20,7 +20,7 @@ use prost::Message as _;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::raft::{Index, NodeId};
@@ -28,9 +28,12 @@ use crate::wire::{FRAME_VERSION, Frame, GroupId, RAFT_MAX_BODY, WireMessage};
 
 /// The name every member's certificate carries and every client checks.
 pub const SERVER_NAME: &str = "kronik-cluster";
-/// The largest body on every path except `POST /raft`, and the largest
+/// The largest body except on `/join` and `POST /raft`, and the largest
 /// answer except `/records/<shard>`'s ([`answer_limit`]).
 pub const MAX_BODY: usize = 64 << 20;
+/// A token, two addresses and the audit, with room for even a 4096-byte
+/// reason escaped as six JSON bytes per byte. No log records travel here.
+const JOIN_MAX_BODY: usize = 32 << 10;
 /// The port's 400 response when the request exceeds its body limit.
 pub const BODY_TOO_LARGE: &[u8] = b"body too large";
 /// Requests one connection may have open at once, in either direction. A
@@ -44,7 +47,7 @@ const MAX_FRAME_MESSAGES: usize = 4096;
 /// Messages queued for one peer before new ones are dropped.
 const QUEUE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long [`call`] waits for an answer.
+/// How long [`call`] waits for an answer, and `/join` for its request body.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often [`call_within`] pings a connection while an answer without a
 /// timeout is outstanding, and how long each ping may take.
@@ -253,11 +256,13 @@ pub fn node_of(der: &[u8]) -> Option<NodeId> {
     (id != 0).then_some(id)
 }
 
-/// Serves members on `listener` until the process ends.
+/// Serves members on `listener` until the process ends. `max_connections`
+/// is the cluster port's share of the daemon's open-file limit.
 pub async fn serve(
     listener: TcpListener,
     id: &Identity,
     handler: Arc<dyn Handler>,
+    max_connections: usize,
 ) -> Result<(), TransportError> {
     let key = PrivateKeyDer::from_pem_slice(id.key.as_bytes()).map_err(tls_err)?;
     let verifier =
@@ -276,7 +281,12 @@ pub async fn serve(
         .map_err(tls_err)?;
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
-    loop {
+    let slots = Arc::new(Semaphore::new(max_connections));
+    // Once TLS has identified the peer, joiners may hold at most half the
+    // slots. Leave the others for members' links and calls (#1742).
+    let joiners = Arc::new(Semaphore::new((max_connections / 2).max(1)));
+    // Wait before accept: even an incomplete handshake costs a descriptor.
+    while let Ok(slot) = slots.clone().acquire_owned().await {
         let (tcp, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
@@ -288,7 +298,9 @@ pub async fn serve(
         let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let handler = handler.clone();
+        let joiners = joiners.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let tls = match tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(e)) => {
@@ -303,11 +315,20 @@ pub async fn serve(
                 .peer_certificates()
                 .and_then(|c| c.first())
                 .and_then(|c| node_of(c));
+            let _joiner = if from.is_none() {
+                let Ok(permit) = joiners.try_acquire() else {
+                    return;
+                };
+                Some(permit)
+            } else {
+                None
+            };
             if let Err(e) = connection(tls, from, handler).await {
                 tracing::debug!(%peer, error = %e, "cluster connection");
             }
         });
     }
+    Ok(())
 }
 
 async fn connection(
@@ -315,14 +336,28 @@ async fn connection(
     from: Option<NodeId>,
     handler: Arc<dyn Handler>,
 ) -> Result<(), h2::Error> {
-    let mut conn = h2::server::Builder::new()
-        .max_concurrent_streams(MAX_STREAMS)
-        .max_frame_size(1 << 20)
-        .initial_window_size(8 << 20)
-        .initial_connection_window_size(32 << 20)
-        .handshake(tls)
-        .await?;
-    while let Some(req) = conn.accept().await {
+    let mut builder = h2::server::Builder::new();
+    builder.max_concurrent_streams(MAX_STREAMS);
+    // Only members need large frames and receive windows. A join fits in
+    // the default HTTP/2 window even before the peer reads our settings.
+    if from.is_some() {
+        builder
+            .max_frame_size(1 << 20)
+            .initial_window_size(8 << 20)
+            .initial_connection_window_size(32 << 20);
+    }
+    let Ok(conn) = tokio::time::timeout(CONNECT_TIMEOUT, builder.handshake(tls)).await else {
+        return Ok(());
+    };
+    let mut conn = conn?;
+    loop {
+        let req = match tokio::time::timeout(CONNECT_TIMEOUT, conn.accept()).await {
+            Ok(Some(req)) => req,
+            // No new stream need arrive while a /run call waits for its
+            // turn or a large record is still on its way (ADR 0173).
+            Err(_) if conn.has_streams() => continue,
+            Ok(None) | Err(_) => return Ok(()),
+        };
         let (req, respond) = req?;
         let handler = handler.clone();
         tokio::spawn(async move {
@@ -330,7 +365,6 @@ async fn connection(
             reply(respond, status, body);
         });
     }
-    Ok(())
 }
 
 async fn request(
@@ -348,13 +382,20 @@ async fn request(
             Bytes::from_static(b"a member's certificate is required"),
         );
     }
-    // `/raft` holds one record of MAX_RECORD. Other routes stay at MAX_BODY.
-    let limit = if path == "/raft" && post {
-        RAFT_MAX_BODY
+    let body = req.into_body();
+    let read = if path == "/join" {
+        // A stream left open is not an idle connection. Bound the whole
+        // upload as well as its size, without timing out the join itself.
+        match tokio::time::timeout(REQUEST_TIMEOUT, read_body(body, JOIN_MAX_BODY)).await {
+            Ok(read) => read,
+            Err(_) => return (408, Bytes::from_static(b"join body timed out")),
+        }
+    } else if path == "/raft" && post {
+        read_body(body, RAFT_MAX_BODY).await
     } else {
-        MAX_BODY
+        read_body(body, MAX_BODY).await
     };
-    let body = match read_body(req.into_body(), limit).await {
+    let body = match read {
         Ok(b) => b,
         Err(TransportError::TooLarge(_)) => return (400, Bytes::from_static(BODY_TOO_LARGE)),
         Err(e) => return (400, Bytes::from(e.to_string())),
@@ -778,6 +819,12 @@ async fn run_link(
             continue;
         };
         let _taken = Taken(&queue, frame);
+        // The listener may have closed this link while the queue was
+        // empty. Reconnect before posting the first frame after an idle
+        // period; never retry a frame that was already sent.
+        if let Some(send) = conn.take() {
+            conn = send.ready().await.ok();
+        }
         if conn.is_none() {
             let to = addr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match connect(&to, cfg.clone()).await {

@@ -298,9 +298,9 @@ pub fn run(args: DoctorArgs, json: bool) -> ExitCode {
 
 /// Whether the open-file limit leaves room for `[connections] max_open`
 /// (M24 §5.11): `kronik serve` raises its limit to the hard limit `hard`
-/// and caps `max_open` to what the node, the gateway and the API leave.
+/// and caps `max_open` to what the node and its listeners leave.
 fn connections(config: &Config, hard: usize) -> Check {
-    let budget = crate::serve::connection_budget(hard);
+    let budget = crate::serve::connection_caps(hard, config).live;
     let max_open = config.connections.max_open;
     if budget >= max_open {
         return check(
