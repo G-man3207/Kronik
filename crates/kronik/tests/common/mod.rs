@@ -300,6 +300,11 @@ pub fn read_answer(reader: impl std::io::Read) -> Answer {
 /// Every record of the `main` branch's log under `<dir>/data`, read while
 /// the daemon runs (only fsynced records exist) or after it died.
 pub fn log_records(dir: &Path) -> Vec<kronik_proto::Record> {
+    log_range(dir, 1, u64::MAX)
+}
+
+/// The records of the main log in the inclusive LSN range.
+pub fn log_range(dir: &Path, from: u64, upto: u64) -> Vec<kronik_proto::Record> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -309,7 +314,7 @@ pub fn log_records(dir: &Path) -> Vec<kronik_proto::Record> {
         let reader = kronik_log::LogReader::new(env, dir.join("data/branches/main/log"), "main");
         let mut out = Vec::new();
         reader
-            .read(1, u64::MAX, |c| {
+            .read(from, upto, |c| {
                 out.push(c.record);
                 Ok(())
             })
