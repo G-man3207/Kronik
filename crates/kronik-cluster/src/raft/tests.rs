@@ -65,6 +65,8 @@ struct Sim {
     planted: Option<Planted>,
     /// Leaders change the membership now and then ([`changed`]).
     changes: bool,
+    /// A sole voter's reserved promotions, by index and unique entry (#1828).
+    promotions: Vec<(Index, Entry)>,
     /// Appends now and then go short of what the core named, as a driver
     /// sends them when the entries do not fit one message (#1541).
     short: bool,
@@ -121,6 +123,7 @@ impl Sim {
             installs: None,
             planted: None,
             changes: false,
+            promotions: Vec::new(),
             short: false,
         }
     }
@@ -444,7 +447,11 @@ impl Sim {
                 rep.saved = p;
             }
             assert_eq!(rep.log.len() as u64 + 1, at);
-            rep.log.push((raft.term(), self.next_payload));
+            let entry = (raft.term(), self.next_payload);
+            if raft.waiting_for_promotion() {
+                self.promotions.push((at, entry));
+            }
+            rep.log.push(entry);
             self.next_payload += 1;
         }
         if fsync {
@@ -566,10 +573,18 @@ impl Sim {
     }
 }
 
-fn seeds() -> Vec<u64> {
+// Batch size, election timeout, loss, delay and crashes each take three
+// values. The partition rate is the high digit: the first 243 seeds see
+// the higher rate only once. Run a whole period in every simulation.
+const GRID_SIZE: u64 = 3 * 3 * 3 * 3 * 3 * 2;
+
+fn seeds() -> std::ops::RangeInclusive<u64> {
     match std::env::var("KRONIK_RAFT_SEED") {
-        Ok(s) => vec![s.parse().expect("KRONIK_RAFT_SEED is a number")],
-        Err(_) => (1..=486).collect(),
+        Ok(s) => {
+            let seed = s.parse().expect("KRONIK_RAFT_SEED is a number");
+            seed..=seed
+        }
+        Err(_) => 1..=GRID_SIZE,
     }
 }
 
@@ -597,6 +612,10 @@ fn faults_then_converge(mut sim: Sim, seed: u64, bug: Option<Planted>) -> Sim {
         sim.faults();
         sim.step();
     }
+    // Count only promotions committed before healing. A timed-out
+    // reservation can leave a different entry committed at the same index.
+    sim.promotions
+        .retain(|(at, entry)| sim.committed.get(at) == Some(entry));
     sim.converge(seed);
     sim
 }
@@ -674,7 +693,7 @@ fn three_replicas_stay_safe_under_faults_and_converge() {
 /// cursor back to what it sent (#1541): still safe, and still converging.
 #[test]
 fn short_appends_stay_safe_under_faults_and_converge() {
-    for seed in seeds().into_iter().take(243) {
+    for seed in seeds() {
         let mut sim = Sim::new(seed, &[1, 2, 3]);
         sim.short = true;
         faults_then_converge(sim, seed, None);
@@ -683,7 +702,7 @@ fn short_appends_stay_safe_under_faults_and_converge() {
 
 #[test]
 fn five_replicas_stay_safe_under_faults_and_converge() {
-    for seed in seeds().into_iter().take(243) {
+    for seed in seeds() {
         run(seed, &[1, 2, 3, 4, 5], None);
     }
 }
@@ -704,9 +723,10 @@ fn membership_changes_of_four_voters_stay_safe_under_faults_and_converge() {
 }
 
 fn changes_stay_safe(ids: &[NodeId], spares: &[NodeId]) {
-    let mut changes = BTreeMap::<&str, u64>::new();
-    for seed in seeds().into_iter().take(243) {
+    let mut changes = BTreeMap::<&str, usize>::new();
+    for seed in seeds() {
         let sim = run_changing(seed, ids, spares, None);
+        *changes.entry("second voter promoted").or_default() += sim.promotions.len();
         let leader = sim.leader().expect("a leader after converging");
         let raft = sim.nodes[&leader].raft.as_ref().expect("up");
         for w in raft.persistent().configs.windows(2) {
@@ -717,18 +737,19 @@ fn changes_stay_safe(ids: &[NodeId], spares: &[NodeId]) {
     for kind in [
         "learner added",
         "learner promoted",
+        "second voter promoted",
         "voter removed",
         "learner removed",
     ] {
         assert!(
-            changes.contains_key(kind) || std::env::var("KRONIK_RAFT_SEED").is_ok(),
+            changes.get(kind).is_some_and(|&n| n > 0) || std::env::var("KRONIK_RAFT_SEED").is_ok(),
             "no seed committed a {kind}: {changes:?}"
         );
     }
 }
 
 /// A simulation that a known bug passes checks nothing: for each safety
-/// property it checks, some seed of a planted bug must break it (ADR 0168).
+/// property it checks, a seed in the normal grid must break it (ADR 0168).
 /// The scan ends at the first one; Figure 8's is the 454th.
 #[test]
 fn the_simulation_catches_planted_bugs() {
@@ -749,7 +770,7 @@ fn the_simulation_catches_planted_bugs() {
             }
             _ => run(seed, &[1, 2, 3], Some(bug)),
         };
-        let caught = (1..=3_400).any(|seed| {
+        let caught = (1..=GRID_SIZE).any(|seed| {
             let Err(panic) = std::panic::catch_unwind(|| sim(seed)) else {
                 return false;
             };

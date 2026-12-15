@@ -7,8 +7,8 @@
   the verification), 2026-12-05 (when a follower saves its state),
   2026-12-07 (a reseal's new envelopes), 2026-12-08 (membership changes in
   the simulation; the group simulation's seeds, a planted bug and failing
-  fetches) and 2026-12-09 (what a heartbeat commits; a reseal's old
-  envelopes on their way)
+  fetches), 2026-12-09 (what a heartbeat commits; a reseal's old
+  envelopes on their way) and 2026-12-15 (the full fault grid)
 
 ## Context
 
@@ -44,8 +44,8 @@ Verification: a seeded simulation of groups of three and five replicas with
 delays, loss, duplication, asymmetric partitions and crashes that lose
 unsynced entries checks election safety, log matching and that a committed
 entry never changes, after every step, and that every replica commits
-everything once the faults stop. The crate's tests run 486 seeds of three
-replicas and 243 of five, in seconds. Planted bugs (Figure 8's commit rule,
+everything once the faults stop. The crate's tests run 486 seeds each of
+three and five replicas. Planted bugs (Figure 8's commit rule,
 votes without the up-to-date check, a forgotten vote) each fail it, also in
 the tests ([amendment](#amendment-2026-12-03-the-planted-bugs-run-with-the-tests)).
 
@@ -73,11 +73,12 @@ Revisit if a library appears that runs on `Env` and on Kronik's log.
 
 ## Amendment 2026-12-03: the planted bugs run with the tests
 
-The verification said that about 3,400 seeds run. The tests run 729, and the
+The verification said that about 3,400 seeds ran. The tests ran 729, and the
 planted bugs were checked once, by hand, with the first version of the core
 (#1109). They are now behind `cfg(test)` in the core, and
-`the_simulation_catches_planted_bugs` fails unless some seed of three replicas,
-of at most 3,400, breaks the property that each must break:
+`the_simulation_catches_planted_bugs` fails unless some seed of three replicas
+breaks the property that each must break. The search originally stopped at
+3,400 seeds:
 
 | Planted bug | Broken property | First seed | Of the first 1,000 |
 | --- | --- | --- | --- |
@@ -157,9 +158,9 @@ added, a learner promoted, a voter removed or a learner removed, one at a
 time, among the voters and spare replicas that start empty. A removed
 replica keeps its log and can be added again. The same three checks run
 after every step, and once the faults stop every member of the leader's
-configuration commits everything. The tests run 243 seeds of three voters
-and two spares, and 243 of four voters and a spare; every kind of change
-commits in some seed of each.
+configuration commits everything. The tests originally ran 243 seeds of
+three voters and two spares, and 243 of four voters and a spare; every kind
+of change commits in some seed of each.
 
 The simulation's leaders do not remove themselves, as the member's planner
 never does (`next_membership` skips the leader; a member that leaves hands
@@ -184,8 +185,8 @@ voters and a spare.
 | A change while another is uncommitted | a committed entry changes | 8 | 25 |
 | A change before the leader's first entry has committed | a committed entry changes | 325 | 1 |
 
-Deleting the second guard fails neither simulation's 243 seeds, since its
-first seed is 325, so the test
+Deleting the second guard failed neither simulation's first 243 seeds,
+since its first failure was at seed 325, so the test
 `a_leader_changes_the_membership_once_ready_and_one_change_at_a_time`
 checks both guards directly: deleting either one fails it. Deleting the
 first also fails both simulations.
@@ -364,3 +365,18 @@ the core, and the group driver's
 is elected again, two terms later.
 `a_timeout_now_waits_to_go_alone_and_can_be_withdrawn` checks the transport's
 part.
+
+## Amendment 2026-12-15: the full fault grid
+
+The partition rate is the highest digit of the seed (#1880). Only seed
+243 of the first 243 uses 40‰ instead of 10‰. The short-append, five-replica
+and both membership simulations now run the same 486 seeds as the fixed
+three-replica group. Each rate sees every combination of batch size,
+election timeout, loss, delay and crash rate. Each planted bug must fail
+within that grid: seed 325 now catches a change before the leader is ready
+in the four-voter simulation itself.
+
+Each membership simulation also requires a sole voter to promote a second
+voter ([ADR 0189](0189-a-sole-voter-waits-for-the-second.md))
+before the faults stop. A reservation counts only if the committed entry at
+its index matches it. A timeout can leave another entry at that index.
