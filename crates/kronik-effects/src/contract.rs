@@ -55,6 +55,9 @@ struct Draw<'a> {
     /// Each enclosing allOf can revisit a generated node. Bound the work
     /// even when the replacement has more children than the original.
     checks: usize,
+    /// A single visit can hash or compare the entire merged value. Like
+    /// visits, these bytes are shared by all checks, not by generation.
+    check_bytes: usize,
     /// Membership only, never draw order. A repeated branch with a large
     /// enum should not scan the whole list for each item of an array.
     members: BTreeMap<*const Value, HashSet<&'a Value>>,
@@ -81,6 +84,32 @@ impl Draw<'_> {
             Some(left) => self.bytes = left,
             None => self.over = true,
         }
+    }
+
+    /// Charge before inspecting data. Exhaustion rules out the whole
+    /// answer, not just the current alternative of a oneOf or anyOf.
+    fn inspect(&mut self, bytes: usize) -> bool {
+        let Some(left) = self.check_bytes.checked_sub(bytes) else {
+            self.over = true;
+            return false;
+        };
+        self.check_bytes = left;
+        true
+    }
+
+    /// Hashing and equality can descend through every child without
+    /// visiting another schema. Count eight bytes per value plus the UTF-8
+    /// bytes of strings and keys, without serializing or copying them.
+    fn inspect_value(&mut self, value: &Value) -> bool {
+        self.inspect(8)
+            && match value {
+                Value::String(s) => self.inspect(s.len()),
+                Value::Array(items) => items.iter().all(|v| self.inspect_value(v)),
+                Value::Object(props) => props
+                    .iter()
+                    .all(|(name, v)| self.inspect(name.len()) && self.inspect_value(v)),
+                _ => true,
+            }
     }
 
     /// Charges a literal value at its serialized size, then gives a copy,
@@ -191,6 +220,7 @@ impl Contract {
             path: Vec::new(),
             choices: BTreeMap::new(),
             checks: MAX_NODES * MAX_DEPTH,
+            check_bytes: MAX_BYTES * MAX_DEPTH,
             members: BTreeMap::new(),
             unmerged: BTreeMap::new(),
         };
@@ -241,12 +271,20 @@ impl Contract {
     /// The schema `schema`'s `$ref`s lead to within the `MAX_DEPTH - depth`
     /// hops left, or `None`: a `$ref` that is not a `#` pointer or does not
     /// point at a schema, or a chain that is still a `$ref` when the hops
-    /// run out.
-    fn resolve<'a>(&'a self, schema: &'a Value, depth: usize) -> Option<&'a Value> {
+    /// run out. During a merge check, charge each pointer before looking it up.
+    fn resolve<'a>(
+        &'a self,
+        schema: &'a Value,
+        depth: usize,
+        mut inspect: impl FnMut(usize) -> bool,
+    ) -> Option<&'a Value> {
         let mut s = schema;
         let mut hops = depth..MAX_DEPTH;
         while let Some(r) = s.get("$ref").and_then(Value::as_str) {
             hops.next()?;
+            if !inspect(r.len()) {
+                return None;
+            }
             s = r.strip_prefix('#').and_then(|p| self.doc.pointer(p))?;
         }
         // A schema is an object, or `true` (any value). `false` allows no
@@ -265,7 +303,7 @@ impl Contract {
         draw.nodes -= 1;
         if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
             // Without the schema it names there is nothing to satisfy.
-            let Some(resolved) = self.resolve(schema, depth) else {
+            let Some(resolved) = self.resolve(schema, depth, |_| true) else {
                 draw.over = true;
                 return Value::Null;
             };
@@ -503,20 +541,47 @@ impl Contract {
         draw: &mut Draw<'a>,
         depth: usize,
     ) -> bool {
-        if depth >= MAX_DEPTH || draw.checks == 0 {
+        if draw.checks == 0 {
+            draw.over = true;
+        }
+        if draw.over || depth >= MAX_DEPTH {
             return false;
         }
         draw.checks -= 1;
-        let Some(schema) = self.resolve(schema, depth) else {
+        let Some(schema) = self.resolve(schema, depth, |n| draw.inspect(n)) else {
             return false;
         };
-        if !fits_literal(schema, value) || schema.get("const").is_some_and(|c| c != value) {
+        // A type list can be long, and length and format checks scan the string.
+        if let Some(types) = schema.get("type").and_then(Value::as_array)
+            && !draw.inspect(types.len())
+        {
+            return false;
+        }
+        if let Some(s) = value.as_str()
+            && !draw.inspect(s.len())
+        {
+            return false;
+        }
+        if !fits_literal(schema, value) {
+            return false;
+        }
+        if let Some(c) = schema.get("const")
+            && (!draw.inspect_value(value) || c != value)
+        {
             return false;
         }
         if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            if !draw.inspect_value(value) {
+                return false;
+            }
+            // The schema's values are hashed once, the candidate on every probe.
+            let key = std::ptr::from_ref(schema);
+            if !draw.members.contains_key(&key) && !values.iter().all(|v| draw.inspect_value(v)) {
+                return false;
+            }
             let members = draw
                 .members
-                .entry(std::ptr::from_ref(schema))
+                .entry(key)
                 .or_insert_with(|| values.iter().collect());
             if !members.contains(value) {
                 return false;
@@ -539,33 +604,45 @@ impl Contract {
         draw: &mut Draw<'a>,
         depth: usize,
     ) -> bool {
-        let mut fits = |sub: &'a Value, v: &Value| self.fits_branch(sub, v, draw, depth + 1);
-        for key in ["oneOf", "anyOf"] {
-            if let Some(parts) = schema.get(key).and_then(Value::as_array)
-                && !parts.iter().any(|part| fits(part, value))
-            {
-                return false;
+        'choices: for key in ["oneOf", "anyOf"] {
+            let Some(parts) = schema.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for part in parts {
+                if self.fits_branch(part, value, draw, depth + 1) {
+                    continue 'choices;
+                }
+                if draw.over {
+                    return false;
+                }
             }
+            return false;
         }
         if let Some(parts) = schema.get("allOf").and_then(Value::as_array) {
-            let accepted = parts.iter().all(|part| fits(part, value));
+            let accepted = parts
+                .iter()
+                .all(|part| self.fits_branch(part, value, draw, depth + 1));
             if !accepted || !value.is_object() {
                 return accepted;
             }
         }
         if let Some(object) = value.as_object() {
             if let Some(required) = schema.get("required").and_then(Value::as_array)
-                && required
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|name| !object.contains_key(name))
+                && (!draw.inspect(required.len())
+                    || required
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|name| !draw.inspect(name.len()) || !object.contains_key(name)))
             {
                 return false;
             }
             if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-                return props
-                    .iter()
-                    .all(|(name, sub)| object.get(name).is_none_or(|v| fits(sub, v)));
+                return props.iter().all(|(name, sub)| {
+                    draw.inspect(name.len() + 1)
+                        && object
+                            .get(name)
+                            .is_none_or(|v| self.fits_branch(sub, v, draw, depth + 1))
+                });
             }
         }
         if let Some(items) = value.as_array() {
@@ -575,9 +652,11 @@ impl Contract {
                 "maxItems",
                 items.len() as u64,
                 Value::as_u64,
-            ) && schema
-                .get("items")
-                .is_none_or(|sub| items.iter().all(|v| fits(sub, v)));
+            ) && schema.get("items").is_none_or(|sub| {
+                items
+                    .iter()
+                    .all(|v| self.fits_branch(sub, v, draw, depth + 1))
+            });
         }
         true
     }
@@ -610,6 +689,10 @@ fn fits_literal(schema: &Value, value: &Value) -> bool {
     };
     match schema.get("type") {
         Some(Value::String(t)) => fits(t),
+        // Even a list with duplicate entries must scan the string only once.
+        Some(Value::Array(types)) if value.is_string() => {
+            types.iter().any(|t| t == "string") && fits("string")
+        }
         Some(Value::Array(types)) => types.iter().filter_map(Value::as_str).any(fits),
         _ if value.is_string() => fits("string"),
         _ if value.is_number() => fits("number"),
@@ -1098,15 +1181,19 @@ mod tests {
     /// The answer for `GET /x` whose schema is `N` of `schemas`, the
     /// document's `components.schemas`.
     fn fake_among(schemas: Value, seed: &[u8]) -> Option<Value> {
+        contract_among(schemas)
+            .answer("GET", "https://h/x", seed)
+            .map(|a| serde_json::from_slice(&a.body).unwrap())
+    }
+
+    fn contract_among(schemas: Value) -> Contract {
         let doc = serde_json::json!({
             "openapi": "3.0.3",
             "paths": {"/x": {"get": {"responses": {"200": {"content": {
                 "application/json": {"schema": {"$ref": "#/components/schemas/N"}}}}}}}},
             "components": {"schemas": schemas},
         });
-        let c = Contract::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
-        c.answer("GET", "https://h/x", seed)
-            .map(|a| serde_json::from_slice(&a.body).unwrap())
+        Contract::parse(&serde_json::to_vec(&doc).unwrap()).unwrap()
     }
 
     /// #1492: a `minimum` or `maximum` the generator cannot honor gives no
@@ -1420,6 +1507,66 @@ mod tests {
         let items = answer.as_array().unwrap();
         assert_eq!(items.len(), count);
         assert!(items.iter().all(|item| item["n"] == 2 || item["n"] == 3));
+    }
+
+    /// #1872: every enum probe would hash the whole merged object, even
+    /// though generation only visits the first alternative at each level.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Only the test measures wall time.
+    fn checking_a_large_merge_stops_well_before_a_second() {
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let refs = vec![json!({"$ref": "#/components/schemas/Y"}); 1600];
+        let enums = vec![json!({"enum": [0]}); 100];
+        let contract = contract_among(json!({
+            "N": {"allOf": [
+                {"properties": {"v": {"type": "array", "minItems": 255,
+                    "items": {"type": "string", "minLength": 4096}}}},
+                {"anyOf": refs}
+            ]},
+            "Y": {"anyOf": enums}
+        }));
+        let start = Instant::now();
+        assert!(contract.answer("GET", "https://h/x", b"seed").is_none());
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    /// Running out of bytes is not a mismatch that a later alternative
+    /// can repair. Within the budget, that same alternative still works.
+    #[test]
+    fn merge_check_bytes_are_shared_across_alternatives() {
+        use serde_json::json;
+
+        // Each candidate has 128 KiB of text, even though it has half
+        // that many characters. 129 probes exceed the 16 MiB budget.
+        let text = "é".repeat(64 << 10);
+        for (constraint, replacement) in [
+            (json!({"enum": [0]}), json!({"nested": [text]})),
+            (
+                json!({"const": [format!("{text}a")]}),
+                json!([format!("{text}b")]),
+            ),
+            (json!({"type": "string", "maxLength": 1}), json!(text)),
+        ] {
+            let answer = |count| {
+                let mut parts = vec![json!({"$ref": "#/components/schemas/X"}); count];
+                parts.push(json!(true));
+                fake_among(
+                    json!({
+                        "N": {"allOf": [
+                            {"properties": {"v": {"oneOf": parts}}},
+                            {"properties": {"v": {"const": replacement}}}
+                        ]},
+                        "X": constraint
+                    }),
+                    b"seed",
+                )
+            };
+            assert!(answer(2).is_some_and(|v| v["v"] == replacement));
+            assert!(answer(129).is_none());
+        }
     }
 
     /// #1776: a literal must satisfy the other keywords too. Check the

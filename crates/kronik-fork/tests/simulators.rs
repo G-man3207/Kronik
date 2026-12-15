@@ -264,6 +264,18 @@ fn simulators_label_every_synthetic_answer() {
         });
     });
 
+    // #1872: a matching last branch cannot rescue a merge that already
+    // spent the check budget hashing the replacement for earlier branches.
+    check_fallback(|schema| {
+        let mut choices = vec![json!({"enum": [false]}); 160];
+        choices.push(json!({}));
+        *schema = json!({"allOf": [
+            {"properties": {"v": {"anyOf": choices}}},
+            {"properties": {"v": {"type": "array", "minItems": 32,
+                "items": {"type": "string", "minLength": 4096}}}}
+        ]});
+    });
+
     // A target stub comes before the contract.
     let stub = StubRule {
         method: Some("GET".into()),
