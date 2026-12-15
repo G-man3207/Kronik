@@ -2,12 +2,20 @@
 
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 use crate::env::insecure_file;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parents {
+    Existing,
+    PrivateLeaf,
+    OwnedTree,
+}
+
 fn secure_parent(
-    path: &std::path::Path,
-    create_private_parent: bool,
+    path: &Path,
+    parents: Parents,
 ) -> io::Result<(rustix::fd::OwnedFd, std::ffi::OsString)> {
     use rustix::fs::{Mode, OFlags};
     use std::path::Component;
@@ -29,7 +37,8 @@ fn secure_parent(
         }
         parent = match rustix::fs::openat(&parent, name, directory, Mode::empty()) {
             Err(rustix::io::Errno::NOENT)
-                if create_private_parent && components.clone().nth(1).is_none() =>
+                if parents == Parents::OwnedTree
+                    || (parents == Parents::PrivateLeaf && components.clone().nth(1).is_none()) =>
             {
                 match rustix::fs::mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
                     Ok(()) => rustix::fs::fsync(&parent)?,
@@ -59,10 +68,10 @@ fn unchanged_private_file(before: &std::fs::Metadata, after: &std::fs::Metadata)
         && before.ctime_nsec() == after.ctime_nsec()
 }
 
-pub(super) fn read_secure_file(path: &std::path::Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+pub(super) fn read_secure_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
-    let (parent, name) = secure_parent(path, false)?;
+    let (parent, name) = secure_parent(path, Parents::Existing)?;
     let mut file = std::fs::File::from(rustix::fs::openat(
         &parent,
         &name,
@@ -96,16 +105,36 @@ pub(super) fn read_secure_file(path: &std::path::Path, max_bytes: usize) -> io::
     Ok(std::mem::take(&mut *bytes))
 }
 
-pub(super) fn write_secure_file(
-    path: &std::path::Path,
-    bytes: &[u8],
-    replace: bool,
-) -> io::Result<()> {
+/// Atomically replace a private file, creating missing directories with mode
+/// 0700. Older ACME caches and cluster directories may already be 0755: the
+/// parent must be ours and nobody else may write to it. Never follow links,
+/// repair permissions or replace anything but our own single-link private file.
+/// The caller owns the borrowed bytes and is responsible for clearing them.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file(path, bytes, true, Parents::OwnedTree)
+}
+
+/// Like [`write_private_file`], but never replace an existing destination.
+pub fn create_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file(path, bytes, false, Parents::OwnedTree)
+}
+
+/// `Fs` custody also requires a private parent and may only create that leaf.
+pub(super) fn write_secure_file(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+    write_file(path, bytes, replace, Parents::PrivateLeaf)
+}
+
+fn write_file(path: &Path, bytes: &[u8], replace: bool, parents: Parents) -> io::Result<()> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
     use std::io::Write as _;
-    let (parent, name) = secure_parent(path, true)?;
+    let (parent, name) = secure_parent(path, parents)?;
     let dir = rustix::fs::fstat(&parent)?;
-    if dir.st_uid != rustix::process::geteuid().as_raw() || dir.st_mode & 0o077 != 0 {
+    let forbidden = if parents == Parents::OwnedTree {
+        0o022
+    } else {
+        0o077
+    };
+    if dir.st_uid != rustix::process::geteuid().as_raw() || dir.st_mode & forbidden != 0 {
         return Err(insecure_file());
     }
     match rustix::fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW) {

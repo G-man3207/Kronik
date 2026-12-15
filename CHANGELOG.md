@@ -47,6 +47,11 @@ until the v1.0 compatibility promise takes effect.
   the sole voter continues in a new term and can commit writes alone.
   A committed two-voter group still needs both voters.
 
+- **A crash during an ACME cache write no longer breaks renewal (#1875).**
+  The gateway and cluster commands replace private files atomically and
+  refuse links and unsafe permissions. The gateway also recovers from an
+  empty or truncated account file left by an older release.
+
 - **The admin UI opens history for actor keys `.` and `..` (#1723).**
   Browsers remove those path segments even when the dots are percent-encoded.
   The history route now also accepts `%2F.` and `%2F..` for these keys.

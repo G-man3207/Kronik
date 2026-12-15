@@ -20,6 +20,7 @@ use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, OrderStatus, RetryPolicy,
 };
+use kronik_core::env::{Fs as _, real::RealFs};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
@@ -365,21 +366,24 @@ fn cache_dir(acme: &Acme) -> PathBuf {
     acme.cache_dir.join(&hash.as_str()[..16])
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+/// Only a missing entry is a cache miss. In particular, never create a new
+/// account on a permission or I/O error. Both files are generated here.
+async fn read_cache(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    const MAX_CACHE_ENTRY: usize = 1024 * 1024;
+    match RealFs(tokio::runtime::Handle::current())
+        .read_secure(path.to_owned(), MAX_CACHE_ENTRY)
+        .await
+    {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
+}
+
+async fn write_cache(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
+    RealFs(tokio::runtime::Handle::current())
+        .write_private_file(path.to_owned(), bytes)
+        .await
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -392,7 +396,7 @@ async fn ensure_certificate(
 ) -> Result<SystemTime, String> {
     let dir = cache_dir(acme);
     let cert_path = dir.join(cert.file());
-    if let Ok(pem) = std::fs::read(&cert_path)
+    if let Some(pem) = read_cache(&cert_path).await?
         && let Ok((key, expiry)) = parse_pem(&pem, &pem)
     {
         cert.install(resolver, Arc::new(key));
@@ -406,7 +410,7 @@ async fn ensure_certificate(
     let (key_pem, chain_pem) = order(resolver, acme, cert, &dir).await?;
     let bundle = format!("{chain_pem}{key_pem}");
     let (key, expiry) = parse_pem(bundle.as_bytes(), key_pem.as_bytes())?;
-    write_private(&cert_path, bundle.as_bytes())?;
+    write_cache(&cert_path, bundle.into_bytes()).await?;
     cert.install(resolver, Arc::new(key));
     tracing::info!(domains = ?cert.names(acme), "ACME: installed a new certificate");
     Ok(expiry)
@@ -414,6 +418,22 @@ async fn ensure_certificate(
 
 /// The main and the wildcard task may both find no account: one creates it.
 static ACCOUNT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An interrupted in-place write by an older release can leave a prefix
+/// of the JSON. Do not discard complete credentials we cannot interpret.
+async fn cached_account(path: &Path) -> Result<Option<AccountCredentials>, String> {
+    let Some(bytes) = read_cache(path).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(credentials) => Ok(Some(credentials)),
+        Err(e) if e.is_eof() => {
+            tracing::warn!(path = %path.display(), "ACME: truncated credentials, creating a new account");
+            Ok(None)
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
 
 async fn account(acme: &Acme, dir: &Path) -> Result<Account, String> {
     let _creating = ACCOUNT.lock().await;
@@ -423,9 +443,7 @@ async fn account(acme: &Acme, dir: &Path) -> Result<Account, String> {
     }
     .map_err(|e| format!("ACME client: {e}"))?;
     let path = dir.join("account.json");
-    if let Ok(bytes) = std::fs::read(&path) {
-        let credentials: AccountCredentials =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(credentials) = cached_account(&path).await? {
         return builder
             .from_credentials(credentials)
             .await
@@ -445,7 +463,7 @@ async fn account(acme: &Acme, dir: &Path) -> Result<Account, String> {
         .await
         .map_err(|e| format!("creating the ACME account at {}: {e}", acme.directory))?;
     let json = serde_json::to_vec(&credentials).map_err(|e| format!("ACME account: {e}"))?;
-    write_private(&path, &json)?;
+    write_cache(&path, json).await?;
     Ok(account)
 }
 
@@ -560,6 +578,67 @@ fn challenge_certificate(domain: &str, digest: &[u8]) -> Result<Arc<CertifiedKey
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Interrupt a real write after its first eight bytes. The file size limit
+    /// is process-wide, so only the child sets it and receives SIGXFSZ.
+    #[tokio::test]
+    async fn interrupted_account_write_keeps_the_previous_credentials() {
+        use rustix::process::{Resource, Rlimit, Signal, setrlimit};
+        use std::os::unix::process::ExitStatusExt as _;
+
+        const CHILD: &str = "KRONIK_TEST_ACME_ACCOUNT";
+        if let Some(path) = std::env::var_os(CHILD) {
+            setrlimit(
+                Resource::Fsize,
+                Rlimit {
+                    current: Some(8),
+                    maximum: Some(8),
+                },
+            )
+            .unwrap();
+            write_cache(Path::new(&path), br#"{"account":"replacement"}"#.to_vec())
+                .await
+                .unwrap();
+            panic!("the write should have been interrupted");
+        }
+        let _serial = SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tls/acme/test/account.json");
+        let previous = br#"{"account":"original"}"#;
+        write_cache(&path, previous.to_vec()).await.unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tls::tests::interrupted_account_write_keeps_the_previous_credentials",
+            ])
+            .env(CHILD, &path)
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(Signal::XFSZ.as_raw()));
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+    }
+
+    #[tokio::test]
+    async fn only_missing_or_truncated_credentials_allow_account_creation() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tls/acme/test/account.json");
+        assert!(cached_account(&path).await.unwrap().is_none());
+        for prefix in [b"".as_slice(), br#"{"id":"unfinished"#] {
+            write_cache(&path, prefix.to_vec()).await.unwrap();
+            assert!(cached_account(&path).await.unwrap().is_none());
+        }
+        write_cache(&path, b"{}".to_vec()).await.unwrap();
+        assert!(cached_account(&path).await.is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(cached_account(&path).await.is_err());
+        assert!(write_cache(&path, b"lost".to_vec()).await.is_err());
+        let link = path.with_file_name("certificate.pem");
+        symlink(&path, &link).unwrap();
+        assert!(write_cache(&link, b"lost".to_vec()).await.is_err());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(path).unwrap(), b"{}");
+    }
 
     #[test]
     fn the_wildcard_covers_one_more_label() {
