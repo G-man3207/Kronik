@@ -582,7 +582,7 @@ pub struct Node {
     pub(crate) erase_lock: Arc<tokio::sync::RwLock<()>>,
     /// The provenance of every turn that runs (crate::erasure): an erasure
     /// stays pending while a turn that may hold its subject's values runs.
-    running_born: Mutex<HashMap<u64, Born>>,
+    running_born: Mutex<HashMap<u64, u64>>,
     next_running: AtomicU64,
     /// The keystore revision a majority of shard 0's members have, and the
     /// LSN of the entry they have it by ([`Node::settle_keys`]).
@@ -1521,18 +1521,12 @@ impl Node {
         sealer: &Sealer,
         erasures: Vec<(String, u32, Lsn, u64)>,
     ) -> Result<crate::erasure::Marks, StartError> {
-        let unrecorded: Vec<(String, u32)> = sealer
+        let keystore = sealer
             .erasures()
             .map_err(|e| StartError::Erasure(format!("keystore: {e}")))?
             .into_iter()
-            .filter(|k| {
-                !erasures.iter().any(|(subject, version, ..)| {
-                    *subject == k.subject && *version >= k.last_version
-                })
-            })
-            .map(|k| (k.subject, k.last_version))
-            .collect();
-        Ok(crate::erasure::Marks::load(erasures, unrecorded))
+            .map(|k| (k.subject, k.last_version));
+        Ok(crate::erasure::Marks::load(erasures, keystore))
     }
 
     /// Fixes state.db for a reseal that stopped half done, within
@@ -2686,8 +2680,7 @@ impl Node {
         // erasure that begins after the check finds everything the turn holds
         // predating it (crate::erasure). The turn counts for `privacy status`
         // while it runs.
-        let turn_born = self.born_now();
-        let _running = self.running_turn(turn_born);
+        let (turn_born, _running) = self.running_turn();
         // The guest gets plaintext; an input of an erased subject can't run
         // (docs/design/m8-privacy.md §5), and neither can one holding a value,
         // plain or sealed, of a subject erased since the input came in (§6.8):
@@ -3970,31 +3963,31 @@ impl Node {
         let Record::TurnRecord(t) = record else {
             return Ok(None);
         };
-        if lock(&self.erasure_marks)
-            .erased_after(born)
-            .next()
-            .is_none()
-        {
+        if !lock(&self.erasure_marks).any_after(born) {
             return Ok(None);
         }
         self.store.sql_apply_error(t).map_err(store_err)
     }
 
-    /// Registers a turn that runs with values born at `born` until the guard
-    /// drops (crate::erasure).
-    fn running_turn(&self, born: Born) -> RunningTurn<'_> {
+    /// Registers a turn with its birth generation until the guard drops
+    /// (crate::erasure).
+    fn running_turn(&self) -> (Born, RunningTurn<'_>) {
+        let generation = lock(&self.erasure_marks).current_generation();
         let id = self.next_running.fetch_add(1, Ordering::Relaxed);
-        lock(&self.running_born).insert(id, born);
-        RunningTurn { node: self, id }
+        lock(&self.running_born).insert(id, generation);
+        (Born::Gen(generation), RunningTurn { node: self, id })
     }
 
     /// The erased subjects a running turn may still hold values of: it began
     /// before their erasure was applied.
     pub(crate) fn running_predating(&self) -> std::collections::BTreeSet<String> {
-        let born: Vec<Born> = lock(&self.running_born).values().copied().collect();
-        let marks = lock(&self.erasure_marks);
-        born.into_iter()
-            .flat_map(|b| marks.erased_after(b).cloned().collect::<Vec<_>>())
+        // The oldest turn predates every erasure a younger one does.
+        let Some(oldest) = lock(&self.running_born).values().copied().min() else {
+            return Default::default();
+        };
+        lock(&self.erasure_marks)
+            .erased_after(oldest)
+            .cloned()
             .collect()
     }
 
@@ -4012,16 +4005,14 @@ impl Node {
     /// lose their values of the subject from before it to its tombstones,
     /// so no plaintext of it stays in this process's queues.
     pub(crate) fn erasure_applied(&self, subject: &str, key_version: u32, lsn: Lsn, epoch: u64) {
-        let marks = {
-            let mut marks = lock(&self.erasure_marks);
-            marks.recorded(subject, key_version, lsn, epoch);
-            marks.clone()
-        };
+        lock(&self.erasure_marks).recorded(subject, key_version, lsn, epoch);
+        // As in queued_predating, take actors before marks and hold marks
+        // for one job, not the whole queue. No mark holder waits for actors.
         let mut actors = lock(&self.actors);
         for slot in actors.values_mut() {
             for job in slot.queue.iter_mut() {
                 let born = job.born;
-                marks.tombstone(born, |f| {
+                lock(&self.erasure_marks).tombstone(born, |f| {
                     kronik_proto::sealables::input_mut(Some(&mut job.input), &mut *f);
                     if let Some(r) = job.rerun.as_mut() {
                         kronik_proto::sealables::input_mut(r.begin.input.as_mut(), &mut *f);
@@ -4073,13 +4064,12 @@ impl Node {
     /// code runs, but until then the plaintext is in this process's memory,
     /// so the erasure is still pending (crate::erasure).
     pub(crate) fn queued_predating(&self) -> std::collections::BTreeSet<String> {
-        let marks = lock(&self.erasure_marks).clone();
         let mut out = std::collections::BTreeSet::new();
         let mut actors = lock(&self.actors);
         for slot in actors.values_mut() {
             for job in slot.queue.iter_mut() {
                 let born = job.born;
-                marks.predating_subjects(
+                lock(&self.erasure_marks).predating_subjects(
                     born,
                     |f| {
                         kronik_proto::sealables::input_mut(Some(&mut job.input), &mut *f);
