@@ -117,16 +117,19 @@ systemd and stays.
 
 ## 4. Image to bundle
 
-- **Registry fetch** with `oci-client` (anonymous pull over HTTPS; private
-  registries are a known gap): the manifest is fetched by digest and its
-  SHA-256 must equal the pinned digest. An index (multi-platform) resolves
-  to the entry for `linux` and the host architecture, which is fetched and
-  verified by its own digest. Config and layer blobs stream into the blob
-  store through SHA-256 and are kept only if digest and size match their
-  descriptors. A layer's `Docker-Content-Digest` header is not that check:
-  one that disagrees with the bytes does not reject a layer that matches
-  its descriptor, and does not keep a layer that does not. Kronik never
-  trusts a digest a registry reports.
+- **Registry fetch** (anonymous pull over HTTPS; private registries are a
+  known gap): `oci-client` handles authentication and blob downloads.
+  Kronik uses the same anonymous pull token for a streaming manifest GET
+  with `reqwest`, because `oci-client` buffers the whole response. A
+  manifest or index response over 8 MiB is refused (`IMAGE_INVALID`) at
+  the `Content-Length` header or as soon as the stream exceeds the limit,
+  even on an HTTP error. The manifest's SHA-256 must equal the pinned
+  digest. An index resolves to the entry for `linux` and the host
+  architecture, fetched and verified by its own digest. Config and layer
+  blobs stream into the blob store through SHA-256 and are kept only if
+  digest and size match their descriptors. Kronik checks the bytes, not
+  the registry's `Docker-Content-Digest` header: a matching header cannot
+  authorize other bytes, and a wrong header cannot reject matching bytes.
 - **Local layout** (`oci-layout:<dir>`): index, manifest, config and layers
   are read from the layout, verified the same way and copied into the blob
   store, so the actor no longer depends on the directory. The daemon reads

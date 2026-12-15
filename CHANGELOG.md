@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Foreign image pulls stop at the manifest size limit (#1876).**
+  `foreign add` and automatic refetches now reject a registry response
+  over 8 MiB while reading the manifest or index, even for an error
+  response or a stream that never ends.
+
 - **`kronik audit show` scans each log segment once per page (#1878).**
   `GET /v1/audit` used to reread the segment and check its prefix every
   1,024 records. It now reads forward in bounded chunks and stops when the
