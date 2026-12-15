@@ -353,8 +353,8 @@ up to a minute later.
 | `acme_email` | none | The ACME account's contact address (`acme`) |
 | `acme_directory` | Let's Encrypt's production directory | The ACME server's directory URL, for example Let's Encrypt's staging directory while testing |
 | `acme_ca_file` | none | A PEM CA certificate to trust for the ACME server, besides the system's roots (a private ACME server) |
-| `cert_file` | none | The certificate chain, PEM (`files`) |
-| `key_file` | none | The private key, PEM (`files`) |
+| `cert_file` | none | The certificate chain, PEM, the server's certificate first (`files`) |
+| `key_file` | none | The private key of the first certificate in `cert_file`, PEM (`files`) |
 | `dns01_hook` | none | The executable that publishes DNS-01 TXT records for the `*.<preview_domain>` certificate (`acme`); see [Preview forks: a wildcard certificate by DNS-01](#preview-forks-a-wildcard-certificate-by-dns-01) |
 | `dns01_propagation` | `"60s"` | How long to wait after the hook publishes a record before the CA checks it |
 
@@ -1180,8 +1180,13 @@ systemd-analyze security kronik.service     # what the sandboxing covers
 The gateway serves HTTPS in two ways, or plain HTTP when `mode = "off"`.
 
 **`mode = "files"`** loads `cert_file` and `key_file` at start: a missing or
-bad file stops the start. It reloads them every 12 hours, so a renewal by
-another tool (certbot, say) is picked up without a restart.
+bad file stops the start, and so does a key that is not the certificate's.
+The key must be the one the first certificate in `cert_file` was issued
+for, so write the chain with the server's certificate first and replace the
+two files together. It reloads them every 12 hours, so a renewal by another
+tool (certbot, say) is picked up without a restart; a pair that cannot be
+read or does not match leaves the certificate in use in place, and the log
+says why. `kronik doctor` reports the same pair as a failed `tls` check.
 
 **`mode = "acme"`** gets and renews a certificate by itself, with the
 TLS-ALPN-01 challenge on the gateway's own port (no port 80 needed; see
@@ -1233,8 +1238,8 @@ the order: check the path and permissions in the log and restore the
 account file from a trusted backup if needed.
 
 `kronik doctor` fails with `CERTIFICATE_INVALID` when the certificate
-(from the files or the cache) has expired or cannot be read, and warns 30
-days before.
+(from the files or the cache) has expired, cannot be read or does not
+match its key, and warns 30 days before.
 
 ### Preview forks: a wildcard certificate by DNS-01
 
@@ -1812,7 +1817,7 @@ rather than fail, unless `kronik.toml` asks for what is missing
 | `sandbox` | `runsc ... do /bin/true` fails (`FOREIGN_UNAVAILABLE`): a warning, or a failure with `platform = "kvm"`; skipped without runsc or namespace-root authority, and not proven when the service identity is unavailable | See gVisor's compatibility notes and the host's seccomp/AppArmor setup |
 | `disk` | Under 1 GiB free in the data directory (`UNAVAILABLE`, failure) or under 5 GiB (warning) | Free space or move `server.data_dir` |
 | `clock` | The clock is not synchronized by NTP (warning) | `timedatectl set-ntp true` |
-| `tls` | The certificate has expired or can't be read (`CERTIFICATE_INVALID`, failure), or expires within 30 days (warning). With `acme` and no certificate cached yet, it warns | Renew the files; for ACME see [TLS](#tls): the gateway orders a certificate when it starts |
+| `tls` | The certificate has expired, can't be read or doesn't match its key (`CERTIFICATE_INVALID`, failure), or expires within 30 days (warning). With `acme` and no certificate cached yet, it warns | Renew the files, as a certificate with its key; for ACME see [TLS](#tls): the gateway orders a certificate when it starts |
 | `dns01_hook` | `[tls] dns01_hook` is set and is not an executable file (`BAD_REQUEST`, failure); the cached `*.<preview_domain>` certificate has expired (`CERTIFICATE_INVALID`, failure), expires within 30 days or isn't cached yet (warning) | `chmod +x` the hook, or fix the path; for the certificate, read the hook's output in the daemon log; see [Preview forks](#preview-forks-a-wildcard-certificate-by-dns-01) |
 | `ship` | `[ship] endpoint` is not an `http://` or `https://` URL (`BAD_REQUEST`, failure) or is not reachable over TCP (`UNAVAILABLE`, failure); for a `file://` URL, `kronik.service` cannot write the directory (`UNAVAILABLE`, failure: its `ProtectSystem=strict` without the directory in `ReadWritePaths=`, or the directory under `/root`, `/home` or `/tmp`); passes when shipping is off | Set an `http://` or `https://` endpoint, and check DNS and the firewall; for a directory, add it with `ReadWritePaths=` in a drop-in (see [shipping](#shipping-to-object-storage)) |
 | `export` | With `[otel]` or `[audit]` on and the daemon answering on `server.api_socket`: a stream with lag has not delivered for 10 × its `interval`, or the audit export has held retention for longer than `[retention] history` (warnings); passes without a daemon | `kronik export status` shows the sink's last error code; fix the sink, or see [the audit log](#the-audit-log) |
@@ -3703,7 +3708,7 @@ operator meets:
 | Code | When | What to do |
 |---|---|---|
 | `BAD_REQUEST` at start | `kronik.toml` has an unknown key or a bad value | Fix the line the message names (`kronik doctor` checks the file too) |
-| `CERTIFICATE_INVALID` | The TLS certificate has expired, cannot be parsed, or its files cannot be read (`kronik doctor`'s `tls` or `dns01_hook` check) | Renew it, or fix the path and permissions of the PEM files; see [TLS](#tls) |
+| `CERTIFICATE_INVALID` | The TLS certificate has expired, cannot be parsed, its private key is not the one it was issued for, or its files cannot be read (`kronik doctor`'s `tls` or `dns01_hook` check) | Renew it, replace the certificate and its key together, or fix the path and permissions of the PEM files; see [TLS](#tls) |
 | `STORAGE_CORRUPT` | The data directory is inconsistent: `state.db` is ahead of the log, a log record can't be read, an applied record in the active segment is damaged (nothing is truncated), or an open turn's begin is in a deleted segment. "state is at lsn N, but the log starts at M (compacted)": see [A start that stops at the log's start](#a-start-that-stops-at-the-logs-start). "state.db has applied lsn N, but the log ends at M": see [record size](#record-size) | Keep the data directory and look at the message; do not edit the log and do not delete segments. For "state.db has applied lsn N, but the log ends at M", the log lost records that were acknowledged: `kronik restore --from <url>` into a new data directory. Moving `state.db` aside and starting again rebuilds it only when the log still holds every acknowledged record |
 | `UNAVAILABLE` | The node stopped after a storage failure (also `/healthz` 503), or an open turn's re-run could not get its recorded prerequisite on three starts | For a storage failure, the daemon exits and systemd restarts it; check the disk (`kronik doctor`'s `disk` check) and the journal. For the third start, `history` names the turn and a message or timer input is a dead letter: fix what the turn needs, then resend it (an HTTP request needs a new `Idempotency-Key`) |
 | `GATEWAY_TIMEOUT` | A turn took longer than `[gateway] timeout` | The turn still completes; clients that retry with the same `Idempotency-Key` get its response |

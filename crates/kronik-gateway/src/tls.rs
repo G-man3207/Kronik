@@ -22,7 +22,7 @@ use instant_acme::{
 };
 use kronik_core::env::{Fs as _, real::RealFs};
 use rustls::server::{ClientHello, ResolvesServerCert};
-use rustls::sign::CertifiedKey;
+use rustls::sign::{CertifiedKey, SigningKey};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -257,8 +257,8 @@ impl Cert {
 
 /// The rustls configuration for `certificates`, and the background tasks
 /// that keep the certificates current (spawned on the current tokio
-/// runtime). Files are loaded before this returns, so a bad file stops the
-/// start.
+/// runtime). Files are loaded before this returns, so an unreadable file
+/// or a key that is not the certificate's stops the start.
 pub fn start(certificates: Certificates) -> Result<Arc<rustls::ServerConfig>, String> {
     let resolver = Arc::new(Resolver::default());
     match certificates {
@@ -292,27 +292,58 @@ pub fn start(certificates: Certificates) -> Result<Arc<rustls::ServerConfig>, St
 }
 
 /// A certificate chain and its private key, from PEM, with the chain's
-/// expiry.
+/// expiry. The key must be the one the first certificate in the chain
+/// certifies.
 pub fn parse_pem(chain: &[u8], key: &[u8]) -> Result<(CertifiedKey, SystemTime), String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("reading the certificate chain: {e}"))?;
     let leaf = certs.first().ok_or("no certificate in the chain")?;
-    let expiry = not_after(leaf)?;
+    let parsed = parse_leaf(leaf)?;
+    let expiry = not_after(&parsed)?;
     let key =
         PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("reading the private key: {e}"))?;
     let signing = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|e| format!("the private key: {e}"))?;
+    keys_match(&parsed, signing.as_ref())?;
     Ok((CertifiedKey::new(certs, signing), expiry))
 }
 
-/// When a certificate expires.
-pub fn not_after(cert: &CertificateDer<'_>) -> Result<SystemTime, String> {
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
-        .map_err(|e| format!("parsing the certificate: {e}"))?;
+/// A certificate, parsed for its expiry and its public key.
+fn parse_leaf<'a>(
+    cert: &'a CertificateDer<'_>,
+) -> Result<x509_parser::certificate::X509Certificate<'a>, String> {
+    x509_parser::parse_x509_certificate(cert.as_ref())
+        .map(|(_, parsed)| parsed)
+        .map_err(|e| format!("parsing the certificate: {e}"))
+}
+
+/// When a parsed certificate expires.
+fn not_after(parsed: &x509_parser::certificate::X509Certificate<'_>) -> Result<SystemTime, String> {
     let seconds = u64::try_from(parsed.validity().not_after.timestamp())
         .map_err(|_| "the certificate expires before 1970".to_owned())?;
     Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// `Err` unless the leaf certifies `key`'s public key. A certificate served
+/// with another key passes every check but the client's: every handshake
+/// fails. The two public keys are compared as DER, as rustls's own
+/// `CertifiedKey::keys_match` does; that check also needs the leaf to pass
+/// `rustls-webpki`, which is stricter than [`parse_leaf`] and has nothing to
+/// do with the key.
+fn keys_match(
+    leaf: &x509_parser::certificate::X509Certificate<'_>,
+    key: &dyn SigningKey,
+) -> Result<(), String> {
+    match key.public_key() {
+        Some(public) if public.as_ref() == leaf.public_key().raw => Ok(()),
+        // A key whose public key cannot be derived cannot be checked.
+        None => Ok(()),
+        Some(_) => Err(
+            "the private key does not match the public key of the first certificate in the chain"
+                .into(),
+        ),
+    }
 }
 
 fn load_files(cert: &Path, key: &Path) -> Result<(CertifiedKey, SystemTime), String> {
@@ -322,14 +353,20 @@ fn load_files(cert: &Path, key: &Path) -> Result<(CertifiedKey, SystemTime), Str
 }
 
 /// Reloads the files twice a day, so a certificate renewed by another tool
-/// is picked up; a file that can't be read leaves the current one in place.
+/// is picked up.
 async fn reload_files(resolver: Arc<Resolver>, cert: PathBuf, key: PathBuf) {
     loop {
         tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
-        match load_files(&cert, &key) {
-            Ok((loaded, _)) => resolver.install(Arc::new(loaded)),
-            Err(e) => tracing::warn!(error = %e, "TLS: keeping the current certificate"),
-        }
+        reload(&resolver, &cert, &key);
+    }
+}
+
+/// Installs the pair in the files. Files that can't be read, or a key that
+/// is not the certificate's, leave the current certificate in place.
+fn reload(resolver: &Resolver, cert: &Path, key: &Path) {
+    match load_files(cert, key) {
+        Ok((loaded, _)) => resolver.install(Arc::new(loaded)),
+        Err(e) => tracing::warn!(error = %e, "TLS: keeping the current certificate"),
     }
 }
 
@@ -653,6 +690,111 @@ mod tests {
         ] {
             assert!(!covered(name, "preview.example.com"), "{name}");
         }
+    }
+
+    /// A self-signed certificate for `localhost`.
+    fn self_signed(key: &rcgen::KeyPair) -> rcgen::Certificate {
+        rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(key)
+            .unwrap()
+    }
+
+    /// The first certificate of a PEM chain.
+    fn leaf_of(chain: &str) -> CertificateDer<'static> {
+        CertificateDer::pem_slice_iter(chain.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Every key type the gateway can serve: P-256, P-384 and Ed25519.
+    fn keys() -> [fn() -> rcgen::KeyPair; 3] {
+        [
+            || rcgen::KeyPair::generate().unwrap(),
+            || rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap(),
+            || rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn the_key_must_be_the_one_the_first_certificate_certifies() {
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_pem = ca.clone().self_signed(&ca_key).unwrap().pem();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let refused = |chain: &str, key: &str| {
+            let e = parse_pem(chain.as_bytes(), key.as_bytes()).unwrap_err();
+            assert!(e.contains("does not match the public key"), "{e}");
+        };
+        for generate in keys() {
+            let (key, other) = (generate(), generate());
+            let (cert, other_cert) = (self_signed(&key).pem(), self_signed(&other).pem());
+            let secret = key.serialize_pem();
+            assert!(parse_pem(cert.as_bytes(), secret.as_bytes()).is_ok());
+            // The certificate replaced without its key, and the reverse.
+            refused(&cert, &other.serialize_pem());
+            refused(&other_cert, &secret);
+            // A chain from the CA: the leaf comes first.
+            let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
+                .unwrap()
+                .signed_by(&key, &issuer)
+                .unwrap()
+                .pem();
+            assert!(parse_pem(format!("{leaf}{ca_pem}").as_bytes(), secret.as_bytes()).is_ok());
+            refused(&format!("{ca_pem}{leaf}"), &secret);
+        }
+    }
+
+    /// A renewal that replaces the certificate without its key, or the
+    /// reverse, is not picked up: the gateway keeps the pair it has until
+    /// both files belong together again.
+    #[test]
+    fn a_mismatched_replacement_keeps_the_current_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        let (first, renewed) = (
+            rcgen::KeyPair::generate().unwrap(),
+            rcgen::KeyPair::generate().unwrap(),
+        );
+        let (first_pem, renewed_pem) = (self_signed(&first).pem(), self_signed(&renewed).pem());
+        std::fs::write(&cert, &first_pem).unwrap();
+        std::fs::write(&key, first.serialize_pem()).unwrap();
+        let resolver = Resolver::default();
+        let served = |resolver: &Resolver| {
+            resolver
+                .current
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|served| served.cert.clone())
+        };
+        reload(&resolver, &cert, &key);
+        let installed = served(&resolver);
+        assert_eq!(
+            installed.as_deref().map(|chain| &chain[0]),
+            Some(&leaf_of(&first_pem))
+        );
+
+        // The certificate renewed, the key not yet; then the other way round.
+        std::fs::write(&cert, &renewed_pem).unwrap();
+        reload(&resolver, &cert, &key);
+        assert_eq!(served(&resolver), installed);
+        std::fs::write(&cert, &first_pem).unwrap();
+        std::fs::write(&key, renewed.serialize_pem()).unwrap();
+        reload(&resolver, &cert, &key);
+        assert_eq!(served(&resolver), installed);
+
+        // Both replaced: the renewal is picked up.
+        std::fs::write(&cert, &renewed_pem).unwrap();
+        reload(&resolver, &cert, &key);
+        let now = served(&resolver);
+        assert_ne!(now, installed);
+        assert_eq!(
+            now.as_deref().map(|chain| &chain[0]),
+            Some(&leaf_of(&renewed_pem))
+        );
     }
 
     /// Hook tests write a script and then exec it. A fork by another test

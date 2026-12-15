@@ -650,6 +650,85 @@ fn tls_from_files_serves_https_and_a_bad_file_stops_the_start() {
     );
 }
 
+/// The certificate and the key of two certificates, self-signed for
+/// `localhost`.
+fn two_pairs() -> (String, String, String, String) {
+    let (cert, other) = (
+        rcgen::KeyPair::generate().unwrap(),
+        rcgen::KeyPair::generate().unwrap(),
+    );
+    let params = || rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    (
+        params().self_signed(&cert).unwrap().pem(),
+        cert.serialize_pem(),
+        params().self_signed(&other).unwrap().pem(),
+        other.serialize_pem(),
+    )
+}
+
+#[test]
+fn a_key_that_is_not_the_certificate_s_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_pem, key_pem, other_pem, other_key) = two_pairs();
+    let (cert_file, key_file) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    let socket = dir.path().join("api.sock");
+    let port = free_port();
+    let config = dir.path().join("kronik.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\ndata_dir = {:?}\napi_socket = {:?}\nhttp_listen = \"127.0.0.1:{port}\"\n\n\
+             [tls]\nmode = \"files\"\ncert_file = {:?}\nkey_file = {:?}\n",
+            dir.path().join("data"),
+            socket,
+            cert_file,
+            key_file,
+        ),
+    )
+    .unwrap();
+    // A renewal replaced the certificate without its key, then the other
+    // way round.
+    for (chain, key) in [(&cert_pem, &other_key), (&other_pem, &key_pem)] {
+        std::fs::write(&cert_file, chain).unwrap();
+        std::fs::write(&key_file, key).unwrap();
+        let mut serve = command()
+            .args(["serve", "--config", config.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // While it starts and after it has given up, the gateway's port is
+        // not bound: the pair is refused before the gateway binds.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            assert!(
+                TcpStream::connect(("127.0.0.1", port)).is_err(),
+                "the gateway's port is bound"
+            );
+            if let Some(status) = serve.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "serve is still running"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success());
+        let mut stderr = String::new();
+        serve
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains("gateway TLS:") && stderr.contains("does not match the public key"),
+            "{stderr}"
+        );
+    }
+}
+
 /// `kronik --json doctor --config <file>`: the report and the exit code.
 fn doctor(config: &Path) -> (serde_json::Value, bool) {
     let out = command()
@@ -791,6 +870,45 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
     assert!(!ok);
     assert_eq!(status(&report, "config")["status"], "fail");
     assert_eq!(report["checks"].as_array().unwrap().len(), 21);
+}
+
+#[test]
+fn doctor_fails_the_tls_check_for_a_key_that_is_not_the_certificate_s() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_pem, key_pem, _, other_key) = two_pairs();
+    std::fs::write(dir.path().join("cert.pem"), cert_pem).unwrap();
+    std::fs::write(dir.path().join("key.pem"), &other_key).unwrap();
+    let config = dir.path().join("kronik.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\ndata_dir = {:?}\n\n[tls]\nmode = \"files\"\ncert_file = {:?}\nkey_file = {:?}\n",
+            dir.path().join("data"),
+            dir.path().join("cert.pem"),
+            dir.path().join("key.pem"),
+        ),
+    )
+    .unwrap();
+
+    let (report, ok) = doctor(&config);
+    assert!(!ok);
+    let tls = status(&report, "tls");
+    assert_eq!(tls["status"], "fail", "{report}");
+    assert_eq!(tls["code"], "CERTIFICATE_INVALID", "{report}");
+    let message = tls["message"].as_str().unwrap();
+    assert!(
+        message.contains("cert.pem") && message.contains("does not match the public key"),
+        "{message}"
+    );
+    assert!(
+        tls["hint"].as_str().is_some_and(|hint| !hint.is_empty()),
+        "{report}"
+    );
+
+    // The key back with its certificate: the check passes again.
+    std::fs::write(dir.path().join("key.pem"), &key_pem).unwrap();
+    let (report, _) = doctor(&config);
+    assert_eq!(status(&report, "tls")["status"], "pass", "{report}");
 }
 
 #[test]

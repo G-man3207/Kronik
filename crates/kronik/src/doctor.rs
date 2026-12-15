@@ -1161,7 +1161,7 @@ fn certificate_check(source: &str, chain: &[u8], key: &[u8]) -> Check {
             "tls",
             format!("{source}: {e}"),
             ErrorCode::CertificateInvalid,
-            "replace the PEM files; the message names what could not be parsed",
+            "replace the PEM files; the message names what is wrong with them",
         ),
     }
 }
@@ -2100,6 +2100,21 @@ mod tests {
 
         let garbage = certificate_check("cert.pem", b"not-pem", b"not-pem");
         assert_i12(&garbage, "CERTIFICATE_INVALID");
+
+        // A key that is not the certificate's is reported as the mismatch,
+        // before its expiry.
+        let other = rcgen::KeyPair::generate().unwrap();
+        let mismatch = certificate_check(
+            "cert.pem",
+            chain.as_bytes(),
+            other.serialize_pem().as_bytes(),
+        );
+        assert!(
+            mismatch.message.contains("does not match the public key"),
+            "{}",
+            mismatch.message
+        );
+        assert_i12(&mismatch, "CERTIFICATE_INVALID");
 
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();

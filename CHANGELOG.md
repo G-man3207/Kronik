@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik serve` refuses a private key that is not the certificate's
+  (#1907).** A certificate replaced without its key, or the reverse, used
+  to start the gateway and pass `kronik doctor` while every handshake
+  failed. The start now stops with `gateway TLS: the private key does not
+  match the public key of the first certificate in the chain`,
+  `kronik doctor` fails its `tls` check with `CERTIFICATE_INVALID`, and the
+  12-hour reload keeps the certificate it has. See
+  [TLS](docs/guides/operations.md#tls).
+
 - **A replacement disk no longer inherits a voter's id (#1869).** Never
   restart a member on an older disk. Fence it, run `kronik cluster leave
   --lost <MEMBER_ID> --reason <REASON>` on shard 0's leader, then join from
