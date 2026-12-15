@@ -49,8 +49,8 @@ struct Host {
     /// A checkpoint waits until this is set (or 10 s pass) and fails
     /// without it.
     slow: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
-    /// The data size its checkpoints report (default 1).
-    ck_bytes: Mutex<Option<u64>>,
+    /// Room above the reserve on the simulated copy disk.
+    copy_room: Mutex<Option<u64>>,
     /// While set, calls to copies wait.
     hold_copies: Arc<std::sync::atomic::AtomicBool>,
     /// Copies started from now on answer a request with this body so.
@@ -157,16 +157,18 @@ impl ForeignHost for Host {
             .lock()
             .unwrap()
             .keys()
-            .map(|lsn| Checkpoint {
-                bytes: self.ck_bytes.lock().unwrap().unwrap_or(1),
-                ..ck(name, *lsn)
-            })
+            .map(|lsn| ck(name, *lsn))
             .collect()
     }
     fn start_copy(
         &self,
         spec: CopySpec,
     ) -> BoxFuture<'static, Result<Arc<dyn ForeignCopy>, String>> {
+        if let Some(room) = *self.copy_room.lock().unwrap()
+            && spec.checkpoint.bytes > room
+        {
+            return Box::pin(async { Err("not enough room above [log] disk_reserve".into()) });
+        }
         let state = self.checkpoints.lock().unwrap()[&spec.checkpoint.lsn].clone();
         let copy = Arc::new(Copy {
             fork: spec.fork.clone(),
@@ -927,7 +929,7 @@ fn checkpoints_and_copies_keep_to_the_disk_reserve() {
     let host = Arc::new(Host::default());
     let (p, props, fork_lsn) = pg_node(dir.path(), &host);
     // A checkpoint that would not fit above the reserve.
-    *host.ck_bytes.lock().unwrap() = Some(u64::MAX / 4);
+    *host.copy_room.lock().unwrap() = Some(0);
     new_fork(&p, &props, "f", fork_lsn, false, Some("counter-body-v2"));
     let continuous = DiffOptions {
         mode: kronik_fork::diff::Mode::Continuous,

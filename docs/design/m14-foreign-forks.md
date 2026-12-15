@@ -149,6 +149,12 @@ fork's configuration with `fork_mode = "sandbox"`):
    id (`kronik-copy-<key>`, `key` = 16 hex of blake3(fork, name, a counter
    per start): fixed length, and new for every start, so stopping an old
    copy never touches a new one).
+   With a nonzero `[log] disk_reserve`, the fork takes the same lock as
+   `foreign add` and actor starts (m7-foreign §4), reads free space on the
+   copy's file system and holds the lock until the copy's data is written.
+   If the data would not fit above the reserve the actor stays `recorded`
+   and the diff names `disk_reserve`. This does not limit later writes by
+   the running copy.
 3. `runsc restore --detach --overlay2=root:memory --image-path
    <checkpoint>/image --bundle <copy>`: the copy's writes to the shared
    rootfs go to an overlay in its own memory, as production's sandbox

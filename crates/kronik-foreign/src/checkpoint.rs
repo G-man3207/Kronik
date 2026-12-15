@@ -24,6 +24,7 @@ use tokio::sync::{RwLock, RwLockWriteGuard};
 use crate::bridge::{Dialer, Pool};
 use crate::layout::private_dir;
 use crate::manager::Foreign;
+use crate::microvm::RemoveDirOnDrop;
 use crate::runtime::{Engine, Runtime, container_id, run_quick, wait_quick};
 use crate::supervisor::State;
 
@@ -485,14 +486,25 @@ impl Foreign {
             program: self.cfg.runsc_path.clone(),
             root: self.ctx.paths.run.join("runsc"),
         };
+        let admission = self.ctx.admit_image().await;
+        if let Some(room) = self.ctx.write_budget(spec.dir.clone()).await?
+            && meta.bytes > room
         {
+            return Err(format!(
+                "the copy needs {} bytes, more than the {room} bytes free above [log] disk_reserve",
+                meta.bytes
+            ));
+        }
+        let mut pending = {
             let (dir, bundle, netns, sock_dir) =
                 (dir.clone(), bundle.clone(), netns.clone(), sock_dir.clone());
             let ck = ck.clone();
             let cgroup = cgroup.clone();
-            env.blocking("foreign-copy-prepare", move || -> io::Result<()> {
+            env.blocking("foreign-copy-prepare", move || -> io::Result<_> {
+                let _admission = admission;
                 let _ = std::fs::remove_dir_all(&dir);
                 private_dir(&dir)?;
+                let pending = RemoveDirOnDrop(dir.clone());
                 copy_tree(&ck.join("data"), &dir.join("data"))?;
                 let mut spec: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(ck.join("config.json"))?)
@@ -507,12 +519,13 @@ impl Foreign {
                 std::fs::create_dir_all(netns.parent().unwrap_or(Path::new("/")))?;
                 crate::sys::create_netns(&netns)?;
                 let _ = std::fs::remove_dir_all(&sock_dir);
-                private_dir(&sock_dir)
+                private_dir(&sock_dir)?;
+                Ok(pending)
             })
             .await
             .ok_or("copy preparation task dropped")?
-            .map_err(|e| err("preparing the copy", e))?;
-        }
+            .map_err(|e| err("preparing the copy", e))?
+        };
         let copy = Arc::new(CopyInner {
             env: env.clone(),
             name: spec.name.clone(),
@@ -533,6 +546,7 @@ impl Foreign {
             stopped: AtomicBool::new(false),
             vm: None,
         });
+        pending.0.clear(); // CopyInner now owns cleanup, including failed restores.
         {
             let mut all = lock(&self.copies);
             all.retain(|c| c.strong_count() > 0);
@@ -780,6 +794,60 @@ mod tests {
         checkpoint.abort();
         let _ = checkpoint.await;
         assert!(close_gate(&calls, Box::new(())).await.is_some());
+    }
+
+    /// The copy disk can be separate from both the log and the blobs. Check
+    /// it under admission, and release admission even on a partial copy (#1901).
+    #[tokio::test]
+    async fn a_failed_copy_releases_admission_and_removes_its_data() {
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+        use std::sync::OnceLock;
+
+        for reserve in [0, 1, u64::MAX] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = crate::test_support::config(tmp.path());
+            cfg.disk_reserve = reserve;
+            let dir = tmp.path().join("branch");
+            let mut env = Env::real(tokio::runtime::Handle::current());
+            let admission = Arc::new(OnceLock::<Arc<tokio::sync::Mutex<()>>>::new());
+            let (expected, lock) = (dir.clone(), admission.clone());
+            env.fs = hooked(env.fs, move |call| {
+                if let FsCall::Available(path) = call {
+                    assert_ne!(reserve, 0);
+                    assert_eq!(path, &expected);
+                    assert!(lock.get().unwrap().try_lock().is_err());
+                }
+                Then::Forward
+            });
+            let f = Foreign::new(env, cfg);
+            admission.set(f.ctx.image_admission.clone()).unwrap();
+            let ck = f.checkpoints_dir("echo").join(dir_name(1));
+            std::fs::create_dir_all(ck.join("data")).unwrap();
+            std::fs::write(ck.join("data/file"), [1]).unwrap();
+            std::fs::write(
+                ck.join("meta.json"),
+                r#"{"name":"echo","lsn":1,"image":"","platform":"","port":80,"at_ms":0,"bytes":1}"#,
+            )
+            .unwrap();
+            // No config.json: if there is room, fail after copying the data.
+            let spec = CopySpec {
+                fork: "test".into(),
+                name: "echo".into(),
+                checkpoint: f.checkpoints("echo").pop().unwrap(),
+                dir: dir.clone(),
+            };
+            let why = f.start_copy(spec).await.err().unwrap();
+            assert!(
+                why.contains(if reserve == u64::MAX {
+                    "disk_reserve"
+                } else {
+                    "preparing the copy"
+                }),
+                "{why}"
+            );
+            assert!(f.ctx.image_admission.try_lock().is_ok());
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        }
     }
 
     /// As images are unpacked (oci.rs): a checkpoint's or a copy's data keeps
