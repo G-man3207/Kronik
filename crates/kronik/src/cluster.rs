@@ -7887,6 +7887,25 @@ mod tests {
         v["error"]["code"].as_str().unwrap().to_owned()
     }
 
+    /// The leader's gateway serves the member's certificate on every hop,
+    /// so `node.key` must be the key of `node.pem`: a directory that mixes
+    /// two members' files is refused before the member starts.
+    #[test]
+    fn the_member_certificate_needs_its_own_key() {
+        let (ca, ca_key) = new_ca("cluster").unwrap();
+        let (cert, _) = issue("cluster", &ca_key, 1).unwrap();
+        let (_, other) = issue("cluster", &ca_key, 2).unwrap();
+        let e = member_certified(&Identity {
+            ca,
+            cert,
+            key: other,
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("does not match the public key"), "{e}");
+    }
+
     /// #1229: a follower forwards the body to a gateway that speaks TLS, and
     /// the leader's answer comes back.
     #[tokio::test]
