@@ -1764,6 +1764,50 @@ are not worse: on the disk they overlap the unchanged build's (p99 1.3 to
 one with the slowest disk write, 675 ms), and on tmpfs both had the lower
 p99 and the smaller heap growth.
 
+## An event page's cost (issue #1908)
+
+Every page of the native event source (`GET /v1/events`, and the streams
+behind `/v1/events/stream`, `/v1/events/ws` and `kronik events tail`)
+captured a reader from LSN 1. The capture listed the log directory twice
+and opened, measured and header-read every retained segment, whatever the
+cursor. The stream pump repeated that every 100 ms for each client while
+its cursor was at the head, where the page itself reads nothing. At the
+default segment age of 60 s a node with a week of retention keeps about
+10 000 segments.
+
+A page now captures from the cursor's next LSN: one listing, the head read
+with one `read_at`, and only the segments from that LSN to the head. A
+stream whose cursor is at the applied head captures no reader. At rest it
+waits for the applied LSN to advance, and after a round that read records it
+keeps the 100 ms tick, so traffic does not speed it up.
+
+### Results (2026-12-15)
+
+Debug builds of `main` at `17f71987` and of the same commit with the change.
+Each served 27 000 turns of `counter` at 300 turns/s over 90 s with
+`segment_max_age_s = 1`, which leaves about 90 segments, 11 MB in all.
+`strace` counted
+the daemon's opens of a segment and of the log directory.
+
+| | Before | After |
+| --- | ---: | ---: |
+| One `kronik events list` page at the head: segments opened | 91 | 1 |
+| The same page: log-directory listings | 2 | 1 |
+| An idle `kronik events tail` at the head, 5 s: segments opened | 1 001 | 0 |
+| The same 5 s: log-directory listings | 22 | 0 |
+| A record applied under that tail: printed after the command answered | 2.6 s | 6 ms |
+
+Before the change the traced tail polled eleven times in those 5 s: each
+poll opened every segment before it found nothing to read, which is also why
+it printed the record 2.6 s later. With 300 turns/s flowing under a stream
+at the head, the stream received 58 cursor frames in 11 s before the change
+and 49 after.
+
+`crates/kronik-api/src/event_stream.rs` counts the same through the test
+`Env`'s file system: over 200 segments a page at the head opens one and
+lists the directory once, a page from a cursor opens no segment before it,
+and a stream at the head captures no reader until a record is applied.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

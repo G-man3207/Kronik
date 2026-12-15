@@ -262,3 +262,56 @@ async fn a_resume_past_a_shorter_file_or_on_its_footer_is_moved_not_corrupt() {
         .await;
     assert!(matches!(damaged, Err(LogError::Corrupt(_))), "{damaged:?}");
 }
+
+/// #1908: a capture over a listing the caller already took lists nothing
+/// and holds the segments from its LSN on; past the head it holds nothing.
+#[tokio::test]
+async fn a_capture_over_a_listing_lists_nothing_and_holds_from_its_lsn() {
+    use kronik_core::env::test_fs::{FsCall, Then, hooked};
+    let root = tempfile::tempdir().unwrap();
+    let real = Env::real(tokio::runtime::Handle::current());
+    let listings = Arc::new(std::sync::Mutex::new(0));
+    let env = Env {
+        fs: hooked(real.fs.clone(), {
+            let listings = listings.clone();
+            move |call| {
+                if let FsCall::ReadDir(_) = call {
+                    *listings.lock().unwrap() += 1;
+                }
+                Then::Forward
+            }
+        }),
+        ..real
+    };
+    let mut config = LogConfig::new(root.path().join("log"), "native-listed");
+    config.group_commit_window = Duration::ZERO;
+    config.segment_max_bytes = 1;
+    let (log, _received, _failed) = open(&env, &config).await;
+    for index in 0..3 {
+        log.append(record(&format!("frame-{index}"))).await.unwrap();
+    }
+    let reader = LogReader::new(env, config.dir.clone(), config.branch.clone());
+    let starts = reader.starts().await.unwrap();
+    assert!(starts.len() >= 3);
+    let before = *listings.lock().unwrap();
+
+    let captured = reader.capture_listed_readset(&starts, 2, 3).await.unwrap();
+    assert_eq!(
+        *listings.lock().unwrap(),
+        before,
+        "the capture listed the log"
+    );
+    assert_eq!(captured.retained_from(), starts.get(1).copied());
+    let mut seen = Vec::new();
+    captured
+        .read_while_with_namespace(2, 3, |_, committed| {
+            seen.push(committed.lsn);
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    assert_eq!(seen, vec![2, 3]);
+
+    let past = reader.capture_listed_readset(&starts, 4, 3).await.unwrap();
+    assert_eq!(past.retained_from(), None);
+}

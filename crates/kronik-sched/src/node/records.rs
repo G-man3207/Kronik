@@ -369,6 +369,18 @@ impl Node {
         self.capture_reader(resume, resume.map_or(1, |point| point.lsn))
     }
 
+    /// As [`Self::capture_export_reader`], for a caller that has the next
+    /// LSN to read but no file offset to resume at. The capture reads the
+    /// head and holds the segments from `from` on, none before, and the
+    /// point still reports the oldest record the log retains. A page before
+    /// `from` captures a readset of its own.
+    pub fn capture_export_reader_from(
+        self: &Arc<Self>,
+        from: Lsn,
+    ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
+        self.capture_reader(None, from)
+    }
+
     /// A reader of this node's applied head that holds none of its segments:
     /// the disclosure check of a batch that another shard's node read, which
     /// this node does not page (ADR 0176, #1535). A page of this node's log
@@ -488,7 +500,7 @@ impl Node {
                 })?;
                 let readset = node
                     .reader
-                    .capture_readset(from, through)
+                    .capture_listed_readset(&starts, from, through)
                     .await
                     .map_err(source_error)?;
                 (branch, retained_from, readset)

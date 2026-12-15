@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An event page no longer opens every retained segment (#1908).** `GET
+  /v1/events`, `kronik events list` and every page of a stream
+  (`/v1/events/stream`, `/v1/events/ws`, `kronik events tail`) captured a
+  reader from LSN 1: two listings of the log directory and one open of
+  every retained segment, whatever the cursor. A stream paid that every
+  100 ms while its cursor was at the applied head, where the page reads
+  nothing, so one idle tail on a node with a week of retention opened
+  every retained segment ten times a second. A page now captures from the
+  cursor's next LSN and lists the directory once: one segment at the head.
+  A stream at the head captures no reader until a record is applied, which
+  it then delivers at once instead of within the next 100 ms. A shard's
+  leader reads the records of its page the same way. See
+  [ADR 0176](docs/adr/0176-lists-ask-every-shard.md).
+
 - **The gateway renews a short-lived ACME certificate by its lifetime
   (#1906).** A certificate that lives 30 days or less, as a private CA or
   a public CA's short-lived profile issues, was re-ordered every minute:

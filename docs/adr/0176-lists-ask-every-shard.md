@@ -3,7 +3,8 @@
 - **Status:** Accepted (decided under the [maintainers' delegation of the
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-02)
-- **Date:** 2026-12-02, amended 2026-12-09 (webhooks, #1392)
+- **Date:** 2026-12-02, amended 2026-12-09 (webhooks, #1392), 2026-12-15
+  (the native source's page, #1908)
 
 ## Context
 
@@ -131,3 +132,36 @@ request to that shard's leader. Verified by
 (`crates/kronik/tests/cluster_webhooks.rs`): a member of the real binary
 with two shards POSTs shard 1's dead letter as `GET /v1/events` lists it,
 shows a cursor of each shard, and replays shard 1's stream.
+
+## Amendment (2026-12-15): a page of the native source holds only the
+segments from its cursor (#1908)
+
+The amendments above made a page of another shard's source cheap for this
+node, whose reader then holds none of its segments. A page of the native
+source, shard 0's own log, was still captured from LSN 1, as a follower
+without a resume is. The capture opened every retained segment and listed
+the directory twice: on every page of `GET /v1/events`, and every 100 ms of
+a stream whose cursor was at the applied head, where the page reads nothing.
+
+Decision: the feed captures the reader of a native page from the cursor's
+next LSN (`Node::capture_export_reader_from`), and a shard's leader does the
+same for the records of the page it is asked for.
+
+- **The readset** holds the segments from that LSN to the applied head, and
+  one listing gives both the point's retained start and the readset. A page
+  at or after the LSN opens no segment before it. One before it, as a
+  rewind reads, captures a readset of its own, as a page before a resume
+  does. The point still reports the oldest record the log retains, so a
+  cursor behind retention gets its gap as before.
+- **An idle stream** captures no reader for the native source once the
+  cursor has read it up to the applied head, as for a shard's source once
+  this member knows its group committed nothing more. At rest, a stream that
+  follows the native source waits for the applied LSN to advance instead of
+  the tick. After a round that read records it keeps the tick, so traffic
+  does not speed it up, and the tick bounds the wait too, since a cluster's
+  other sources are still polled.
+
+Consequences: a page at the head opens one segment and lists the directory
+once, and an idle stream opens none; `docs/perf.md` has the counts before
+and after. A stream at the head still wakes at the tick to compare its
+cursor with the applied LSN, which reads no file.
