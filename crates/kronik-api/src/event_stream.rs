@@ -520,9 +520,15 @@ async fn pump(
 ) {
     let mut first = Some(first);
     let wait = feed.secret_page_wait();
+    let follows_native = selected_source
+        .as_deref()
+        .is_none_or(|source| source == crate::events::NATIVE);
     let mut coverage_deadline = None;
     'round: loop {
         let mut more = false;
+        // Whether this round read nothing: a source it skipped was at its
+        // head, and a page left the cursor where it was.
+        let mut at_rest = true;
         for source in feed.source_names().filter(|source| {
             selected_source
                 .as_deref()
@@ -613,15 +619,24 @@ async fn pump(
                     AfterSend::Stop => return,
                 }
             }
+            at_rest &= page.cursor == cursor && page.gap.is_none();
             cursor = page.cursor;
             more |= page.more;
         }
         if !more {
+            // A stream at rest that follows the native source waits for its
+            // next record to be applied instead of capturing a reader every
+            // tick (#1908). After a round that read records it keeps the
+            // tick, so traffic does not speed the stream up. The tick bounds
+            // the wait too: a cluster's other sources are polled.
+            let next = (at_rest && follows_native)
+                .then(|| feed.native_at_head(&cursor))
+                .flatten();
             tokio::select! {
                 biased;
                 () = authority.cancelled() => return,
                 () = output.closed() => return,
-                () = env.clock.sleep(IDLE) => {}
+                _ = env.timeout(IDLE, feed.wait_applied(next)) => {}
             }
         }
     }
@@ -631,7 +646,7 @@ async fn pump(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 mod tests {
     use kronik_core::ids::SourcePos;
-    use kronik_fleet::events::{Identity, Position};
+    use kronik_fleet::events::{Identity, Position, ResumeCursor};
 
     /// The daemon publishes its certified secret inventory from a background
     /// task; the stream fixtures wait until that publication is settled, so a
@@ -1648,5 +1663,533 @@ mod tests {
         let error: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(error["error"]["code"], "UNAUTHENTICATED", "{wire}");
         assert!(live.authority.check().is_err(), "the caller was revoked");
+    }
+
+    fn native(lsn: u64) -> SourcePos {
+        SourcePos::Actor { shard: None, lsn }
+    }
+
+    fn audit(reason: &str) -> kronik_proto::log::v1::Audit {
+        kronik_proto::log::v1::Audit {
+            token_id: "unix:uid=0".into(),
+            reason: reason.into(),
+            wall_time_ms: 1,
+        }
+    }
+
+    /// The start a `.seg` file is named after; `None` for any other file.
+    fn segment_start(path: &std::path::Path) -> Option<u64> {
+        if path.extension()? != "seg" {
+            return None;
+        }
+        path.file_stem()?.to_str()?.parse().ok()
+    }
+
+    /// What a node's file system did with its log while armed: the segments
+    /// it opened, by start LSN, and how often it listed the log directory.
+    /// The counts are exact only for a node at rest: nothing else lists the
+    /// log until a record is written, and a write opens a segment itself.
+    #[derive(Default)]
+    struct LogIo {
+        armed: std::sync::atomic::AtomicBool,
+        dir: std::sync::OnceLock<std::path::PathBuf>,
+        opens: std::sync::Mutex<Vec<u64>>,
+        listings: std::sync::Mutex<usize>,
+    }
+
+    impl LogIo {
+        /// `real`, with every segment open and log-directory listing
+        /// recorded while armed.
+        fn env(self: &std::sync::Arc<Self>, real: kronik_core::env::Env) -> kronik_core::env::Env {
+            use kronik_core::env::test_fs::{FsCall, Then, hooked};
+            kronik_core::env::Env {
+                fs: hooked(real.fs.clone(), {
+                    let io = self.clone();
+                    move |call| {
+                        if io.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                            match call {
+                                FsCall::Open(path, _) => {
+                                    if let Some(start) = segment_start(path) {
+                                        io.opens.lock().unwrap().push(start);
+                                    }
+                                }
+                                FsCall::ReadDir(path) if io.dir.get() == Some(path) => {
+                                    *io.listings.lock().unwrap() += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Then::Forward
+                    }
+                }),
+                ..real
+            }
+        }
+
+        /// Counts from now until [`Self::disarm`].
+        fn arm(&self) {
+            self.opens.lock().unwrap().clear();
+            *self.listings.lock().unwrap() = 0;
+            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// The segments opened and the listings since [`Self::arm`].
+        fn disarm(&self) -> (Vec<u64>, usize) {
+            self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+            let opens = std::mem::take(&mut *self.opens.lock().unwrap());
+            let listings = std::mem::take(&mut *self.listings.lock().unwrap());
+            (opens, listings)
+        }
+    }
+
+    /// A node whose log keeps one audit event per segment, an event feed over
+    /// it and a captured request to page it.
+    async fn segmented_feed(
+        env: kronik_core::env::Env,
+        events: u32,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<kronik_sched::Node>,
+        std::sync::Arc<crate::events::Events>,
+        kronik_core::authority::AuthLease,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let node = kronik_sched::start_local(
+            env,
+            data.path(),
+            kronik_sched::NodeConfig {
+                segment_max_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let api = crate::Api::new(node.clone());
+        let captured = api
+            .capture(&crate::ApiRequest {
+                method: "GET".into(),
+                path: "/v1/events".into(),
+                query: String::new(),
+                body: Vec::new(),
+                token_id: "unix:uid=0".into(),
+                bearer: None,
+            })
+            .unwrap();
+        published_inventory(&node).await;
+        let original = node.local_operator_authority().unwrap();
+        for index in 0..events {
+            node.record_audit_event_authorized(
+                "test.segments",
+                &index.to_string(),
+                Default::default(),
+                audit("one segment"),
+                original.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        let feed = std::sync::Arc::new(
+            crate::events::Events::native(
+                Identity {
+                    installation: "11".repeat(32),
+                    branch: node.branch().to_owned(),
+                },
+                node.clone(),
+            )
+            .unwrap(),
+        );
+        (data, node, feed, captured.authority().clone())
+    }
+
+    /// #1908: a page of the native source at the head opens only the head's
+    /// segment and lists the log directory once, where every page opened
+    /// every retained segment and listed the directory twice.
+    #[tokio::test]
+    async fn a_page_at_the_head_opens_one_segment_and_lists_the_log_once() {
+        const SEGMENTS: u32 = 200;
+        let real = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let io = std::sync::Arc::new(LogIo::default());
+        let (_data, node, feed, authority) = segmented_feed(io.env(real), SEGMENTS).await;
+        io.dir.set(node.reader().dir().to_path_buf()).unwrap();
+        let starts = node.reader().starts().await.unwrap();
+        assert!(
+            starts.len() >= SEGMENTS as usize,
+            "{} segments",
+            starts.len()
+        );
+        let mut cursor = ResumeCursor::new(feed.identity.clone());
+        loop {
+            let (page, _) = feed
+                .page(&cursor, "actor-native", 256, authority.clone())
+                .await
+                .unwrap();
+            cursor = page.cursor;
+            if !page.more {
+                break;
+            }
+        }
+        io.arm();
+        let (page, _) = feed
+            .page(&cursor, "actor-native", 16, authority.clone())
+            .await
+            .unwrap();
+        let (opens, listings) = io.disarm();
+        assert!(
+            page.events.is_empty() && page.gap.is_none() && !page.more,
+            "{page:?}"
+        );
+        assert_eq!(opens, vec![*starts.last().unwrap()]);
+        assert_eq!(listings, 1);
+    }
+
+    /// #1908: a page reads on from the cursor's LSN with a reader that holds
+    /// no segment before it.
+    #[tokio::test]
+    async fn a_page_holds_no_segment_before_its_cursor() {
+        let real = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let io = std::sync::Arc::new(LogIo::default());
+        let (_data, node, feed, authority) = segmented_feed(io.env(real), 200).await;
+        io.dir.set(node.reader().dir().to_path_buf()).unwrap();
+        let (half, _) = feed
+            .page(
+                &ResumeCursor::new(feed.identity.clone()),
+                "actor-native",
+                100,
+                authority.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(half.events.len(), 100);
+        let cursor = half.cursor;
+        let from = kronik_fleet::events::coordinate(cursor.streams["actor-native"].source);
+        io.arm();
+        let (page, _) = feed
+            .page(&cursor, "actor-native", 8, authority.clone())
+            .await
+            .unwrap();
+        let (opens, listings) = io.disarm();
+        let read: Vec<u64> = page
+            .events
+            .iter()
+            .map(|event| kronik_fleet::events::coordinate(event.source))
+            .collect();
+        assert_eq!(read, (from..from + 8).collect::<Vec<_>>());
+        assert!(
+            opens.iter().all(|start| *start >= from),
+            "{opens:?} from lsn {from}"
+        );
+        assert_eq!(listings, 1);
+    }
+
+    /// #1908: a cursor behind retention still gets its gap, from a reader
+    /// that lists the log directory once, and the page after it reads on
+    /// from the oldest record the log keeps.
+    #[tokio::test]
+    async fn a_page_behind_retention_reports_its_gap_and_lists_the_log_once() {
+        use kronik_core::authority::AuthLease;
+        use kronik_core::ids::ActorRef;
+        use kronik_proto::log::v1 as pb;
+        let real = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let io = std::sync::Arc::new(LogIo::default());
+        let data = tempfile::tempdir().unwrap();
+        let mut storage = kronik_sched::snapshots::StorageConfig::new(data.path().to_path_buf());
+        storage.history = std::time::Duration::ZERO;
+        let node = kronik_sched::start_local(
+            io.env(real),
+            data.path(),
+            kronik_sched::NodeConfig {
+                storage: Some(storage),
+                segment_max_bytes: Some(4096),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        io.dir.set(node.reader().dir().to_path_buf()).unwrap();
+        let api = crate::Api::new(node.clone());
+        let captured = api
+            .capture(&crate::ApiRequest {
+                method: "GET".into(),
+                path: "/v1/events".into(),
+                query: String::new(),
+                body: Vec::new(),
+                token_id: "unix:uid=0".into(),
+                bearer: None,
+            })
+            .unwrap();
+        let original = node.local_operator_authority().unwrap();
+        for index in 0..30 {
+            node.record_audit_event_authorized(
+                "test.before-retention",
+                &index.to_string(),
+                Default::default(),
+                audit("before retention"),
+                original.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        // Audit-only records do not move retention's bound: turns do.
+        node.deploy(
+            include_bytes!("../../../tests/guests/counter.wasm"),
+            audit("deploy counter"),
+            false,
+            original.clone(),
+        )
+        .await
+        .unwrap();
+        let counter = ActorRef::parse("counter/retention").unwrap();
+        async fn turn(node: &kronik_sched::Node, counter: &ActorRef, original: &AuthLease) {
+            node.send(
+                counter.clone(),
+                pb::Message {
+                    name: "increment".into(),
+                    ..Default::default()
+                },
+                audit("turn"),
+                false,
+                original.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        for _ in 0..80 {
+            turn(&node, &counter, &original).await;
+        }
+        node.snapshot("manual", original.clone()).await.unwrap();
+        // With a history of zero a snapshot is the window's base only once a
+        // later turn has put it behind the window.
+        let hwm = node.store().db().time_hwm().unwrap();
+        while node.store().db().time_hwm().unwrap() <= hwm {
+            node.env()
+                .clock
+                .sleep(std::time::Duration::from_millis(2))
+                .await;
+            turn(&node, &counter, &original).await;
+        }
+        node.compact(node.storage_config().unwrap()).unwrap();
+        let first = node.log_first(node.storage_config().unwrap()).unwrap();
+        assert!(first > 1, "retention deleted nothing");
+        node.record_audit_event_authorized(
+            "test.after-retention",
+            "fixture",
+            Default::default(),
+            audit("after retention"),
+            original.clone(),
+        )
+        .await
+        .unwrap();
+        published_inventory(&node).await;
+        let feed = std::sync::Arc::new(
+            crate::events::Events::native(
+                Identity {
+                    installation: "11".repeat(32),
+                    branch: node.branch().to_owned(),
+                },
+                node.clone(),
+            )
+            .unwrap(),
+        );
+        let mut cursor = ResumeCursor::new(feed.identity.clone());
+        cursor
+            .rewind(Position {
+                source: native(1),
+                subindex: 0,
+            })
+            .unwrap();
+        io.arm();
+        let (gap, _) = feed
+            .page(&cursor, "actor-native", 4, captured.authority().clone())
+            .await
+            .unwrap();
+        let (_opens, listings) = io.disarm();
+        assert_eq!(listings, 1);
+        assert!(gap.events.is_empty());
+        assert_eq!(
+            gap.gap,
+            Some(kronik_fleet::events::Gap {
+                from: native(1),
+                through: native(first - 1),
+            })
+        );
+        assert_eq!(
+            gap.cursor.streams["actor-native"],
+            Position {
+                source: native(first),
+                subindex: 0,
+            }
+        );
+        let (retained, _) = feed
+            .page(
+                &gap.cursor,
+                "actor-native",
+                256,
+                captured.authority().clone(),
+            )
+            .await
+            .unwrap();
+        assert!(retained.gap.is_none());
+        assert!(retained.events.iter().any(|event| {
+            matches!(event.source, SourcePos::Actor { shard: None, lsn } if lsn > first)
+        }));
+        assert!(
+            retained.events.iter().all(|event| {
+                matches!(event.source, SourcePos::Actor { shard: None, lsn } if lsn >= first)
+            }),
+            "{retained:?}"
+        );
+    }
+
+    /// #1908: a stream at the head of the log captures no reader until a
+    /// record is applied, and then captures one and delivers the record.
+    #[tokio::test]
+    async fn an_idle_stream_captures_no_reader_until_a_record_is_applied() {
+        let real = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let io = std::sync::Arc::new(LogIo::default());
+        let (_data, node, feed, authority) = segmented_feed(io.env(real), 3).await;
+        io.dir.set(node.reader().dir().to_path_buf()).unwrap();
+        let env = node.env().clone();
+        let cursor = ResumeCursor::new(feed.identity.clone());
+        let (first, disclosure) = page_after_publication(&node, &feed, &cursor, &authority, None)
+            .await
+            .unwrap();
+        // Its events, then its cursor: one frame each.
+        let frames = first.events.len() + 1;
+        assert!(frames >= 4, "{frames} frames in the first page");
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let running = env.spawn(
+            "events-idle",
+            super::pump(
+                env.clone(),
+                feed.clone(),
+                cursor,
+                authority.clone(),
+                None,
+                send,
+                true,
+                (first, disclosure),
+            ),
+        );
+        for index in 0..frames {
+            let frame = env
+                .timeout(std::time::Duration::from_secs(2), receive.recv())
+                .await
+                .unwrap_or_else(|_| panic!("frame {index}: the pump stalled"))
+                .unwrap_or_else(|| panic!("frame {index}: the pump ended early"));
+            super::admitted_frame(frame)
+                .unwrap_or_else(|error| panic!("frame {index}: admission failed with {error:?}"));
+        }
+        assert!(
+            matches!(
+                receive.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the idle stream published a frame"
+        );
+
+        // Nothing to read: no reader is captured over several idle ticks.
+        io.arm();
+        env.clock.sleep(super::IDLE * 6).await;
+        let (opens, listings) = io.disarm();
+        assert!(
+            opens.is_empty() && listings == 0,
+            "an idle stream opened {opens:?} and listed the log {listings} times"
+        );
+
+        // A record is applied: the stream captures a reader and delivers it.
+        node.record_audit_event_authorized(
+            "test.after-idle",
+            "fixture",
+            Default::default(),
+            audit("after the idle"),
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut saw = false;
+        for _ in 0..8 {
+            let frame = env
+                .timeout(std::time::Duration::from_secs(2), receive.recv())
+                .await
+                .expect("the stream did not wake for a record")
+                .expect("the stream ended");
+            let bytes = super::admitted_frame(frame).unwrap().into_data().unwrap();
+            if bytes.windows(15).any(|window| window == b"test.after-idle") {
+                saw = true;
+                break;
+            }
+        }
+        assert!(
+            saw,
+            "the event recorded while the stream idled never arrived"
+        );
+        drop(receive);
+        env.timeout(std::time::Duration::from_secs(2), running)
+            .await
+            .expect("the pump ignored its closed body");
+    }
+
+    /// #1908: a stream that has read records keeps the idle tick between its
+    /// pages. Only a stream at rest wakes for the next record at once, so
+    /// traffic does not speed the stream up.
+    #[tokio::test]
+    async fn a_stream_that_reads_records_keeps_the_idle_tick() {
+        let real = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let io = std::sync::Arc::new(LogIo::default());
+        let (_data, node, feed, authority) = segmented_feed(io.env(real), 1).await;
+        io.dir.set(node.reader().dir().to_path_buf()).unwrap();
+        let env = node.env().clone();
+        let cursor = ResumeCursor::new(feed.identity.clone());
+        let (first, disclosure) = page_after_publication(&node, &feed, &cursor, &authority, None)
+            .await
+            .unwrap();
+        let (send, mut receive) = tokio::sync::mpsc::channel(1024);
+        let running = env.spawn(
+            "events-tick",
+            super::pump(
+                env.clone(),
+                feed.clone(),
+                cursor,
+                authority.clone(),
+                None,
+                send,
+                true,
+                (first, disclosure),
+            ),
+        );
+        // The first page's frames go through, and the stream comes to rest.
+        env.clock.sleep(super::IDLE * 4).await;
+        while receive.try_recv().is_ok() {}
+
+        // Thirty records, one every 40 ms: a page a tick reads them.
+        let original = node.local_operator_authority().unwrap();
+        io.arm();
+        let started = env.clock.monotonic();
+        for _ in 0..30 {
+            node.record_audit_event_authorized(
+                "test.traffic",
+                "fixture",
+                Default::default(),
+                audit("traffic"),
+                original.clone(),
+            )
+            .await
+            .unwrap();
+            env.clock.sleep(std::time::Duration::from_millis(40)).await;
+        }
+        env.clock.sleep(super::IDLE * 2).await;
+        let ticks = (env.clock.monotonic().saturating_sub(started).as_millis() / 100) as usize;
+        while receive.try_recv().is_ok() {}
+        let (_opens, captures) = io.disarm();
+        assert!(captures >= 2, "the stream read {captures} pages");
+        assert!(
+            captures <= ticks + 3,
+            "the stream captured {captures} readers in {ticks} idle ticks: traffic sped it up"
+        );
+        drop(receive);
+        env.timeout(std::time::Duration::from_secs(2), running)
+            .await
+            .expect("the pump ignored its closed body");
     }
 }

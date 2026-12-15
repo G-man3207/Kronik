@@ -32,15 +32,31 @@ impl LogReader {
                 "a captured readset requires a finite acknowledged cut",
             ));
         }
-        let mut files = Vec::new();
         if from > through || through == 0 {
-            return Ok(CapturedLogReadset {
-                from,
-                through,
-                files,
-            });
+            return Ok(CapturedLogReadset::empty(from, through));
         }
         let starts = self.starts().await?;
+        self.capture_listed_readset(&starts, from, through).await
+    }
+
+    /// [`Self::capture_readset`] over the listing from [`Self::starts`] that
+    /// the caller already took, so a capture lists the directory once. A
+    /// range that holds nothing is not opened, as there.
+    pub async fn capture_listed_readset(
+        &self,
+        starts: &[Lsn],
+        from: Lsn,
+        through: Lsn,
+    ) -> Result<CapturedLogReadset, LogError> {
+        if through == Lsn::MAX {
+            return Err(corrupt(
+                "a captured readset requires a finite acknowledged cut",
+            ));
+        }
+        if from > through || through == 0 {
+            return Ok(CapturedLogReadset::empty(from, through));
+        }
+        let mut files = Vec::new();
         for (index, &start) in starts.iter().enumerate() {
             if starts.get(index + 1).is_some_and(|&next| next <= from) {
                 continue;
@@ -67,6 +83,15 @@ impl LogReader {
 }
 
 impl CapturedLogReadset {
+    /// An empty range: no file is held.
+    fn empty(from: Lsn, through: Lsn) -> Self {
+        CapturedLogReadset {
+            from,
+            through,
+            files: Vec::new(),
+        }
+    }
+
     pub fn from(&self) -> Lsn {
         self.from
     }

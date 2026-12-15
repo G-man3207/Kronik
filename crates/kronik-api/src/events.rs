@@ -23,7 +23,7 @@ use crate::{Api, ApiResponse, ApiShards, Query, Result, bad, internal, json, ok,
 pub const STREAM_PATHS: [&str; 2] = ["/v1/events/stream", "/v1/events/ws"];
 
 /// The native actor log's event source; ADR 0162 defers the Member sources.
-const NATIVE: &str = "actor-native";
+pub(crate) const NATIVE: &str = "actor-native";
 
 pub struct Events {
     pub identity: Identity,
@@ -77,7 +77,7 @@ impl events::Records for ShardRecords {
 /// ([`ApiShards::records`]) and makes the events itself, with its keys and
 /// secrets (M16).
 pub async fn shard_records(node: &Arc<Node>, next: Option<u64>) -> Result<ShardRecords> {
-    let reader = node.capture_system_export_reader().await?;
+    let reader = node.capture_export_reader_from(next.unwrap_or(1)).await?;
     let mut point = reader.point().clone();
     let SourcePos::Actor {
         shard: None,
@@ -281,14 +281,38 @@ impl Events {
 
     /// `source` is a shard's that `cursor` has read up to what this member
     /// knows its group committed: a page would read nothing new, so the
-    /// stream does not ask its node (M16).
+    /// stream does not ask its node (M16). The native source is idle once
+    /// `cursor` has read it to the applied head (#1908).
     pub fn idle(&self, source: &str, cursor: &ResumeCursor) -> bool {
+        if source == NATIVE {
+            return self.native_at_head(cursor).is_some();
+        }
         let (Some(shard), Some(shards)) = (self.source_shard(source), &self.shards) else {
             return false;
         };
         let read = cursor.streams.get(source).is_some_and(|p| p.subindex == 0);
         read && matches!((self.next(cursor, shard), shards.committed(shard)),
             (Some(next), Some(committed)) if next > committed)
+    }
+
+    /// The native source's next LSN while `cursor` has read it up to the
+    /// applied head: a page would read nothing new (#1908).
+    pub(crate) fn native_at_head(&self, cursor: &ResumeCursor) -> Option<u64> {
+        let next = cursor
+            .streams
+            .get(NATIVE)
+            .filter(|position| position.subindex == 0)
+            .map(|position| events::coordinate(position.source))?;
+        (next == self.node.applied_lsn().saturating_add(1)).then_some(next)
+    }
+
+    /// Resolves once the log holds `next`, as the export follower waits.
+    /// Never without an LSN to wait for.
+    pub(crate) async fn wait_applied(&self, next: Option<u64>) {
+        match next {
+            Some(next) => self.node.store().applied.wait(next).await,
+            None => std::future::pending().await,
+        }
     }
 
     pub fn with_webhooks(mut self, webhooks: BTreeMap<String, (Option<u32>, Arc<Stream>)>) -> Self {
@@ -331,13 +355,23 @@ impl Events {
 
     /// This node's reader. A page of another shard is read from that shard's
     /// node, and this reader is only its disclosure check, so it holds none
-    /// of this node's segments (#1535).
-    async fn capture(&self, shard: Option<u32>, original: AuthLease) -> Result<Arc<ShardReader>> {
+    /// of this node's segments (#1535). A page of the native source reads
+    /// from `next`, so its reader holds none before it (#1908).
+    async fn capture(
+        &self,
+        shard: Option<u32>,
+        next: Option<u64>,
+        original: AuthLease,
+    ) -> Result<Arc<ShardReader>> {
         original.check()?;
         let capture = async {
             match shard {
                 Some(_) => self.node.capture_disclosure_reader().await,
-                None => self.node.capture_system_export_reader().await,
+                None => {
+                    self.node
+                        .capture_export_reader_from(next.unwrap_or(1))
+                        .await
+                }
             }
         };
         let reader = Arc::new(tokio::select! {
@@ -356,6 +390,7 @@ impl Events {
     pub(crate) async fn prepare(
         self: &Arc<Self>,
         source: &str,
+        cursor: &ResumeCursor,
         original: AuthLease,
     ) -> Result<(PreparedEventPage, AuthLease)> {
         original.check()?;
@@ -366,7 +401,11 @@ impl Events {
         let (snapshot, publication) = self.node.native_secret_snapshot_with_publication()?;
         // A shard's page is made here as well: this node's reader, keys and
         // secrets hold its disclosure.
-        let reader = self.capture(shard, original.clone()).await?;
+        let next = cursor
+            .streams
+            .get(NATIVE)
+            .map(|position| events::coordinate(position.source));
+        let reader = self.capture(shard, next, original.clone()).await?;
         if events::domain(reader.point().source).as_ref() != NATIVE {
             return Err(bad("captured event reader belongs to another source"));
         }
@@ -396,7 +435,7 @@ impl Events {
         limit: usize,
         original: AuthLease,
     ) -> Result<(Page, AuthLease)> {
-        let (prepared, disclosure) = self.prepare(source, original).await?;
+        let (prepared, disclosure) = self.prepare(source, cursor, original).await?;
         let page = prepared.read(cursor, limit).await?;
         Ok((page, disclosure))
     }
@@ -439,7 +478,15 @@ impl Events {
             return Err(bad("webhook replay must begin at a record boundary"));
         }
         let point = match shard {
-            None => self.capture(None, original.clone()).await?.point().clone(),
+            None => self
+                .capture(
+                    None,
+                    Some(events::coordinate(position.source)),
+                    original.clone(),
+                )
+                .await?
+                .point()
+                .clone(),
             // Where another shard's log stands, as its node reads it (M16).
             Some(s) => {
                 let shards = self.shards.as_ref().ok_or_else(unavailable_source)?;
@@ -535,7 +582,8 @@ impl Api {
         // has anything to read at the cursor: with a cluster's shards
         // (M16), shard 0's, then shard 1's, and so on; a shard this member
         // knows has nothing new is not asked. When none has, the page is
-        // the last one read, caught up. A node has one source.
+        // the last one read, caught up. A node has one source. The first
+        // source is always asked, so a caught-up cursor still gets its page.
         let walk = query.get("source").is_none();
         let sources: Vec<&str> = match query.get("source") {
             Some(source) => vec![source],
@@ -544,10 +592,10 @@ impl Api {
         let last = sources.len().saturating_sub(1);
         let mut caught_up = None;
         for (i, source) in sources.into_iter().enumerate() {
-            if walk && feed.idle(source, &cursor) {
+            if walk && i > 0 && feed.idle(source, &cursor) {
                 continue;
             }
-            let (prepared, disclosure) = feed.prepare(source, original.clone()).await?;
+            let (prepared, disclosure) = feed.prepare(source, &cursor, original.clone()).await?;
             let mut page = prepared.read(&cursor, limit as usize).await?;
             if walk && page.events.is_empty() && page.gap.is_none() && !page.more {
                 cursor = page.cursor.clone();

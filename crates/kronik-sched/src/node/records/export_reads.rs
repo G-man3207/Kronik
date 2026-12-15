@@ -277,3 +277,79 @@ async fn a_page_before_the_resume_reads_and_opens_only_its_segment() {
         );
     }
 }
+
+/// #1908: a reader captured from an LSN, where the caller has no file offset
+/// to resume at, reads the head once and holds the segments from that LSN on,
+/// none before, and its point keeps the log's retained start. A page before
+/// the LSN reads through a capture of its own.
+#[tokio::test]
+async fn a_reader_captured_from_an_lsn_holds_no_earlier_segment() {
+    let data = tempfile::tempdir().unwrap();
+    let real = Env::real(tokio::runtime::Handle::current());
+    let armed = Arc::new(AtomicBool::new(false));
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let env = Env {
+        fs: hooked(real.fs.clone(), {
+            let (armed, opens) = (armed.clone(), opens.clone());
+            move |call| {
+                if armed.load(Ordering::SeqCst)
+                    && let FsCall::Open(path, _) = call
+                    && let Some(start) = segment_start(path)
+                {
+                    opens.lock().unwrap().push(start);
+                }
+                Then::Forward
+            }
+        }),
+        ..real
+    };
+    let node = crate::start_local(
+        env,
+        data.path(),
+        NodeConfig {
+            segment_max_bytes: Some(4096),
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    append_n(&node, 200).await;
+    let starts = node.reader().starts().await.unwrap();
+    assert!(starts.len() >= 3, "{starts:?}");
+    let full = node.capture_system_export_reader().await.unwrap();
+    let mut all = Vec::new();
+    loop {
+        let after = all.last().map_or(0, |(_, c): &(_, Committed)| c.lsn);
+        let page = full.local_export_page(after, 64, 4 << 20).await.unwrap();
+        if page.records.is_empty() {
+            break;
+        }
+        all.extend(page.records);
+    }
+    let target = all
+        .iter()
+        .find(|(_, c)| c.pos.segment == starts[1])
+        .unwrap();
+
+    armed.store(true, Ordering::SeqCst);
+    let listed = node.capture_export_reader_from(target.1.lsn).await.unwrap();
+    let page = listed
+        .local_export_page(target.1.lsn - 1, 1, 4 << 20)
+        .await
+        .unwrap();
+    armed.store(false, Ordering::SeqCst);
+    assert_eq!(listed.point(), full.point());
+    assert_eq!(page.retention_gap, None);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].1.record, target.1.record);
+    let mut held = vec![*starts.last().unwrap()];
+    held.extend_from_slice(&starts[1..]);
+    assert_eq!(*opens.lock().unwrap(), held);
+
+    // Before the LSN the reader was captured from.
+    let page = listed.local_export_page(0, 1, 4 << 20).await.unwrap();
+    assert_eq!(page.retention_gap, None);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].1.lsn, all[0].1.lsn);
+    assert_eq!(page.records[0].1.record, all[0].1.record);
+}
