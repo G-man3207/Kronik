@@ -498,6 +498,12 @@ admitted authentication profile on the admin listener. When sign-in cannot
 start, the answer is still `303`, to `/ui/?sign_in=refused`, and the daemon
 logs the class `unavailable`. The body is not the error JSON.
 
+For example, `GET /v1/auth/login?view=proposals%2Fp-012345abcdef` asks the
+callback to return to `/ui/#proposals/p-012345abcdef` on success. The optional
+`view` is a UI view name (`history`, `turn`, `proposals`, `deadletters`,
+`deployments` or `cluster`) or `proposals/p-` and 12 lowercase hex digits,
+not a URL. An absent, repeated or unknown view falls back to `/ui/`.
+
 ```http
 GET /v1/auth/login HTTP/1.1
 Host: kronik

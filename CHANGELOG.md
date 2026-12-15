@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI warns before an OIDC session expires (#1881).** Signing
+  in again from a proposal reopens it with the current diff. The UI does
+  not save typed reasons or retry a refused action.
+
 - **A failed local snapshot listing no longer deletes backups (#1870).**
   If the shipper cannot read the snapshot directory or a manifest, it
   leaves the bucket's snapshots in place and retries next round. The blob

@@ -13,6 +13,8 @@
   let authVersion = 0;
   let authCleared = false;
   let oidcEnabled = false;
+  let expiryTimer;
+  const warningMs = 5 * 60 * 1000;
   const oidcReasons = {
     not_configured: "OIDC has no admitted enabled profile.",
     profile_mismatch: "The startup OIDC profile differs from the admitted profile.",
@@ -273,7 +275,39 @@
     return data;
   }
 
+  // Only navigation metadata goes to login, never an arbitrary fragment,
+  // form contents or a URL. The daemon checks the same allowlist.
+  function updateLoginLinks() {
+    const view = location.hash.slice(1);
+    const known = Object.hasOwn(titles, view) || /^proposals\/p-[0-9a-f]{12}$/.test(view);
+    const href = known ? `/v1/auth/login?view=${encodeURIComponent(view)}` : "/v1/auth/login";
+    $("login-link").href = href;
+    $("sign-in-again").href = href;
+  }
+
+  // The provider can give us less than five minutes to start with. Recheck
+  // the absolute deadline when a background tab resumes, without stealing
+  // focus, submitting a form or clearing the view on the browser's clock.
+  function updateSessionWarning() {
+    clearTimeout(expiryTimer);
+    const expires = session?.expires_at_ms;
+    let message = "";
+    if (!token && oidcEnabled && session?.authenticated && Number.isFinite(expires)) {
+      const remaining = expires - Date.now();
+      if (remaining > warningMs) {
+        expiryTimer = setTimeout(updateSessionWarning, remaining - warningMs);
+      } else {
+        message = remaining > 0 ? `Your session expires at ${new Date(expires).toLocaleTimeString()}.` : "Your session has expired.";
+        message += " Sign in again to continue. Typed reasons will be cleared.";
+        if (remaining > 0) expiryTimer = setTimeout(updateSessionWarning, remaining);
+      }
+    }
+    $("sign-in-again").hidden = !message;
+    if ($("session-alert").textContent !== message) $("session-alert").textContent = message;
+  }
+
   function updateAuth() {
+    updateSessionWarning();
     const authenticated = Boolean(session?.authenticated);
     $("login-link").hidden = !oidcEnabled;
     $("logout-form").hidden = !authenticated;
@@ -858,6 +892,7 @@
     controller?.abort();
     controller = new AbortController();
     const signal = controller.signal;
+    updateLoginLinks();
     const [requested, encoded] = location.hash.slice(1).split("/");
     const view = Object.hasOwn(titles, requested) ? requested : "history";
     content.replaceChildren();
@@ -938,6 +973,9 @@
   document.querySelector('a[href="#main"]').addEventListener("click", (event) => {
     event.preventDefault();
     $("main").focus();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) updateSessionWarning();
   });
   window.addEventListener("hashchange", () => perform(() => navigate()));
   // A refused login or callback lands here. The query is fixed and carries

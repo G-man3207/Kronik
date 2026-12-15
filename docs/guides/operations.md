@@ -443,6 +443,14 @@ daemon logs the cause class (`no_binding`, `expired_or_reused`,
 `provider_error` or `unavailable`) and not the code, state, cookie or subject.
 Responses are no-store/no-referrer. Logout clears the UI.
 
+Activity does not extend an OIDC session. Five minutes before expiry (or
+immediately for a shorter session), the UI announces the deadline and offers
+**Sign in again**. From a proposal, that link and **Sign in with OIDC** in
+the header both return you to the proposal after a successful sign-in, even
+if the old session has expired. Review the freshly loaded diff before acting:
+it may have changed. The UI does not save typed reasons, restore checkbox
+settings or retry a refused action.
+
 Cookies are scoped to a hostname, **not a port**. Use a dedicated trusted admin
 hostname; do not share it with untrusted services on another port. Gateway
 ingress removes `__Host-kronik-session` and `__Host-kronik-login` before guest
