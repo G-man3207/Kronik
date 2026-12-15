@@ -13,12 +13,22 @@ header { background: #fff; border-bottom: 2px solid #596779; }
 #authentication { padding: 1rem; background: #f4f6f8; }
 #auth-title { font-size: 1.1rem; margin: 0; }
 #session-status { margin: .5rem 0; overflow-wrap: anywhere; }
+/* Keep the warning in sight even at the end of a long diff. */
+#session-warning:has(a:not([hidden])) {
+  padding: .8rem 1rem; background: #fff0ef; color: #631717;
+  border-bottom: 2px solid #a22222;
+}
+#session-warning a { font-weight: 650; }
+@media (min-height: 20rem) {
+  #session-warning { position: sticky; top: 0; z-index: 1; }
+  html:has(#sign-in-again:not([hidden])) { scroll-padding-top: 8rem; }
+}
 nav { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
 a { color: #17459f; text-underline-offset: .2em; }
 nav a { padding: .6rem .9rem; border: 1px solid #596779; border-radius: .25rem; }
 nav a[aria-current="page"] { color: #fff; background: #173e75; border-color: #173e75; }
 :focus-visible { outline: 3px solid #7c3100; outline-offset: 3px; }
-.skip-link { position: absolute; top: -10rem; left: 1rem; padding: 1rem; background: white; z-index: 1; }
+.skip-link { position: absolute; top: -10rem; left: 1rem; padding: 1rem; background: white; z-index: 2; }
 .skip-link:focus { top: .5rem; }
 h1 { font-size: 1.8rem; }
 h2 { font-size: 1.35rem; }

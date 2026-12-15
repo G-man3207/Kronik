@@ -300,8 +300,30 @@ fn inactive() -> ApiError {
     )
 }
 
+// The UI supplies a view, never a redirect URL. Only a proposal's generated
+// route id may follow a view name. Keep the destination in the single-use
+// login, not in the provider request or in a callback parameter.
+fn login_destination(query: &str) -> String {
+    let Ok(query) = Query::parse(query) else {
+        return "/ui/".into();
+    };
+    if let [(key, view)] = query.0.as_slice()
+        && key == "view"
+        && (matches!(
+            view.as_str(),
+            "history" | "turn" | "proposals" | "deadletters" | "deployments" | "cluster"
+        ) || view.strip_prefix("proposals/p-").is_some_and(|id| {
+            id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }))
+    {
+        return format!("/ui/#{view}");
+    }
+    "/ui/".into()
+}
+
 struct Pending {
     browser: [u8; 32],
+    destination: String,
     verifier: Zeroizing<String>,
     nonce: Zeroizing<String>,
     expires: u64,
@@ -1276,7 +1298,7 @@ impl BrowserAuth {
                 },
                 Err(error) => Err(error),
             },
-            ("GET", ["v1", "auth", "login"]) => browser_sign_in(self.login()),
+            ("GET", ["v1", "auth", "login"]) => browser_sign_in(self.login(&req.query)),
             ("GET", ["v1", "auth", "callback"]) => {
                 browser_sign_in(self.callback(req, cookies, api).await)
             }
@@ -1341,7 +1363,8 @@ impl BrowserAuth {
         json(&info)
     }
 
-    fn login(&self) -> Result<Response, ApiError> {
+    fn login(&self, query: &str) -> Result<Response, ApiError> {
+        let destination = login_destination(query);
         let mut inner = self.state();
         if !inner.admitted {
             return Err(noted(SignInClass::Unavailable, inactive()));
@@ -1386,6 +1409,7 @@ impl BrowserAuth {
             digest(&state),
             Pending {
                 browser: digest(&browser),
+                destination,
                 verifier,
                 nonce,
                 expires: now.saturating_add(LOGIN_MS),
@@ -1658,7 +1682,7 @@ impl BrowserAuth {
             .await
             .map_err(completion_refusal)?;
         let mut response = redirect(
-            "/ui/".into(),
+            pending.destination,
             cookie(
                 SESSION_COOKIE,
                 &credential,
@@ -2478,7 +2502,7 @@ mod tests {
     async fn typed_config_publication_does_not_upgrade_old_sessions_or_source_domains() {
         let (auth, credential, _, (_dir, node)) = fixture().await;
         let lease = auth.authority(&request(credential), Scope::Read).unwrap();
-        auth.login().unwrap();
+        auth.login("").unwrap();
         let original_source = auth.state().revision.unwrap();
         let profile = auth.state().profile.clone().unwrap();
         let disabled =
@@ -2515,7 +2539,7 @@ mod tests {
         assert!(lease.check().is_err());
         assert!(auth.state().pending.is_empty());
         assert!(auth.state().sessions.is_empty());
-        assert!(auth.login().is_err());
+        assert!(auth.login("").is_err());
         let mut stale = Some(auth.prepare_projection(&disabled, original_source));
         assert!(
             auth.tokens
@@ -2563,7 +2587,7 @@ mod tests {
                 .publish_auth_change(&mut || auth.publish_prepared(earlier.take().unwrap()))
                 .is_err()
         );
-        assert!(auth.login().is_err());
+        assert!(auth.login("").is_err());
         assert_eq!(auth.state().pending_configuration, Some(newer));
     }
 
@@ -2624,7 +2648,7 @@ mod tests {
             auth.availability(),
             (false, Some(OidcReason::NotConfigured))
         );
-        assert_eq!(auth.login().err().unwrap().code, ErrorCode::Unavailable);
+        assert_eq!(auth.login("").err().unwrap().code, ErrorCode::Unavailable);
         let api = browser_api(&node, &auth);
         let mut login = request(String::new());
         login.bearer = None;
@@ -2816,7 +2840,10 @@ mod tests {
         );
         assert_eq!(reopened.state().revision, Some(revision));
         assert_eq!(reopened.state().digest, profile.digest);
-        assert_eq!(reopened.login().err().unwrap().code, ErrorCode::Unavailable);
+        assert_eq!(
+            reopened.login("").err().unwrap().code,
+            ErrorCode::Unavailable
+        );
     }
 
     #[tokio::test]
@@ -2826,7 +2853,7 @@ mod tests {
             .authority(&request(credential.clone()), Scope::Read)
             .unwrap();
         let old_session = auth.session(&credential).unwrap();
-        auth.login().unwrap();
+        auth.login("").unwrap();
         let (profile, provider, revision, old_flow_generation) = {
             let state = auth.state();
             (

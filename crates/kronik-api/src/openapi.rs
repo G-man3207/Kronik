@@ -329,7 +329,11 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/v1/auth/login",
         summary: "Begin browser-bound OIDC authorization code with PKCE, state and nonce (admin listener)",
-        query: &[],
+        query: &[Param {
+            name: "view",
+            kind: "string",
+            description: "Return to this UI view after sign-in: history, turn, proposals, deadletters, deployments, cluster or proposals/p- followed by 12 lowercase hex digits. Not a URL. An unknown view returns to /ui/.",
+        }],
         request: None,
         answer: Answer::Redirect,
     },

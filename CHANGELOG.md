@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI warns before an OIDC session expires (#1881).** Signing
+  in again from a proposal reopens it with the current diff. The UI does
+  not save typed reasons or retry a refused action.
+
 - **Foreign image pulls stop at the manifest size limit (#1876).**
   `foreign add` and automatic refetches now reject a registry response
   over 8 MiB while reading the manifest or index, even for an error

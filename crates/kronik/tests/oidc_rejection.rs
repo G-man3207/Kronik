@@ -262,6 +262,32 @@ fn inactive_login_returns_the_reviewer_to_the_ui() {
 }
 
 #[test]
+fn only_a_successful_sign_in_returns_to_the_requested_proposal() {
+    let (mut provider, _dir, _daemon) = admitted(&["read"]);
+    let review = "/v1/auth/login?view=proposals%2Fp-012345abcdef";
+    provider.set_mode("valid");
+    for (path, expected) in [
+        (review, "/ui/#proposals/p-012345abcdef"),
+        ("/v1/auth/login", "/ui/"),
+        ("/v1/auth/login?view=cluster", "/ui/#cluster"),
+        ("/v1/auth/login?view=//example.com", "/ui/"),
+        ("/v1/auth/login?view=proposals/p-012345abcdef%0d%0a", "/ui/"),
+        ("/v1/auth/login?view=cluster&view=proposals", "/ui/"),
+    ] {
+        let response = provider.exchange_from(path);
+        assert_eq!(response["status"], 303, "{path}");
+        assert!(minted_session(&response), "{path}");
+        assert_eq!(
+            oidc_provider::header(&response, "location"),
+            expected,
+            "{path}"
+        );
+    }
+    provider.set_mode("expired");
+    assert_refused(&provider.exchange_from(review));
+}
+
+#[test]
 fn browser_session_ends_at_the_id_token_expiry_and_within_an_hour() {
     let (mut provider, _dir, _daemon) = admitted(&["read"]);
     let origin = provider.origin.clone();
