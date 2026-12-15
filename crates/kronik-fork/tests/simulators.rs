@@ -235,8 +235,9 @@ fn simulators_label_every_synthetic_answer() {
         first
     );
 
-    // An invalid amount (#1776), a conflicting merge (#1777) or an
-    // impossible required property beside allOf (#1778) must fall through.
+    // An inline `false` (#1890), an invalid amount (#1776), a conflicting
+    // merge (#1777) or an impossible required property beside allOf (#1778)
+    // must fall through to the next simulator.
     let check_fallback = |change: fn(&mut Value)| {
         let mut options = overrides(vec![], Some(CONTRACT), false, false);
         let doc = options.simulator_overrides[0].contract.as_mut().unwrap();
@@ -250,6 +251,7 @@ fn simulators_label_every_synthetic_answer() {
         );
         assert!(all_synthetic_by(&d, "fail-closed"), "{d}");
     };
+    check_fallback(|schema| *schema = json!(false));
     check_fallback(|schema| schema["properties"]["amount"]["enum"] = json!([-2, -1]));
     check_fallback(|schema| {
         *schema = json!({"allOf": [

@@ -114,7 +114,11 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
   lowest 2xx code with an `application/json` schema (else `default`); the
   status is that code (200 for `default` or `2XX`).
 - The generator follows `$ref` to `#/components/schemas/...` up to depth 16.
-  A `const` must belong to the `enum` if both are present. Without a
+  Each schema the generator reaches, inline or through a `$ref`, must be
+  an object or `true`. `true` generates `{}`. Omitting `items` is like
+  setting it to `true`. If the generator reaches `false` (no value is
+  allowed) or a non-schema such as `null`, the next simulator can answer.
+- A `const` must belong to the `enum` if both are present. Without a
   `const`, the generator draws once from the `enum` values that satisfy
   the schema's type, numeric bounds, string length and format. It keeps
   them in document order so an already valid list gives the same answer
