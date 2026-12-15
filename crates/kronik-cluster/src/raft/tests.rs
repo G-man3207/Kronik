@@ -469,6 +469,26 @@ impl Sim {
         }
     }
 
+    /// Unlike a crash this loses the fsynced log, term and vote as well.
+    /// Fence the identity: even `heal` must not restart it. Leave packets
+    /// on the wire and the history of leaders and commits in the oracle.
+    fn lose_disk(&mut self, id: NodeId) {
+        self.nodes.remove(&id).expect("lost an existing disk");
+    }
+
+    /// Propose the next configuration on a settled leader. The normal
+    /// simulation steps do the replication and the leader's delayed fsync.
+    fn configure(&mut self, leader: NodeId, next: Membership) -> Index {
+        let rep = self.nodes.get_mut(&leader).unwrap();
+        let raft = rep.raft.as_mut().unwrap();
+        let at = raft.propose_config(next).unwrap();
+        assert_eq!(rep.log.len() as Index + 1, at);
+        rep.log.push((raft.term(), self.next_payload));
+        self.next_payload += 1;
+        self.drive(leader, Step::None, &[], 0);
+        at
+    }
+
     fn restart(&mut self, id: NodeId) {
         if let Some(rep) = self.nodes.get_mut(&id)
             && rep.raft.is_none()
@@ -1626,9 +1646,84 @@ fn appends_to(sim: &Sim, id: NodeId) -> usize {
         .count()
 }
 
-/// A member whose disk was emptied is the same id, with nothing in its log.
-/// The leader that had matched the old log sends it again, without an
-/// election. A reply from before that reset must not restore the match
+/// #1869: A and C commit E while B is down. C loses its disk. The only
+/// way to admit a replacement is through a majority of the old voters,
+/// so B has E before the replacement can vote. `drive` checks for two
+/// leaders in a term and conflicting commits throughout, including after
+/// the loss of C's stable storage.
+#[test]
+fn a_lost_voters_replacement_cannot_elect_a_leader_without_the_commit() {
+    for seed in seeds() {
+        let (mut sim, a, c) = caught_up_member(seed);
+        let b = (1..=3).find(|&id| id != a && id != c).unwrap();
+        sim.crash(b);
+        let before = sim.nodes[&b].durable;
+        sim.proposing = true;
+        for _ in 0..50 {
+            sim.step();
+        }
+        sim.proposing = false;
+        let e = sim.nodes[&a].raft.as_ref().unwrap().commit();
+        let entry = sim.committed[&e];
+        assert!(before < e && e <= sim.nodes[&c].durable);
+        sim.lose_disk(c);
+        sim.restart(b);
+
+        // If A fails before the surviving majority can remove C, B must
+        // wait. An empty C with the old id could elect B here.
+        sim.crash(a);
+        for _ in 0..50 {
+            sim.step();
+            assert_eq!(sim.leader(), None, "seed {seed}");
+        }
+        sim.converge(seed);
+        assert_eq!(sim.leader(), Some(a));
+        sim.configure(a, Membership::voters([a, b]));
+        sim.converge(seed);
+        assert_eq!(sim.nodes[&b].log[e as usize - 1], entry);
+
+        // Leave the replacement offline until the join commits. Stop A
+        // again before the new learner has received even one entry.
+        let mut next = Membership::voters([a, b]);
+        next.learners.insert(4);
+        let joined = sim.configure(a, next);
+        for _ in 0..50 {
+            sim.step();
+        }
+        assert!(sim.nodes[&b].commit_seen >= joined);
+        sim.spares(seed, &[4]);
+        sim.crash(a);
+        for _ in 0..50 {
+            sim.step();
+            assert_eq!(sim.leader(), None, "seed {seed}");
+        }
+        sim.converge(seed);
+        let leader = sim.leader().unwrap();
+        // Convergence checks the learner's commit. Its acknowledgement
+        // may still be on the wire.
+        for _ in 0..10 {
+            if matched(&sim, leader, 4) >= joined {
+                break;
+            }
+            sim.step();
+        }
+        assert!(matched(&sim, leader, 4) >= joined, "seed {seed}");
+        sim.configure(leader, Membership::voters([a, b, 4]));
+        sim.converge(seed);
+        sim.crash(leader);
+        for _ in 0..100 {
+            sim.step();
+        }
+        let successor = sim.leader().expect("the two remaining voters can elect");
+        assert_eq!(sim.nodes[&successor].log[e as usize - 1], entry);
+        assert_eq!(sim.nodes[&4].log[e as usize - 1], entry);
+    }
+}
+
+/// Low-level probe regression only: an empty log under the same id is
+/// not a safe recovery procedure. With the leader held fixed, even a
+/// follower that lost its log must get it back without an election.
+/// A reply from before that reset must not restore the match
 /// point, and the probes in flight stay bounded (#1184).
 #[test]
 fn a_member_that_rejoins_with_an_empty_log_catches_up() {
