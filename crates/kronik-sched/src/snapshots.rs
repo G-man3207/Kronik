@@ -4,6 +4,7 @@
 //! log.
 
 use kronik_core::authority::AuthLease;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -416,23 +417,81 @@ fn dir_name(lsn: Lsn) -> String {
 /// the snapshot names until the new one is published (#1663).
 const REPLACED: &str = ".old-";
 
-/// The branch's complete snapshots (those with a manifest), oldest first.
+fn read_manifest(dir: &Path) -> io::Result<Manifest> {
+    let path = dir.join("manifest.json");
+    let bytes = std::fs::read(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {e}", path.display()),
+        )
+    })
+}
+
+/// The branch's readable snapshots, oldest first. An absent entry here is
+/// not evidence that retention removed it. Use [`try_list`] before pruning
+/// a backup or collecting the blobs snapshots keep.
 pub fn list(data: &Path, branch: &str) -> Vec<(PathBuf, Manifest)> {
     let root = snapshots_dir(data, branch);
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
-    let mut out: Vec<(PathBuf, Manifest)> = entries
+    let mut out: Vec<_> = entries
         .flatten()
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|e| {
-            let bytes = std::fs::read(e.path().join("manifest.json")).ok()?;
-            let m: Manifest = serde_json::from_slice(&bytes).ok()?;
-            Some((e.path(), m))
+            let dir = e.path();
+            let manifest = read_manifest(&dir).ok()?;
+            Some((dir, manifest))
         })
         .collect();
     out.sort_by_key(|(_, m)| m.lsn);
     out
+}
+
+fn lsn_name(name: &str) -> bool {
+    name.len() == 20 && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// All the branch's snapshots, oldest first, or an error if the listing is
+/// incomplete (#1870). Before the first snapshot the branch directory may
+/// not exist (`allow_missing`). A missing manifest under an LSN, even during
+/// publication, always stops the pass: the next one can try again.
+pub fn try_list(
+    data: &Path,
+    branch: &str,
+    allow_missing: bool,
+) -> io::Result<Vec<(PathBuf, Manifest)>> {
+    let root = snapshots_dir(data, branch);
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", root.display()))),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| lsn_name(n)) else {
+            continue;
+        };
+        let dir = entry.path();
+        let manifest = read_manifest(&dir)?;
+        if name != dir_name(manifest.lsn) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}/manifest.json declares lsn {}",
+                    dir.display(),
+                    manifest.lsn
+                ),
+            ));
+        }
+        out.push((dir, manifest));
+    }
+    out.sort_by_key(|(_, m)| m.lsn);
+    Ok(out)
 }
 
 /// Deletes what an interrupted or failed snapshot left in `root`: `.tmp-*`
@@ -445,7 +504,6 @@ pub fn sweep_partial(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    let lsn_name = |name: &str| name.len() == 20 && name.bytes().all(|b| b.is_ascii_digit());
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if let Some(lsn) = name.strip_prefix(REPLACED).filter(|n| lsn_name(n)) {

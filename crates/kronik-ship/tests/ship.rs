@@ -1041,6 +1041,75 @@ fn pruning_a_snapshot_removes_its_actor_databases_from_s3() {
     prune_sql_snapshot(&remote);
 }
 
+/// A failed local listing is not a retention decision (#1870). Neither
+/// tracked snapshots nor the leftovers of earlier rounds may be removed.
+#[test]
+fn an_incomplete_local_listing_preserves_the_bucket() {
+    let src = tempdir("ship-list-");
+    let bucket = tempdir("ship-list-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    p.send("counter/a", "increment", "");
+    let snapshot = p.snapshot();
+    p.ship(&remote, src.path());
+    let files = snapshot_objects(&p.rt, &remote, snapshot.lsn);
+    let orphan = "main/snapshots/00000000000000000000/state.db.zst";
+    p.rt.block_on(remote.put(orphan, vec![1])).unwrap();
+    let check = || {
+        let mut state = ShipState::load(src.path()).unwrap();
+        let round = p.rt.block_on(kronik_ship::ship_once(
+            &Env::real(p.rt.handle().clone()),
+            &remote,
+            src.path(),
+            "main",
+            &mut state,
+        ));
+        assert!(matches!(round, Err(ShipError::Io(_))), "{round:?}");
+        assert!(state.snapshots.contains(&snapshot.lsn));
+        assert!(
+            ShipState::load(src.path())
+                .unwrap()
+                .snapshots
+                .contains(&snapshot.lsn)
+        );
+        assert_eq!(snapshot_objects(&p.rt, &remote, snapshot.lsn), files);
+        assert!(bucket.path().join(orphan).exists());
+    };
+
+    let root = src.path().join("snapshots/main");
+    let aside = src.path().join("aside");
+    std::fs::rename(&root, &aside).unwrap();
+    std::fs::write(&root, b"not a directory").unwrap();
+    check();
+    std::fs::remove_file(&root).unwrap();
+    check();
+    std::fs::rename(&aside, &root).unwrap();
+
+    let manifest = root.join(format!("{:020}/manifest.json", snapshot.lsn));
+    std::fs::rename(&manifest, &aside).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+    check();
+    std::fs::remove_dir(&manifest).unwrap();
+    check();
+    std::fs::write(&manifest, b"{").unwrap();
+    check();
+    let mut wrong = snapshot.clone();
+    wrong.lsn += 1;
+    std::fs::write(&manifest, serde_json::to_vec(&wrong).unwrap()).unwrap();
+    check();
+    std::fs::rename(&aside, &manifest).unwrap();
+
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let dst = destination("ship-list-dst-", &key);
+    let restored = restore_main(&remote, dst.path()).unwrap();
+    assert_eq!(restored.snapshot_lsn, snapshot.lsn);
+    assert_eq!(restored.state_hash, snapshot.state_hash);
+    // With a complete listing again, cleanup resumes.
+    assert_eq!(p.ship(&remote, src.path()).deleted, 1);
+    assert!(!bucket.path().join(orphan).exists());
+}
+
 /// An older round forgot the snapshot after deleting only the top level.
 /// A lost ship.json can also leave a complete, untracked snapshot (#1728).
 #[test]

@@ -1249,7 +1249,9 @@ pub async fn ship_once_with_fault(
         fault("segment-delete")?;
     }
     // Snapshots: files first, the manifest last.
-    let local = snapshots::list(data, branch);
+    // Both pruning and the sweep of untracked files need the full kept
+    // set. Retention removes individual snapshots, not the branch directory.
+    let local = snapshots::try_list(data, branch, state.snapshots.is_empty())?;
     for (dir, m) in &local {
         if state.snapshots.contains(&m.lsn) {
             continue;

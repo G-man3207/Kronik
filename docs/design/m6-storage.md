@@ -229,10 +229,15 @@ before anything moves into place.
   `sql/<2 hex>/*.db.zst`, before dropping the LSN from `ship.json`. After
   uploads and pruning, the round also removes files left by earlier rounds
   under a 20-digit snapshot LSN with no manifest, provided the node no
-  longer keeps that snapshot (#1728). A `file://` delete syncs the containing
-  directory before `ship.json` forgets the name, just as an S3 delete has
-  completed when it returns (#1633). A power loss cannot bring back an
-  object no later round deletes.
+  longer keeps that snapshot (#1728). Both deletions require a complete
+  local listing (#1870). The round stops if it cannot read the directory,
+  an entry or a manifest, or if a manifest is invalid or names another LSN.
+  A missing branch directory counts as empty only when `ship.json` tracks
+  no snapshots. The blob collector also requires a complete listing before
+  it sweeps. A `file://` delete syncs the containing directory before
+  `ship.json` forgets the name, just as an S3 delete has completed when it
+  returns (#1633). A power loss cannot bring back an object no later round
+  deletes.
 - **The hold (ADR 0084, amended 2026-12-04).** Retention keeps a closed
   segment until the bucket has it: the shipper sets the node's `ship_hold`
   from `ship.json` before its first round, moves it after every round to what
