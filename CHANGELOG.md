@@ -16,6 +16,11 @@ until the v1.0 compatibility promise takes effect.
   leaves the bucket's snapshots in place and retries next round. The blob
   collector also stops before deleting blobs a snapshot might still need.
 
+- **Contract fakes bound the work of checking a merged answer (#1872).**
+  Repeated `enum` lookups on a large `allOf` result could stall replay for
+  tens of seconds. Checks now share a 16 MiB inspection budget per answer.
+  If they exceed it, the next simulator gets the request.
+
 - **A follower keeps a subject's blobs when it refuses an append (#1829).**
   It finishes interrupted erasures on restart and restores blobs when a
   new leader replaces an uncommitted erasure (ADR 0190).

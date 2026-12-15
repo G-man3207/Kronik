@@ -38,7 +38,10 @@ order (I1).
   bounds, length and format, or an `allOf` merge that violates an object
   branch) gives no answer. Checking a merge can revisit a value at each
   enclosing `allOf`, so validation has a separate budget of 10 000 × 16
-  schema visits per answer. The next simulator answers if that runs out.
+  schema visits and 1 MiB × 16 of inspection work per answer. A single
+  visit can hash the whole merged object for an `enum` lookup. Alternatives
+  share both limits; exhausting either passes the request to the next
+  simulator. Neither limit depends on elapsed time.
   An `operate` token cannot make the daemon generate without bound.
 - Validity is tested with an independent validator for the same subset in
   the test code, and the keyword edges with direct assertions.

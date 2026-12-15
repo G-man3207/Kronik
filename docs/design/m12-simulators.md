@@ -135,10 +135,15 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
   compatible branch values and generates missing or incompatible ones.
   It checks the result against every branch and the sibling constraints
   without drawing new values. A replacement can have more children than
-  the value it replaced, so these checks have a separate limit of 160 000
-  schema visits per answer (10 000 values × 16 nesting levels). If a check
-  fails or the checks exceed that limit, the contract gives no answer and
-  the next simulator can answer.
+  the value it replaced, and one `enum` lookup can hash the entire merged
+  object. Checks therefore have their own limits per answer: 160 000 schema
+  visits and 16 MiB of inspection work (the generation limits below times
+  16 nesting levels). Hashing and `const` comparisons count eight bytes
+  per value plus the UTF-8 bytes of strings and keys. Building an `enum`
+  index counts once; looking up a candidate counts each time. String
+  checks, references, type lists and property names also spend this budget.
+  If the merge fails or either limit runs out, the next simulator can
+  answer. Trying another `oneOf` or `anyOf` branch does not reset a limit.
 - Bounds: at most 10 000 values and 1 MiB per answer (strings, keys,
   scalars, and `const`/`enum` values at their serialized size, so a large
   `const` repeated by `minItems` cannot allocate more), and strings of at
