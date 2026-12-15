@@ -100,7 +100,10 @@ pub trait ForeignHost: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Starts a fork's copy of an actor from a checkpoint (M14).
+    /// Starts a fork's copy of an actor from a checkpoint (M14). With a
+    /// disk reserve the host checks the room and writes the copy under
+    /// the same admission lock as image fetches and unpacks. An error
+    /// leaves the actor recorded and becomes the reason in the diff.
     fn start_copy(
         &self,
         spec: CopySpec,
