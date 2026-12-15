@@ -1357,12 +1357,16 @@ the key before `join`. Members can join at the same time, with one token:
 the leader of shard 0 takes one join at a time and gives each address a
 member id of its own.
 
+Before promoting a learner, the leader waits for it to acknowledge at
+least one log entry in the current term. Answering heartbeats while it
+fetches code or blobs is not enough.
+
 When a shard grows from one voter to two, the first waits one election
 interval (about a second) for the second to acknowledge the promotion.
 Writes can pause during the wait. Without the acknowledgement, the first
-continues alone in a new term. The learner can catch up and be promoted
-again. **After the promotion commits, both voters are needed for a
-majority.** Add a third voter to tolerate the loss of one.
+continues alone in a new term and waits for the learner to catch up again.
+**After the promotion commits, both voters are needed for a majority.**
+Add a third voter to tolerate the loss of one.
 
 Send gateway traffic to any member: a follower of shard 0 forwards it to
 that shard's leader, which hands each request to the member that leads its

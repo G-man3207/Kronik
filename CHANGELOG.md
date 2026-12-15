@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A learner can finish a slow first fetch on a short shard log (#1871).**
+  The leader now waits for a log acknowledgement before promoting the
+  learner. Repeated promotion timeouts could otherwise restart the fetch
+  and keep the shard at one voter.
+
 - **A failed local snapshot listing no longer deletes backups (#1870).**
   If the shipper cannot read the snapshot directory or a manifest, it
   leaves the bucket's snapshots in place and retries next round. The blob

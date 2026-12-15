@@ -290,6 +290,10 @@ asks for `/snapshots/<s>`, per shard
   signs its certificate and sends it the CA, the token key and the master
   key (only a `[keys] source = "file"` master key can be sent). When a
   learner has caught up, the leader promotes it to voter, one at a time.
+  The learner must be active and have acknowledged a nonempty log prefix
+  in the current term, no more than 64 entries behind the commit index.
+  Otherwise, on a short log, a heartbeat alone could trigger a promotion
+  whose timeout cancels the learner's first fetch over and over (#1871).
   The leader takes one join at a time, from the choice of the id to its
   record, under the lock that orders shard 0's membership changes, and it
   chooses once its members' book has read every record that has committed
