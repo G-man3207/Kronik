@@ -6317,10 +6317,15 @@ mod tests {
         (member, file)
     }
 
-    /// `/join` from a node that advertises `advertise`: the leader's answer.
-    async fn ask(member: &Member, dir: &Path, file: &MemberFile, advertise: &str) -> JoinResponse {
+    async fn ask_with_token(
+        member: &Member,
+        dir: &Path,
+        file: &MemberFile,
+        advertise: &str,
+        token: String,
+    ) -> (u16, Bytes) {
         let body = serde_json::to_vec(&JoinRequest {
-            token: make_token(dir, file, Duration::from_secs(60)).unwrap(),
+            token,
             advertise: advertise.to_owned(),
             gateway: advertise.replace(":7480", ":80"),
             audit: Some(JoinAudit {
@@ -6330,10 +6335,15 @@ mod tests {
             }),
         })
         .unwrap();
-        let (status, answer) =
-            handle_join(member, dir, &file.cluster_id, None, true, Bytes::from(body))
-                .await
-                .unwrap();
+        handle_join(member, dir, &file.cluster_id, None, true, body.into())
+            .await
+            .unwrap()
+    }
+
+    /// `/join` from a node that advertises `advertise`: the leader's answer.
+    async fn ask(member: &Member, dir: &Path, file: &MemberFile, advertise: &str) -> JoinResponse {
+        let token = make_token(dir, file, Duration::from_secs(60)).unwrap();
+        let (status, answer) = ask_with_token(member, dir, file, advertise, token).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
         serde_json::from_slice(&answer).unwrap()
     }
@@ -6343,6 +6353,77 @@ mod tests {
         use rustls::pki_types::pem::PemObject as _;
         let der = rustls::pki_types::CertificateDer::from_pem_slice(answer.cert.as_bytes());
         transport::node_of(&der.unwrap())
+    }
+
+    /// #1879: `/join` needs no member certificate. A refused token must
+    /// yield only the refusal, without adding a member to shard 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_refuses_invalid_tokens_before_adding_a_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(dir.path()).await;
+        let join = |token| ask_with_token(&member, dir.path(), &file, "two.test:7480", token);
+        let ttl = Duration::from_secs(60);
+        let valid = make_token(dir.path(), &file, ttl).unwrap();
+        let no_prefix = valid.strip_prefix(TOKEN_PREFIX).unwrap();
+        let (body, mac) = no_prefix.split_once('.').unwrap();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let token = |body: &str, mac: &str| format!("{TOKEN_PREFIX}{body}.{mac}");
+        let key = cluster_key(dir.path()).unwrap();
+        let mut bytes = b64.decode(body).unwrap();
+        let mut other_key = key;
+        other_key[0] ^= 1;
+        let wrong_key = token(body, &b64.encode(sign(&other_key, &bytes)));
+
+        // Sign both with the right key so they reach the checks after the MAC.
+        let mut expired: TokenBody = serde_json::from_slice(&bytes).unwrap();
+        expired.expires_ms = 0;
+        let expired = serde_json::to_vec(&expired).unwrap();
+        let expired = token(&b64.encode(&expired), &b64.encode(sign(&key, &expired)));
+        let mut other = file.clone();
+        other.cluster_id = "c1a57e26".into();
+        let wrong_cluster = make_token(dir.path(), &other, ttl).unwrap();
+
+        // Trailing whitespace changes the signed bytes but not the JSON value.
+        bytes.push(b' ');
+        let mut changed_mac = b64.decode(mac).unwrap();
+        *changed_mac.last_mut().unwrap() ^= 1;
+        let signature = "the join token's signature does not match this cluster";
+        let no_separator = format!("{TOKEN_PREFIX}{body}{mac}");
+        let last = member.status().last;
+        for (case, token, reason) in [
+            ("changed body", token(&b64.encode(bytes), mac), signature),
+            (
+                "changed MAC",
+                token(body, &b64.encode(changed_mac)),
+                signature,
+            ),
+            ("empty MAC", token(body, ""), signature),
+            ("other key", wrong_key, signature),
+            ("expired", expired, "the join token has expired"),
+            (
+                "other cluster",
+                wrong_cluster,
+                "the token is another cluster's",
+            ),
+            ("no prefix", no_prefix.to_owned(), "not a Kronik join token"),
+            ("no separator", no_separator, "a malformed join token"),
+            ("bad body base64", token("!", mac), "join token"),
+            ("bad MAC base64", token(body, "!"), "join token"),
+        ] {
+            let (status, answer) = join(token).await;
+            assert_eq!(status, 403, "{case}");
+            assert_eq!(
+                member.status().last,
+                last,
+                "{case}: a refused join was appended"
+            );
+            // Check the entire reply without printing any returned key material.
+            assert!(
+                answer.as_ref() == reason.as_bytes(),
+                "{case}: expected only {reason:?}"
+            );
+        }
+        assert_eq!(join(valid).await.0, 200);
     }
 
     /// #1172: two `/join` requests that overlap, from two addresses, get an
