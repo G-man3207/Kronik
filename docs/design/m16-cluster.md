@@ -181,10 +181,16 @@ route of a deployment in the book answers, is `NOT_LEADER` with no hop
 and the rest is not read. Response headers must arrive within the gateway
 timeout plus 5 s, and each body frame within 10 s, or the forward is
 `NOT_LEADER` while the leader may still be heard on the cluster port.
-Before the hop, the follower admits a request as the leader's gateway does
-(#1542): at most the gateway's connection cap for the open-file limit, a
-request head within 10 s, and a body of at most 64 MiB whose frames come
-within the gateway's body idle timeout of 30 s (`BAD_REQUEST` otherwise).
+The follower and leader share the gateway's accept loop (#1873). The
+follower counts the client against its own connection cap and per-address
+share before reading the request head. The exemption for a verified hop
+on the leader does not release the client's slot on the follower. A write
+to the client that stalls for `[connections] ping_timeout` ends the
+connection and frees the slot.
+
+Before the hop the follower requires a request head within 10 s and a
+body of at most 64 MiB whose frames come within the gateway's body idle
+timeout of 30 s (`BAD_REQUEST` otherwise, #1542).
 The follower measures the client's whole inline read against `BODY_TIMEOUT`
 and a larger body's pace against the gateway's upload rate. Measuring at
 the leader alone would time only the buffered hop

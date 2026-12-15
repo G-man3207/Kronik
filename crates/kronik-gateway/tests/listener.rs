@@ -215,6 +215,53 @@ async fn a_connection_over_its_clients_share_is_answered_503_plain_and_over_tls(
     }
 }
 
+/// #1873: a follower buffers the leader's answer. A client that stops
+/// reading it must give up the only slot after the write-stall limit,
+/// without waiting for another request head or the client to disconnect.
+#[tokio::test]
+async fn a_stalled_forwarded_response_gives_back_its_slot() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use tokio::net::{TcpListener, TcpSocket};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let timeout = Duration::from_millis(300);
+    let front = tokio::spawn(kronik_gateway::server::serve_forwarder(
+        listener,
+        1,
+        &[],
+        timeout,
+        |req, _| async move {
+            let body = if req.uri().path() == "/large" {
+                Bytes::from(vec![7; 16 << 20])
+            } else {
+                Bytes::from_static(b"next")
+            };
+            hyper::Response::new(Full::new(body))
+        },
+    ));
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut slow = socket.connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    slow.write_all(b"GET /large HTTP/1.1\r\nhost: t\r\n\r\n")
+        .await
+        .unwrap();
+    // Observe the start of the response without consuming it.
+    let n = tokio::time::timeout(LIMIT, slow.peek(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 1);
+    let next = tokio::time::timeout(Duration::from_secs(5), answer(addr, None, GET))
+        .await
+        .expect("the stalled connection gave back its slot");
+    assert!(started.elapsed() >= timeout);
+    assert!(next.ends_with("next"), "{next}");
+    front.abort();
+}
+
 /// #1232: forwards from one member are not one client's share of the
 /// gateway slots. Six stay open, past that share, so a deleted exemption
 /// caps the next. A peer without the pin still is.
