@@ -400,6 +400,11 @@ until the v1.0 compatibility promise takes effect.
   the partial bundle is removed. A short symlink, which takes no block,
   and regular files count as before.
 
+- **Contract fakes no longer answer `{}` for an inline `false` schema
+  (#1890).** If generation reaches `false` or a non-schema such as `null`,
+  the next simulator gets the request, just as it does for a `$ref` to
+  the same value. `true` still generates `{}`.
+
 - **Contract fakes honor `required` and `properties` alongside `allOf`
   (#1778).** A replay now fills those fields after merging the object
   branches. If the result cannot satisfy the schema within the generation
