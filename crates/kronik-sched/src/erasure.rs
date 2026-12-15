@@ -26,7 +26,8 @@
 //! keys are gone deletes those rows at once and stops the node; the mark
 //! stays until the next start records the erasure.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound::{Excluded, Unbounded};
 
 use kronik_core::ids::Lsn;
 use kronik_proto::log::v1 as pb;
@@ -61,26 +62,41 @@ struct Mark {
 }
 
 /// The erasures queued work may predate.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Marks {
+    /// A refused erase advances the clock but is not the newest mark.
     generation: u64,
-    /// The newest erasure's epoch.
+    newest_generation: u64,
+    /// High-water marks for values read back or sent by another shard.
+    lsn: Lsn,
     epoch: u64,
     subjects: HashMap<String, Mark>,
+    /// Only erasures a running turn can predate. Generation zero (records
+    /// loaded at start) needs no index. Generation one (recovery) is the
+    /// only one shared by several subjects; later generations are unique.
+    recovered: HashSet<String>,
+    by_generation: BTreeMap<u64, String>,
+    /// Subjects still awaiting their record, grouped by generation.
+    pending: BTreeMap<u64, HashSet<String>>,
 }
 
 impl Marks {
-    /// At start: `recorded` erasures (subject, key version, record LSN), and
-    /// `unrecorded` ones whose keys the keystore erased but whose record a
-    /// stop kept from the log (`Node::recover_erasures` commits it).
+    /// At start: the recorded erasures and the last version the keystore
+    /// erased for each subject. Only a missing or older record needs
+    /// recovery (`Node::recover_erasures`).
     pub(crate) fn load(
         recorded: Vec<(String, u32, Lsn, u64)>,
-        unrecorded: Vec<(String, u32)>,
+        keystore: impl IntoIterator<Item = (String, u32)>,
     ) -> Marks {
-        let mut subjects = HashMap::new();
-        let newest = recorded.iter().map(|r| r.3).max().unwrap_or(0);
+        let mut marks = Marks {
+            generation: 1,
+            subjects: HashMap::with_capacity(recorded.len()),
+            ..Default::default()
+        };
         for (subject, key_version, lsn, epoch) in recorded {
-            subjects.insert(
+            marks.lsn = marks.lsn.max(lsn);
+            marks.epoch = marks.epoch.max(epoch);
+            marks.subjects.insert(
                 subject,
                 Mark {
                     generation: 0,
@@ -90,49 +106,106 @@ impl Marks {
                 },
             );
         }
-        for (subject, key_version) in unrecorded {
-            subjects.insert(
+        for (subject, key_version) in keystore {
+            if marks
+                .subjects
+                .get(&subject)
+                .is_some_and(|m| m.key_version >= key_version)
+            {
+                continue;
+            }
+            marks.replace(
                 subject,
-                Mark {
+                Some(Mark {
                     generation: 1,
                     lsn: None,
                     epoch: 0,
                     key_version,
-                },
+                }),
             );
         }
-        Marks {
-            generation: 1,
-            epoch: newest,
-            subjects,
-        }
+        marks
     }
 
     /// What a value the node takes in now is born at: before every erasure
     /// whose record is not applied yet, whose subject's rows a turn could
     /// still read.
     pub(crate) fn now(&self) -> Born {
-        let pending = self
-            .subjects
-            .values()
-            .filter(|m| m.lsn.is_none())
-            .map(|m| m.generation.saturating_sub(1))
-            .min();
-        Born::Gen(pending.map_or(self.generation, |p| p.min(self.generation)))
+        Born::Gen(self.current_generation())
+    }
+
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.pending
+            .first_key_value()
+            .map_or(self.generation, |(&first, _)| first - 1)
+    }
+
+    /// Whether a value born then could predate any mark. Until a record
+    /// is applied, even the newest log or shard input can predate it.
+    pub(crate) fn any_after(&self, born: Born) -> bool {
+        match born {
+            Born::Gen(generation) => self.newest_generation > generation,
+            Born::Lsn(lsn) => !self.pending.is_empty() || self.lsn > lsn,
+            Born::Epoch(epoch) => !self.pending.is_empty() || self.epoch > epoch,
+        }
+    }
+
+    /// Change the subject's generation and its index entries together,
+    /// including when a second erasure of the same subject is undone.
+    fn replace(&mut self, subject: String, next: Option<Mark>) -> Option<Mark> {
+        let previous = self.subjects.remove(&subject);
+        if let Some(mark) = previous {
+            if mark.generation == 1 {
+                self.recovered.remove(&subject);
+            } else if mark.generation > 1 {
+                self.by_generation.remove(&mark.generation);
+            }
+            if mark.lsn.is_none() {
+                self.finish_pending(&subject, mark.generation);
+            }
+        }
+        if let Some(mark) = next {
+            if mark.generation == 1 {
+                self.recovered.insert(subject.clone());
+            } else if mark.generation > 1 {
+                self.by_generation.insert(mark.generation, subject.clone());
+            }
+            if mark.lsn.is_none() {
+                self.pending
+                    .entry(mark.generation)
+                    .or_default()
+                    .insert(subject.clone());
+            }
+            self.subjects.insert(subject, mark);
+        }
+        self.newest_generation = self
+            .by_generation
+            .last_key_value()
+            .map_or(u64::from(!self.recovered.is_empty()), |(&last, _)| last);
+        previous
+    }
+
+    fn finish_pending(&mut self, subject: &str, generation: u64) {
+        if let Some(group) = self.pending.get_mut(&generation) {
+            group.remove(subject);
+            if group.is_empty() {
+                self.pending.remove(&generation);
+            }
+        }
     }
 
     /// An erasure of `subject` begins: its keys go next. Returns what to
     /// put back if they do not ([`Marks::undo`]).
     pub(crate) fn begin(&mut self, subject: &str) -> Undo {
         self.generation += 1;
-        let previous = self.subjects.insert(
+        let previous = self.replace(
             subject.to_owned(),
-            Mark {
+            Some(Mark {
                 generation: self.generation,
                 lsn: None,
                 epoch: 0,
                 key_version: 0,
-            },
+            }),
         );
         Undo {
             subject: subject.to_owned(),
@@ -142,10 +215,7 @@ impl Marks {
 
     /// The keystore did not erase: the subject is as it was.
     pub(crate) fn undo(&mut self, undo: Undo) {
-        match undo.previous {
-            Some(mark) => self.subjects.insert(undo.subject, mark),
-            None => self.subjects.remove(&undo.subject),
-        };
+        self.replace(undo.subject, undo.previous);
     }
 
     /// The keystore erased `subject` through `key_version`.
@@ -158,6 +228,8 @@ impl Marks {
     /// The `Erasure` record of `subject` is applied at `lsn`; it made `epoch`.
     pub(crate) fn recorded(&mut self, subject: &str, key_version: u32, lsn: Lsn, epoch: u64) {
         let generation = self.subjects.get(subject).map_or(0, |m| m.generation);
+        self.finish_pending(subject, generation);
+        self.lsn = self.lsn.max(lsn);
         self.epoch = self.epoch.max(epoch);
         self.subjects.insert(
             subject.to_owned(),
@@ -204,20 +276,20 @@ impl Marks {
             .map(|m| m.key_version)
             .filter(|v| *v > 0)
     }
+
     /// Subjects whose keys are gone and whose `Erasure` record is not applied.
     pub(crate) fn unrecorded(&self) -> impl Iterator<Item = &String> {
-        self.subjects
-            .iter()
-            .filter(|(_, mark)| mark.lsn.is_none())
-            .map(|(subject, _)| subject)
+        self.pending.values().flatten()
     }
 
-    /// The subjects erased after `born`: what a turn born then may still
-    /// hold in memory.
-    pub(crate) fn erased_after(&self, born: Born) -> impl Iterator<Item = &String> {
-        self.subjects
-            .keys()
-            .filter(move |subject| self.predates(subject, born).is_some())
+    /// What a turn that began at `generation` may still hold in memory.
+    pub(crate) fn erased_after(&self, generation: u64) -> impl Iterator<Item = &String> {
+        let recovered = (generation == 0).then_some(&self.recovered);
+        recovered.into_iter().flatten().chain(
+            self.by_generation
+                .range((Excluded(generation), Unbounded))
+                .map(|(_, subject)| subject),
+        )
     }
 
     /// Whether any value `visit` walks predates an erasure.
@@ -226,7 +298,7 @@ impl Marks {
         born: Born,
         visit: impl FnOnce(&mut dyn FnMut(&mut pb::Sealable)),
     ) -> bool {
-        if self.subjects.is_empty() {
+        if !self.any_after(born) {
             return false;
         }
         let mut found = false;
@@ -246,7 +318,7 @@ impl Marks {
         visit: impl FnOnce(&mut dyn FnMut(&mut pb::Sealable)),
         into: &mut BTreeSet<String>,
     ) {
-        if self.subjects.is_empty() {
+        if !self.any_after(born) {
             return;
         }
         visit(&mut |s: &mut pb::Sealable| {
@@ -266,7 +338,7 @@ impl Marks {
         born: Born,
         visit: impl FnOnce(&mut dyn FnMut(&mut pb::Sealable)),
     ) -> usize {
-        if self.subjects.is_empty() {
+        if !self.any_after(born) {
             return 0;
         }
         let mut n = 0;
@@ -333,7 +405,9 @@ mod tests {
         assert_eq!(marks.predates("user:1", during), Some(2), "pending");
         assert_eq!(marks.predates("user:1", Born::Lsn(1_000)), Some(2));
         assert_eq!(
-            marks.erased_after(during).collect::<Vec<_>>(),
+            marks
+                .erased_after(marks.current_generation())
+                .collect::<Vec<_>>(),
             [&"user:1".to_owned()]
         );
         marks.recorded("user:1", 2, 60, 8);
@@ -344,7 +418,7 @@ mod tests {
         assert_eq!(marks.predates("user:1", Born::Lsn(59)), Some(2));
         assert_eq!(marks.predates("user:1", Born::Lsn(61)), None);
         assert_eq!(marks.predates("user:2", before), None);
-        assert_eq!(marks.erased_after(after).count(), 0);
+        assert_eq!(marks.erased_after(marks.current_generation()).count(), 0);
     }
 
     /// An erasure whose record a stop kept from the log: everything the new
@@ -372,6 +446,109 @@ mod tests {
         marks.undo(undo);
         assert_eq!(marks.predates("user:2", Born::Gen(0)), None);
         assert_eq!(marks.now(), Born::Gen(3), "no erasure pending");
+    }
+
+    /// Compare the indexes with the per-subject rule, including the strict
+    /// boundary at the mark and a pending mark newer than every LSN/epoch.
+    fn check_indexes(marks: &Marks) {
+        let pending: BTreeSet<_> = marks
+            .subjects
+            .iter()
+            .filter(|(_, m)| m.lsn.is_none())
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(marks.unrecorded().collect::<BTreeSet<_>>(), pending);
+        let now = pending
+            .iter()
+            .map(|s| marks.subjects[*s].generation - 1)
+            .min()
+            .unwrap_or(marks.generation);
+        assert_eq!(marks.now(), Born::Gen(now));
+        for n in (0..=12).chain([u64::MAX]) {
+            for born in [Born::Gen(n), Born::Lsn(n), Born::Epoch(n)] {
+                let expected: BTreeSet<_> = marks
+                    .subjects
+                    .keys()
+                    .filter(|s| marks.predates(s, born).is_some())
+                    .collect();
+                assert_eq!(marks.any_after(born), !expected.is_empty(), "{born:?}");
+                if let Born::Gen(generation) = born {
+                    let actual: Vec<_> = marks.erased_after(generation).collect();
+                    assert_eq!(actual.len(), expected.len());
+                    assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexes_follow_recovery_repeated_erasures_and_undo() {
+        let mut marks = Marks::load(
+            vec![("a".into(), 2, 4, 3), ("b".into(), 1, 2, 1)],
+            [("a".into(), 1), ("b".into(), 2), ("c".into(), 1)],
+        );
+        assert_eq!(marks.now(), Born::Gen(0));
+        assert_eq!(marks.erased_through("a"), Some(2));
+        assert_eq!(marks.predates("b", Born::Epoch(u64::MAX)), Some(2));
+        check_indexes(&marks);
+        marks.recorded("b", 2, 5, 4);
+        assert_eq!(marks.now(), Born::Gen(0), "c still awaits its record");
+        check_indexes(&marks);
+        marks.recorded("c", 1, 6, 5);
+        let before = marks.now();
+        let undo = marks.begin("b");
+        check_indexes(&marks);
+        marks.undo(undo);
+        assert!(!marks.any_after(before), "a refused erase is not a mark");
+        check_indexes(&marks);
+        marks.begin("b");
+        marks.keys_erased("b", 3);
+        let undo = marks.begin("a");
+        check_indexes(&marks);
+        marks.recorded("b", 3, 8, 6);
+        check_indexes(&marks);
+        marks.undo(undo);
+        check_indexes(&marks);
+        let undo = marks.begin("b");
+        check_indexes(&marks);
+        marks.undo(undo);
+        check_indexes(&marks);
+    }
+
+    /// Run with --release -- --nocapture for timings. Check the work, not
+    /// a wall-clock limit: no historical subject enters either hot index,
+    /// and a current turn does not even have to walk its values.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Wall time only reports the benchmark.
+    fn birth_and_commit_with_100_000_loaded_marks() {
+        use std::{hint::black_box, time::Instant};
+
+        for count in [0, 50_000, 100_000] {
+            let records = (0..count)
+                .map(|i| (format!("user:{i}"), 1, i + 1, i + 1))
+                .collect();
+            let keys: Vec<_> = (0..count).rev().map(|i| (format!("user:{i}"), 1)).collect();
+            let start = Instant::now();
+            let marks = Marks::load(records, keys);
+            let load = start.elapsed();
+            assert_eq!(marks.subjects.len(), count as usize);
+            assert!(marks.by_generation.is_empty());
+            assert!(marks.recovered.is_empty());
+            assert!(marks.pending.is_empty());
+            assert_eq!(
+                marks.tombstone(marks.now(), |_| panic!("visited current values")),
+                0
+            );
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                let born = black_box(&marks).now();
+                assert!(!black_box(&marks).any_after(black_box(born)));
+            }
+            eprintln!(
+                "{count} marks: load {load:?}, 100,000 births and checks {:?}",
+                start.elapsed()
+            );
+        }
     }
 
     /// Tombstones replace only the predating values, and name the version.
