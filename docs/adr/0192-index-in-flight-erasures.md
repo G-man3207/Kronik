@@ -1,4 +1,4 @@
-# 0191. Index the erasures a running turn can predate
+# 0192. Index the erasures a running turn can predate
 
 - **Status:** Proposed
 - **Date:** 2026-12-15

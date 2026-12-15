@@ -188,4 +188,4 @@
 - [ADR 0187: A follower measures uploads at the client connection](adr/0187-follower-upload-timing.md)
 - [ADR 0188: Dot keys in actor history URLs](adr/0188-dot-keys-in-actor-history-urls.md)
 - [ADR 0189: A sole voter waits for the second](adr/0189-a-sole-voter-waits-for-the-second.md)
-- [ADR 0191: Index the erasures a running turn can predate](adr/0191-index-in-flight-erasures.md)
+- [ADR 0192: Index the erasures a running turn can predate](adr/0192-index-in-flight-erasures.md)
