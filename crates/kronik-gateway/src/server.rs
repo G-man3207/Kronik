@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use std::future::Future as _;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -379,51 +379,56 @@ impl SlotHandle {
     }
 }
 
-/// Serves HTTP/1.1 on one connection, with upgrades for WebSockets (M24),
-/// holding its `[gateway]` slot until it ends (or an SSE stream releases
-/// it). Its writes may stall at most `[connections] ping_timeout`.
-async fn serve_connection<I>(io: I, gw: Arc<Gateway>, peer: std::net::IpAddr, slot: Slot)
+/// Handles a request locally. A verified member hop gives back its
+/// address's count; a live SSE stream gives back the whole gateway slot.
+async fn respond(
+    gw: Arc<Gateway>,
+    peer: IpAddr,
+    slot: SlotHandle,
+    mut req: hyper::Request<Incoming>,
+) -> Result<hyper::Response<ResponseBody>, Infallible> {
+    let started = std::time::Instant::now();
+    // Taken before the request is consumed; only an upgrade uses it.
+    let upgrade = req
+        .headers()
+        .contains_key(hyper::header::UPGRADE)
+        .then(|| hyper::upgrade::on(&mut req));
+    let (parts, body) = req.into_parts();
+    let head = head_of(&parts, peer);
+    slot.classify(gw.member_client(&head).is_some());
+    let resp = match gw.classify(&head) {
+        // The body phase reads the body as it arrives (M25 §6.2).
+        RequestKind::Http => {
+            let body = RequestBody::Stream(Box::new(IncomingSource(body)));
+            let answer = gw.respond(head, body).await;
+            with_body(answer.status, &answer.headers, answer.body)
+        }
+        kind => match collect_request(head, body, gw.cfg.max_body).await {
+            Ok(r) => open_connection(&gw, r, kind, upgrade, &slot).await,
+            Err(resp) => to_hyper(resp),
+        },
+    };
+    let code = resp.status();
+    let status = code.as_str();
+    kronik_metrics::inc("kronik_gateway_requests_total", &[("status", status)]);
+    kronik_metrics::observe(
+        "kronik_gateway_request_duration_seconds",
+        &[("status", status)],
+        started.elapsed(),
+    );
+    Ok(resp)
+}
+
+/// Both the local gateway and a forwarding follower use the same head
+/// deadline and write-stall guard. Only the local service takes upgrades.
+async fn serve_connection<I, S, B>(io: I, svc: S, ping_timeout: Duration)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: hyper::service::HttpService<Incoming, ResBody = B>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let slot = SlotHandle::new(slot);
-    let io = StallGuard::new(io, gw.node.hub().config().ping_timeout);
-    let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
-        let gw = gw.clone();
-        let slot = slot.clone();
-        async move {
-            let started = std::time::Instant::now();
-            // Taken before the request is consumed; only an upgrade uses it.
-            let upgrade = req
-                .headers()
-                .contains_key(hyper::header::UPGRADE)
-                .then(|| hyper::upgrade::on(&mut req));
-            let (parts, body) = req.into_parts();
-            let head = head_of(&parts, peer);
-            slot.classify(gw.member_client(&head).is_some());
-            let resp = match gw.classify(&head) {
-                // The body phase reads the body as it arrives (M25 §6.2).
-                RequestKind::Http => {
-                    let body = RequestBody::Stream(Box::new(IncomingSource(body)));
-                    let answer = gw.respond(head, body).await;
-                    with_body(answer.status, &answer.headers, answer.body)
-                }
-                kind => match collect_request(head, body, gw.cfg.max_body).await {
-                    Ok(r) => open_connection(&gw, r, kind, upgrade, &slot).await,
-                    Err(resp) => to_hyper(resp),
-                },
-            };
-            let code = resp.status();
-            let status = code.as_str();
-            kronik_metrics::inc("kronik_gateway_requests_total", &[("status", status)]);
-            kronik_metrics::observe(
-                "kronik_gateway_request_duration_seconds",
-                &[("status", status)],
-                started.elapsed(),
-            );
-            Ok::<_, Infallible>(resp)
-        }
-    });
+    let io = StallGuard::new(io, ping_timeout);
     let mut builder = http1::Builder::new();
     builder
         .timer(hyper_util::rt::TokioTimer::new())
@@ -601,23 +606,88 @@ pub async fn serve(
     tls: Option<Arc<rustls::ServerConfig>>,
     max_connections: usize,
 ) -> std::io::Result<()> {
+    serve_with(
+        listener,
+        tls,
+        max_connections,
+        &gateway.cfg.trusted_proxies,
+        gateway.node.hub().config().ping_timeout,
+        |peer, slot| {
+            let gw = gateway.clone();
+            let peer = peer.ip();
+            let slot = SlotHandle::new(slot);
+            service_fn(move |req| respond(gw.clone(), peer, slot.clone(), req))
+        },
+    )
+    .await
+}
+
+/// Serves a cluster follower's plain HTTP listener. The client holds its
+/// slot for the whole connection; only the leader can verify a member hop
+/// or hand a connection over to the live connection hub.
+pub async fn serve_forwarder<F, Fut>(
+    listener: TcpListener,
+    max_connections: usize,
+    trusted_proxies: &[IpNet],
+    ping_timeout: Duration,
+    forward: F,
+) -> std::io::Result<()>
+where
+    F: Fn(hyper::Request<Incoming>, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = hyper::Response<http_body_util::Full<Bytes>>> + Send,
+{
+    serve_with(
+        listener,
+        None,
+        max_connections,
+        trusted_proxies,
+        ping_timeout,
+        |peer, slot| {
+            let forward = forward.clone();
+            service_fn(move |req| {
+                // Keep the slot in the service, even between requests.
+                let _slot = &slot;
+                let response = forward(req, peer);
+                async move { Ok::<_, Infallible>(response.await) }
+            })
+        },
+    )
+    .await
+}
+
+/// One admission path, before any TLS handshake or request head. Each
+/// service holds its connection's slot until it ends or releases it.
+async fn serve_with<S, B>(
+    listener: TcpListener,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    max_connections: usize,
+    trusted_proxies: &[IpNet],
+    ping_timeout: Duration,
+    service: impl Fn(SocketAddr, Slot) -> S,
+) -> std::io::Result<()>
+where
+    S: hyper::service::HttpService<Incoming, ResBody = B> + Send + 'static,
+    S::Future: Send,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let slots = Slots::new(max_connections);
     loop {
-        match accept(&listener, &slots, &gateway.cfg.trusted_proxies).await {
+        match accept(&listener, &slots, trusted_proxies).await {
             Accepted::Served(stream, peer, slot) => {
+                let svc = service(peer, slot);
                 let Some(acceptor) = acceptor.clone() else {
-                    tokio::spawn(serve_connection(stream, gateway.clone(), peer.ip(), slot));
+                    tokio::spawn(serve_connection(stream, svc, ping_timeout));
                     continue;
                 };
-                let gw = gateway.clone();
                 tokio::spawn(async move {
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
                         .await
                     {
                         Ok(Ok(tls)) => {
                             if tls.get_ref().1.alpn_protocol() != Some(ACME_TLS_ALPN) {
-                                serve_connection(tls, gw, peer.ip(), slot).await;
+                                serve_connection(tls, svc, ping_timeout).await;
                             }
                         }
                         Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),

@@ -409,13 +409,18 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
   At that rate a full upload holds the connection for hours. On a cluster
   of more than one shard, the leader of shard 0 holds an upload for an
   actor whose shard another member leads in memory before it forwards it:
-  up to the upload size, at most 63 MiB per request. How many
-  connections may be open at once
-  follows from the limit on open files (below). One client address may
-  hold a quarter of them; a connection over that share gets
-  `503 UNAVAILABLE` with `connection: close`. A reverse proxy carries many
-  users' traffic from one address: list it in `[gateway] trusted_proxies`,
-  which exempts it from the share. An actor's response cannot set
+  up to the upload size, at most 63 MiB per request. The limit on open
+  files (below) sets the gateway's connection cap. On each listener,
+  including a follower's, one client address may hold a quarter of the
+  slots (at least four, within the cap). Connections count from accept,
+  before a request head arrives. Over that share the gateway answers
+  `503 UNAVAILABLE` with `retry-after: 1` and `connection: close`; if all
+  64 refusal slots are busy, it closes the connection without an answer.
+  A reverse proxy carries many users' traffic from one address: list it
+  in `[gateway] trusted_proxies`, which exempts it from the share. If a
+  response write makes no progress for `[connections] ping_timeout`, the
+  gateway closes the connection and frees the slot.
+  An actor's response cannot set
   `Content-Length`, `Connection`, `Transfer-Encoding` or another hop-by-hop
   header, nor `kronik-turn-id`, so it cannot spill into the next response
   on a connection; a status outside 200 to 599, an informational one (1xx)

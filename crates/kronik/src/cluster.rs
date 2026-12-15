@@ -4518,6 +4518,7 @@ impl Cluster {
             config.http_listen(),
             early,
             max_connections,
+            config.connections.ping_timeout.0,
         );
         tokio::pin!(front);
         loop {
@@ -5062,13 +5063,14 @@ struct FollowerGateway {
 /// A follower's gateway: plain requests go to the leader's gateway. A
 /// WebSocket upgrade or an SSE route is refused (#1230). When the gateway
 /// speaks TLS, the dial checks the leader's member certificate. As on the
-/// leader's gateway, at most `max_connections` are open and a request head
-/// must come within the gateway's header timeout (#1542).
+/// leader's gateway, the connection cap, per-client share, head timeout
+/// and write-stall limit apply before and during forwarding (#1542, #1873).
 async fn follow(
     gateway: FollowerGateway,
     listen: SocketAddr,
     early: Option<std::net::TcpListener>,
     max_connections: usize,
+    ping_timeout: Duration,
 ) -> anyhow::Result<()> {
     let gateway = Arc::new(gateway);
     let listener = match early {
@@ -5081,40 +5083,16 @@ async fn follow(
         tls = gateway.tls.is_some(),
         "following: gateway requests go to the leader"
     );
-    let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
-    let mut failures = 0;
-    loop {
-        // Never closed: past the cap this waits for a connection to end, as
-        // the leader's gateway does.
-        let Ok(slot) = slots.clone().acquire_owned().await else {
-            continue;
-        };
-        let (stream, peer) = match listener.accept().await {
-            Ok(c) => c,
-            Err(e) => {
-                kronik_core::http::pause_after_accept_error(&mut failures, &e, "follower gateway")
-                    .await;
-                continue;
-            }
-        };
-        failures = 0;
-        let gateway = gateway.clone();
-        tokio::spawn(async move {
-            let _slot = slot;
-            let service = service_fn(move |req| {
-                let gateway = gateway.clone();
-                async move { Ok::<_, Infallible>(forward(&gateway, req, peer).await) }
-            });
-            // Without a timer hyper has no header timeout at all.
-            let mut builder = http1::Builder::new();
-            builder
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(kronik_gateway::server::HEADER_TIMEOUT);
-            let _ = builder
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
-        });
-    }
+    let follower = gateway.clone();
+    kronik_gateway::server::serve_forwarder(
+        listener,
+        max_connections,
+        &gateway.config.trusted_proxies,
+        ping_timeout,
+        move |req, peer| forward(follower.clone(), req, peer),
+    )
+    .await
+    .context("serving the follower's gateway")
 }
 
 /// The API socket's connections, as `serve --rootless` gets them from its
@@ -5244,7 +5222,7 @@ fn refuses_long_lived(
 }
 
 async fn forward(
-    gateway: &FollowerGateway,
+    gateway: Arc<FollowerGateway>,
     req: hyper::Request<hyper::body::Incoming>,
     peer: SocketAddr,
 ) -> hyper::Response<Full<Bytes>> {
@@ -8089,6 +8067,84 @@ mod tests {
         );
     }
 
+    async fn follower_gateway(
+        dir: &Path,
+        config: kronik_gateway::GatewayConfig,
+        max_connections: usize,
+    ) -> (SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        // It leads, so it answers each request at once: no leader to forward to.
+        let (member, _) = first_member(dir).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let front = tokio::spawn(follow(
+            FollowerGateway {
+                member,
+                env: Env::real(tokio::runtime::Handle::current()),
+                config,
+                tls: None,
+                key: [7; 32],
+            },
+            addr,
+            Some(listener),
+            max_connections,
+            Duration::from_secs(1),
+        ));
+        (addr, front)
+    }
+
+    /// #1873: even before sending a head, one address holds at most five
+    /// of twenty slots. Only a trusted proxy may open a sixth connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_followers_gateway_enforces_the_client_share_at_accept() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpStream;
+
+        async fn request(mut stream: TcpStream) -> String {
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut answer))
+                .await
+                .expect("the follower answers before the head timeout")
+                .unwrap();
+            answer
+        }
+
+        for trusted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = kronik_gateway::GatewayConfig::default();
+            if trusted {
+                config
+                    .trusted_proxies
+                    .push(kronik_gateway::IpNet::parse("127.0.0.1").unwrap());
+            }
+            let (addr, front) = follower_gateway(dir.path(), config, 20).await;
+            let mut held = Vec::new();
+            for _ in 0..5 {
+                held.push(TcpStream::connect(addr).await.unwrap());
+            }
+            let answer = request(TcpStream::connect(addr).await.unwrap()).await;
+            if trusted {
+                assert!(answer.contains("NOT_LEADER"), "{answer}");
+            } else {
+                assert!(
+                    answer.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "{answer}"
+                );
+                assert!(answer.contains("retry-after: 1"), "{answer}");
+                assert!(answer.contains("connection: close"), "{answer}");
+                assert!(answer.contains("UNAVAILABLE"), "{answer}");
+            }
+            // The fifth was admitted, even though its head arrived last.
+            let fifth = request(held.pop().unwrap()).await;
+            assert!(fifth.contains("NOT_LEADER"), "{fifth}");
+            front.abort();
+        }
+    }
+
     /// #1542: a follower's gateway holds at most its cap of connections, and
     /// the next is served once one of them ends, as on the leader's gateway.
     /// A request head that does not come within the header timeout closes
@@ -8097,23 +8153,7 @@ mod tests {
     async fn a_followers_gateway_caps_its_connections_and_times_out_a_head() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let dir = tempfile::tempdir().unwrap();
-        // It leads, so it answers each request at once: no leader to forward to.
-        let (member, _) = first_member(dir.path()).await;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let front = tokio::spawn(follow(
-            FollowerGateway {
-                member,
-                env: Env::real(tokio::runtime::Handle::current()),
-                config: kronik_gateway::GatewayConfig::default(),
-                tls: None,
-                key: [7; 32],
-            },
-            addr,
-            Some(listener),
-            2,
-        ));
+        let (addr, front) = follower_gateway(dir.path(), Default::default(), 2).await;
         let started = std::time::Instant::now();
         let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
         slow.write_all(b"GET / HTTP/1.1\r\nhost: t\r\n")

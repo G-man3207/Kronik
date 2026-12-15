@@ -37,6 +37,11 @@ until the v1.0 compatibility promise takes effect.
   copied the set could then read it. Shard 0 now reuses the recorded version
   and no longer treats such duplicate records as pre-cluster versions.
 
+- **A follower enforces the gateway's connection limits (#1873).** A
+  client over its share gets `503 UNAVAILABLE` with `Retry-After: 1`.
+  A stalled response write frees the slot after the configured
+  `[connections] ping_timeout`, as on the leader.
+
 - **A silent second voter no longer strands a shard during promotion
   (#1828).** If the learner does not acknowledge the promotion in time,
   the sole voter continues in a new term and can commit writes alone.
