@@ -222,6 +222,36 @@ fn the_collector_keeps_what_records_responses_and_snapshots_keep() {
     assert!(p.node.store().db().blob(&saved.hash).unwrap().is_some());
 }
 
+/// Even an immediate pass needs a complete list of snapshot roots (#1870).
+#[test]
+fn an_unreadable_snapshot_stops_the_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path());
+    let snapshot =
+        p.rt.block_on(
+            p.node
+                .snapshot("manual", p.node.local_operator_authority().unwrap()),
+        )
+        .unwrap();
+    let manifest = dir
+        .path()
+        .join(format!("snapshots/main/{:020}/manifest.json", snapshot.lsn));
+    let bytes = std::fs::read(&manifest).unwrap();
+    std::fs::write(&manifest, b"{").unwrap();
+    let loose = p.write_upload(b"no record references this");
+    let immediate = SweepOptions {
+        immediate: true,
+        ..Default::default()
+    };
+    let error = p.rt.block_on(p.node.blob_gc(immediate)).unwrap_err();
+    assert!(error.message.contains("manifest.json"), "{error:?}");
+    assert!(p.exists(&loose));
+
+    std::fs::write(&manifest, bytes).unwrap();
+    assert_eq!(p.gc(immediate).report.deleted, 1);
+    assert!(!p.exists(&loose));
+}
+
 /// The blobs turns wrote and did not keep are loose: one whose turn
 /// committed with something else as its answer (`write-discard`), one whose
 /// turn failed after its writer finished (`fail-after-write`). No record

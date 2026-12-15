@@ -303,7 +303,7 @@ impl Node {
     fn other_blob_roots(&self) -> Result<BTreeSet<BlobId>, ApiError> {
         let data = self.blob_data_dir()?;
         let mut out = BTreeSet::new();
-        for (dir, _) in crate::snapshots::list(&data, self.branch()) {
+        for (dir, _) in crate::snapshots::try_list(&data, self.branch(), true).map_err(internal)? {
             match read_roots_file(&dir.join(SNAPSHOT_INDEX)) {
                 Ok(ids) => out.extend(ids),
                 // A snapshot from before blobs has no index: its state

@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A failed local snapshot listing no longer deletes backups (#1870).**
+  If the shipper cannot read the snapshot directory or a manifest, it
+  leaves the bucket's snapshots in place and retries next round. The blob
+  collector also stops before deleting blobs a snapshot might still need.
+
 - **A follower keeps a subject's blobs when it refuses an append (#1829).**
   It finishes interrupted erasures on restart and restores blobs when a
   new leader replaces an uncommitted erasure (ADR 0190).

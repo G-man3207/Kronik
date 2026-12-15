@@ -2626,6 +2626,10 @@ does.
   rounds under a snapshot LSN that has no manifest in the bucket and is
   no longer kept locally. A snapshot with a manifest survives this cleanup
   even if `<data_dir>/ship.json` has lost track of it.
+  If the shipper cannot list the local snapshots or read and parse every
+  snapshot's `manifest.json`, the round fails before it deletes any remote
+  snapshot or clears leftover files. The next round tries again. If the
+  failure persists, check `<data_dir>/snapshots/main` and its manifests.
   `<data_dir>/ship.json` records what is already up. A round does not
   open a closed segment that file already lists, unless a privacy reseal
   marked the segment to be uploaded again, and it opens the active segment
@@ -2932,8 +2936,9 @@ The dry run names a reason for each file:
 - `erased`: its subject was erased.
 
 `--immediate` skips the second pass's grace. It stays safe, because leases
-and running turns keep what they use. Each pass records an `AuditEvent`
-`blobs.gc`.
+and running turns keep what they use. If the collector cannot list the
+local snapshots or read their manifests, it stops before sweeping blobs,
+even with `--immediate`. Each pass records an `AuditEvent` `blobs.gc`.
 
 The metrics:
 - `kronik_blob_objects` and `kronik_blob_bytes`: what the store holds;
