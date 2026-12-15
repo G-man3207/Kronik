@@ -497,10 +497,19 @@ Next     kronik serve --data-dir /var/lib/kronik
 
 Checks this binary against a data directory before it replaces the one
 that is running (M6). Offline and read-only apart from the report: the
-old daemon may keep running. Run as root against a nonroot installation,
-it reads the key as root and then drops to the directory's owner, who
-checks the directory's stores against the key and opens its keystore, so
-the report is not owned by root. It replays the last `--window` of logical
+old daemon may keep running.
+
+**On a [cluster member](../guides/operations.md#cluster-members)**,
+`kronik upgrade check` replays only this member's copy of shard 0. The
+report is local, not replicated. With several shards the command warns on
+stderr (also with `--json` and `--dry-run`). A pass does not cover the
+other shards. Engine changes on multi-shard clusters are not supported.
+Rolling upgrades (M19) are not supported even with `--shards 1`.
+
+When run as root against a nonroot installation, the check reads the key
+as root and then drops to the directory's owner, who checks the directory's
+stores against the key and opens its keystore, so the report is not owned
+by root. It replays the last `--window` of logical
 time (default `6h`) with this binary's engine and the same code hashes.
 Fuel is not compared. Sealed values open with the directory's privacy
 keystore and the same `[keys]` configuration as `serve`. Select the matching
@@ -561,8 +570,9 @@ If it cannot be read, the check does not pass: it exits 1 with
 
 A Wasmtime patch also changes the recorded engine identity: 50.0.0 to
 50.0.1 still requires this check, with no verified difference in both
-replay modes. The new daemon refuses the old directory until the exact
-pair has a passing report, then writes one `EngineUpgrade` before serving.
+replay modes. On a single node the new daemon refuses the old directory
+until the exact pair has a passing report, then writes one `EngineUpgrade`
+before serving. On a cluster only shard 0's leader checks the report.
 Do not rewrite recorded engine metadata or relabel precompiled caches.
 
 Right under the verdict, the check counts the turns it could not verify

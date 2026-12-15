@@ -269,6 +269,65 @@ fn upgrade_check_writes_a_report_and_rejects_a_bad_window() {
     assert_eq!(file["to_engine"], v["to_engine"]);
 }
 
+/// A pass on a member is not permission to change the engine of the
+/// cluster. Even before a second shard has run, the check leaves it out.
+#[test]
+fn upgrade_check_warns_when_it_covers_only_shard_0() {
+    for shards in ["1", "2"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let config = dir.path().join("kronik.toml");
+        std::fs::write(&config, format!("[server]\ndata_dir = {data:?}\n")).unwrap();
+        let config = config.to_str().unwrap();
+        let init = kronik(&[
+            "cluster",
+            "init",
+            "--config",
+            config,
+            "--advertise",
+            "127.0.0.1:7480",
+            "--shards",
+            shards,
+            "--reason",
+            "check replay coverage",
+        ]);
+        assert_eq!(init.code, 0, "{init:?}");
+
+        let dry = kronik(&[
+            "--json",
+            "upgrade",
+            "check",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--dry-run",
+        ]);
+        assert_eq!(dry.code, 0, "{dry:?}");
+        assert_eq!(dry.json()["passed"], true, "{dry:?}");
+        assert!(!data.join("upgrade").exists(), "{dry:?}");
+        let ran = kronik(&["upgrade", "check", "--config", config]);
+        assert_eq!(ran.code, 0, "{ran:?}");
+        for out in [&dry, &ran] {
+            assert_eq!(
+                out.stderr.contains("covers only shard 0"),
+                shards == "2",
+                "{out:?}"
+            );
+        }
+        if shards == "2" {
+            assert!(
+                ran.stderr.contains("engine changes are not supported"),
+                "{ran:?}"
+            );
+            assert!(
+                ran.stdout.ends_with("Next     kronik explain engine\n"),
+                "{ran:?}"
+            );
+        } else {
+            assert!(ran.stdout.contains("Next     kronik serve"), "{ran:?}");
+        }
+    }
+}
+
 /// F5: `upgrade check --workers 1`, the default on a one-CPU machine, over a
 /// window with calls passes. Its instance pool had one instance per worker,
 /// but a replayed call keeps its caller's instance while the callee runs:
