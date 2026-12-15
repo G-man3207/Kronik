@@ -2752,6 +2752,44 @@ impl Drop for FailInstallSync {
     }
 }
 
+/// Installs a follower's copy of a SQLite store in `keys/` in the same
+/// order as restore. The caller has exclusive access, has created `keys/`
+/// and has closed and synced `staged`, a self-contained database file
+/// (a snapshot, a serialized database or a checkpointed keystore).
+pub fn install_key_store(keys: &Path, name: &str, staged: &Path) -> std::io::Result<()> {
+    replace_key_store(keys, name, Some(staged), &|_| Ok(()))
+}
+
+/// Only restore can request removal instead of replacement (#1374).
+fn replace_key_store(
+    keys: &Path,
+    name: &str,
+    staged: Option<&Path>,
+    fault: &dyn Fn(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let unlink = |path: PathBuf| match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    // SQLite would replay the old WAL into the new file (#1529, #1874).
+    // Sync even when both names are absent: a previous attempt may have
+    // unlinked them and stopped before the directory sync.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = format!("{name}{suffix}");
+        unlink(keys.join(&sidecar))?;
+        fault(&sidecar)?;
+    }
+    sync_path(keys)?;
+    fault(&format!("{name}-cleared"))?;
+    let live = keys.join(name);
+    match staged {
+        Some(from) => std::fs::rename(from, live)?,
+        None => unlink(live)?,
+    }
+    fault(name)?;
+    sync_path(keys)
+}
+
 /// Moves a checked staging directory into place, with renames only. Each
 /// staged file is fsynced before it is renamed, and the destination
 /// directory is fsynced after, so a power loss after this returns keeps
@@ -2850,36 +2888,15 @@ fn install_staged(
         stores.push("keystore.db");
     }
     for name in stores {
-        // The previous WAL and index are named for the live store. They must
-        // be durably gone before the replacement takes that name, or the
-        // next open would replay them into the restored file (#1529), as for
-        // state.db below.
-        let mut unlinked = false;
-        for suffix in ["-wal", "-shm"] {
-            let to = keys.join(format!("{name}{suffix}"));
-            if to.exists() {
-                std::fs::remove_file(to)?;
-                unlinked = true;
-            }
+        let from = stage.join(name);
+        let staged = from.try_exists()?.then_some(from.as_path());
+        if staged.is_some() {
+            std::fs::create_dir_all(&keys)?;
+        } else if !keys.try_exists()? {
+            continue;
         }
-        if unlinked {
-            sync_path(&keys)?;
-        }
-        for suffix in ["", "-wal", "-shm"] {
-            let from = stage.join(format!("{name}{suffix}"));
-            let to = keys.join(format!("{name}{suffix}"));
-            if from.exists() {
-                replace_file(&from, &to)?;
-            } else if to.exists() {
-                std::fs::remove_file(to)?;
-            }
-            fault(&format!("{name}{suffix}"))?;
-        }
-    }
-    // Durable before the new state.db is the name: never the restored state
-    // beside the keys it replaced.
-    if keys.exists() {
-        sync_path(&keys)?;
+        // Durable before the new state.db takes its name.
+        replace_key_store(&keys, name, staged, fault)?;
     }
     if s.keystore == "installed" {
         tracing::info!(wall = ?s.keystore_backup_ms, "restore: installed a keystore backup");
