@@ -266,8 +266,6 @@ impl Api {
                     isolation: r.isolation.clone(),
                     secrets: r.secrets.clone(),
                     any_layout_dir: req.caller.has(crate::auth::Scope::Admin),
-                    // The image's new layers must fit above the reserve.
-                    max_new_bytes: self.node.disk_budget(),
                     fork_mode: r.fork_mode.clone(),
                 },
                 self.node.foreign_secret_source(req.authority.clone()),

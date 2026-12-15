@@ -4704,8 +4704,8 @@ impl Node {
     }
 
     /// How many bytes new work may still write before the log's file
-    /// system reaches `[log] disk_reserve` (`foreign add` bounds its image
-    /// by it). None without a reserve or a reading.
+    /// system reaches `[log] disk_reserve`, as of the last reading. None
+    /// without a reserve or a reading.
     pub fn disk_budget(&self) -> Option<u64> {
         self.disk_free()
             .map(|free| free.saturating_sub(self.cfg.disk_reserve))

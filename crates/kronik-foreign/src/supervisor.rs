@@ -97,8 +97,8 @@ pub(crate) struct Ctx {
     pub fetch: FetchOptions,
     pub microvm_dir: PathBuf,
     pub disk_reserve: u64,
-    /// From a start's first free-space reading through its last image write.
-    /// A refetch and an unpack can spend space on the same disk (#1789).
+    /// Adds and starts can spend space on the same disk (#1789, #1892).
+    /// Take this before `fetching` and hold it through the last image write.
     pub image_admission: tokio::sync::Mutex<()>,
     /// `[foreign] pull_timeout`.
     pub pull_timeout: Duration,
@@ -158,6 +158,36 @@ impl Drop for FetchGuard<'_> {
 }
 
 impl Ctx {
+    /// With a reserve, check and write one image at a time so the next add
+    /// or start sees the space left by the previous one.
+    pub async fn admit_image(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.disk_reserve == 0 {
+            return None;
+        }
+        Some(self.image_admission.lock().await)
+    }
+
+    /// Read the room for new layers on the blob store's file system after
+    /// admission. The node's periodic reading may be for a different disk.
+    pub async fn fetch_budget(&self) -> Result<Option<u64>, String> {
+        if self.disk_reserve == 0 {
+            return Ok(None);
+        }
+        let dir = self.paths.blobs();
+        let free = async {
+            self.env.fs.create_dir_all(dir.clone()).await?;
+            self.env.fs.available(dir.clone()).await
+        }
+        .await
+        .map_err(|e| {
+            format!(
+                "reading the free space of {} for [log] disk_reserve: {e}",
+                dir.display()
+            )
+        })?;
+        Ok(Some(free.saturating_sub(self.disk_reserve)))
+    }
+
     /// Holds `fetching` shared for a pull or a layout import.
     pub async fn fetch_shared(&self) -> FetchGuard<'_> {
         FetchGuard {
@@ -1112,11 +1142,8 @@ async fn ensure_image(ctx: &Arc<Ctx>, decl: &pb::ForeignActor) -> Result<oci::Im
     if let Some(img) = cached {
         return Ok(img);
     }
-    let _admission;
-    if ctx.disk_reserve != 0 {
-        _admission = ctx.image_admission.lock().await;
-    }
-    // Another start may have supplied a shared layer while this one waited.
+    let _admission = ctx.admit_image().await;
+    // An add or start may have supplied a shared layer while this one waited.
     let cached = {
         let blobs = ctx.blobs.clone();
         let digest = digest.clone();
@@ -1163,7 +1190,7 @@ async fn refetch(
     image: ImageRef,
     digest: &str,
 ) -> Result<(), String> {
-    let budget = refetch_budget(ctx).await?;
+    let budget = ctx.fetch_budget().await?;
     let resolved = match image {
         ImageRef::Registry {
             registry,
@@ -1185,28 +1212,6 @@ async fn refetch(
         ));
     }
     Ok(())
-}
-
-/// The room a refetch has, as an add has: the free space on the blob
-/// store's file system above `[log] disk_reserve`, read now (#1595). None
-/// without a reserve, as `Node::disk_budget`.
-async fn refetch_budget(ctx: &Ctx) -> Result<Option<u64>, String> {
-    if ctx.disk_reserve == 0 {
-        return Ok(None);
-    }
-    let dir = ctx.paths.blobs();
-    let free = async {
-        ctx.env.fs.create_dir_all(dir.clone()).await?;
-        ctx.env.fs.available(dir.clone()).await
-    }
-    .await
-    .map_err(|e| {
-        format!(
-            "reading the free space of {} for [log] disk_reserve: {e}",
-            dir.display()
-        )
-    })?;
-    Ok(Some(free.saturating_sub(ctx.disk_reserve)))
 }
 
 /// Overrides for one start. Only `trusted` gets the host-kernel seccomp

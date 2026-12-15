@@ -1421,38 +1421,60 @@ fn foreign_add_from_a_registry_and_by_ref_name() {
     }
 }
 
-/// Reconcile starts both actors together. Give their images a file system
-/// of their own so the room above the reserve moves only with their writes.
-#[test]
-fn concurrent_starts_share_the_room_above_the_disk_reserve() {
+/// A file system of its own so the room above the reserve moves only
+/// with image writes, not with the log or other tests.
+struct ImageDisk {
+    dir: Cleanup,
+    images: PathBuf,
+}
+
+impl Drop for ImageDisk {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.images).status();
+    }
+}
+
+impl ImageDisk {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("kronik-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap()
+            .keep();
+        let dir = Cleanup(dir);
+        let images = dir.0.join("data/foreign");
+        std::fs::create_dir_all(&images).unwrap();
+        run(Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=96m", "tmpfs"])
+            .arg(&images));
+        Self { dir, images }
+    }
+
+    fn store(&self) -> kronik_foreign::blobs::BlobStore {
+        kronik_foreign::blobs::BlobStore::new(self.images.join("blobs"))
+    }
+
+    fn start(&self, reserve: u64) -> Daemon {
+        Daemon::start_with(&self.dir.0, &["--disk-reserve", &format!("{reserve}B")])
+    }
+
+    fn free(&self) -> u64 {
+        let s = rustix::fs::statvfs(&self.images).unwrap();
+        s.f_bavail * s.f_frsize
+    }
+}
+
+struct TestImage {
+    name: &'static str,
+    request: Value,
+    bundle: PathBuf,
+    layer: kronik_foreign::blobs::Descriptor,
+}
+
+fn test_images(disk: &ImageDisk) -> [TestImage; 2] {
     use kronik_foreign::{blobs::BlobStore, fetch, oci};
 
-    if !should_run() {
-        return;
-    }
-    let dir = tempfile::Builder::new()
-        .prefix("kronik-room-")
-        .tempdir_in("/var/tmp")
-        .unwrap()
-        .keep();
-    let _cleanup = Cleanup(dir.clone());
-    let images = dir.join("data/foreign");
-    std::fs::create_dir_all(&images).unwrap();
-    struct Mount(PathBuf);
-    impl Drop for Mount {
-        fn drop(&mut self) {
-            let _ = Command::new("umount").arg(&self.0).status();
-        }
-    }
-    run(Command::new("mount")
-        .args(["-t", "tmpfs", "-o", "size=96m", "tmpfs"])
-        .arg(&images));
-    let _mount = Mount(images.clone());
-    let free = || {
-        let s = rustix::fs::statvfs(&images).unwrap();
-        s.f_bavail * s.f_frsize
-    };
-
+    let dir = &disk.dir.0;
     // Two distinct, uncompressed layers: fetching each costs about as
     // much as unpacking it. Both run the real echo server.
     let source = BlobStore::new(dir.join("source"));
@@ -1467,9 +1489,7 @@ fn concurrent_starts_share_the_room_above_the_disk_reserve() {
         user: "nobody".into(),
         ..Default::default()
     };
-    let store = BlobStore::new(images.join("blobs"));
-    let mut d = Daemon::start(&dir);
-    let actors = ["first", "second"].map(|name| {
+    ["first", "second"].map(|name| {
         let out = dir.join(name);
         std::fs::write(root.join("padding"), vec![name.as_bytes()[0]; 4 << 20]).unwrap();
         let layer = oci::LayerSource {
@@ -1478,26 +1498,92 @@ fn concurrent_starts_share_the_room_above_the_disk_reserve() {
         };
         let digest = oci::pack(&out, &[layer], &spec).unwrap();
         let image = format!("oci-layout:{}", out.display());
-        let v = d.ok(
-            "POST",
-            "/v1/foreign",
-            json!({"name": name, "image": image, "port": 8080, "reason": "reserve test"}),
-        );
-        assert_eq!(v["foreign"]["status"]["state"], "running", "{v}");
-        let layer = oci::Image::open(&store, &digest).unwrap().layers.remove(0);
-        (name, images.join("actors").join(name).join("bundle"), layer)
+        let source = BlobStore::new(out.join("blobs"));
+        TestImage {
+            name,
+            request: json!({"name": name, "image": image, "port": 8080, "reason": "reserve test"}),
+            bundle: disk.images.join("actors").join(name).join("bundle"),
+            layer: oci::Image::open(&source, &digest).unwrap().layers.remove(0),
+        }
+    })
+}
+
+/// The two POSTs have room for either new layer, not both. The admitted
+/// actor's own unpack cannot fit in the remaining half a layer either.
+#[test]
+fn concurrent_adds_share_the_room_above_the_disk_reserve() {
+    if !should_run() {
+        return;
+    }
+    let disk = ImageDisk::new();
+    let actors = test_images(&disk);
+    let store = disk.store();
+    let reserve = disk.free() - 3 * actors[0].layer.size / 2;
+    let mut d = disk.start(reserve);
+    let start = std::sync::Barrier::new(2);
+    let responses = std::thread::scope(|scope| {
+        actors
+            .each_ref()
+            .map(|actor| {
+                scope.spawn(|| {
+                    start.wait();
+                    d.api("POST", "/v1/foreign", actor.request.clone())
+                })
+            })
+            .map(|thread| thread.join().unwrap())
     });
+    d.term();
+    let mut added = 0;
+    for (actor, (status, body)) in actors.iter().zip(&responses) {
+        if *status == 200 {
+            added += 1;
+            store.verify(&actor.layer).unwrap();
+        } else {
+            assert_eq!(
+                (*status, body["error"]["code"].as_str()),
+                (503, Some("UNAVAILABLE")),
+                "{body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("disk_reserve"),
+                "{body}"
+            );
+            assert!(!store.has(&actor.layer));
+        }
+        assert!(!actor.bundle.exists());
+    }
+    assert_eq!(added, 1, "{responses:?}");
+    assert!(disk.free() >= reserve);
+}
+
+/// Reconcile starts both actors together.
+#[test]
+fn concurrent_starts_share_the_room_above_the_disk_reserve() {
+    if !should_run() {
+        return;
+    }
+    let disk = ImageDisk::new();
+    let actors = test_images(&disk);
+    let store = disk.store();
+    let mut d = disk.start(0);
+    for actor in &actors {
+        let v = d.ok("POST", "/v1/foreign", actor.request.clone());
+        assert_eq!(v["foreign"]["status"]["state"], "running", "{v}");
+    }
     d.term();
 
     // Room for 1½ unpacks; then for a refetch and unpack but not the
     // other refetch; then for both refetches but only one unpack.
-    let size = actors[0].2.size;
+    let size = actors[0].layer.size;
     for (cached, room, error) in [
         (true, 3 * size / 2, "unpacks"),
         (false, 5 * size / 2, "new layers"),
         (false, 7 * size / 2, "unpacks"),
     ] {
-        for (_, bundle, layer) in &actors {
+        for TestImage { bundle, layer, .. } in &actors {
             if bundle.exists() {
                 std::fs::remove_dir_all(bundle).unwrap();
             }
@@ -1505,14 +1591,14 @@ fn concurrent_starts_share_the_room_above_the_disk_reserve() {
                 std::fs::remove_file(store.path(&layer.digest).unwrap()).unwrap();
             }
         }
-        let reserve = free() - room;
-        let mut d = Daemon::start_with(&dir, &["--disk-reserve", &format!("{reserve}B")]);
+        let reserve = disk.free() - room;
+        let mut d = disk.start(reserve);
         let statuses = actors
             .each_ref()
-            .map(|(name, ..)| d.foreign(name)["status"].clone());
+            .map(|actor| d.foreign(actor.name)["status"].clone());
         d.term();
         let mut running = 0;
-        for ((_, bundle, layer), status) in actors.iter().zip(&statuses) {
+        for (TestImage { bundle, layer, .. }, status) in actors.iter().zip(&statuses) {
             if status["state"] == "running" {
                 running += 1;
                 assert!(bundle.join(".kronik-bundle").exists());
@@ -1528,7 +1614,7 @@ fn concurrent_starts_share_the_room_above_the_disk_reserve() {
             }
         }
         assert_eq!(running, 1, "{statuses:?}");
-        assert!(free() >= reserve);
+        assert!(disk.free() >= reserve);
     }
 }
 

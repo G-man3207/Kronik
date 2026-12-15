@@ -63,11 +63,12 @@ until the v1.0 compatibility promise takes effect.
   cannot take all the slots after TLS. A `/join` body must fit in 32 KiB
   and arrive within 10 seconds. Raft's record limit is unchanged.
 
-- **Foreign actors share the space above the disk reserve (#1789).**
-  Concurrent starts could each count the same free space. With a nonzero
-  `[log] disk_reserve`, starts now take turns fetching missing layers and
-  unpacking images. If the rootfs does not fit, the start keeps neither
-  a partial bundle nor the layers it just fetched.
+- **Foreign actors share the space above the disk reserve (#1789, #1892).**
+  With a nonzero `[log] disk_reserve`, `foreign add` and actor starts take
+  turns fetching layers and unpacking images. Each fetch checks the free
+  space left on the image store's file system, even when the log is on a
+  different disk. If the rootfs does not fit, the start keeps neither a
+  partial bundle nor the layers it just fetched.
 
 - **Followers check the client's upload speed (#1831).** A follower of
   shard 0 now enforces the 30-second inline deadline and the configured

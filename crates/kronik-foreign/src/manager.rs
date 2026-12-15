@@ -134,9 +134,6 @@ pub struct AddRequest {
     /// The caller may read an `oci-layout:` directory outside
     /// `layout_dirs` (the `admin` scope).
     pub any_layout_dir: bool,
-    /// The free bytes above `[log] disk_reserve`: an image whose new layers
-    /// need more is refused before it is fetched (None: no reserve).
-    pub max_new_bytes: Option<u64>,
     /// `recorded` (default) or `sandbox` (M14).
     pub fork_mode: Option<String>,
 }
@@ -309,7 +306,7 @@ fn image_error(e: ImageError) -> ApiError {
         ImageError::Invalid(m) => ApiError::new(ErrorCode::ImageInvalid, m),
         ImageError::Io(m) => ApiError::new(ErrorCode::Internal, m),
         ImageError::NoSpace(m) => ApiError::new(ErrorCode::Unavailable, m).with_hint(
-            "Free disk space on the data directory's file system, or lower [log] \
+            "Free disk space on the foreign blob store's file system, or lower [log] \
              disk_reserve, then add the actor again.",
         ),
         ImageError::TimedOut(m) => ApiError::new(ErrorCode::ForeignUnavailable, m).with_hint(
@@ -657,7 +654,7 @@ impl Foreign {
             }
             other => other,
         };
-        let (resolved, hold) = match self.resolve(image, req.max_new_bytes).await {
+        let (resolved, hold) = match self.resolve(image).await {
             Ok(done) => done,
             Err(e) => {
                 // What the failed fetch stored is no actor's: it goes now.
@@ -724,17 +721,18 @@ impl Foreign {
         }
     }
 
-    /// Fetches and verifies an image into the blob store, within `budget`
-    /// new bytes, and holds it from garbage collection for the add.
-    async fn resolve(
-        &self,
-        image: ImageRef,
-        budget: Option<u64>,
-    ) -> Result<(Resolved, Arc<AddHold>), ApiError> {
+    /// Fetches and verifies an image into the blob store and holds it from
+    /// garbage collection for the add.
+    async fn resolve(&self, image: ImageRef) -> Result<(Resolved, Arc<AddHold>), ApiError> {
         let ctx = self.ctx.clone();
+        let _admission = ctx.admit_image().await;
         // Shared with other fetches, exclusive with garbage collection,
         // until the image is held.
         let _fetching = ctx.fetch_shared().await;
+        let budget = ctx
+            .fetch_budget()
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
         let resolved = match image {
             ImageRef::Registry {
                 registry,
@@ -1649,11 +1647,19 @@ mod tests {
         assert!(kept.join("config.json").exists());
     }
 
-    /// A foreign manager whose "runsc" is any executable (adds only check
-    /// that it is one) and a packed layout image of `bytes` in one layer.
-    async fn manager_and_image(tmp: &std::path::Path, bytes: usize) -> (Arc<Foreign>, String) {
+    /// Adds only check that "runsc" is executable.
+    async fn add_manager(tmp: &std::path::Path, reserve: u64) -> Arc<Foreign> {
         let mut cfg = config(tmp);
         cfg.runsc_path = "/bin/true".into();
+        cfg.disk_reserve = reserve;
+        let f = Foreign::new(Env::real(tokio::runtime::Handle::current()), cfg);
+        // The first reconcile (no actor declared) allows garbage collection.
+        f.clone().reconcile_now(Vec::new(), None).await;
+        f
+    }
+
+    /// A packed layout image of `bytes` in one layer.
+    fn packed_image(tmp: &std::path::Path, bytes: usize) -> String {
         let src = tmp.join("src");
         std::fs::create_dir_all(&src).unwrap();
         // Pseudo-random (xorshift), so gzip keeps the layer about `bytes`.
@@ -1681,19 +1687,15 @@ mod tests {
             },
         )
         .unwrap();
-        let f = Foreign::new(Env::real(tokio::runtime::Handle::current()), cfg);
-        // The first reconcile (no actor declared) allows garbage collection.
-        f.clone().reconcile_now(Vec::new(), None).await;
-        (f, format!("oci-layout:{}", layout.display()))
+        format!("oci-layout:{}", layout.display())
     }
 
-    fn add(image: &str, max_new_bytes: Option<u64>) -> AddRequest {
+    fn add(image: &str) -> AddRequest {
         AddRequest {
             name: "big".into(),
             image: image.into(),
             port: 8080,
             any_layout_dir: true,
-            max_new_bytes,
             ..AddRequest::default()
         }
     }
@@ -1709,23 +1711,45 @@ mod tests {
     #[tokio::test]
     async fn an_add_is_bounded_by_the_space_above_the_reserve_and_a_dry_run_keeps_nothing() {
         let tmp = tempfile::tempdir().unwrap();
-        let (f, image) = manager_and_image(tmp.path(), 256 << 10).await;
-        let e = f
-            .prepare_add(add(&image, Some(64 << 10)), None)
-            .await
-            .unwrap_err();
+        let image = packed_image(tmp.path(), 256 << 10);
+        let f = add_manager(tmp.path(), u64::MAX).await;
+        let e = f.prepare_add(add(&image), None).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Unavailable, "{e}");
         assert!(e.message.contains("disk_reserve"), "{e}");
         assert!(blobs(&f).is_empty(), "{:?}", blobs(&f));
         // Enough room: the image is fetched, held while the add runs, and
         // gone after a dry run.
-        let plan = f
-            .prepare_add(add(&image, Some(1 << 30)), None)
-            .await
-            .unwrap();
+        drop(f);
+        let f = add_manager(tmp.path(), 1).await;
+        let plan = f.prepare_add(add(&image), None).await.unwrap();
         assert_eq!(blobs(&f).len(), 3, "manifest, config, layer");
         f.finish_add(plan, false).await;
         assert!(blobs(&f).is_empty(), "{:?}", blobs(&f));
+    }
+
+    /// An add queued behind a start must not block garbage collection or
+    /// begin checking the room for its layers (#1892).
+    #[tokio::test]
+    async fn an_add_waits_for_image_admission_before_fetching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = add_manager(tmp.path(), 1).await;
+        let image = packed_image(tmp.path(), 4096);
+        let start = f.ctx.image_admission.lock().await;
+        let mut queued = std::pin::pin!(f.prepare_add(add(&image), None));
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(queued.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        assert!(
+            f.ctx.fetching.try_write().is_ok(),
+            "took fetching before admission"
+        );
+        // The mutex is FIFO. The waiting add, not a free-space read on
+        // the blocking pool, must already be next in line.
+        drop(start);
+        assert!(f.ctx.image_admission.try_lock().is_err());
+        let plan = queued.await.unwrap();
+        assert!(f.ctx.image_admission.try_lock().is_ok());
+        f.finish_add(plan, false).await;
     }
 
     /// The secrets of an add are checked through the node's resolver, as the
@@ -1736,10 +1760,11 @@ mod tests {
     #[tokio::test]
     async fn an_add_checks_its_secrets_through_the_resolver() {
         let tmp = tempfile::tempdir().unwrap();
-        let (f, image) = manager_and_image(tmp.path(), 4096).await;
+        let f = add_manager(tmp.path(), 0).await;
+        let image = packed_image(tmp.path(), 4096);
         let binding = |entry: &str| AddRequest {
             secrets: vec![entry.to_owned()],
-            ..add(&image, None)
+            ..add(&image)
         };
         let source: SecretSource = Arc::new(crate::test_support::resolver());
         for (entry, code) in [
@@ -1782,19 +1807,21 @@ mod tests {
         );
     }
 
-    /// A stalled fetch (a registry that stopped answering holds `fetching`
-    /// shared until `pull_timeout`) delays no add, dry run or remove: their
+    /// Without a reserve, a stalled fetch holds `fetching` shared until
+    /// `pull_timeout` but delays no add, dry run or remove: their
     /// garbage collection skips the round, and a later one collects.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_fetch_delays_no_add_and_a_later_collection_runs() {
         let tmp = tempfile::tempdir().unwrap();
-        let (f, image) = manager_and_image(tmp.path(), 16 << 10).await;
+        let f = add_manager(tmp.path(), 0).await;
+        let image = packed_image(tmp.path(), 16 << 10);
+        let _busy = f.ctx.image_admission.lock().await;
         let stalled = f.ctx.fetch_shared().await;
         let quick = std::time::Duration::from_secs(5);
         let plan = f
             .ctx
             .env
-            .timeout(quick, f.prepare_add(add(&image, None), None))
+            .timeout(quick, f.prepare_add(add(&image), None))
             .await
             .expect("the add waited for the stalled fetch")
             .unwrap();
@@ -1823,9 +1850,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_first_reconcile_collects_unused_blobs() {
         let tmp = tempfile::tempdir().unwrap();
-        let (f, image) = manager_and_image(tmp.path(), 16 << 10).await;
+        let f = add_manager(tmp.path(), 0).await;
+        let image = packed_image(tmp.path(), 16 << 10);
         let stalled = f.ctx.fetch_shared().await;
-        let plan = f.prepare_add(add(&image, None), None).await.unwrap();
+        let plan = f.prepare_add(add(&image), None).await.unwrap();
         f.finish_add(plan, false).await;
         assert_eq!(blobs(&f).len(), 3);
         // Stopped (or killed) before the fetch ended: the round never ran.
