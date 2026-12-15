@@ -302,8 +302,9 @@ asks for `/snapshots/<s>`, per shard
   signs its certificate and sends it the CA, the token key and the master
   key (only a `[keys] source = "file"` master key can be sent). When a
   learner has caught up, the leader promotes it to voter, one at a time.
-  The learner must be active and have acknowledged a nonempty log prefix
-  in the current term, no more than 64 entries behind the commit index.
+  The learner must be active and, in the current term, have acknowledged
+  a nonempty log prefix through the latest configuration and no more than
+  64 entries behind the commit index (ADR 0194).
   Otherwise, on a short log, a heartbeat alone could trigger a promotion
   whose timeout cancels the learner's first fetch over and over (#1871).
   The leader takes one join at a time, from the choice of the id to its
@@ -312,9 +313,9 @@ asks for `/snapshots/<s>`, per shard
   (the book is filled by a task of its own, after the commit). A join that
   waited there into another term of shard 0 is refused, because a leader
   between may have recorded members that this one has not committed; the
-  node joins again. So joins that overlap get an id each, and a node that
-  joins again from its address gets its id back for as long as that member
-  has not left (#1172).
+  node retries. Joins at different addresses get distinct ids (#1172).
+  An address that has not left is refused. Removed ids stay in the book;
+  a new disk at an old address never gets its predecessor's vote (#1869).
 - `kronik cluster status` prints what `GET /v1/cluster/status` answers.
 - Run as root over the nonroot service's data directory, `init` and `join`
   give up root for its owner before they write in it; `join` writes the
@@ -323,13 +324,16 @@ asks for `/snapshots/<s>`, per shard
   `audit verify` does: regular files with one link, at most 4 GiB, no link
   followed and no FIFO waited on (#1534).
 - `kronik cluster leave` marks the member removed, hands over every shard it
-  leads and takes it out of every shard's group (§8, item 13).
+  leads and takes it out of every shard's group (§8, item 13). For a fenced
+  member with a lost or rolled-back disk, `leave --lost <MEMBER_ID>` on
+  shard 0's leader asks for the same removal without the lost daemon (ADR 0194).
 - `init`, `join` and `leave` require `--reason` and support `--dry-run` (I12;
   ADR 0171, amendment of 2026-12-08). The member's record keeps the
   command's `Audit` (`ClusterMember.audit`): `init` appends member 1's to
   the node's log next to the shard map, the leader of shard 0 writes a
   joiner's with the audit in its `/join` request, and the record that marks
-  a member removed takes the one that `/leave` and `/remove` carry. Each is
+  a member removed takes the one that `/leave`, `/leave-lost/<id>` or
+  `/remove` carries. Each is
   a line of the audit export (`cluster.init`, `cluster.join`,
   `cluster.leave`). A dry run writes and asks nothing: `init` prints the
   plan, `join` checks the token and makes a TLS handshake with its member

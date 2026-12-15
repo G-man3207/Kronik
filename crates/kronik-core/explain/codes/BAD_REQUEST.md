@@ -6,4 +6,6 @@ The gateway also answers with this code when a request body does not arrive in t
 
 `kronik doctor` reports this code for a malformed `[ship] endpoint`. Use an HTTP or HTTPS URL with brackets around an IPv6 address, such as `https://[::1]` or `http://[::1]:9000`. A valid endpoint that cannot be reached gives `UNAVAILABLE`.
 
+`kronik cluster join` refuses an address that still belongs to a member. For a lost or rolled-back disk, fence that member and run `kronik cluster leave --lost <MEMBER_ID> --reason <REASON>` on shard 0's leader first. Do not restart the old disk. Join from an empty directory for a fresh id.
+
 The message names the field or value that is wrong. Fix it and send the request again, or start the daemon again; the same input always gives the same error.

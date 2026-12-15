@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use kronik_api::tokens::TokenCopy;
 use kronik_cluster::group::{BeforeWrite, GroupStatus};
-use kronik_cluster::member::{Member, MemberConfig, Network};
+use kronik_cluster::member::{AddError, Member, MemberConfig, Network};
 use kronik_cluster::raft::{NodeId, Role};
 use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT};
 use kronik_cluster::wire::WireMessage;
@@ -82,7 +82,8 @@ pub enum ClusterCommand {
     /// other members, which remove it from every shard. Its daemon must
     /// run; stop it afterwards. If the daemon has not answered once, the
     /// command fails at once and names the address. Needs --reason;
-    /// --dry-run prints the shards it would leave.
+    /// --dry-run prints the shards it would leave. For a lost disk, use
+    /// --lost on the leader of shard 0 instead.
     Leave(LeaveArgs),
 }
 
@@ -148,6 +149,11 @@ pub struct JoinArgs {
 pub struct LeaveArgs {
     #[command(flatten)]
     config: ConfigArg,
+    /// Retire a different member whose disk was lost or rolled back.
+    /// Fence it first: it must never run with this id again. Run on the
+    /// leader of shard 0 with a surviving majority on every shard.
+    #[arg(long, value_name = "MEMBER_ID", value_parser = clap::value_parser!(u64).range(1..))]
+    lost: Option<NodeId>,
     #[command(flatten)]
     mutation: Mutation,
 }
@@ -1102,16 +1108,21 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
     // The runtime, and every thread it had, is gone before root is given up.
     let res = runtime()?.block_on(ask_to_join(t.address.clone(), tls, body))?;
     if let Some(material) = &res.master_key {
+        let retry = || {
+            format!(
+                "Point [keys] master_key_file at the cluster's key or a path that does not exist. \
+                 The member was added. Before retrying, retire the unused id on shard 0's leader \
+                 with `kronik cluster leave --lost {} --reason <REASON>`.",
+                res.node
+            )
+        };
         let path = config.keys.master_key_file.clone().ok_or_else(|| {
             coded(
                 ApiError::new(
                     ErrorCode::BadRequest,
                     "the cluster uses a master key file: set [keys] master_key_file",
                 )
-                .with_hint(
-                    "Set [keys] master_key_file to a path that does not exist yet and run \
-                     `kronik cluster join` again. The member was added.",
-                ),
+                .with_hint(retry()),
             )
         })?;
         match std::fs::read_to_string(&path) {
@@ -1122,11 +1133,7 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
                         ErrorCode::BadRequest,
                         format!("{} holds another master key", path.display()),
                     )
-                    .with_hint(
-                        "Point [keys] master_key_file at this cluster's key, or at a path that \
-                         does not exist yet. The member was added; running join again asks for \
-                         the same id.",
-                    ),
+                    .with_hint(retry()),
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1352,8 +1359,8 @@ fn leave_gave_up(node: NodeId) -> ApiError {
         format!("could not confirm that member {node} left every shard after 3 minutes"),
     )
     .with_hint(
-        "Keep the daemon running and retry `kronik cluster leave`. Check the shard leaders \
-         with `kronik cluster status` on the remaining members.",
+        "Keep the daemon running and retry the same `kronik cluster leave` command. \
+         Check the shard leaders with `kronik cluster status` on the remaining members.",
     )
 }
 
@@ -1387,7 +1394,7 @@ fn leave_turn(
             ApiError::new(
                 ErrorCode::BadRequest,
                 format!(
-                    "the member's daemon at {addr} refused to leave ({code}): {}",
+                    "the daemon at {addr} refused the leave request ({code}): {}",
                     String::from_utf8_lossy(&body).trim()
                 ),
             )
@@ -1395,8 +1402,7 @@ fn leave_turn(
         )),
         Err(e) if wait.answered => {
             let line = format!(
-                "the member's daemon at {addr} stopped answering ({e}); waiting for it to come \
-                 back after it hands over shard 0"
+                "the member's daemon at {addr} stopped answering ({e}); waiting for it to come back"
             );
             LeaveTurn::Again {
                 say: say(wait, &line),
@@ -1406,7 +1412,7 @@ fn leave_turn(
     }
 }
 
-/// Asks this member's daemon to leave until every shard has taken it out.
+/// Asks the local daemon until every shard has taken the member out.
 async fn leave(args: LeaveArgs) -> anyhow::Result<()> {
     use prost::Message as _;
     let audit = audit_of(&args.mutation)?;
@@ -1415,9 +1421,32 @@ async fn leave(args: LeaveArgs) -> anyhow::Result<()> {
     let member = require_member(&dir)?;
     let tls = transport::client_config(&identity(&dir)?)?;
     let local = loopback(&member.listen);
+    let target = args.lost.unwrap_or(member.node);
+    let path = match args.lost {
+        Some(id) if id == member.node => {
+            return Err(coded(
+                ApiError::new(ErrorCode::BadRequest, "--lost cannot name this member")
+                    .with_hint("For a running member, use `kronik cluster leave` without --lost."),
+            ));
+        }
+        Some(id) => format!("/leave-lost/{id}"),
+        None => "/leave".to_owned(),
+    };
     if args.mutation.dry_run {
         let status = member_status(&local, tls).await?;
-        print!("{}", leave_plan(&status, &member));
+        if let Some(id) = args.lost {
+            let (has, _) = shards_of(&status, id);
+            println!(
+                "Dry run: would retire lost member {id} from cluster {}. Fence it first; \
+                 never restart its old disk.\nIn this member's view, in {} shard(s): {}\n\
+                 Nothing was written.",
+                member.cluster_id,
+                has.len(),
+                ranges(&has)
+            );
+        } else {
+            print!("{}", leave_plan(&status, &member));
+        }
         return Ok(());
     }
     // The record that marks the member removed keeps this audit.
@@ -1427,10 +1456,18 @@ async fn leave(args: LeaveArgs) -> anyhow::Result<()> {
         let turn = leave_turn(
             &mut wait,
             &local,
-            transport::call(&local, tls.clone(), "/leave", body.clone()).await,
+            transport::call(&local, tls.clone(), &path, body.clone()).await,
         );
         match turn {
             LeaveTurn::Left => {
+                if let Some(id) = args.lost {
+                    println!(
+                        "lost member {id} left cluster {}; keep it fenced. Join a replacement \
+                         from an empty directory for a fresh id.",
+                        member.cluster_id
+                    );
+                    return Ok(());
+                }
                 println!(
                     "member {} left cluster {}; stop its daemon. Its data directory keeps the \
                      cluster's data up to now and does not run as a node of its own.",
@@ -1447,7 +1484,7 @@ async fn leave(args: LeaveArgs) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    Err(coded(leave_gave_up(member.node)))
+    Err(coded(leave_gave_up(target)))
 }
 
 /// The shards whose group has member `me`, and those of them it leads, as
@@ -3241,6 +3278,9 @@ impl Handler for MemberHandler {
                 ("/barrier", Some(_)) => take_report(&member, &reports, body),
                 ("/pace", Some(_)) => pace(&pacer, || led_term(&member), body).await,
                 ("/leave", Some(from)) if from == me => leaving(&member, me, &links, body).await,
+                (p, Some(from)) if from == me && p.starts_with("/leave-lost/") => {
+                    leave_lost(&member, &links, &p["/leave-lost/".len()..], body).await
+                }
                 ("/remove", Some(from)) => remove(&member, from, body).await,
                 _ => Ok((404, Bytes::new())),
             };
@@ -3277,14 +3317,27 @@ async fn handle_join(
         ));
     }
     // The id is chosen where it is recorded, one join at a time (#1172).
-    let node = member
+    let node = match member
         .add(
             req.advertise.clone(),
             req.gateway.clone(),
             req.audit.map(pb::Audit::from),
         )
         .await
-        .map_err(|e| anyhow!("adding the member at {}: {e}", req.advertise))?;
+    {
+        Ok(id) => id,
+        Err(AddError::AddressInUse(id)) => {
+            return Ok((
+                400,
+                Bytes::from(format!(
+                    "{} belongs to member {id}; for a lost disk, fence that member and run \
+                 `kronik cluster leave --lost {id} --reason <REASON>` on shard 0's leader first",
+                    req.advertise
+                )),
+            ));
+        }
+        Err(e) => return Err(anyhow!("adding the member at {}: {e}", req.advertise)),
+    };
     let (cert, key) = issue(cluster_id, &read(dir, "ca.key")?, node)?;
     let master_key = match master {
         Some(path) => Some(
@@ -3620,7 +3673,61 @@ async fn leaving(
     if leader.is_some_and(|l| l.node == me) {
         return Ok((202, Bytes::from_static(b"handing over shard 0")));
     }
-    let waiting = unconfirmed_shards(member, me, links).await;
+    confirm_removal(member, me, links).await
+}
+
+/// Only the local CLI on shard 0's leader can retire a lost id. Neither a
+/// join token nor another member's `/remove` can evict a third party. An
+/// inactive peer can be partitioned, so the operator must fence it first.
+async fn leave_lost(
+    member: &Member,
+    links: &Links,
+    id: &str,
+    body: Bytes,
+) -> anyhow::Result<(u16, Bytes)> {
+    let Ok(node) = id.parse::<NodeId>() else {
+        return Ok((400, Bytes::from_static(b"expected a member id")));
+    };
+    if node == member.id {
+        return Ok((400, Bytes::from_static(b"--lost cannot name this member")));
+    }
+    let Some(audit) = leaving_audit(&body)? else {
+        return Ok((400, Bytes::from_static(b"--lost needs an audit")));
+    };
+    let status = member.status();
+    if status.role != Some(Role::Leader) || !status.ready {
+        return Ok((
+            400,
+            Bytes::from_static(b"run --lost on the leader of shard 0"),
+        ));
+    }
+    let Some(removed) = member.members().get(&node).map(|m| m.removed) else {
+        return Ok((400, Bytes::from(format!("member {node} is unknown"))));
+    };
+    if !removed {
+        if status.peers.iter().any(|p| p.id == node && p.active) {
+            return Ok((
+                400,
+                Bytes::from(format!(
+                    "member {node} was recently active; fence it and wait until it is no longer live"
+                )),
+            ));
+        }
+        member
+            .remove(node, Some(audit))
+            .await
+            .map_err(|e| anyhow!(e))?;
+        return Ok((202, Bytes::from(format!("removing lost member {node}"))));
+    }
+    confirm_removal(member, node, links).await
+}
+
+async fn confirm_removal(
+    member: &Member,
+    node: NodeId,
+    links: &Links,
+) -> anyhow::Result<(u16, Bytes)> {
+    let waiting = unconfirmed_shards(member, node, links).await;
     if waiting == 0 {
         Ok((200, Bytes::new()))
     } else {
@@ -6063,6 +6170,7 @@ mod tests {
             config: PathBuf::from("unused.toml"),
         };
         let leave = || LeaveArgs {
+            lost: None,
             config: config(),
             mutation: reasoned(),
         };
@@ -6233,6 +6341,7 @@ mod tests {
         .unwrap();
         let started = std::time::Instant::now();
         let err = leave(LeaveArgs {
+            lost: None,
             config: ConfigArg {
                 config: config_path,
             },
@@ -6427,9 +6536,8 @@ mod tests {
     }
 
     /// #1172: two `/join` requests that overlap, from two addresses, get an
-    /// id each, and a certificate for it; the book gives each id to its
-    /// address, and a node that joins again from its address gets its id
-    /// back.
+    /// id each, and a certificate for it. A duplicate cannot claim either
+    /// identity, even while the member is only a learner (#1869).
     #[tokio::test(flavor = "multi_thread")]
     async fn joins_that_overlap_get_an_id_each() {
         let dir = tempfile::tempdir().unwrap();
@@ -6440,8 +6548,13 @@ mod tests {
         assert_eq!((two.node, three.node), (2, 3));
         assert_eq!((named(&two), named(&three)), (Some(2), Some(3)));
 
-        let again = join("two.test:7480").await;
-        assert_eq!(again.node, 2, "a rejoin from the same address");
+        let last = member.status().last;
+        let token = make_token(dir.path(), &file, Duration::from_secs(60)).unwrap();
+        let (status, reply) =
+            ask_with_token(&member, dir.path(), &file, "two.test:7480", token).await;
+        assert_eq!(status, 400);
+        assert!(String::from_utf8_lossy(&reply).contains("belongs to member 2"));
+        assert_eq!(member.status().last, last);
         // The last join chose from a book that had read those before it.
         let book = member.members();
         let addresses: Vec<&str> = book.values().map(|m| m.address.as_str()).collect();
@@ -6600,6 +6713,7 @@ mod tests {
                     dry_run,
                 };
                 let leave = leave(LeaveArgs {
+                    lost: None,
                     config: ConfigArg {
                         config: config.clone(),
                     },
@@ -6631,6 +6745,7 @@ mod tests {
             dry_run: false,
         };
         let leave = leave(LeaveArgs {
+            lost: None,
             config: ConfigArg {
                 config: config.clone(),
             },

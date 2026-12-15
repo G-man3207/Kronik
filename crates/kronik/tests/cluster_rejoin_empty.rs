@@ -1,6 +1,6 @@
 //! Members of the real binary on this machine that leave and join again. A
 //! member whose data directory was emptied joins again from the same
-//! address, gets its member id back, and receives the log from the leader
+//! address with a fresh id (#1869), and receives the log from the leader
 //! that had matched the old one (#1184). A member that leaves is told so
 //! once every shard has taken it out (#1190).
 
@@ -55,11 +55,15 @@ impl Member {
         command
     }
 
-    fn enter(&self, command: &str, arguments: &[&str]) -> common::Out {
+    fn try_enter(&self, command: &str, arguments: &[&str]) -> common::Out {
         let mut args = vec![command, "--advertise", &self.address];
         args.extend(["--listen", &self.address, "--reason", "a test member"]);
         args.extend(arguments);
-        let out = common::Out::from(self.cluster(&args).output().unwrap());
+        common::Out::from(self.cluster(&args).output().unwrap())
+    }
+
+    fn enter(&self, command: &str, arguments: &[&str]) -> common::Out {
+        let out = self.try_enter(command, arguments);
         assert_eq!(out.code, 0, "cluster {command}: {out:?}");
         out
     }
@@ -146,7 +150,7 @@ fn held(status: &Value) -> Result<u64, String> {
         .ok_or_else(|| status.to_string())
 }
 
-/// How far member 3 is behind shard 0's commit, as the leader reports it.
+/// How far a member is behind shard 0's commit, as the leader reports it.
 fn lag_of(status: &Value, id: u64) -> Result<u64, String> {
     status["members"]
         .as_array()
@@ -397,7 +401,8 @@ fn a_member_that_leaves_is_told_once_every_shard_took_it_out() {
 #[test]
 fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
     let root = root();
-    let mut members = three_members(root.path(), "1");
+    // Lose the leader of shard 2, not just a follower of shard 0.
+    let mut members = four_shards(root.path());
     let (before, term) = until(&mut members, "member 3 has the log", |members| {
         let (leader, third) = (members[0].status()?, members[2].status()?);
         let (held_l, held_3) = (held(&leader)?, held(&third)?);
@@ -408,64 +413,130 @@ fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
             .ok_or_else(|| format!("leader {held_l} member {who:?}, member 3 {held_3}"))
     });
 
+    let leave = |node| ["leave", "--lost", node, "--reason", "lost disk"];
+    for (caller, id, why) in [
+        (0, "1", "this member"),
+        (0, "99", "unknown"),
+        (0, "3", "recently active"),
+        (1, "3", "leader of shard 0"),
+    ] {
+        let out = common::Out::from(members[caller].cluster(&leave(id)).output().unwrap());
+        assert_ne!(out.code, 0, "{out:?}");
+        assert!(out.stderr.contains(why), "{out:?}");
+    }
+
     members[2].kill();
     let data = members[2].dir.join("data");
     std::fs::remove_dir_all(&data).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let token = common::Out::from(members[0].cluster(&["token"]).output().unwrap());
     assert_eq!(token.code, 0, "cluster token: {token:?}");
-    let joined = members[2].enter("join", &[token.stdout.trim()]);
-    assert!(
-        joined.stdout.contains("as member 3"),
-        "rejoin did not keep the id: {joined:?}"
+    // A join token cannot take over a voter, even if it is offline.
+    let refused = members[2].try_enter("join", &[token.stdout.trim()]);
+    assert_ne!(refused.code, 0, "{refused:?}");
+    assert!(refused.stderr.contains("member 3"), "{refused:?}");
+    assert!(!data.join("cluster/member.json").exists());
+
+    let mut plan = members[0].cluster(&leave("3"));
+    let plan = common::Out::from(plan.arg("--dry-run").output().unwrap());
+    assert_eq!(plan.code, 0, "{plan:?}");
+    assert!(plan.stdout.contains("lost member 3"), "{plan:?}");
+    until(
+        &mut members,
+        "the leader stops hearing member 3",
+        |members| {
+            let status = members[0].status()?;
+            let third = &status["members"][2];
+            assert_eq!(third["persisted_phase"], "ACTIVE", "{status}");
+            (third["live"] == false)
+                .then_some(())
+                .ok_or_else(|| status.to_string())
+        },
     );
+    // A retry after a lost reply must also confirm removal, not append a
+    // second retirement or affect another member at the address.
+    for _ in 0..2 {
+        let out = common::Out::from(members[0].cluster(&leave("3")).output().unwrap());
+        assert_eq!(out.code, 0, "{out:?}");
+    }
+    let socket = members[0].dir.join("api.sock");
+    let (code, page) =
+        common::try_api(&socket, "GET", "/v1/audit?limit=1000", &Value::Null, None).unwrap();
+    assert_eq!(code, 200, "{page}");
+    let mut leaves = page["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["action"] == "cluster.leave");
+    let line = leaves.next().unwrap();
+    assert_eq!(line["details"]["node"], 3);
+    assert_eq!(line["reason"], "lost disk");
+    assert!(leaves.next().is_none());
+    let joined = members[2].enter("join", &[token.stdout.trim()]);
+    assert!(joined.stdout.contains("as member 4"), "{joined:?}");
+    let status = members[0].status().unwrap();
+    let local = &status["metadata"]["local"];
+    assert_eq!(local["voters"], serde_json::json!([1, 2]), "{status}");
+    assert_eq!(local["learners"], serde_json::json!([4]), "{status}");
+    assert_eq!(status["members"][2]["persisted_phase"], "REMOVED");
     members[2].run();
 
     let mut low_lag = 0u32;
-    let mut heard = false;
-    until(&mut members, "member 3 has the log again", |members| {
+    until(&mut members, "member 4 has the log again", |members| {
         let leader = members[0].status()?;
         let third = members[2].status()?;
-        let (held_l, held_3) = (held(&leader)?, held(&third)?);
+        let (held_l, held_4) = (held(&leader)?, held(&third)?);
         let commit = leader["metadata"]["local"]["commit_index"]
             .as_u64()
             .ok_or_else(|| leader.to_string())?;
-        let lag = lag_of(&leader, 3)?;
+        let lag = lag_of(&leader, 4)?;
         let who = leader["metadata"]["leader_member_id"].as_u64();
         let term_now = leader["metadata"]["local"]["term"].as_u64();
         if who != Some(1) || term_now != Some(term) {
             panic!("leader changed: member {who:?} term {term_now:?}, was member 1 term {term}");
         }
-        let live = leader["members"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|m| m["member_id"] == 3)
-            .and_then(|m| m["live"].as_bool())
-            .unwrap_or(false);
-        heard |= live;
-        // `metadata_lag` is the commit minus the matched index. A match
-        // point left over from the old disk makes this smaller than the
-        // entries the member lacks. Count only after the leader has heard
-        // from the new process: before that the old match point is all it
-        // has.
-        if heard && held_3.saturating_add(lag).saturating_add(1) < commit {
+        // A new identity starts with no match. Its lag must not inherit
+        // the old disk's acknowledged entries (#1184).
+        if held_4.saturating_add(lag).saturating_add(1) < commit {
             low_lag += 1;
             if low_lag > 30 {
                 panic!(
-                    "lag {lag} is smaller than the entries member 3 lacks \
-                     (commit {commit}, holds {held_3}, leader holds {held_l})"
+                    "lag {lag} is smaller than the entries member 4 lacks \
+                     (commit {commit}, holds {held_4}, leader holds {held_l})"
                 );
             }
         } else {
             low_lag = 0;
         }
-        (held_l >= before && held_3 == held_l && lag == 0)
+        (held_l >= before && held_4 == held_l && lag == 0)
             .then_some(())
             .ok_or_else(|| {
                 format!(
-                    "leader {held_l} (was {before}), member 3 {held_3}, lag {lag}, commit {commit}"
+                    "leader {held_l} (was {before}), member 4 {held_4}, lag {lag}, commit {commit}"
                 )
             })
+    });
+
+    // As in the recovery guide, check each shard on its own leader.
+    until(&mut members, "member 4 votes on every shard", |members| {
+        let mut ready = [false; 4];
+        for member in members {
+            let status = member.status()?;
+            for shard in status["shards"].as_array().unwrap() {
+                let local = &shard["local"];
+                if local["role"] == "LEADER" {
+                    ready[shard["shard_id"].as_u64().unwrap() as usize] = local["voters"]
+                        == serde_json::json!([1, 2, 4])
+                        && local["configuration_index"].as_u64().unwrap()
+                            <= local["commit_index"].as_u64().unwrap()
+                        && shard["under_replicated"] == false;
+                }
+            }
+        }
+        ready
+            .into_iter()
+            .all(|ok| ok)
+            .then_some(())
+            .ok_or_else(|| format!("ready shards: {ready:?}"))
     });
 }
