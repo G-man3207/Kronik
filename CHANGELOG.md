@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Sandbox fork copies share disk admission with foreign adds and starts
+  (#1901).** With `[log] disk_reserve` set, each copy checks fresh free
+  space at its destination. If another copy or an image write took the
+  room, the diff shows the actor as `recorded` and names `disk_reserve`.
+
 - **Go actors use Go 1.27.5 (#1883).** TinyGo now builds `encoding/json`
   with the fix for GO-2026-7038. Run `scripts/install-sdk-tools.sh --only go`,
   then rebuild and redeploy existing Go actors to pick up the fix.

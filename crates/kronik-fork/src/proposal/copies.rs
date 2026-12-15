@@ -121,17 +121,8 @@ impl Proposals {
                 )));
                 continue;
             };
-            // The copy's disk is a copy of the checkpoint's data: not when it
-            // would not fit above `[log] disk_reserve`.
-            if let Some(room) = self.node.disk_budget()
-                && ck.bytes > room
-            {
-                info.push(recorded(format!(
-                    "the copy needs {} bytes, more than the {room} bytes free above [log] disk_reserve",
-                    ck.bytes
-                )));
-                continue;
-            }
+            // The host checks the room at the destination under the same
+            // lock as image fetches and unpacks, not on the node's last reading.
             let spec = CopySpec {
                 fork: id.to_owned(),
                 name: name.clone(),

@@ -97,9 +97,9 @@ pub(crate) struct Ctx {
     pub fetch: FetchOptions,
     pub microvm_dir: PathBuf,
     pub disk_reserve: u64,
-    /// Adds and starts can spend space on the same disk (#1789, #1892).
-    /// Take this before `fetching` and hold it through the last image write.
-    pub image_admission: tokio::sync::Mutex<()>,
+    /// Adds, starts and fork copies can spend space on the same disk.
+    /// Take this before `fetching` and hold it through the last write.
+    pub image_admission: Arc<tokio::sync::Mutex<()>>,
     /// `[foreign] pull_timeout`.
     pub pull_timeout: Duration,
     /// `[foreign] start_timeout`.
@@ -158,22 +158,21 @@ impl Drop for FetchGuard<'_> {
 }
 
 impl Ctx {
-    /// With a reserve, check and write one image at a time so the next add
-    /// or start sees the space left by the previous one.
-    pub async fn admit_image(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    /// With a reserve, check and write one image or fork copy at a time.
+    /// An owned guard can follow a blocking copy even if its caller goes away.
+    pub async fn admit_image(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         if self.disk_reserve == 0 {
             return None;
         }
-        Some(self.image_admission.lock().await)
+        Some(self.image_admission.clone().lock_owned().await)
     }
 
-    /// Read the room for new layers on the blob store's file system after
-    /// admission. The node's periodic reading may be for a different disk.
-    pub async fn fetch_budget(&self) -> Result<Option<u64>, String> {
+    /// Read the room on the destination's file system after admission.
+    /// The node's periodic reading may be stale or for a different disk.
+    pub async fn write_budget(&self, dir: PathBuf) -> Result<Option<u64>, String> {
         if self.disk_reserve == 0 {
             return Ok(None);
         }
-        let dir = self.paths.blobs();
         let free = async {
             self.env.fs.create_dir_all(dir.clone()).await?;
             self.env.fs.available(dir.clone()).await
@@ -1190,7 +1189,7 @@ async fn refetch(
     image: ImageRef,
     digest: &str,
 ) -> Result<(), String> {
-    let budget = ctx.fetch_budget().await?;
+    let budget = ctx.write_budget(ctx.paths.blobs()).await?;
     let resolved = match image {
         ImageRef::Registry {
             registry,

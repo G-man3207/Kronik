@@ -197,6 +197,8 @@ systemd and stays.
   through the unpack, keeping refetched blobs in temporary files until
   the rootfs fits. A failed unpack drops those files, not shared blobs.
   A start with a current bundle and all its blobs skips the lock.
+  Forks take the same lock while checking and copying checkpoint data
+  to their sandboxes (m14-foreign-forks §4).
   Owners and modes come from the tar headers, without setuid and setgid
   (the sticky bit stays): a foreign actor needs neither, and no setid file
   comes from an image (ADR 0027).

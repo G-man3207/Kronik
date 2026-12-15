@@ -327,6 +327,7 @@ impl Foreign {
         {
             return Err("microVM checkpoint tools, host kernel/CPU or immutable root do not match; use its recorded fork mode on a different host".into());
         }
+        let admission = self.ctx.admit_image().await;
         let parent = spec.dir.clone();
         env.blocking("foreign-vm-copy-root", move || private_dir(&parent))
             .await
@@ -355,39 +356,34 @@ impl Foreign {
         let key = copy_key(&spec.fork, &spec.name);
         let id = format!("kronik-copy-{key}");
         let directory = spec.dir.join(&key);
-        let pending = directory.clone();
-        let mut pending = env
-            .blocking("foreign-vm-copy-private", move || {
-                RemoveDirOnDrop::create(pending)
-            })
-            .await
-            .ok_or("private copy task dropped")?
-            .map_err(|e| e.to_string())?;
         let destination = directory.clone();
         let source = checkpoint.clone();
-        env.blocking("foreign-vm-copy-backing", move || -> io::Result<()> {
-            private_dir(&destination.join("out"))?;
-            crate::microvm_sys::copy_reserved(
-                &source.join("data.ext4"),
-                &destination.join("data.ext4"),
-            )?;
-            crate::microvm_sys::copy(
-                &source.join("image/root.ext4"),
-                &destination.join("root.ext4"),
-            )?;
-            crate::microvm_sys::copy(
-                &source.join("image/memory"),
-                &destination.join("out/restore.mem"),
-            )?;
-            crate::microvm_sys::copy(
-                &source.join("image/state"),
-                &destination.join("out/restore.state"),
-            )?;
-            Ok(())
-        })
-        .await
-        .ok_or("microVM copy backing task dropped")?
-        .map_err(|e| e.to_string())?;
+        let mut pending = env
+            .blocking("foreign-vm-copy-backing", move || -> io::Result<_> {
+                let _admission = admission;
+                let pending = RemoveDirOnDrop::create(destination.clone())?;
+                private_dir(&destination.join("out"))?;
+                crate::microvm_sys::copy_reserved(
+                    &source.join("data.ext4"),
+                    &destination.join("data.ext4"),
+                )?;
+                crate::microvm_sys::copy(
+                    &source.join("image/root.ext4"),
+                    &destination.join("root.ext4"),
+                )?;
+                crate::microvm_sys::copy(
+                    &source.join("image/memory"),
+                    &destination.join("out/restore.mem"),
+                )?;
+                crate::microvm_sys::copy(
+                    &source.join("image/state"),
+                    &destination.join("out/restore.state"),
+                )?;
+                Ok(pending)
+            })
+            .await
+            .ok_or("microVM copy backing task dropped")?
+            .map_err(|e| e.to_string())?;
         let config_bytes = fs::read(checkpoint.join("config.json")).map_err(|e| e.to_string())?;
         let config = crate::microvm::guest_config(&config_bytes, meta.port as u16, &spec.name)?;
         let root = self.ctx.paths.run.join("microvm").join(&id).join("jail");

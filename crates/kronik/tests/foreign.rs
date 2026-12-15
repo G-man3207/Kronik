@@ -1421,21 +1421,22 @@ fn foreign_add_from_a_registry_and_by_ref_name() {
     }
 }
 
-/// A file system of its own so the room above the reserve moves only
-/// with image writes, not with the log or other tests.
+/// A file system of its own so other tests cannot change the room above
+/// the reserve. Mount just the image store or the whole data directory.
 struct ImageDisk {
     dir: Cleanup,
     images: PathBuf,
+    mount: PathBuf,
 }
 
 impl Drop for ImageDisk {
     fn drop(&mut self) {
-        let _ = Command::new("umount").arg(&self.images).status();
+        let _ = Command::new("umount").arg(&self.mount).status();
     }
 }
 
 impl ImageDisk {
-    fn new() -> Self {
+    fn new(at: &str) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("kronik-room-")
             .tempdir_in("/var/tmp")
@@ -1443,11 +1444,12 @@ impl ImageDisk {
             .keep();
         let dir = Cleanup(dir);
         let images = dir.0.join("data/foreign");
-        std::fs::create_dir_all(&images).unwrap();
+        let mount = dir.0.join(at);
+        std::fs::create_dir_all(&mount).unwrap();
         run(Command::new("mount")
             .args(["-t", "tmpfs", "-o", "size=96m", "tmpfs"])
-            .arg(&images));
-        Self { dir, images }
+            .arg(&mount));
+        Self { dir, images, mount }
     }
 
     fn store(&self) -> kronik_foreign::blobs::BlobStore {
@@ -1459,7 +1461,7 @@ impl ImageDisk {
     }
 
     fn free(&self) -> u64 {
-        let s = rustix::fs::statvfs(&self.images).unwrap();
+        let s = rustix::fs::statvfs(&self.mount).unwrap();
         s.f_bavail * s.f_frsize
     }
 }
@@ -1508,6 +1510,109 @@ fn test_images(disk: &ImageDisk) -> [TestImage; 2] {
     })
 }
 
+/// A fork and another fork, then a fork and an add, with room for either
+/// but not both on the same file system (#1901).
+#[test]
+fn sandbox_copies_share_the_room_above_the_disk_reserve() {
+    if !should_run() {
+        return;
+    }
+    let disk = ImageDisk::new("data");
+    let [mut first, second] = test_images(&disk);
+    let mut d = disk.start(0);
+    first.request["fork_mode"] = json!("sandbox");
+    d.ok("POST", "/v1/foreign", first.request);
+    // The copy costs as much as fetching and unpacking the second image.
+    let size = second.layer.size;
+    std::fs::write(
+        disk.images.join("actors/first/data/padding"),
+        vec![1; 2 * size as usize],
+    )
+    .unwrap();
+    d.ok("POST", "/v1/snapshots", json!({"reason": "reserve test"}));
+    let at = newest_checkpoint(&d, "first");
+    assert_ne!(at, 0, "{}", d.serve_log());
+    for name in ["left", "right"] {
+        d.ok(
+            "POST",
+            "/v1/forks",
+            json!({"name": name, "at": at, "reason": "reserve test"}),
+        );
+    }
+    d.term();
+
+    let reserve = disk.free() - 5 * size / 2;
+    let d = disk.start(reserve);
+    let replay = |name: &str| {
+        d.ok(
+            "POST",
+            &format!("/v1/forks/{name}/replay"),
+            json!({"mode": "continuous", "reason": "reserve test"}),
+        );
+        let diff = d.ok("GET", &format!("/v1/forks/{name}/diff"), Value::Null);
+        let actor = &diff["options"]["foreign"][0];
+        if actor["mode"] == "sandbox" {
+            return true;
+        }
+        assert_eq!(actor["mode"], "recorded", "{diff}");
+        assert!(
+            actor["why"].as_str().unwrap().contains("disk_reserve"),
+            "{actor}"
+        );
+        false
+    };
+    let start = &std::sync::Barrier::new(2);
+    let [left, right] = std::thread::scope(|scope| {
+        ["left", "right"]
+            .map(|name| {
+                scope.spawn(move || {
+                    start.wait();
+                    replay(name)
+                })
+            })
+            .map(|thread| thread.join().unwrap())
+    });
+    assert_ne!(left, right, "room for exactly one copy");
+    assert!(disk.free() >= reserve);
+
+    // Delete the winner, then race the other fork against a new layer.
+    let (winner, other) = if left {
+        ("left", "right")
+    } else {
+        ("right", "left")
+    };
+    d.ok(
+        "DELETE",
+        &format!("/v1/forks/{winner}"),
+        json!({"reason": "reserve test"}),
+    );
+    let (copied, (status, body)) = std::thread::scope(|scope| {
+        let copy = scope.spawn(|| {
+            start.wait();
+            replay(other)
+        });
+        start.wait();
+        let added = d.api("POST", "/v1/foreign", second.request.clone());
+        (copy.join().unwrap(), added)
+    });
+    if copied {
+        assert_eq!(status, 503, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("disk_reserve"),
+            "{body}"
+        );
+        assert!(!disk.store().has(&second.layer));
+    } else {
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["foreign"]["status"]["state"], "running", "{body}");
+        disk.store().verify(&second.layer).unwrap();
+    }
+    assert!(disk.free() >= reserve);
+}
+
 /// The two POSTs have room for either new layer, not both. The admitted
 /// actor's own unpack cannot fit in the remaining half a layer either.
 #[test]
@@ -1515,7 +1620,7 @@ fn concurrent_adds_share_the_room_above_the_disk_reserve() {
     if !should_run() {
         return;
     }
-    let disk = ImageDisk::new();
+    let disk = ImageDisk::new("data/foreign");
     let actors = test_images(&disk);
     let store = disk.store();
     let reserve = disk.free() - 3 * actors[0].layer.size / 2;
@@ -1565,7 +1670,7 @@ fn concurrent_starts_share_the_room_above_the_disk_reserve() {
     if !should_run() {
         return;
     }
-    let disk = ImageDisk::new();
+    let disk = ImageDisk::new("data/foreign");
     let actors = test_images(&disk);
     let store = disk.store();
     let mut d = disk.start(0);

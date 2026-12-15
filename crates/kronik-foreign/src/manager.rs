@@ -361,7 +361,7 @@ impl Foreign {
             },
             microvm_dir: cfg.microvm_dir.clone(),
             disk_reserve: cfg.disk_reserve,
-            image_admission: tokio::sync::Mutex::new(()),
+            image_admission: Arc::new(tokio::sync::Mutex::new(())),
             pull_timeout: cfg.pull_timeout,
             start_timeout: cfg.start_timeout,
             cgroup_parent: match &cfg.privilege {
@@ -730,7 +730,7 @@ impl Foreign {
         // until the image is held.
         let _fetching = ctx.fetch_shared().await;
         let budget = ctx
-            .fetch_budget()
+            .write_budget(ctx.paths.blobs())
             .await
             .map_err(|e| ApiError::new(ErrorCode::Unavailable, e))?;
         let resolved = match image {
