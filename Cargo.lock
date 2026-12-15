@@ -2104,6 +2104,7 @@ dependencies = [
  "kronik-proto",
  "libc",
  "oci-client",
+ "reqwest",
  "rustix",
  "rustls",
  "ruzstd",

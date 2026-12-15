@@ -23,6 +23,8 @@ libc = { workspace = true }
 # Registry pulls (the brief names oci-client). rustls without a bundled
 # provider: Kronik installs ring, as everywhere else (no aws-lc C build).
 oci-client = { version = "0.18.0", default-features = false, features = ["rustls-tls-no-provider"] }
+# oci-client buffers manifest responses; read them in bounded chunks instead.
+reqwest = { workspace = true }
 rustls = { workspace = true }
 rustix = { workspace = true }
 # zstd layers, decoded in pure Rust.

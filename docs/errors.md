@@ -747,6 +747,7 @@ Typical causes:
 
 - A registry reference without a digest: use `<registry>/<repo>@sha256:<digest>`. A local OCI layout, `oci-layout:<dir>`, may omit the digest when it holds exactly one image.
 - The registry or the layout directory is unreachable, or the image is private (registry pulls are anonymous in v0.1; copy a private image into a local layout with `skopeo copy`).
+- The registry's response for a manifest or index exceeds 8 MiB. This limit also applies to error responses; increasing `pull_timeout` will not help.
 - A blob does not match its digest or size, the image has no `linux` manifest for this architecture, or a layer has an unsupported media type, escapes the root file system or exceeds the unpack limits.
 
 To fix it, check the reference and the image, then add the foreign actor again:

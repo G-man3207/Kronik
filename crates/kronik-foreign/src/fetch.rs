@@ -1,5 +1,5 @@
 //! Getting an image into the blob store (m7-foreign §4): from a local OCI
-//! image layout or, anonymously, from a registry with `oci-client`.
+//! image layout or, anonymously, from a registry.
 //!
 //! Both paths verify everything themselves. The top-level manifest (or
 //! index) must hash to the pinned digest, an index resolves to its entry for
@@ -324,38 +324,40 @@ pub async fn pull(
     // reqwest uses rustls without a bundled provider; Kronik uses ring
     // everywhere. Installing fails harmlessly when a provider is set.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let protocol = if options.insecure_registries.is_empty() {
-        ClientProtocol::Https
+    let reference = |d: &str| Reference::with_digest(registry.into(), repository.into(), d.into());
+    let root = reference(digest);
+    let host = root.resolve_registry();
+    let insecure = options.insecure_registries.iter().any(|r| r == host);
+    let (scheme, protocol) = if insecure {
+        ("http", ClientProtocol::Http)
     } else {
-        ClientProtocol::HttpsExcept(options.insecure_registries.clone())
+        ("https", ClientProtocol::Https)
     };
-    let client = Client::new(ClientConfig {
+    let config = ClientConfig {
         protocol,
         platform_resolver: None,
         ..ClientConfig::default()
-    });
-    let reference = |d: &str| Reference::with_digest(registry.into(), repository.into(), d.into());
-    let image = format!("{registry}/{repository}@{digest}");
-    client
-        .auth(
-            &reference(digest),
-            &RegistryAuth::Anonymous,
-            RegistryOperation::Pull,
-        )
+    };
+    let http = reqwest::Client::builder()
+        .https_only(!insecure)
+        .user_agent(config.user_agent)
+        .build()
+        .map_err(|e| registry_error("build manifest client", e))?;
+    let client = Client::new(config);
+    let token = client
+        .auth(&root, &RegistryAuth::Anonymous, RegistryOperation::Pull)
         .await
         .map_err(|e| registry_error(&format!("authenticate to {registry}"), e))?;
-
+    let manifests = ManifestClient {
+        http,
+        base: format!("{scheme}://{host}/v2/{repository}/manifests"),
+        token,
+    };
+    let image = format!("{registry}/{repository}@{digest}");
     let mut current = digest.to_string();
     let mut expected_size: Option<u64> = None;
     for _ in 0..=MAX_INDEX_DEPTH {
-        let bytes = manifest(
-            &client,
-            store,
-            &reference(&current),
-            &current,
-            expected_size,
-        )
-        .await?;
+        let bytes = manifest(&manifests, store, &current, expected_size).await?;
         match parse_manifest(&bytes, &current)? {
             Parsed::Index(entries) => {
                 let desc = select_platform(&entries, &current)?;
@@ -445,33 +447,75 @@ fn check_image_size(
     Ok(())
 }
 
+/// `oci-client` buffers the entire manifest response, even on a registry
+/// error. Use its anonymous pull token for a streaming GET instead.
+struct ManifestClient {
+    http: reqwest::Client,
+    base: String,
+    token: Option<String>,
+}
+
+impl ManifestClient {
+    async fn get(&self, digest: &str) -> Result<Vec<u8>, ImageError> {
+        let url = format!("{}/{digest}", self.base);
+        let mut request = self
+            .http
+            .get(&url)
+            .header(http::header::ACCEPT, ACCEPTED_MANIFESTS.join(", "));
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let failure =
+            |e: reqwest::Error| registry_error(&format!("fetch manifest {url}"), e.without_url());
+        let too_large = || invalid(format!("manifest {digest} is too large"));
+        let mut response = request.send().await.map_err(failure)?;
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_JSON_BYTES)
+        {
+            return Err(too_large());
+        }
+        // Count error bodies too, but never keep them or report their contents.
+        let status = response.status();
+        let mut bytes = Vec::new();
+        let mut remaining = MAX_JSON_BYTES;
+        while let Some(chunk) = response.chunk().await.map_err(failure)? {
+            remaining = remaining
+                .checked_sub(chunk.len() as u64)
+                .ok_or_else(too_large)?;
+            if status == http::StatusCode::OK {
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        if status != http::StatusCode::OK {
+            return Err(registry_error(&format!("fetch manifest {url}"), status));
+        }
+        Ok(bytes)
+    }
+}
+
 /// Returns the verified manifest or index `digest`, from the store when it
 /// is there, else from the registry (then it is stored).
 async fn manifest(
-    client: &Client,
+    client: &ManifestClient,
     store: &BlobStore,
-    reference: &Reference,
     digest: &str,
     expected_size: Option<u64>,
 ) -> Result<Vec<u8>, ImageError> {
-    let path = store.path(digest)?;
-    if let Ok(bytes) = tokio::fs::read(&path).await
-        && sha256_digest(&bytes) == digest
-        && expected_size.is_none_or(|s| s == bytes.len() as u64)
-    {
-        return Ok(bytes);
+    // The store also holds layers: a requested digest need not name a small file.
+    if let Ok(file) = tokio::fs::File::open(store.path(digest)?).await {
+        let mut cached = Vec::new();
+        let mut reader = file.take(MAX_JSON_BYTES + 1);
+        if reader.read_to_end(&mut cached).await.is_ok()
+            && cached.len() as u64 <= MAX_JSON_BYTES
+            && expected_size.is_none_or(|s| s == cached.len() as u64)
+            && sha256_digest(&cached) == digest
+        {
+            return Ok(cached);
+        }
     }
-    // shortcut: oci-client withholds a manifest whose Docker-Content-Digest
-    // disagrees with the body, so a matching manifest is still refused; upgrade
-    // when the client returns those bytes for the local hash to accept.
-    let (bytes, _registry_digest) = client
-        .pull_manifest_raw(reference, &RegistryAuth::Anonymous, &ACCEPTED_MANIFESTS)
-        .await
-        .map_err(|e| registry_error(&format!("fetch manifest {reference}"), e))?;
+    let bytes = client.get(digest).await?;
     let size = bytes.len() as u64;
-    if size > MAX_JSON_BYTES {
-        return Err(invalid(format!("manifest {digest} is too large")));
-    }
     let desc = Descriptor {
         media_type: String::new(),
         digest: digest.to_string(),
@@ -479,7 +523,7 @@ async fn manifest(
     };
     check(&desc, size, &sha256_digest(&bytes))?;
     write_verified(store, &desc, &bytes).await?;
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Writes bytes that were verified against `desc` into the store.
@@ -1059,6 +1103,104 @@ mod tests {
         assert_eq!(names(&store.dir()).len(), 3);
     }
 
+    /// Never finish the response: either announce too many bytes and wait,
+    /// or send one byte over the limit and withhold the terminating chunk.
+    async fn unfinished_manifest(
+        listener: tokio::net::TcpListener,
+        digest: &str,
+        status: &str,
+        chunked: bool,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut conn).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            if request.starts_with("GET /v2/ ") {
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                continue;
+            }
+            assert!(request.starts_with(&format!("GET /v2/img/manifests/{digest} ")));
+            if chunked {
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n{MAX_JSON_BYTES:x}\r\n"
+                );
+                conn.write_all(head.as_bytes()).await.unwrap();
+                let mut body = tokio::io::repeat(b' ').take(MAX_JSON_BYTES);
+                tokio::io::copy(&mut body, &mut conn).await.unwrap();
+                conn.write_all(b"\r\n1\r\nx\r\n").await.unwrap();
+            } else {
+                let size = MAX_JSON_BYTES + 1;
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {size}\r\n\r\n");
+                conn.write_all(head.as_bytes()).await.unwrap();
+            }
+            assert_eq!(conn.read(&mut [0]).await.unwrap(), 0);
+            return;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test without an Env: tokio's timer
+    async fn pull_bounds_unfinished_manifest_and_error_bodies() {
+        for status in ["200 OK", "404 Not Found"] {
+            for chunked in [true, false] {
+                let tmp = temp_dir();
+                let store = BlobStore::new(tmp.path().join("blobs"));
+                let digest = sha256_digest(b"manifest");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let registry = listener.local_addr().unwrap().to_string();
+                let serve = unfinished_manifest(listener, &digest, status, chunked);
+                let pull = pull_pin(&store, &registry, &digest);
+                let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(serve, pull)
+                })
+                .await
+                .expect("the pull must stop without an end to the response");
+                let err = result.unwrap_err();
+                assert!(matches!(err, ImageError::Invalid(_)), "{status}: {err}");
+                assert_eq!(err.to_string(), format!("manifest {digest} is too large"));
+                assert!(names(&store.dir()).is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_does_not_use_a_large_cached_blob_as_a_manifest() {
+        let tmp = temp_dir();
+        let store = BlobStore::new(tmp.path().join("blobs"));
+        let bytes = vec![0; MAX_JSON_BYTES as usize + 1];
+        let digest = sha256_digest(&bytes);
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(store.path(&digest).unwrap(), bytes).unwrap();
+        // A cache miss, not an attempt to parse the blob as JSON.
+        let registry = serve([]);
+        let err = pull_pin(&store, &registry, &digest).await.unwrap_err();
+        assert!(err.to_string().contains("404 Not Found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pull_accepts_a_manifest_exactly_at_the_limit() {
+        let tmp = temp_dir();
+        let image = packed_image(&tmp);
+        let mut manifest = image.manifest;
+        manifest.resize(MAX_JSON_BYTES as usize, b' ');
+        let digest = sha256_digest(&manifest);
+        let registry = serve([
+            honest(&digest, &manifest, MEDIA_MANIFEST),
+            honest(&image.config_digest, &image.config, MEDIA_CONFIG),
+            honest(&image.layer_digest, &image.layer, MEDIA_LAYER_GZIP),
+        ]);
+        let store = BlobStore::new(tmp.path().join("blobs"));
+        pull_pin(&store, &registry, &digest).await.unwrap();
+        Image::open(&store, &digest).unwrap();
+    }
+
     #[tokio::test]
     async fn pull_refuses_a_manifest_that_does_not_match_the_pinned_digest() {
         let tmp = temp_dir();
@@ -1145,8 +1287,8 @@ mod tests {
         assert!(store.has(&opened.layers[0]));
     }
 
-    /// oci-client accepts this manifest: the digest matches and it does not
-    /// check size. Deleting `check` in `manifest` would store it and succeed.
+    /// The digest matches. Deleting `check` in `manifest` would store the
+    /// nested manifest despite its size and succeed.
     #[tokio::test]
     async fn pull_refuses_a_nested_manifest_whose_size_is_not_its_descriptor() {
         let tmp = temp_dir();

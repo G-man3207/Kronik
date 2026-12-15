@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Foreign image pulls stop at the manifest size limit (#1876).**
+  `foreign add` and automatic refetches now reject a registry response
+  over 8 MiB while reading the manifest or index, even for an error
+  response or a stream that never ends.
+
 - **A failed local snapshot listing no longer deletes backups (#1870).**
   If the shipper cannot read the snapshot directory or a manifest, it
   leaves the bucket's snapshots in place and retries next round. The blob
