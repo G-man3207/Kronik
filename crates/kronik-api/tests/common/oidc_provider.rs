@@ -183,11 +183,19 @@ impl OwnedOidc {
     /// Login redirect, authorize, and the callback response. Does not require
     /// the callback to succeed: a rejected ID token answers here.
     pub fn exchange(&mut self) -> Value {
-        let origin = self.origin.clone();
-        let start = self.request("GET", &format!("{origin}/v1/auth/login"), json!({}), None);
+        self.exchange_from("/v1/auth/login")
+    }
+
+    pub fn exchange_from(&mut self, path: &str) -> Value {
+        let start = self.request("GET", &format!("{}{path}", self.origin), json!({}), None);
         assert_eq!(start["status"], 303, "OIDC login did not redirect");
         let bound = cookie(&start, "__Host-kronik-login");
-        let authorize = self.request("GET", &header(&start, "location"), json!({}), None);
+        let location = header(&start, "location");
+        assert!(
+            !location.contains("view="),
+            "the UI view reached the issuer"
+        );
+        let authorize = self.request("GET", &location, json!({}), None);
         assert_eq!(authorize["status"], 302, "OIDC authorize did not redirect");
         self.request(
             "GET",

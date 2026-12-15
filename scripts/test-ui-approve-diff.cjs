@@ -11,6 +11,8 @@
  * hash, and a real promote saves a caught-up diff before it answers
  * APPROVAL_REQUIRED. A second person's promote reaches it from outside this
  * page, which then has no signal at all.
+ * A short OIDC session also exercises signing back in from the warning
+ * and after a refused approval. Both must fetch the current diff (#1881).
  * Run: node scripts/test-ui-approve-diff.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -23,6 +25,7 @@ const { spawn } = require('node:child_process');
 
 const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
 
+const ID = 'p-012345abcdef';
 const READ = `b3:${'1'.repeat(64)}`;
 const CAUGHT_UP = `b3:${'2'.repeat(64)}`;
 const policy = { outcome: 'require_approval', fired: [{ name: 'any-change', action: 'require_approval' }], errors: [] };
@@ -44,18 +47,21 @@ function answer(post) {
     }
     // Catch-up built another diff and saved it before this refusal.
     held = CAUGHT_UP;
-    return refusal(403, 'APPROVAL_REQUIRED', 'proposal p-1 needs an approval for this diff (fired: any-change); run: kronik approve p-1 --reason \'...\'', 'Read the diff, then run `kronik approve <proposal> --reason \'...\'`.');
+    return refusal(403, 'APPROVAL_REQUIRED', `proposal ${ID} needs an approval for this diff (fired: any-change); run: kronik approve ${ID} --reason '...'`, 'Read the diff, then run `kronik approve <proposal> --reason \'...\'`.');
   }
   assert.equal(post.route, 'approve');
   if (body.diff_hash !== undefined && body.diff_hash !== held) {
-    return refusal(409, 'APPROVAL_DIFF_MISMATCH', `the diff of proposal p-1 changed: the request names ${body.diff_hash}, but the proposal's current diff is ${held}`, 'Read the diff again with `kronik diff show <proposal>`, then `kronik approve <proposal> --diff-hash <hash> --reason \'...\'`.');
+    return refusal(409, 'APPROVAL_DIFF_MISMATCH', `the diff of proposal ${ID} changed: the request names ${body.diff_hash}, but the proposal's current diff is ${held}`, 'Read the diff again with `kronik diff show <proposal>`, then `kronik approve <proposal> --diff-hash <hash> --reason \'...\'`.');
   }
   if (!body.dry_run) approvals.push({ diff_hash: body.diff_hash, reason: body.reason });
-  return [200, { dry_run: Boolean(body.dry_run), approval: { proposal_id: 'p-1', diff_hash: held, verified_through_lsn: 5, lsn: body.dry_run ? 0 : 7 } }];
+  return [200, { dry_run: Boolean(body.dry_run), approval: { proposal_id: ID, diff_hash: held, verified_through_lsn: 5, lsn: body.dry_run ? 0 : 7 } }];
 }
 
 async function main() {
   if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
+  let expires = null;
+  let rejectApproval = false;
+  const logins = [];
   const server = http.createServer((req, res) => {
     if (serveUi(req, res, '')) return;
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -63,9 +69,9 @@ async function main() {
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(body));
     };
-    const proposal = () => ({ id: 'p-1', status: 'evaluated', fork: 'p-1', fork_lsn: 1, verified_through_lsn: 5, diff_hash: held, kinds: [], unchanged: [], policy, approvals: [], approval_requests: [] });
+    const proposal = () => ({ id: ID, status: 'evaluated', fork: ID, fork_lsn: 1, verified_through_lsn: 5, diff_hash: held, kinds: [], unchanged: [], policy, approvals: [], approval_requests: [] });
     const diff = () => ({
-      summary: { root_inputs: 3, changed: true }, base: { fork: 'p-1', from_lsn: 1, to_lsn: 5 }, code: null, options: null, kinds: [], grounding: [], causes: [],
+      summary: { root_inputs: 3, changed: true }, base: { fork: ID, from_lsn: 1, to_lsn: 5 }, code: null, options: null, kinds: [], grounding: [], causes: [],
       responses: { changed: 0, unchanged: 0, items: [] }, effects: { added: 0, removed: 0, changed: 0, items: [] },
       state: { isolated: [], continuous: [] }, cumulative: { actors_changed: 0, items: [] },
       errors: { introduced: 0, fixed: 0, new_orphans: 0, outcome_unknown: 0, items: [] },
@@ -92,17 +98,25 @@ async function main() {
           return reply(200, {});
         }
         posts.push({ route: url.pathname.endsWith('/promote') ? 'promote' : 'approve', body });
+        if (rejectApproval) return reply(401, { error: { code: 'UNAUTHENTICATED' } });
         const [status, sent] = answer(posts.at(-1));
         reply(status, sent);
       });
       return;
     }
-    if (url.pathname === '/v1/auth/session') return reply(200, { authenticated: true, oidc_enabled: false, scopes: ['read', 'approve', 'promote'], principal: null, csrf_token: 'fixture-csrf', expires_at_ms: null });
-    if (url.pathname === '/v1/proposals/p-1') {
+    if (url.pathname === '/v1/auth/login') {
+      logins.push(req.url);
+      expires = Date.now() + 3600000;
+      held = CAUGHT_UP;
+      res.writeHead(303, { Location: `/ui/#${url.searchParams.get('view')}` });
+      return res.end();
+    }
+    if (url.pathname === '/v1/auth/session') return reply(200, { authenticated: true, oidc_enabled: true, scopes: ['read', 'approve', 'promote'], principal: null, csrf_token: 'fixture-csrf', expires_at_ms: expires });
+    if (url.pathname === `/v1/proposals/${ID}`) {
       gets.proposal += 1;
       return reply(200, proposal());
     }
-    if (url.pathname === '/v1/proposals/p-1/diff') {
+    if (url.pathname === `/v1/proposals/${ID}/diff`) {
       gets.diff += 1;
       return reply(200, diff());
     }
@@ -111,7 +125,7 @@ async function main() {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'kronik-ui-'));
-  const child = spawn(chromeBin, chromeArgs(profile, `${origin}/ui/#proposals/p-1`), { stdio: 'ignore', detached: true });
+  const child = spawn(chromeBin, chromeArgs(profile, `${origin}/ui/#proposals/${ID}`), { stdio: 'ignore', detached: true });
   const page = await connect(profile);
   const evaluate = async (expression) => {
     const reply = await page.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
@@ -222,6 +236,52 @@ async function main() {
     assert.deepEqual({ ...gets }, { proposal: 1, diff: 1 }, 'a dry run reloaded the page');
     assert.equal(await evaluate(SHOWN_HASH), READ);
     assert.equal(sent('approve').at(-1).dry_run, true);
+
+    // The warning is announced while the session is still live. The user
+    // chooses whether to leave; reauthentication never replays an action.
+    expires = Date.now() + 60000;
+    await fresh();
+    await waitFor(`document.getElementById('session-status').textContent.includes('Expires:')`, 'short session');
+    const alert = `document.querySelector('#session-warning [role="alert"]')`;
+    const again = `document.querySelector('#session-warning a')`;
+    assert.match(await evaluate(`${alert}?.innerText || ''`), /session expires/i);
+    assert.equal(await evaluate(`${again}.innerText`), 'Sign in again');
+    assert.ok(Date.now() < expires, 'warning came too late');
+    await evaluate(`document.getElementById('approve-reason').value = 'unsent';
+      document.getElementById('approve-dry-run').checked = false;
+      ${again}.click()`);
+    await waitFor(`${LOADED} && ${SHOWN_HASH} === '${CAUGHT_UP}'`, 'current diff after sign-in');
+    const login = `/v1/auth/login?view=proposals%2F${ID}`;
+    assert.deepEqual(logins, [login]);
+    assert.equal(await evaluate('location.hash'), `#proposals/${ID}`);
+    assert.equal(await evaluate(`${alert}.textContent`), '', 'old warning survived sign-in');
+    assert.equal(await evaluate(`document.getElementById('approve-reason').value`), '');
+    assert.equal(await evaluate(`document.getElementById('approve-dry-run').checked`), true);
+    assert.deepEqual(posts, []);
+
+    // A reviewer who missed the warning gets the same route via the header.
+    // The 401 still clears all displayed data and reasons (ADR 0104).
+    // Resume a background tab inside the warning window. No reason or
+    // keyboard focus should be lost until the server actually refuses it.
+    await evaluate(`const reason = document.getElementById('promote-reason');
+      reason.focus(); reason.value = 'not saved';
+      Date.now = () => ${expires - 60000};
+      document.dispatchEvent(new Event('visibilitychange'))`);
+    assert.match(await evaluate(`${alert}.innerText`), /session expires/i);
+    assert.equal(await evaluate('document.activeElement.id'), 'promote-reason');
+    assert.equal(await evaluate('document.activeElement.value'), 'not saved');
+    rejectApproval = true;
+    await evaluate(`document.getElementById('approve-reason').value = 'refused';
+      document.getElementById('approve-dry-run').checked = false;
+      document.getElementById('approve-form').requestSubmit()`);
+    await waitFor(`document.getElementById('error').textContent.includes('UNAUTHENTICATED')`, 'expired session');
+    assert.equal(await evaluate(`document.getElementById('view-content').childElementCount`), 0);
+    assert.equal(await evaluate(`${again}.hidden`), true, 'warning survived a 401');
+    await evaluate(`document.getElementById('login-link').click()`);
+    await waitFor(LOADED, 'proposal after 401 and sign-in');
+    assert.deepEqual(logins, [login, login]);
+    assert.deepEqual({ ...gets }, { proposal: 3, diff: 3 });
+    assert.equal(posts.length, 1, 'retried the refused approval');
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
