@@ -404,7 +404,8 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
   which is written into the file instead. HTTPS is on when `[tls]` sets
   `mode = "files"` (a certificate and key, reloaded every 12 hours) or
   `mode = "acme"` (a certificate for `domains` by ACME TLS-ALPN-01 on the
-  gateway's own port, renewed 30 days before expiry), since M6
+  gateway's own port, renewed 30 days before expiry or at the last third
+  of a shorter life), since M6
   ([ADR 0009](../adr/0009-acme-instant-acme.md)). A
   client has 10 s to send a request head. A kind whose code does not import
   `blobs` accepts a body of at most 1 MiB, and that body must arrive within

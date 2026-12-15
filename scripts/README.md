@@ -73,7 +73,7 @@ The acceptance runs that the build brief's milestones name.
 | --- | --- |
 | `e2e-init.sh` | `kronik init` projects in every language |
 | `e2e-webhook-relay.sh` | The webhook-relay example |
-| `e2e-acme-pebble.sh` | Gateway certificates from an ACME CA (Pebble) |
+| `e2e-acme-pebble.sh` | Gateway certificates from an ACME CA (Pebble), and the renewal of a short-lived one (about 3.5 minutes) |
 | `e2e-keys.py`, `e2e-secrets.py`, `e2e-pkcs11.py` | M23: key and secret backends against emulators and SoftHSM2 |
 | `e2e-otelcol.py` | M28: traces, metrics and the audit export reach an OpenTelemetry Collector |
 | `e2e-events.py`, `events-receiver.py` | M30: operational events |

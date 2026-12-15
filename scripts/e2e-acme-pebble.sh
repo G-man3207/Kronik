@@ -5,7 +5,9 @@
 # new order. pebble-challtestsrv answers DNS so that the test name resolves
 # to 127.0.0.1. With `[gateway] preview_domain` and a `[tls] dns01_hook`
 # (ADR 0026) it also gets `*.preview.kronik.test` by DNS-01: the hook sets
-# the TXT records through challtestsrv's management API.
+# the TXT records through challtestsrv's management API. Last, a second
+# Pebble issues certificates that live five minutes: one order per certificate
+# lifetime, a renewal at two thirds of the life, not one a minute (#1906).
 #
 # Usage: scripts/e2e-acme-pebble.sh [path/to/kronik]   (Linux x86_64)
 # Downloads (pinned, checked) are cached in $KRONIK_PEBBLE_CACHE, by default
@@ -60,21 +62,35 @@ trap cleanup EXIT
     -http01 "" -https01 "" -tlsalpn01 "" -doh "" -management "127.0.0.1:$chall_port" \
     >"$work/challtestsrv.log" 2>&1 &
 pids+=($!)
-cat >"$work/pebble.json" <<EOF
+# Pebble's configuration. Without `profiles` it issues certificates for 90
+# days. With any, an order that names no profile, as kronik's do not, gets one
+# at random: a test that changes the lifetime configures exactly one, by its
+# `validityPeriod` in seconds.
+pebble_config() { # file acme_port management_port tls_port [profiles]
+    profiles=""
+    test -z "${5:-}" || profiles=",\"profiles\": $5"
+    cat >"$1" <<EOF
 {"pebble": {
-  "listenAddress": "127.0.0.1:$acme_port",
-  "managementListenAddress": "127.0.0.1:$mgmt_port",
+  "listenAddress": "127.0.0.1:$2",
+  "managementListenAddress": "127.0.0.1:$3",
   "certificate": "$cache/localhost-cert.pem",
   "privateKey": "$cache/localhost-key.pem",
   "httpPort": $(free_port),
-  "tlsPort": $https_port,
+  "tlsPort": $4,
   "ocspResponderURL": "",
-  "externalAccountBindingRequired": false
+  "externalAccountBindingRequired": false$profiles
 }}
 EOF
-PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 \
-    "$pebble" -config "$work/pebble.json" -dnsserver "127.0.0.1:$dns_port" >"$work/pebble.log" 2>&1 &
-pids+=($!)
+}
+
+start_pebble() { # config log
+    PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 \
+        "$pebble" -config "$1" -dnsserver "127.0.0.1:$dns_port" >"$2" 2>&1 &
+    pids+=($!)
+}
+
+pebble_config "$work/pebble.json" "$acme_port" "$mgmt_port" "$https_port"
+start_pebble "$work/pebble.json" "$work/pebble.log"
 
 # The DNS-01 hook: `<hook> present|cleanup <fqdn> <value>`, here against
 # challtestsrv instead of a real DNS provider's API.
@@ -114,20 +130,21 @@ EOF
 
 # The master key comes from the environment, to check that the hook never
 # sees it; DNS_API_TOKEN stands in for the hook's DNS credentials.
-start_kronik() { # log file
+start_kronik() { # config log file
     KRONIK_LOG=info KRONIK_MASTER_KEY="$(printf '%064d' 7)" DNS_API_TOKEN=dns \
-        "$bin" serve --config "$work/kronik.toml" >"$1" 2>&1 &
+        "$bin" serve --config "$1" >"$2" 2>&1 &
     pids+=($!)
     kronik_pid=$!
 }
 
-# Serves HTTPS with a certificate that chains to Pebble's root: the gateway
-# answers a request for no route with ROUTE_NOT_FOUND.
-https_ok() {
-    curl -sS --max-time 5 --cacert "$work/pebble-root.pem" \
-        --resolve "kronik.test:$https_port:127.0.0.1" "https://kronik.test:$https_port/" 2>/dev/null |
-        grep -q ROUTE_NOT_FOUND
+# Serves HTTPS on a port with a certificate that chains to the given Pebble
+# root: the gateway answers a request for no route with ROUTE_NOT_FOUND.
+serves() { # port root
+    curl -sS --max-time 5 --cacert "$2" --resolve "kronik.test:$1:127.0.0.1" \
+        "https://kronik.test:$1/" 2>/dev/null | grep -q ROUTE_NOT_FOUND
 }
+
+https_ok() { serves "$https_port" "$work/pebble-root.pem"; }
 
 # A preview name gets the wildcard certificate: curl checks that it chains to
 # Pebble's root and covers the name. Any HTTP answer will do.
@@ -151,7 +168,7 @@ wait_for() { # description command...
 wait_for "Pebble" curl -fs --cacert "$cache/minica.pem" -o /dev/null "https://127.0.0.1:$acme_port/dir"
 curl -fsS --cacert "$cache/minica.pem" "https://127.0.0.1:$mgmt_port/roots/0" >"$work/pebble-root.pem"
 
-start_kronik "$work/kronik-1.log"
+start_kronik "$work/kronik.toml" "$work/kronik-1.log"
 wait_for "a certificate from Pebble" https_ok
 grep -q "ACME: installed a new certificate" "$work/kronik-1.log"
 echo "ok: the gateway got a certificate from Pebble by TLS-ALPN-01 and serves HTTPS"
@@ -168,7 +185,7 @@ cp "$work/dns01-calls" "$work/dns01-calls-1"
 
 kill "$kronik_pid"
 wait "$kronik_pid" 2>/dev/null || true
-start_kronik "$work/kronik-2.log"
+start_kronik "$work/kronik.toml" "$work/kronik-2.log"
 wait_for "the restarted gateway" https_ok
 wait_for "the restarted gateway's wildcard certificate" preview_tls_ok
 if grep -q "ACME: installed a new certificate" "$work/kronik-2.log"; then
@@ -193,9 +210,61 @@ done
 chmod 755 "$cache_dir"
 truncate -s 8 "$cache_dir/account.json"
 rm "$cache_dir/certificate.pem"
-start_kronik "$work/kronik-3.log"
+start_kronik "$work/kronik.toml" "$work/kronik-3.log"
 wait_for "a new order with a replacement account" https_ok
 grep -q 'ACME: truncated credentials' "$work/kronik-3.log"
 python3 -m json.tool "$cache_dir/account.json" >/dev/null
 test "$(stat -c %a "$cache_dir/account.json")" = 600
 echo "ok: the gateway replaced a truncated account and obtained a new certificate"
+kill "$kronik_pid"
+wait "$kronik_pid" 2>/dev/null || true
+
+# A certificate that lives 30 days or less was re-ordered every minute: its
+# renewal came 30 days before an expiry that was nearer than that (#1906).
+# Renewal now waits for the last third of the life. A second Pebble issues
+# certificates that live five minutes, to the gateway alone: one order at the
+# start, none while two thirds of the life remain (one a minute is two), then
+# exactly one renewal, 200 seconds in and before the first certificate
+# expires at 300.
+short_acme=$(free_port); short_mgmt=$(free_port); short_https=$(free_port)
+pebble_config "$work/pebble-short.json" "$short_acme" "$short_mgmt" "$short_https" \
+    '{"shortlived": {"validityPeriod": 300}}'
+start_pebble "$work/pebble-short.json" "$work/pebble-short.log"
+wait_for "the Pebble that issues five-minute certificates" \
+    curl -fs --cacert "$cache/minica.pem" -o /dev/null "https://127.0.0.1:$short_acme/dir"
+curl -fsS --cacert "$cache/minica.pem" "https://127.0.0.1:$short_mgmt/roots/0" >"$work/pebble-short-root.pem"
+cat >"$work/kronik-short.toml" <<EOF
+[server]
+data_dir = "$work/data-short"
+api_socket = "$work/api-short.sock"
+http_listen = "127.0.0.1:$short_https"
+admin_listen = "127.0.0.1:$(free_port)"
+
+[tls]
+mode = "acme"
+domains = ["kronik.test"]
+acme_email = "ops@kronik.test"
+acme_directory = "https://127.0.0.1:$short_acme/dir"
+acme_ca_file = "$cache/minica.pem"
+EOF
+short_orders() { grep -c "ACME: installed a new certificate" "$work/kronik-short.log" || true; }
+start_kronik "$work/kronik-short.toml" "$work/kronik-short.log"
+wait_for "a certificate that lives five minutes" serves "$short_https" "$work/pebble-short-root.pem"
+installed=$(date +%s)
+sleep 150
+if [ "$(short_orders)" != 1 ]; then
+    echo "error: $(short_orders) orders in 150 seconds for a certificate that lives five minutes; the renewal is due at two thirds of its life" >&2
+    exit 1
+fi
+echo "ok: a certificate that lives five minutes is not re-ordered while two thirds of its life remain"
+until [ "$(short_orders)" -ge 2 ] || [ "$(( $(date +%s) - installed ))" -ge 270 ]; do sleep 1; done
+renewed=$(( $(date +%s) - installed ))
+if [ "$(short_orders)" != 2 ]; then
+    echo "error: $(short_orders) orders after $renewed seconds for a certificate that lives five minutes" >&2
+    exit 1
+fi
+if [ "$renewed" -lt 190 ] || [ "$renewed" -gt 250 ]; then
+    echo "error: the renewal came after $renewed seconds, not at two thirds of the five minutes" >&2
+    exit 1
+fi
+echo "ok: a certificate that lives five minutes is renewed once, at two thirds of its life"
