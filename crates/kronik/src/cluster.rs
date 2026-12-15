@@ -346,6 +346,20 @@ pub(crate) fn is_member(config: &Config) -> bool {
     cluster_dir(config).join("member.json").exists()
 }
 
+/// The shard count for an offline command, or `None` for a standalone node.
+/// Use the same member file as `serve`: a shard need not have run here yet.
+pub(crate) fn member_shards(data: &Path) -> std::io::Result<Option<u32>> {
+    // As in the other offline commands, bound the read and never wait on
+    // a FIFO. The member file holds only ids, addresses and a shard count.
+    let file = kronik_privacy::owned_tree::Dir::open(&data.join(DIR))
+        .and_then(|dir| dir.read_regular("member.json".as_ref(), 1 << 20));
+    match file {
+        Ok(bytes) => Ok(Some(serde_json::from_slice::<MemberFile>(&bytes)?.shards)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn read(dir: &Path, name: &str) -> anyhow::Result<String> {
     std::fs::read_to_string(dir.join(name)).with_context(|| format!("reading {name}"))
 }

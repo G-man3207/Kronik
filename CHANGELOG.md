@@ -67,6 +67,11 @@ until the v1.0 compatibility promise takes effect.
   The history route now also accepts `%2F.` and `%2F..` for these keys.
   Other keys and the CLI are unchanged.
 
+- **`kronik upgrade check` warns when it covers only shard 0 (#1882).**
+  On a multi-shard member the warning goes to stderr, also with `--json`.
+  A pass no longer suggests starting the new binary. The report is local;
+  changing the engine of a multi-shard cluster is not supported.
+
 - **SQL erasure recognizes subject ids stored as blobs (#1759).**
   A turn now fails if `_subject` is neither valid UTF-8 text nor NULL.
   Erasure also removes rows that older writers tagged with the subject
