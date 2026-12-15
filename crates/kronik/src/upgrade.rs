@@ -22,6 +22,9 @@ use crate::cli::{self, field, next, shell_quote};
 #[derive(Debug, clap::Subcommand)]
 pub enum UpgradeCommand {
     /// Replay recent history with this binary and refuse a behavior change.
+    ///
+    /// On a cluster member this checks only its copy of shard 0. The report
+    /// is local. Engine changes on multi-shard clusters are not supported.
     Check(CheckArgs),
 }
 
@@ -90,8 +93,8 @@ struct Done {
     text: String,
     value: UpgradeCheckOutput,
     error: Option<ApiError>,
-    /// For stderr, whatever the output format: what the first start will do.
-    note: Option<String>,
+    /// For stderr, whatever the output format: replay scope and first start.
+    notes: Vec<String>,
 }
 
 pub fn check(args: CheckArgs, json: bool) -> ExitCode {
@@ -99,7 +102,7 @@ pub fn check(args: CheckArgs, json: bool) -> ExitCode {
         Ok(done) => done,
         Err(e) => return cli::report_error(json, &e),
     };
-    if let Some(note) = &done.note {
+    for note in &done.notes {
         eprintln!("{note}");
     }
     // The report is printed whatever came of the check; the JSON carries its code.
@@ -171,7 +174,6 @@ fn execute(args: CheckArgs) -> Result<Done, ApiError> {
         Some(plan) => plan,
         None => ask_state(&data)?,
     };
-    let note = state_note(&plan);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("kronik")
@@ -245,12 +247,19 @@ fn execute(args: CheckArgs) -> Result<Done, ApiError> {
             .then(|| ErrorCode::EngineUpgradeDiverged.as_str().to_owned()),
     };
     let error = (!checked.report.passed).then(|| diverge_error(&value, &args.window));
-    let text = render(&value, &args, &data, selected_config.as_deref());
+    let warning = shard_warning(&data);
+    let text = render(
+        &value,
+        &args,
+        &data,
+        selected_config.as_deref(),
+        warning.is_some(),
+    );
     Ok(Done {
         text,
         value,
         error,
-        note,
+        notes: warning.into_iter().chain(state_note(&plan)).collect(),
     })
 }
 
@@ -299,6 +308,23 @@ fn offline_sealer(
 fn ask_state(data: &Path) -> Result<kronik_sched::snapshots::StatePlan, ApiError> {
     kronik_sched::snapshots::plan_state(data, "main", true)
         .map_err(|text| ApiError::new(ErrorCode::StorageCorrupt, text))
+}
+
+/// An offline check replays the member's main log, never the logs under
+/// `shards/`. Do not recommend a restart if we cannot establish coverage.
+fn shard_warning(data: &Path) -> Option<String> {
+    match crate::cluster::member_shards(data) {
+        Ok(Some(shards)) if shards > 1 => Some(format!(
+            "warning: upgrade check covers only shard 0 of the cluster's {shards} shards. \
+             The report is local to this member; engine changes are not supported on \
+             multi-shard clusters."
+        )),
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "warning: could not determine the member's shard count: {e}. Do not use this \
+             check to change the cluster's engine."
+        )),
+    }
 }
 
 /// What the first start does with the databases, when it is not nothing.
@@ -362,6 +388,7 @@ fn render(
     args: &CheckArgs,
     data: &Path,
     config_path: Option<&Path>,
+    partial: bool,
 ) -> String {
     let window = &args.window;
     let mut out = String::new();
@@ -389,6 +416,10 @@ fn render(
     }
     if v.dry_run {
         let _ = writeln!(out, "Nothing was written.");
+    }
+    if partial && v.passed {
+        out.push_str(&next(&["kronik explain engine".to_owned()]));
+        return out;
     }
     let dir = shell_quote(&data.display().to_string());
     let mut next_cmd = if v.passed && !v.dry_run {

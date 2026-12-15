@@ -161,7 +161,7 @@ codes! {
         "Keep the current binary and report the diff from `kronik upgrade check`.";
     EngineVersionMismatch = "ENGINE_VERSION_MISMATCH", 409, "M6",
         "The engine version differs from the recorded one",
-        "Run the recorded engine version, or verify the new one with `kronik upgrade check`.";
+        "Run the recorded engine version. On a single node, you can verify a new one with `kronik upgrade check`.";
     ErasureBlocked = "ERASURE_BLOCKED", 409, "M8",
         "Another subject's row references a row this erasure would delete",
         "Delete or reassign that row, then run `kronik privacy erase <subject> --reason '...'` again. Nothing was erased.";

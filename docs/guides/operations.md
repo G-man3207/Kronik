@@ -1317,6 +1317,8 @@ durability and failover without more throughput.
 
 Each member needs:
 
+- the same engine as the other members (see [Cluster members](#cluster-members)
+  for the limits of `kronik upgrade check`);
 - the same `kronik.toml` apart from its addresses, with
   `[keys] source = "file"` (a joiner receives the master key and writes it
   to `master_key_file`) and the gateway listening on an address the others
@@ -1577,12 +1579,12 @@ version. A turn on a shard that has not yet copied the first `secret set`
 for that name sees the value from before the cluster had several shards,
 or no secret if there was none.
 
-Upgrade every member of a cluster of several shards before its first secret
-is set: an older version ignores the epoch in a secret version's record, and
-would not use the version that a turn's configuration names. A cluster that a
-`0.7.0-dev` build from before ADR 0178 (2026-12-02) made from a node with
-linked secrets did not copy their links to the other shards, and an upgrade
-does not copy them either: make such a cluster again.
+Before setting the first secret on a cluster of several shards, make sure
+all members support secret epochs (ADR 0178). Earlier development builds
+ignore the epoch and can use the wrong version for a turn. A `0.7.0-dev`
+build from before ADR 0178 (2026-12-02) that made a cluster from a node
+with linked secrets did not copy their links to the other shards. A later
+build does not copy them either: make such a cluster again.
 
 Privacy mode and erasure work on every shard (ADR 0181). `kronik privacy mode`
 and `privacy erase` are configuration of the whole cluster and answer once
@@ -1603,8 +1605,8 @@ A shard's first value of a subject waits for shard 0's leader, which makes the
 key. A shard's later `ERASURE_BLOCKED` (a row written between the check and
 the erasure, or a turn that runs and changes such rows) stops new turns until
 that row goes or the turn ends: look for `a row keeps this
-shard from copying an erasure` in the log of the shard's leader. Upgrade every
-member before privacy mode is turned on.
+shard from copying an erasure` in the log of the shard's leader. Turn on
+privacy mode only if every member supports the cluster messages of ADR 0181.
 
 WebSocket and SSE connections reach the actors of every shard (ADR 0180). The
 member that leads shard 0 holds them all, within its `[connections]` caps, and
@@ -1619,7 +1621,9 @@ unknown outcome. `kronik connections list`, `inspect` and `close` cover every
 shard. Foreign actors run on the member that leads shard 0, so any member that
 can lead it needs `runsc`; calls from actors on every shard go there, and
 answer `FOREIGN_UNAVAILABLE` while shard 0 has no leader. A foreign actor's
-`/data` does not move with it. Upgrade every member.
+`/data` does not move with it. These features require support on every
+member (ADR 0180): a shard leader running an earlier development build
+can accept a frame without answering the gateway.
 
 Each shard's leader takes the shard's snapshots and deletes its log past
 `[retention] history`, with the same settings as a single node (ADR 0179).
@@ -1633,8 +1637,9 @@ you: it fetches a snapshot of each shard from the shard's leader and goes on
 with the log after it (`installed a snapshot` in its log). While one does,
 `backfilling` is true in `kronik cluster status` on the leader of shard 0.
 With `--shards` above 1, `kronik cluster init` refuses a node whose retention
-has already deleted the start of its log. Upgrade every member: followers of
-an older leader keep their whole log.
+has already deleted the start of its log. Followers of a leader running a
+development build from before ADR 0179 keep their whole log because the
+leader cannot supply snapshots.
 
 A member that was stopped for less than `history` gets the entries it lacks
 from each shard's leader: from the leader's memory, which holds the shard's
@@ -3049,13 +3054,34 @@ subjects.
 ## Upgrading to a new release
 
 Each release has its own engine version, `kronik-<version>+wasmtime-<version>`
-(`kronik --version` prints it). Data written by another engine starts
-only after this binary has checked itself against it: a start without a
-passing check stops with `ENGINE_VERSION_MISMATCH` before it serves
-anything, and loses nothing (on data from v0.3.0 or older it has by then
-changed the tables of the databases, see [Upgrading from v0.3.0 or
-older](#upgrading-from-v030-or-older)). So an upgrade, for example from a
-0.1.0-dev build to 0.3.0, is three steps:
+(`kronik --version` prints it). Even a patch release changes the engine.
+
+### Cluster members
+
+**There is no supported engine change for a cluster with more than one
+shard.** Keep every member on the same engine. Do not use the single-node
+steps below as a rolling upgrade. Rolling upgrades (M19) are not supported,
+even with `--shards 1`.
+
+`kronik upgrade check` replays only this member's copy of shard 0. Running
+it on every member checks the same shard repeatedly, not the other shards.
+With several shards the command warns on stderr, even with `--json`.
+
+The report, `<data-dir>/upgrade/<engine>.json`, is local to the member that
+ran the check. It is not replicated. Do not copy it between members. When a
+member starts as leader of shard 0 and the recorded engine differs, it needs
+a passing local report for that exact pair of engines or the start fails
+with `ENGINE_VERSION_MISMATCH`. Shards above 0 do not consult the report.
+A member can run their turns while it follows shard 0. With `--shards 1`
+there are no other shards, but the report is still local.
+
+### Single node
+
+The new binary must check data written by another engine before it can
+serve it. Without a passing check, startup stops with `ENGINE_VERSION_MISMATCH`
+before serving anything. No data is lost, but on data from v0.3.0 or older
+the database tables have already changed (see [Upgrading from v0.3.0 or
+older](#upgrading-from-v030-or-older)). To upgrade a single node:
 
 1. Install the new binary (`install.sh` replaces `/usr/local/bin/kronik`;
    the running daemon keeps the old one).
@@ -3065,10 +3091,10 @@ older](#upgrading-from-v030-or-older)). So an upgrade, for example from a
    sudo kronik upgrade check --window 6h --config /etc/kronik/kronik.toml
    ```
 
-3. Restart: `sudo systemctl restart kronik`. The first start records the
-   upgrade (an `EngineUpgrade` record in the log) and compiles every
-   deployed component again for the new engine, so it takes longer than
-   usual. The compiled code of the old engine stays in `<data-dir>/code/`
+3. Only if the check passes, restart: `sudo systemctl restart kronik`.
+   The first start writes an `EngineUpgrade` record to the log and compiles
+   every deployed component again for the new engine, so it takes longer
+   than usual. The old engine's compiled code stays in `<data-dir>/code/`
    (`*.<old engine>.cwasm`); delete those files once the new binary runs.
 
 The check replays the last `--window` of logical time with the new engine
@@ -3648,7 +3674,7 @@ operator meets:
 | `ERASURE_BLOCKED` | `kronik privacy erase` would delete a row that another subject's row references, or a turn that runs changes such rows | Nothing was erased. Remove the reference, or let the turn end, and erase again: see [An erasure that a row blocks](#an-erasure-that-a-row-blocks) |
 | `REASON_REQUIRED` | A change without `--reason` | Every mutation is audited and needs a reason. `restore` and `upgrade check` write no log record, so they take no `--reason` |
 | `ENGINE_UPGRADE_DIVERGED` | `kronik upgrade check` found a behavior change | Keep the current binary. The diff is next to the report in `<data-dir>/upgrade/` |
-| `ENGINE_VERSION_MISMATCH` | A new binary started against data written by another engine, without a passing check | Run `kronik upgrade check --window 6h`, or start the recorded engine version. For data from v0.3.0 or older read [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older) first |
+| `ENGINE_VERSION_MISMATCH` | A new binary started against data written by another engine, without a passing check | Start the recorded engine version. On a single node you can instead run `kronik upgrade check --window 6h`; see [Cluster members](#cluster-members) for its limits. For data from v0.3.0 or older read [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older) first |
 | `UNAUTHENTICATED`, `SCOPE_MISSING`, `TOKEN_NOT_FOUND` | A bearer token is missing, lacks the scope, or was revoked | `kronik token list`, `kronik token create --name <name> --scopes <scope>,... --reason ...`, on the socket as root or a member of `kronik` |
 | `SECRET_NOT_FOUND` | An effect uses a secret that isn't set, or was deleted | `kronik secret set <name> --reason ...` |
 | `SECRET_UNAVAILABLE` | A read answered 503 while the secret inventory was needed, or an effect failed inside a turn because its secret could not be fetched | For a read after a restart: the provider no longer serves a version that Kronik recorded and holds no copy of, or a name with a `secret-reveal` grant whose provider does not answer, see [Secrets that an external backend no longer serves](#secrets-that-an-external-backend-no-longer-serves). For data written by v0.3.0 or older whose log no longer starts at LSN 1: see [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older). Or the rebuild of the inventory takes longer than `[secrets] refresh` and the daemon logs that it did not install its certificate: raise `refresh` above the `elapsed_ms` of the `secret inventory certified` line ([`[secrets]`](#secrets)). For an effect: the backend did not answer in time or refused, see [A turn whose effect cannot get its secret](#a-turn-whose-effect-cannot-get-its-secret) |
