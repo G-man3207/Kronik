@@ -75,3 +75,16 @@ Both crates were built with `ring` and checked with `cargo deny`:
 - Renewal, the account and the cache are code to maintain. Whether ACME
   Renewal Information is worth adopting (instant-acme supports it) can be
   decided later without changing the cache.
+
+## Amendment (2026-12-15): renewal follows the certificate's lifetime
+
+A fixed 30 days before expiry is already past for a certificate that lives
+30 days or less, which a private CA and a public CA's short-lived profile
+issue. The task found each new certificate due at once and placed an order
+every minute, each with its authorization and challenge, until the CA
+rate-limited the account (#1906). The renewal point is now 30 days before
+expiry, or the start of the last third of the certificate's life when that
+is nearer. One rule, over the certificate's `notBefore` and `notAfter`,
+decides whether the cached certificate is kept and how long the task sleeps,
+so a certificate with a substantial part of its life left is never
+re-ordered. Certificates of 90 days and more are renewed as before.

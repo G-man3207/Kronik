@@ -1,6 +1,7 @@
 //! TLS for the gateway (ADR 0009): rustls with ring. The certificate comes
 //! from PEM files, reloaded twice a day, or from an ACME CA by TLS-ALPN-01 on
-//! the gateway's own port, renewed 30 days before it expires. ACME state
+//! the gateway's own port, renewed 30 days before it expires or, for a
+//! shorter-lived one, when the last third of its life begins. ACME state
 //! (the account and the certificates) is cached per CA directory. With a
 //! preview domain and an [`ExecHook`], a second ACME certificate,
 //! `*.<preview domain>`, comes by DNS-01 and is served for the names it
@@ -29,8 +30,16 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 /// The ALPN protocol of TLS-ALPN-01 (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
-/// Renew a certificate this long before it expires.
+/// Renew a certificate at most this long before it expires. One that lives
+/// three times this or less, as a private CA's and a public CA's short-lived
+/// profile do, is renewed when the last third of its life begins: 30 days
+/// before its expiry is already past when it is installed, and a fixed
+/// margin had it re-ordered every minute (ADR 0009, amended 2026-12-15).
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 86_400);
+/// After a successful check a renewal task looks again no sooner than this,
+/// and no later than [`CHECK_LATEST`].
+const CHECK_SOONEST: Duration = Duration::from_secs(60);
+const CHECK_LATEST: Duration = Duration::from_secs(12 * 3600);
 
 /// Where the gateway's certificate comes from.
 #[derive(Debug, Clone)]
@@ -295,18 +304,23 @@ pub fn start(certificates: Certificates) -> Result<Arc<rustls::ServerConfig>, St
 /// expiry. The key must be the one the first certificate in the chain
 /// certifies.
 pub fn parse_pem(chain: &[u8], key: &[u8]) -> Result<(CertifiedKey, SystemTime), String> {
+    parse_chain(chain, key).map(|(certified, validity)| (certified, validity.not_after))
+}
+
+/// [`parse_pem`], with the whole validity of the chain's leaf.
+fn parse_chain(chain: &[u8], key: &[u8]) -> Result<(CertifiedKey, Validity), String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("reading the certificate chain: {e}"))?;
     let leaf = certs.first().ok_or("no certificate in the chain")?;
     let parsed = parse_leaf(leaf)?;
-    let expiry = not_after(&parsed)?;
+    let validity = validity_of(&parsed)?;
     let key =
         PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("reading the private key: {e}"))?;
     let signing = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|e| format!("the private key: {e}"))?;
     keys_match(&parsed, signing.as_ref())?;
-    Ok((CertifiedKey::new(certs, signing), expiry))
+    Ok((CertifiedKey::new(certs, signing), validity))
 }
 
 /// A certificate, parsed for its expiry and its public key.
@@ -318,11 +332,51 @@ fn parse_leaf<'a>(
         .map_err(|e| format!("parsing the certificate: {e}"))
 }
 
-/// When a parsed certificate expires.
-fn not_after(parsed: &x509_parser::certificate::X509Certificate<'_>) -> Result<SystemTime, String> {
-    let seconds = u64::try_from(parsed.validity().not_after.timestamp())
+/// When a certificate is valid, and when its renewal is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Validity {
+    not_before: SystemTime,
+    not_after: SystemTime,
+}
+
+impl Validity {
+    /// How long before the certificate expires its renewal is ordered:
+    /// [`RENEW_BEFORE`], or the last third of a shorter life. Validities are
+    /// whole seconds, and so is this.
+    fn renew_before(self) -> Duration {
+        let lifetime = self
+            .not_after
+            .duration_since(self.not_before)
+            .unwrap_or_default();
+        RENEW_BEFORE.min(Duration::from_secs(lifetime.as_secs() / 3))
+    }
+
+    /// The point from which the certificate is renewed. One rule decides
+    /// whether the cached certificate is kept and how long the task then
+    /// sleeps, so the two cannot disagree.
+    fn renew_at(self) -> SystemTime {
+        self.not_after
+            .checked_sub(self.renew_before())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+
+    /// Whether a new certificate is to be ordered at `now`.
+    fn due_at(self, now: SystemTime) -> bool {
+        now >= self.renew_at()
+    }
+}
+
+/// The validity of a parsed certificate, in whole seconds.
+fn validity_of(parsed: &x509_parser::certificate::X509Certificate<'_>) -> Result<Validity, String> {
+    let validity = parsed.validity();
+    let not_after = u64::try_from(validity.not_after.timestamp())
         .map_err(|_| "the certificate expires before 1970".to_owned())?;
-    Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+    // One that began before the epoch lives longer than any renewal looks.
+    let not_before = u64::try_from(validity.not_before.timestamp()).unwrap_or_default();
+    Ok(Validity {
+        not_before: SystemTime::UNIX_EPOCH + Duration::from_secs(not_before),
+        not_after: SystemTime::UNIX_EPOCH + Duration::from_secs(not_after),
+    })
 }
 
 /// `Err` unless the leaf certifies `key`'s public key. A certificate served
@@ -373,18 +427,12 @@ fn reload(resolver: &Resolver, cert: &Path, key: &Path) {
 /// Gets a certificate and renews it, forever; failures are retried with a
 /// backoff from a minute to an hour.
 async fn keep_acme_certificate(resolver: Arc<Resolver>, acme: Acme, cert: Cert) {
-    let mut backoff = Duration::from_secs(60);
+    let mut backoff = CHECK_SOONEST;
     loop {
-        let wait = match ensure_certificate(&resolver, &acme, &cert).await {
-            Ok(expiry) => {
-                backoff = Duration::from_secs(60);
-                let renew_at = expiry
-                    .checked_sub(RENEW_BEFORE)
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                let until = renew_at
-                    .duration_since(SystemTime::now())
-                    .unwrap_or_default();
-                until.clamp(Duration::from_secs(60), Duration::from_secs(12 * 3600))
+        let wait = match ensure_certificate(&resolver, &acme, &cert, SystemTime::now()).await {
+            Ok(validity) => {
+                backoff = CHECK_SOONEST;
+                time_until_renewal(validity, SystemTime::now())
             }
             Err(e) => {
                 tracing::warn!(error = %e, domains = ?cert.names(&acme), retry_in = ?backoff, "ACME: no certificate");
@@ -395,6 +443,16 @@ async fn keep_acme_certificate(resolver: Arc<Resolver>, acme: Acme, cert: Cert) 
         };
         tokio::time::sleep(wait).await;
     }
+}
+
+/// How long a task that checked its certificate at `now` sleeps: until the
+/// renewal is due, within the check bounds.
+fn time_until_renewal(validity: Validity, now: SystemTime) -> Duration {
+    validity
+        .renew_at()
+        .duration_since(now)
+        .unwrap_or_default()
+        .clamp(CHECK_SOONEST, CHECK_LATEST)
 }
 
 /// The cache for this CA directory.
@@ -424,33 +482,32 @@ async fn write_cache(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Installs the cached certificate, or a new one when there is none or it
-/// expires within [`RENEW_BEFORE`]; returns its expiry.
+/// Installs the cached certificate, or a new one when there is none or its
+/// renewal is due at `now` ([`Validity::renew_at`]); returns what it
+/// installed.
 async fn ensure_certificate(
     resolver: &Resolver,
     acme: &Acme,
     cert: &Cert,
-) -> Result<SystemTime, String> {
+    now: SystemTime,
+) -> Result<Validity, String> {
     let dir = cache_dir(acme);
     let cert_path = dir.join(cert.file());
     if let Some(pem) = read_cache(&cert_path).await?
-        && let Ok((key, expiry)) = parse_pem(&pem, &pem)
+        && let Ok((key, validity)) = parse_chain(&pem, &pem)
     {
         cert.install(resolver, Arc::new(key));
-        let fresh = expiry
-            .duration_since(SystemTime::now())
-            .is_ok_and(|left| left > RENEW_BEFORE);
-        if fresh {
-            return Ok(expiry);
+        if !validity.due_at(now) {
+            return Ok(validity);
         }
     }
     let (key_pem, chain_pem) = order(resolver, acme, cert, &dir).await?;
     let bundle = format!("{chain_pem}{key_pem}");
-    let (key, expiry) = parse_pem(bundle.as_bytes(), key_pem.as_bytes())?;
+    let (key, validity) = parse_chain(bundle.as_bytes(), key_pem.as_bytes())?;
     write_cache(&cert_path, bundle.into_bytes()).await?;
     cert.install(resolver, Arc::new(key));
     tracing::info!(domains = ?cert.names(acme), "ACME: installed a new certificate");
-    Ok(expiry)
+    Ok(validity)
 }
 
 /// The main and the wildcard task may both find no account: one creates it.
@@ -689,6 +746,152 @@ mod tests {
             "app.example.com",
         ] {
             assert!(!covered(name, "preview.example.com"), "{name}");
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(3600);
+    const DAY: Duration = Duration::from_secs(86_400);
+    /// 2026-01-01T00:00:00Z.
+    fn issued() -> SystemTime {
+        SystemTime::UNIX_EPOCH + 1_767_225_600 * SECOND
+    }
+
+    /// A certificate issued then for `lifetime`.
+    fn issued_for(lifetime: Duration) -> Validity {
+        Validity {
+            not_before: issued(),
+            not_after: issued() + lifetime,
+        }
+    }
+
+    /// The renewal follows the certificate's lifetime: 30 days before it
+    /// expires, or the last third of a shorter life, which a fixed margin
+    /// would have re-ordered as soon as it was installed (#1906).
+    #[test]
+    fn a_certificate_is_renewed_at_the_last_third_of_a_short_life() {
+        // 90 days and longer keep the margin.
+        for days in [90, 180, 365, 5 * 365] {
+            assert_eq!(
+                issued_for(days * DAY).renew_at(),
+                issued() + (days - 30) * DAY,
+                "{days} days"
+            );
+        }
+        // A day is renewed after 16 hours, five minutes after 200 seconds.
+        assert_eq!(issued_for(DAY).renew_at(), issued() + 16 * HOUR);
+        assert_eq!(issued_for(299 * SECOND).renew_at(), issued() + 200 * SECOND);
+        // One with 90 days left is still renewed 30 days before it expires.
+        let half_a_year = issued_for(180 * DAY);
+        assert!(!half_a_year.due_at(issued() + 90 * DAY));
+        assert!(!half_a_year.due_at(issued() + 150 * DAY - SECOND));
+        assert!(half_a_year.due_at(issued() + 150 * DAY));
+        // A life that never was, or has run out, is renewed at once.
+        for validity in [
+            issued_for(Duration::ZERO),
+            Validity {
+                not_before: issued() + DAY,
+                not_after: issued(),
+            },
+        ] {
+            assert_eq!(validity.renew_at(), issued());
+        }
+    }
+
+    /// The task sleeps until the renewal is due: no further ahead than 12
+    /// hours and never less than a minute.
+    #[test]
+    fn the_task_sleeps_until_the_renewal_point() {
+        let five_minutes = issued_for(299 * SECOND);
+        assert_eq!(time_until_renewal(five_minutes, issued()), 200 * SECOND);
+        let day = issued_for(DAY);
+        assert_eq!(time_until_renewal(day, issued()), 12 * HOUR);
+        assert_eq!(time_until_renewal(day, issued() + 12 * HOUR), 4 * HOUR);
+        // Due or past: a minute.
+        for (validity, now) in [
+            (five_minutes, issued() + 200 * SECOND),
+            (five_minutes, issued() + 5 * MINUTE),
+            (day, issued() + 2 * DAY),
+        ] {
+            assert_eq!(time_until_renewal(validity, now), MINUTE, "{now:?}");
+        }
+    }
+
+    /// A self-signed certificate for `localhost`, valid from one midnight
+    /// to another, as the cache holds it: the chain and the key in one PEM.
+    fn cached_certificate(from: (i32, u8, u8), until: (i32, u8, u8)) -> Vec<u8> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+        params.not_after = rcgen::date_time_ymd(until.0, until.1, until.2);
+        let chain = params.self_signed(&key).unwrap().pem();
+        format!("{chain}{}", key.serialize_pem()).into_bytes()
+    }
+
+    /// Midnight UTC of a date, as the clock reads it.
+    fn midnight(year: i32, month: u8, day: u8) -> SystemTime {
+        SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                u64::try_from(rcgen::date_time_ymd(year, month, day).unix_timestamp()).unwrap(),
+            )
+    }
+
+    /// A cached certificate with 7 days left of a 14-day life is installed
+    /// and no order is placed until the last third of its life begins; from
+    /// there one is. Nothing listens at the CA, so an order fails.
+    #[tokio::test]
+    async fn a_cached_short_lived_certificate_is_kept_until_its_last_third() {
+        let root = tempfile::tempdir().unwrap();
+        let acme = Acme {
+            domains: vec!["kronik.test".into()],
+            email: "ops@kronik.test".into(),
+            directory: "https://127.0.0.1:1/dir".into(),
+            cache_dir: root.path().join("tls/acme"),
+            ca_file: None,
+            wildcard: None,
+        };
+        let (begins, expires) = (midnight(2026, 1, 1), midnight(2026, 1, 15));
+        let validity = Validity {
+            not_before: begins,
+            not_after: expires,
+        };
+        // The last third of 14 days begins 4 days 16 hours before it ends.
+        assert_eq!(validity.renew_at(), begins + 9 * DAY + 8 * HOUR);
+        let path = cache_dir(&acme).join(Cert::Main.file());
+        let pem = cached_certificate((2026, 1, 1), (2026, 1, 15));
+        write_cache(&path, pem.clone()).await.unwrap();
+        let resolver = Resolver::default();
+        let served = |resolver: &Resolver| {
+            resolver
+                .current
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|served| served.cert.clone())
+        };
+        let cached = Some(vec![leaf_of(std::str::from_utf8(&pem).unwrap())]);
+
+        // 14, 7 and then 4 days 16 hours and a second left: kept, served
+        // and not replaced.
+        for now in [begins, begins + 7 * DAY, validity.renew_at() - SECOND] {
+            let kept = ensure_certificate(&resolver, &acme, &Cert::Main, now)
+                .await
+                .unwrap();
+            assert_eq!(kept, validity, "at {now:?}");
+            assert_eq!(served(&resolver), cached, "at {now:?}");
+            assert_eq!(read_cache(&path).await.unwrap(), Some(pem.clone()));
+        }
+        // 4 days 16 hours left, the last third: a new order, which cannot
+        // reach the CA. The certificate it has stays served.
+        for now in [validity.renew_at(), expires] {
+            let order = ensure_certificate(&resolver, &acme, &Cert::Main, now);
+            let e = tokio::time::timeout(Duration::from_secs(30), order)
+                .await
+                .expect("no order was placed")
+                .unwrap_err();
+            assert!(e.contains(&acme.directory), "{e}");
+            assert_eq!(served(&resolver), cached, "at {now:?}");
         }
     }
 

@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The gateway renews a short-lived ACME certificate by its lifetime
+  (#1906).** A certificate that lives 30 days or less, as a private CA or
+  a public CA's short-lived profile issues, was re-ordered every minute:
+  renewal came 30 days before an expiry that was nearer than that. It is
+  now renewed when the last third of its life begins; a longer-lived one,
+  30 days before it expires. See [TLS](docs/guides/operations.md#tls).
+
 - **`kronik serve` refuses a private key that is not the certificate's
   (#1907).** A certificate replaced without its key, or the reverse, used
   to start the gateway and pass `kronik doctor` while every handshake
