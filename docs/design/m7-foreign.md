@@ -190,12 +190,13 @@ systemd and stays.
   compressed layers, so a layer that fits there can still unpack to more.
   An unpack that does not fit fails the start with an error that names
   `disk_reserve`, and a failed unpack removes its partial bundle.
-  With a nonzero reserve, starts take turns refetching and unpacking: the
-  next start checks for missing layers and reads free space after the
-  previous one finishes both steps. When a refetch needs an unpack, its
-  new blobs stay in temporary files until the rootfs fits. A failed unpack
-  drops those files, not shared blobs. A start with a current bundle and
-  all its blobs waits for neither step.
+  With a nonzero reserve, `foreign add` and starts take turns writing
+  images. Each takes the same lock before the shared fetch lock, then
+  reads free space on the blob store's file system before fetching layers.
+  An add releases the lock before declaring the actor. A start holds it
+  through the unpack, keeping refetched blobs in temporary files until
+  the rootfs fits. A failed unpack drops those files, not shared blobs.
+  A start with a current bundle and all its blobs skips the lock.
   Owners and modes come from the tar headers, without setuid and setgid
   (the sticky bit stays): a foreign actor needs neither, and no setid file
   comes from an image (ADR 0027).
