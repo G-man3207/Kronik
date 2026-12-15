@@ -404,6 +404,71 @@ fn a_stop_after_a_key_store_takes_its_name_does_not_replay_the_previous_wal() {
     }
 }
 
+/// #1874: stop between each pair of operations, before opening SQLite
+/// can checkpoint a mismatched WAL and hide what the install left behind.
+#[test]
+fn a_key_store_never_takes_its_name_beside_the_previous_wal() {
+    for name in ["keystore.db", "secrets.db", "tokens.db"] {
+        for (suffix, syncs) in [("-wal", 0), ("-shm", 0), ("-cleared", 1), ("", 1)] {
+            let stop = format!("{name}{suffix}");
+            let dir = tempfile::tempdir().unwrap();
+            let keys = dir.path().join("keys");
+            let live = keys.join(name);
+            let shm = keys.join(format!("{name}-shm"));
+            let staged = dir.path().join(name);
+            store(&live, "previous", true);
+            std::fs::write(&shm, b"old index").unwrap();
+            let previous = std::fs::read(&live).unwrap();
+            store(&staged, "new", false);
+
+            let err = super::replace_key_store(&keys, name, Some(&staged), &|step| {
+                if step == stop {
+                    Err(std::io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "injected", "{stop}");
+            assert!(!wal(&live).exists(), "{stop}");
+            assert_eq!(shm.exists(), suffix == "-wal", "{stop}");
+            assert_eq!(
+                install_syncs().iter().filter(|p| **p == keys).count(),
+                syncs,
+                "{stop}"
+            );
+            if suffix.is_empty() {
+                assert_eq!(rows(&live), ["new"], "{stop}");
+            } else {
+                assert_eq!(std::fs::read(&live).unwrap(), previous, "{stop}");
+            }
+        }
+    }
+}
+
+/// Even on retry, when neither sidecar is left, the directory sync must
+/// succeed before the rename and another must make the new name durable.
+#[test]
+fn a_failed_key_directory_sync_stops_the_rename_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let name = "tokens.db";
+    let live = keys.join(name);
+    let staged = dir.path().join(name);
+    store(&live, "previous", true);
+    store(&staged, "new", false);
+    {
+        let _fail = FailInstallSync::arm();
+        let err = super::install_key_store(&keys, name, &staged).unwrap_err();
+        assert!(err.to_string().contains("injected failure before fsync"));
+        assert!(!wal(&live).exists());
+        assert!(staged.exists());
+    }
+    super::install_key_store(&keys, name, &staged).unwrap();
+    assert_eq!(install_syncs().iter().filter(|p| **p == keys).count(), 2);
+    assert_eq!(rows(&live), ["new"]);
+}
+
 /// A finished install leaves no previous WAL beside a restored store, and no
 /// previous store the stage does not hold (#1374).
 #[test]

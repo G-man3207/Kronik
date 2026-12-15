@@ -25,6 +25,12 @@ until the v1.0 compatibility promise takes effect.
   It finishes interrupted erasures on restart and restores blobs when a
   new leader replaces an uncommitted erasure (ADR 0190).
 
+- **A follower removes the old SQLite WAL before installing a store
+  (#1874).** A crash could leave the leader's copy of the keystore, secret
+  store or API token store beside the previous write-ahead log. SQLite
+  could then replay old rows, including keys the leader had erased. The
+  follower now makes the removal durable before replacing the database.
+
 - **A built-in secret keeps its epoch after `secret unlink` (#1865).**
   On a cluster of several shards, reading or refreshing the name on shard 0
   could record the same value again without an epoch. A shard that had not

@@ -3927,16 +3927,7 @@ fn install_db(data: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
         .create(&keys)?;
     let tmp = keys.join(format!("{name}.cluster"));
     write_private(&tmp, bytes)?;
-    // A WAL left by an earlier run belongs to the old database.
-    for suffix in ["-wal", "-shm"] {
-        match std::fs::remove_file(keys.join(format!("{name}{suffix}"))) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    std::fs::rename(&tmp, keys.join(name))?;
-    std::fs::File::open(&keys)?.sync_all()?;
+    kronik_ship::install_key_store(&keys, name, &tmp)?;
     Ok(())
 }
 
@@ -3958,17 +3949,9 @@ fn install_keystore(
         .recursive(true)
         .mode(0o700)
         .create(&keys)?;
-    for suffix in ["", "-wal", "-shm"] {
-        let from = data.join(stage).join(format!("keystore.db{suffix}"));
-        let to = keys.join(format!("keystore.db{suffix}"));
-        if from.exists() {
-            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600))?;
-            std::fs::rename(&from, &to)?;
-        } else if to.exists() {
-            std::fs::remove_file(&to)?;
-        }
-    }
-    std::fs::File::open(&keys)?.sync_all()?;
+    let from = data.join(stage).join("keystore.db");
+    std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600))?;
+    kronik_ship::install_key_store(&keys, "keystore.db", &from)?;
     drop(restore.finish(Some(master))?);
     Ok(())
 }
@@ -5683,6 +5666,44 @@ mod tests {
         assert!(sync.behind(1), "the leader's node has its own store now");
         locked(&sync.synced).insert(1, (11, 5));
         assert!(!sync.behind(1));
+    }
+
+    /// #1874: a failure removing the old WAL must stop the install before
+    /// the leader's keystore takes the live name, not after it.
+    #[test]
+    fn a_follower_replaces_its_keystore_only_after_removing_the_old_wal() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let follower = tempfile::tempdir().unwrap();
+        let data = follower.path();
+        let live = data.join("keys/keystore.db");
+        let wal = data.join("keys/keystore.db-wal");
+        // A directory makes unlink fail even when the test runs as root.
+        std::fs::create_dir_all(&wal).unwrap();
+        std::fs::write(&live, b"previous").unwrap();
+        let master = kronik_privacy::MasterKey::from_bytes([1; 32]).unwrap();
+        let leader = Keystore::open_memory(&master).unwrap();
+        leader
+            .key_for_sealing("user:1", [2; 32], [3; 24], 0)
+            .unwrap();
+        let backup = leader.export_backup([4; 24]).unwrap();
+        {
+            let owner = kronik_privacy::key_source::lock_data(data).unwrap();
+            assert!(install_keystore(&owner, data, &master, &backup).is_err());
+            assert!(std::fs::read(&live).unwrap() == b"previous");
+        }
+
+        // Restart with a removable WAL and retry the same backup.
+        std::fs::remove_dir(&wal).unwrap();
+        std::fs::write(&wal, b"old").unwrap();
+        let owner = kronik_privacy::key_source::lock_data(data).unwrap();
+        install_keystore(&owner, data, &master, &backup).unwrap();
+        assert!(!wal.exists());
+        assert_eq!(
+            std::fs::metadata(&live).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let copy = Keystore::open_owned(&owner, &master).unwrap();
+        assert_eq!(copy.newest_version("user:1").unwrap(), Some(1));
     }
 
     /// #1070: the keys an input from another shard needs: of its values, of

@@ -240,6 +240,12 @@ new leader needs to run it:
   `ClusterMeta{tokens}` after each change of the store and answers the change
   once that entry has committed (ADR 0175).
 
+A follower installs `keystore.db`, `secrets.db` and `tokens.db` in the same
+order as restore (#1874). It removes the previous `-wal` and `-shm` files
+and fsyncs `keys/` before renaming the new database into place, then fsyncs
+`keys/` again. Otherwise SQLite could replay the old WAL into the new file
+after a crash, even bringing back a key the leader had erased.
+
 The append waits for its fetch beside the group's driver, which goes on
 ticking, voting and answering the leader's heartbeats, and the fetch lasts
 while the leader that sent the append is heard from
