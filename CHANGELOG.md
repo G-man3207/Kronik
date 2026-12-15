@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Go actors use Go 1.27.5 (#1883).** TinyGo now builds `encoding/json`
+  with the fix for GO-2026-7038. Run `scripts/install-sdk-tools.sh --only go`,
+  then rebuild and redeploy existing Go actors to pick up the fix.
+
 - **A failed local snapshot listing no longer deletes backups (#1870).**
   If the shipper cannot read the snapshot directory or a manifest, it
   leaves the bucket's snapshots in place and retries next round. The blob

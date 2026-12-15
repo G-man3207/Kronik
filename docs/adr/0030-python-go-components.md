@@ -16,7 +16,7 @@ imports stay inside the allowlist, what does a turn cost in fuel, do they run
 deterministically, and are the builds reproducible.
 
 Versions: componentize-py 0.25.1 (CPython 3.14 inside, wasi-sdk);
-TinyGo 0.43.0 (LLVM 22.1.4) on Go 1.27.2; wit-bindgen-go v0.7.0 with
+TinyGo 0.43.0 (LLVM 22.1.4) on Go 1.27.5; wit-bindgen-go v0.7.0 with
 `go.bytecodealliance.org/cm` v0.3.0; WASI-Virt at `bca61c27`; Wasmtime
 50.0.0 configured as in ADR 0001.
 
@@ -83,7 +83,7 @@ counter), like ComponentizeJS's (ADR 0002 §5).
 ## Decision
 
 1. **Toolchains, pinned.** `scripts/install-sdk-tools.sh` installs
-   componentize-py 0.25.1 (wheel by SHA-256), Go 1.27.2 and TinyGo 0.43.0
+   componentize-py 0.25.1 (wheel by SHA-256), Go 1.27.5 and TinyGo 0.43.0
    (archives by SHA-256), wit-bindgen-go v0.7.0 (Go's checksum database),
    wasm-tools 1.262.0 (which TinyGo runs; crates.io, `--locked`) and
    WASI-Virt at `bca61c27` (built with `--locked`, Rust 1.99.1, without
