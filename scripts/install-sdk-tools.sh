@@ -4,7 +4,7 @@
 # (default ~/.cache/kronik/sdk-tools):
 #
 #   componentize-py 0.25.1   Python components (the wheel, by SHA-256)
-#   Go 1.27.2                TinyGo's Go toolchain (the archive, by SHA-256)
+#   Go 1.27.5                TinyGo's Go toolchain (the archive, by SHA-256)
 #   TinyGo 0.43.0            Go components (the archive, by SHA-256)
 #   wit-bindgen-go v0.7.0    Go bindings, for SDK maintainers (Go's checksum
 #                            database)
@@ -39,8 +39,8 @@ fi
 COMPONENTIZE_PY=0.25.1
 COMPONENTIZE_PY_WHEEL=componentize_py-0.25.1-cp39-abi3-manylinux_2_28_x86_64.whl
 COMPONENTIZE_PY_SHA256=8623cd8cab8453cb0cd8bf03f3c7103420d06f2f3d360186a280a70a1ca5e89f
-GO=1.27.2
-GO_SHA256=ecbadb99091a3f46e31f5f934b068b1864eafa7995211b39eaddf76996045fe5
+GO=1.27.5
+GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 TINYGO=0.43.0
 TINYGO_SHA256=ca9fc6d055e3889462dea4450a2e42a92242d88b5c362a7ec39bdb563413d78a
 WIT_BINDGEN_GO=v0.7.0

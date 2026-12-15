@@ -17,7 +17,7 @@ use super::build::{Built, cached, finish, hash_tree, sdk_world, step, tool};
 
 pub const COMPONENTIZE_PY: &str = "0.25.1";
 pub const TINYGO: &str = "0.43.0";
-pub const GO: &str = "go1.27.2";
+pub const GO: &str = "go1.27.5";
 /// TinyGo runs `wasm-tools component embed/new` from PATH.
 pub const WASM_TOOLS: &str = "1.262.0";
 /// The WASI-Virt revision (its `--version` says only 0.2.0).
@@ -376,6 +376,19 @@ fn parse_go_mod(text: &str) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_pin_matches_the_installer_and_includes_the_json_fix() {
+        let go = include_str!("../../../../scripts/install-sdk-tools.sh")
+            .lines()
+            .find_map(|line| line.strip_prefix("GO="))
+            .unwrap();
+        assert_eq!(GO, format!("go{go}"));
+
+        // TinyGo takes encoding/json from Go's GOROOT (GO-2026-7038).
+        let version = go.split('.').map(|part| part.parse::<u32>().unwrap());
+        assert!(version.cmp([1, 27, 5]).is_ge(), "unpatched {GO}");
+    }
 
     #[test]
     fn go_mod_names_the_module_and_the_sdk() {
