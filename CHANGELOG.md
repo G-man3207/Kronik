@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Go actors use Go 1.27.5 (#1883).** TinyGo now builds `encoding/json`
+  with the fix for GO-2026-7038. Run `scripts/install-sdk-tools.sh --only go`,
+  then rebuild and redeploy existing Go actors to pick up the fix.
+
 - **The admin UI warns before an OIDC session expires (#1881).** Signing
   in again from a proposal reopens it with the current diff. The UI does
   not save typed reasons or retry a refused action.
