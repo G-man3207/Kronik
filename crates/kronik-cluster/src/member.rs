@@ -336,6 +336,22 @@ fn routes_of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<(String, 
         .collect()
 }
 
+/// A duplicate address is a refusal, not a failed proposal. The caller
+/// must not issue another certificate for the existing id.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AddError {
+    #[error("address belongs to member {0}")]
+    AddressInUse(NodeId),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for AddError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 pub struct Member {
     pub id: NodeId,
     /// Each shard's group; a group that stopped is replaced by one opened
@@ -639,16 +655,15 @@ impl Member {
 
     /// Records a member that listens at `address` and adds it to shard 0 as
     /// a learner; the leaders of the shards add it to theirs and promote it
-    /// once it has caught up. Returns the member's id: the one the book has
-    /// for a member at `address` that has not left, so that a node that joins
-    /// again gets its id back, else the next one. `audit` is the joining
+    /// once it has caught up. Returns a fresh id. An address still in use
+    /// must leave before it can join again. `audit` is the joining
     /// command's, which the record keeps. Only on the leader of shard 0.
     pub async fn add(
         &self,
         address: String,
         gateway: String,
         audit: Option<pb::Audit>,
-    ) -> Result<NodeId, String> {
+    ) -> Result<NodeId, AddError> {
         audit.as_ref().map_or(Ok(()), check_audit)?;
         // One at a time, from the choice of the id to its record and the
         // learner: joins that overlap do not choose the same id (#1172).
@@ -662,20 +677,23 @@ impl Member {
         // members of its own.
         let status = self.leading()?;
         if status.term != term {
-            return Err("shard 0's leadership changed".into());
+            return Err(AddError::Failed("shard 0's leadership changed".into()));
         }
         let members = status.membership.members();
         let node = {
             let book = current_book(&self.book);
-            let known = (book.members.values()).find(|m| m.address == address && !m.removed);
-            match known {
-                Some(m) => m.node,
-                // An id is never used again.
-                None => {
-                    let ids = book.members.keys().chain(&members).chain([&self.id]);
-                    ids.copied().max().unwrap_or(0) + 1
-                }
+            // An address proves nothing about the disk behind it. Even a
+            // learner on shard 0 may already vote on another shard (#1869).
+            if let Some(m) = book
+                .members
+                .values()
+                .find(|m| m.address == address && !m.removed)
+            {
+                return Err(AddError::AddressInUse(m.node));
             }
+            // Removed members stay in the book: never reuse an id.
+            let ids = book.members.keys().chain(&members).chain([&self.id]);
+            ids.copied().max().unwrap_or(0) + 1
         };
         self.record(pb::cluster_meta::Change::Member(pb::ClusterMember {
             node,
@@ -685,11 +703,9 @@ impl Member {
             ..Default::default()
         }))
         .await?;
-        if !members.contains(&node) {
-            let mut next = status.membership;
-            next.learners.insert(node);
-            change(&self.meta(), next).await?;
-        }
+        let mut next = status.membership;
+        next.learners.insert(node);
+        change(&self.meta(), next).await?;
         Ok(node)
     }
 
@@ -1092,10 +1108,13 @@ fn next_membership(
     // A heartbeat makes a learner active even while it fetches its first
     // entries. Require a real match in this term: on a short log, promoting
     // at zero can time out and restart that fetch every term (#1871).
+    // Even on a short log, require the configuration that names it: a
+    // replacement must have the prefix through its predecessor's removal.
     if let Some(caught_up) = status.peers.iter().find(|p| {
         current.learners.contains(&p.id)
             && p.active
             && p.matched > 0
+            && p.matched >= status.membership_index
             && status.commit.saturating_sub(p.matched) <= 64
     }) {
         next.learners.remove(&caught_up.id);
@@ -1465,6 +1484,16 @@ mod tests {
         let s = status(&[1, 2], &[3], &[(2, 100), (3, 36)]);
         let next = next_membership(1, &s, &book).unwrap();
         assert_eq!((next.voters, next.learners), ([1, 2, 3].into(), [].into()));
+        // #1869: even within that window it needs the configuration
+        // that added it, after any previous voter at its address left.
+        let mut s = status(&[1, 2], &[3], &[(2, 100), (3, 36)]);
+        s.membership_index = 37;
+        assert_eq!(next_membership(1, &s, &book), None);
+        s.membership_index = 36;
+        assert_eq!(
+            next_membership(1, &s, &book).unwrap().voters,
+            [1, 2, 3].into()
+        );
         // One entry further behind, it stays a learner.
         let s = status(&[1, 2], &[3], &[(2, 100), (3, 35)]);
         assert_eq!(next_membership(1, &s, &book), None);
@@ -1829,7 +1858,10 @@ mod tests {
         let refused = follower
             .add("two:7480".to_owned(), String::new(), None)
             .await;
-        assert_eq!(refused.unwrap_err(), "this member does not lead shard 0");
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "this member does not lead shard 0"
+        );
         assert_eq!(follower.status().last, 0);
     }
 
@@ -1870,8 +1902,8 @@ mod tests {
     }
 
     /// #1172: a join chooses its id from a book that has read every member
-    /// recorded before it, however far the book's task is behind: a node that
-    /// joins again from its address gets its id back, not a second one.
+    /// recorded before it, however far the book's task is behind. A second
+    /// join from the same address gets neither a second id nor the first.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_join_waits_for_the_book_to_read_the_joins_before_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1881,7 +1913,7 @@ mod tests {
         assert_eq!(join().await, Ok(2));
         assert_eq!(leader.members().len(), 0);
         let (again, ()) = tokio::join!(join(), async { drop(behind) });
-        assert_eq!(again, Ok(2), "the book names the member at this address");
+        assert_eq!(again, Err(AddError::AddressInUse(2)));
         assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
         settled(&leader, dir.path()).await;
     }
@@ -2026,7 +2058,10 @@ mod tests {
             leader.meta().wait_for(|s| led(s) && s.ready).await;
             drop(behind);
         });
-        assert_eq!(late.unwrap_err(), "shard 0's leadership changed");
+        assert_eq!(
+            late.unwrap_err().to_string(),
+            "shard 0's leadership changed"
+        );
         assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
         settled(&leader, dir.path()).await;
     }

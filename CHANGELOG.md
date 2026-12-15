@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A replacement disk no longer inherits a voter's id (#1869).** Never
+  restart a member on an older disk. Fence it, run `kronik cluster leave
+  --lost <MEMBER_ID> --reason <REASON>` on shard 0's leader, then join from
+  an empty directory as a new learner. See [Replacing a lost disk](docs/guides/operations.md#replacing-a-lost-disk).
+
 - **Sandbox fork copies share disk admission with foreign adds and starts
   (#1901).** With `[log] disk_reserve` set, each copy checks fresh free
   space at its destination. If another copy or an image write took the

@@ -1373,16 +1373,18 @@ removes the member keeps it, with `unix:uid=<n>` of the user who ran the
 command, and `kronik audit` shows it as a `cluster.init`, `cluster.join` or
 `cluster.leave` line. Each supports `--dry-run`, which writes nothing and
 asks nothing to change. `join` refuses a `master_key_file` that holds another
-key, after the leader has added the member (running `join` again gets the same member id back). A
-member that `serve --init` set up has a key of its own, and a data
+key, after the leader has added the member. If a failed join reserved an
+address but left no usable member, retire that id as for a [lost disk](#replacing-a-lost-disk)
+before retrying. A member that `serve --init` set up has a key of its own, and a data
 directory with a log: stop its daemon, empty the data directory and remove
 the key before `join`. Members can join at the same time, with one token:
 the leader of shard 0 takes one join at a time and gives each address a
 member id of its own.
 
-Before promoting a learner, the leader waits for it to acknowledge at
-least one log entry in the current term. Answering heartbeats while it
-fetches code or blobs is not enough.
+Before promoting a learner, each shard's leader waits for an acknowledgement
+in its current term. The learner must have the log through the latest
+membership change and be within 64 entries of the commit. Answering heartbeats while it fetches
+code or blobs is not enough.
 
 When a shard grows from one voter to two, the first waits one election
 interval (about a second) for the second to acknowledge the promotion.
@@ -1660,7 +1662,8 @@ fetched, with a warning, until there is room. A member that was stopped for long
 cluster whose logs no longer reach back to their start, needs nothing from
 you: it fetches a snapshot of each shard from the shard's leader and goes on
 with the log after it (`installed a snapshot` in its log). While one does,
-`backfilling` is true in `kronik cluster status` on the leader of shard 0.
+`shards[].local.backfilling` is true in `kronik cluster status` on **that
+shard's leader**. A follower reports `false` even during a transfer.
 With `--shards` above 1, `kronik cluster init` refuses a node whose retention
 has already deleted the start of its log. Followers of a leader running a
 development build from before ADR 0179 keep their whole log because the
@@ -1684,22 +1687,32 @@ says that reading them failed, with the error. A checksum failure or a hole
 in that range is `STORAGE_CORRUPT` on that line, not the dropped-append
 line: the entries are in the file and do not check.
 
-A member whose data directory was lost joins again from the same address:
-an empty data directory, a current token, and the same `--advertise` and
-`--listen` (`kronik cluster join`). It gets its member id back. Start the
-daemon. The join writes a record, so each shard's leader sends an append;
-the member's refusal of the old match point drops it, and the leader sends
-the log again from the member's hint, without a change of leader. A member
-restored from an older copy of its disk is not joined again: stop it, put
-the copy back, and start it. The leader checks a member that has been quiet
-for an election timeout (about a second) and, if the copy is missing
-entries the leader had matched, sends the log the same way. Until the
-member has acknowledged the leader's commit, `metadata_lag` in `kronik
-cluster status` on the leader is those committed entries, and
-`under_replicated` is true. A member that is gone for good cannot be taken
-out yet: `kronik cluster leave` has to be asked of that member's own
-running daemon, and the cluster port's removal removes the caller, so
-nothing removes another member. It stays a voter of every shard.
+### Replacing a lost disk
+
+Restart a member only on its **intact, current disk**. Never start a member
+from an older copy or copy its identity onto an empty disk. It could vote
+twice in a term or elect a leader missing an acknowledged turn. A rolled-back
+disk can look like an ordinary restart; the daemon cannot tell them apart.
+
+1. Stop the member, disable automatic restarts and fence every copy of its
+   disk so the old id cannot run. Keep it fenced. Check `kronik cluster
+   status` on the survivors for the old `member_id` and the leaders. Each
+   shard needs a surviving majority. Without one, stop: do not recreate a
+   voter to make up the numbers.
+2. On the leader of shard 0, wait for the old id's `live` to become `false`.
+   Silence is not proof of fencing. With all members upgraded to a build
+   that supports `--lost`, run `kronik cluster leave --lost <MEMBER_ID>
+   --reason "lost disk"`. The command waits for every shard to commit the
+   removal. If interrupted, retry with the same id on the current leader
+   of shard 0. Do not start the old daemon to complete a removal.
+3. After success, use a current token and `kronik cluster join` as above
+   with an **empty data directory**. The address can be the same; the id
+   must be new. Start the new daemon. It joins each shard as a learner.
+4. Check `kronik cluster status` on **each shard's leader**. Look for the
+   new id in `shards[].local.voters`, `commit_index` at least
+   `configuration_index` and `under_replicated: false` on that shard.
+   `metadata_lag` on shard 0's leader counts entries the member has not
+   acknowledged on shard 0 only. It cannot confirm another shard's recovery.
 
 What a cluster does not do yet (the features refused above) is listed in the
 design's §9.

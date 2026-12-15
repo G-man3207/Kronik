@@ -326,7 +326,10 @@ that a turn generated from `random-bytes`.
 - **Leaving is not revocation.** Run `kronik cluster leave` on the departing
   member while its daemon is running. It hands over the shards it leads
   and waits for removal from every shard. Then stop the daemon and remove
-  the host's network access. The host still holds the data
+  the host's network access. For a lost or rolled-back disk, instead
+  [fence the old member and retire its id](operations.md#replacing-a-lost-disk)
+  with `cluster leave --lost` on shard 0's leader. In either case, the
+  host still holds the data
   replicated up to departure, its certificate and private key, the shared
   signing keys and any file master key. `leave` neither wipes those copies
   nor revokes the certificate or rotates shared keys. Protect or securely

@@ -683,9 +683,11 @@ when that file does not exist yet (a different key there is refused). Start
 the daemon afterwards: the member catches up as a learner and becomes a
 voter once it has. Nodes can join at the same time, with one token or with
 several: the leader takes one join at a time, and each address gets a member
-id of its own. The record that adds the member keeps the reason and
-`unix:uid=<n>` of the user who ran the command (`cluster.join` in `kronik
-audit`).
+id of its own. A join at an address still in use is refused, even if the
+member is down. If an interrupted join left no usable identity, retire its
+id with `cluster leave --lost` before retrying. The record that adds the
+member keeps the reason and `unix:uid=<n>` of the user who ran the
+command (`cluster.join` in `kronik audit`).
 
 `--dry-run` checks the token's form and expiry, that the data directory holds
 no log, and that `[keys] master_key_file` is set, then makes a TLS handshake
@@ -727,10 +729,17 @@ kronik cluster status --config /etc/kronik/kronik.toml
 
 ## kronik cluster leave
 
-`kronik cluster leave --reason <REASON> [--config <PATH>] [--dry-run]`
+`kronik cluster leave --reason <REASON> [--lost <MEMBER_ID>] [--config <PATH>] [--dry-run]`
 
-Takes this member out of the cluster. Keep its daemon running. The leader of
-shard 0 marks the member removed, then the member hands each shard it leads
+With `--lost`, retire a different member whose disk was lost or rolled
+back. **Fence it first**. Never restart it on the old disk. Run on the
+leader of shard 0 with a surviving majority on every shard. A recently
+active member is refused. `--dry-run` prints the id and the shards this
+member sees it in. After every shard confirms removal, join the replacement
+from an empty directory for a fresh id. See [Replacing a lost disk](../guides/operations.md#replacing-a-lost-disk).
+
+Without `--lost`, the command takes this member out of the cluster. Keep
+its daemon running. The leader of shard 0 marks the member removed, then the member hands each shard it leads
 to an active voter that has caught up and is staying in the cluster. If
 several members leave together and no such voter is ready, the leader
 can still remove other departing members. A sole voter adds a learner if
