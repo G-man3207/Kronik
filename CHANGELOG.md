@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik audit show` scans each log segment once per page (#1878).**
+  `GET /v1/audit` used to reread the segment and check its prefix every
+  1,024 records. It now reads forward in bounded chunks and stops when the
+  page is full, even when audit lines are sparse.
+
 - **A learner can finish a slow first fetch on a short shard log (#1871).**
   The leader now waits for a log acknowledgement before promoting the
   learner. Repeated promotion timeouts could otherwise restart the fetch

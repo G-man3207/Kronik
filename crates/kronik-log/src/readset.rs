@@ -116,6 +116,7 @@ impl CapturedLogReadset {
                 segment.last,
                 expected,
                 None,
+                None,
                 &mut consume,
             )
             .await?;
@@ -176,6 +177,7 @@ impl CapturedLogReadset {
                 segment.last,
                 chain,
                 resume.take(),
+                None,
                 &mut consume,
             )
             .await?;
@@ -201,6 +203,47 @@ pub(super) struct SegmentProgress {
     pub(super) moved: bool,
 }
 
+/// Sequential input for the frame walker. By default each read is exact:
+/// bounded consumers must not fetch any part of the next frame. Long scans
+/// can instead amortize a trip to the blocking pool across many small frames.
+struct FrameInput<'a> {
+    file: &'a dyn File,
+    length: u64,
+    next: u64,
+    chunk_size: Option<usize>,
+    buffered: Bytes,
+}
+
+impl FrameInput<'_> {
+    async fn take(&mut self, len: usize) -> io::Result<Bytes> {
+        let mut joined = Vec::new();
+        while self.buffered.len() < len - joined.len() && self.next < self.length {
+            // Only a read spanning buffers needs a copy. Keep the extra
+            // memory bounded even when the frame itself is very large.
+            if !self.buffered.is_empty() {
+                if joined.is_empty() {
+                    joined.reserve_exact(len);
+                }
+                joined.extend_from_slice(&self.buffered);
+            }
+            let size = (self.chunk_size.unwrap_or(len) as u64).min(self.length - self.next);
+            self.buffered = self.file.read_at(self.next, size as usize).await?.into();
+            self.next += self.buffered.len() as u64;
+            if self.buffered.len() < size as usize {
+                break;
+            }
+        }
+        let tail = self
+            .buffered
+            .split_to((len - joined.len()).min(self.buffered.len()));
+        if joined.is_empty() {
+            return Ok(tail);
+        }
+        joined.extend_from_slice(&tail);
+        Ok(joined.into())
+    }
+}
+
 /// Shared with the live LogReader, not a second decoder or a pathname reopen.
 // One segment read's plumbing: the parameters are the reader's own state
 // and the caller's callback, not a public surface worth a struct.
@@ -216,6 +259,7 @@ pub(super) async fn read_segment(
     last: bool,
     expected: Option<Lsn>,
     resume_at: Option<(u64, Lsn)>,
+    chunk_size: Option<usize>,
     consume: &mut impl FnMut(&str, Committed) -> Result<bool, LogError>,
 ) -> Result<SegmentProgress, LogError> {
     if let Some(expected) = expected
@@ -249,6 +293,13 @@ pub(super) async fn read_segment(
             });
         }
     }
+    let mut input = FrameInput {
+        file,
+        length: file_len,
+        next: off,
+        chunk_size,
+        buffered: Bytes::new(),
+    };
     while off < file_len {
         if next_lsn > through {
             return Ok(SegmentProgress {
@@ -260,7 +311,7 @@ pub(super) async fn read_segment(
         if file_len - off < ENVELOPE_LEN as u64 {
             break;
         }
-        let envelope = file.read_at(off, ENVELOPE_LEN).await?;
+        let envelope = input.take(ENVELOPE_LEN).await?;
         if envelope.len() != ENVELOPE_LEN {
             break;
         }
@@ -281,11 +332,9 @@ pub(super) async fn read_segment(
             break;
         }
         let mut crc = crc32c::crc32c(&envelope[8..]);
-        let mut payload = Vec::new();
+        let mut payload = Bytes::new();
         if kind != FOOTER_KIND && lsn >= from {
-            payload = file
-                .read_at(off + ENVELOPE_LEN as u64, len as usize)
-                .await?;
+            payload = input.take(len as usize).await?;
             if payload.len() != len as usize {
                 break;
             }
@@ -294,9 +343,7 @@ pub(super) async fn read_segment(
             let mut read = 0;
             while read < len as usize {
                 let size = (len as usize - read).min(64 << 10);
-                let chunk = file
-                    .read_at(off + ENVELOPE_LEN as u64 + read as u64, size)
-                    .await?;
+                let chunk = input.take(size).await?;
                 if chunk.len() != size {
                     break;
                 }

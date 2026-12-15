@@ -8,9 +8,6 @@ use kronik_otel::audit::{Keys, Mapper};
 use crate::types::{AuditResponse, NativeAuditResponse};
 use crate::{Api, ApiResponse, Query, Result, internal, ok};
 
-/// Records read per step while filling a page.
-const STEP: u64 = 1024;
-
 impl Api {
     /// The first retained record's LSN.
     pub(crate) fn log_first(&self) -> Result<u64> {
@@ -23,13 +20,17 @@ impl Api {
     /// `GET /v1/audit`.
     pub(crate) async fn audit_lines(&self, q: &Query) -> Result<ApiResponse> {
         let limit = q.limit()?;
-        let first = self.log_first()?;
+        // Take the cut before listing so a concurrent roll cannot put the
+        // last requested record in a segment missing from this listing.
+        let applied = self.node.applied_lsn();
+        let reader = self.node.reader();
+        let starts = reader.starts().await.map_err(internal)?;
+        let first = starts.first().copied().unwrap_or(1);
         let from = match q.num("from")? {
             Some(f) if f < first => return Err(range_gone(f, first)),
             Some(f) => f,
             None => first,
         };
-        let applied = self.node.applied_lsn();
         let values = self.node.secret_values()?;
         let secrets = kronik_sched::effects::secret_patterns(&values);
         let fallback;
@@ -45,36 +46,33 @@ impl Api {
             }
         };
         let mut lines = Vec::new();
-        let mut at = from.max(1);
-        // A page ends between records, never inside one's lines.
-        'pages: while at <= applied {
-            let upto = applied.min(at + STEP - 1);
-            let mut records = Vec::new();
-            self.node
-                .reader()
-                .read(at, upto, |c| {
-                    records.push(c);
-                    Ok(())
-                })
-                .await
-                .map_err(internal)?;
-            for c in records {
-                let more = if lines.len() < limit {
-                    mapper.lines(c.lsn, &c.record, &secrets)?
-                } else {
-                    Vec::new()
+        let mut next = Ok(None);
+        reader
+            .read_buffered_while(&starts, from, applied, |c| {
+                let more = match mapper.lines(c.lsn, &c.record, &secrets) {
+                    Ok(more) => more,
+                    Err(e) => {
+                        next = Err(e);
+                        return Ok(false);
+                    }
                 };
-                if lines.len() >= limit || (!lines.is_empty() && lines.len() + more.len() > limit) {
-                    at = c.lsn;
-                    break 'pages;
+                // A page ends between records. Leave a non-fitting record
+                // for the next page, unless it is the first with any lines.
+                if !lines.is_empty() && lines.len() + more.len() > limit {
+                    next = Ok(Some(c.lsn));
+                    return Ok(false);
                 }
                 lines.extend(more);
-                at = c.lsn + 1;
-            }
-            at = at.max(upto + 1);
-        }
+                if lines.len() >= limit {
+                    next = Ok((c.lsn < applied).then(|| c.lsn + 1));
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .await
+            .map_err(internal)?;
         ok(&AuditResponse::Native(NativeAuditResponse {
-            next: (at <= applied).then_some(at),
+            next: next?,
             applied_lsn: applied,
             lines,
         }))

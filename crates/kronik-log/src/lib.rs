@@ -1999,12 +1999,41 @@ impl LogReader {
         &self,
         from: Lsn,
         upto: Lsn,
-        mut f: impl FnMut(&str, Committed) -> Result<bool, LogError>,
+        f: impl FnMut(&str, Committed) -> Result<bool, LogError>,
     ) -> Result<(), LogError> {
         if from > upto || upto == 0 {
             return Ok(());
         }
         let starts = self.starts().await?;
+        self.read_listed_while(&starts, from, upto, None, f).await
+    }
+
+    /// Like [`Self::read_while`], but for long sequential scans. Reuse the
+    /// listing from [`Self::starts`] that established the retained range and
+    /// read ahead up to 64 KiB in the current segment. A stop still ends
+    /// validation and decoding immediately, before opening another segment.
+    pub async fn read_buffered_while(
+        &self,
+        starts: &[Lsn],
+        from: Lsn,
+        upto: Lsn,
+        mut f: impl FnMut(Committed) -> Result<bool, LogError>,
+    ) -> Result<(), LogError> {
+        self.read_listed_while(starts, from, upto, Some(64 << 10), |_, c| f(c))
+            .await
+    }
+
+    async fn read_listed_while(
+        &self,
+        starts: &[Lsn],
+        from: Lsn,
+        upto: Lsn,
+        chunk_size: Option<usize>,
+        mut f: impl FnMut(&str, Committed) -> Result<bool, LogError>,
+    ) -> Result<(), LogError> {
+        if from > upto || upto == 0 {
+            return Ok(());
+        }
         let mut expected = None;
         for (index, &start) in starts.iter().enumerate() {
             if starts.get(index + 1).is_some_and(|&next| next <= from) {
@@ -2025,6 +2054,7 @@ impl LogReader {
                 index + 1 == starts.len(),
                 expected,
                 None,
+                chunk_size,
                 &mut f,
             )
             .await?;

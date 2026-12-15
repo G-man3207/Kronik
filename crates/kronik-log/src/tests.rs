@@ -349,6 +349,46 @@ async fn bounded_reads_stop_at_each_batch_and_resume_without_loss() {
 }
 
 #[tokio::test]
+async fn buffered_scan_checks_skipped_frames_and_stops_before_a_corrupt_tail() {
+    let h = harness();
+    std::fs::create_dir_all(&h.cfg.dir).unwrap();
+    let path = h.cfg.dir.join(segment_name(1));
+    let mut image = header_bytes("main", 1);
+    // Leave eight bytes of the next envelope in the first read. Its body
+    // also spans several buffers. The skipped protobuf need not decode.
+    let skipped = vec![0xff; (64 << 10) - ENVELOPE_LEN - 8];
+    encode_raw_entry(1, kronik_proto::kind::TURN_RECORD, &skipped, &mut image);
+    let large = Record::SnapshotMarker(pb::SnapshotMarker {
+        snapshot_id: "m".repeat(150_000),
+        ..Default::default()
+    });
+    encode_entry(2, &large, &mut image);
+    encode_entry(3, &samples()[2], &mut image);
+    *image.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &image).unwrap();
+    let reader = LogReader::new(h.env, h.cfg.dir, "main");
+    let mut seen = Vec::new();
+    reader
+        .read_buffered_while(&[1], 2, 3, |c| {
+            seen.push((c.lsn, c.record));
+            Ok(false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(seen, vec![(2, large)]);
+    assert!(matches!(
+        reader.read_buffered_while(&[1], 2, 3, |_| Ok(true)).await,
+        Err(LogError::Corrupt(_))
+    ));
+    image[header_len("main") + ENVELOPE_LEN] ^= 1;
+    std::fs::write(path, image).unwrap();
+    assert!(matches!(
+        reader.read_buffered_while(&[1], 2, 2, |_| Ok(true)).await,
+        Err(LogError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
 async fn bounded_reads_decode_only_the_requested_and_visited_records() {
     let h = harness();
     std::fs::create_dir_all(&h.cfg.dir).unwrap();
