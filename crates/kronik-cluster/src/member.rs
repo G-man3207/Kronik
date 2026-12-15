@@ -1089,11 +1089,15 @@ fn next_membership(
         next.voters.remove(gone);
         return Some(next);
     }
-    if let Some(caught_up) = status
-        .peers
-        .iter()
-        .find(|p| current.learners.contains(&p.id) && p.matched + 64 >= status.commit && p.active)
-    {
+    // A heartbeat makes a learner active even while it fetches its first
+    // entries. Require a real match in this term: on a short log, promoting
+    // at zero can time out and restart that fetch every term (#1871).
+    if let Some(caught_up) = status.peers.iter().find(|p| {
+        current.learners.contains(&p.id)
+            && p.active
+            && p.matched > 0
+            && status.commit.saturating_sub(p.matched) <= 64
+    }) {
         next.learners.remove(&caught_up.id);
         next.voters.insert(caught_up.id);
         return Some(next);
@@ -1285,6 +1289,8 @@ async fn covered_through(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{OnceLock, Weak};
+
     use super::*;
     use crate::raft::PeerStatus;
 
@@ -1322,8 +1328,11 @@ mod tests {
 
     fn deployment(kind: &str, routes: &[(&str, &str)]) -> Record {
         Record::Deployment(pb::Deployment {
+            epoch: 1,
+            cause: pb::DeploymentCause::Deploy as i32,
             kinds: vec![pb::KindVersion {
                 kind: kind.into(),
+                code_hash: vec![1; 32],
                 manifest: Some(pb::Manifest {
                     routes: routes
                         .iter()
@@ -1452,12 +1461,12 @@ mod tests {
         let s = status(&[1, 2], &[], &[(2, 100)]);
         let next = next_membership(1, &s, &book).unwrap();
         assert_eq!(next.learners, [3].into());
-        // A learner that caught up becomes a voter.
-        let s = status(&[1, 2], &[3], &[(2, 100), (3, 90)]);
+        // A learner at most 64 entries behind becomes a voter.
+        let s = status(&[1, 2], &[3], &[(2, 100), (3, 36)]);
         let next = next_membership(1, &s, &book).unwrap();
         assert_eq!((next.voters, next.learners), ([1, 2, 3].into(), [].into()));
-        // A learner far behind stays one.
-        let s = status(&[1, 2], &[3], &[(2, 100), (3, 10)]);
+        // One entry further behind, it stays a learner.
+        let s = status(&[1, 2], &[3], &[(2, 100), (3, 35)]);
         assert_eq!(next_membership(1, &s, &book), None);
         // A removed member leaves first.
         let book = [member(1, false), member(2, true), member(3, false)];
@@ -1503,9 +1512,27 @@ mod tests {
         assert_eq!(next_membership(3, &s, &book).unwrap().voters, [3].into());
     }
 
-    struct Deaf;
-    impl Network for Deaf {
-        fn send(&self, _to: NodeId, _msg: WireMessage) {}
+    /// A member alone until connected to its peer.
+    struct Link {
+        from: NodeId,
+        peer: OnceLock<Weak<Member>>,
+    }
+
+    impl Link {
+        fn new(from: NodeId) -> Arc<Self> {
+            Arc::new(Self {
+                from,
+                peer: OnceLock::new(),
+            })
+        }
+    }
+
+    impl Network for Link {
+        fn send(&self, _to: NodeId, msg: WireMessage) {
+            if let Some(peer) = self.peer.get().and_then(Weak::upgrade) {
+                peer.receive(self.from, vec![msg]);
+            }
+        }
         fn set_address(&self, _id: NodeId, _addr: String) {}
         fn recall(&self, _group: GroupId, _first: Lsn, _last: Lsn) -> BoxFuture<'static, ()> {
             Box::pin(async {})
@@ -1549,12 +1576,23 @@ mod tests {
                 wire::save_state(&env, &state, &p).await.unwrap();
             }
         }
+        let cfg = member_config(1, dir, shards, Duration::from_millis(10), None);
+        Member::start(&env, cfg, Link::new(1)).await
+    }
+
+    fn member_config(
+        id: NodeId,
+        dir: &std::path::Path,
+        shards: u32,
+        tick: Duration,
+        before_write: Option<BeforeWrite>,
+    ) -> MemberConfig {
         let dir_of_logs = dir.to_owned();
-        let cfg = MemberConfig {
-            id: 1,
+        MemberConfig {
+            id,
             dir: dir.to_owned(),
             shards,
-            tick: Duration::from_millis(10),
+            tick,
             shard: Arc::new(move |s| ShardSetup {
                 log: LogConfig::new(
                     match s {
@@ -1564,11 +1602,10 @@ mod tests {
                     "main".to_owned(),
                 ),
                 committed: 0,
-                before_write: None,
+                before_write: before_write.clone(),
                 follower_log: None,
             }),
-        };
-        Member::start(&env, cfg, Arc::new(Deaf)).await
+        }
     }
 
     /// #1400: a lost leadership of a shard above 0 stops that shard's group
@@ -1666,6 +1703,69 @@ mod tests {
         ));
         assert!(!joiner.install(0, base, Some(&book)).await.unwrap());
         assert_eq!(joiner.trim(0, 10_000).await.unwrap().index, lsn);
+    }
+
+    /// #1871: a heartbeat can get through while the learner is fetching
+    /// its first deployment. A premature promotion changes the term and
+    /// cancels that fetch before it can finish, over and over.
+    #[tokio::test]
+    async fn a_learner_finishes_a_slow_first_fetch_and_becomes_a_voter() {
+        const KIND: &str = "slow-deployment";
+        let env = Env::real(tokio::runtime::Handle::current());
+        let tick = Duration::from_millis(100);
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let state = raft::Persistent {
+            configs: vec![(0, Membership::voters([1]))],
+            ..Default::default()
+        };
+        wire::save_state(&env, &state_file(one.path(), SHARD_0), &state)
+            .await
+            .unwrap();
+        let (out, back) = (Link::new(1), Link::new(2));
+        let cfg = member_config(1, one.path(), 1, tick, None);
+        let leader = Member::start(&env, cfg, out.clone()).await.unwrap();
+        let group = leader.meta();
+        let term = group.wait_for(|s| s.ready).await.term;
+        group.propose(deployment(KIND, &[])).await.unwrap();
+        assert_eq!(
+            leader.add("two:7480".into(), String::new(), None).await,
+            Ok(2)
+        );
+        assert!(group.commit() < 64);
+
+        // A cancelled fetch starts its three election intervals over.
+        // Only a completed fetch makes the code available to a retry.
+        let fetched = Arc::new(tokio::sync::OnceCell::new());
+        let code = fetched.clone();
+        let clock = env.clock.clone();
+        let fetch: BeforeWrite = Arc::new(move |_, entries| {
+            let code = code.clone();
+            let clock = clock.clone();
+            Box::pin(async move {
+                if entries.windows(KIND.len()).any(|w| w == KIND.as_bytes()) {
+                    code.get_or_init(|| clock.sleep(tick * 30)).await;
+                }
+                Ok(())
+            })
+        });
+        let cfg = member_config(2, two.path(), 1, tick, Some(fetch));
+        let learner = Member::start(&env, cfg, back.clone()).await.unwrap();
+        back.peer.set(Arc::downgrade(&leader)).unwrap();
+        out.peer.set(Arc::downgrade(&learner)).unwrap();
+
+        let both = Membership::voters([1, 2]);
+        let promoted = |s: &GroupStatus| s.membership == both && s.commit >= s.membership_index;
+        env.timeout(Duration::from_secs(8), async {
+            group.wait_for(promoted).await;
+            learner.meta().wait_for(promoted).await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("learner not promoted: {:?}", group.status()));
+        assert!(fetched.initialized());
+        assert_eq!(group.status().term, term);
+        settled(&leader, one.path()).await;
+        settled(&learner, two.path()).await;
     }
 
     /// #1739: the book can already name the successor when a shard has
