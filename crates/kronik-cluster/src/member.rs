@@ -17,7 +17,7 @@ use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use prost::Message as _;
 
-use crate::group::{BeforeWrite, Group, GroupConfig, GroupStatus, Outbox};
+use crate::group::{BeforeWrite, FollowerLog, Group, GroupConfig, GroupStatus, Outbox};
 use crate::raft::{self, Base, Envelope, Membership, NodeId, Role};
 use crate::wire::{self, GroupId, WireMessage};
 
@@ -49,6 +49,7 @@ pub struct ShardSetup {
     /// Entries known to be committed (a node's applied index).
     pub committed: Lsn,
     pub before_write: Option<BeforeWrite>,
+    pub follower_log: Option<Arc<dyn FollowerLog>>,
 }
 
 pub struct MemberConfig {
@@ -1131,6 +1132,7 @@ async fn open_group(
             committed: setup.committed,
             deliver_from,
             before_write: setup.before_write,
+            follower_log: setup.follower_log,
             // Shard 0 serves the members' catch-up of the metadata as phase
             // A did; the others share a smaller budget.
             cache_bytes: if s == SHARD_0 {
@@ -1563,6 +1565,7 @@ mod tests {
                 ),
                 committed: 0,
                 before_write: None,
+                follower_log: None,
             }),
         };
         Member::start(&env, cfg, Arc::new(Deaf)).await

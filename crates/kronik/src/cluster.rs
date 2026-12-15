@@ -3997,11 +3997,9 @@ struct Prerequisites {
     master: tokio::sync::OnceCell<kronik_privacy::MasterKey>,
     env: Env,
     keys: kronik_privacy::key_source::config::Keys,
-    /// The erasures this follower wrote, by subject, through their key
-    /// versions: a later reference to an erased blob is not fetched (I7).
-    erased: std::sync::Mutex<std::collections::HashMap<String, u32>>,
-    /// By shard: held by its node here, and while a follower's state goes.
-    states: Vec<Arc<tokio::sync::Mutex<()>>>,
+    /// One filter per log: the same erasure can be at a different index
+    /// on each shard, and only one of those logs may lose its suffix.
+    followers: Vec<Arc<blobs::Follower>>,
     /// Held while this follower's copy of the secret store is replaced or
     /// opened, and its copy of the token store replaced.
     secrets: std::sync::Mutex<()>,
@@ -4174,73 +4172,6 @@ impl Prerequisites {
         }
         Ok(())
     }
-
-    /// Fetches the blobs `metas` that this member's copy of `shard`'s store
-    /// lacks, but for those of subjects whose erasure this follower wrote.
-    async fn copy_blobs(
-        &self,
-        from: NodeId,
-        shard: u32,
-        mut metas: Vec<kronik_blob::BlobMeta>,
-    ) -> Result<(), String> {
-        if metas.is_empty() {
-            return Ok(());
-        }
-        let erased = locked(&self.erased).clone();
-        metas.retain(|m| {
-            m.subject
-                .as_ref()
-                .is_none_or(|s| erased.get(s).is_none_or(|through| m.key_version > *through))
-        });
-        let addr = self
-            .links
-            .address(from)
-            .ok_or("the leader's address is unknown")?;
-        let get = blob_from(addr, self.links.client_config());
-        let root = blobs::store_root(&self.data, shard);
-        blobs::follow(&root, metas, |meta, offset| get(meta, offset)).await
-    }
-
-    /// Deletes the state of `shard` that this member's node of it left, when
-    /// it led the shard before: it has what the log had then of a subject
-    /// erased since, and no node here scrubs it (I7). A node that starts
-    /// here again begins with a snapshot and the log.
-    async fn discard_state(&self, shard: u32) -> Result<(), String> {
-        let data = snapshots::data_of(&self.data, shard);
-        let state = self.states.get(shard as usize).ok_or("no such shard")?;
-        let state = state.clone().lock_owned().await;
-        // Every shard writes an erasure at one time. It goes on when the wait
-        // for it is dropped.
-        let discard = move || {
-            let _state = state;
-            kronik_sched::snapshots::discard_state(&data, snapshots::BRANCH)
-        };
-        tokio::task::spawn_blocking(discard)
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|done| done)
-            .map_err(|e| format!("deleting the state from before an erasure: {e}"))
-    }
-
-    /// Deletes this follower's copies of the blobs of `erased` subjects,
-    /// through their key versions, and fetches none of them any more.
-    fn erase_blobs(&self, shard: u32, erased: Vec<(String, u32)>) -> Result<(), String> {
-        let root = blobs::store_root(&self.data, shard);
-        let deleted = blobs::erase(&root, &erased)
-            .map_err(|e| format!("deleting an erased subject's blobs: {e}"))?;
-        if deleted > 0 {
-            tracing::info!(
-                files = deleted,
-                "deleted this follower's copies of an erased subject's blobs"
-            );
-        }
-        let mut known = locked(&self.erased);
-        for (subject, through) in erased {
-            let e = known.entry(subject).or_default();
-            *e = (*e).max(through);
-        }
-        Ok(())
-    }
 }
 
 /// Before a follower writes a leader's entries, it brings its keystore up
@@ -4248,9 +4179,8 @@ impl Prerequisites {
 /// `Deployment` names and the blobs the entries reference, and copies the
 /// secret store after a secret's change or restore and the token store before a
 /// `ClusterMeta` entry: a committed entry's keys, code, blobs, secrets and
-/// tokens are on a majority (ADR 0170, ADR 0175). It deletes its copies of
-/// an erased subject's blobs, and state that a node here left, before it
-/// writes the erasure. Shards above 0 have no key, secret or token store:
+/// tokens are on a majority (ADR 0170, ADR 0175). Only the durable log can
+/// trigger deletes (ADR 0190). Shards above 0 have no key, secret or token store:
 /// only code and blobs.
 fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
     Arc::new(move |from: NodeId, entries: Bytes| {
@@ -4261,7 +4191,6 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
             }
             let mut code = BTreeSet::new();
             let mut referenced = Vec::new();
-            let mut erasures = Vec::new();
             let mut secrets_changed = false;
             let mut meta_changed = false;
             let mut at = 0usize;
@@ -4299,11 +4228,6 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
                             code.extend(d.kinds.iter().map(|k| hex(&k.code_hash)));
                         }
                     }
-                    kronik_proto::kind::ERASURE => {
-                        if let Ok(Record::Erasure(e)) = Record::decode(kind, payload) {
-                            erasures.push((e.subject, e.key_version));
-                        }
-                    }
                     // A blob reference's text (`b3:` or `b3s:`) is in the
                     // record's bytes as it is: most turns have none and are
                     // not decoded.
@@ -4316,11 +4240,7 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
                 }
             }
             p.copy_code(from, code).await?;
-            p.copy_blobs(from, shard, referenced).await?;
-            if !erasures.is_empty() {
-                p.discard_state(shard).await?;
-            }
-            p.erase_blobs(shard, erasures)?;
+            p.followers[shard as usize].copy(from, referenced).await?;
             if secrets_changed && shard == 0 {
                 p.copy_secrets(from).await?;
             }
@@ -4431,8 +4351,17 @@ impl Cluster {
             master: tokio::sync::OnceCell::new(),
             env: env.clone(),
             keys: config.keys.clone(),
-            erased: std::sync::Mutex::default(),
-            states: (0..file.shards).map(|_| Arc::default()).collect(),
+            followers: (0..file.shards)
+                .map(|s| {
+                    let links = links.clone();
+                    blobs::Follower::new(env.clone(), snapshots::data_of(&data, s), move |from| {
+                        let addr = links
+                            .address(from)
+                            .ok_or("the leader's address is unknown")?;
+                        Ok(blob_from(addr, links.client_config()))
+                    })
+                })
+                .collect(),
             secrets: std::sync::Mutex::default(),
             tokens,
             code_files: std::sync::Mutex::default(),
@@ -4465,6 +4394,7 @@ impl Cluster {
                 log,
                 committed: 0,
                 before_write: Some(before_write(prerequisites.clone(), s)),
+                follower_log: Some(prerequisites.followers[s as usize].clone()),
             }
         });
         let member = Member::start(
@@ -6369,6 +6299,7 @@ mod tests {
                 log: kronik_log::LogConfig::new(log.clone(), "main".to_owned()),
                 committed: 0,
                 before_write: None,
+                follower_log: None,
             }),
         };
         let env = Env::real(tokio::runtime::Handle::current());
@@ -6939,6 +6870,7 @@ mod tests {
                 log: kronik_log::LogConfig::new(log.join(s.to_string()), "main".to_owned()),
                 committed: 0,
                 before_write: None,
+                follower_log: None,
             }),
         };
         let env = Env::real(tokio::runtime::Handle::current());

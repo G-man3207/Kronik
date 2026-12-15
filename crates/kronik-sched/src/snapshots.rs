@@ -745,6 +745,18 @@ pub fn discard_state(data: &Path, branch: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// A follower may have stopped between persisting an erasure and
+/// discarding the state its last leadership left. A state already applied
+/// through the erasure need not be rebuilt on every restart.
+pub fn discard_before_erasure(data: &Path, branch: &str, lsn: Lsn) -> Result<(), String> {
+    let markers =
+        kronik_store::snapshot::read_markers(&data.join("branches").join(branch), true, None);
+    if !matches!(markers, Ok(Some(m)) if m.state >= lsn) {
+        discard_state(data, branch)?;
+    }
+    Ok(())
+}
+
 /// [`discard_state`], if the state is marked ([`settle_mark`]): the node may
 /// have stopped before it had deleted everything, and as a follower this
 /// member writes no erasure that its log has.
@@ -779,6 +791,26 @@ pub fn held(data: &Path, branch: &str) -> std::collections::BTreeSet<Lsn> {
     let mut out = complete(data, branch);
     out.extend(incoming(data, branch).iter().map(|(lsn, _)| *lsn));
     out
+}
+
+/// Adopted and fetched snapshots, including a follower's copies that it
+/// cannot adopt until its log catches up. Both root blobs on that member.
+pub fn held_dirs(data: &Path, branch: &str) -> Vec<PathBuf> {
+    let mut dirs = named(data, branch, "");
+    dirs.extend(incoming(data, branch));
+    dirs.sort();
+    dirs.into_iter().map(|(_, dir)| dir).collect()
+}
+
+/// The newest held snapshot covers erasures compacted out of the log.
+pub fn held_erasures(
+    data: &Path,
+    branch: &str,
+) -> Result<Vec<(String, u32)>, kronik_store::StoreError> {
+    match held_dirs(data, branch).last() {
+        Some(dir) => kronik_store::snapshot::erasures(dir),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The LSNs of the branch's complete snapshots ([`list`] reads their

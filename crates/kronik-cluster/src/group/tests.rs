@@ -212,6 +212,7 @@ async fn open_cached(
             committed: 0,
             deliver_from: Some(deliver_from),
             before_write,
+            follower_log: None,
             cache_bytes,
         },
         Arc::new(Port {

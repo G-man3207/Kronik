@@ -1593,8 +1593,13 @@ it erases nothing. If it fails because the leader of shard 0 went away, run
 it again on the new leader. `privacy status` counts an erasure as pending
 until every shard has finished it, and `privacy reseal` reseals every shard.
 A member that was away when a subject was erased copies the keystore without
-its keys, and deletes the state it had, before it writes the erasure. A
-shard's first value of a subject waits for shard 0's leader, which makes the
+its keys. A follower syncs the erasure to its log, then deletes stale state
+and the subject's blobs before acknowledging the write. A restart finishes
+an interrupted delete. A refused append deletes nothing. If a new leader
+replaces an uncommitted erasure, the follower fetches the blobs the retained
+history still needs before it cuts the log (ADR 0190).
+
+A shard's first value of a subject waits for shard 0's leader, which makes the
 key. A shard's later `ERASURE_BLOCKED` (a row written between the check and
 the erasure, or a turn that runs and changes such rows) stops new turns until
 that row goes or the turn ends: look for `a row keeps this
