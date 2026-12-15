@@ -180,3 +180,22 @@ if ! cmp -s "$work/dns01-calls" "$work/dns01-calls-1"; then
     exit 1
 fi
 echo "ok: after a restart the gateway serves the cached certificate without a new order"
+
+# An older gateway might have left a readable cache directory and only
+# the start of account.json. Force a new order without deleting the account.
+kill "$kronik_pid"
+wait "$kronik_pid" 2>/dev/null || true
+cache_dir=$(dirname "$work"/data/tls/acme/*/account.json)
+test "$(stat -c %a "$cache_dir")" = 700
+for file in "$cache_dir"/account.json "$cache_dir"/*.pem; do
+    test "$(stat -c %a "$file")" = 600
+done
+chmod 755 "$cache_dir"
+truncate -s 8 "$cache_dir/account.json"
+rm "$cache_dir/certificate.pem"
+start_kronik "$work/kronik-3.log"
+wait_for "a new order with a replacement account" https_ok
+grep -q 'ACME: truncated credentials' "$work/kronik-3.log"
+python3 -m json.tool "$cache_dir/account.json" >/dev/null
+test "$(stat -c %a "$cache_dir/account.json")" = 600
+echo "ok: the gateway replaced a truncated account and obtained a new certificate"

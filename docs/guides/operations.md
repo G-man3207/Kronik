@@ -1211,6 +1211,19 @@ certificate it has and retries after 1 minute, doubling up to 1 hour. Until
 the first certificate arrives, TLS handshakes fail; the daemon log says why
 the order failed.
 
+The cache contains private keys. The gateway creates directories with mode
+0700 and replaces each file atomically with mode 0600. It accepts an older
+cache directory owned by the service user if nobody else can write to it.
+Use regular files owned by that user, with no hard links or permissions
+for group or others. The gateway refuses symlinks anywhere in the cache
+path. Each entry must fit in 1 MiB.
+
+If an older version left `account.json` empty or cut off mid-write, the
+next order logs a warning and registers a new account. It replaces the
+file only after registration succeeds. Other read or decoding errors stop
+the order: check the path and permissions in the log and restore the
+account file from a trusted backup if needed.
+
 `kronik doctor` fails with `CERTIFICATE_INVALID` when the certificate
 (from the files or the cache) has expired or cannot be read, and warns 30
 days before.

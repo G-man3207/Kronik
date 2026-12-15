@@ -290,3 +290,41 @@ async fn secure_exclusive_racing_writers_publish_one_complete_private_payload() 
     assert_eq!(metadata.nlink(), 1);
     assert_eq!(std::fs::read_dir(dir.0.join("race")).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn private_tree_writes_create_private_directories_and_require_an_owned_unshared_parent() {
+    use kronik_core::env::real::{create_private_file, write_private_file};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let env = Env::real(tokio::runtime::Handle::current());
+    let root = PrivateDirectory::new(&env);
+    let parent = root.0.join("tls/acme/test");
+    let path = parent.join("account.json");
+    create_private_file(&path, b"first").unwrap();
+    for component in ["tls", "tls/acme", "tls/acme/test"] {
+        assert_eq!(
+            std::fs::metadata(root.0.join(component)).unwrap().mode() & 0o777,
+            0o700
+        );
+    }
+    assert_eq!(
+        create_private_file(&path, b"lost").unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+    // Renew in a cache left by an older release, without changing its mode.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_private_file(&path, b"second").unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&parent).unwrap().mode() & 0o777, 0o755);
+    for mode in [0o720, 0o702] {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(write_private_file(&path, b"lost").is_err());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+
+    std::os::unix::fs::symlink(&root.0, root.0.join("link")).unwrap();
+    assert!(write_private_file(&root.0.join("link/sub/key"), b"lost").is_err());
+    assert!(!root.0.join("sub").exists());
+}

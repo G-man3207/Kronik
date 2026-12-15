@@ -27,6 +27,7 @@ use kronik_cluster::member::{Member, MemberConfig, Network};
 use kronik_cluster::raft::{NodeId, Role};
 use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT};
 use kronik_cluster::wire::WireMessage;
+use kronik_core::env::real::{create_private_file, write_private_file as write_private};
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::Lsn;
@@ -349,23 +350,26 @@ fn read(dir: &Path, name: &str) -> anyhow::Result<String> {
     std::fs::read_to_string(dir.join(name)).with_context(|| format!("reading {name}"))
 }
 
-/// Writes `bytes` with mode 0600, durably.
-fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+/// The same files on the first member and on each joiner. The shared
+/// writer creates the cluster directory privately on the first write.
+fn write_member_keys(
+    dir: &Path,
+    ca: &str,
+    ca_key: &str,
+    cert: &str,
+    key: &str,
+    cluster_key: &str,
+) -> anyhow::Result<()> {
+    for (name, value) in [
+        ("ca.pem", ca),
+        ("ca.key", ca_key),
+        ("node.pem", cert),
+        ("node.key", key),
+        ("cluster.key", cluster_key),
+    ] {
+        let path = dir.join(name);
+        write_private(&path, value.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
 }
@@ -714,7 +718,6 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    std::fs::create_dir_all(&dir)?;
     let cluster_id = hex(&random32()?[..8]);
     let (ca, ca_key) = new_ca(&cluster_id)?;
     let (cert, key) = issue(&cluster_id, &ca_key, 1)?;
@@ -730,12 +733,9 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
         audit: Some(audit),
         ..record_of(&member)
     };
+    // Refuse an insecure key path before recording the new membership.
+    write_member_keys(&dir, &ca, &ca_key, &cert, &key, &hex(&random32()?))?;
     runtime()?.block_on(append_records(&config, args.shards, &pinned, first))?;
-    write_private(&dir.join("ca.pem"), ca.as_bytes())?;
-    write_private(&dir.join("ca.key"), ca_key.as_bytes())?;
-    write_private(&dir.join("node.pem"), cert.as_bytes())?;
-    write_private(&dir.join("node.key"), key.as_bytes())?;
-    write_private(&dir.join("cluster.key"), hex(&random32()?).as_bytes())?;
     // The first member is shard 0's only voter; its log so far is the
     // committed history of term 0.
     let state = kronik_cluster::raft::Persistent {
@@ -932,6 +932,7 @@ fn write_book(dir: &Path, members: &[pb::ClusterMember], shards: u32) -> anyhow:
         &dir.join("members"),
         &kronik_cluster::member::initial_book(members.to_vec(), shards, Vec::new()),
     )
+    .context("writing the membership book")
 }
 
 fn load_member(dir: &Path) -> anyhow::Result<MemberFile> {
@@ -1115,19 +1116,22 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                write_private(&path, material.as_bytes())?;
+                create_private_file(&path, material.as_bytes())
+                    .with_context(|| format!("writing {}", path.display()))?;
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
     // The rest goes into the data directory, as its owner.
     become_owner(owner)?;
-    std::fs::create_dir_all(&dir)?;
-    write_private(&dir.join("ca.pem"), res.ca.as_bytes())?;
-    write_private(&dir.join("ca.key"), res.ca_key.as_bytes())?;
-    write_private(&dir.join("node.pem"), res.cert.as_bytes())?;
-    write_private(&dir.join("node.key"), res.key.as_bytes())?;
-    write_private(&dir.join("cluster.key"), res.cluster_key.as_bytes())?;
+    write_member_keys(
+        &dir,
+        &res.ca,
+        &res.ca_key,
+        &res.cert,
+        &res.key,
+        &res.cluster_key,
+    )?;
     let member = MemberFile {
         cluster_id: res.cluster_id.clone(),
         node: res.node,
@@ -4006,8 +4010,6 @@ struct Prerequisites {
     /// This member's copy of the token store, as `keys/tokens.db` has it:
     /// what its nodes check an operator's forwarded token against (#1717).
     tokens: Arc<TokenCopy>,
-    /// Held while a fetched code file is written.
-    code_files: std::sync::Mutex<()>,
     /// Held while a store is copied from a leader: an older copy never
     /// replaces a newer one.
     copies: tokio::sync::Mutex<()>,
@@ -4161,13 +4163,8 @@ impl Prerequisites {
             if hex(blake3::hash(&bytes).as_bytes()) != name {
                 return Err(format!("code {name}: the bytes do not match"));
             }
-            std::fs::create_dir_all(code).map_err(|e| e.to_string())?;
-            {
-                // Two shards can fetch it at once; its temporary file is one.
-                let _held = locked(&self.code_files);
-                write_private(&code.join(format!("{name}.wasm")), &bytes)
-                    .map_err(|e| e.to_string())?;
-            }
+            // Concurrent fetches of the same hash have distinct temporary files.
+            write_private(&code.join(format!("{name}.wasm")), &bytes).map_err(|e| e.to_string())?;
             tracing::info!(code = %name, "fetched a deployment's code from the leader");
         }
         Ok(())
@@ -4364,7 +4361,6 @@ impl Cluster {
                 .collect(),
             secrets: std::sync::Mutex::default(),
             tokens,
-            code_files: std::sync::Mutex::default(),
             copies: tokio::sync::Mutex::default(),
         });
         let opened = prerequisites.clone();
@@ -6608,6 +6604,40 @@ mod tests {
             let uid = rustix::process::getuid().as_raw();
             assert_eq!(audit.token_id, format!("unix:uid={uid}"));
             assert!(audit.wall_time_ms > 0);
+        }
+    }
+
+    #[test]
+    fn init_refuses_an_insecure_cluster_key_without_publishing_membership() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        for link in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path().join("data");
+            let config = config_at(root.path(), &data, "");
+            let dir = data.join(DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let key = dir.join("ca.key");
+            let existing = if link {
+                root.path().join("original")
+            } else {
+                key.clone()
+            };
+            std::fs::write(&existing, b"unchanged").unwrap();
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if link {
+                symlink(&existing, &key).unwrap();
+            }
+            let mutation = Mutation {
+                reason: Some("first member".into()),
+                dry_run: false,
+            };
+            let error = init(init_args(&config, 1, mutation)).unwrap_err();
+            assert!(error.to_string().contains("ca.key"), "{error:#}");
+            assert_eq!(std::fs::read(&key).unwrap(), b"unchanged");
+            assert_eq!(key.is_symlink(), link);
+            assert!(!dir.join("member.json").exists());
+            assert!(!data.join("branches/main/log").exists());
         }
     }
 

@@ -314,7 +314,11 @@ that a turn generated from `random-bytes`.
   settings (`member.json`), membership book (`members`) and Raft state
   (`shard-<id>.state`). Every member can therefore issue certificates and join
   tokens. A stolen copy of the data directory exposes those signing keys
-  even if the master key is kept out of its backups. Joining requires
+  even if the master key is kept out of its backups.
+- `init` and `join` create the cluster directory with mode 0700 and
+  replace each file atomically. They refuse links and files accessible
+  to group or others. An existing cluster directory must be owned by
+  the service user and not writable by anyone else. Joining requires
   `[keys] source = "file"`: if the leader has a configured master key
   file, the joiner receives that key over TLS and writes it to the
   configured `master_key_file` if absent. It keeps an identical key and

@@ -32,6 +32,8 @@ mod authorized;
 mod private_files;
 mod websocket;
 
+pub use private_files::{create_private_file, write_private_file};
+
 pub struct RealClock {
     origin: tokio::time::Instant,
 }
@@ -114,6 +116,18 @@ fn blocking<T: Send + 'static>(
             Err(e) => Err(io::Error::other(e)),
         }
     })
+}
+
+impl RealFs {
+    /// Run [`write_private_file`] on the blocking pool and clear the buffer.
+    pub fn write_private_file(
+        &self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'static, io::Result<()>> {
+        let bytes = zeroize::Zeroizing::new(bytes);
+        blocking(&self.0, move || write_private_file(&path, &bytes))
+    }
 }
 
 impl Fs for RealFs {

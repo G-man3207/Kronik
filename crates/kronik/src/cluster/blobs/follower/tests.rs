@@ -178,7 +178,6 @@ impl Voters {
             followers: vec![f.clone()],
             secrets: Mutex::default(),
             tokens: Arc::new(TokenCopy::new(f.data.join("keys/tokens.db"))),
-            code_files: Mutex::default(),
             copies: Default::default(),
         });
         Group::open(
