@@ -166,9 +166,9 @@ impl Contract {
         self.doc.pointer("/info/title").and_then(Value::as_str)
     }
 
-    /// The answer for a request, or `None` when the document has no
-    /// matching operation with a JSON response. `seed` identifies the
-    /// request (target and fingerprint).
+    /// The answer for a request, or `None` when no operation matches or
+    /// the generator cannot satisfy its JSON response schema. `seed`
+    /// identifies the request (target and fingerprint).
     pub fn answer(&self, method: &str, url: &str, seed: &[u8]) -> Option<ContractAnswer> {
         let t = parse_url(url).ok()?;
         // The base ends at a segment boundary: `/v1charges` keeps its `/v1`.
@@ -238,10 +238,8 @@ impl Contract {
         best.map(|(_, _, item)| item)
     }
 
-    /// The schema `schema`'s `$ref`s lead to within the `MAX_DEPTH - depth`
-    /// hops left, or `None`: a `$ref` that is not a `#` pointer or does not
-    /// point at a schema, or a chain that is still a `$ref` when the hops
-    /// run out.
+    /// Follow up to `MAX_DEPTH - depth` local `$ref`s. Even with no hops,
+    /// the generator needs an object or `true`.
     fn resolve<'a>(&'a self, schema: &'a Value, depth: usize) -> Option<&'a Value> {
         let mut s = schema;
         let mut hops = depth..MAX_DEPTH;
@@ -263,18 +261,17 @@ impl Contract {
             return Value::Null;
         }
         draw.nodes -= 1;
+        let Some(resolved) = self.resolve(schema, depth) else {
+            draw.over = true;
+            return Value::Null;
+        };
         if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
-            // Without the schema it names there is nothing to satisfy.
-            let Some(resolved) = self.resolve(schema, depth) else {
-                draw.over = true;
-                return Value::Null;
-            };
             draw.path.push(r.to_owned());
             let v = self.generate_resolved(resolved, draw, depth);
             draw.path.pop();
             return v;
         }
-        self.generate_resolved(schema, draw, depth)
+        self.generate_resolved(resolved, draw, depth)
     }
 
     fn generate_resolved<'a>(
@@ -355,7 +352,8 @@ impl Contract {
                     .get("maxItems")
                     .and_then(Value::as_u64)
                     .unwrap_or(u64::MAX);
-                let items = schema.get("items").unwrap_or(&Value::Null);
+                // Missing `items` allows any value; explicit `null` does not.
+                let items = schema.get("items").unwrap_or(&Value::Bool(true));
                 if min > max {
                     draw.over = true;
                     return Value::Null;
@@ -1564,6 +1562,40 @@ mod tests {
         }
     }
 
+    /// #1890: inline schemas must satisfy the same rule as `$ref` targets,
+    /// including when the generator reaches them inside another schema.
+    #[test]
+    fn inline_schemas_must_be_objects_or_true() {
+        use serde_json::json;
+
+        let answer = |schema: &Value| {
+            let doc = json!({
+                "openapi": "3.1.0",
+                "paths": {"/x": {"get": {"responses": {"200": {"content": {
+                    "application/json": {"schema": schema}}}}}}},
+            });
+            let c = Contract::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            c.answer("GET", "https://h/x", b"seed").map(|a| a.body)
+        };
+        for schema in [
+            json!(false),
+            json!(null),
+            json!(42),
+            json!("string"),
+            json!([]),
+            json!({"type": "array", "items": false}),
+            json!({"type": "array", "items": null}),
+            json!({"oneOf": [false]}),
+            json!({"anyOf": [false]}),
+            json!({"type": "object", "properties": {"a": false}}),
+        ] {
+            assert_eq!(answer(&schema), None, "{schema}");
+        }
+        assert_eq!(answer(&json!(true)).unwrap(), b"{}");
+        // Omitting `items` leaves each item unconstrained, unlike `items: null`.
+        assert_eq!(answer(&json!({"type": "array"})).unwrap(), b"[{}]");
+    }
+
     /// #1691: a `$ref` that does not resolve within the depth budget gives
     /// no answer, never `{}`; one that does is generated as its schema.
     #[test]
@@ -1583,7 +1615,7 @@ mod tests {
             assert_eq!(fake(n.clone()), None, "{n}");
         }
         // `true` allows any value.
-        assert!(fake(serde_json::json!(true)).is_some());
+        assert_eq!(fake(serde_json::json!(true)), Some(serde_json::json!({})));
         let leaf = serde_json::json!({"type": "string", "enum": ["ok"]});
         // From depth 0 a chain has 16 hops, the first the response's `$ref`
         // to N: 16 reach the leaf, 17 do not.
