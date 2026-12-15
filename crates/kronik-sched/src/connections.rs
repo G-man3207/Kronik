@@ -227,11 +227,30 @@ struct Live {
     inflight: Arc<Semaphore>,
     bucket: Bucket,
     transport: Option<Arc<dyn Transport>>,
+    /// The delivery that last put `transport` in its wake list: a delivery
+    /// wakes a transport once, however many of its operations target the
+    /// connection (#1911).
+    woke_in: u64,
     /// Why it closes, once decided: the first cause wins.
     close: Option<CloseFacts>,
     client: Option<IpAddr>,
     /// Counted against `max_per_client`.
     counted_client: bool,
+}
+
+impl Live {
+    /// The transport a delivery with the stamp `delivery` wakes for what it
+    /// queued, the first time it targets the connection: `None` without a
+    /// transport, or the second time. One comparison, not a scan of the
+    /// delivery's wake list (#1911).
+    fn wake_in(&mut self, delivery: u64) -> Option<Arc<dyn Transport>> {
+        let transport = self.transport.as_ref()?;
+        if self.woke_in == delivery {
+            return None;
+        }
+        self.woke_in = delivery;
+        Some(transport.clone())
+    }
 }
 
 #[derive(Default)]
@@ -255,9 +274,26 @@ struct Inner {
     operator_audits: HashMap<String, pb::Audit>,
     /// The connections whose close input is on its way to another shard.
     leaving: BTreeSet<String>,
+    /// The stamp of the last delivery [`Hub::deliver`] started (§4.3).
+    delivery: u64,
 }
 
 impl Inner {
+    /// The stamp of the delivery that starts: one above the last, so no
+    /// live connection carries it (a new one carries 0, and the stamps
+    /// count from 1). After 2^64 deliveries the counter ends: every
+    /// connection's stamp is forgotten, and the count starts again at 1.
+    fn start_delivery(&mut self) -> u64 {
+        self.delivery = self.delivery.wrapping_add(1);
+        if self.delivery == 0 {
+            for live in self.live.values_mut() {
+                live.woke_in = 0;
+            }
+            self.delivery = 1;
+        }
+        self.delivery
+    }
+
     /// A connection past its open turn starts (`delta` 1) or stops (-1)
     /// counting in `kronik_connections_open`.
     fn count_open(&mut self, kind: &str, protocol: pb::ConnectionProtocol, up: bool) {
@@ -499,6 +535,7 @@ impl Hub {
                     at: now,
                 },
                 transport: None,
+                woke_in: 0,
                 close: None,
                 client,
                 counted_client,
@@ -716,6 +753,11 @@ impl Hub {
     /// are the targets that no live connection had (`dropped`, ADR 0114,
     /// amended). A queue past `outbound_queue_bytes` closes as a slow
     /// consumer (§5.6). `owner` is the turn's actor.
+    ///
+    /// A delivery wakes the transport of each connection it targets once,
+    /// after the lock, however many of its operations name it (#1911): what
+    /// is done under the hub lock grows linearly with the targets, and a
+    /// turn may name up to `MAX_TARGETS` (100,000, §4.11).
     pub(crate) fn deliver(&self, owner: &ActorRef, ops: &[pb::ConnectionOp]) {
         let dropped: usize = ops
             .iter()
@@ -736,6 +778,7 @@ impl Hub {
         let mut dropped_live: ByKind<u64> = Vec::new();
         let gauges = {
             let mut inner = lock(&self.inner);
+            let delivery = inner.start_delivery();
             for op in ops {
                 match &op.op {
                     Some(pb::connection_op::Op::Send(frame)) => {
@@ -795,10 +838,8 @@ impl Hub {
                                     code,
                                     "slow-consumer",
                                 ));
-                            } else if let Some(t) = &live.transport
-                                && !wake.iter().any(|w| Arc::ptr_eq(w, t))
-                            {
-                                wake.push(t.clone());
+                            } else if let Some(t) = live.wake_in(delivery) {
+                                wake.push(t);
                             }
                         }
                     }
@@ -826,17 +867,15 @@ impl Hub {
                             reason: reason.clone(),
                         });
                         live.queue.push_back(Outgoing::Close { code, reason });
-                        match &live.transport {
-                            Some(t) => {
-                                if !wake.iter().any(|w| Arc::ptr_eq(w, t)) {
-                                    wake.push(t.clone());
-                                }
-                            }
+                        if live.transport.is_none() {
                             // Accepted, but never attached: nobody to write
                             // to. One still waiting for its transport keeps
                             // the close queued; the attach watchdog frees it.
-                            None if live.abandoned => close.push((id.clone(), None, code, "")),
-                            None => {}
+                            if live.abandoned {
+                                close.push((id.clone(), None, code, ""));
+                            }
+                        } else if let Some(t) = live.wake_in(delivery) {
+                            wake.push(t);
                         }
                     }
                     None => {}
@@ -1594,3 +1633,6 @@ impl Transport for RecordingTransport {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
