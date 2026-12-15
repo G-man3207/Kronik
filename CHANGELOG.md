@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI says a real mutation "may have been sent" when its answer is
+  lost (#1909).** A real approve, promote or resend whose connection closed
+  before the answer, as when a proxy times out while a promotion catches up,
+  was reported as "was not sent" with "check the connection and try again",
+  although the server may have made the change: the browser reports a lost
+  answer like a refused connection. The status line and the error now say
+  the change **may have been sent** and name the view to refresh for its
+  status, this proposal or the Dead letters view, and the form is not
+  offered again until that view is refreshed. A dry run changes nothing and
+  keeps its retry. See
+  [[oidc] and the embedded UI](docs/guides/operations.md#oidc-and-the-embedded-ui).
+
 - **An event page no longer opens every retained segment (#1908).** `GET
   /v1/events`, `kronik events list` and every page of a stream
   (`/v1/events/stream`, `/v1/events/ws`, `kronik events tail`) captured a

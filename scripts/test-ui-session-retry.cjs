@@ -6,7 +6,10 @@
  * Enter in the reason field (issue 191), and a real promote that
  * outlives Refresh or a view change (issue 250). Approve and resend
  * use the same mutation submit. A running or failed proposal offers
- * neither approve nor promote (issue 1624).
+ * neither approve nor promote (issue 1624). A connection that closes
+ * while a real approve or promote is pending says it may have been
+ * sent, on the page and after Refresh, and a dry run keeps its retry
+ * (issue 1909).
  * Run: node scripts/test-ui-session-retry.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
  */
@@ -126,9 +129,15 @@ const cases = [
   { name: 'promote-real-control', recipe: 'real-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
   { name: 'promote-refresh-completed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'completed', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
   { name: 'promote-hash-failed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'failed', leave: 'hash', session: () => okSession(), proposal: () => okProposal(), actors: () => okActors(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic promote failure.') },
-  { name: 'promote-refresh-unsent', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'unsent', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
+  { name: 'promote-refresh-lost', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'lost', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
   { name: 'promote-dry-refresh', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'dry', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
   { name: 'promote-real-failed', recipe: 'real-failed', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic real failure.') },
+  // The connection closes after the request left the browser and before any
+  // answer: the server may have made the change. `form` is the form submitted;
+  // `dry` leaves its dry run on, which changes nothing and keeps its retry.
+  { name: 'promote-lost-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'lost', form: 'promote', label: 'Promote proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
+  { name: 'approve-lost-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'lost', form: 'approve', label: 'Approve proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
+  { name: 'promote-dry-lost-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'lost', form: 'promote', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
 ];
 
 function driver() {
@@ -139,7 +148,7 @@ const KEPT = ${JSON.stringify(KEPT)};
 const PRINCIPAL = ${JSON.stringify(PRINCIPAL)};
 const recipe = ${JSON.stringify(Object.fromEntries(cases.map((item) => [item.name, item.recipe])))}[CASE];
 const expected = ${JSON.stringify(Object.fromEntries(cases.filter((item) => item.code).map((item) => [item.name, item.code])))}[CASE];
-const detail = ${JSON.stringify(Object.fromEntries(cases.filter((item) => item.outcome).map((item) => [item.name, { outcome: item.outcome, settle: item.settle || '', leave: item.leave || 'refresh' }])))}[CASE] || {};
+const detail = ${JSON.stringify(Object.fromEntries(cases.filter((item) => item.outcome).map((item) => [item.name, { outcome: item.outcome, settle: item.settle || '', leave: item.leave || 'refresh', form: item.form, label: item.label, view: item.view, dry: Boolean(item.dry) }])))}[CASE] || {};
 const status = () => document.getElementById('session-status').textContent;
 const errorBox = () => document.getElementById('error');
 const field = () => document.getElementById('bearer-token');
@@ -186,6 +195,18 @@ async function finish(ok, detail) {
   }) });
 }
 async function release() { await fetch('/release', { method: 'POST' }); }
+// What the page says of a real mutation whose connection closed before its
+// answer (issue 1909): it may have been sent, the view to refresh is named,
+// and nothing says the request was not sent or to try again.
+function assertLost(label, view) {
+  const page = document.getElementById('status').textContent;
+  const error = errorBox().textContent;
+  assert(page.includes(label + ' may have been sent.') && error.includes(label + ' may have been sent'), 'does not say it may have been sent: ' + page + ' / ' + error);
+  assert(page.includes(view) && error.includes(view), 'the view to refresh is not named: ' + page + ' / ' + error);
+  for (const phrase of ['was not sent', 'try again', 'could not be reached', 'Check the connection']) {
+    assert(!page.includes(phrase) && !error.includes(phrase), 'said "' + phrase + '": ' + page + ' / ' + error);
+  }
+}
 async function run() {
   if (!recipe) throw new Error('unknown case');
   if (CASE.startsWith('startup') || recipe === 'keep-policy' || recipe === 'clear-policy') field().value = KEPT;
@@ -347,7 +368,7 @@ async function run() {
     if (detail.settle === 'during') {
       await held('proposal');
       await release();
-      if (detail.outcome === 'unsent') {
+      if (detail.outcome === 'lost') {
         // The destroyed socket leaves no responseEnd to observe, and the
         // silent retry (killed in the fixture) needs a moment to die.
         await sleep(500);
@@ -369,16 +390,46 @@ async function run() {
       assert(document.getElementById('status').textContent === 'Proposals loaded.', 'dry run status ' + document.getElementById('status').textContent);
       assert(errorBox().hidden, 'dry run error');
     } else {
-      const phrase = detail.outcome === 'completed' ? 'Promote proposal completed.' : detail.outcome === 'failed' ? 'Promote proposal failed.' : 'Promote proposal was not sent.';
+      const phrase = detail.outcome === 'completed' ? 'Promote proposal completed.' : detail.outcome === 'failed' ? 'Promote proposal failed.' : 'Promote proposal may have been sent.';
       await waitFor(() => {
         const text = document.getElementById('status').textContent;
         return text.includes(phrase) && text.includes(loadedText);
       }, 'outcome');
       if (detail.outcome === 'completed') assert(errorBox().hidden, 'success showed an error');
       else {
-        const needle = detail.outcome === 'failed' ? 'UNAVAILABLE' : 'was not sent';
+        const needle = detail.outcome === 'failed' ? 'UNAVAILABLE' : 'may have been sent';
         await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes(needle), 'focused error');
+        if (detail.outcome === 'lost') assertLost('Promote proposal', 'this proposal');
       }
+    }
+  } else if (recipe === 'lost-answer') {
+    // The connection closes while the request is pending and the form stays
+    // on the page (issue 1909).
+    await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
+    const id = (part) => document.getElementById(detail.form + '-' + part);
+    await waitFor(() => id('button') && !id('button').disabled, 'form');
+    if (!detail.dry) {
+      id('dry-run').checked = false;
+      id('dry-run').dispatchEvent(new Event('change'));
+    }
+    id('reason').value = 'Synthetic lost answer';
+    id('form').requestSubmit();
+    if (!detail.dry) await waitFor(() => document.getElementById('status').textContent === 'Working…', 'working');
+    await held('promote');
+    await release();
+    if (detail.dry) {
+      // A dry run could not have changed anything: it keeps its retry.
+      await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes('try again'), 'dry run error');
+      assert(errorBox().textContent === 'The API could not be reached. Check the connection and try again.', 'dry run error: ' + errorBox().textContent);
+      assert(document.getElementById('status').textContent === 'Operation failed. See the error above.', 'dry run status: ' + document.getElementById('status').textContent);
+      assert(!id('button').disabled, 'the dry run cannot be repeated');
+    } else {
+      await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes('may have been sent'), 'lost answer');
+      assertLost(detail.label, detail.view);
+      // A second request could repeat the change: the form waits for a refresh, and its disabled button says why.
+      assert(id('button').disabled, 'the form offers the change again');
+      assert(id('scope').textContent.includes('may have been sent'), 'the disabled button does not say why: ' + id('scope').textContent);
+      assert(id('form'), 'form gone');
     }
   } else if (recipe === 'real-failed') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
@@ -436,7 +487,7 @@ function expects(item, seen) {
     const reason = real ? 'Synthetic refresh promote' : 'Synthetic dry refresh';
     if (!(none && seen.pages === 1 && seen.session >= 1 && seen.promote === 1 && body && body.dry_run === !real && body.reason === reason)) return false;
     if (item.outcome === 'dry') return seen.promoteAborted && seen.proposal >= 2;
-    if (item.outcome === 'unsent') return seen.proposal >= 2 && seen.promoteAborted;
+    if (item.outcome === 'lost') return seen.proposal >= 2 && seen.promoteAborted;
     if (item.leave === 'hash') return seen.actors >= 1 && seen.proposal === 1 && seen.promoteReplied && !seen.promoteAborted;
     return seen.proposal >= 2 && seen.promoteReplied && !seen.promoteAborted;
   }
@@ -444,6 +495,15 @@ function expects(item, seen) {
     const body = seen.promoteBodies && seen.promoteBodies[0];
     return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && body
       && body.dry_run === false && body.reason === 'Synthetic real failure';
+  }
+  // One request left the browser and its connection was closed, and nothing
+  // was sent again from the page: Chrome's own retry of the POST is killed by
+  // the fixture before it is counted.
+  if (item.recipe === 'lost-answer') {
+    const body = seen.promoteBodies && seen.promoteBodies[0];
+    return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && seen.promoteAborted
+      && body && body.dry_run === Boolean(item.dry) && body.reason === 'Synthetic lost answer'
+      && (item.form !== 'approve' || body.diff_hash === 'abc');
   }
   return false;
 }
@@ -488,7 +548,7 @@ async function main() {
     const held = seen.heldPromote;
     seen.heldPromote = null;
     if (!held) return;
-    if (!current || current.outcome === 'unsent' || seen.promoteAborted) {
+    if (!current || current.outcome === 'lost' || seen.promoteAborted) {
       seen.promoteAborted = true;
       held.res.destroy();
       return;
@@ -576,7 +636,8 @@ async function main() {
       : url.pathname === '/v1/actors' ? 'actors'
       : url.pathname === '/v1/proposals/p-1' && req.method === 'GET' ? 'proposal'
       : url.pathname === '/v1/proposals/p-1/diff' && req.method === 'GET' ? 'diff'
-      : url.pathname === '/v1/proposals/p-1/promote' && req.method === 'POST' ? 'promote'
+      // Approve takes promote's route: held, dropped and counted the same way.
+      : ['/v1/proposals/p-1/promote', '/v1/proposals/p-1/approve'].includes(url.pathname) && req.method === 'POST' ? 'promote'
       : '';
     if (!route) {
       res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -584,10 +645,10 @@ async function main() {
       return;
     }
     // Chrome can silently retry a POST whose socket died with no response
-    // byte (the unsent case's destroy), once per pooled socket. The retries
+    // byte (a lost answer's destroy), once per pooled socket. The retries
     // are transport artifacts this fixture manufactures, not app behavior:
     // kill them before they count, or the browser's fetch never settles.
-    if (route === 'promote' && current.outcome === 'unsent' && seen.released) {
+    if (route === 'promote' && current.outcome === 'lost' && seen.released) {
       res.destroy();
       return;
     }

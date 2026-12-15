@@ -250,7 +250,9 @@
       response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: token ? "omit" : "same-origin", cache: "no-store", redirect: "error", signal });
     } catch (error) {
       if (error.name === "AbortError") throw error;
-      throw new Error("The API could not be reached. Check the connection and try again.");
+      // fetch rejects alike for a refused connection and for a socket closed
+      // while the answer was pending: `unanswered` lets a real mutation say so (#1909).
+      throw Object.assign(new Error("The API could not be reached. Check the connection and try again."), { unanswered: true });
     }
     let data = null;
     if (response.status !== 204) {
@@ -352,21 +354,27 @@
     if (navRunning === 0) revealMutations();
   }
 
-  // No response is "was not sent"; an HTTP error is a recorded failure.
-  function mutationAway(label, error) {
-    const unsent = error.name === "AbortError" || error.message.startsWith("The API could not be reached");
-    const status = unsent ? `${label} was not sent.` : `${label} failed.`;
-    return { status: `${status} See the error above.`, error: unsent ? new Error(`${status} ${error.message}`) : error };
+  // No answer is not "was not sent": the server may have made the change. The
+  // page says so, and `refresh` names the view that shows whether it ran. An
+  // HTTP error is a recorded failure (#1909).
+  function lostAnswer(label, refresh) {
+    const note = `${label} may have been sent. ${refresh}`;
+    return {
+      note,
+      status: `${note} See the error above.`,
+      error: new Error(`${label} may have been sent: the API did not answer, so the server may have made the change. ${refresh}`),
+    };
   }
 
   // `options.fields` joins the request body. `options.onError(error)` sees
   // the refusal of a real request while its form is still on the page, before
-  // the error is shown. A real request that succeeds leaves the form done: its
-  // button stays disabled, so another Enter cannot send it again (#1721), and
-  // `options.done` replaces the scope note to say why. `onSuccess(data, away)`
-  // runs after a real request succeeds, also when its form has left the page
-  // meanwhile (`away`), so the page can still show what the change made stale
-  // (#1722).
+  // the error is shown, and `options.refresh` says which view to refresh when
+  // a real request gets no answer. A real request that succeeds leaves the
+  // form done: its button stays disabled, so another Enter cannot send it
+  // again (#1721), and `options.done` replaces the scope note to say why.
+  // `onSuccess(data, away)` runs after a real request succeeds, also when its
+  // form has left the page meanwhile (`away`), so the page can still show what
+  // the change made stale (#1722).
   function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options = {}) {
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
@@ -427,8 +435,22 @@
             if (onSuccess) await onSuccess(data);
           }
         } catch (error) {
+          // A real request without an answer may have changed production, so
+          // its form is not offered again until the view is refreshed: a
+          // second resend would repeat its effects. A dry run changed nothing
+          // and keeps its retry (#1909).
+          if (!body.dry_run && error.unanswered) {
+            completed = true;
+            const lost = lostAnswer(label, options.refresh);
+            if (form.isConnected) {
+              report(lost.error);
+              $("status").textContent = lost.status;
+              explanation.textContent = lost.note;
+            } else keepMutation(lost);
+            return;
+          }
           if (!body.dry_run && !form.isConnected) {
-            keepMutation(mutationAway(label, error));
+            keepMutation({ status: `${label} failed. See the error above.`, error });
             return;
           }
           if (!body.dry_run && options.onError) await options.onError(error);
@@ -757,16 +779,19 @@
     } else {
       const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal });
       renderDiff(content, diff);
+      const refresh = "Refresh this proposal to see its status.";
       // An approval is for the diff this page rendered (#1187). The proposal
       // that names it is read before the diff, so the name cannot belong to a
       // later diff: refused then, and the page reloads to the current one.
       mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, undefined, {
         fields: { diff_hash: proposal.diff_hash },
         done: "Your approval of this diff has been recorded.",
+        refresh,
         onError: (error) => { if (error.code === "APPROVAL_DIFF_MISMATCH") return reloadProposal(); },
       });
       mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
         done: "This proposal has been promoted.",
+        refresh,
         // Catch-up saves the diff it built before either refusal, so the
         // diff on screen is no longer the proposal's: show the one it holds.
         onError: (error) => { if (error.code === "APPROVAL_REQUIRED" || error.code === "POLICY_DENIED") return reloadProposal(); },
@@ -830,7 +855,7 @@
         mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
           if (data?.turn_id) letter.resent_as = data.turn_id;
           await markResent(letter, away);
-        }, undefined, { done: "This input has been resent. Select its new turn to inspect the outcome." });
+        }, undefined, { done: "This input has been resent. Select its new turn to inspect the outcome.", refresh: "Refresh the Dead letters view to see whether the letter is marked resent." });
       }
       selected.setAttribute("tabindex", "-1");
       if (focus) selected.focus();

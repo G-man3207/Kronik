@@ -24,7 +24,11 @@
  *   and focus outside the letter stay as they are. A reload of the list
  *   that fails after it is reported as its own failure, not the resend's; a
  *   resend that fails reports that and marks nothing; one that returns
- *   after the view was left only says that it completed (issue 1722).
+ *   after the view was left only says that it completed (issue 1722);
+ * - a real resend whose connection closes before its answer may have run:
+ *   its form is not offered again, and one that outlives Refresh says it
+ *   may have been sent. Both name the view that shows whether it ran, and
+ *   neither says it was not sent or to try again (issue 1909).
  * Also checks the history requests Chrome sends for dot keys (issue 1723).
  * Run: node scripts/test-ui-stale-response.cjs
  * Chrome: $KRONIK_CHROME or /usr/bin/google-chrome. No package install.
@@ -143,8 +147,16 @@ async function main() {
         res.end(reply.raw ?? JSON.stringify(reply.body));
       };
       const entry = held.get(`${req.method} ${url.pathname}${url.search}`);
+      // Chrome can silently retry a POST whose socket died with no answer,
+      // once per pooled socket. The daemon would answer that second request:
+      // kill it, so the app sees only the first one's lost answer.
+      if (entry?.dropped) { res.destroy(); return; }
       if (entry && !entry.release) {
-        entry.release = () => send(entry.reply ?? answer(req, url, body));
+        entry.release = () => {
+          if (!entry.reply?.drop) return send(entry.reply ?? answer(req, url, body));
+          entry.dropped = true;
+          res.destroy();
+        };
         entry.arrive();
         return;
       }
@@ -191,6 +203,10 @@ async function main() {
   const loaded = (x) => x.status === 'Dead letters loaded.' && x.rows && x.rows.length > 0;
   // Holds a request to answer it with a failure that names `what`.
   const failing = (name, what) => hold(name, { status: 500, body: { error: { code: 'INTERNAL', message: `Synthetic failure of ${what}.` } } });
+  // Holds a request to close its connection without an answer, as a proxy or
+  // a restarting daemon does while a real mutation is pending. Its release
+  // sends nothing to wait for: wait for what the page reports instead.
+  const drop = (name) => hold(name, { drop: true });
   // What reporting a failure changes: the error, the status line and focus.
   const REPORT = `(() => {
     const box = document.getElementById('error');
@@ -456,6 +472,31 @@ async function main() {
     assert.equal(v.status, 'Dead letters loaded. Resend dead letter completed.');
     assert.equal(v.error, '');
     assert.deepEqual(await evaluate(DETAIL), { heading: 'Dead letter dl018', form: false, resent: resent.get('dl018'), focus: 'refresh-button' });
+    // A real resend whose connection closes before its answer (issue 1909):
+    // the server may have resent the letter. The form is not offered again,
+    // and one that outlives Refresh says it may have been sent. Neither
+    // marks the letter resent: only the daemon knows whether it did.
+    const LOST = 'Resend dead letter may have been sent';
+    const REFRESH = 'Refresh the Dead letters view to see whether the letter is marked resent.';
+    const LOST_REPORT = { error: `${LOST}: the API did not answer, so the server may have made the change. ${REFRESH}`, hidden: false, focus: 'error' };
+    await openLetter('dl019');
+    post = drop('POST /v1/dead-letters/dl019/resend');
+    await resendNow();
+    await post.arrived;
+    await post.release();
+    assert.deepEqual(await until(REPORT, (x) => !x.hidden, 'a resend whose answer was lost'), { ...LOST_REPORT, status: `${LOST}. ${REFRESH} See the error above.` });
+    assert.equal(await evaluate(`document.getElementById('resend-button').disabled`), true, 'the form offers the resend again');
+    assert.equal(await evaluate(`document.getElementById('resend-scope').textContent`), `${LOST}. ${REFRESH}`, 'the disabled button does not say why');
+    assert.equal((await evaluate(READ('deadletter-list'))).rows[19][4], '—');
+    await openLetter('dl020');
+    post = drop('POST /v1/dead-letters/dl020/resend');
+    await resendNow();
+    await post.arrived;
+    await press(`document.getElementById('refresh-button')`);
+    await shown('deadletter-list', loaded, 'Refresh while a resend is in flight');
+    await post.release();
+    assert.deepEqual(await until(REPORT, (x) => !x.hidden, 'a resend whose answer was lost after Refresh'), { ...LOST_REPORT, status: `Dead letters loaded. ${LOST}. ${REFRESH} See the error above.` });
+    assert.equal((await evaluate(READ('deadletter-list'))).rows[20][4], '—');
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
