@@ -302,7 +302,7 @@ impl Ctx {
             // The node starts from the state it has, or says what is missing.
             tracing::warn!(shard = s, error = %e, "a fetched snapshot is not used");
         }
-        let state = self.prerequisites.states[s as usize].clone();
+        let state = self.prerequisites.followers[s as usize].state.clone();
         [files, state.lock_owned().await]
     }
 
@@ -390,9 +390,10 @@ impl Ctx {
             });
             let beside = async |dir: PathBuf| {
                 let needs = snapshots::needs(&dir).map_err(|e| e.to_string())?;
-                p.erase_blobs(s, needs.erasures)?;
+                p.followers[s as usize].snapshot(needs.erasures)?;
                 p.copy_code(leader.node, needs.code).await?;
-                p.copy_blobs(leader.node, s, blobs::metas(&needs.blobs))
+                p.followers[s as usize]
+                    .copy(leader.node, blobs::metas(&needs.blobs))
                     .await
             };
             let _one = self.fetching.lock().await;
@@ -435,7 +436,7 @@ impl Ctx {
                 p.copy_tokens(leader.node).await?;
             }
             // Erasures can be among what the log goes on after.
-            p.discard_state(s).await?;
+            p.followers[s as usize].discard_state().await?;
             let book = Some(&listing.book[..]);
             self.member.install(s, base.clone(), book).await?;
         }

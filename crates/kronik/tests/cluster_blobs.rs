@@ -72,7 +72,7 @@ fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
         .unwrap();
     let first = first_member(root.path());
     let one = first.dir.clone();
-    let _second = second_member(root.path(), &first);
+    let second = second_member(root.path(), &first);
 
     let on = kronik(&one, &["privacy", "mode", "on", "--reason", "test"]);
     assert_eq!(on.code, 0, "privacy mode on: {on:?}");
@@ -149,6 +149,22 @@ fn a_blob_of_a_shard_another_member_leads_is_inspected_and_read() {
             o.stdout.contains("BLOB_NOT_FOUND") || o.stderr.contains("BLOB_NOT_FOUND"),
             "{o:?}"
         );
+    }
+
+    // Shard 1's leader and follower both have the sealed file. With two
+    // voters the erasure cannot commit before the follower has deleted it.
+    let copies = |dir: &Path| {
+        let mut paths = Vec::new();
+        files(&dir.join("data/shards/1/blobs/objects"), &name, &mut paths);
+        paths
+    };
+    for member in [&first, &second] {
+        assert_eq!(copies(&member.dir).len(), 1);
+    }
+    let erased = kronik(&one, &["privacy", "erase", "user:1", "--reason", "test"]);
+    assert_eq!(erased.code, 0, "{erased:?}");
+    for member in [&first, &second] {
+        assert!(copies(&member.dir).is_empty());
     }
 }
 

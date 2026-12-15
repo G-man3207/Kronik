@@ -1224,6 +1224,15 @@ impl Raft {
         }
     }
 
+    /// The first entry this log lacks or holds with another term. A fetch
+    /// can prepare for a possible truncation here; only `step` decides it.
+    pub(crate) fn write_from(&self, prev_index: Index, terms: &[Term]) -> Option<Index> {
+        terms.iter().enumerate().find_map(|(k, t)| {
+            let i = prev_index + 1 + k as u64;
+            (i > self.p.base.0 && (i > self.last || self.run_term(i) != *t)).then_some(i)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_append(
         &mut self,
@@ -1279,18 +1288,7 @@ impl Raft {
                 return Ok(Step::None);
             }
         }
-        // The first entry this log lacks or holds with another term.
-        let mut write_from = None;
-        for (k, t) in terms.iter().enumerate() {
-            let i = prev_index + 1 + k as u64;
-            if i <= self.p.base.0 {
-                continue;
-            }
-            if i > self.last || self.run_term(i) != *t {
-                write_from = Some(i);
-                break;
-            }
-        }
+        let write_from = self.write_from(prev_index, terms);
         let mut truncate = None;
         let mut entries = None;
         // The state is saved before the entries only when they change it: the

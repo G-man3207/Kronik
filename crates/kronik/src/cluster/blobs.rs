@@ -21,17 +21,11 @@ use bytes::Bytes;
 use kronik_blob::format::{HEADER_LEN, Header, file_len};
 use kronik_blob::{BlobId, BlobMeta, BlobStore, Lease, NoKeys, Space};
 
+mod follower;
+pub(super) use follower::Follower;
+
 /// The most bytes of a blob file one `/blob/<name>` call answers.
 pub(super) const CHUNK: u64 = 4 << 20;
-
-/// The blob store of shard `s` in this member's data directory.
-pub(super) fn store_root(data: &Path, s: u32) -> PathBuf {
-    if s == 0 {
-        data.join("blobs")
-    } else {
-        super::shard_dir(data, s).join("blobs")
-    }
-}
 
 fn object(root: &Path, id: &BlobId) -> PathBuf {
     root.join("objects").join(id.shard()).join(id.file_name())
@@ -215,34 +209,78 @@ fn install(root: &Path, part: &Path, id: &BlobId) -> std::io::Result<()> {
     std::fs::File::open(&objects)?.sync_all()
 }
 
+/// Remove interrupted follower downloads, not parts belonging to writers.
+fn sweep_parts(root: &Path) -> std::io::Result<()> {
+    let tmp = root.join("tmp");
+    let entries = match std::fs::read_dir(&tmp) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".cluster.part")
+        {
+            std::fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        std::fs::File::open(tmp)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// A checked file with no object name yet. The fetch of a replacement
+/// suffix can be abandoned, in which case `Part` removes the file.
+async fn stage<G, F>(root: &Path, meta: &BlobMeta, get: G) -> Result<Option<Part>, String>
+where
+    G: Fn(u64) -> F,
+    F: Future<Output = Result<(u16, Bytes), String>>,
+{
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let part = Part(Some(tmp.join(format!(
+        "{}.cluster.part",
+        kronik_core::ids::hex(&super::random32().map_err(|e| e.to_string())?[..8])
+    ))));
+    Ok(download(get, meta, part.path()).await?.then_some(part))
+}
+
 /// Brings the blobs `metas` into the store at `root` of a shard this member
-/// follows: each it lacks is fetched with `get(meta, offset)` from the
-/// leader that sent the entries that reference them. A blob the leader
-/// does not have either (collected or erased since, or lost) is left out,
-/// as the leader would read it: `BLOB_MISSING`.
-pub(super) async fn follow<G, F>(root: &Path, metas: Vec<BlobMeta>, get: G) -> Result<(), String>
+/// follows. A blob the leader does not have either (collected or erased
+/// since, or lost) is left out, as the leader would read it: `BLOB_MISSING`.
+async fn follow<G, F>(
+    root: &Path,
+    erased: &std::sync::Mutex<follower::Erased>,
+    metas: Vec<BlobMeta>,
+    get: G,
+) -> Result<(), String>
 where
     G: Fn(&BlobMeta, u64) -> F,
     F: Future<Output = Result<(u16, Bytes), String>>,
 {
     for meta in metas {
-        if has(root, &meta.id) {
+        if super::locked(erased).covers(&meta) || has(root, &meta.id) {
             continue;
         }
-        let tmp = root.join("tmp");
-        std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        let part = Part(Some(tmp.join(format!(
-            "{}.cluster.part",
-            kronik_core::ids::hex(&super::random32().map_err(|e| e.to_string())?[..8])
-        ))));
-        if !download(|at| get(&meta, at), &meta, part.path()).await? {
+        let Some(part) = stage(root, &meta, |at| get(&meta, at)).await? else {
             tracing::warn!(blob = %meta.id, "the leader has no copy of a blob its entries reference; it reads as BLOB_MISSING");
             continue;
+        };
+        // Snapshot fetches and appends can overlap. Do not put back a
+        // blob erased while its download was in flight.
+        let known = super::locked(erased);
+        if !known.covers(&meta) {
+            install(root, part.path(), &meta.id)
+                .map_err(|e| format!("installing blob {}: {e}", meta.id))?;
+            part.done();
+            tracing::debug!(blob = %meta.id, bytes = meta.size, "fetched a blob from the leader");
         }
-        install(root, part.path(), &meta.id)
-            .map_err(|e| format!("installing blob {}: {e}", meta.id))?;
-        part.done();
-        tracing::debug!(blob = %meta.id, bytes = meta.size, "fetched a blob from the leader");
     }
     Ok(())
 }
@@ -261,8 +299,10 @@ pub(super) fn erase(root: &Path, erased: &[(String, u32)]) -> std::io::Result<u6
         let v = through.entry(subject).or_default();
         *v = (*v).max(*version);
     }
-    let Ok(shards) = std::fs::read_dir(root.join("objects")) else {
-        return Ok(0);
+    let shards = match std::fs::read_dir(root.join("objects")) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
     };
     for shard in shards {
         let dir = shard?.path();
@@ -434,7 +474,7 @@ mod tests {
         let meta = put(&s, &big).await;
         let shard = store(&super::super::shard_dir(leader.path(), 3)).await;
         let small = put(&shard, b"from shard three").await;
-        let root = store_root(follower.path(), 0);
+        let root = follower.path().join("blobs");
         let gone = BlobMeta {
             id: BlobId::parse(&format!("b3:{}", "11".repeat(32))).unwrap(),
             size: 4,
@@ -442,8 +482,10 @@ mod tests {
             key_version: 0,
         };
         let calls = std::sync::atomic::AtomicU64::new(0);
+        let erased = std::sync::Mutex::default();
         follow(
             &root,
+            &erased,
             vec![meta.clone(), small.clone(), gone.clone()],
             |m, at| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -457,7 +499,7 @@ mod tests {
         let copy = std::fs::read(object(&root, &meta.id)).unwrap();
         assert!(copy == std::fs::read(object(&s.root(&Space::Main), &meta.id)).unwrap());
         // Present now: not fetched again.
-        follow(&root, vec![meta.clone()], |_, _| async {
+        follow(&root, &erased, vec![meta.clone()], |_, _| async {
             Err::<(u16, Bytes), _>("not asked".to_owned())
         })
         .await
@@ -468,7 +510,7 @@ mod tests {
         assert_eq!(r.read_at(0, big.len()).await.unwrap(), big[..]);
         // A flipped byte fails the check; nothing is left in tmp.
         let other = put(&s, b"another blob, damaged on the way").await;
-        let e = follow(&root, vec![other.clone()], |m, at| {
+        let e = follow(&root, &erased, vec![other.clone()], |m, at| {
             let mut answer = served(leader.path(), m, at);
             if let Ok((_, b)) = &mut answer {
                 let mut v = b.to_vec();

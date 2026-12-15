@@ -121,6 +121,8 @@ pub struct GroupConfig {
     /// append's term. A group has one such fetch at a time; other appends
     /// with entries are dropped meanwhile, and the leader sends them again.
     pub before_write: Option<BeforeWrite>,
+    /// Side effects tied to the durable log, not to an attempted append.
+    pub follower_log: Option<Arc<dyn FollowerLog>>,
     /// The bytes of recent entries kept in memory for followers.
     pub cache_bytes: usize,
 }
@@ -128,6 +130,28 @@ pub struct GroupConfig {
 /// See [`GroupConfig::before_write`].
 pub type BeforeWrite =
     Arc<dyn Fn(NodeId, Bytes) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// Files prepared beside the driver for a possible truncation. Publish
+/// them only if Raft actually replaces that suffix. A dropped fetch or
+/// refused append drops the preparation too.
+pub type BeforeTruncate = Box<dyn FnOnce() -> Result<(), String> + Send>;
+type Prepared = Result<Option<BeforeTruncate>, String>;
+
+/// The follower's copies of data that an erasure in its log removes.
+pub trait FollowerLog: Send + Sync {
+    /// After torn-tail recovery, before this replica can vote or lead.
+    fn recover(&self) -> BoxFuture<'_, Result<(), String>>;
+    /// Fetch what a cut at `at` would undo, including references in the
+    /// replacement entries. A snapshot installation has no such entries.
+    fn prepare_truncate(
+        self: Arc<Self>,
+        from: NodeId,
+        at: Lsn,
+        replacement: Option<(Lsn, Bytes)>,
+    ) -> BoxFuture<'static, Prepared>;
+    /// Only newly appended erasures, after fsync but before AppendReply.
+    fn written(&self, erasures: Vec<(Lsn, pb::Erasure)>) -> BoxFuture<'_, Result<(), String>>;
+}
 
 /// How many segments go between two other inputs: each is a delete and a
 /// directory's fsync, and a follower that answers no heartbeat for an
@@ -160,6 +184,8 @@ enum Input {
     },
     Install {
         base: Base,
+        repair: Option<BeforeTruncate>,
+        observed: Option<(u64, u64)>,
         done: oneshot::Sender<Result<bool, String>>,
     },
     AttachWriter {
@@ -168,7 +194,7 @@ enum Input {
         done: oneshot::Sender<Result<(), String>>,
     },
     /// The running fetch ended: `None` when the driver gave it up.
-    Fetched(Option<Result<(), String>>),
+    Fetched(Option<Prepared>),
     /// A closed segment's image is about to be replaced: send none of its
     /// entries until [`Input::SegmentRewritten`], and answer with the
     /// outbox's recall of those sent before ([`Group::replace_segment`]).
@@ -220,6 +246,9 @@ struct Shared {
     status: Mutex<GroupStatus>,
     changed: Notify,
     commit: AtomicU64,
+    /// A conflicting suffix can change the erasures without changing the
+    /// length of the log or the term of the leader sending it.
+    erasure_gen: AtomicU64,
     /// The last LSN handed to `next_committed`'s queue (or skipped).
     delivered: AtomicU64,
     /// Committed records not yet taken by [`Group::next_committed`].
@@ -230,6 +259,7 @@ struct Shared {
 #[derive(Clone)]
 pub struct Group {
     pub id: GroupId,
+    follower_log: Option<Arc<dyn FollowerLog>>,
     tx: mpsc::UnboundedSender<Input>,
     shared: Arc<Shared>,
 }
@@ -258,6 +288,9 @@ impl Group {
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        if let Some(log) = &cfg.follower_log {
+            log.recover().await?;
+        }
         let last = replica.next_lsn().saturating_sub(1);
         // Retention deleted segments since the state was saved, or before
         // this log was a group's: committed history of term 0. A state from
@@ -272,6 +305,7 @@ impl Group {
             status: Mutex::new(GroupStatus::default()),
             changed: Notify::new(),
             commit: AtomicU64::new(raft.commit()),
+            erasure_gen: AtomicU64::new(0),
             delivered: AtomicU64::new(deliver_from.unwrap_or(0)),
             committed: Mutex::new(Default::default()),
         });
@@ -293,6 +327,7 @@ impl Group {
             published: 0,
             applied: deliver_from.unwrap_or(Lsn::MAX),
             before_write: cfg.before_write,
+            follower_log: cfg.follower_log.clone(),
             held: None,
             fetching: false,
             inputs: tx.downgrade(),
@@ -305,6 +340,7 @@ impl Group {
         env.spawn("raft-group", Box::pin(driver.run(rx)));
         Ok(Group {
             id: cfg.id,
+            follower_log: cfg.follower_log,
             tx,
             shared,
         })
@@ -457,7 +493,23 @@ impl Group {
     /// entries is durable before the call.
     pub async fn install(&self, base: Base) -> Result<bool, String> {
         let (done, rx) = oneshot::channel();
-        self.send(Input::Install { base, done });
+        // The snapshot replaces the whole log. Its fetch may have skipped
+        // a subject because of an erasure in the log about to go away.
+        let (repair, observed) = if let Some(log) = &self.follower_log {
+            let status = self.status();
+            let leader = status.live_leader.ok_or("no leader for the snapshot")?;
+            let generation = self.shared.erasure_gen.load(Ordering::Acquire);
+            let repair = log.clone().prepare_truncate(leader, 1, None).await?;
+            (repair, Some((status.term, generation)))
+        } else {
+            (None, None)
+        };
+        self.send(Input::Install {
+            base,
+            repair,
+            observed,
+            done,
+        });
         rx.await.map_err(|_| "the group stopped".to_owned())?
     }
 
@@ -590,6 +642,7 @@ struct Driver {
     /// group does not deliver them.
     applied: Lsn,
     before_write: Option<BeforeWrite>,
+    follower_log: Option<Arc<dyn FollowerLog>>,
     /// The append waiting for its fetch, if one does.
     held: Option<Held>,
     /// A fetch's task runs, held or given up. The next starts once it has
@@ -668,18 +721,19 @@ impl Driver {
                     }
                     _ => 0,
                 };
+                let mut prepared = None;
                 if first != 0
                     && !entries.is_empty()
-                    && let Some(hook) = &self.before_write
+                    && (self.before_write.is_some() || self.follower_log.is_some())
                 {
                     // One fetch at a time: the leader sends this one again.
                     if self.fetching {
                         return Ok(());
                     }
                     // Polled once: with nothing to fetch, the hook is ready.
-                    let mut fetch = hook(env.from, entries.clone());
+                    let mut fetch = self.fetch(&env, &entries);
                     match std::future::poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx))).await {
-                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Ok(repair)) => prepared = repair,
                         Poll::Ready(Err(e)) => {
                             tracing::warn!(group = self.id, from = env.from, error = %e, "an append waits");
                             return Ok(());
@@ -693,7 +747,7 @@ impl Driver {
                         }
                     }
                 }
-                self.step_message(env, first, entries).await?;
+                self.step_message(env, first, entries, prepared).await?;
             }
             Input::Fetched(result) => {
                 self.fetching = false;
@@ -701,8 +755,8 @@ impl Driver {
                     return Ok(());
                 };
                 match result {
-                    Ok(()) => {
-                        self.step_message(held.env, held.first, held.entries)
+                    Ok(prepared) => {
+                        self.step_message(held.env, held.first, held.entries, prepared)
                             .await?
                     }
                     Err(e) => {
@@ -782,10 +836,31 @@ impl Driver {
                 self.raft.compact(first.saturating_sub(1));
                 let _ = done.send(Ok(self.raft.base()));
             }
-            Input::Install { base, done } => {
-                let lacks = self.raft.lacks(base.index, base.term);
+            Input::Install {
+                base,
+                repair,
+                observed,
+                done,
+            } => {
+                // A concurrent append could change which subjects the
+                // snapshot must restore. Let the next pass prepare again.
+                let stale = observed.is_some_and(|at| {
+                    self.fetching
+                        || at
+                            != (
+                                self.raft.term(),
+                                self.shared.erasure_gen.load(Ordering::Acquire),
+                            )
+                });
+                let lacks = !stale && self.raft.lacks(base.index, base.term);
                 let result = match lacks {
-                    true => self.install(base).await.map(|()| true),
+                    true => {
+                        if let Some(restore) = repair {
+                            restore()?;
+                            self.shared.erasure_gen.fetch_add(1, Ordering::Release);
+                        }
+                        self.install(base).await.map(|()| true)
+                    }
                     false => Ok(false),
                 };
                 let failed = result.as_ref().err().cloned();
@@ -837,12 +912,55 @@ impl Driver {
         Ok(())
     }
 
+    /// A cut can undo a previous fetch filter. Stage the missing files
+    /// on the same cancellable task as the append's other prerequisites.
+    fn fetch(&self, env: &Envelope, entries: &Bytes) -> BoxFuture<'static, Prepared> {
+        let fetch = self
+            .before_write
+            .as_ref()
+            .map(|hook| hook(env.from, entries.clone()));
+        let repair = self.follower_log.as_ref().and_then(|log| {
+            let Msg::Append {
+                prev_index,
+                prev_term,
+                terms,
+                ..
+            } = &env.msg
+            else {
+                return None;
+            };
+            if env.term < self.raft.term()
+                || self
+                    .raft
+                    .term_at(*prev_index)
+                    .is_some_and(|t| t != *prev_term)
+            {
+                return None;
+            }
+            let at = self.raft.write_from(*prev_index, terms)?;
+            (at <= self.raft.last_index()).then(|| {
+                log.clone()
+                    .prepare_truncate(env.from, at, Some((*prev_index + 1, entries.clone())))
+            })
+        });
+        Box::pin(async move {
+            if let Some(fetch) = fetch {
+                fetch.await?;
+            }
+            match repair {
+                Some(repair) => repair.await,
+                None => Ok(None),
+            }
+        })
+    }
+
     /// Steps a message whose entries, if any, have what they need.
     async fn step_message(
         &mut self,
         env: Envelope,
         first: Lsn,
         entries: Bytes,
+        prepared: Option<BeforeTruncate>,
     ) -> Result<(), Stop> {
         let step = self.raft.step(env).map_err(|e| e.to_string())?;
         if let Step::Write {
@@ -850,7 +968,8 @@ impl Driver {
             entries: range,
         } = step
         {
-            self.write(truncate, range, first, entries).await?;
+            self.write(truncate, range, first, entries, prepared)
+                .await?;
         }
         Ok(())
     }
@@ -862,7 +981,7 @@ impl Driver {
         env: Envelope,
         first: Lsn,
         entries: Bytes,
-        fetch: BoxFuture<'static, Result<(), String>>,
+        fetch: BoxFuture<'static, Prepared>,
     ) {
         self.fetching = true;
         let (handle, dropped) = oneshot::channel::<()>();
@@ -1030,6 +1149,7 @@ impl Driver {
         range: Option<(Index, Index)>,
         first: Lsn,
         entries: Bytes,
+        prepared: Option<BeforeTruncate>,
     ) -> Result<(), Stop> {
         let Some(replica) = self.replica.as_mut() else {
             return Err(Stop::LostLeadership(format!(
@@ -1039,6 +1159,10 @@ impl Driver {
             )));
         };
         if let Some(t) = truncate {
+            if let Some(restore) = prepared {
+                restore()?;
+                self.shared.erasure_gen.fetch_add(1, Ordering::Release);
+            }
             replica.truncate(t).await.map_err(|e| e.to_string())?;
             self.cache.cut(t);
             self.reader.forget();
@@ -1064,8 +1188,22 @@ impl Driver {
                     "STORAGE_CORRUPT: wrote through {last}, expected {hi}"
                 )));
             }
+            let mut erasures = Vec::new();
             for (lsn, b) in parts.into_iter().skip(skip) {
+                if b[16] == kronik_proto::kind::ERASURE
+                    && let Record::Erasure(e) =
+                        Record::decode(b[16], &b[kronik_log::ENVELOPE_LEN..])
+                            .map_err(|e| format!("erasure at {lsn}: {e}"))?
+                {
+                    erasures.push((lsn, e));
+                }
                 self.cache.insert(lsn, b);
+            }
+            if !erasures.is_empty()
+                && let Some(log) = &self.follower_log
+            {
+                log.written(erasures).await?;
+                self.shared.erasure_gen.fetch_add(1, Ordering::Release);
             }
             self.raft.local_persisted(hi);
         }

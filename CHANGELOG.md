@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A follower keeps a subject's blobs when it refuses an append (#1829).**
+  It finishes interrupted erasures on restart and restores blobs when a
+  new leader replaces an uncommitted erasure (ADR 0190).
+
 - **A built-in secret keeps its epoch after `secret unlink` (#1865).**
   On a cluster of several shards, reading or refreshing the name on shard 0
   could record the same value again without an epoch. A shard that had not

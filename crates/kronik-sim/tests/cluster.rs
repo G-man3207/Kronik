@@ -252,6 +252,7 @@ impl World {
                         committed: 0,
                         deliver_from: None,
                         before_write: Some(world.fetch()),
+                        follower_log: None,
                         cache_bytes: kronik_cluster::group::CACHE_BYTES,
                     },
                     Arc::new(Port {

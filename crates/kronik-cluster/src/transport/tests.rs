@@ -1058,6 +1058,7 @@ async fn a_record_of_about_100_mib_commits_on_three_members() {
                 committed: 0,
                 deliver_from: Some(0),
                 before_write: None,
+                follower_log: None,
                 cache_bytes: 200 << 20,
             },
             peer.clone(),
