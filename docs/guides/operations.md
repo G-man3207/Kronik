@@ -498,7 +498,19 @@ were.
 A real approve, promote, or resend is not cancelled by Refresh or a view
 change. The status line says Working… while that POST is in flight. If the
 form is gone when it settles, the loaded page says the action completed,
-failed, or was not sent, and a failure moves focus to the error. A resend
+failed, or may have been sent, and a failure moves focus to the error.
+
+A connection that closes before the answer, as when a proxy times out while
+a promotion catches up or the daemon restarts, is one whose request may have
+reached the server: the browser reports it like a refused connection, and the
+UI cannot tell the two apart. A real mutation with such an answer is reported
+as one that **may have been sent**, never as not sent and never with "try
+again". The status line and the error name the view to refresh for its
+status: this proposal for an approval or a promotion, the Dead letters view
+for a resend, where a resent letter is marked and shows its new turn. On the
+page, the form is not offered again until the view is refreshed, because a
+second resend would repeat the letter's effects; the note under its button
+says so. A dry run changes nothing and keeps its retry. A resend
 whose form was replaced while it was in flight, because a dead letter was
 opened, the view was refreshed, or the operator left Dead letters and came
 back, still marks its letter resent when it completes: the Dead letters list
