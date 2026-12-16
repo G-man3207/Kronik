@@ -336,6 +336,7 @@ def routed_api(text):
     code, layout = rust_views(text)
     operations = set()
     function = re.compile(r"\bfn\s+route(?:_[A-Za-z0-9_]+)?\s*\(")
+    request_or_method = re.compile(r"\b(?:req|method)\b")
     dispatch = re.compile(r"\bmatch\s*\(\s*req\.method\.as_str\(\)\s*,\s*segs(?:\.as_slice\(\))?\s*\)\s*\{")
     pattern = re.compile(r'\(\s*("[A-Z]+"(?:\s*\|\s*"[A-Z]+")*)\s*,\s*\[(.*)\]\s*\)', re.DOTALL)
     for route in function.finditer(layout):
@@ -343,6 +344,8 @@ def routed_api(text):
         if start < 0:
             raise InvalidSurface("API route function has no body")
         end = delimited_end(layout, start)
+        if not request_or_method.search(layout, route.start(), end):
+            continue
         matches = list(dispatch.finditer(layout, start, end))
         if not matches:
             raise InvalidSurface("unsupported API route dispatch: " + layout[route.start():route.end()].strip())

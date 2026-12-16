@@ -203,8 +203,34 @@ class DocumentationSurfaceTest(unittest.TestCase):
             SURFACE["routed_api"](source)
 
     def test_new_dispatch_convention_requires_an_explicit_inventory_update(self):
-        with self.assertRaisesRegex(SURFACE["InvalidSurface"], "unsupported API route dispatch"):
-            SURFACE["routed_api"]('fn route(req, segs) { if req.method == "GET" { handler() } }')
+        for source in (
+            'fn route(req, segs) { if req.method == "GET" { handler() } }',
+            'fn route_paths(req, segs) { match segs { ["v1", "paths"] => handler(req), _ => None } }',
+            'fn route_named(request, segs) { match (request.method.as_str(), segs) { ("GET", ["v1", "named"]) => handler() } }',
+        ):
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(SURFACE["InvalidSurface"], "unsupported API route dispatch"):
+                    SURFACE["routed_api"](source)
+
+    def test_route_named_helper_without_request_or_method_is_not_a_dispatch(self):
+        source = '''
+        fn route_segments(decoded: &[String]) -> Vec<&str> {
+            let mut segments: Vec<_> = decoded.iter().map(String::as_str).collect();
+            if let ["v1", "actors", _, key, "history"] = segments.as_mut_slice() {
+                *key = match *key { "/." => ".", other => other };
+            }
+            segments
+        }
+        async fn route(&self, req: &AuthorizedRequest) -> Result<ApiResponse> {
+            let segs = route_segments(&decoded);
+            match (req.method.as_str(), segs.as_slice()) {
+                ("GET", ["v1", "health"]) => self.health(),
+                ("GET", ["v1", "actors", kind, key, "history"]) => self.history(kind, key),
+                _ => Err(not_found()),
+            }
+        }
+        '''
+        self.assertEqual({"GET /v1/health", "GET /v1/actors/{}/{}/history"}, SURFACE["routed_api"](source))
 
     def test_duplicate_real_routes_are_not_silently_deduplicated(self):
         source = '''
