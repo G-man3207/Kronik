@@ -5,6 +5,7 @@
 //! additionally accounts for fixed structure and JSON escaping.
 
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use kronik_effects::http::{CompiledScrubber, ScrubError};
 use kronik_sched::scrub::{BoundedWriter, MAX_JSON_OUTPUT_BYTES, MAX_SECRET_PATTERN_BYTES};
@@ -19,6 +20,17 @@ pub(super) trait ScrubbedOutput: Serialize {
 
     fn scrub_free<N: AsRef<str>, V: AsRef<[u8]>>(&mut self, inventory: &[(N, V)]) -> Result<()> {
         let mut context = Context::new(inventory, MAX_JSON_OUTPUT_BYTES);
+        self.scrub_fields(&mut context)?;
+        context.finish()
+    }
+
+    /// Scrub with the output matcher of a certified inventory, one kept
+    /// across responses (#1914). `Err` is the matcher that could not be built.
+    fn scrub_certified(
+        &mut self,
+        matcher: Result<Arc<CompiledScrubber<'static>>, ScrubError>,
+    ) -> Result<()> {
+        let mut context = Context::certified(matcher, MAX_JSON_OUTPUT_BYTES);
         self.scrub_fields(&mut context)?;
         context.finish()
     }
@@ -53,7 +65,7 @@ impl DerefMut for TurnJson {
 }
 
 pub(super) struct Context<'a> {
-    matcher: Option<CompiledScrubber<'a>>,
+    matcher: Option<Arc<CompiledScrubber<'a>>>,
     remaining: usize,
     error: Option<ScrubError>,
     /// Withhold mode: a committed mutation's answer under an uncertified
@@ -76,19 +88,23 @@ impl<'a> Context<'a> {
         inventory: &'a [(N, V)],
         remaining: usize,
     ) -> Self {
-        match CompiledScrubber::new_output(inventory, MAX_SECRET_PATTERN_BYTES) {
-            Ok(matcher) => Self {
-                matcher: Some(matcher),
-                remaining,
-                error: None,
-                withholding: false,
-            },
-            Err(error) => Self {
-                matcher: None,
-                remaining,
-                error: Some(error),
-                withholding: false,
-            },
+        Self::certified(
+            CompiledScrubber::new_output(inventory, MAX_SECRET_PATTERN_BYTES).map(Arc::new),
+            remaining,
+        )
+    }
+
+    /// `Err` leaves no matcher, so every scrub fails with that error.
+    fn certified(matcher: Result<Arc<CompiledScrubber<'a>>, ScrubError>, remaining: usize) -> Self {
+        let (matcher, error) = match matcher {
+            Ok(matcher) => (Some(matcher), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            matcher,
+            remaining,
+            error,
+            withholding: false,
         }
     }
 
@@ -146,7 +162,7 @@ fn text(value: &mut String, context: &mut Context<'_>) {
     }
     let result = context
         .matcher
-        .as_ref()
+        .as_deref()
         .ok_or(ScrubError::MatcherUnavailable)
         .and_then(|matcher| matcher.scrub_if_matched(value.as_bytes(), context.remaining));
     match result {
@@ -183,7 +199,7 @@ fn persisted_reason(value: &mut String, context: &mut Context<'_>) {
     }
     *value = kronik_sched::scrub::persisted_audit_reason(
         std::mem::take(value).into(),
-        context.matcher.as_ref(),
+        context.matcher.as_deref(),
     )
     .into_owned();
     match encoded_len(value, context.remaining) {
@@ -213,7 +229,7 @@ fn payload(value: &mut Payload, context: &mut Context<'_>) -> Result<()> {
         .map_err(|_| scrub_error(ScrubError::InvalidText))?;
     let clean = context
         .matcher
-        .as_ref()
+        .as_deref()
         .ok_or(ScrubError::MatcherUnavailable)
         .and_then(|matcher| matcher.scrub_if_matched(&bytes, context.remaining))
         .map_err(scrub_error)?;

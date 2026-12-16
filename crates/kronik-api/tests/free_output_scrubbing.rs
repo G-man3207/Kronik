@@ -594,3 +594,55 @@ async fn a_foreign_add_without_the_inventory_declares_nothing() {
     assert_eq!(v["error"]["code"], "RUNSC_MISSING", "{v}");
     assert!(node.config_now().foreign("echo").is_none());
 }
+
+// #1914: every scrubbed response compiled its own matcher from the whole
+// inventory, which changes only at a secrets publication.
+#[tokio::test]
+async fn fifty_responses_under_one_inventory_compile_one_matcher() {
+    use kronik_effects::http::output_compiles_on_thread;
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(dir.path()).await;
+    let api = Api::new(node);
+    call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({
+            "wasm_base64": wasm("counter"),
+            "reason": "install fixture"
+        }),
+    )
+    .await;
+    call(
+        &api,
+        "POST",
+        "/v1/actors/counter/a7/messages",
+        json!({
+            "name": "store",
+            "base64": STANDARD.encode(b"secret"),
+            "reason": "retain original bytes"
+        }),
+    )
+    .await;
+    call(
+        &api,
+        "PUT",
+        "/v1/secrets/word",
+        json!({"base64": STANDARD.encode(b"secret"), "reason": "register scrub value"}),
+    )
+    .await;
+
+    let before = output_compiles_on_thread();
+    for _ in 0..50 {
+        let inspect = call(&api, "GET", "/v1/actors/counter/a7", Value::Null).await;
+        let stored = inspect["state"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["key"] == "stored")
+            .unwrap();
+        assert_eq!(decoded(stored), b"[secret:word]");
+    }
+    assert_eq!(output_compiles_on_thread() - before, 1);
+}

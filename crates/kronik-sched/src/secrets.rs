@@ -23,6 +23,7 @@ use kronik_core::env::Env;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::sync::lock;
 use kronik_effects::Config;
+use kronik_effects::http::{CompiledScrubber, ScrubError};
 use kronik_privacy::secret_backend::config::{Backends, Settings, lies_under};
 use kronik_privacy::secret_backend::{BackendError, Fetched, SecretBackend, file::FileBackend};
 use kronik_privacy::{SecretMeta, SecretRowMeta, SecretStore, SecretValue};
@@ -35,6 +36,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 use crate::Node;
+use crate::scrub::CertifiedScrubber;
 
 /// The action of the audit event of a `secret restore` that wrote its value
 /// (ADR 0177). A cluster's follower copies the leader's secret store when it
@@ -542,6 +544,8 @@ pub struct SecretCache {
     publication: Arc<Mutex<()>>,
     state: Arc<Mutex<CacheState>>,
     revision_changed: Arc<tokio::sync::Notify>,
+    /// The output matcher of the last certified inventory (#1914).
+    scrubber: CertifiedScrubber,
 }
 impl SecretCache {
     fn new(
@@ -572,6 +576,7 @@ impl SecretCache {
             publication,
             state: data.state.clone(),
             revision_changed: data.changed.clone(),
+            scrubber: CertifiedScrubber::default(),
         }
     }
     fn retire_certificate(state: &mut CacheState) -> RetiredNativeCoverage {
@@ -1759,6 +1764,18 @@ impl Node {
         self.secret_runtime
             .as_ref()
             .map(|runtime| runtime.cache.clone())
+    }
+    /// The output matcher of a certified snapshot (#1914). The node keeps one
+    /// while the coverage's fingerprint is unchanged, so a response or a
+    /// webhook delivery does not build it from the whole inventory each time.
+    pub fn certified_scrubber(
+        &self,
+        snapshot: &CertifiedSecretSnapshot,
+    ) -> Result<Arc<CompiledScrubber<'static>>, ScrubError> {
+        self.secret_cache()
+            .ok_or(ScrubError::MatcherUnavailable)?
+            .scrubber
+            .get(snapshot)
     }
     /// Native-only: member factories bind their physical global certificate instead.
     pub fn native_secret_snapshot(&self) -> Result<CertifiedSecretSnapshot, ApiError> {

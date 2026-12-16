@@ -39,7 +39,7 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, CodeHash, TurnId};
 use kronik_core::sync::lock;
 use kronik_proto::log::v1 as pb;
-use kronik_sched::{Node, TurnResult};
+use kronik_sched::{Node, TurnResult, secrets::CertifiedSecretSnapshot};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -1450,23 +1450,29 @@ impl Api {
     /// any other free text keeps the hard stall. Reads answer 503 as before
     /// ([`Self::ok_scrubbed`]).
     fn ok_scrubbed_committed<T: ScrubbedOutput>(&self, mut value: T) -> Result<ApiResponse> {
-        match self.node.secret_values() {
-            Ok(values) => {
-                let patterns = kronik_sched::effects::secret_patterns(&values);
-                value.scrub_free(&patterns)?;
-            }
+        match self.node.native_secret_snapshot() {
+            Ok(snapshot) => self.scrub_certified(&snapshot, &mut value)?,
             Err(_) => value.scrub_free_withheld()?,
         }
         ok(&value)
     }
 
+    /// Scrubs `value` with the output matcher the node keeps for its
+    /// certified inventory, which is built once per secrets publication and
+    /// not once per response (#1914).
+    fn scrub_certified<T: ScrubbedOutput>(
+        &self,
+        snapshot: &CertifiedSecretSnapshot,
+        value: &mut T,
+    ) -> Result<()> {
+        value.scrub_certified(self.node.certified_scrubber(snapshot))
+    }
+
     fn ok_scrubbed<T: ScrubbedOutput>(&self, mut value: T) -> Result<ApiResponse> {
-        let values = match &self.inventory {
-            Some(values) => values.clone(),
-            None => self.node.secret_values()?,
-        };
-        let patterns = kronik_sched::effects::secret_patterns(&values);
-        value.scrub_free(&patterns)?;
+        match &self.inventory {
+            Some(secrets) => value.scrub_free(&kronik_sched::effects::secret_patterns(secrets))?,
+            None => self.scrub_certified(&self.node.native_secret_snapshot()?, &mut value)?,
+        }
         ok(&value)
     }
 
@@ -1492,9 +1498,10 @@ impl Api {
         mut value: T,
         before: SecretInventory,
     ) -> Result<ApiResponse> {
-        let values = self.node.secret_values().unwrap_or(before);
-        let patterns = kronik_sched::effects::secret_patterns(&values);
-        value.scrub_free(&patterns)?;
+        match self.node.native_secret_snapshot() {
+            Ok(snapshot) => self.scrub_certified(&snapshot, &mut value)?,
+            Err(_) => value.scrub_free(&kronik_sched::effects::secret_patterns(&before))?,
+        }
         ok(&value)
     }
 
@@ -1528,17 +1535,19 @@ impl Api {
                 "Do not send it again. `kronik history` shows the turn, and `GET /v1/turns/{turn}` its reply once the secret values load."
             ))
         };
-        let values = match (self.node.secret_values(), before) {
-            (Ok(values), _) | (Err(_), Some(values)) => values,
-            (Err(_), None) => self
-                .node
-                .certified_secret_values()
-                .await
-                .ok_or_else(has_run)?,
+        let scrub = match (self.node.native_secret_snapshot(), before) {
+            (Ok(snapshot), _) => self.scrub_certified(&snapshot, &mut response),
+            (Err(_), Some(values)) => {
+                response.scrub_free(&kronik_sched::effects::secret_patterns(&values))
+            }
+            (Err(_), None) => match self.node.certified_secret_values().await {
+                Some(values) => {
+                    response.scrub_free(&kronik_sched::effects::secret_patterns(&values))
+                }
+                None => return Err(has_run()),
+            },
         };
-        let patterns = kronik_sched::effects::secret_patterns(&values);
-        response
-            .scrub_free(&patterns)
+        scrub
             .and_then(|()| ok(&response))
             .map_err(|e| match e.code {
                 ErrorCode::SecretUnavailable => has_run(),

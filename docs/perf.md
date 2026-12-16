@@ -1808,6 +1808,52 @@ and 49 after.
 lists the directory once, a page from a cursor opens no segment before it,
 and a stream at the head captures no reader until a record is applied.
 
+## A secret-scrub matcher per item (issue #1914)
+
+#1174 kept one secret-scrub matcher per export batch. Two paths still built
+one for each item. `project` built one for every record of an event page
+(`GET /v1/events`, and the streams behind `/v1/events/stream`,
+`/v1/events/ws` and `kronik events tail`) and of every webhook delivery,
+which is one record. Every scrubbed answer of the admin API, such as an
+actor's state, its history, a turn or its trace, built one from the whole
+retained inventory. Building the output matcher costs more than scrubbing
+the item, and it grows with the inventory.
+
+A page now shares one `LogScrubber` across its records. The node keeps the
+output matcher of its certified inventory under the coverage fingerprint,
+and the webhook and the API reuse it while the publication is unchanged:
+one matcher per secrets publication, not one per consumer. A matcher that
+cannot be built is not kept, and the answer is the same as before,
+`SECRET_UNAVAILABLE` from the API and a withheld field in a webhook.
+
+### Results (2026-12-16)
+
+Debug builds of `main` at `f56f1d0d` and of the same commit with the
+change, on a development machine with eight vCPUs. Each time is a median,
+of 31 pages, of 51 responses or of 60 builds. These are individual runs on
+a shared machine, not a throughput guarantee.
+
+| | Before | After |
+| --- | ---: | ---: |
+| A page of 100 audited records, one secret: matchers built | 100 | 1 |
+| The same page: time | 39 ms | 6.5 to 8.4 ms |
+| Ten webhook deliveries, one secret: matchers built | 10 | 1 |
+| Fifty answers of `GET /v1/actors/counter/a7`, one secret: matchers built | 50 | 1 |
+| The same answer, one secret: time | 0.70 ms | 0.46 ms |
+| The same answer, 100 secrets: time | 23 ms | 13 to 14 ms |
+
+Building the matcher alone took 0.4 ms for one secret, 1.1 ms for ten, 7
+to 9 ms for a hundred, 65 ms for a thousand and 0.65 s for ten thousand,
+about 65 µs a secret. A page with an empty inventory took 5 to 7 ms before
+the change and after it: that is the projection of its records.
+
+`crates/kronik-fleet/tests/events.rs`,
+`crates/kronik-api/tests/free_output_scrubbing.rs` and
+`crates/kronik-sched/src/scrub/tests.rs` count the builds with
+kronik-effects' `test-util` counter: a page of 100 records and ten webhook
+deliveries each build one, fifty responses under one inventory build one,
+and a kept matcher is rebuilt only for another coverage fingerprint.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

@@ -170,8 +170,19 @@ impl Mapper {
         record: &Record,
         secrets: &[(&str, &[u8])],
     ) -> Result<Vec<Line>, ApiError> {
+        self.operational_lines_actor_with_scrubber(source, record, &LogScrubber::new(secrets))
+    }
+
+    /// [`Self::operational_lines_actor_at`] under a scrubber the caller
+    /// keeps across records (#1914).
+    pub fn operational_lines_actor_with_scrubber(
+        &self,
+        source: &pb::ActorSource,
+        record: &Record,
+        scrubber: &LogScrubber<'_>,
+    ) -> Result<Vec<Line>, ApiError> {
         let (source, branch) = actor_source(source)?;
-        let mut out = self.lines_in(source, branch, record, &LogScrubber::new(secrets))?;
+        let mut out = self.lines_in(source, branch, record, scrubber)?;
         let Record::TurnRecord(turn) = record else {
             return Ok(out);
         };

@@ -7,7 +7,7 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{SourcePos, hex};
 use kronik_otel::audit::{Line, Mapper};
 use kronik_proto::{Record, log::v1 as pb};
-use kronik_sched::{ShardReadPoint, ShardReader, ShardRecordPage};
+use kronik_sched::{ShardReadPoint, ShardReader, ShardRecordPage, scrub::LogScrubber};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "kronik.event/v1";
@@ -277,6 +277,18 @@ pub fn project(
     record: &Record,
     secrets: &[(&str, &[u8])],
 ) -> Result<Vec<Event>, ApiError> {
+    project_with_scrubber(mapper, identity, source, record, &LogScrubber::new(secrets))
+}
+
+/// [`project`] under a scrubber the caller keeps across the records of a page
+/// or a delivery (#1914).
+pub fn project_with_scrubber(
+    mapper: &Mapper,
+    identity: &Identity,
+    source: &pb::ActorSource,
+    record: &Record,
+    scrubber: &LogScrubber<'_>,
+) -> Result<Vec<Event>, ApiError> {
     identity.validate().map_err(bad_cursor)?;
     source.validate().map_err(|_| {
         ApiError::new(
@@ -288,7 +300,7 @@ pub fn project(
         shard: source.shard,
         lsn: source.lsn,
     };
-    let lines = mapper.operational_lines_actor_at(source, record, secrets)?;
+    let lines = mapper.operational_lines_actor_with_scrubber(source, record, scrubber)?;
     project_lines(identity, position, Some(&source.branch), record, lines)
 }
 
@@ -447,6 +459,8 @@ pub async fn page(
         return Ok(result);
     }
     let scan = reader.scan(next_lsn - 1).await?;
+    // One matcher per page, however many records it holds (#1914).
+    let scrubber = LogScrubber::new(secrets);
     let mut bytes = 0;
     let mut complete = true;
     'records: for (source, committed) in scan.records {
@@ -468,7 +482,8 @@ pub async fn page(
             complete = false;
             break;
         }
-        let events = project(mapper, identity, &source, &committed.record, secrets)?;
+        let events =
+            project_with_scrubber(mapper, identity, &source, &committed.record, &scrubber)?;
         if subindex as usize > events.len() {
             return Err(bad_cursor("events_cursor_subindex"));
         }

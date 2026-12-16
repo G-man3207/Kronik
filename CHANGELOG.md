@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An event page, a webhook and the admin API build the secret-scrub
+  matcher once per secrets publication, not once per item (#1914).** Every
+  record of a page of `GET /v1/events` or of a stream, every webhook
+  delivery and every scrubbed answer of the admin API built its own output
+  matcher from the whole retained inventory, and building it costs more the
+  more secrets are retained. A page now shares one matcher across its
+  records, and the node keeps one matcher for its certified inventory,
+  which a webhook and the API reuse for as long as the publication is
+  unchanged. What a page, a delivery or a response shows is the same. See
+  [performance](docs/perf.md#a-secret-scrub-matcher-per-item-issue-1914).
+
 - **The admin UI's actor history no longer stays on "Loading turns…"
   (#1913).** When the request for an actor's turns failed, as it does while
   the daemon restarts, the history section kept "Loading turns…" until the

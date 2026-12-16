@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use kronik_core::authority::AuthLease;
 use kronik_core::env::Env;
+use kronik_core::error::ApiError;
 use kronik_core::ids::SourcePos;
 use kronik_fleet::{
     events::{self, Identity, Position, ResumeCursor},
@@ -18,7 +20,7 @@ use kronik_otel::{
 use kronik_privacy::sealer::Sealer;
 use kronik_proto::{Record, log::v1 as pb};
 use kronik_sched::{
-    Node, NodeConfig, ShardReader,
+    Node, NodeConfig, ShardReadPoint, ShardReader, ShardRecordPage,
     secrets::{CertifiedSecretSnapshot, SecretSnapshotPublication},
     start_local,
 };
@@ -3680,6 +3682,15 @@ impl kronik_core::env::Net for PagedReceiver {
     }
 }
 
+/// Polls `done` every 5 ms, for a minute at most.
+async fn until(done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 // #1634: a record whose events exceed `MAX_PAGE_BYTES` is delivered in the
 // pages a `GET /v1/events` page ends at, each acknowledged on its own. The
 // cursor keeps how far the record went, a restart resumes there, and the
@@ -3747,13 +3758,6 @@ async fn a_record_over_a_page_of_events_is_delivered_in_pages_across_a_restart()
         ));
         stream
     };
-    async fn until(done: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "timed out");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    }
     let refused = |answered: &[(u64, u32, u16)]| answered.contains(&(1, REVEALS - 1, 503));
 
     // The receiver refuses the record's last event: the pages before the
@@ -3808,4 +3812,175 @@ async fn a_record_over_a_page_of_events_is_delivered_in_pages_across_a_restart()
     let state = cursors.get(name).unwrap().state;
     assert_eq!(state["subindex"], 0);
     assert_eq!(state["source"]["lsn"], 2);
+}
+
+/// An audited record of the native source whose free text holds a needle.
+fn audited(lsn: u64) -> (pb::ActorSource, kronik_log::Committed) {
+    (
+        main_frame(lsn),
+        kronik_log::Committed {
+            lsn,
+            pos: kronik_log::Position {
+                segment: 1,
+                offset: 0,
+            },
+            record: Record::AuditEvent(pb::AuditEvent {
+                action: "proposal.create".into(),
+                target: format!("p-{lsn}"),
+                details: BTreeMap::from([("state".into(), "ready VALUE-NEEDLE".into())]),
+                audit: audit(),
+                operation: None,
+            }),
+        },
+    )
+}
+
+/// A native log served from memory: its records, in order.
+struct ServedLog {
+    point: ShardReadPoint,
+    records: Vec<(pb::ActorSource, kronik_log::Committed)>,
+}
+
+impl events::Records for ServedLog {
+    fn point(&self) -> &ShardReadPoint {
+        &self.point
+    }
+
+    fn check(&self) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn scan(&self, after: u64) -> impl Future<Output = Result<ShardRecordPage, ApiError>> + Send {
+        let page = ShardRecordPage {
+            records: self
+                .records
+                .iter()
+                .filter(|(_, record)| record.lsn > after)
+                .cloned()
+                .collect(),
+            scanned_through: events::coordinate(self.point.source),
+            retention_gap: None,
+        };
+        async move { Ok(page) }
+    }
+}
+
+// #1914: a page compiled a secret-scrub matcher for every record it held.
+#[tokio::test]
+async fn a_page_compiles_one_matcher_however_many_records_it_holds() {
+    use kronik_effects::http::output_compiles_on_thread;
+    const RECORDS: u64 = 100;
+    let log = ServedLog {
+        point: ShardReadPoint {
+            branch: "main".into(),
+            source: native(RECORDS),
+            retained_from: 1,
+        },
+        records: (1..=RECORDS).map(audited).collect(),
+    };
+    let secrets = [("needle", b"VALUE-NEEDLE".as_slice())];
+    // One matcher a record: what the page answers does not depend on it.
+    let expected: Vec<_> = log
+        .records
+        .iter()
+        .flat_map(|(source, committed)| {
+            events::project(&mapper(), &identity(), source, &committed.record, &secrets).unwrap()
+        })
+        .collect();
+    let before = output_compiles_on_thread();
+    let page = events::page(
+        &log,
+        &mapper(),
+        &identity(),
+        &ResumeCursor::new(identity()),
+        &secrets,
+        events::MAX_EVENTS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output_compiles_on_thread() - before, 1);
+    assert_eq!(page.events, expected);
+    assert_eq!(page.events.len(), RECORDS as usize);
+}
+
+// #1914: a webhook delivers one record a batch, and every delivery compiled
+// its own matcher from the whole inventory.
+#[tokio::test]
+async fn ten_deliveries_under_one_publication_compile_one_matcher() {
+    use kronik_effects::http::output_compiles_on_thread;
+    const RECORDS: u64 = 10;
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = PagedReceiver::default();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    env.net = Arc::new(receiver.clone());
+    let node = start_local(env.clone(), directory.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let execution = node.local_operator_authority().unwrap();
+    node.secret_set(
+        "needle",
+        b"VALUE-NEEDLE".to_vec(),
+        &pb::Audit {
+            reason: "set the needle".into(),
+            ..Default::default()
+        },
+        false,
+        execution.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    certified_catalogue(&node).await;
+    let mapper = Arc::new(Mapper {
+        keys: Keys::Omit,
+        sealer: node.sealer().clone(),
+        branch: node.branch().into(),
+    });
+    let log: Arc<dyn kronik_otel::follow::ShardLog> = Arc::new(ServedShard(
+        (1..=RECORDS)
+            .map(|lsn| shard_frame(lsn, audited(lsn).1.record))
+            .collect(),
+    ));
+    let settings = webhook_settings();
+    let resolver: Arc<webhook::Resolver> = Arc::new(|_pin, input, _original| {
+        Box::pin(async move { Ok(hmac_sha256(b"paged-key", &input)) })
+    });
+    let cursors = Arc::new(Cursors::load(env, directory.path()).await.unwrap());
+    let stream = configured_stream("events-compile-once:actor-1", &cursors, &settings);
+    let (host, opened, lease) = (node.clone(), stream.clone(), execution.clone());
+    let make = move |_entry| {
+        Webhook::open(
+            host.clone(),
+            mapper.clone(),
+            identity(),
+            Some(1),
+            opened.clone(),
+            cursors.clone(),
+            settings.clone(),
+            resolver.clone(),
+            lease.clone(),
+        )
+    };
+    let before = output_compiles_on_thread();
+    stream.own_task(node.env().spawn(
+        "events-compile-once",
+        kronik_otel::follow::supervise(
+            node.clone(),
+            Some(log),
+            stream.clone(),
+            kronik_otel::follow::Options {
+                batch: 1,
+                interval: std::time::Duration::from_millis(1),
+            },
+            make,
+            execution.clone(),
+        ),
+    ));
+    until(|| receiver.answered.lock().unwrap().len() == RECORDS as usize).await;
+    stream.stop_and_join().await.unwrap();
+    assert_eq!(
+        *receiver.answered.lock().unwrap(),
+        (1..=RECORDS).map(|lsn| (lsn, 0, 200)).collect::<Vec<_>>()
+    );
+    assert_eq!(output_compiles_on_thread() - before, 1);
 }
