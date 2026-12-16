@@ -983,8 +983,9 @@ async fn audited_since(node: &kronik_sched::Node, after: u64) -> Vec<String> {
 }
 
 /// Routes this harness cannot run to success: `foreign add` needs runsc
-/// and an image (`crates/kronik/tests/foreign.rs` covers its record). They
-/// are still called, and a failed call must write nothing.
+/// and an image (`crates/kronik/tests/foreign.rs` covers the records and
+/// exported lines of an add and a remove). They are still called, and a
+/// failed call must write nothing.
 // This file-source fixture also proves unsupported rewrap writes nothing.
 // Provider-backed rewrap and its audit use real KMS in scripts/e2e-keys.py.
 // The external secret link needs a configured provider backend; the fleet

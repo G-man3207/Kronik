@@ -74,7 +74,11 @@ B3 (audit export) is implemented, with these refinements:
   there is lag); `kronik doctor`'s `export` check reads it from a running
   daemon. For the audit stream it is the hold's age.
 - The completeness test drives foreign add and remove as failures (no
-  sandbox in CI), which must export nothing, as `mutations.rs` does.
+  sandbox in its CI step), which must export nothing, as `mutations.rs`
+  does. The foreign step drives both to success
+  (`crates/kronik/tests/foreign.rs`, #1932): each writes its
+  `ForeignActor` record with the operator's reason, and the export has
+  their `foreign.add` and `foreign.remove` lines at those LSNs, in order.
 
 Further fixes:
 - Startup durably clamps or initializes trace/audit cursors after
