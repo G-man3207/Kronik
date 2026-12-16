@@ -499,6 +499,7 @@ impl FileWriter {
 }
 
 /// Where the lines go.
+#[derive(Clone)]
 enum Target {
     File(Arc<Mutex<FileWriter>>),
     Webhook {
@@ -863,7 +864,11 @@ pub fn start_cursor(saved: Option<Lsn>, from_now: bool, log_first: Lsn, applied:
 }
 
 /// Starts the audit stream and holds retention at its cursor. File I/O is
-/// retried by delivery; invalid configuration still fails startup.
+/// retried by delivery; invalid configuration still fails startup. A
+/// worker that died is started again from the saved cursor after a backoff
+/// ([`follow::supervise`]), on a sink built from the same target: it reads
+/// its gap coverage and its S3 slot again, and shares the file writer, so
+/// a latched `storage_sync` stays latched.
 pub async fn start(
     node: Arc<Node>,
     cursors: Arc<Cursors>,
@@ -924,19 +929,23 @@ pub async fn start(
         },
     };
     let stream = Stream::new_audit(STREAM, true, settings.sink.shown(), cursor, cursors.clone());
-    let export = AuditExport {
-        node: node.clone(),
-        mapper,
-        target,
-        gap_coverage: None,
-    };
     let opts = follow::Options {
         batch: settings.batch_records.max(1),
         interval: settings.interval,
     };
+    let make_node = node.clone();
+    let make = move |_| {
+        let export = AuditExport {
+            node: make_node.clone(),
+            mapper: mapper.clone(),
+            target: target.clone(),
+            gap_coverage: None,
+        };
+        async move { Ok(export) }
+    };
     stream.own_task(node.env().spawn(
         "audit-export",
-        follow::follow(node.clone(), stream.clone(), opts, export, original),
+        follow::supervise(node.clone(), None, stream.clone(), opts, make, original),
     ));
     tracing::info!(sink = %settings.sink.shown(), cursor, "exporting the audit log");
     Ok(stream)
@@ -2157,5 +2166,267 @@ mod tests {
             std::fs::read(&written[2]).unwrap(),
             b"{\"lsn\":10,\"v\":\"new\"}\n{\"lsn\":30,\"v\":\"restart\"}\n"
         );
+    }
+
+    /// Runs every task on the real runtime, and lets a test end an export
+    /// worker (`export-follow`) the way a panic ends it: its task is dropped
+    /// and its handle gets no result. With `fail_sync` set, the fsync of the
+    /// next audit file append (`audit-file`) fails.
+    struct Workers {
+        real: Arc<dyn kronik_core::env::Spawner>,
+        /// Ends each worker spawned, in spawn order.
+        ends: Mutex<Vec<Arc<tokio::sync::Notify>>>,
+        /// One clone per worker task that has not ended.
+        running: Arc<()>,
+        fail_sync: std::sync::atomic::AtomicBool,
+    }
+
+    impl Workers {
+        /// Ends the last worker spawned.
+        fn end(&self) {
+            if let Some(end) = lock(&self.ends).last() {
+                end.notify_one();
+            }
+        }
+
+        fn spawned(&self) -> usize {
+            lock(&self.ends).len()
+        }
+
+        fn running(&self) -> usize {
+            Arc::strong_count(&self.running) - 1
+        }
+    }
+
+    impl kronik_core::env::Spawner for Workers {
+        fn spawn(&self, name: &'static str, task: kronik_core::env::BoxFuture<'static, ()>) {
+            if name != "export-follow" {
+                self.real.spawn(name, task);
+                return;
+            }
+            let end = Arc::new(tokio::sync::Notify::new());
+            lock(&self.ends).push(end.clone());
+            let running = self.running.clone();
+            self.real.spawn(
+                name,
+                Box::pin(async move {
+                    let _running = running;
+                    tokio::select! {
+                        biased;
+                        () = end.notified() => {}
+                        () = task => {}
+                    }
+                }),
+            );
+        }
+
+        fn spawn_blocking(&self, name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) {
+            if name == "audit-file"
+                && self
+                    .fail_sync
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.real.spawn_blocking(
+                    name,
+                    Box::new(move || {
+                        FAIL_SYNC_AFTER.with(|fault| fault.set(Some(0)));
+                        job();
+                    }),
+                );
+            } else {
+                self.real.spawn_blocking(name, job);
+            }
+        }
+    }
+
+    /// A node on [`Workers`] that exports its audit log to a directory of
+    /// its own, a record per batch.
+    struct Fixture {
+        rt: tokio::runtime::Runtime,
+        node: Arc<Node>,
+        workers: Arc<Workers>,
+        cursors: Arc<Cursors>,
+        stream: Arc<Stream>,
+        out: tempfile::TempDir,
+        _data: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn start() -> Fixture {
+            let data = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (node, workers) = rt.block_on(async {
+                let mut env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+                let workers = Arc::new(Workers {
+                    real: env.spawner.clone(),
+                    ends: Mutex::default(),
+                    running: Arc::new(()),
+                    fail_sync: Default::default(),
+                });
+                env.spawner = workers.clone();
+                let node = kronik_sched::start_local(env, data.path(), Default::default())
+                    .await
+                    .unwrap();
+                (node, workers)
+            });
+            let cursors = Arc::new(
+                rt.block_on(Cursors::load(node.env().clone(), data.path()))
+                    .unwrap(),
+            );
+            let settings = Settings {
+                sink: Sink::File(out.path().to_path_buf()),
+                batch_records: 1,
+                interval: Duration::from_millis(10),
+                file_max_bytes: 1 << 20,
+                headers_env: None,
+                from_now: false,
+                max_hold: Duration::ZERO,
+                hold_release: 0,
+            };
+            let mapper = Arc::new(Mapper {
+                keys: crate::audit::Keys::Plain,
+                sealer: node.sealer().clone(),
+                branch: "main".into(),
+            });
+            let stream = rt
+                .block_on(start(
+                    node.clone(),
+                    cursors.clone(),
+                    settings,
+                    mapper,
+                    node.local_operator_authority().unwrap(),
+                ))
+                .unwrap();
+            Fixture {
+                rt,
+                node,
+                workers,
+                cursors,
+                stream,
+                out,
+                _data: data,
+            }
+        }
+
+        /// Grants `counter` the host: one audited record with `reason`.
+        fn grant(&self, host: &str, reason: &str) {
+            self.rt
+                .block_on(self.node.grant(
+                    "counter",
+                    &format!("http:{host}"),
+                    None,
+                    None,
+                    kronik_effects::InForks::Recorded,
+                    pb::Audit {
+                        token_id: "token:test".into(),
+                        reason: reason.into(),
+                        wall_time_ms: 1,
+                    },
+                    false,
+                    self.node.local_operator_authority().unwrap(),
+                ))
+                .unwrap();
+        }
+
+        fn wait(&self, what: &str, done: impl Fn(&Fixture) -> bool) {
+            for _ in 0..3000 {
+                if done(self) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {what}: {:?}", self.stream.progress());
+        }
+
+        /// The durably saved cursor.
+        fn saved(&self) -> Lsn {
+            self.cursors.get(STREAM).unwrap().lsn
+        }
+
+        fn caught_up(&self) -> bool {
+            let applied = self.node.applied_lsn();
+            self.saved() == applied && self.stream.progress().cursor == applied
+        }
+
+        fn last_error(&self) -> Option<String> {
+            self.stream.progress().last_error
+        }
+
+        /// The reasons of the lines in the directory, in order.
+        fn reasons(&self) -> Vec<String> {
+            let mut reasons = Vec::new();
+            for file in files(self.out.path()).unwrap() {
+                for line in std::fs::read_to_string(file).unwrap().lines() {
+                    let line: crate::audit::Line = serde_json::from_str(line).unwrap();
+                    reasons.push(line.reason);
+                }
+            }
+            reasons
+        }
+    }
+
+    /// #1935: an audit export worker that ends unexpectedly after a
+    /// checkpoint is started again from that checkpoint on the same node.
+    /// The next record, granted once the worker has ended, is delivered,
+    /// nothing before it is sent again, and the cursor moves on. A
+    /// deliberate stop leaves no worker running.
+    #[test]
+    fn a_dead_audit_worker_resumes_from_its_checkpoint_until_stopped() {
+        let f = Fixture::start();
+        f.grant("before.example", "before the worker ended");
+        f.wait("the first checkpoint", Fixture::caught_up);
+        let checkpoint = f.saved();
+        f.workers.end();
+        f.wait("the worker's end", |f| {
+            f.last_error().as_deref() == Some("panic")
+        });
+        f.grant("after.example", "after the worker ended");
+        f.wait("a second worker", |f| f.workers.spawned() == 2);
+        f.wait("the next checkpoint", Fixture::caught_up);
+        assert!(f.saved() > checkpoint);
+        let reasons = f.reasons();
+        for reason in ["before the worker ended", "after the worker ended"] {
+            assert_eq!(
+                reasons.iter().filter(|r| *r == reason).count(),
+                1,
+                "{reasons:?}"
+            );
+        }
+        assert_eq!(f.workers.running(), 1);
+        f.rt.block_on(f.stream.stop_and_join()).unwrap();
+        f.wait("no worker", |f| f.workers.running() == 0);
+        assert_eq!(f.workers.spawned(), 2);
+    }
+
+    /// #1935: a worker started again after its file writer latched
+    /// `storage_sync` keeps the latch: it writes nothing, and the cursor
+    /// stays before the batch whose fsync failed.
+    #[test]
+    fn a_restarted_audit_worker_keeps_a_latched_file_writer() {
+        let f = Fixture::start();
+        f.grant("before.example", "before the sync failed");
+        f.wait("the first checkpoint", Fixture::caught_up);
+        let checkpoint = f.saved();
+        f.workers
+            .fail_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        f.grant("after.example", "after the sync failed");
+        f.wait("the latch", |f| {
+            f.last_error().as_deref() == Some("storage_sync")
+        });
+        let written = f.reasons();
+        f.workers.end();
+        f.wait("a second worker", |f| f.workers.spawned() == 2);
+        f.wait("its delivery", |f| {
+            f.last_error().as_deref() == Some("storage_sync") || f.saved() != checkpoint
+        });
+        assert_eq!(f.saved(), checkpoint);
+        assert_eq!(f.stream.progress().cursor, checkpoint);
+        assert_eq!(f.reasons(), written);
     }
 }

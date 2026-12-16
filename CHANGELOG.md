@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An audit export that died starts again (#1935).** The trace exporter
+  and the event webhooks ran under a supervisor, but the audit export did
+  not: if its follower died (a bug), its cursor and the retention hold it
+  keeps stayed where they were until the daemon was restarted. It now runs
+  under the same supervisor: after a backoff it starts again from its saved
+  cursor, with last error `panic`, on a sink built from the same target. A
+  file writer latched as `storage_sync` stays latched, and a deliberate stop
+  leaves no follower running. As for traces, each start first rewrites
+  `export.json`: while it cannot be written, the audit export waits with
+  last error `cursor_save` instead of sending a first batch it could not
+  acknowledge, and `kronik doctor` still warns once that wait has held
+  retention longer than `[retention] history`. See
+  [the audit log](docs/guides/operations.md#the-audit-log).
+
 - **`kronik doctor` sees an export that cannot save its cursor (#1935).**
   The trace exporter rewrites `export.json` before it starts, and waits with
   last error `cursor_save` while it cannot. Its stall counted only from the
