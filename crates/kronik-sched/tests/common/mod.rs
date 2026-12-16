@@ -132,8 +132,14 @@ impl Proc {
             .unwrap()
     }
 
-    /// Every record of the log up to the applied LSN.
+    /// Every record of the log up to the applied LSN, once it covers what
+    /// `state.db` has applied: the store commits `state.db` before it
+    /// publishes the LSN, so a turn a test saw there is in the records.
     pub fn records(&self) -> Vec<Record> {
+        let applied = self.node.store().db().applied_lsn().unwrap();
+        self.wait_until("the applied LSN to reach state.db's", |p| {
+            p.node.applied_lsn() >= applied
+        });
         let mut out = Vec::new();
         self.rt
             .block_on(self.node.reader().read(1, self.node.applied_lsn(), |c| {
