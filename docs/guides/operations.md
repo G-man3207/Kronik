@@ -861,6 +861,12 @@ not accepted yet, so these keys may still change.
 run the command with a one-time credential. The enrollment itself is durable
 in the log; changing a pinned value after it is active does not silently
 re-enroll the node, so revoke first and then enroll with the new values.
+Until the node is enrolled again it admits no fleet request, and it says so:
+`kronik fleet status` reports `admitting: false` with
+`admission_error: "BAD_REQUEST"` and a `recovery_hint`, and the daemon logs
+one warning at start that names the parts of the plan that differ
+(`controller_url`, `identity`, `scopes` or `ca_sha256`). Restoring the
+previous values and restarting admits again.
 
 ```toml
 [fleet]

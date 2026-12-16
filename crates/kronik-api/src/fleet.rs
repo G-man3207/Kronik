@@ -51,7 +51,12 @@ pub struct FleetStatus {
     pub dry_run: bool,
     /// Current local admission for reads; publication-time admission for mutation ACKs.
     pub admitting: bool,
+    /// The error that withholds admission from an `active` enrollment:
+    /// `UNAVAILABLE` when its restart credential is lost, `BAD_REQUEST` when
+    /// the configured plan is not the enrolled one. `null` otherwise,
+    /// including for a state that is not `active`.
     pub admission_error: Option<&'static str>,
+    /// What restores admission for `admission_error`.
     pub recovery_hint: Option<&'static str>,
     pub state: Option<EnrollmentRecord>,
     pub plan: Option<EnrollmentPlan>,
@@ -84,11 +89,14 @@ pub struct Fleet {
     changed: Arc<tokio::sync::Notify>,
     admission: RwLock<Option<u64>>,
     request: RwLock<Option<Arc<EnrollmentRecord>>>,
-    custody_error: RwLock<Option<ErrorCode>>,
+    // The error and hint reported while an otherwise `Active` record admits nothing.
+    denial: RwLock<Option<(ErrorCode, &'static str)>>,
 }
 
 const CUSTODY_RECOVERY_HINT: &str =
     "Use local fleet revoke, then enroll with a fresh one-time credential.";
+const PLAN_RECOVERY_HINT: &str = "Use kronik fleet enroll with a fresh one-time credential, \
+                                  or restore the previous [fleet] values and restart.";
 
 fn internal(_: impl std::fmt::Display) -> ApiError {
     ApiError::new(
@@ -132,6 +140,43 @@ fn next_epoch(record: Option<&EnrollmentRecord>) -> Result<u64, ApiError> {
     record
         .map_or(Some(1), |r| r.epoch.checked_add(1))
         .ok_or_else(|| bad("fleet epoch exhausted"))
+}
+/// The parts of `enrolled` that `configured` changes, as `name: was -> is`.
+#[cfg(feature = "server")]
+fn plan_changes(configured: &EnrollmentPlan, enrolled: &EnrollmentPlan) -> Vec<String> {
+    let difference =
+        |changed: bool, name: &str, was: &dyn std::fmt::Debug, is: &dyn std::fmt::Debug| {
+            changed.then(|| format!("{name}: {was:?} -> {is:?}"))
+        };
+    [
+        difference(
+            configured.controller_url != enrolled.controller_url,
+            "controller_url",
+            &enrolled.controller_url,
+            &configured.controller_url,
+        ),
+        difference(
+            configured.identity != enrolled.identity,
+            "identity",
+            &enrolled.identity,
+            &configured.identity,
+        ),
+        difference(
+            configured.scopes != enrolled.scopes,
+            "scopes",
+            &enrolled.scopes,
+            &configured.scopes,
+        ),
+        difference(
+            configured.ca_sha256 != enrolled.ca_sha256,
+            "ca_sha256",
+            &enrolled.ca_sha256,
+            &configured.ca_sha256,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 fn token_name(record: &EnrollmentRecord) -> Result<String, ApiError> {
     let request: [u8; 32] = digest_bytes(&record.request_id)
@@ -294,7 +339,7 @@ impl Fleet {
             changed: Arc::new(tokio::sync::Notify::new()),
             admission: RwLock::new(None),
             request: RwLock::new(record.clone().map(Arc::new)),
-            custody_error: RwLock::new(None),
+            denial: RwLock::new(None),
         });
         // Any crash before Active leaves a denied bearer; Requested alone may resume.
         let keep = record.as_ref().filter(|r| {
@@ -327,10 +372,20 @@ impl Fleet {
                         service.publish_record(record)?;
                     }
                     Err(error) if error.code == ErrorCode::Unavailable => {
-                        service.publish_custody_denial()?
+                        service.publish_denial(ErrorCode::Unavailable, CUSTODY_RECOVERY_HINT)?
                     }
                     Err(error) => return Err(error),
                 }
+            } else {
+                // `admitting_record` withholds admission on its own; this
+                // only makes the reason visible.
+                service.publish_denial(ErrorCode::BadRequest, PLAN_RECOVERY_HINT)?;
+                #[cfg(feature = "server")]
+                tracing::warn!(
+                    changed = %plan_changes(&plan, &record.plan).join(", "),
+                    "active fleet enrollment pins another plan than [fleet]; fleet admission \
+                     is withheld until the node enrolls again or the previous values are restored"
+                );
             }
         } else if let Some(record) = &record {
             service.publish_record(record)?;
@@ -375,18 +430,19 @@ impl Fleet {
         let admitting = state
             .as_ref()
             .is_some_and(|record| self.admitting_record(record, None));
-        let admission_error = self
-            .custody_error
+        let (admission_error, recovery_hint) = self
+            .denial
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|code| code.as_str());
+            .map_or((None, None), |(code, hint)| {
+                (Some(code.as_str()), Some(hint))
+            });
         FleetStatus {
             configured: true,
             dry_run: false,
             admitting,
             admission_error,
-            recovery_hint: admission_error.map(|_| CUSTODY_RECOVERY_HINT),
+            recovery_hint,
             state,
             plan: None,
         }
@@ -491,23 +547,17 @@ impl Fleet {
             self.authority.publish(record).map_err(fleet_error)?;
             *self.admission.write().unwrap_or_else(|e| e.into_inner()) =
                 admitting.then_some(record.epoch);
-            *self
-                .custody_error
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self.denial.write().unwrap_or_else(|e| e.into_inner()) = None;
             self.wake();
             Ok(())
         })?;
         Ok(admitting)
     }
 
-    fn publish_custody_denial(&self) -> Result<(), ApiError> {
+    fn publish_denial(&self, code: ErrorCode, hint: &'static str) -> Result<(), ApiError> {
         self.tokens.publish_auth_change(&mut || {
             *self.admission.write().unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .custody_error
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(ErrorCode::Unavailable);
+            *self.denial.write().unwrap_or_else(|e| e.into_inner()) = Some((code, hint));
             self.wake();
             Ok(())
         })
@@ -954,7 +1004,7 @@ impl Fleet {
         let bearer = match self.bearer(&record).await {
             Ok(bearer) => bearer,
             Err(error) if error.code == ErrorCode::Unavailable => {
-                self.publish_custody_denial()?;
+                self.publish_denial(ErrorCode::Unavailable, CUSTODY_RECOVERY_HINT)?;
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -2884,6 +2934,277 @@ mod tests {
                     .iter()
                     .any(|(name, value)| name == "authorization" && value == "Bearer fresh-once")
             );
+        }
+    }
+
+    /// `setup()` with an Active enrollment and a controller that answers: the
+    /// record, then what `Fleet::open` needs to start the service again.
+    async fn active_installation() -> (
+        tempfile::TempDir,
+        Network,
+        EnrollmentRecord,
+        Arc<Node>,
+        Arc<TokenStore>,
+        FleetConfig,
+        PathBuf,
+        kronik_core::authority::AuthLease,
+    ) {
+        let (dir, fleet, network, _entropy) = setup().await;
+        network.reply.store(true, Ordering::SeqCst);
+        let active = fleet
+            .enroll(
+                "unix:uid=0",
+                request(Some("initial-once"), false),
+                authority(&fleet),
+            )
+            .await
+            .unwrap()
+            .state
+            .unwrap();
+        assert!(fleet.status().unwrap().admitting);
+        (
+            dir,
+            network,
+            active,
+            fleet.node.clone(),
+            fleet.tokens.clone(),
+            fleet.config.clone(),
+            fleet.custody.clone(),
+            fleet.startup_original.clone(),
+        )
+    }
+
+    /// Three configured plans that each change one part of `config`'s plan
+    /// other than the realm CA.
+    fn other_changed_plans(config: &FleetConfig) -> [(&'static str, FleetConfig); 3] {
+        [
+            (
+                "controller_url",
+                FleetConfig {
+                    controller: ControllerConfig {
+                        url: "https://other.test".into(),
+                        ..config.controller.clone()
+                    },
+                    ..config.clone()
+                },
+            ),
+            (
+                "identity",
+                FleetConfig {
+                    identity: FleetIdentity {
+                        node: Some("node-2".into()),
+                        ..config.identity.clone()
+                    },
+                    ..config.clone()
+                },
+            ),
+            (
+                "scopes",
+                FleetConfig {
+                    scopes: vec!["read".into()],
+                    ..config.clone()
+                },
+            ),
+        ]
+    }
+
+    /// After `[fleet]` changes, an Active record admits nothing and its
+    /// status says why, over the API as well.
+    async fn assert_plan_denied(fleet: &Arc<Fleet>, active: &EnrollmentRecord) {
+        let status = fleet.status().unwrap();
+        assert_eq!(status.state, Some(active.clone()));
+        assert!(!status.admitting);
+        assert_eq!(status.admission_error, Some("BAD_REQUEST"));
+        assert!(
+            status
+                .recovery_hint
+                .is_some_and(|hint| hint.contains("enroll"))
+        );
+        assert!(fleet.active_connection().await.unwrap().is_none());
+        let api = crate::Api::new(fleet.node.clone())
+            .with_tokens(fleet.tokens.clone())
+            .unwrap()
+            .with_fleet(fleet.clone());
+        let response = api
+            .handle(crate::ApiRequest {
+                method: "GET".into(),
+                path: "/v1/fleet".into(),
+                query: String::new(),
+                body: Vec::new(),
+                token_id: "unix:uid=0".into(),
+                bearer: None,
+            })
+            .await;
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["admitting"], false);
+        assert_eq!(body["admission_error"], "BAD_REQUEST");
+        assert!(
+            body["recovery_hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("enroll"))
+        );
+    }
+
+    /// Each part of the plan that `[fleet]` changes withholds admission
+    /// without a durable record or a controller request; the previous values
+    /// admit again, and a new enrollment rotates onto the configured plan.
+    #[tokio::test]
+    async fn changed_plan_restart_reports_reenrollment_without_remote_admission() {
+        // The thread that first reaches the start's warning decides, for every
+        // thread, whether tracing enabled it. Without a subscriber here that
+        // answer is no, and the test of the warning sees nothing.
+        #[cfg(feature = "server")]
+        let _logging = tracing::subscriber::set_default(Lines::default());
+        let (dir, network, active, node, tokens, config, custody, startup_original) =
+            active_installation().await;
+        let (before_lsn, before_network) =
+            (node.applied_lsn(), network.requests.lock().unwrap().len());
+        for (_, config) in other_changed_plans(&config) {
+            let reopened = Fleet::open(
+                node.clone(),
+                tokens.clone(),
+                config,
+                custody.clone(),
+                startup_original.clone(),
+            )
+            .await
+            .unwrap();
+            assert_plan_denied(&reopened, &active).await;
+        }
+        // The previous values admit again without another enrollment.
+        let restored = Fleet::open(
+            node.clone(),
+            tokens.clone(),
+            config.clone(),
+            custody.clone(),
+            startup_original.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.record().unwrap(), Some(active.clone()));
+        assert!(restored.status().unwrap().admitting);
+        assert!(restored.status().unwrap().admission_error.is_none());
+        drop(restored);
+        // The realm CA is the fourth part of the plan.
+        controller_ca(dir.path(), &network, 32);
+        let reopened = Fleet::open(
+            node.clone(),
+            tokens.clone(),
+            config.clone(),
+            custody.clone(),
+            startup_original.clone(),
+        )
+        .await
+        .unwrap();
+        assert_plan_denied(&reopened, &active).await;
+        assert_eq!(node.applied_lsn(), before_lsn);
+        assert_eq!(network.requests.lock().unwrap().len(), before_network);
+        let next = reopened
+            .enroll(
+                "unix:uid=0",
+                request(Some("rotated-once"), false),
+                authority(&reopened),
+            )
+            .await
+            .unwrap();
+        assert!(next.admitting);
+        let next = next.state.unwrap();
+        assert_eq!(next.epoch, active.epoch + 1);
+        assert_ne!(next.plan.ca_sha256, active.plan.ca_sha256);
+        let status = reopened.status().unwrap();
+        assert!(status.admitting);
+        assert!(status.admission_error.is_none());
+        assert!(status.recovery_hint.is_none());
+        assert_eq!(network.requests.lock().unwrap().len(), before_network + 1);
+    }
+
+    /// The events logged on the thread that holds its guard: level and fields,
+    /// one line each.
+    #[cfg(feature = "server")]
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<String>>>);
+
+    #[cfg(feature = "server")]
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0 += &format!("{}={value:?} ", field.name());
+                }
+            }
+            let mut line = Line(format!("{} ", event.metadata().level()));
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// One warning at each start names the parts of the plan that `[fleet]`
+    /// changes, and only those. One thread runs the reopen, so that its
+    /// subscriber sees what it logs.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn changed_plan_restart_logs_one_warning_naming_the_changed_parts() {
+        const PARTS: [&str; 4] = ["controller_url", "identity", "scopes", "ca_sha256"];
+        let (dir, network, _active, node, tokens, config, custody, startup_original) =
+            active_installation().await;
+        let mut changes = other_changed_plans(&config).to_vec();
+        changes.push(("ca_sha256", config.clone()));
+        let lines = Lines::default();
+        for (part, config) in changes {
+            if part == "ca_sha256" {
+                // The realm CA is the fourth part of the plan.
+                controller_ca(dir.path(), &network, 32);
+            }
+            lines.0.lock().unwrap().clear();
+            // Registered here, the subscriber makes tracing recompute the
+            // warning's interest, which a thread without one may have cached
+            // as disabled for every thread.
+            let _guard = tracing::subscriber::set_default(lines.clone());
+            Fleet::open(
+                node.clone(),
+                tokens.clone(),
+                config,
+                custody.clone(),
+                startup_original.clone(),
+            )
+            .await
+            .unwrap();
+            drop(_guard);
+            let logged = lines.0.lock().unwrap().clone();
+            let named: Vec<_> = logged
+                .iter()
+                .filter(|line| line.contains("changed="))
+                .collect();
+            assert_eq!(named.len(), 1, "{part}: {logged:?}");
+            let warning = named[0];
+            assert!(warning.starts_with("WARN "), "{warning}");
+            assert!(warning.contains(&format!("changed={part}: ")), "{warning}");
+            for other in PARTS.into_iter().filter(|other| *other != part) {
+                assert!(!warning.contains(other), "{warning}");
+            }
+            if part == "scopes" {
+                // The enrolled value first, then the configured one.
+                assert!(
+                    warning.contains(r#"changed=scopes: ["read", "fork"] -> ["read"]"#),
+                    "{warning}"
+                );
+            }
         }
     }
 
