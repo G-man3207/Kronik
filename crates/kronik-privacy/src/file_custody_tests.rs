@@ -579,7 +579,6 @@ fn completed_reader_rejects_wrong_recorded_keys_and_invalid_versions() {
         open_reader(&stage, &MasterKey::from_bytes([8; 32]).unwrap()),
         Err(PrivacyError::KeyMismatch(_))
     ));
-    // A version outside 1..=MAX_SECRET_VERSION is refused at open.
     for version in [
         0,
         i64::try_from(kronik_proto::secret::MAX_SECRET_VERSION + 1).unwrap(),

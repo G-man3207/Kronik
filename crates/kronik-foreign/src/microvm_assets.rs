@@ -519,7 +519,6 @@ mod tests {
                 other.display()
             );
         }
-        // A file of another directory is judged as before.
         let elsewhere = tempfile::tempdir().unwrap();
         assert!(host_checked_overflow(elsewhere.path()).is_none());
     }
@@ -548,7 +547,6 @@ mod tests {
             "{why}"
         );
         if me == 0 {
-            // Back to root's, for the checks that follow.
             std::os::unix::fs::chown(base.path().join("a"), Some(0), None).unwrap();
         }
         // Write access for others is refused, owner or not; so is a relative path.
@@ -794,7 +792,6 @@ mod tests {
         fs::create_dir(&source).unwrap();
         tree(&source);
         let mut env = Env::real(tokio::runtime::Handle::current());
-        // Real files, but no free space.
         env.fs = hooked(env.fs.clone(), |call| match call {
             FsCall::Available(_) => Then::Fail(io::Error::from_raw_os_error(libc::ENOSPC)),
             _ => Then::Forward,

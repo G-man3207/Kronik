@@ -231,7 +231,6 @@ fn snapshots_are_consistent_under_concurrent_turns_and_startup_uses_them() {
             .unwrap(),
         m.state_hash
     );
-    // The log records it.
     let after = p.log_through(p.node.applied_lsn());
     assert!(after.iter().any(|c| matches!(&c.record, Record::SnapshotMarker(s) if s.lsn == m.lsn && s.snapshot_id == m.id)));
     // The same LSN twice gives the existing snapshot.
@@ -289,7 +288,6 @@ fn a_snapshot_during_an_open_sql_turn_succeeds() {
     let applied = p.node.applied_lsn();
     let integrity = p.node.store().state_hash().unwrap();
     assert_eq!(integrity, rebuilt_hash(&p.log_through(applied)));
-    // Its copy is gone again.
     let sql = dir.path().join("branches/main/sql");
     assert_eq!(sql_files(&sql, ".hash-copy-"), Vec::<String>::new());
     held.abort();
@@ -1434,7 +1432,6 @@ fn a_crash_during_a_bulk_replay_rebuilds_on_the_next_start() {
         let _ = std::fs::remove_dir_all(branch.join("sql"));
     }
     assert!(crashed, "no attempt crashed during the replay");
-    // A torn write as well: garbage over a page in the middle.
     {
         use std::io::{Seek, SeekFrom, Write};
         let mut f = std::fs::OpenOptions::new()
@@ -1653,11 +1650,9 @@ fn partial_snapshots_are_swept() {
         p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
         leave_partials();
     }
-    // At start.
     let p = start_reserving(dir.path(), 10, 0);
     assert_eq!(names().len(), 1, "{:?}", names());
     drop(p);
-    // By retention, with the snapshot refused below the reserve.
     leave_partials();
     std::fs::create_dir_all(root.join(".tmp-later")).unwrap();
     let p = start_reserving(dir.path(), 10, u64::MAX);
@@ -1741,7 +1736,6 @@ fn compacted_past_an_idle_actor(dir: &Path) -> (u64, u64) {
         .unwrap()
         .unwrap()
         .last_lsn;
-    // The trigger: the log now starts after the actor's last change.
     assert!(first > note + 1, "first {first}, the note's lsn {note}");
     // Prevention: the node's own replay start is not below the log it kept.
     assert!(
@@ -1789,7 +1783,6 @@ fn made_stuck(dir: &Path, note: u64) {
 fn an_idle_sql_actor_does_not_stop_the_restart_after_a_compaction() {
     let dir = tempdir();
     let (_note, _first) = compacted_past_an_idle_actor(dir.path());
-    // From the files: the next start has nothing to repair.
     assert_eq!(
         kronik_sched::snapshots::prepare_state(dir.path(), "main").unwrap(),
         None

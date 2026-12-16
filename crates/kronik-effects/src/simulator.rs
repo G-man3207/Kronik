@@ -405,9 +405,6 @@ impl RecordedNeighbor {
 
 impl EffectSimulator for RecordedNeighbor {
     fn respond(&self, _req: &EffectRequest, _ctx: &ReplayContext<'_>) -> Option<EffectResponse> {
-        // A neighbor answer is not a synthetic record of the fork request.
-        // The fork discloses `find`'s source effect with its prefix, or
-        // refuses the hit. Contract fakes stay on `synthetic_http`.
         None
     }
 }
@@ -526,7 +523,6 @@ mod tests {
             ))),
             Some("seven".into())
         );
-        // Ties: the latest recording.
         assert_eq!(
             body(n.find(&req("http://a/v1/charges/3", "{}"))),
             Some("seven".into())
@@ -623,7 +619,6 @@ mod tests {
             ("http:::1", "http://[::1]:8080/x"),
             ("http:::1", "http://[::1]"),
             ("http:2001:db8::1", "https://[2001:db8::1]/v1/"),
-            // The form the check accepted before stays accepted.
             ("http:::1", "http://::1/"),
             ("http:api.example.com", "https://api.example.com/v1/"),
             ("http:api.example.com", "https://api.example.com:8443/v1/"),

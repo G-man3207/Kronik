@@ -919,7 +919,6 @@ mod tests {
             .open_dir(OsStr::new("keys"))
             .unwrap();
         let (a, b) = (OsStr::new("a"), OsStr::new("b"));
-        // A new file, linked to a name that is free, then the first name goes.
         let mut file = keys.create_file(a, 0o600).unwrap();
         file.write_all(b"one").unwrap();
         keys.link(a, b).unwrap();
@@ -941,12 +940,10 @@ mod tests {
             b"config"
         );
         untouched(&scene.victim.join("a.conf"), victim);
-        // Removing a link removes the link.
         symlink(scene.victim.join("a.conf"), scene.tree.join("keys/d")).unwrap();
         keys.unlink(OsStr::new("d")).unwrap();
         assert!(scene.victim.join("a.conf").exists());
         keys.sync().unwrap();
-        // Names with a separator are not names.
         for bad in ["", "..", "x/y"] {
             assert!(
                 keys.link(OsStr::new("c"), OsStr::new(bad)).is_err(),
@@ -996,8 +993,6 @@ mod tests {
         let scene = scene();
         let anchor = Dir::open(&scene.tree).unwrap();
         let me = std::fs::metadata(&scene.tree).unwrap().uid();
-        // Plain directories below the anchor, all closed to others: fine, and
-        // missing ones are created by descriptor.
         let made = anchor
             .open_below(Path::new("a/b/c"), Ancestors::ControlledBy(me), Some(0o700))
             .unwrap();
@@ -1007,7 +1002,6 @@ mod tests {
             std::fs::metadata(scene.tree.join("a")).unwrap().mode() & 0o700,
             0o700
         );
-        // A symlink in the middle is refused, not followed.
         symlink(&scene.victim, scene.tree.join("link")).unwrap();
         let error = anchor
             .open_below(Path::new("link/x"), Ancestors::Any, None)
@@ -1042,7 +1036,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("not controlled"), "{error}");
-        // `..` and relative anchors are not paths this module walks.
         assert!(
             anchor
                 .open_below(Path::new("../x"), Ancestors::Any, None)
@@ -1078,13 +1071,10 @@ mod tests {
         };
         let rule = Ancestors::ControlledBy(0);
         let path = Path::new("/x");
-        // root's own, closed to others: fine
         assert!(rule.check(&meta(0, 0o755), path).is_ok());
         assert!(rule.check(&meta(0, 0o700), path).is_ok());
-        // writable by the group or others: refused
         assert!(rule.check(&meta(0, 0o775), path).is_err());
         assert!(rule.check(&meta(0, 0o757), path).is_err());
-        // someone else's: refused, sticky or not
         assert!(rule.check(&meta(1000, 0o755), path).is_err());
         assert!(rule.check(&meta(1000, 0o1777), path).is_err());
         // root's and sticky, as /tmp and /var/tmp are: its entries cannot be

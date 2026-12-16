@@ -180,7 +180,6 @@ fn an_open_turn_that_keeps_segments_from_retention_is_named() {
     assert!(pin.held_bytes > 0, "{pin:?}");
     assert_eq!(gauge("live"), Some(pin.held_segments as f64));
     assert_eq!(gauge("snapshot"), Some(0.0));
-    // A later pass keeps the time it began to hold.
     let since = pin.since_ms;
     node.compact(&storage).unwrap();
     assert_eq!(node.retention_pin().unwrap().since_ms, since);

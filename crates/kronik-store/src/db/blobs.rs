@@ -680,7 +680,6 @@ pub(super) fn apply_switch(
         }
         Ok(())
     };
-    // The mailbox and the dead letters are replaced whole.
     for s in [source::MAILBOX, source::DEAD_LETTER] {
         copy(
             "DELETE FROM blob_pins WHERE source = ?1",
@@ -688,14 +687,12 @@ pub(super) fn apply_switch(
             &[&s],
         )?;
     }
-    // Deliveries after the base.
     copy(
         "DELETE FROM blob_pins WHERE source = ?1 AND lsn > ?2",
         "SELECT hash, source, owner, lsn, charged FROM blob_pins WHERE source = ?1 AND lsn > ?2",
         &[&source::DELIVERY, &base],
     )?;
     for (kind, key) in actors {
-        // The rebased actors' timers and holds.
         let prefix = format!("{kind}\u{1f}{key}\u{1f}");
         copy(
             "DELETE FROM blob_pins WHERE source = ?1 AND owner >= ?2 AND owner < ?2 || char(127)",
@@ -738,7 +735,6 @@ pub(super) fn apply_switch(
             ])?;
         }
     }
-    // The shadow's releases (bookkeeping, as the index).
     {
         let mut st = shadow.prepare("SELECT hash, kind, key, lsn FROM blob_releases")?;
         let mut rows = st.query([])?;
@@ -754,7 +750,6 @@ pub(super) fn apply_switch(
             ])?;
         }
     }
-    // Every blob the shadow knows that main does not, and later references.
     let mut st = shadow.prepare(
         "SELECT hash, size, subject, key_version, first_lsn, last_ref_lsn, erased, erased_lsn \
          FROM blobs",

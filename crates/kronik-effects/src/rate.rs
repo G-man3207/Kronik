@@ -140,16 +140,12 @@ impl RateLimiter {
                     floor: started + rate.per,
                 });
                 if window.rate != rate {
-                    // The new grant's window starts here, empty and with its
-                    // own first pace; the old floor and history do not carry.
                     *window = Window {
                         rate,
                         sends: VecDeque::new(),
                         floor: now + pace,
                     };
                 }
-                // The sliding bound: the last sends must be older than the
-                // period plus the quantization slack.
                 while window
                     .sends
                     .front()
@@ -234,14 +230,12 @@ mod tests {
         }
         assert_eq!(keys(&limiter), 1_000);
 
-        // Within the period plus the slack every window still counts.
         clock.sleep(Duration::from_millis(1_010)).await;
         limiter
             .acquire(&clock, "counter|http:a|a", rate("1/s"))
             .await;
         assert_eq!(keys(&limiter), 1_001);
 
-        // The next sweep drops the idle ones.
         clock.sleep(SWEEP_EVERY).await;
         limiter
             .acquire(&clock, "counter|http:b|b", rate("1/s"))
@@ -262,8 +256,6 @@ mod tests {
         assert_eq!(keys(&limiter), MAX_KEYS);
 
         limiter.acquire(&clock, "new", rate("1/s")).await;
-        // The first windows went idle one period plus the slack after their
-        // sends; they all sent at once, so all of them went.
         assert_eq!(clock.monotonic(), Duration::from_millis(2_020));
         assert_eq!(keys(&limiter), 1);
     }
@@ -302,21 +294,15 @@ mod tests {
         limiter.acquire(&clock, key, rate("1/s")).await;
         assert_eq!(clock.monotonic(), Duration::from_secs(1));
         limiter.acquire(&clock, key, rate("1/s")).await;
-        // The full window's sliding bound also takes the quantization slack.
         assert_eq!(clock.monotonic(), Duration::from_millis(2_020));
 
-        // The next send is the first under the raised rate: it waits the new
-        // pace, not the second the superseded 1/s floor still owed.
         let before = clock.monotonic();
         limiter.acquire(&clock, key, rate("60/s")).await;
         assert_eq!(clock.monotonic() - before, Duration::from_secs(1) / 60);
-        // An unchanged rate keeps the window: the next send is paced too.
         let before = clock.monotonic();
         limiter.acquire(&clock, key, rate("60/s")).await;
         assert_eq!(clock.monotonic() - before, Duration::from_secs(1) / 60);
 
-        // A lowered rate cannot send at the old pace: its first call waits a
-        // full new pace.
         let before = clock.monotonic();
         limiter.acquire(&clock, key, rate("1/s")).await;
         assert_eq!(clock.monotonic() - before, Duration::from_secs(1));

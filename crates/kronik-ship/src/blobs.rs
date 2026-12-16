@@ -369,7 +369,6 @@ pub(crate) async fn reupload_marked(
     for name in names {
         let mark = dir.join(&name);
         let done = match BlobId::from_file_name(&name) {
-            // Not a blob's name: nothing to upload.
             None => true,
             Some(id) => match std::fs::File::open(local_path(data, &id)) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,

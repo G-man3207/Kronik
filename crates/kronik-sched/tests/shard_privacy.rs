@@ -146,7 +146,6 @@ async fn an_erasure_takes_the_subjects_values_on_every_shard() {
     assert!(two.one.keystore_stats().unwrap().is_none());
 
     let done = erase(&two, "user:1").await.unwrap();
-    // Not on every shard yet.
     assert_eq!(two.zero.pending_erasures().await.unwrap(), 1);
     assert_eq!(state(&two.one, "one", "s"), None, "the keys are gone");
     two.copy().await;
@@ -171,7 +170,6 @@ async fn an_erasure_takes_the_subjects_values_on_every_shard() {
     );
     let turn = turns(&two.one, "one").await.pop().unwrap();
     assert_eq!(values_of(&turn, "user:1"), [Some(2)], "{turn:?}");
-    // The other subject keeps its key.
     assert!(
         values_of(&turn, "user:2").iter().all(|v| *v == Some(1)),
         "{turn:?}"

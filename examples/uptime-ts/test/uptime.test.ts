@@ -1,6 +1,3 @@
-// uptime-ts in a test host: standard fetch through the effect layer, with
-// the targets stubbed.
-
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TestHost } from "@kronik/sdk/testkit";

@@ -261,7 +261,6 @@ async fn what_the_gateway_missed_in_clear_goes_as_the_erasures_tombstone() {
     let data = frame.data.unwrap();
     assert!(kronik_privacy::sealer::is_erased(&data), "{data:?}");
 
-    // The subject's frame from after the erasure.
     missed(&two, &id, "echo c").await;
     two.link.gateway_down.store(false, Ordering::SeqCst);
     until("the frame after the erasure", || {
@@ -359,7 +358,6 @@ async fn an_input_sent_again_runs_once_and_in_order() {
             })
             .collect::<Vec<_>>()
     };
-    // The same frame twice in one batch, and one ahead of its predecessor.
     let first = answers(vec![frame(0), frame(0), frame(2)]).await;
     assert_eq!(first, ["ran", "before", "UNAVAILABLE"]);
     let again = answers(vec![frame(0), frame(1), frame(2)]).await;

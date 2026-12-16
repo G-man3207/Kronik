@@ -526,8 +526,6 @@ async fn pump(
     let mut coverage_deadline = None;
     'round: loop {
         let mut more = false;
-        // Whether this round read nothing: a source it skipped was at its
-        // head, and a page left the cursor where it was.
         let mut at_rest = true;
         for source in feed.source_names().filter(|source| {
             selected_source
@@ -2158,7 +2156,6 @@ mod tests {
                 (first, disclosure),
             ),
         );
-        // The first page's frames go through, and the stream comes to rest.
         env.clock.sleep(super::IDLE * 4).await;
         while receive.try_recv().is_ok() {}
 

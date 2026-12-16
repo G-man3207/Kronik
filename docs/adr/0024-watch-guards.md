@@ -62,7 +62,9 @@ could roll back healthy code.
 - **The rollback pins the watched code.** Its `CodeSwitch` pins the
   watched deployment's `KindVersion`s, checked under the deploy lock with
   the switch, so the plan read outside the lock holds and only the watched
-  kinds go back. A failed pin ends the watch `superseded`.
+  kinds go back. A failed pin ends the watch `superseded`. The current
+  check compares code hashes, not deployment epochs. It misses a newer
+  deployment of the same code between the scan and switch (#1934).
 - **A rollback without its record is recorded at resume** for the guard
   its audit reason names, without evaluating again.
 - **Statistics.** No evaluation before the first turn after the

@@ -384,7 +384,6 @@ async fn a_held_resend_of_a_dead_letter_gone_by_the_switch_is_dropped() {
     );
     let r: Result<_, ApiError> = resend.await;
     assert_eq!(r.unwrap_err().code, ErrorCode::DeadLetterNotFound);
-    // Dropped, not run: no turn started, and none failed into a dead letter.
     assert_eq!(
         hold.arrived.load(Ordering::SeqCst),
         started,

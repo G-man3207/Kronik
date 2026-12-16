@@ -136,7 +136,6 @@ fn websocket_connections_with_a_real_daemon() {
     }
     assert_eq!(d.ask("seq"), "1");
 
-    // The actor closes bob after a last frame.
     bob.send(Message::text("echo goodbye")).unwrap();
     bob.send(Message::text("bye")).unwrap();
     assert_eq!(text(&mut bob), "goodbye");
@@ -152,7 +151,6 @@ fn websocket_connections_with_a_real_daemon() {
         d.ask("closes").contains("actor 1000 bye")
     });
 
-    // The client closes a third connection.
     let (mut cid, _) = d.connect("/room/lobby/ws?user=cid", None).unwrap();
     assert!(text(&mut cid).contains("\"welcome\""));
     assert!(text(&mut ada).contains("\"joined\""));
@@ -167,7 +165,6 @@ fn websocket_connections_with_a_real_daemon() {
     });
     assert!(text(&mut ada).contains("\"left\""));
 
-    // A graceful stop: 1012 `kronik: restart`.
     d.term();
     match next(&mut ada) {
         Message::Close(Some(f)) => {
@@ -231,7 +228,6 @@ fn the_cli_lists_inspects_and_closes_connections() {
     ada.send(Message::text("echo hi")).unwrap();
     assert_eq!(text(&mut ada), "hi");
 
-    // List and inspect: the open connection with its frames.
     let list = json(&["connections", "list", "--actor", "room/lobby"]);
     let id = list["connections"][0]["id"].as_str().unwrap().to_owned();
     assert_eq!(list["connections"][0]["state"], "open", "{list}");
@@ -256,7 +252,6 @@ fn the_cli_lists_inspects_and_closes_connections() {
         "{shown}"
     );
 
-    // Its history: the open and the frame, with what each sent.
     let h = json(&["history", "room/lobby", "--connection", &id]);
     let inputs: Vec<&str> = h["turns"]
         .as_array()

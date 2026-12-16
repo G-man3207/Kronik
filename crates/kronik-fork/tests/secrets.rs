@@ -292,7 +292,6 @@ fn a_fork_refuses_a_fetch_record_that_lacks_its_secret_version_without_a_reason(
     p.settle();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // The control: the undamaged records replay, every effect exact.
     let d = replay_probe(&p, dir.path(), "control", fork_lsn).unwrap();
     let s = &d["summary"];
     assert_eq!(
@@ -374,7 +373,6 @@ fn a_fork_refuses_an_ambiguous_recorded_secret_header() {
     p.settle();
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-    // The control: the undamaged records replay, every effect exact.
     let d = replay_probe(&p, dir.path(), "control", fork_lsn).unwrap();
     let s = &d["summary"];
     assert_eq!(

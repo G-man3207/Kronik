@@ -88,7 +88,6 @@ async fn a_bad_status_or_header_fails_the_turn_and_keeps_nothing() {
         assert!(out.timers.is_empty(), "{spelled:?}: {:?}", out.timers);
     }
 
-    // A valid response commits the same turn's write and message.
     let out = respond(&program, "200\nx-room: ok\n\nhi").await;
     assert_eq!(
         out.outcome.kind,

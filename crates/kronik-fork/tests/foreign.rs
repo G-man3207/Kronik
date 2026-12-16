@@ -315,7 +315,6 @@ fn a_continuous_fork_talks_to_a_copy_from_the_nearest_checkpoint() {
     assert_eq!(fork_reply(&t), "200 4:d v2");
     assert_eq!(t.record.effects[0].grounding, pb::Grounding::Forked as i32);
     assert_eq!(*host.prod.0.lock().unwrap(), ["a", "b", "c"]);
-    // The copy goes with the fork.
     p.rt.block_on(props.delete_fork("changed", false, p.owner()))
         .unwrap();
     assert!(*copy.stopped.lock().unwrap());
@@ -461,7 +460,6 @@ fn a_failed_catch_up_call_fails_the_replay_and_stops_the_copy() {
         let copy = host.copies.lock().unwrap().last().unwrap().clone();
         assert_eq!(copy.fork, name);
         assert!(*copy.stopped.lock().unwrap(), "{name}");
-        // `d` was never sent: the failed call is the last one.
         assert_eq!(*copy.service.0.lock().unwrap(), ["a", "b", "c"], "{name}");
     }
 
@@ -530,7 +528,6 @@ fn a_catch_up_call_reads_the_answer_up_to_the_kinds_limit_as_of_the_call() {
         mode: kronik_fork::diff::Mode::Continuous,
         ..DiffOptions::default()
     };
-    // The copy answers the call with `body` with `bytes` bytes.
     let replay = |name: &str, body: &str, bytes: usize| {
         *host.copy_fails.lock().unwrap() = Some((body.into(), Fail::Body(bytes)));
         new_fork(&p, &props, name, fork_lsn, false, Some("counter-body-v2"));
@@ -928,7 +925,6 @@ fn checkpoints_and_copies_keep_to_the_disk_reserve() {
     let dir = tempdir();
     let host = Arc::new(Host::default());
     let (p, props, fork_lsn) = pg_node(dir.path(), &host);
-    // A checkpoint that would not fit above the reserve.
     *host.copy_room.lock().unwrap() = Some(0);
     new_fork(&p, &props, "f", fork_lsn, false, Some("counter-body-v2"));
     let continuous = DiffOptions {
@@ -1070,7 +1066,6 @@ fn a_rebuilt_preview_starts_no_copies() {
     // An erasure drops the preview's state (P-F11).
     props.forget_preview_states();
     request(&props, "erased");
-    // A restart drops it too.
     drop(props);
     let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
     request(&props, "restarted");

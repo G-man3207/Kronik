@@ -408,7 +408,6 @@ async fn elect_commit_deliver() {
     });
     let lsn = c.group(leader).propose(member.clone()).await.unwrap();
     assert_eq!(lsn, 3);
-    // Cluster and configuration records are delivered, in order.
     for id in 1..=3 {
         committed_until(&c.group(id), lsn).await;
         let (l1, r1) = c.group(id).next_committed().await;
@@ -418,7 +417,6 @@ async fn elect_commit_deliver() {
         let (l3, r3) = c.group(id).next_committed().await;
         assert_eq!((l3, &r3), (3, &member));
     }
-    // A follower refuses its own proposals.
     let follower = (1..=3).find(|id| *id != leader).unwrap();
     assert!(c.group(follower).propose(policy(2)).await.is_err());
 }
@@ -484,7 +482,6 @@ async fn writer_commits_and_stops() {
     assert!(status.restartable());
     let held = held.await.unwrap().unwrap_err();
     assert!(held.stop().is_lost_leadership(), "{held}");
-    // The others elect a new leader that keeps everything committed.
     let new = c.leader().await;
     assert_ne!(new, leader);
     let lsn = c.group(new).propose(policy(2000)).await.unwrap();
@@ -651,7 +648,6 @@ async fn configuration_held_from_a_voter() {
     c.net.still.store(true, Ordering::Relaxed);
     c.net.hold.lock().unwrap().insert(slow);
     let next = Membership::voters([leader, slow]);
-    // The change answers once it has committed.
     let change = tokio::spawn({
         let (g, next) = (g.clone(), next.clone());
         async move { g.change_membership(next).await.unwrap() }
@@ -744,7 +740,6 @@ async fn slow_fetch() {
     for id in (1..=3).filter(|id| *id != leader) {
         assert_eq!(c.group(id).status().live_leader, Some(leader), "{id}");
     }
-    // The fetches end: the held append is written and commits.
     f.open.close();
     let lsn = proposal.await.unwrap().unwrap();
     for id in 1..=3 {
@@ -851,7 +846,6 @@ async fn failed_fetch() {
             "follower {id} wrote the append: {records:?}"
         );
     }
-    // The fetches succeed: a resend is written and commits.
     failing.store(false, Ordering::SeqCst);
     let lsn = proposal.await.unwrap().unwrap();
     for id in 1..=3 {
@@ -895,7 +889,6 @@ async fn past_retention() {
     g.wait_for(|s| s.peers.iter().any(|p| p.id == away && p.needs_snapshot))
         .await;
     assert_eq!(c.group(away).status().last, had);
-    // With the snapshot it goes on from the leader's log.
     assert!(c.group(away).install(base.clone()).await.unwrap());
     committed_until(&c.group(away), commit).await;
     assert_eq!(c.records(away).await, c.records(leader).await);
@@ -971,7 +964,6 @@ async fn behind_the_cache() {
     cut(false);
     committed_until(&c.group(behind), last).await;
 
-    // Away again, while that segment gains entries and closes.
     cut(true);
     let had = last;
     let mut more = 3;
@@ -1156,7 +1148,6 @@ async fn rewritten_segment_is_reread() {
             .all(|(_, text)| text.ends_with("-resealed")),
         "the follower was not sent the rewritten segment: {fresh_policies:?}"
     );
-    // The follower that stored the old envelopes is left as it is.
     assert_eq!(c.policies_in(stale, &segment).await, stale_policies);
     assert!(
         stale_policies
@@ -1317,7 +1308,6 @@ async fn queued_appends_recalled() {
         "the segment was not recalled before it was replaced"
     );
     assert!(!waiting(&c), "an append of the segment still waits");
-    // Back meanwhile, `away` asks for the segment for twenty ticks.
     c.net.cut.lock().unwrap().remove(&away);
     tokio::time::sleep(Duration::from_millis(200)).await;
     arrived.send(()).unwrap();
@@ -1498,7 +1488,6 @@ async fn without_entries(lines: Lines) {
     let count = || lines.0.lock().unwrap().iter().filter(said).count();
     for _ in 0..500 {
         if count() > 0 {
-            // Ten more heartbeats, each with the follower's answer.
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(c.group(behind).status().last, had, "it was sent nothing");
             assert_eq!(count(), 1, "{:#?}", lines.0.lock().unwrap());
@@ -1546,7 +1535,6 @@ async fn reserved_not_written(lines: Lines) {
     }
     let said = lines.0.lock().unwrap().clone();
     assert!(!said.iter().any(|l| l.contains("dropped")), "{said:#?}");
-    // Written and fsynced, the batch goes and commits.
     let dir = c.dirs[(leader - 1) as usize].path();
     let (mut log, _) = Replica::open(&c.env, log_cfg(dir)).await.unwrap();
     assert_eq!(log.append(had + 1, batch).await.unwrap(), had + 4);

@@ -111,7 +111,6 @@ async fn a_blob_download_is_corrupt_only_when_a_frame_is() {
         other => panic!("{other:?}"),
     };
 
-    // A normal download is the blob's bytes.
     let (s, body) = download(&api, &blob.hash).await;
     assert_eq!(s, 200);
     assert_eq!(body.len() as u64, blob.size);
@@ -131,7 +130,6 @@ async fn a_blob_download_is_corrupt_only_when_a_frame_is() {
     assert!(message.contains("injected EIO"), "{v}");
     assert!(!v.to_string().contains("Stop the daemon"), "{v}");
 
-    // A byte of frame 0 flipped: the frame fails its check.
     let mut files = Vec::new();
     objects(dir.path(), &mut files);
     assert_eq!(files.len(), 1, "{files:?}");
@@ -162,7 +160,6 @@ async fn a_blob_download_is_corrupt_only_when_a_frame_is() {
         "{v}"
     );
 
-    // Before the reader opens, the codes are as they were.
     std::fs::remove_file(file).unwrap();
     let (s, body) = download(&api, &blob.hash).await;
     let v: Value = serde_json::from_slice(&body).unwrap();

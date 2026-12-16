@@ -1158,7 +1158,6 @@ async fn a_failed_inline_refresh_does_not_end_the_wait_for_the_inventory() {
         step.is_pending(),
         "the wait ended with {step:?} with its time left"
     );
-    // The next pass succeeds, and the waiter is satisfied by it.
     runtime.initialized.store(true, Ordering::Release);
     node.wake_rebuild();
     node.env
@@ -1202,7 +1201,6 @@ fn the_waiters_for_a_pass_wake_in_the_order_they_came() {
         for (waiter, waker) in &mut waiters {
             let mut cx = std::task::Context::from_waker(waker);
             assert!(waiter.as_mut().poll(&mut cx).is_ready());
-            // Waits for the next outcome, in the same order.
             waiter.set(outcome.next());
             assert!(waiter.as_mut().poll(&mut cx).is_pending());
         }
@@ -1220,15 +1218,11 @@ async fn the_cycle_is_settled_between_passes_with_a_certified_inventory_and_not_
     let (_data, node) = node().await;
     let runtime = node.runtime().unwrap();
     let within = |bound| node.env.timeout(bound, node.secret_cycle_settled());
-    // The first pass ends, and the inventory is certified: settled.
     within(Duration::from_secs(60)).await.unwrap();
-    // A pass in the middle of its work: not settled until it ends.
     runtime.cycle.begin();
     assert!(within(Duration::from_millis(100)).await.is_err());
     runtime.cycle.end();
     within(Duration::from_secs(60)).await.unwrap();
-    // Between passes, but with the certificate retired: not settled until a
-    // rebuild installs one.
     runtime.cache.clear_coverage();
     assert!(within(Duration::from_millis(100)).await.is_err());
     node.refresh_secret_inventory(revocable::lease())
@@ -1383,7 +1377,6 @@ async fn a_certificate_displaced_at_the_same_epoch_retires_the_publications_take
     // cached-only recertification after a config commit and the tail of a
     // full refresh do when they overlap, and installs a new certificate.
     assert!(node.recertify_cached_secret_inventory().await.unwrap());
-    // The publication cannot be admitted any more ...
     assert!(
         original
             .admit(&mut || held.with_current_publication(unavailable, || Ok(())))
@@ -1396,7 +1389,6 @@ async fn a_certificate_displaced_at_the_same_epoch_retires_the_publications_take
         held.check_current().is_err(),
         "a displaced certificate's publication still passes its check"
     );
-    // Preparing again takes a publication from the installed certificate.
     let (_, fresh) = node.native_secret_snapshot_with_publication().unwrap();
     fresh.check_current().unwrap();
     original
@@ -2154,17 +2146,6 @@ async fn relinking_does_not_redirect_admitted_old_generations_with_the_same_prov
 }
 
 #[tokio::test]
-// M23's clear-then-rebuild
-// uncovered window — a background cycle that starts while the catalogue
-// catalogue is retired clears coverage again and its failure (here: the
-// injected provider 403) leaves it retired until the next periodic tick —
-// makes the post-heal `secret_values` read racy against the background
-// cycle's rebuild, deterministically under the drain's ordering. The
-// fail-closed 503 semantics this window produces are covered by
-// `crates/kronik-api/tests/api.rs::incomplete_secret_inventory_blocks_disclosure_not_unrelated_turns`
-// The staging-swap atomic publish landed: the delta republish observes the
-// link's immutable version and publishes under the strict applied-LSN CAS,
-// so the post-heal read is no longer racy against the background rebuild.
 async fn provider_listing_denial_is_incomplete_and_old_required_versions_cannot_be_omitted() {
     let (_data, node, bao) = bao_node().await;
     node.secret_link(
@@ -2230,10 +2211,6 @@ async fn provider_listing_denial_is_incomplete_and_old_required_versions_cannot_
     lock(&node.runtime().unwrap().cache.state).values.clear();
     bao.current.store(1, Ordering::SeqCst);
     bao.status.store(404, Ordering::SeqCst);
-    // Under the staging swap the refresh publishes only the delta (no new
-    // records: an empty delta is a trivial publish), so the corrupted rows
-    // surface where the contract lives — the certified read path. The probe
-    // fails the read fail-closed until the store is repaired.
     assert!(node.secret_values().is_err());
 }
 
@@ -2713,7 +2690,6 @@ async fn cancelled_fetch_retains_singleflight_until_old_generation_publication_f
                     published.get_or_insert(committed.lsn);
                 }
                 Record::SecretLink(link) if link.name == "token" && link.generation == 2 => {
-                    // A link withholds its reason (#964).
                     assert_eq!(link.audit.as_ref().unwrap().reason, crate::scrub::WITHHELD);
                     relinked.get_or_insert(committed.lsn);
                 }
@@ -3100,7 +3076,6 @@ async fn actual_aws_multi_page_cycle_never_publishes_complete_inventory() {
             .await
             .is_err()
     );
-    // The client stops at the token it was given before: the third page.
     let fetched = pages.pages.load(Ordering::SeqCst) - before;
     assert_eq!(fetched, 3, "the refresh listed {fetched} pages");
     assert!(node.secret_values().is_err());
@@ -3339,7 +3314,6 @@ async fn a_publication_is_denied_in_bounded_time_while_another_thread_holds_the_
     });
     assert_eq!(outcome, (Err(ErrorCode::SecretUnavailable), false));
     drop(held);
-    // The mutex is free again: the same publication goes through.
     let published = publication.with_current_publication(
         || ApiError::new(ErrorCode::SecretUnavailable, "denied"),
         || Ok(7),

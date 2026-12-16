@@ -54,9 +54,6 @@ impl Expr {
                 source.len()
             ));
         }
-        // The parser is a dependency's code: should it panic on some input,
-        // `policy set` fails rather than the daemon. Nothing it touched is
-        // used after a panic.
         let parser = ENV.parser().max_recursion_depth(PARSER_RECURSION_LIMIT);
         let parsed = panic::catch_unwind(AssertUnwindSafe(|| parser.parse(source)))
             .map_err(|_| "the CEL parser failed on this expression".to_owned())?;
@@ -71,7 +68,6 @@ impl Expr {
     pub(crate) fn eval(&self, var: &str, value: &serde_json::Value) -> Result<bool, String> {
         let mut context = Context::with_env(Arc::clone(&ENV));
         context.add_variable_as_val(var, json::to_val(value));
-        // As in `compile`: a panic in the interpreter fails this rule only.
         panic::catch_unwind(AssertUnwindSafe(|| {
             let value = Value::resolve_val(&self.ast, &context).map_err(|e| e.to_string())?;
             match value.downcast_ref::<CelBool>() {
@@ -116,7 +112,6 @@ impl Expr {
 /// The parser's errors on one line. `ParseError`'s own `Display` is not used:
 /// it panics on a column above `u16::MAX`.
 fn syntax_errors(errors: &ParseErrors) -> String {
-    // The parser reports its recursion limit as an opaque syntax error.
     if errors
         .errors
         .iter()

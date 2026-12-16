@@ -293,7 +293,6 @@ pub fn summary(d: &Diff, policy: Option<&Value>, http_grants: &[&str]) -> String
     let mut rows: Vec<_> = targets.into_iter().collect();
     rows.sort_by_key(|(_, [_, a, s, l, f])| a + s + l + f == 0);
     if !rows.is_empty() {
-        // Forked answers (M14) get a column only when there are some.
         let forked = rows.iter().any(|(_, [.., f])| *f > 0);
         let _ = writeln!(o, "\n## Grounding\n");
         let _ = writeln!(
@@ -527,7 +526,6 @@ fn render_details(o: &mut String, d: &Diff) {
         }
     }
     if !d.grounding.is_empty() {
-        // The Forked column only when a copy of a foreign actor answered (M14).
         let forked = d.grounding.iter().any(|g| g.forked > 0);
         let (head, rule) = if forked {
             (" Forked |", " --- |")
@@ -1098,7 +1096,6 @@ mod tests {
     /// chose, e.g. a value it read in production: never shown.
     #[test]
     fn the_summary_hides_guest_chosen_methods_and_kinds() {
-        // The fixture deploys `counter`.
         let mut d = leaky_diff();
         d.kinds = ["p19800101-1234", "counter"]
             .map(|kind| KindReport {

@@ -165,7 +165,6 @@ mod tests {
     fn a_clock_step_back_delays_no_timer() {
         let a = ActorRef::parse("t/a").unwrap();
         let mut w = Wheel::default();
-        // At logical 100 000, a timer due in 1 s.
         w.add(a.clone(), 1, 101_000, at(100_000, 0));
         // The wall clock steps back 5 minutes: logical time holds still at
         // the high-water mark (100 000) while the monotonic clock goes on.
@@ -232,7 +231,6 @@ mod tests {
     fn take_due_by_takes_only_what_was_due_then() {
         let a = ActorRef::parse("t/a").unwrap();
         let mut w = Wheel::default();
-        // At start (logical 100): two overdue timers and one not yet due.
         w.add(a.clone(), 1, 50, at(100, 0));
         w.add(a.clone(), 2, 20, at(100, 0));
         w.add(a.clone(), 3, 500, at(100, 0));

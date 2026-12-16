@@ -1353,7 +1353,6 @@ mod tests {
         assert!(matches!(tagged.value, Some(pb::sealable::Value::Sealed(_))));
         assert_eq!(t.writes[1].value, before_untagged(&before));
         assert_eq!(s.open(tagged).bytes(), Some(&b"alice"[..]));
-        // Sealing again leaves sealed values alone.
         let again = r.clone();
         s.seal_record(&mut r, &fill, 1).unwrap();
         assert_eq!(r, again);
@@ -1373,7 +1372,6 @@ mod tests {
         let mut fresh = val(Some("user:1"), b"bob");
         s.seal_value(&mut fresh, &fill, 3).unwrap();
         assert_eq!(s.open(&fresh).bytes(), Some(&b"bob"[..]));
-        // Another subject is unaffected.
         let mut other = val(Some("user:2"), b"carol");
         s.seal_value(&mut other, &fill, 3).unwrap();
         s.erase("user:1", 4).unwrap();
@@ -1486,7 +1484,6 @@ mod tests {
         assert_eq!((k.len(), k[0]), (33, 2));
         assert_ne!(k[1..], fp[..]);
         assert_ne!(k, other.effect_fingerprint(Some("user:1"), fp.clone()));
-        // Without a subject, or without the key: the plain fingerprint.
         assert_eq!(keyed.effect_fingerprint(None, fp.clone()), fp);
         assert_eq!(
             Sealer::plain().effect_fingerprint(Some("user:1"), fp.clone()),
@@ -1561,7 +1558,6 @@ mod tests {
             ResealOp::Tombstone
         );
         assert!(matches!(s.open(&v), Opened::Erased { .. }), "{v:?}");
-        // A subject that had a key: erased through version 1.
         let mut had = val(Some("user:9"), b"x");
         s.seal_value(&mut had, &counter_fill(), 3).unwrap();
         assert_eq!(s.erase("user:9", 4).unwrap(), 1);
@@ -1743,7 +1739,6 @@ mod blob_key_tests {
         assert_eq!((on.key_version, *on.identity), (1, *off.identity));
         let seal = on.seal.unwrap();
         assert_eq!(*seal, blake3::derive_key(BLOB_SEAL_LABEL, &[7; 32]));
-        // Distinct from each other and from the subject key that seals values.
         assert_ne!(*seal, *on.identity);
         assert_ne!(*seal, [7; 32]);
         assert_ne!(*on.identity, [7; 32]);

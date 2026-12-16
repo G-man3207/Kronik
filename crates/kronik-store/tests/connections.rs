@@ -237,7 +237,6 @@ fn records() -> Vec<Committed> {
 fn the_applier_follows_a_connection_from_open_to_close() {
     let store = Store::memory().unwrap();
     let records = records();
-    // Up to the failed frame turn: open, counted, a dead letter.
     store.apply(&records[..4]).unwrap();
     let row = store.db().connection(C1).unwrap().unwrap();
     assert_eq!(
@@ -313,7 +312,6 @@ fn snapshots_and_rebuilds_keep_the_connections_table() {
     let before = store.state_hash().unwrap();
     let snapshot = dir.path().join("snapshot");
     assert_eq!(store.snapshot_to(&snapshot).unwrap().state_hash, before);
-    // The hash covers the table.
     store
         .db()
         .conn()
@@ -383,7 +381,6 @@ fn the_startup_fast_path_does_not_skip_frames_of_http_turns() {
 fn compaction_deletes_only_history_below_the_base() {
     let store = Store::memory().unwrap();
     let mut records = records();
-    // A second connection that stays open.
     let mut other = turn(open(C2), pb::OutcomeKind::Committed);
     if let Some(o) = other.outcome.as_mut() {
         o.output = Some(pb::outcome::Output::Accept(pb::ConnectionAccept::default()));
@@ -442,7 +439,6 @@ fn connection_dead_letters_are_capped() {
     let store = Store::memory().unwrap();
     let cap = kronik_store::db::MAX_CONNECTION_DEAD_LETTERS as u64;
     let mut records = Vec::new();
-    // A message dead letter first: not a connection's.
     let mut message = turn(
         pb::Input {
             kind: Some(pb::input::Kind::Message(pb::MessageInput {
@@ -464,7 +460,6 @@ fn connection_dead_letters_are_capped() {
     }
     let letters = store.db().dead_letters(0, usize::MAX).unwrap();
     assert_eq!(letters.len() as u64, cap + 1);
-    // The message's stays; the three oldest frames' went.
     assert_eq!(letters[0].lsn, 1);
     assert_eq!(letters[1].lsn, 2 + 3);
     let rebuilt = Store::memory().unwrap();
@@ -481,7 +476,7 @@ fn connection_dead_letters_are_capped() {
 fn an_unknown_send_now_keeps_its_seq() {
     let store = Store::memory().unwrap();
     let mut records = records();
-    records.truncate(1); // the open of C1
+    records.truncate(1);
     let send_now = |status: pb::EffectStatus, ordinal: u32| pb::EffectRecord {
         ordinal,
         kind: "connection.send-now".into(),

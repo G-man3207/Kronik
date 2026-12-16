@@ -195,7 +195,6 @@ async fn over_streamable_http(daemon: &Daemon) {
         );
     }
 
-    // The read tools answer as the API does.
     let actors = call(&client, "list_actors", json!({"kind": "counter"}))
         .await
         .unwrap();
@@ -219,7 +218,6 @@ async fn over_streamable_http(daemon: &Daemon) {
     );
     let dead = call(&client, "list_dead_letters", json!({})).await.unwrap();
     assert_eq!(dead["dead_letters"], json!([]));
-    // M24: the counter holds no connections; an unknown one is an error.
     let conns = call(&client, "list_connections", json!({"state": "all"}))
         .await
         .unwrap();
@@ -264,7 +262,6 @@ async fn over_streamable_http(daemon: &Daemon) {
     assert!(plan["blobs"].is_array(), "{plan}");
     assert_eq!(plan["count"], 0, "{plan}");
 
-    // explain is `kronik explain`.
     let fork = call(&client, "explain", json!({"topic": "fork"}))
         .await
         .unwrap();
@@ -441,8 +438,6 @@ async fn over_streamable_http(daemon: &Daemon) {
         );
     }
 
-    // Resources: the agent guide, concepts, the error catalog, the WIT and
-    // the configuration.
     let resources = client.list_all_resources().await.unwrap();
     let uris: BTreeSet<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
     assert_eq!(
@@ -569,7 +564,6 @@ fn a_dry_run_proposal_lists_no_approve_or_promote() {
             for named in ["kronik approve", "kronik promote", id] {
                 assert!(!step.contains(named), "{named}: {dry}");
             }
-            // Nothing by that id was kept: neither the proposal nor its diff.
             let shown = api_get(&daemon.socket(), &format!("/v1/proposals/{id}"));
             assert_eq!(shown["error"]["code"], "PROPOSAL_NOT_FOUND", "{shown}");
             let diff = call(&client, "get_diff", json!({"proposal": id}))
@@ -579,7 +573,6 @@ fn a_dry_run_proposal_lists_no_approve_or_promote() {
             assert!(code.ends_with("_NOT_FOUND"), "{diff}");
         }
 
-        // Saved, the same call keeps its commands, for an id the API kept.
         let saved = propose(false).await;
         assert_eq!(saved["dry_run"], false, "{saved}");
         let id = saved["proposal"]["id"].as_str().unwrap();
@@ -757,7 +750,6 @@ fn the_stdio_bridge_forwards_to_the_daemon() {
     );
     assert!(unknown["error"]["code"].is_i64(), "{unknown}");
 
-    // Closing stdin ends the session.
     drop(bridge.stdin.take());
     let status = bridge.child.wait().unwrap();
     assert!(status.success(), "{status:?}");
@@ -797,7 +789,6 @@ fn the_stdio_bridge_answers_large_requests() {
         "{proposed}"
     );
 
-    // Over the API's limit: an error that names the request.
     let huge = "A".repeat(kronik_api::server::MAX_REQUEST);
     let refused = bridge.request_within(
         3,
@@ -809,7 +800,6 @@ fn the_stdio_bridge_answers_large_requests() {
     let message = refused["error"]["message"].as_str().unwrap();
     assert!(message.starts_with("PAYLOAD_TOO_LARGE: "), "{refused}");
 
-    // The session goes on.
     let tools = bridge.request_within(4, "tools/list", json!({}), limit);
     assert!(tools["result"]["tools"].is_array(), "{tools}");
 }
@@ -994,7 +984,6 @@ fn tools_and_resources_take_the_tokens_scopes() {
             assert!(message.contains(&format!("`{key}`")), "{refused}");
         }
         assert_eq!(api_get(&daemon.socket(), "/v1/deployments"), deployed);
-        // Without them, the same call still switches step 2 back.
         let back = call(
             &client,
             "rollback",
@@ -1014,7 +1003,6 @@ fn tools_and_resources_take_the_tokens_scopes() {
         );
         client.cancel().await.unwrap();
 
-        // An unknown token gets no session at all.
         let refused = connect_as(&daemon.socket(), Some("kronik_nope")).await;
         assert!(refused.is_err());
     });

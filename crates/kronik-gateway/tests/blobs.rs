@@ -251,7 +251,6 @@ async fn uploads_too_large_or_stalled_are_refused_and_leave_nothing() {
     assert!(text(&r).contains("stopped arriving"), "{}", text(&r));
     assert!(started.elapsed() < Duration::from_secs(10));
     no_part_files(dir.path()).await;
-    // Nothing was named either.
     assert!(files(&dir.path().join("blobs/objects")).is_empty());
 }
 
@@ -576,7 +575,6 @@ async fn an_upload_below_the_minimum_rate_is_refused_after_the_grace() {
     no_part_files(dir.path()).await;
     assert!(files(&dir.path().join("blobs/objects")).is_empty());
 
-    // The same bytes at once are a blob.
     let r = send(&gw, request("info", &[]), chunks(data(2 * MIB), 64 << 10)).await;
     assert!(text(&r).starts_with("blob "), "{}", text(&r));
 
@@ -591,7 +589,6 @@ async fn an_upload_below_the_minimum_rate_is_refused_after_the_grace() {
     let r = send(&lenient, request("info", &[]), drip()).await;
     assert!(text(&r).starts_with("blob "), "{}", text(&r));
 
-    // No minimum rate.
     let unpaced = Gateway::new(
         node,
         GatewayConfig {

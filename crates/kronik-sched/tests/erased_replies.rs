@@ -50,8 +50,6 @@ const COUNTER_FETCH_EXTRA: &str = concat!(
 /// answers with (its default subject once it set it).
 const ERASED: &str = "user:2";
 
-// ---------------------------------------------------------------- test server
-
 #[derive(Default)]
 struct Gates {
     seen: Vec<String>,
@@ -127,8 +125,6 @@ fn serve(req: http::Request, w: &mut TcpStream, st: &(Mutex<Gates>, Condvar)) {
     );
     let _ = w.write_all(resp.as_bytes());
 }
-
-// ---------------------------------------------------------------- daemon
 
 /// Two worker permits: two turns that wait take them all, and the next turn
 /// waits for one after it took its provenance. With `hold_after_call`, a

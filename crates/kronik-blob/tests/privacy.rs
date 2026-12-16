@@ -258,7 +258,6 @@ async fn a_pass_for_an_erasure_deletes_the_subjects_loose_files_at_once() {
         kept: [rooted.id].into(),
         erased: vec!["user:1".into()],
     };
-    // Not for an erasure: candidates only.
     let report = store
         .sweep(
             &Space::Main,
@@ -273,7 +272,6 @@ async fn a_pass_for_an_erasure_deletes_the_subjects_loose_files_at_once() {
         "{report:?}"
     );
     assert!(object(dir.path(), &loose).exists());
-    // For an erasure: the subject's loose files go, the leased one too.
     let report = store
         .sweep(
             &Space::Main,
@@ -289,8 +287,6 @@ async fn a_pass_for_an_erasure_deletes_the_subjects_loose_files_at_once() {
     assert!(!object(dir.path(), &held).exists(), "the leased loose file");
     assert!(!object(dir.path(), &loose).exists(), "the loose file");
     assert!(object(dir.path(), &rooted).exists(), "a root keeps it");
-    // user:2's was a candidate of the first pass: the second deletes it as
-    // usual.
     assert!(!object(dir.path(), &other).exists());
     assert_eq!(report.deleted, 3, "{report:?}");
     drop(leased);
@@ -340,7 +336,6 @@ async fn a_forks_files_of_an_erased_subject_go_by_their_header() {
 async fn a_failed_header_read_fails_an_erasures_pass() {
     let dir = tempfile::tempdir().unwrap();
     let real = Env::real(tokio::runtime::Handle::current());
-    // While set, every header read of this file fails.
     let fail = Arc::new(Mutex::new(None::<PathBuf>));
     let fs = hooked(real.fs.clone(), {
         let fail = fail.clone();
@@ -474,7 +469,6 @@ async fn a_writer_whose_part_file_cannot_be_deleted_stays_live() {
     let dir = tempfile::tempdir().unwrap();
     let real = Env::real(tokio::runtime::Handle::current());
     let tmp = dir.path().join("blobs/tmp");
-    // While set, every delete of a part file fails; the failures are counted.
     let fail = Arc::new(AtomicBool::new(true));
     let failed = Arc::new(AtomicUsize::new(0));
     let fs = hooked(real.fs.clone(), {
@@ -519,7 +513,6 @@ async fn a_writer_whose_part_file_cannot_be_deleted_stays_live() {
     let mut dropped = writer("user:3").await;
     dropped.write(&content(3, FRAME_SIZE + 10)).await.unwrap();
     drop(dropped);
-    // The drop deletes in a task of its own.
     for _ in 0..200 {
         if failed.load(Ordering::SeqCst) == 3 {
             break;
@@ -545,7 +538,6 @@ async fn a_writer_whose_part_file_cannot_be_deleted_stays_live() {
     store.retry_part_deletes().await;
     assert_eq!(failed.load(Ordering::SeqCst), 6);
     assert_eq!(subjects(), ["user:1", "user:2", "user:3"]);
-    // One file is gone before the next retry, which deletes the others.
     let gone = std::fs::read_dir(&tmp).unwrap().next().unwrap().unwrap();
     std::fs::remove_file(gone.path()).unwrap();
     fail.store(false, Ordering::SeqCst);

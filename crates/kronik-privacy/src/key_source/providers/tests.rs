@@ -453,7 +453,6 @@ fn oauth_access_tokens_must_be_usable_as_headers() {
 
 #[test]
 fn secret_values_have_one_accepted_encoding_of_at_most_64_kib() {
-    // Every value is round-tripped, the largest one included.
     let mut lengths: Vec<usize> = (0..=64).collect();
     lengths.extend([65_535, 65_536]);
     for len in lengths {
@@ -469,7 +468,7 @@ fn secret_values_have_one_accepted_encoding_of_at_most_64_kib() {
         );
     }
     for refused in [
-        "Zg",   // no padding
+        "Zg",
         "Zg=",  // one pad byte where two are needed
         "Zh==", // trailing bits set: a second encoding of `Zg==`
         "Zm9=", // the same, of `Zm8=`

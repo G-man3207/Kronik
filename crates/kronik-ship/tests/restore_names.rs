@@ -65,7 +65,6 @@ fn shipped(flow: Flow) -> Shipped {
         .block_on(remote.get(&format!("{base}/manifest.json")))
         .unwrap();
     let manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
-    // The legitimate paths include a nested one: `sql/<dir>/<file>.db`.
     let nested = |f: &SnapshotFile| f.path.starts_with("sql/") && f.path.matches('/').count() == 2;
     assert!(manifest.files.iter().any(nested), "{:?}", manifest.files);
     // A snapshot lists database files only: no SQLite sidecar, in the manifest
@@ -412,7 +411,6 @@ fn a_manifest_with_unsound_paths_is_refused_and_nothing_is_written(flow: Flow) {
 fn a_refused_restore_leaves_existing_state_as_it_was(flow: Flow) {
     let shipped = shipped(flow);
     let (area, data) = shipped.destination();
-    // A restore that worked: the data directory now holds a node.
     let good = shipped.copy();
     shipped.restore(&good, &data, false).unwrap();
     let before = tree(area.path());
@@ -423,7 +421,6 @@ fn a_refused_restore_leaves_existing_state_as_it_was(flow: Flow) {
         "no SQL database was restored: {before:?}"
     );
 
-    // The same bucket with a manifest that names a path outside the snapshot.
     let bucket = shipped.copy();
     shipped.edit_manifest(&bucket, |files| {
         let outside = format!("{}/outside.bin", area.path().display());
@@ -699,7 +696,6 @@ fn the_files_a_node_writes_are_restored(flow: Flow) {
     let bucket = shipped.copy();
     let report = shipped.restore(&bucket, &data, false).unwrap();
     assert_eq!(report.snapshot_lsn, shipped.manifest.lsn);
-    // The nested paths `sql/<dir>/<file>.db` came back as files.
     for file in &shipped.manifest.files {
         let installed = if let Some(rest) = file.path.strip_prefix("sql/") {
             data.join("branches/main/sql").join(rest)
@@ -773,12 +769,10 @@ fn entry_of(path: String, bytes: &[u8]) -> SnapshotFile {
 #[test]
 fn shipping_does_not_read_files_a_manifest_names_outside_its_directory() {
     let (manifest, shipped, files) = ship_a_manifest_with(|data, _| {
-        // A file next to the snapshots.
         let neighbour = data.join("neighbour.txt");
         std::fs::write(&neighbour, b"not part of the snapshot").unwrap();
         entry_of(neighbour.display().to_string(), b"not part of the snapshot")
     });
-    // That snapshot was not shipped, and nothing of the neighbour was.
     assert!(!shipped);
     assert!(files.iter().all(|n| !n.contains("neighbour")), "{files:?}");
     let manifest_object = format!("{:020}/manifest.json", manifest.lsn);
@@ -898,8 +892,6 @@ fn a_restore_installs_the_components_and_no_precompiled_artifact(flow: Flow) {
     let engine = shipped.manifest.engine_version.clone();
     let components = shipped.components();
     let (area, data) = shipped.destination();
-    // The destination holds artifacts of components, of an engine and of
-    // none, a directory named like one, and a file that is not one.
     let code = data.join("code");
     std::fs::create_dir_all(code.join("dir.cwasm")).unwrap();
     std::fs::write(code.join("dir.cwasm/inside"), b"held").unwrap();
@@ -977,7 +969,6 @@ fn a_deployment_component_the_bucket_lacks_is_refused(flow: Flow) {
     let shipped = shipped(flow);
     let components = shipped.components();
     let bucket = shipped.copy();
-    // One of the components a deployment names is not in the bucket.
     let missing = components[1].clone();
     std::fs::remove_file(
         bucket

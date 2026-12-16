@@ -104,7 +104,6 @@ fn run(stream: &str, safe: bool) {
     let got = transcript(&mut ws, "tok 0");
     assert_eq!(got.last().map(String::as_str), Some("tok 0"), "{got:?}");
     d.kill9();
-    // The old connection's transcript ends there.
     let rest = transcript(&mut ws, "");
     assert!(!rest.iter().any(|t| t.starts_with("tok")), "{rest:?}");
     drop(ws);

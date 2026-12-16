@@ -287,10 +287,6 @@ fn deleted_corrupt_or_missing_original_store_denies_before_crypto_and_publicatio
                 )
                 .unwrap()
         };
-        // A failed seal must publish nothing, so the baseline is the revision
-        // the fault itself leaves behind. Moving the store directory strands its
-        // WAL sidecars under the old names, so for the missing-path case that
-        // baseline has to be taken before the move.
         let missing_baseline = (fault == "missing_path").then(revision);
         match fault {
             "delete" => {

@@ -511,8 +511,6 @@ impl Proposals {
         let branches = data.join("branches");
         if let Ok(dir) = std::fs::read_dir(&branches) {
             for e in dir.flatten() {
-                // Proposals and plain forks: every branch but main with a
-                // proposal.json.
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name == "main" {
                     continue;
@@ -825,7 +823,6 @@ impl Proposals {
         let base = crate::pick_base(&self.data, self.node.branch(), head, true, rebase)
             .map_err(|m| ApiError::new(ErrorCode::BadRequest, m.to_string()))?;
         let from = base.as_ref().map_or(0, |b| b.lsn);
-        // The logical time of the base: its snapshot's turn-time mark.
         let base_time = base.as_ref().and_then(|b| {
             kronik_sched::snapshots::list(&self.data, self.node.branch())
                 .into_iter()
@@ -1141,7 +1138,6 @@ impl Proposals {
             &new,
         )
         .map_err(internal)?;
-        // Copies of foreign actors answer the continuous fork (M14).
         let (copies, foreign) = if options.mode.continuous() {
             self.start_copies(id, &index, fork_lsn, options.no_pii, no_copies)
                 .await?
@@ -2841,7 +2837,6 @@ impl Proposals {
                 if dry_run {
                     return Ok(());
                 }
-                // The copies stop and their disks go with the fork (M14).
                 copies::retire(entries.remove(&name).and_then(|e| e.live)).await;
                 std::fs::remove_dir_all(this.dir(&name)).map_err(internal)
             })
@@ -2876,10 +2871,8 @@ impl Proposals {
         Ok((new_epoch, lsn, kinds))
     }
 
-    /// A watch's rollback of `epoch` (M11): pins the deployment's kinds at
-    /// its code, which the switch checks under the deploy lock, so the
-    /// rollback never undoes a later deployment of them: `PROPOSAL_STALE`
-    /// then. The plan read outside the lock holds while the pins do.
+    /// A watch's rollback of `epoch` returns `PROPOSAL_STALE` if a watched
+    /// kind's code hash no longer matches under the deploy lock.
     pub async fn rollback_watched(
         &self,
         epoch: u64,

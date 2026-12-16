@@ -457,7 +457,6 @@ async fn a_long_burst_does_not_starve_the_reader() {
         }
     }
     ws.send(Message::Close(None)).await.unwrap();
-    // Go on reading, slowly, until the driver ends the connection.
     while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }

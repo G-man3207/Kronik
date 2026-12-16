@@ -211,7 +211,6 @@ pub fn parse_request_url(url: &str) -> Result<(Target, &str), String> {
         .authority()
         .ok_or("validated URL has no authority")?
         .host();
-    // The validated authority has no userinfo, so its host starts after "://".
     let start = target.scheme.len() + 3;
     let end = start
         .checked_add(host.len())
@@ -445,8 +444,6 @@ fn fingerprint_fields(req: &pb::HttpEffectRequest, t: &Target, policy: Policy<'_
     for q in query {
         field(q.as_bytes());
     }
-    // A blob body (M25 §7.2) counts as its identity digest, which for a
-    // `b3:` blob is the BLAKE3 of the same bytes sent inline.
     match &req.body_blob {
         Some(blob) => field(
             &kronik_proto::blobs::parse_hash(&blob.hash)
@@ -487,7 +484,6 @@ fn fingerprint_fields(req: &pb::HttpEffectRequest, t: &Target, policy: Policy<'_
         field(n.as_bytes());
         field(&v);
     }
-    // The rules themselves: fingerprints under different rules never meet.
     if let Some(rules) = rules {
         for (what, names) in [
             (&b"excluded headers"[..], &rules.headers),
@@ -546,7 +542,6 @@ impl From<aho_corasick::Match> for ScrubMatch {
 
 enum CompiledMatcher {
     Literals(aho_corasick::AhoCorasick),
-    // Boxed: the credential matcher dwarfs the literal automaton.
     Output(Box<credential_output::CredentialMatcher>),
 }
 
@@ -920,7 +915,6 @@ impl<'a> StreamScrubber<'a> {
             return Ok(());
         }
         if !bytes.is_empty() && self.pending.capacity() == 0 {
-            // Allocate raw scratch before input so growth cannot leave old raw bytes behind.
             self.pending
                 .try_reserve_exact(self.pending_limit)
                 .map_err(|_| ScrubError::MatcherUnavailable)?;
@@ -1019,8 +1013,6 @@ mod tests {
             output_bytes: 1 << 20,
             pattern_bytes: 1 << 20,
         };
-        // "xy" is held back by the first matcher (longest pattern 4), so the
-        // second one sees "xyz" whole.
         let mut stream = StreamScrubber::new(&before, limits, 1 << 16).unwrap();
         let mut out = stream.push(b"aaaa..xy").unwrap().to_vec();
         let matcher = CompiledScrubber::new(&after, limits.pattern_bytes).unwrap();
@@ -1029,8 +1021,6 @@ mod tests {
         out.extend_from_slice(stream.push(b"z..xyz").unwrap());
         out.extend(stream.finish().unwrap());
         assert_eq!(out, b"[secret:one]..[secret:two]..[secret:two]");
-        // Without a straddling value the output is the whole input scrubbed
-        // by the new matcher, for every place of the switch.
         let input = b"q aaaa w xyz e aaaaxyz r".to_vec();
         let whole = scrub(&input, &after, limits).unwrap();
         for cut in 0..=input.len() {
@@ -1360,12 +1350,10 @@ mod tests {
         };
         let api = rules(&["x-api-key"], &["ts"]);
         assert_eq!(under("k1", "1", &api), under("k2", "2", &api));
-        // Pinned: the version 3 algorithm is recorded in logs too.
         assert_eq!(
             hex(&under("k1", "1", &api)),
             "c73c79e113ed6c74198962f550cee01df6bdc04fab31440005ab931550ddfe92"
         );
-        // A name the rules leave in still counts, and the rules themselves do.
         let (mut tenant, target) = prepared("k1", "1");
         tenant.headers[1] = pb::HttpEffectHeader {
             name: "X-Tenant".into(),
@@ -1380,14 +1368,11 @@ mod tests {
             under("k1", "1", &rules(&["x-api-key", "x-other"], &["ts"])),
             under("k1", "1", &api)
         );
-        // No rules is version 2, byte for byte.
         let (plain, target) = prepared("k1", "1");
         assert_eq!(
             under("k1", "1", &FingerprintRules::default()),
             fingerprint_v2(&plain, &target).unwrap()
         );
-        // Version 2 without names or version 3 with canonical names, nothing
-        // in between.
         let (mut odd, target) = prepared("k1", "1");
         odd.fingerprint_excluded_headers = vec!["x-api-key".into()];
         assert!(fingerprint_v2(&odd, &target).is_err());
@@ -1399,7 +1384,6 @@ mod tests {
         assert!(fingerprint_v2(&odd, &target).is_err());
         odd.fingerprint_excluded_headers.clear();
         assert!(fingerprint_v2(&odd, &target).is_err());
-        // Version 3 is prepared like version 2.
         assert!(prepared_target(&odd).is_ok());
     }
 
@@ -1419,7 +1403,6 @@ mod tests {
         assert!(one(&"x".repeat(129), "q").is_err());
         let many: Vec<String> = (0..65).map(|i| format!("x-{i}")).collect();
         assert!(FingerprintRules::new(&many, &[]).is_err());
-        // Only defaults: no rules.
         assert!(rules(&["cookie"], &[]).is_empty());
     }
 
@@ -1435,7 +1418,6 @@ mod tests {
             fingerprint_v2(&under, &target).unwrap(),
             fingerprint_v2(&recording, &target).unwrap()
         );
-        // Under a version 2 recording, the request has no names.
         let (plain, _) = prepared("k1", "1");
         let mut with = request.clone();
         rules(&["x-api-key"], &[]).apply(&mut with).unwrap();
@@ -1518,13 +1500,10 @@ mod tests {
         };
         let old = u64::from(u32::MAX);
         let wide = old + 1;
-        // Authorization remains excluded even across a rotation and format boundary.
         assert_eq!(
             fingerprint(&request("Authorization", old, 1)).unwrap(),
             fingerprint(&request("Authorization", wide, 2)).unwrap(),
         );
-        // Non-excluded secret headers keep the existing name/hash fingerprint;
-        // neither wire-version field becomes a new fingerprint input.
         assert_eq!(
             fingerprint(&request("x-api-key", old, 1)).unwrap(),
             fingerprint(&request("x-api-key", wide, 1)).unwrap(),

@@ -145,7 +145,6 @@ impl TurnBlobs {
     /// A host writing to `space` of `store` under a new lease, reading
     /// subjects' keys from `sealer`, scrubbing writes of what `secrets`
     /// gives, at most `limit` bytes per blob.
-    // Each argument is a different part of the turn's context.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<BlobStore>,
@@ -405,7 +404,6 @@ impl StreamError {
         match error {
             BlobError::StoreFull { .. } => StreamError::StoreFull(error.to_string()),
             BlobError::Io(message) => StreamError::Io(message),
-            // A preview's blob space is full: the response does not fit.
             BlobError::SpaceFull { .. } => StreamError::TooLarge,
             other => StreamError::Store(other.to_string()),
         }
@@ -648,7 +646,6 @@ impl BlobHost for TurnBlobs {
                 match inner.keys(subject) {
                     Ok(Some(keys)) => break Some(keys),
                     Ok(None) => inner.granted(subject).await?,
-                    // A fork's writer of an erased subject.
                     Err(BlobHostError::Erased) => return Ok(inner.refused()),
                     Err(error) => return Err(error),
                 }
@@ -969,7 +966,6 @@ mod tests {
         let secrets: Secrets = Arc::default();
         let (blobs, _store) = host(dir.path(), &secrets).await;
 
-        // No secret: what is stored is what was written.
         let id = blobs.create(None).await.unwrap();
         let ten = b"0123456789".to_vec();
         assert_eq!(

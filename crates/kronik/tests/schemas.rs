@@ -343,7 +343,6 @@ fn real_diffs_and_turns_match_their_schemas() {
         ],
         "{system_diff}"
     );
-    // A fork without personal data, replayed through the same code.
     let fork = d.api(
         "POST",
         "/v1/forks",
@@ -401,7 +400,6 @@ fn real_diffs_and_turns_match_their_schemas() {
         }
     }
     assert!(isolated > 0, "no isolated turn in the samples");
-    // Continuous replay's turns, from the fork's log.
     let fork_lsn = diffs[1]["base"]["fork_lsn"].as_u64().unwrap();
     let mut continuous = 0;
     for lsn in fork_lsn + 1..=diffs[1]["base"]["to_lsn"].as_u64().unwrap() + 4 {
@@ -451,7 +449,6 @@ fn real_diffs_and_turns_match_their_schemas() {
         .unwrap_or_else(|| panic!("no timer: {timers}"));
     d.send("counter/t", "cancel", &later, None);
 
-    // Every turn of main's log, once the timer has fired.
     let mut turns = Vec::new();
     for _ in 0..200 {
         turns = d.main_turns();
@@ -491,7 +488,6 @@ fn real_diffs_and_turns_match_their_schemas() {
     assert!(seen(&|t| reference(&t["messages"][0]["msg"]["blobs"][0])));
     assert!(seen(&|t| reference(&t["input"]["msg"]["blobs"][0])));
 
-    // The schemas have teeth: an unknown field or a missing one fails.
     let mut extra = diffs[1].clone();
     extra["summary"]["surprise"] = json!(1);
     assert!(s.compiled.validate(&extra, s.diff).is_err());
@@ -499,8 +495,6 @@ fn real_diffs_and_turns_match_their_schemas() {
     missing.as_object_mut().unwrap().remove("effects");
     assert!(s.compiled.validate(&missing, s.turn).is_err());
 
-    // A rollback via replay's diff (M13): promote the counter +2, then
-    // roll it back by replay.
     d.api(
         "POST",
         &format!("/v1/proposals/{step2}/approve"),

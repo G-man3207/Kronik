@@ -1877,7 +1877,6 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("up to 65535"), "{text}");
-        // Any other error is left as it was.
         let other = unmapped_owner(io::Error::from_raw_os_error(libc::EPERM), 1, 1);
         assert_eq!(other.raw_os_error(), Some(libc::EPERM));
     }
@@ -2046,8 +2045,6 @@ mod tests {
         assert!(resolve_user(root, "ghost").is_err());
         assert!(resolve_user(root, "nobody:ghosts").is_err());
     }
-
-    // ---- whole images through the blob store ----
 
     struct TestLayer {
         media_type: &'static str,
@@ -2236,7 +2233,6 @@ mod tests {
         let err = unpack(&store, &image, &rootfs, &no_owners()).unwrap_err();
         assert!(matches!(err, ImageError::Invalid(_)), "{err}");
         assert!(err.to_string().contains("descriptor says"), "{err}");
-        // Nothing from the layer was applied.
         assert!(names(&rootfs).is_empty());
     }
 
@@ -2474,7 +2470,6 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains(&format!("more than {MIB} bytes")), "{err}");
         assert!(!root.join("big").exists());
-        // Above its logical size it is written in full, inside the limit.
         let (result, root) = unpack_into(&one, 5 * MIB);
         result.unwrap();
         let written = fs::read(root.join("big")).unwrap();

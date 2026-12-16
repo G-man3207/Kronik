@@ -724,7 +724,6 @@ fn record_hash_ignores_sealed_payloads() {
         record_hash(&Record::TurnRecord(resealed), sealer()).unwrap()
     );
     assert!(a.starts_with("b3k:v3:") && a.len() == 71, "{a}");
-    // Anything else changes it.
     let mut other = t;
     other.logical_time_ms += 1;
     assert_ne!(
@@ -960,7 +959,6 @@ fn every_record_with_an_audit_is_classified() {
             .get(name)
             .is_some_and(|ts| ts.iter().any(|t| audited(t, fields, seen)))
     }
-    // One default record per variant, named by its message type.
     macro_rules! each {
         ($($v:ident),* $(,)?) => { vec![$((Record::$v(pb::$v::default()), stringify!($v))),*] };
     }
@@ -1010,8 +1008,6 @@ fn every_record_with_an_audit_is_classified() {
         );
     }
 }
-
-// ---- verify (§4.5) ----
 
 fn restore_record(through: u64) -> Record {
     Record::AuditEvent(pb::AuditEvent {
@@ -1083,7 +1079,6 @@ fn verify_tells_a_restored_tail_apart_by_hash() {
         .iter()
         .flat_map(|(lsn, record)| expected_record(*lsn, record))
         .collect();
-    // The sink: everything before the restore, then a re-export from 1.
     let mut sink = old.clone();
     sink.extend(new.iter().cloned());
     let r = verify(&want, &sink, 0, 11);
@@ -1096,7 +1091,6 @@ fn verify_tells_a_restored_tail_apart_by_hash() {
         .map(|l| &l.record_hash)
         .collect();
     assert_eq!(ten.len(), 2);
-    // A conflicting line written after the restore is reported.
     let mut injected = new.last().unwrap().clone();
     injected.record_hash = format!("b3:{}", "1".repeat(64));
     sink.push(injected);

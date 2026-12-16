@@ -228,7 +228,6 @@ mod tests {
                 .any(|word| Path::new(word).is_absolute()),
             "{reason}"
         );
-        // The name is the report's place under the data directory.
         assert_eq!(
             path.strip_prefix(d).unwrap(),
             Path::new(&UpgradeReport::relative_path("kronik-9.9.9+wasmtime-1.0.0"))

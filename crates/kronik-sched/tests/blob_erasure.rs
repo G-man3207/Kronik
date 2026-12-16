@@ -162,7 +162,6 @@ fn erasing_a_subject_deletes_its_blobs_files_everywhere() {
     shipped
         .execute("DELETE FROM shipped WHERE name = ?1", [name(&one)])
         .unwrap();
-    // And the collector has had its pass after the erasure (its loose files).
     p.rt.block_on(p.node.blob_gc(kronik_blob::SweepOptions::default()))
         .unwrap();
     assert_eq!(pending(), 0);

@@ -970,7 +970,6 @@ mod tests {
         }
         let (member, _) = fixture_session(true);
         assert_eq!(member.metadata_token.as_ref().unwrap().fleet_revision, 0);
-        // Peer registration can legitimately follow the last effective auth change.
         assert!(
             member.peer_boot.as_ref().unwrap().registration_index
                 > member.metadata_token.as_ref().unwrap().metadata_revision

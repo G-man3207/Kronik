@@ -192,8 +192,6 @@ fn an_agent_runs_the_golden_path_with_only_the_guide() {
     let d = Daemon::start(dir.path());
     let (target, _) = common::http_target("127.0.0.1", "ok");
 
-    // The operator: two kinds, their grants, a signing secret, and tokens
-    // for an agent and for a human.
     d.operator(&[
         "deploy",
         guest("webhook-relay").to_str().unwrap(),
@@ -282,7 +280,6 @@ fn an_agent_runs_the_golden_path_with_only_the_guide() {
         agent.allowed = guide_tools(&guide);
         assert!(agent.allowed.len() >= 13, "{:?}", agent.allowed);
 
-        // 1-2. What runs, and what it did.
         let actors = agent.call("list_actors", json!({})).await.unwrap();
         let names: Vec<String> = actors["actors"]
             .as_array()
@@ -310,7 +307,6 @@ fn an_agent_runs_the_golden_path_with_only_the_guide() {
             .unwrap();
         assert_eq!(traced["actor"], "counter/pay", "{traced}");
 
-        // 3-4. The change: a payment request with a new body.
         let wasm = STANDARD.encode(std::fs::read(guest("counter-body-v2")).unwrap());
         let proposed = agent
             .call(

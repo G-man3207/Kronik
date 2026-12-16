@@ -4,7 +4,6 @@ import sys
 import tomllib
 import unittest
 
-# The SDK is [tool.kronik] sdk in pyproject.toml.
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["kronik"]["sdk"]))
 
@@ -20,7 +19,6 @@ class CounterTest(unittest.TestCase):
         self.assertEqual(host.http("GET", "/counter/alice").json(), {"n": 3})
         self.assertEqual(host.http("GET", "/counter/bob").json(), {"n": 0})
 
-        # A message increments too and replies with the count.
         sent = host.send("counter/alice", "increment")
         self.assertEqual(json.loads(sent["reply"]["text"]), {"n": 4})
         self.assertEqual(host.state_json("counter/alice", "n"), 4)

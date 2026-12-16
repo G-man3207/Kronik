@@ -116,7 +116,6 @@ fn tokens_carry_scopes_on_every_listener_and_are_recorded() {
         .trim()
         .to_owned();
 
-    // No tokens yet; creating one prints it once.
     let none = d.cli(None, &["token", "list"]);
     assert!(text(&none).contains("No tokens."), "{}", text(&none));
     let created = d.json(
@@ -462,7 +461,6 @@ fn with_tls_the_tcp_api_serves_https() {
     assert!(body.contains("\"status\":\"ok\""), "{body}");
     let (status, body) = https(None);
     assert_eq!(status, 401, "{body}");
-    // Plain HTTP gets no answer from a TLS listener.
     let mut plain = TcpStream::connect(&api).unwrap();
     plain
         .set_read_timeout(Some(Duration::from_secs(5)))

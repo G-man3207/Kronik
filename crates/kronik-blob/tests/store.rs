@@ -54,7 +54,6 @@ async fn plain_blobs_round_trip_at_every_frame_border() {
             let len = std::fs::metadata(object(dir.path(), &meta)).unwrap().len();
             assert_eq!(len, format::file_len(size as u64, false));
         }
-        // Ranges across frame borders, at the end and past it.
         let meta = put(&store, None, &data, 4096).await;
         let r = store.reader(&Space::Main, &meta, &NoKeys).await.unwrap();
         for (offset, len) in [
@@ -73,7 +72,6 @@ async fn plain_blobs_round_trip_at_every_frame_border() {
             );
         }
     }
-    // Nothing is left in tmp/.
     assert_eq!(
         std::fs::read_dir(dir.path().join("blobs/tmp"))
             .unwrap()
@@ -111,8 +109,6 @@ async fn equal_content_is_one_object_and_a_claim_keeps_it() {
         0
     );
 
-    // A damaged object is replaced by the next writer of the same content,
-    // not claimed.
     let path = object(dir.path(), &a);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[3] ^= 1;
@@ -134,8 +130,6 @@ async fn a_subjects_blob_is_keyed_and_sealed() {
     let data = content(3, 2 * FRAME_SIZE + 77);
     let sealed = put(&store, Some(keys.keys("user:1", 2, true)), &data, 9000).await;
     let plain = put(&store, Some(keys.keys("user:1", 2, false)), &data, 9000).await;
-    // One identity for the content of one subject and key version, sealed
-    // or not: keyed, not the plain hash.
     assert_eq!(sealed, plain);
     assert!(sealed.id.is_keyed());
     let k = derived("test identity", "user:1", 2);
@@ -147,11 +141,9 @@ async fn a_subjects_blob_is_keyed_and_sealed() {
         (sealed.subject.as_deref(), sealed.key_version),
         (Some("user:1"), 2)
     );
-    // Another subject or version: another identity.
     let other = put(&store, Some(keys.keys("user:2", 2, true)), &data, 9000).await;
     assert_ne!(other.id, sealed.id);
 
-    // The claim kept the first (sealed) file: no plaintext on disk.
     let bytes = std::fs::read(object(dir.path(), &sealed)).unwrap();
     assert!(!bytes.windows(64).any(|w| w == &data[1000..1064]));
     let r = store.reader(&Space::Main, &sealed, &keys).await.unwrap();
@@ -168,14 +160,12 @@ async fn a_subjects_blob_is_keyed_and_sealed() {
         Err(BlobError::Erased)
     ));
 
-    // A plain file of a subject (privacy mode off) reads without keys.
     let data2 = content(4, 100);
     let p = put(&store, Some(keys.keys("user:3", 1, false)), &data2, 64).await;
     let r = store.reader(&Space::Main, &p, &NoKeys).await.unwrap();
     assert!(!r.is_sealed());
     assert_eq!(r.read_at(0, 100).await.unwrap(), data2);
 
-    // An empty sealed blob has one frame that authenticates its end.
     let empty = put(&store, Some(keys.keys("user:4", 1, true)), b"", 1).await;
     assert_eq!(
         std::fs::metadata(object(dir.path(), &empty)).unwrap().len(),
@@ -240,7 +230,6 @@ async fn sealed_frames_cannot_be_reordered_truncated_or_swapped() {
         3 * FRAME_SIZE + 10
     }
 
-    // Two frames swapped.
     rewrite(&path, |b| {
         let (f0, f1) = (frame(0), frame(1));
         let first = b[f0.clone()].to_vec();
@@ -250,7 +239,6 @@ async fn sealed_frames_cannot_be_reordered_truncated_or_swapped() {
     });
     reader_fails("reordered frames").await;
 
-    // A frame from another file of the same subject and key version.
     let other_bytes = std::fs::read(object(dir.path(), &other)).unwrap();
     std::fs::write(&path, &pristine).unwrap();
     rewrite(&path, |b| {
@@ -258,7 +246,6 @@ async fn sealed_frames_cannot_be_reordered_truncated_or_swapped() {
     });
     reader_fails("a frame swapped in from another file").await;
 
-    // The last frame cut off, with the header's size and CRC adjusted.
     std::fs::write(&path, &pristine).unwrap();
     rewrite(&path, |b| {
         b.truncate(frame(3).start);
@@ -266,12 +253,10 @@ async fn sealed_frames_cannot_be_reordered_truncated_or_swapped() {
     });
     reader_fails("a truncated file with a rewritten size").await;
 
-    // The file cut off without touching the header.
     std::fs::write(&path, &pristine).unwrap();
     rewrite(&path, |b| b.truncate(b.len() - 1));
     reader_fails("a truncated file").await;
 
-    // Header fields changed with a recomputed CRC.
     let changes: [fn(&mut Header); 4] = [
         |h| h.identity[0] ^= 1,
         |h| h.body_digest[0] ^= 1,
@@ -284,8 +269,6 @@ async fn sealed_frames_cannot_be_reordered_truncated_or_swapped() {
         reader_fails("a tampered header").await;
     }
 
-    // An extra frame sealed as the last one in the middle: built with the
-    // real key, so only the position check catches it.
     std::fs::write(&path, &pristine).unwrap();
     let header = Header::decode(&pristine[..HEADER_LEN]).unwrap();
     let key = derived("test seal", "user:1", 1);
@@ -306,7 +289,6 @@ async fn sealed_frames_cannot_be_reordered_truncated_or_swapped() {
     rewrite(&path, |b| b[frame(1)].copy_from_slice(&early_last));
     reader_fails("a last frame before the declared size").await;
 
-    // Untouched, it still reads.
     std::fs::write(&path, &pristine).unwrap();
     let r = store.reader(&Space::Main, &meta, &keys).await.unwrap();
     assert_eq!(r.read_at(0, data.len()).await.unwrap(), data);
@@ -335,7 +317,6 @@ async fn damage_fails_only_the_frames_it_touches() {
     assert!(err.to_string().starts_with("STORAGE_CORRUPT"));
     assert!(r.verify(&NoKeys).await.is_err());
 
-    // A file that is not the blob its name says.
     let other = put(&store, None, &content(6, 10), 10).await;
     let wrong = BlobMeta {
         size: 11,
@@ -403,7 +384,6 @@ async fn limits_the_reserve_and_aborts_leave_nothing() {
         w.write(b"def").await,
         Err(BlobError::StoreFull { .. })
     ));
-    // Dropped, the writer deletes its part file in the background.
     drop(w);
     let env = Env::real(tokio::runtime::Handle::current());
     for _ in 0..400 {
@@ -428,7 +408,6 @@ async fn opening_deletes_unfinished_writes_and_keeps_objects() {
     assert!(!part.exists());
     let r = store.reader(&Space::Main, &meta, &NoKeys).await.unwrap();
     r.verify(&NoKeys).await.unwrap();
-    // 256 shard directories.
     assert_eq!(
         std::fs::read_dir(dir.path().join("blobs/objects"))
             .unwrap()
@@ -460,7 +439,6 @@ async fn a_forks_space_reads_main_and_writes_its_own() {
             .join(fork_blob.id.file_name())
             .exists()
     );
-    // A fork reads its own blobs and main's; main does not read the fork's.
     store.reader(&fork, &fork_blob, &NoKeys).await.unwrap();
     store.reader(&fork, &main_blob, &NoKeys).await.unwrap();
     assert!(matches!(
@@ -473,7 +451,6 @@ async fn a_forks_space_reads_main_and_writes_its_own() {
 async fn one_directory_sync_covers_every_name_before_it() {
     let dir = tempfile::tempdir().unwrap();
     let real = Env::real(tokio::runtime::Handle::current());
-    // Real files, with the directories passed to `sync_dir` recorded.
     let syncs = Arc::new(Mutex::new(Vec::new()));
     let fs = hooked(real.fs.clone(), {
         let syncs = syncs.clone();
@@ -491,7 +468,6 @@ async fn one_directory_sync_covers_every_name_before_it() {
     let store = BlobStore::open(env, dir.path(), StoreConfig::default())
         .await
         .unwrap();
-    // Two contents in one shard directory, and a third elsewhere.
     let mut same: Vec<Vec<u8>> = Vec::new();
     let mut elsewhere = None;
     for seed in 0.. {
@@ -526,7 +502,6 @@ async fn one_directory_sync_covers_every_name_before_it() {
     syncs.lock().unwrap().clear();
     store.ensure_durable(&Space::Main, &[a.id]).await.unwrap();
     assert_eq!(*syncs.lock().unwrap(), [shard_of(&a)]);
-    // b was named before that sync: already durable.
     store
         .ensure_durable(&Space::Main, &[b.id, a.id])
         .await
@@ -534,8 +509,6 @@ async fn one_directory_sync_covers_every_name_before_it() {
     assert_eq!(syncs.lock().unwrap().len(), 1);
     store.ensure_durable(&Space::Main, &[c.id]).await.unwrap();
     assert_eq!(*syncs.lock().unwrap(), [shard_of(&a), shard_of(&c)]);
-    // A claim of a durable object needs no sync; a claim of one whose name
-    // is not durable yet waits for it.
     let again = write(same[0].clone()).await;
     store
         .ensure_durable(&Space::Main, &[again.id])
@@ -569,8 +542,6 @@ async fn a_writer_holds_no_file_until_a_frame_and_buffers_one_frame() {
         writers.push(w);
     }
     assert_eq!(parts(), 0, "200 writers of less than a frame hold no file");
-    // A write of many frames leaves at most one frame buffered: the file
-    // grows with every complete frame.
     let mut w = store
         .writer(Space::Main, None, u64::MAX, store.leases().take("t"))
         .await
@@ -592,7 +563,6 @@ async fn a_writer_holds_no_file_until_a_frame_and_buffers_one_frame() {
     let meta = w.finish().await.unwrap();
     assert_eq!(meta.size, data.len() as u64);
     drop(writers);
-    // An empty plain blob still gets its file at finish.
     let empty = put(&store, None, &[], 1).await;
     let r = store.reader(&Space::Main, &empty, &NoKeys).await.unwrap();
     assert!(r.read_at(0, 0).await.unwrap().is_empty());
@@ -611,7 +581,6 @@ async fn writes_count_against_the_reserve_between_readings() {
         },
     )
     .await;
-    // Four frames above the reserve.
     store.set_free((1 << 20) + 4 * FRAME_SIZE as u64);
     let mut w = store
         .writer(Space::Main, None, u64::MAX, store.leases().take("t"))
@@ -628,7 +597,6 @@ async fn writes_count_against_the_reserve_between_readings() {
     assert!(matches!(error, BlobError::StoreFull { .. }), "{error}");
     assert!((4..=6).contains(&written), "{written} frames written");
     assert!(store.below_reserve().is_some());
-    // A new reading replaces the estimate.
     store.set_free(u64::MAX - 1);
     assert!(store.below_reserve().is_none());
 }
@@ -659,7 +627,6 @@ async fn a_sealed_write_replaces_a_plain_file_of_the_same_blob() {
 async fn a_failed_read_of_an_existing_object_fails_the_claim() {
     let dir = tempfile::tempdir().unwrap();
     let real = Env::real(tokio::runtime::Handle::current());
-    // While set, the next header read (or length read) of an object fails.
     let fail = Arc::new(Mutex::new(None::<&'static str>));
     let fs = hooked(real.fs.clone(), {
         let fail = fail.clone();
@@ -707,7 +674,6 @@ async fn a_failed_read_of_an_existing_object_fails_the_claim() {
         assert!(fail.lock().unwrap().is_none(), "{what} was read");
         assert_eq!(std::fs::read(&path).unwrap(), before, "{what}");
     }
-    // Without the error, the plain writer claims the sealed file.
     let plain = put(&store, Some(keys.keys("user:6", 1, false)), &data, 5000).await;
     assert_eq!(plain, sealed);
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -733,7 +699,6 @@ async fn an_erased_subjects_plain_blob_reads_as_erased() {
         store.reader(&Space::Main, &plain, &keys).await,
         Err(BlobError::Erased)
     ));
-    // A blob without a subject never asks for keys.
     let shared = put(&store, None, &content(6, 500), 100).await;
     store.reader(&Space::Main, &shared, &keys).await.unwrap();
 }
@@ -813,7 +778,6 @@ async fn import_copies_a_fork_blob_into_main_as_it_is() {
         )
         .unwrap();
         assert!(main_file == fork_file, "the same file");
-        // Readable from main alone, once the fork is gone.
         std::fs::remove_dir_all(
             dir.path()
                 .join("branches/r-1/blobs/objects")
@@ -837,7 +801,6 @@ async fn import_copies_a_fork_blob_into_main_as_it_is() {
         )
         .unwrap();
     }
-    // Main has it already (and the fork does not): claimed.
     let only_main = put_in(&store, &Space::Main, None, &content(23, 500), usize::MAX).await;
     let lease = store.leases().take("rebase");
     store
@@ -845,7 +808,6 @@ async fn import_copies_a_fork_blob_into_main_as_it_is() {
         .await
         .unwrap();
     assert!(store.leases().is_leased(&only_main.id));
-    // Neither has it.
     let mut missing = only_main.clone();
     missing.size += 1;
     let made_up = BlobMeta {
@@ -894,7 +856,6 @@ async fn adopt_names_a_received_file_as_it_is() {
         assert!(!part.exists());
         assert!(std::fs::read(object(dir.path(), meta)).unwrap() == sent);
         assert!(store.leases().is_leased(&meta.id));
-        // Sent again: claimed, the part deleted.
         let again = store.part_path();
         std::fs::write(&again, &sent).unwrap();
         assert!(store.adopt(Some(&again), meta, &lease).await.unwrap());
@@ -905,7 +866,6 @@ async fn adopt_names_a_received_file_as_it_is() {
     let claim = store.leases().take("claim");
     assert!(store.adopt(None, &plain, &claim).await.unwrap());
     assert!(store.leases().is_leased(&plain.id));
-    // Another blob's file under this reference.
     let other = put(&from, None, &content(33, 10), usize::MAX).await;
     let part = store.part_path();
     std::fs::write(
@@ -964,12 +924,10 @@ async fn a_space_budget_counts_the_bytes_its_objects_take_on_disk() {
     {
         let store = open(dir.path()).await;
         let budget = SpaceBudget::new(limit);
-        // An empty blob is a header on disk.
         put_budgeted(&store, &space, &budget, None, b"")
             .await
             .unwrap();
         assert_eq!(budget.used(), HEADER_LEN as u64);
-        // Distinct 1-byte blobs until the space is full.
         let (mut stored, mut full) = (0, None);
         for byte in 0..=u8::MAX {
             match put_budgeted(&store, &space, &budget, None, &[byte]).await {
@@ -991,8 +949,6 @@ async fn a_space_budget_counts_the_bytes_its_objects_take_on_disk() {
         assert_eq!(budget.used(), object_bytes(&root));
         assert!(object_bytes(&root) <= limit);
     }
-    // A new process seeds with the bytes on disk; a sealed blob that just
-    // fits the rest is stored, and the space is then full.
     let store = open(dir.path()).await;
     let on_disk = object_bytes(&root);
     let limit = on_disk + format::file_len(1000, true);

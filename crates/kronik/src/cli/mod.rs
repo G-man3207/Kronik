@@ -1501,7 +1501,6 @@ fn connections_list(
         ])
     ))?;
     ctx.show(&body, |r: ConnectionsResponse| {
-        // The same filters for the next page.
         let mut again = String::from("kronik connections list");
         for (flag, value) in [("--actor", &actor), ("--kind", &kind), ("--state", &state)] {
             if let Some(v) = value {
@@ -2109,7 +2108,6 @@ mod tests {
             "{text}"
         );
         assert_eq!(lines[2], "docs:  kronik explain UNAVAILABLE", "{text}");
-        // The same error as --json prints.
         let v: serde_json::Value = serde_json::from_slice(&error_json(&e)).unwrap();
         assert_eq!(
             format!(
@@ -2118,7 +2116,6 @@ mod tests {
             ),
             lines[0]
         );
-        // A long page is cut, an empty body says so.
         let long = Error::Remote {
             status: 504,
             body: "x".repeat(10_000).into_bytes(),
@@ -2140,7 +2137,6 @@ mod tests {
             "{}",
             error_text(&empty)
         );
-        // A Kronik error is rendered as it came.
         let api = ApiError::new(ErrorCode::ScopeMissing, "no");
         let e = Error::Remote {
             status: 403,

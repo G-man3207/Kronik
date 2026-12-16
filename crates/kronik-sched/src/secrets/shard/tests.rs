@@ -711,7 +711,6 @@ async fn a_refresh_after_an_unlink_keeps_the_epoch_of_the_set() {
         let version = s.set("token", "new-value").await;
         s.link_and_unlink("token").await;
         if background {
-            // Demand a fresh pass instead of waiting for the periodic tick.
             s.zero.secret_cache().unwrap().clear_coverage();
             s.zero.wake_rebuild();
             s.zero

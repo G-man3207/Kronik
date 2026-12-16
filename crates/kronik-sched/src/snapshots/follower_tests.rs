@@ -247,7 +247,6 @@ fn followers_copy_the_base_and_one_snapshot_a_step_after_it() {
         lsn,
         logical_time_ms,
     };
-    // Nine daily snapshots, then hourly ones.
     let mut all: Vec<SnapshotPoint> = (1..=9).map(|d| point(d * 100, d * day)).collect();
     all.extend((1..=30).map(|h| point(900 + h, 9 * day + h * hour)));
     let now = 9 * day + 30 * hour;
@@ -258,7 +257,6 @@ fn followers_copy_the_base_and_one_snapshot_a_step_after_it() {
     let none = BTreeSet::new();
     let days = BTreeSet::from([300, 400, 500, 600, 700, 800, 900, 924]);
     assert_eq!(plan(&all, 150, None, &none), days);
-    // The next hour changes nothing; a day later there is one more.
     all.push(point(931, now + hour));
     assert_eq!(plan(&all, 150, None, &days), days);
     all.push(point(960, 12 * day));

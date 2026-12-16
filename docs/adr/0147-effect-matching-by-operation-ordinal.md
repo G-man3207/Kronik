@@ -95,6 +95,12 @@ synthetic, never exact or approximate. Order and count are behavior: a call
 that moves is compared at the ordinal it now takes, and one that disappears
 leaves its ordinal to the call that now occupies it.
 
+The neighbor's source ordinal still matters for disclosure. Unlike a contract
+fake, a neighbor hit must pass the checks on the original exchange before the
+fork records it at the new ordinal. A prepared request needs the source
+turn's secret-use prefix through the source ordinal; without it the fork
+declines the hit (M12 §3.2).
+
 **Why it is the key.** The ordinal is the position the log already gives
 every operation of the turn: a value that is total, stable and local to it.
 

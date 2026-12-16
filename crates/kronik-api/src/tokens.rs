@@ -1405,7 +1405,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(again.code, ErrorCode::BadRequest);
 
-        // A store opened again knows the live tokens.
         let reopened = TokenStore::open_file(&path).unwrap();
         assert_eq!(reopened.caller(&token).unwrap().token_id, "token:agent-1");
 

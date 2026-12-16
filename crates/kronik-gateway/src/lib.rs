@@ -1281,7 +1281,6 @@ impl Gateway {
     /// hashed. Each chunk must arrive within `[gateway] body_idle_timeout`.
     /// The blob goes to `space`: main's, or a preview's (§6.4), charged to
     /// the preview's `budget`.
-    // The request, its body and where and how much of it may be kept.
     #[allow(clippy::too_many_arguments)]
     async fn read_for_blobs(
         &self,
@@ -1579,7 +1578,6 @@ impl Gateway {
             match host.parse::<IpAddr>() {
                 Ok(ip) if trusted(ip) => continue,
                 Ok(ip) => return (Some(ip), false),
-                // A value that is no address names no client.
                 Err(_) => break,
             }
         }
@@ -2301,7 +2299,6 @@ mod tests {
         assert_eq!(r.status, 500);
         assert!(body.contains("\"INTERNAL\""), "{body}");
         assert!(!body.contains("/var/lib"), "{body}");
-        // Other errors keep their message.
         let r = error(&ApiError::new(ErrorCode::RouteNotFound, "no route GET /x"));
         assert!(
             String::from_utf8(r.body)
@@ -2380,7 +2377,6 @@ mod tests {
             anon,
             request_hash(&req(&[("cookie", "session=1")]), None, &keyed)
         );
-        // Unrelated headers don't change it; without the key it differs.
         assert_eq!(
             a,
             request_hash(&req(&[("accept", "*/*")]), Some("user:1"), &keyed)
@@ -2399,7 +2395,6 @@ mod tests {
         let v6 = IpNet::parse("2001:db8::/32").unwrap();
         assert!(v6.contains(ip("2001:db8::7")) && !v6.contains(ip("2001:db9::7")));
         assert!(IpNet::parse("0.0.0.0/0").unwrap().contains(ip("192.0.2.1")));
-        // Written IPv4-mapped, they still match IPv4 peers (plain or mapped).
         let mapped = IpNet::parse("::ffff:10.0.0.1").unwrap();
         assert!(mapped.contains(ip("10.0.0.1")) && mapped.contains(ip("::ffff:10.0.0.1")));
         let mapped = IpNet::parse("::ffff:10.0.0.0/104").unwrap();

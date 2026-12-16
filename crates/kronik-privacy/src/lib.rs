@@ -1603,7 +1603,6 @@ mod tests {
         ));
         assert_eq!(s.version("token", 1).unwrap().unwrap().meta, held);
 
-        // A live version comes back as `set_at` would have stored it.
         let restored = s
             .restore_at("token", 2, b"second", [3; 24], 12, "op", "r", None)
             .unwrap();
@@ -1808,7 +1807,6 @@ mod tests {
                 matches!(SecretStore::validate_legacy_key(&s.conn(), &MasterKey::from_bytes([7; 32]).unwrap()), Err(PrivacyError::InvalidStoredVersion(v)) if v == version)
             );
         }
-        // Opening refuses any stored version outside 1..=MAX_SECRET_VERSION.
         for version in [
             -1,
             i64::try_from(kronik_proto::secret::MAX_SECRET_VERSION + 1).unwrap(),
@@ -1958,7 +1956,6 @@ mod tests {
                 ("stripe-key".to_owned(), b"sk_live_1".to_vec()),
             ]
         );
-        // The hash is keyed: another master key gives another hash.
         let other = store(2)
             .set_at("stripe-key", 1, b"sk_live_1", [1; 24], 10, "t", "r")
             .unwrap();
@@ -2137,7 +2134,6 @@ mod tests {
             }
         }
 
-        // Without material, the file is read as before.
         let (key, created) = MasterKey::load(None, &key_path, Some([1; 32])).unwrap();
         assert!(!created);
         assert_eq!(key.bytes(), &[9; 32]);

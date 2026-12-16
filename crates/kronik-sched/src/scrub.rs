@@ -310,7 +310,6 @@ pub fn output(
     for t in &mut out.timers {
         message_budget(&mut t.msg, matcher, remaining)?;
     }
-    // M24: buffered frames and close reasons, as they will be sent.
     for op in &mut out.connection_ops {
         match &mut op.op {
             Some(pb::connection_op::Op::Send(frame)) => {

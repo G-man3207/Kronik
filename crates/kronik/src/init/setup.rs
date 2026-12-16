@@ -651,7 +651,6 @@ mod doctor_tests {
         ] {
             assert!(parse_doctor(bad.as_bytes()).is_err(), "{bad:?}");
         }
-        // No checks at all is a report with nothing in it, not a failure.
         assert_eq!(parse_doctor(br#"{"checks":[]}"#).unwrap(), (vec![], vec![]));
     }
 
@@ -699,7 +698,6 @@ mod doctor_tests {
         assert!(why.contains("0700"), "{why}");
         assert!(why.contains("cannot search"), "{why}");
         assert!(why.contains(&format!("uid {uid}")), "{why}");
-        // A directory that is traversable but a file only root may read.
         mode(&etc, 0o755);
         mode(&config, 0o600);
         let why = unreadable_configuration(&config, uid, gid)
@@ -708,7 +706,6 @@ mod doctor_tests {
         assert!(why.contains(&config.display().to_string()), "{why}");
         assert!(why.contains("0600"), "{why}");
         assert!(why.contains("cannot read"), "{why}");
-        // And with the documented modes it says nothing.
         mode(&config, 0o644);
         assert_eq!(unreadable_configuration(&config, uid, gid).unwrap(), None);
     }

@@ -294,7 +294,6 @@ fn ship_and_restore_blobs(remote: &Remote) {
         p.rt.block_on(remote.get(&object(&big.hash))).unwrap(),
         std::fs::read(&local).unwrap()
     );
-    // Nothing new, nothing shipped.
     assert_eq!(p.ship(remote, src.path()).unwrap().objects, 0);
 
     // A referenced blob whose file the node has lost does not stop the
@@ -616,7 +615,6 @@ fn a_deletion_cut_short_never_skips_an_upload() {
         }))
         .unwrap();
     }
-    // The deletion step stops after deleting the object.
     let fault = |step: &str| {
         if step == "blob-deleted" {
             Err(std::io::Error::other("stopped"))
@@ -635,7 +633,6 @@ fn a_deletion_cut_short_never_skips_an_upload() {
         &fault,
     ));
     assert!(!bucket_blobs(&p.rt, &remote).contains(&blob.hash));
-    // The same bytes again, and a record that references them.
     let again = p.upload(3_000);
     assert_eq!(again.hash, blob.hash);
     p.ship(&remote, src.path()).unwrap();
@@ -726,7 +723,6 @@ fn a_resealed_blob_replaces_its_plain_object() {
     std::fs::write(mark(&id.file_name()), b"").unwrap();
     assert_eq!(p.ship(&remote, src.path()).unwrap().objects, 0);
     assert!(mark(&id.file_name()).exists());
-    // Sealed in place.
     let bytes = seal_stand_in(&file);
     // A mark whose file is gone, and one of a blob never shipped.
     let gone = "b3-".to_owned() + &"0".repeat(64);

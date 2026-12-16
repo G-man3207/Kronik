@@ -571,7 +571,6 @@ mod filesystem_tests {
             tokio::time::timeout(std::time::Duration::from_millis(100), job).await
         });
         assert!(waited.is_err(), "a cancelled job resolved: {waited:?}");
-        // A job that ran keeps its own error.
         let failed = runtime.block_on(blocking(runtime.handle(), || {
             Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
         }));

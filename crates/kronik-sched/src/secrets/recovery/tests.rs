@@ -754,7 +754,6 @@ fn terminal_compensation_is_durable_before_dispatch_and_survives_restart_exactly
             let mailbox = node.store().db().mailbox().unwrap();
             assert_eq!(mailbox.len(), 1);
             assert_eq!(mailbox[0].message_id, expected.message_id);
-            // The close released the compensation, and says when (#1653).
             assert!(terminal.released_logical_time_ms >= terminal.logical_time_ms);
             assert_eq!(
                 mailbox[0].released_ms,
@@ -968,8 +967,6 @@ async fn unavailable_recorded_reference_itself_waits_and_cancellation_drops_its_
     assert_eq!(node.probe.turns_run.load(Ordering::Relaxed), 0);
 }
 
-// --------------------------------------------------- a live turn without its secret
-
 fn text_message(name: &str, text: &str) -> pb::Message {
     pb::Message {
         name: name.into(),
@@ -1099,14 +1096,11 @@ async fn assert_live_effects_record_the_error(node: &Node, bao: &Bao, actors: &s
                 "{name}: {outcome:?}"
             );
         }
-        // A turn that was begun is finished: no TurnBegin waits for a restart.
         assert!(
             node.store().db().open_turns().unwrap().is_empty(),
             "{name}: a TurnBegin is still open"
         );
     }
-    // The provider was asked for the secret, and the request that needed it
-    // was never sent.
     let urls = bao.urls.lock().unwrap().clone();
     assert!(
         urls.iter().any(|url| url.contains("/data/token")),
@@ -1274,7 +1268,6 @@ fn a_crash_after_the_recorded_error_replays_it_while_the_backend_is_still_down()
         let first = first_life(data.path(), &bao, case, None);
         kill_at(data.path(), &first.turn_record_at);
 
-        // The second life, with the provider still down.
         let second = run(async {
             let node = provider_node(data.path(), &bao).await;
             wait_no_open_turn(
@@ -1323,7 +1316,6 @@ fn a_crash_before_the_error_result_makes_the_re_run_wait_and_then_run_the_effect
             // Other actors are not held by it.
             let free = send_text(&node, "counter/free", "increment", "").await;
             assert!(free.committed(), "{}: {:?}", case.0, free.outcome);
-            // The provider returns: the effect is made, and the turn ends.
             bao.status.store(200, Ordering::Release);
             wait_no_open_turn(&node, &format!("{}: the re-run never finished", case.0)).await;
             last_turn_of_h(&node).await
@@ -1377,7 +1369,6 @@ fn a_crash_before_the_error_result_makes_a_re_run_record_a_refusal_instead_of_wa
         let first = first_life(data.path(), &bao, case, delivery_for(case));
         kill_at(data.path(), &first.effect_result_at);
 
-        // The second life meets a refusal.
         bao.status.store(403, Ordering::Release);
         let second = run(async {
             let node = provider_node(data.path(), &bao).await;
@@ -1405,7 +1396,6 @@ fn a_crash_before_the_result_of_an_unsafe_fetch_ends_as_outcome_unknown_whatever
         .iter()
         .find(|case| case.2 == "http.fetch")
         .unwrap();
-    // The provider is down, as it was for the first life, and it is back.
     for provider in [503, 200] {
         let data = tempfile::tempdir().unwrap();
         let bao = new_bao(200);
@@ -1431,7 +1421,6 @@ fn a_crash_before_the_result_of_an_unsafe_fetch_ends_as_outcome_unknown_whatever
             "{provider}: {:?}",
             second.effects[0]
         );
-        // The guest handled it (`fetch-ok`), and nothing was sent.
         assert_eq!(
             second.outcome.as_ref().map(|outcome| outcome.kind),
             Some(pb::OutcomeKind::Committed as i32),
@@ -1511,7 +1500,6 @@ async fn a_failed_certification_names_the_version_it_could_not_get() {
         named,
         "token@v1 on bao: the immutable secret version is no longer available"
     );
-    // A value is never in it.
     assert!(!named.contains("immutable-provider-value"));
 }
 
@@ -1583,7 +1571,6 @@ async fn a_certification_takes_a_lost_version_from_its_copy_and_never_uses_it() 
         .iter()
         .any(|(name, value)| name == "token" && value.as_slice() == b"immutable-provider-value"));
     let config = node.config_now();
-    // No operational value: the read answers nothing or an error.
     assert!(matches!(
         runtime.cache.cached("token", None, &config),
         Ok(None) | Err(_)
@@ -1709,7 +1696,6 @@ async fn a_restore_puts_back_the_scrub_only_copy_of_a_lost_external_version() {
     assert_eq!(held.code, ErrorCode::BadRequest);
     assert!(held.message.contains("holds"), "{}", held.message);
 
-    // The copy is lost, and the provider no longer serves the version.
     assert!(runtime.file.delete_scrub_copy("token", 1).unwrap());
     runtime.copies.lock().unwrap().clear();
     assert!(
@@ -1776,7 +1762,6 @@ async fn a_restore_puts_back_the_scrub_only_copy_of_a_lost_external_version() {
             "{version:?}: {resolved:?}"
         );
     }
-    // Now the node holds it.
     let again = restore("immutable-provider-value", false)
         .await
         .unwrap_err();
@@ -1806,8 +1791,6 @@ async fn a_restore_puts_back_the_scrub_only_copy_of_a_lost_external_version() {
     }
     assert_eq!(events[0].details["code"], "BAD_REQUEST");
 }
-
-// ------------------------------------- the resolver a foreign host is given
 
 /// A foreign host that keeps the resolver the node gives it.
 #[derive(Default)]
@@ -1851,7 +1834,6 @@ async fn the_resolver_of_the_foreign_host_follows_the_nodes_links() {
         kronik_effects::foreign::ForeignSlot(Some(host.clone())),
     )
     .await;
-    // The node reconciled once at its start and handed the resolver over then.
     let source = host
         .source
         .lock()
@@ -1914,7 +1896,6 @@ async fn the_resolver_of_the_foreign_host_follows_the_nodes_links() {
         ),
         "the version the start used is recorded"
     );
-    // Cached: a second start does not ask the backend.
     let gets = bao.gets.load(Ordering::SeqCst).max(gets);
     assert_eq!(
         value("token").await.as_deref(),

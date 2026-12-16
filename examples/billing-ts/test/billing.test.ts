@@ -71,7 +71,6 @@ test("the domestic rate on every invoice; the total is posted, then charged", as
   const ledger = (await host.http("GET", "/ledger/acme")).json<Ledger>();
   assert.deepEqual(ledger.balance, { EUR: 12500 });
 
-  // A paid invoice stays as it is.
   assert.equal((await host.http("POST", "/billing/acme/invoices/inv-1/finalize")).status, 409);
   assert.equal((await host.http("POST", "/billing/acme/invoices/inv-1", { body: { lines: LINES } })).status, 409);
   assert.deepEqual((await host.http("GET", "/billing/acme")).json<{ invoices: unknown[] }>().invoices, [
@@ -127,7 +126,6 @@ test("invalid input is refused", async (t) => {
   assert.equal((await draft({ lines: [{ description: "x", quantity: 1, unit_price: 1.5 }] })).status, 400);
   assert.equal((await draft({ currency: "euro", lines: LINES })).status, 400);
   assert.equal((await draft({ lines: LINES })).status, 201);
-  // Finalizing needs the customer's country.
   assert.match((await host.http("POST", "/billing/x/invoices/a/finalize")).text(), /set the customer first/);
   assert.equal((await host.http("GET", "/billing/x/invoices/nope")).status, 404);
   const configured = (await host.send("billing/x", "configure", JSON.stringify({ payments: "ftp://x" }))) as {

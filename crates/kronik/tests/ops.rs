@@ -423,7 +423,6 @@ fn root_init_json_plan_does_not_create_a_minimal_keys_directory() {
             .contains("[keys] master_key_file"),
         "{refusal}"
     );
-    // The file the configuration names is accepted, and the plan names it.
     std::fs::write(
         &config,
         format!(
@@ -824,7 +823,6 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
     let failed = report["fail"].as_u64().unwrap();
     assert_eq!(ok, failed == 0, "{report}");
 
-    // An expired certificate fails; KVM asked for but missing fails too.
     write(&expired, "kvm");
     let (report, ok) = doctor(&config);
     assert!(!ok);
@@ -905,7 +903,6 @@ fn doctor_fails_the_tls_check_for_a_key_that_is_not_the_certificate_s() {
         "{report}"
     );
 
-    // The key back with its certificate: the check passes again.
     std::fs::write(dir.path().join("key.pem"), &key_pem).unwrap();
     let (report, _) = doctor(&config);
     assert_eq!(status(&report, "tls")["status"], "pass", "{report}");
@@ -1137,7 +1134,6 @@ fn metrics_healthz_and_json_logs() {
     assert!(value("kronik_gateway_requests_total{status=\"404\"}") >= 1.0);
     assert!(metrics.contains("kronik_build_info{engine=\""), "{metrics}");
 
-    // Every log line is a JSON object with a level and a target.
     let log = std::fs::read_to_string(dir.path().join("serve.log")).unwrap();
     let lines: Vec<serde_json::Value> = log
         .lines()
@@ -1211,10 +1207,8 @@ fn the_master_key_can_come_from_the_environment() {
             "127.0.0.1:0".into(),
         ]
     };
-    // 64 hex characters of material: `01` and `02` repeated 32 times.
     let material = |byte: u8| vec![format!("{byte:02x}"); 32].concat();
 
-    // Material that is not 64 hex characters stops the start.
     let out = command()
         .arg("serve")
         .args(args(&dir.path().join("bad")))

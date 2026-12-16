@@ -149,7 +149,6 @@ fn a_restored_blob_reference_needs_its_subjects_key() {
     assert!(r.blobs.missing.is_empty(), "{r:?}");
     drop(dst);
 
-    // The bucket loses its keystore backups.
     let (names, _) = rt.block_on(remote.list("keystore")).unwrap();
     assert!(!names.is_empty(), "no keystore backup was shipped");
     for n in names {

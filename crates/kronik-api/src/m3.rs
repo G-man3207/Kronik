@@ -243,8 +243,6 @@ impl Api {
         let r: ForkCreateRequest = json(&req.body)?;
         reason(&r.reason)?;
         let lsn = self.fork_point(&r.at).await?;
-        // Until privacy mode (M8) nothing is sealed, so a no-PII fork sees
-        // the same values; the flag is recorded.
         let (p, dry_run) = self
             .proposals()?
             .create_fork(

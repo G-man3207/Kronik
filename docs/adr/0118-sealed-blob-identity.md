@@ -119,7 +119,10 @@ their `BlobRef` is complete like every other changes nothing about them.
   sealed, and the shipper deletes them remotely (ADR 0122). A guest read gets
   `blob-error::erased`, an API read `SUBJECT_ERASED`, and a replay marks the
   turn unverifiable. Rebuilding `state.db` applies the same record and gets
-  the same result.
+  the same result. A discarded part file can still hold plaintext in mode
+  `off`, even after a duplicate write claimed an existing object. Its writer
+  stays live for erasure until the file is gone. The collector retries failed
+  deletions before checking for live writers (#1637).
 - **Reseal.** With the mode `on`, every plain file of a subject's blob
   (written in mode `off`) is rewritten sealed under its recorded key version,
   with the same name; the shipper re-uploads it.

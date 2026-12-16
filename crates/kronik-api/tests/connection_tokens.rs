@@ -140,7 +140,6 @@ async fn a_token_in_the_subprotocols_stays_sealed_and_redacted() {
     let found = files_containing(dir.path(), TOKEN.as_bytes());
     assert!(found.is_empty(), "the token is in plaintext in {found:?}");
 
-    // (ii) to (iv): the turn JSON, history and the trace without pii:read.
     let reads = [
         format!("/v1/turns/{turn}"),
         "/v1/actors/room/lobby/history".to_owned(),

@@ -175,8 +175,6 @@ async fn a_writer_that_may_not_reserve_writes_nothing() {
     let (tx, _applied) = mpsc::unbounded_channel::<Committed>();
     let (ftx, frx) = oneshot::channel();
     let (log, _) = Log::open(&env, c.clone(), tx, ftx).await.unwrap();
-    // Refused because the leadership went: the append and the writer stop
-    // as the refusal says.
     let refused = log.append(policy(1)).await.unwrap_err();
     assert!(refused.stop().is_lost_leadership(), "{refused}");
     assert_eq!(
@@ -192,7 +190,6 @@ async fn a_follower_holds_the_leaders_entries_byte_for_byte() {
     let leader_dir = tempfile::tempdir().unwrap();
     let follower_dir = tempfile::tempdir().unwrap();
     let env = Env::real(tokio::runtime::Handle::current());
-    // The leader: an ordinary log with small segments.
     let (tx, _rx) = mpsc::unbounded_channel();
     let (ftx, _frx) = oneshot::channel();
     let (log, _) = Log::open(&env, cfg(leader_dir.path(), 300), tx, ftx)
@@ -257,7 +254,6 @@ async fn a_follower_holds_the_leaders_entries_byte_for_byte() {
     let last = bad.len() - 1;
     bad[last] ^= 1;
     assert!(replica.append(14, Bytes::from(bad)).await.is_err());
-    // Truncating everything leaves an empty log that starts at 1.
     replica.truncate(1).await.unwrap();
     assert_eq!(replica.next_lsn(), 1);
     drop(replica);
@@ -279,7 +275,6 @@ async fn a_reader_serves_what_a_segment_gained_after_it_read_it_active() {
     for n in 1..=3 {
         replica.append_record(&policy(n)).await.unwrap();
     }
-    // The active segment, read while it holds three entries.
     let (_, read) = reader.read(1, 3, usize::MAX, true).await.unwrap().unwrap();
     assert_eq!(read, 3);
     // It gains entries, then closes: the next segment starts.
@@ -428,7 +423,6 @@ async fn a_followers_log_is_trimmed_by_whole_segments_and_reset_behind_a_snapsho
     assert_eq!(replica.trim(a + 1, 9).await.unwrap(), a);
     assert_eq!(replica.trim(1, 9).await.unwrap(), a);
     assert_eq!(crate::segment_starts(&c.dir).unwrap()[0], a);
-    // No more segments at once than asked for.
     let many = *starts.last().unwrap();
     assert_eq!(replica.trim(many, 1).await.unwrap(), b);
     // Never the active segment.
@@ -437,7 +431,6 @@ async fn a_followers_log_is_trimmed_by_whole_segments_and_reset_behind_a_snapsho
     assert_eq!(replica.first_lsn(), active);
     assert_eq!(replica.append_record(&policy(41)).await.unwrap().0, 41);
 
-    // A snapshot stands for everything before 100.
     replica.reset(100).await.unwrap();
     assert_eq!((replica.first_lsn(), replica.next_lsn()), (100, 100));
     assert_eq!(replica.append_record(&policy(100)).await.unwrap().0, 100);
@@ -489,7 +482,6 @@ async fn a_failed_directory_sync_during_trim_is_repaired_by_the_next_listing() {
     assert!(reader.read(gone, gone, 1024, true).await.unwrap().is_none());
     assert!(reader.read(kept, kept, 1024, true).await.unwrap().is_some());
 
-    // A deletion whose directory sync succeeds still advances one segment.
     let next = crate::segment_starts(&c.dir).unwrap()[1];
     assert_eq!(replica.trim(next, 1).await.unwrap(), next);
     assert_eq!(replica.first_lsn(), next);

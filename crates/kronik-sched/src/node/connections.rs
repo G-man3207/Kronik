@@ -259,7 +259,6 @@ impl Node {
                 event: Some(pb::connection_input::Event::Close(pb::ConnectionClose {
                     cause: pb::CloseCause::Rebase as i32,
                     code: u32::from(crate::connections::RESTART_CODE),
-                    // Empty, tagged with the connection's subject (§4.10).
                     reason: Some(pb::Sealable::new_plain(row.subject.clone(), Vec::new())),
                     frames_written: written.get(&row.id).copied().unwrap_or(0),
                     frames_written_known: true,

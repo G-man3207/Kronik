@@ -155,7 +155,6 @@ fn a_reference_from_an_earlier_turn_is_not_held() {
     let upload = p.upload(dir.path(), &b"an upload of the first turn ".repeat(40_000));
     let first = p.ingress(http("remember", "", pb::body::Value::Blob(upload.clone())));
     assert_eq!(answer(&first), "remembered");
-    // The upload reaches the turn whole.
     let sum = p.ingress(http("sum", "", pb::body::Value::Blob(upload.clone())));
     assert!(
         answer(&sum).starts_with(&format!("{} ", upload.size)),
@@ -979,7 +978,6 @@ fn a_blob_the_turn_wrote_is_durable_before_it_is_sent() {
         owner,
     ))
     .unwrap();
-    // A peer that notes when the request arrives.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let seen = events.clone();
@@ -1089,7 +1087,6 @@ fn version_3_rows_match_only_the_legacy_hash_of_an_inline_body() {
         body_withheld: true,
         ..IngressExtras::default()
     };
-    // A row saved before version 4.
     let old = p.ingress(keyed("info", "k3", hash_v(3, b"v3 x")));
     assert!(!p.node.ingress_peek(&actor, "k3").unwrap());
     let again = p

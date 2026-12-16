@@ -655,7 +655,6 @@ fn every_mutation_reaches_the_file_sink_and_verify_reports_it_complete() {
                 json!({"kind": "counter", "capability": "secret-reveal:db"}),
                 Some("revoke"),
             ),
-            // M25: a pass of the blob collector, recorded as its AuditEvent.
             step(
                 "POST",
                 "/v1/blobs/gc",
@@ -933,7 +932,6 @@ fn every_mutation_reaches_the_file_sink_and_verify_reports_it_complete() {
                 // with `deleted` in its details.
                 Some("secret.version"),
             ),
-            // shortcut: foreign add and remove fail here (port 0, no such actor) and must export nothing; crates/kronik/tests/foreign.rs covers their records, extend once this test can run a foreign actor.
             step(
                 "POST",
                 "/v1/foreign",
@@ -1147,7 +1145,6 @@ fn every_mutation_reaches_the_file_sink_and_verify_reports_it_complete() {
     );
     d.wait_exported();
 
-    // Every mutating route of the API was driven.
     let routes: BTreeSet<(String, String)> = kronik_api::openapi::OPERATIONS
         .iter()
         .filter(|op| matches!(op.method, "POST" | "PUT" | "DELETE"))
@@ -1156,7 +1153,6 @@ fn every_mutation_reaches_the_file_sink_and_verify_reports_it_complete() {
         .collect();
     assert_eq!(seen.iter().cloned().collect::<BTreeSet<_>>(), routes);
 
-    // Exactly one line per action driven, and nothing else.
     let text = sink_text(dir.path());
     let private_values = [
         SECRET,
@@ -1397,10 +1393,8 @@ fn an_injected_conflicting_line_is_reported() {
     assert_eq!(report["complete"], false, "{report}");
     let conflicting = report["conflicting"].as_array().unwrap();
     assert_eq!(conflicting.len(), 1, "{report}");
-    // A real exported line carries its LSN; the report renders that numeric LSN.
     let forged_lsn = forged.lsn.expect("an exported grant line carries its LSN");
     assert_eq!(conflicting[0]["lsn"], json!(forged_lsn), "{report}");
-    // The human report names it too.
     let out = command()
         .args(["audit", "verify", "--config"])
         .arg(&d.config)
@@ -1437,7 +1431,6 @@ fn a_restore_from_an_older_ship_point_then_new_mutations_verify() {
     assert_eq!(status, 200, "{v}");
     let lsn = v["snapshot"]["lsn"].as_u64().unwrap();
     assert!(wait_until_shipped(&data, lsn), "the snapshot did not ship");
-    // The ship point: a copy of the bucket now.
     let older = tempfile::tempdir().unwrap();
     copy_dir(bucket.path(), older.path());
     for host in ["example.com", "example.org", "example.net"] {
@@ -1469,7 +1462,6 @@ fn a_restore_from_an_older_ship_point_then_new_mutations_verify() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    // The restored node exports to the same sink, without shipping.
     let d = Daemon::start(
         dir.path(),
         &dest,

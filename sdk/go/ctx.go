@@ -1,5 +1,3 @@
-// The turn's access to the host. Every method is a synchronous host call.
-
 package kronik
 
 import (

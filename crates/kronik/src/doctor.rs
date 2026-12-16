@@ -1027,7 +1027,6 @@ fn sandbox(runsc: &Path, platform: Platform) -> Check {
     if !kronik_foreign::sys::is_root() {
         return check("sandbox", Status::Warn, "skipped: needs root").hint("sudo kronik doctor");
     }
-    // A failure only when the configuration asks for KVM.
     let failed = if matches!(platform, Platform::Kvm) {
         Status::Fail
     } else {
@@ -1953,7 +1952,6 @@ mod tests {
             pid: 9,
             cgroup: cgroup.into(),
         };
-        // Nothing to say without a tool bundle or without a root service.
         assert!(microvm_leaf(false, Some(running("/x"))).is_none());
         assert!(microvm_leaf(true, None).is_none());
         let c = microvm_leaf(true, Some(running("/system.slice/kronik.service/daemon"))).unwrap();
@@ -2165,7 +2163,6 @@ mod tests {
         let group_file = "root:x:0:\nkvm:x:993:\nkronik:x:998:\ndocker:x:990:kronik,alice\n\
                           video:x:44:alice\nwheel:x:10:kronik\nbroken\nodd:x:nan:kronik\n";
         assert_eq!(groups_of(group_file, "kronik", 998, ""), [10, 990]);
-        // The managed KVM drop-in's numeric group, a name, an unknown name and root.
         assert_eq!(
             groups_of(group_file, "kronik", 998, "993 video nosuch 0\n"),
             [10, 44, 990, 993]
@@ -2370,7 +2367,6 @@ mod tests {
         );
         assert_eq!(unit_cannot_write(&with, &backups.join("main")), None);
         assert_eq!(ship_directory(backups, Some(&with)).status, Status::Pass);
-        // The unit's own state directory is writable.
         assert_eq!(
             unit_cannot_write(unit, Path::new("/var/lib/kronik/backup")),
             None
@@ -2387,7 +2383,6 @@ mod tests {
                 .unwrap()
                 .contains("PrivateTmp")
         );
-        // Weaker protection.
         let full = unit.replace("ProtectSystem=strict", "ProtectSystem=full");
         assert_eq!(unit_cannot_write(&full, backups), None);
         assert!(unit_cannot_write(&full, Path::new("/etc/kronik/b")).is_some());
@@ -2400,7 +2395,6 @@ mod tests {
             &ship_directory(Path::new("relative/dir"), None),
             "BAD_REQUEST",
         );
-        // A file:// URL is not asked for an endpoint.
         let mut config = Config::default();
         config.ship.enabled = true;
         config.ship.url = Some("file:///var/backups/kronik".into());
@@ -2481,7 +2475,6 @@ mod tests {
             assert_eq!(caps_is_trap(&CapsSubject::Process, root, rootless), trap);
         }
         assert!(caps_is_trap(&CapsSubject::RootUnit(1), false, true));
-        // No unit, or a status that cannot be read as one.
         assert_eq!(caps_subject(None), CapsSubject::Process);
         assert_eq!(
             caps_subject(Some((1, "Name:\tkronik\n"))),
@@ -2578,7 +2571,6 @@ mod tests {
         bao.last_success_ms = Some(now - 60_000);
         let c = secret_backends(&[view("file", "file"), bao.clone()], now);
         assert_eq!(c.status, Status::Pass, "{}", c.message);
-        // An error after the last success, and a name with no cached value.
         bao.last_error_ms = Some(now - 5_000);
         bao.last_error = Some("unavailable".into());
         bao.uncached = vec!["stripe".into()];

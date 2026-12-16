@@ -97,9 +97,6 @@ pub async fn post_authorized(
 
 /// Extra headers, `key=value,…` as `OTEL_EXPORTER_OTLP_HEADERS` writes
 /// them, from the variable `var` names. Unset is none.
-///
-/// shortcut: values are taken as written, without the spec's percent
-/// decoding; decode them if a vendor's token needs a `,` or `=`.
 pub fn env_headers(var: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let Some(var) = var else {
         return Ok(Vec::new());
@@ -127,9 +124,6 @@ fn parse_headers(var: &str, text: &str) -> Result<Vec<(String, String)>, String>
 }
 
 /// `Retry-After` in seconds.
-///
-/// shortcut: the HTTP-date form is ignored (the backoff applies); parse it
-/// if a collector sends dates.
 pub fn retry_after(resp: &HttpResponse) -> Option<Duration> {
     resp.headers
         .iter()
@@ -149,7 +143,6 @@ pub fn scheme_host(url: &str) -> String {
     };
     let host = authority.host();
     let host_port = authority.as_str().rsplit('@').next().unwrap_or_default();
-    // URI authorities permit opaque ports; a credential prefix is not a displayable host.
     if host.is_empty() || (authority.port().is_none() && host_port != host) {
         return String::new();
     }
@@ -333,7 +326,6 @@ mod tests {
                 ("content-type".to_owned(), "application/json".to_owned())
             ]
         );
-        // A network that hands back more than the cap asked for: `io`.
         *net.answer.lock().unwrap() = Some(response(204, Bytes::from(vec![b'x'; (1 << 20) + 1])));
         assert_eq!(post().await.map(|r| r.status), Err("io"));
     }

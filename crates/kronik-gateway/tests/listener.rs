@@ -248,7 +248,6 @@ async fn a_stalled_forwarded_response_gives_back_its_slot() {
     slow.write_all(b"GET /large HTTP/1.1\r\nhost: t\r\n\r\n")
         .await
         .unwrap();
-    // Observe the start of the response without consuming it.
     let n = tokio::time::timeout(LIMIT, slow.peek(&mut [0]))
         .await
         .unwrap()

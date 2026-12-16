@@ -206,7 +206,6 @@ fn the_check_opens_sealed_values_with_the_directorys_keystore() {
 fn another_engine_needs_a_passing_report_and_records_the_upgrade() {
     let dir = tempdir();
     let head = workload(dir.path());
-    // Pretend an older engine wrote the data.
     let old = "kronik-0.0.1+wasmtime-1.0.0";
     {
         let db = rusqlite::Connection::open(dir.path().join("branches/main/state.db")).unwrap();
@@ -492,8 +491,6 @@ fn upgrade_replays_recorded_code_across_a_same_kind_deployment() {
         assert_eq!(checked.diff.summary.live, 0);
     });
 }
-
-// ---------------------------------------------------------------- S-16
 
 /// Privacy mode on; one turn whose `http.fetch` request is sealed for
 /// `user:1` (the target refuses the connection, so nothing listens), the
@@ -927,7 +924,6 @@ fn a_timer_of_an_erased_subject_pending_at_the_fork_point_is_unverifiable() {
         dir.path(),
         &["counter"],
         &[
-            // `store` the body in 2.5 s, for user:1.
             Step::Send(
                 "counter/t",
                 "schedule",

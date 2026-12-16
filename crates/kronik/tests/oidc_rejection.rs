@@ -394,7 +394,6 @@ fn a_cookie_event_websocket_needs_the_configured_origin() {
     let (mut provider, _dir, daemon) = admitted(&["read", "admin"]);
     let login = provider.login();
     let cookie = format!("cookie: {}\r\n", login.cookie);
-    // A page on another port of the admin host, another host, or no Origin.
     for origin in [
         "origin: https://localhost:1\r\n",
         "origin: https://evil\r\n",

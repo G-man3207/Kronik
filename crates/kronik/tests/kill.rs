@@ -27,8 +27,6 @@ const COUNTER: &str = concat!(
     "/../../tests/guests/counter.wasm"
 );
 
-// ---------------------------------------------------------------- test server
-
 #[derive(Debug, Clone)]
 struct Seen {
     method: String,
@@ -152,8 +150,6 @@ fn serve(stream: TcpStream, st: Arc<(Mutex<ServerState>, Condvar)>) {
     }
 }
 
-// ---------------------------------------------------------------- daemon
-
 impl Daemon {
     fn start(dir: &Path, extra: &[&str]) -> Daemon {
         Daemon::start_logging(dir, extra, "warn")
@@ -225,8 +221,6 @@ fn assert_same_wire_request(seen: &[Seen]) {
 fn committed(turn: &Value) -> bool {
     turn["outcome"]["kind"] == "committed"
 }
-
-// ---------------------------------------------------------------- tests
 
 #[test]
 fn kill9_after_the_request_left_turn_begin_is_durable_and_replay_safe_reruns() {

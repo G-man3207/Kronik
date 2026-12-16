@@ -96,14 +96,12 @@ async fn a_proposal_says_that_it_covers_shard_0_only() {
         assert!(shown.contains(COVERED), "{shown}");
     }
 
-    // A fork's replay too.
     let fork = props.create_fork(Some("f".into()), 2, false, audit(), false, owner(&two));
     fork.await.unwrap();
     let replayed = props.fork_replay("f", None, Default::default(), Some(2), owner(&two));
     replayed.await.unwrap();
     assert_eq!(diff(&props, "f").await["base"]["shards"], coverage);
 
-    // After a restart of the daemon, and at the switch, also in its dry run.
     drop(props);
     let props = open(&two, dir.path());
     let prop = props.get(&prop.id).await.unwrap();

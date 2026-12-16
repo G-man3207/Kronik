@@ -96,12 +96,14 @@ Integers are little endian. Frame `i` carries plaintext bytes
   prefix.
 
 The file length is a function of the header, so a truncated file is
-detected before any frame is read. A reader of a sealed file checks the
-header tag before it trusts any header field; a frame sealed as the last one
-in another position, a missing last frame, a frame from another file
-(another nonce prefix) or frames in another order fail their tags, and each
-is `STORAGE_CORRUPT`. Overhead: 512 bytes per file and 4 (plain) or 16
-(sealed) bytes per 64 KiB.
+detected before any frame is read. A reader of a sealed file uses the
+reference's subject and key version to check the header tag before trusting
+any header field. A frame sealed as the last one in another position, a
+missing last frame, a frame from another file (another nonce prefix) or
+frames in another order fail their tags, and each is `STORAGE_CORRUPT`.
+Overhead: 512 bytes per file and 4 (plain) or 16 (sealed) bytes per 64 KiB.
+Even `u64::MAX` plaintext bytes need at most 2^48 frames, so only adding the
+plaintext size to the overhead can overflow `u64`.
 
 *Amended 2026-11-13: streaming-compatible framing.* The accepted text put the
 identity digest into each frame's associated data. The identity is a hash of
@@ -120,18 +122,21 @@ without a subject; `b3s:` + 64 hex of a keyed BLAKE3 for a blob with one
 
 ### 4. Writing: the only way an object appears
 
-1. A writer opens `tmp/<16 hex from Env::entropy>.part`, writes a zeroed
-   header and then frames as data arrives, hashing the plaintext for the
-   identity and the stored bytes for the body digest.
+1. A writer buffers at most one frame: the next byte or `finish` tells it
+   whether the frame is last (§2). It opens `tmp/<16 hex from Env::entropy>.part`
+   only when writing the first frame or the header, so small unfinished
+   writes hold no file. It hashes the plaintext for the identity and the
+   stored frames for the body digest.
 2. `finish` writes the header, calls `sync_data` on the part file, and only
-   then renames it to `objects/<shard>/<name>`. If the name exists already
-   (the same content), the writer *claims* the existing object (§6) and
-   removes its part file. Either way the shard directory is marked dirty.
+   then renames it to `objects/<shard>/<name>`. If an existing object matches
+   (§6), the writer *claims* it and removes its part file instead. Only a
+   rename marks the shard directory dirty.
 3. Before any log record that references a blob is appended (`TurnBegin`
    with an uploaded input, `EffectResult`, `TurnRecord`, a rebased turn),
    the appender calls `ensure_durable` for every blob the record references:
    one `sync_dir` per dirty shard directory, coalesced across concurrent
-   callers.
+   callers. A rebase can claim an object in main even if the fork has no
+   copy: the fork may have read it from main.
 4. At start, the store calls `sync_dir` on every shard directory before it
    serves anything, then deletes everything in `tmp/`.
 
@@ -163,6 +168,11 @@ created by this process whose directory is still dirty makes the claimer
 wait for its `sync_dir` (§4.3). Deduplication is invisible to the guest: the
 same identity, the same fuel, and no clock.
 
+A writer replaces an object whose header or length does not match. A sealed
+write also replaces a plain file; a plain write claims a matching sealed
+file. A read error fails the claim rather than risking a sealed file being
+overwritten with plaintext (#1378).
+
 ### 7. The threshold
 
 `Limits.blob_threshold_bytes` (per kind, history like every limit, I5),
@@ -188,12 +198,20 @@ re-runs and replays never make it again.
 - `Limits.effect_response_bytes` (default 10 MiB, unchanged): the largest
   effect response, inline or blob.
 
+A preview has a separate budget, `[fork] preview_blob_bytes`. To count even
+tiny blobs in a space the collector never sweeps, it starts with the lengths
+of existing objects and charges the full file length, including the header
+and frame overhead even if `finish` had no preceding write. Only a new object
+keeps the charge; a claim or an unfinished write returns it (#1377).
+
 ### 9. The disk reserve: never recorded, retried in place
 
 `[blobs] disk_reserve` (default twice `[log] disk_reserve`, 1 GiB) on the
 file system that holds `<data>/blobs`, measured with `Fs::available` by the
-existing disk loop. Free space is not a function of history, so it never
-becomes a guest-visible result:
+existing disk loop. Writers deduct stored frame bytes from the last reading
+so they can see the reserve between measurements. The next reading replaces
+the estimate. Free space is not a function of history, so it never becomes a
+guest-visible result:
 
 - Below the reserve the gateway refuses a body that would become a blob,
   before admission: 503 `BLOB_STORE_FULL`, nothing recorded.

@@ -1547,7 +1547,6 @@ mod tests {
                 .unwrap_or_default();
             assert!(error.contains("start_timeout"), "{bad}: {error}");
         }
-        // Not a duration at all: the duration parser's own message.
         let error = parse("[foreign]\nstart_timeout = \"-1s\"\n").err().unwrap();
         assert!(error.to_string().contains("invalid duration"), "{error}");
     }
@@ -2096,7 +2095,6 @@ gc_interval = "1h"
         }
         // Without a sink nothing is held.
         parse("[log]\ndisk_reserve = \"0B\"\n").unwrap();
-        // `--disk-reserve 0B` (or KRONIK_DISK_RESERVE) with the default 2x.
         let c = parse(sink).unwrap().with(Overrides {
             disk_reserve: Some(Size(0)),
             ..Overrides::default()

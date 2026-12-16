@@ -487,7 +487,6 @@ impl Events {
                 .await?
                 .point()
                 .clone(),
-            // Where another shard's log stands, as its node reads it (M16).
             Some(s) => {
                 let shards = self.shards.as_ref().ok_or_else(unavailable_source)?;
                 let next = events::coordinate(position.source);

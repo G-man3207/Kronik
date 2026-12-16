@@ -375,7 +375,6 @@ impl Session<'_> {
         if let Some(mut conn) = self.conn.take()
             && code != 1006
         {
-            // Answer the close, as the protocol asks.
             let _ = conn.send_close(if code == 1005 { 1000 } else { code }, "");
         }
         *self.r.closes.entry(code).or_default() += 1;
@@ -1073,7 +1072,6 @@ mod tests {
         assert_eq!(n("connected"), 6);
         assert!(n("sent") > 0);
         assert_eq!(n("echoed"), n("sent"));
-        // Three members per room: each message reaches all three.
         assert_eq!(n("deliveries"), 3 * n("sent"));
         assert_eq!(n("deliveries"), n("deliveries_expected"));
         assert_eq!(n("gaps") + n("duplicates") + n("tail_lost"), 0);
@@ -1149,7 +1147,6 @@ mod tests {
             reasons.get("1012").and_then(Value::as_str),
             Some("kronik: restart")
         );
-        // The first retry waits 0.25 to 0.75 s.
         let Some(Value::Number(max)) = json.get("reconnect_max_ms") else {
             panic!("no reconnect_max_ms");
         };

@@ -651,7 +651,6 @@ impl Node {
         } else {
             self.reseal_closed(todo).await?
         };
-        // Then the blobs (M26 §9.4).
         done.blobs_sealed = self.reseal_blobs().await?;
         if done.blobs_sealed > 0 {
             done.started = true;

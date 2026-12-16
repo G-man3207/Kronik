@@ -25,7 +25,14 @@ order (I1).
   keywords covered.
 - Every choice draws from a BLAKE3 XOF keyed by `kronik.contract.v1`, the
   target and the request fingerprint, so the same request gets the same
-  bytes, on any machine and with any number of workers.
+  bytes, on any machine and with any number of workers. To keep later draws
+  stable, a `const` takes no draw and an `enum` without a `const` takes one
+  even if only one choice qualifies. Fill `allOf` siblings after merging,
+  without redrawing or charging again for compatible branch values. Only
+  objects merge; scalar generation takes the first branch.
+- Reject a malformed URL literal even if the parser can repair its escapes
+  or missing slashes. Clamp interpolated numbers to their bounds because
+  `lo + (hi - lo)` can round above `hi`.
 - Generation is bounded: at most 10 000 values, 1 MiB (values counted at
   their serialized size, `const` and `enum` included) and nesting depth 16
   per answer, strings at most 4096 characters, an optional property or an array

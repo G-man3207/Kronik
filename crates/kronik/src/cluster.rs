@@ -501,8 +501,6 @@ fn ranges(shards: &[u64]) -> String {
     }
 }
 
-// ---- PKI --------------------------------------------------------------
-
 fn ca_params(cluster_id: &str) -> anyhow::Result<rcgen::CertificateParams> {
     let mut p = rcgen::CertificateParams::new(Vec::<String>::new())?;
     p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -546,8 +544,6 @@ fn ca_pin(ca_pem: &str) -> anyhow::Result<[u8; 32]> {
         .map_err(|e| anyhow!("ca.pem: {e}"))?;
     Ok(transport::sha256(&der))
 }
-
-// ---- tokens -----------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
 struct TokenBody {
@@ -685,8 +681,6 @@ fn read_token(token: &str, key: Option<&[u8; 32]>) -> anyhow::Result<TokenBody> 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
-
-// ---- commands -----------------------------------------------------------
 
 fn lock(config: &Config) -> anyhow::Result<kronik_privacy::key_source::DataOwnership> {
     std::fs::create_dir_all(&config.server.data_dir)?;
@@ -1143,7 +1137,6 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
-    // The rest goes into the data directory, as its owner.
     become_owner(owner)?;
     write_member_keys(
         &dir,
@@ -1551,8 +1544,6 @@ fn identity(dir: &Path) -> anyhow::Result<Identity> {
     })
 }
 
-// ---- serve ------------------------------------------------------------------
-
 type NodeSlot = Arc<OnceLock<Arc<kronik_sched::Node>>>;
 type Ownership = Arc<std::sync::Mutex<Option<kronik_privacy::key_source::DataOwnership>>>;
 
@@ -1736,8 +1727,6 @@ impl PaceRequest {
 struct Reports(
     std::sync::Mutex<std::collections::BTreeMap<u32, std::collections::BTreeMap<u64, u64>>>,
 );
-
-// ---- the cluster port's messages between shard nodes ------------------
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct Jobs {
@@ -2088,7 +2077,6 @@ fn records_answer(
         Ok((200, reply)) => WireRecords::decode(reply)
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
             .into_records(shard),
-        // The shard's node refused: its error as it gave it.
         Ok((422, reply)) => Err(serde_json::from_slice(&reply).unwrap_or_else(|_| {
             ApiError::new(ErrorCode::Internal, "a shard's leader answered badly")
         })),
@@ -5237,7 +5225,6 @@ pub async fn refuse_while_following(
     let (first, second) = (first?, second?);
     async fn next(listener: Option<&tokio::net::TcpListener>) {
         match listener {
-            // Dropped: closed.
             Some(l) => drop(l.accept().await),
             None => std::future::pending().await,
         }
@@ -5787,7 +5774,6 @@ mod tests {
             assert!(std::fs::read(&live).unwrap() == b"previous");
         }
 
-        // Restart with a removable WAL and retry the same backup.
         std::fs::remove_dir(&wal).unwrap();
         std::fs::write(&wal, b"old").unwrap();
         let owner = kronik_privacy::key_source::lock_data(data).unwrap();
@@ -5875,7 +5861,6 @@ mod tests {
             .create("gone", scopes, [2; 32], &change, false)
             .unwrap();
         store.revoke("gone", &change, false).unwrap();
-        // An older copy, and its WAL, are replaced.
         install_db(follower.path(), "tokens.db", b"stale").unwrap();
         std::fs::write(follower.path().join("keys/tokens.db-wal"), b"old").unwrap();
         let (status, image) = export_tokens(leader.path()).unwrap();
@@ -5950,7 +5935,6 @@ mod tests {
         let clock = kronik_testhost::ManualClock::new(0);
         let rate = kronik_effects::Rate::parse("2/s").unwrap();
         let pacers: Vec<_> = (0..3).map(|_| pacer(&clock)).collect();
-        // The term: member `term % 3` leads shard 0 in it.
         let term = Arc::new(AtomicU64::new(3));
         let led = |term: &AtomicU64, member: usize| {
             let term = term.load(Ordering::SeqCst);
@@ -7286,7 +7270,6 @@ mod tests {
         assert_eq!(err.code, ErrorCode::BadRequest);
         assert!(err.message.contains("master_key_file"), "{err:?}");
 
-        // The token's member is gone.
         drop(server);
         let config = config_at(root.path(), &data, &key_line);
         let err = cluster_error(join(join_args(&config, &token, dry())).unwrap_err());
@@ -7592,7 +7575,6 @@ mod tests {
         };
         let too_large = || Err(Unanswered::TooLarge(why.clone()));
         let lost = || Err(Unanswered::Lost("lost".into()));
-        // The status, and the error's code and message.
         let error = |status: u16, body: &[u8]| {
             let v: serde_json::Value = serde_json::from_slice(body).unwrap();
             let text = |field: &str| v["error"][field].as_str().unwrap().to_owned();
@@ -7699,7 +7681,6 @@ mod tests {
             nodes: Default::default(),
         };
         running.set(0, node.clone(), None);
-        // A blob that no store of this member has.
         let missing = kronik_blob::BlobMeta {
             id: kronik_blob::BlobId::plain([7; 32]),
             size: 5,
@@ -7735,7 +7716,6 @@ mod tests {
             keys: 0,
         }
         .encode_to_vec();
-        // The sending member cannot be reached for the blob.
         let sender: BlobFrom =
             Arc::new(|_, _| Box::pin(async { Err("connection refused".to_owned()) }));
         let slot = KeystoreSlot::default();
@@ -8571,7 +8551,6 @@ mod tests {
     #[tokio::test]
     async fn a_forwarded_request_body_that_stalls_is_refused() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        // `sent` of a declared 4-byte body, a byte each `gap`.
         async fn post_slowly(sent: &'static [u8], gap: Duration) -> String {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();

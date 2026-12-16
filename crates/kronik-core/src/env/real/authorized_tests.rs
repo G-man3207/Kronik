@@ -290,7 +290,6 @@ async fn a_streamed_exchange_sends_and_reads_in_chunks() {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 300000\r\nConnection: close\r\n\r\n",
                 )
                 .unwrap();
-            // The limited exchange stops reading and closes mid-body.
             for _ in 0..3 {
                 if stream
                     .write_all(&sent_part)

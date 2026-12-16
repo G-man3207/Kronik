@@ -388,7 +388,6 @@ fn nonroot_members_form_a_cluster_and_root_writes_nothing_of_its_own_in_their_di
     assert_eq!((key.uid(), key.gid(), key.mode() & 0o777), (0, 0, 0o600));
     assert_eq!(std::fs::read_to_string(two.key()).unwrap().trim(), KEY);
 
-    // Member 2 follows shard 0 under `serve --rootless`.
     let mut second = world.serve(&two);
     world.status_until(&two, &mut second, |s| {
         leader(s) == Some(1)

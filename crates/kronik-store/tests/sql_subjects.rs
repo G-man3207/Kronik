@@ -320,7 +320,6 @@ fn erasing_one_subject_of_a_turn_keeps_the_other_subjects_rows_live_and_rebuilt(
     let schema: &[&str] = &[SCHEMA];
     let writes: &[&str] = &[insert_mine.as_str(), insert_theirs.as_str()];
     let turns = guest_turns(&[schema, writes]);
-    // The node seals each changeset of the turn record under its subject.
     let sealed = seal_changes(&sealer, &turns[1].changesets, 2);
     let subjects: Vec<Option<&str>> = sealed
         .iter()
@@ -339,8 +338,6 @@ fn erasing_one_subject_of_a_turn_keeps_the_other_subjects_rows_live_and_rebuilt(
         "both subjects' rows before the erasure"
     );
 
-    // `privacy erase user:2`: the subject's key is destroyed, then its
-    // Erasure record is logged and applied.
     let key_version = sealer.erase("user:2", 3).unwrap();
     log.push(committed(
         3,
@@ -377,7 +374,6 @@ fn erasing_one_subject_of_a_turn_keeps_the_other_subjects_rows_live_and_rebuilt(
         }
     }
 
-    // A rebuild from the log equals the live database.
     let rebuilt = store_after(&sealer, &from_log(&log));
     assert_eq!(
         rows(&rebuilt),

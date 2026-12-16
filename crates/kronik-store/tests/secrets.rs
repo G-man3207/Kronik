@@ -239,7 +239,6 @@ fn an_active_version_with_an_epoch_is_configuration() {
         ..version("key", 1, Phase::Active)
     };
     apply(&mut db, Record::SecretVersion(first.clone())).unwrap();
-    // The same record again changes nothing.
     apply(&mut db, Record::SecretVersion(first.clone())).unwrap();
     assert_eq!(db.config_epoch().unwrap(), 4);
     assert_eq!(db.epoch_lsn(4).unwrap(), Some(3));

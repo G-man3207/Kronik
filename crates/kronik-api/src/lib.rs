@@ -645,7 +645,6 @@ fn effect_status(s: i32) -> &'static str {
         Ok(pb::EffectStatus::Rejected) => "rejected",
         Ok(pb::EffectStatus::Failed) => "failed",
         Ok(pb::EffectStatus::Reentrant) => "reentrant",
-        // connection.send-now (M24): the connection was closed or closing.
         Ok(pb::EffectStatus::Closed) => "closed",
         _ => "unspecified",
     }
@@ -734,7 +733,6 @@ fn message_json(m: Option<&pb::Message>) -> serde_json::Value {
                 "content_type": m.content_type,
                 "body": sealable_json(m.body.as_ref()),
             });
-            // The blobs it carries (M26), as references.
             if !m.blobs.is_empty() {
                 v["blobs"] = m.blobs.iter().map(blob_ref_json).collect();
             }
@@ -2102,9 +2100,6 @@ impl Api {
         let secrets = self.node.secret_values()?;
         let mut dead_letters = Vec::new();
         let mut more = false;
-        // shortcut: one shard after another, each asked for what the page
-        // still lacks and one more, which says whether `next` follows
-        // (#1362); ask them at once if a long listing gets slow.
         for shard in first..shards.count() {
             let want = limit + 1 - dead_letters.len();
             let mut page = Query(vec![("limit".into(), want.to_string())]);
@@ -3045,7 +3040,6 @@ impl Api {
             Some(a) => self.turn_id(a)?,
             None => 0,
         };
-        // One past the page, as for actors (#1362).
         let limit = q.limit()?;
         let mut rows = self
             .node
@@ -3141,7 +3135,6 @@ pub(crate) fn input_has_sealed(input: Option<&pb::Input>) -> bool {
 pub(crate) fn hide_request_line(t: &mut pb::TurnRecord) {
     let h = match t.input.as_mut().and_then(|i| i.kind.as_mut()) {
         Some(pb::input::Kind::Http(h)) => h,
-        // M24: a connection open's request, likewise.
         Some(pb::input::Kind::Connection(pb::ConnectionInput {
             event: Some(pb::connection_input::Event::Open(o)),
             ..
@@ -3174,7 +3167,6 @@ pub(crate) fn hide_http_identity(turn: &mut serde_json::Value) {
     let Some(input) = turn.get_mut("input") else {
         return;
     };
-    // M24: a connection open's request, likewise.
     let input = if input["type"] == "connection" {
         match input.get_mut("request").filter(|r| r.is_object()) {
             Some(request) => request,
@@ -3516,7 +3508,6 @@ mod connection_turn_json_tests {
         ];
         let original = open.clone();
         let sealer = kronik_privacy::sealer::Sealer::plain();
-        // As `main_turn` and `fork_turn_json` render it.
         redact::redact_turn(&mut open, &sealer, false);
         redact_credentials(&mut open, false);
         let v = turn_json("main", 7, &open).0;
@@ -3718,7 +3709,6 @@ mod connection_turn_json_tests {
             serde_json::json!({"blob": reference(&keyed, None)})
         );
         assert!(!without.to_string().contains("user:1"), "{without}");
-        // A message without blobs lists none.
         let mut bare = record;
         bare.messages[0].msg = Some(message(Vec::new()));
         let v = turn_json("main", 7, &bare).0;

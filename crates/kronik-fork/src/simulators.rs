@@ -1415,8 +1415,6 @@ impl ModelAccess {
 
     /// Saved facts match first. A new request needs BOTH the caller's original
     /// dispatch lease and the source's actual atomic live publication resource.
-    // The simulator answer's inputs: target, fingerprint, request, scopes
-    // and the caller's authority.
     #[allow(clippy::too_many_arguments)]
     pub async fn answer(
         &self,
@@ -2421,8 +2419,6 @@ mod tests {
                 fingerprint: [1; 32],
             }
         };
-        // A known scope is the snapshot's references, for every prepared
-        // scope they cover.
         let known = snapshot(1, Some(published.clone()));
         assert_eq!(model_scope(&known, Some(&published)).unwrap(), published);
         assert_eq!(model_scope(&known, Some(&[])).unwrap(), published);
@@ -2451,7 +2447,6 @@ mod tests {
             references: Some(Arc::from([reference(2)])),
             fingerprint: [1; 32],
         };
-        // Prepared against version 1, a value the snapshot does not hold.
         assert_eq!(
             model_scope(&snapshot, Some(&[reference(1)])),
             Err(ScrubError::SourceScopeUnavailable)

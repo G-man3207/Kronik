@@ -113,7 +113,6 @@ impl World {
         chown(&world.data, OWNER, OWNER);
         mkdir(&world.data.join("keys"), 0o700);
         chown(&world.data.join("keys"), OWNER, OWNER);
-        // A directory of root with a file in it.
         mkdir(&world.outside, 0o755);
         std::fs::write(world.outside.join("secret.conf"), b"root's own\n").unwrap();
         if ship {
@@ -1210,7 +1209,6 @@ fn audit_verify_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_user
     let message = refusal(&child.wait_with_output().unwrap());
     assert!(message.contains("FIFO"), "{message}");
 
-    // With the segment back, the same log verifies.
     std::fs::remove_file(&first).unwrap();
     std::fs::rename(&saved, &first).unwrap();
     let output = run(audit_verify(&world, &args, &world.data));
@@ -1272,7 +1270,6 @@ fn audit_verify_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_user
     assert!(watch.events() > 0, "the watch sees no open at all");
     std::fs::remove_file(&store).unwrap();
 
-    // A second link to another file of the owner's.
     let other = world.data.join("other");
     std::fs::write(&other, b"not a store").unwrap();
     chown(&other, OWNER, OWNER);
@@ -1326,7 +1323,6 @@ fn audit_verify_as_root_follows_no_link_and_waits_on_no_fifo_in_the_service_user
     assert!(message.contains("larger than"), "{message}");
     std::fs::remove_file(&planted).unwrap();
 
-    // With all of it gone, the same report as before.
     let output = run(audit_verify(&world, &args, &world.data));
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     assert_eq!(json(&output), report);
@@ -1474,7 +1470,6 @@ fn cluster_init_dry_run_as_root_follows_no_link_and_waits_on_no_fifo_in_the_serv
     let message = init_refusal(&child.wait_with_output().unwrap());
     assert!(message.contains("FIFO"), "{message}");
 
-    // A second link to the segment is refused, too.
     std::fs::remove_file(&first).unwrap();
     std::fs::hard_link(&saved, &first).unwrap();
     let message = init_refusal(&run(init_dry_run(&world, &args)));

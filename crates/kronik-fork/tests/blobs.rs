@@ -555,14 +555,12 @@ fn a_rollback_by_replay_brings_its_blobs_into_main() {
     let promoted =
         p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
             .unwrap();
-    // Under the new code: the alternate pattern.
     let size = 200_000u64;
     let production = blob_answer_of(&ingress(
         &p,
         http("write", &format!("size={size}"), inline(b"")),
     ));
     p.settle();
-    // Roll the code back by replaying with the old code.
     let (rebase, _) =
         p.rt.block_on(props.rebase(
             RebaseRequest {
@@ -674,7 +672,6 @@ fn a_previews_blob_space_is_capped_and_goes_with_the_preview() {
         String::from_utf8_lossy(&r.body).starts_with("blob "),
         "{r:?}"
     );
-    // Past the cap.
     let r =
         p.rt.block_on(gw.handle(request(&preview.id, "info", "", bytes(2, 2_000_000))));
     assert_eq!((r.status, code(&r)), (409, "PREVIEW_FULL".into()), "{r:?}");
@@ -686,7 +683,6 @@ fn a_previews_blob_space_is_capped_and_goes_with_the_preview() {
         String::from_utf8_lossy(&r.body).starts_with("blob "),
         "{r:?}"
     );
-    // A turn that writes past it.
     let r =
         p.rt.block_on(gw.handle(request(&preview.id, "write", "size=500000", Vec::new())));
     assert_ne!(r.status, 200, "{r:?}");
@@ -697,12 +693,10 @@ fn a_previews_blob_space_is_capped_and_goes_with_the_preview() {
     );
     assert!(space.exists());
 
-    // Deleted: its space too.
     p.rt.block_on(props.delete_preview(&preview.id, audit(), false, p.owner()))
         .unwrap();
     assert!(!space.exists(), "the deleted preview's blob space is gone");
 
-    // Expired: its space too.
     let short = create(Some(Duration::from_secs(2)));
     let r =
         p.rt.block_on(gw.handle(request(&short.id, "info", "", bytes(4, 2_000_000))));
@@ -742,7 +736,6 @@ fn a_preview_takes_uploads_as_blobs_after_a_restart() {
         p.settle();
         preview
     };
-    // The daemon restarts: the node and the proposals open from disk.
     let p = Proc::start_with(
         dir.path(),
         NodeConfig {
@@ -1256,11 +1249,9 @@ fn a_replay_in_progress_keeps_the_blobs_it_reads() {
         },
     );
     p.deploy("media");
-    // media/a holds a blob at the fork point.
     let put = ok(&p, "put", "size=5000");
     let hash = put.split(' ').nth(1).unwrap().to_owned();
     let fork_at = p.settle();
-    // After it, a turn reads the blob, and then the actor releases it.
     let sum = ok(&p, "held-sum", "");
     assert!(sum.starts_with("5000 "), "{sum}");
     assert_eq!(ok(&p, "release", ""), "released");
@@ -1337,7 +1328,6 @@ fn a_replay_in_progress_keeps_the_blobs_it_reads() {
         "the log still holds the records that reference the blob"
     );
 
-    // Two immediate passes: the blob stays.
     for _ in 0..2 {
         p.rt.block_on(p.node.blob_gc(SweepOptions {
             immediate: true,
@@ -1351,7 +1341,6 @@ fn a_replay_in_progress_keeps_the_blobs_it_reads() {
         "the collector deleted a blob a replay in progress reads"
     );
 
-    // Let go: the parked turn reads it, and nothing diverges.
     gate.add_permits(1 << 20);
     let (proposal, _) = p.rt.block_on(task).unwrap().unwrap();
     let diff: serde_json::Value = serde_json::from_slice(

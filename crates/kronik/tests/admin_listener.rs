@@ -452,7 +452,6 @@ fn a_subjects_blob_content_needs_pii_read_on_every_listener() {
     const PLAIN_SIZE: u64 = 40;
     let subject_bytes = pattern(SUBJECT_SIZE);
     let plain_bytes = pattern(PLAIN_SIZE);
-    // Inside the subject blob, absent from the plain one.
     let secret = subject_bytes[100..124].to_vec();
     assert!(!plain_bytes.windows(secret.len()).any(|w| w == secret));
 

@@ -190,7 +190,6 @@ pub fn http_capability_host(host: &str) -> String {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        // `[example.com]` is not an IPv6 literal; stripping it would widen `http:example.com`.
         Some(inner) if ipv6_literal(inner) => inner.to_owned(),
         _ => host,
     }
@@ -284,7 +283,6 @@ fn host_body(body: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
 }
 
-// Zone id kept as the http crate spells it (`%25eth0`), not decoded.
 fn ipv6_literal(body: &str) -> bool {
     let (addr, zone) = match body.split_once('%') {
         Some((addr, zone)) => (addr, Some(zone)),
@@ -472,9 +470,6 @@ impl Config {
                                 .as_ref()
                                 .map(|a| a.reason.clone())
                                 .unwrap_or_default(),
-                            // Empty is compute (an older record). An unknown value
-                            // cannot pass Record::validate; if one is applied
-                            // in memory, do not sign with it.
                             in_forks: InForks::from_record(&g.in_forks)
                                 .unwrap_or(InForks::Recorded),
                         },
@@ -748,11 +743,9 @@ mod tests {
             (&["x-api-key".to_owned()][..], &["ts".to_owned()][..])
         );
         assert!(c.fingerprint_rules("other").is_empty());
-        // Another limit alone keeps the lists.
         c.apply(&limits(2, None, None, Some(7)));
         assert_eq!(c.fingerprint_rules("billing"), r);
         assert_eq!(c.limits("billing").fuel, 7);
-        // One list replaced, the other kept; then cleared.
         c.apply(&limits(3, None, names(&["nonce"]), None));
         assert_eq!(c.fingerprint_rules("billing").headers(), ["x-api-key"]);
         assert_eq!(c.fingerprint_rules("billing").query(), ["nonce"]);
@@ -850,8 +843,6 @@ mod tests {
             ),
             (512 << 20, 4 << 30, 256 << 10)
         );
-        // A smaller message size lowers the effective threshold; the setting
-        // is kept for when the message size grows again.
         let lowered = h.at(2).limits("media");
         assert_eq!(
             (lowered.blob_threshold_bytes, lowered.blob_threshold()),

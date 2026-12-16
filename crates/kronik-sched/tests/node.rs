@@ -432,7 +432,6 @@ fn a_deploy_over_a_kind_with_history_is_refused() {
             first.code_hash.0
         );
     }
-    // The code it already runs is still an unchanged deploy.
     assert!(p.deploy_file(COUNTER).unchanged);
 }
 
@@ -708,7 +707,6 @@ fn a_held_request_answers_by_the_class_of_the_logs_stop() {
         let e = p.rt.block_on(held).unwrap().unwrap_err();
         assert_eq!(e.code, ErrorCode::Unavailable, "{stop}: {e:?}");
         assert_eq!(p.node.held_error(e).code, want, "{stop}");
-        // A request after the stop answers the same.
         let after = kronik_core::error::ApiError::new(ErrorCode::Unavailable, "the node stopped");
         assert_eq!(p.node.held_error(after).code, want, "{stop}");
     }

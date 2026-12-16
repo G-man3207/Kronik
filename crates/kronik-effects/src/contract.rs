@@ -115,8 +115,6 @@ impl Draw<'_> {
     /// Charges a literal value at its serialized size, then gives a copy,
     /// or Null past the budget (the copy is never made then).
     fn literal(&mut self, v: &Value) -> Value {
-        // Serialized at most until the budget runs out: a contract is at
-        // most 1 MiB, so this is bounded too.
         let n = match v {
             Value::String(s) => s.len() + 2,
             _ => serde_json::to_vec(v).map_or(usize::MAX, |b| b.len()),
@@ -127,8 +125,6 @@ impl Draw<'_> {
 
     fn enumeration(&mut self, schema: &Value, values: &[Value]) -> Value {
         let constant = schema.get("const");
-        // A const consumes no randomness. An enum consumes exactly one
-        // draw, even when only one value qualifies.
         let bits = if constant.is_some() { 0 } else { self.next() };
         let choices = self
             .choices
@@ -200,7 +196,6 @@ impl Contract {
     /// identifies the request (target and fingerprint).
     pub fn answer(&self, method: &str, url: &str, seed: &[u8]) -> Option<ContractAnswer> {
         let t = parse_url(url).ok()?;
-        // The base ends at a segment boundary: `/v1charges` keeps its `/v1`.
         let path = match t.path.strip_prefix(&self.base) {
             Some("") => "/",
             Some(rest) if rest.starts_with('/') => rest,
@@ -286,13 +281,10 @@ impl Contract {
             }
             s = r.strip_prefix('#').and_then(|p| self.doc.pointer(p))?;
         }
-        // A schema is an object, or `true` (any value). `false` allows no
-        // value, and `null` or a string is no schema at all.
         matches!(s, Value::Object(_) | Value::Bool(true)).then_some(s)
     }
 
     fn generate<'a>(&'a self, schema: &'a Value, draw: &mut Draw<'a>, depth: usize) -> Value {
-        // Past a bound the schema gets no answer rather than an invalid one.
         if depth >= MAX_DEPTH || draw.nodes == 0 {
             draw.over = true;
         }
@@ -319,8 +311,6 @@ impl Contract {
         draw: &mut Draw<'a>,
         depth: usize,
     ) -> Value {
-        // An empty `enum`, `oneOf` or `anyOf` allows no value, whatever the
-        // schema's other keywords say (#1692).
         if ["enum", "oneOf", "anyOf"].into_iter().any(|k| {
             schema
                 .get(k)
@@ -361,9 +351,6 @@ impl Contract {
                     _ => {}
                 }
             }
-            // Fill the siblings after the branches so a required name
-            // keeps the value a branch supplied. Check the final object
-            // against both the branches and the sibling properties.
             let merged = self.fill_object(schema, draw, depth, out);
             if draw.over || !self.fits_children(schema, &merged, draw, depth) {
                 draw.over = true;
@@ -373,7 +360,6 @@ impl Contract {
         }
         let ty = match schema.get("type") {
             Some(Value::String(t)) => t.as_str(),
-            // 3.1 type lists: the first non-null type.
             Some(Value::Array(a)) => a
                 .iter()
                 .filter_map(Value::as_str)
@@ -391,13 +377,11 @@ impl Contract {
                     .get("maxItems")
                     .and_then(Value::as_u64)
                     .unwrap_or(u64::MAX);
-                // Missing `items` allows any value; explicit `null` does not.
                 let items = schema.get("items").unwrap_or(&Value::Bool(true));
                 if min > max {
                     draw.over = true;
                     return Value::Null;
                 }
-                // One item when the schema allows it, unless it recurses.
                 let n = if min > 0 || draw.on_path(items) {
                     min
                 } else {
@@ -461,12 +445,10 @@ impl Contract {
                 draw.charge(24);
                 let frac = draw.below(1_000_001) as f64 / 1_000_000.0;
                 let x = lo + (hi - lo) * frac;
-                // A span past f64 (-1e308 to 1e308) has no answer, not null.
                 if !x.is_finite() {
                     draw.over = true;
                     return Value::Null;
                 }
-                // lo + (hi - lo) can round one step past hi.
                 Value::from(x.clamp(lo, hi))
             }
             "boolean" => Value::Bool(draw.below(2) == 1),
@@ -490,17 +472,13 @@ impl Contract {
             .filter_map(Value::as_str)
             .collect();
         if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-            // serde_json's map is ordered by key: name order.
             for (name, sub) in props {
                 if draw.over {
                     return Value::Null;
                 }
-                // An optional property that recurses is left out.
                 if draw.on_path(sub) && !required.contains(&name.as_str()) {
                     continue;
                 }
-                // Keep a compatible branch value without drawing again.
-                // A branch that only required the name may have supplied {}.
                 if let Some(value) = out.get(name)
                     && self.fits_branch(sub, value, draw, depth + 1)
                 {
@@ -510,9 +488,6 @@ impl Contract {
                 out.insert(name.clone(), self.generate(sub, draw, depth + 1));
             }
         }
-        // A missing required name without a schema gets an empty object.
-        // Charge new siblings to the draw, keeping the original accounting
-        // inside branches so a merge without siblings gets the same answer.
         let merged = schema.get("allOf").is_some_and(Value::is_array);
         for name in required {
             if draw.over {
@@ -550,7 +525,6 @@ impl Contract {
         let Some(schema) = self.resolve(schema, depth, |n| draw.inspect(n)) else {
             return false;
         };
-        // A type list can be long, and length and format checks scan the string.
         if let Some(types) = schema.get("type").and_then(Value::as_array)
             && !draw.inspect(types.len())
         {
@@ -573,7 +547,6 @@ impl Contract {
             if !draw.inspect_value(value) {
                 return false;
             }
-            // The schema's values are hashed once, the candidate on every probe.
             let key = std::ptr::from_ref(schema);
             if !draw.members.contains_key(&key) && !values.iter().all(|v| draw.inspect_value(v)) {
                 return false;
@@ -586,8 +559,6 @@ impl Contract {
                 return false;
             }
         }
-        // A non-object can also be a replacement for a nested object.
-        // Only skip branches if generation itself stopped at a non-object.
         if !value.is_object()
             && let Some(&part) = draw.unmerged.get(&std::ptr::from_ref(schema))
         {
@@ -688,7 +659,6 @@ fn fits_literal(schema: &Value, value: &Value) -> bool {
     };
     match schema.get("type") {
         Some(Value::String(t)) => fits(t),
-        // Even a list with duplicate entries must scan the string only once.
         Some(Value::Array(types)) if value.is_string() => {
             types.iter().any(|t| t == "string") && fits("string")
         }
@@ -755,7 +725,6 @@ fn fits_format(format: Option<&str>, s: &str) -> bool {
             })
         }),
         Some("uri" | "url") => {
-            // A parser can repair invalid escapes or missing slashes.
             let invalid = std::cell::Cell::new(false);
             url::Url::options()
                 .syntax_violation_callback(Some(&|violation| {
@@ -848,8 +817,7 @@ fn string(schema: &Value, draw: &mut Draw) -> String {
         .get("maxLength")
         .and_then(Value::as_u64)
         .unwrap_or(u64::MAX);
-    let len = s.len() as u64; // ASCII
-    // Padding or cutting would break the format; past MAX_STRING is too big.
+    let len = s.len() as u64;
     if min > max || min > MAX_STRING as u64 || (formatted && (len < min || len > max)) {
         draw.over = true;
         return String::new();
@@ -1095,7 +1063,6 @@ mod tests {
             assert_eq!(a.status, 200);
             let v: Value = serde_json::from_slice(&a.body).unwrap();
             valid(&doc, charge, &v).unwrap_or_else(|e| panic!("{e}: {v}"));
-            // The same request (seed) gives the same bytes.
             let again = c
                 .answer(
                     "GET",
@@ -1116,7 +1083,6 @@ mod tests {
             let v: Value = serde_json::from_slice(&r.body).unwrap();
             valid(&doc, refund, &v).unwrap_or_else(|e| panic!("{e}: {v}"));
         }
-        // The disjoint allOf branches keep their original draws and bytes.
         let refund = c
             .answer("POST", "https://payments.internal/v1/refunds", b"seed")
             .unwrap();
@@ -1124,7 +1090,6 @@ mod tests {
             refund.body,
             br#"{"id":"f46ef262-ae30-4df2-a478-20a6602dadbe","ok":true}"#
         );
-        // Different requests differ.
         let a = c
             .answer("GET", "https://payments.internal/v1/charges/a", b"1")
             .unwrap();
@@ -1137,7 +1102,6 @@ mod tests {
     #[test]
     fn matching_and_parse_errors() {
         let c = Contract::parse(DOC.as_bytes()).unwrap();
-        // The literal template wins over {id}.
         let s = c
             .answer("GET", "https://payments.internal/v1/charges/search", b"x")
             .unwrap();
@@ -1150,8 +1114,6 @@ mod tests {
             c.answer("GET", "https://payments.internal/v1/other", b"x")
                 .is_none()
         );
-        // The server base (/v1) is stripped at a segment boundary only: a
-        // path that merely continues it is not an operation (#1330).
         for (method, url) in [
             ("GET", "https://payments.internal/v1charges/search"),
             ("GET", "https://payments.internal/v1charges/ch_1"),
@@ -1200,21 +1162,16 @@ mod tests {
     #[test]
     fn bounds_the_generator_cannot_honor_give_no_answer() {
         for n in [
-            // Integer bounds that are not an i64: 2^63, float tokens, a string.
             serde_json::json!({"type": "integer", "minimum": 9_223_372_036_854_775_808u64}),
             serde_json::json!({"type": "integer", "maximum": 9_223_372_036_854_775_808u64}),
             serde_json::json!({"type": "integer", "minimum": 1.5}),
             serde_json::json!({"type": "integer", "minimum": 1.0, "maximum": 5}),
             serde_json::json!({"type": "integer", "maximum": "5"}),
-            // Number bounds that are not numbers.
             serde_json::json!({"type": "number", "minimum": "5"}),
-            // Finite bounds whose span is not.
             serde_json::json!({"type": "number", "minimum": -1e308, "maximum": 1e308}),
         ] {
             assert_eq!(fake(n.clone()), None, "{n}");
         }
-        // Bounds the generator handles still bound the answer, with the same
-        // bytes as before.
         let v =
             fake(serde_json::json!({"type": "integer", "minimum": 1, "maximum": 100000})).unwrap();
         assert!((1..=100_000).contains(&v.as_i64().unwrap()), "{v}");
@@ -1228,7 +1185,6 @@ mod tests {
     #[test]
     fn a_number_answer_does_not_round_past_its_maximum() {
         let n = serde_json::json!({"type": "number", "minimum": -1, "maximum": 9_007_199_254_740_994u64});
-        // This seed draws the top of the range (frac 1).
         let v = fake_seeded(n, b"top1591445").unwrap();
         assert_eq!(v.as_f64(), Some(9_007_199_254_740_994.0), "{v}");
     }
@@ -1238,21 +1194,17 @@ mod tests {
     #[test]
     fn generation_is_bounded() {
         let me = serde_json::json!({"$ref": "#/components/schemas/N"});
-        // Required self-references cannot end: no answer.
         let required = serde_json::json!({"type": "object", "required": ["a", "b"],
             "properties": {"a": me, "b": me}});
         assert_eq!(fake(required), None);
-        // One reaches depth 16, rather than ending in `{}` at 15 (#1691).
         let one = serde_json::json!({"type": "object", "required": ["a"], "properties": {"a": me}});
         assert_eq!(fake(one), None);
-        // Optional ones are left out.
         let optional = fake(serde_json::json!({"type": "object", "properties": {
             "child": me, "kids": {"type": "array", "items": me}, "v": {"type": "integer"}}}))
         .unwrap();
         let keys: Vec<&String> = optional.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["kids", "v"], "{optional}");
         assert_eq!(optional["kids"], serde_json::json!([]));
-        // Too many values, a too long string: no answer.
         assert_eq!(
             fake(serde_json::json!({"type": "array", "minItems": 1_000_000})),
             None
@@ -1261,9 +1213,6 @@ mod tests {
             fake(serde_json::json!({"type": "string", "minLength": 5000})),
             None
         );
-        // N12-1: values are counted in bytes, not only nodes: a 10 KiB const
-        // a thousand times (10 MB) gets no answer, and so do strings that
-        // add up past the budget; within it the answer stays.
         let big = "x".repeat(10 << 10);
         assert_eq!(
             fake(serde_json::json!({"type": "array", "minItems": 1000,
@@ -1284,7 +1233,6 @@ mod tests {
             "items": {"const": big}}))
         .unwrap();
         assert_eq!(ok.as_array().unwrap().len(), 50);
-        // The full i64 range does not overflow.
         let v = fake(serde_json::json!({"type": "integer",
             "minimum": i64::MIN, "maximum": i64::MAX}))
         .unwrap();
@@ -1308,7 +1256,6 @@ mod tests {
         )
         .unwrap();
         assert!(v.get("extra").is_some() && v["id"].is_string(), "{v}");
-        // A format that does not fit the length: no answer rather than a cut.
         assert_eq!(
             fake(serde_json::json!({"type": "string", "format": "date-time", "maxLength": 10})),
             None
@@ -1335,7 +1282,6 @@ mod tests {
         assert!(valid(&Value::Null, &schema, &json!({"a": "ok"})).is_err());
         assert!(valid(&Value::Null, &schema, &json!({"a": "ok", "b": 2})).is_err());
 
-        // A required name alone keeps an existing value or gets an empty object.
         assert_eq!(
             fake(json!({
                 "allOf": [{"properties": {"id": {"const": 7}}}],
@@ -1343,8 +1289,6 @@ mod tests {
             })),
             Some(json!({"id": 7, "extra": {}}))
         );
-        // A branch can require a name whose schema only the sibling supplies.
-        // Keep the other field's compatible value instead of drawing a new one.
         assert_eq!(
             fake(json!({
                 "allOf": [{"required": ["fee"], "properties": {"id": {"const": 7}}}],
@@ -1352,7 +1296,6 @@ mod tests {
             })),
             Some(json!({"fee": 1, "id": 7}))
         );
-        // Optional siblings follow the same recursion rule as ordinary properties.
         let schemas = json!({
             "N": {
                 "allOf": [{"$ref": "#/components/schemas/Base"}],
@@ -1395,7 +1338,6 @@ mod tests {
     fn only_new_siblings_spend_more_of_the_generation_budget() {
         use serde_json::json;
 
-        // Two nodes per item still fit. A third for a new sibling does not.
         let count = MAX_NODES / 3 + 1;
         let array =
             |items: Value| fake(json!({"type": "array", "minItems": count, "items": items}));
@@ -1419,17 +1361,13 @@ mod tests {
         let range = json!({"type": "object", "properties": {
             "n": {"type": "integer", "minimum": 0, "maximum": 10}
         }});
-        // This seed draws 9 for the second branch. Reversing the branches
-        // leaves 5, which both accept.
         assert_eq!(fake(json!({"allOf": [five, range]})), None);
         let compatible = json!({"allOf": [range, five]});
         let answer = fake(compatible.clone()).unwrap();
         assert_eq!(answer, json!({"n": 5}));
         valid(&Value::Null, &compatible, &answer).unwrap();
-        // Only the final value matters. A third branch can restore it.
         assert_eq!(fake(json!({"allOf": [five, range, five]})), Some(answer));
 
-        // The second branch generates {} for name without a type.
         assert_eq!(
             fake(json!({"allOf": [
                 {"type": "object", "properties": {"name": {"type": "string"}}},
@@ -1438,7 +1376,6 @@ mod tests {
             None
         );
 
-        // Only object branches merge. Scalar generation still takes the first.
         let scalar = json!({"allOf": [
             {"type": "integer", "minimum": 10}, {"type": "integer", "maximum": 5}
         ]});
@@ -1495,8 +1432,6 @@ mod tests {
     fn checking_a_merge_does_not_spend_the_generation_budget_twice() {
         use serde_json::json;
 
-        // Five generated nodes per item. The second branch replaces the
-        // first choice, but either of its choices belongs to the first enum.
         let count = (MAX_NODES - 1) / 5;
         let schema = json!({"type": "array", "minItems": count, "items": {"allOf": [
             {"properties": {"n": {"enum": [1, 2, 3]}}},
@@ -1511,7 +1446,7 @@ mod tests {
     /// #1872: every enum probe would hash the whole merged object, even
     /// though generation only visits the first alternative at each level.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Only the test measures wall time.
+    #[allow(clippy::disallowed_methods)]
     fn checking_a_large_merge_stops_well_before_a_second() {
         use serde_json::json;
         use std::time::{Duration, Instant};
@@ -1538,8 +1473,6 @@ mod tests {
     fn merge_check_bytes_are_shared_across_alternatives() {
         use serde_json::json;
 
-        // Each candidate has 128 KiB of text, even though it has half
-        // that many characters. 129 probes exceed the 16 MiB budget.
         let text = "é".repeat(64 << 10);
         for (constraint, replacement) in [
             (json!({"enum": [0]}), json!({"nested": [text]})),
@@ -1653,7 +1586,6 @@ mod tests {
             valid(&Value::Null, &mixed, &answer).unwrap();
             assert_eq!(Some(answer), fake_seeded(allowed.clone(), &seed));
         }
-        // The original pick for b"seed" when both choices are valid.
         assert_eq!(
             fake(json!({"type": "string", "enum": ["pending", "succeeded"]})),
             Some(json!("succeeded"))
@@ -1740,7 +1672,6 @@ mod tests {
             assert_eq!(answer(&schema), None, "{schema}");
         }
         assert_eq!(answer(&json!(true)).unwrap(), b"{}");
-        // Omitting `items` leaves each item unconstrained, unlike `items: null`.
         assert_eq!(answer(&json!({"type": "array"})).unwrap(), b"[{}]");
     }
 
@@ -1749,24 +1680,16 @@ mod tests {
     #[test]
     fn a_ref_that_does_not_resolve_gives_no_answer() {
         for n in [
-            // A pointer at nothing, and one that is not a `#` pointer.
             serde_json::json!({"$ref": "#/components/schemas/Missing"}),
             serde_json::json!({"$ref": "other.json#/components/schemas/N"}),
-            // A pointer at no schema: the `null` of an empty YAML entry, and
-            // `false`, which no value satisfies.
             Value::Null,
             serde_json::json!(false),
-            // A chain that is still a `$ref` when its hops run out: N
-            // names itself.
             serde_json::json!({"$ref": "#/components/schemas/N"}),
         ] {
             assert_eq!(fake(n.clone()), None, "{n}");
         }
-        // `true` allows any value.
         assert_eq!(fake(serde_json::json!(true)), Some(serde_json::json!({})));
         let leaf = serde_json::json!({"type": "string", "enum": ["ok"]});
-        // From depth 0 a chain has 16 hops, the first the response's `$ref`
-        // to N: 16 reach the leaf, 17 do not.
         for (hops, want) in [(16, Some(serde_json::json!("ok"))), (17, None)] {
             let name = |i: usize| if i == 1 { "N".into() } else { format!("C{i}") };
             let mut schemas: Map<String, Value> = (1..hops)
@@ -1779,8 +1702,6 @@ mod tests {
             let v = fake_among(Value::Object(schemas), b"seed");
             assert_eq!(v, want, "{hops} hops");
         }
-        // Under 15 object wrappers the leaf's `$ref` is at depth 15, the
-        // deepest the generator goes.
         for wrappers in [14, 15] {
             let mut n = serde_json::json!({"$ref": "#/components/schemas/Leaf"});
             for _ in 0..wrappers {

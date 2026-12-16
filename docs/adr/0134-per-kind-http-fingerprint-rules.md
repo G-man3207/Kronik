@@ -52,6 +52,12 @@ different rules never meet. A request without rules is version 2, byte for
 byte as before. A version 2 request with lists, or a version 3 request
 whose lists are empty or not canonical, is invalid.
 
+For a secret header not excluded, hash the secret's name and version hash,
+plus the template in versions 2 and 3. Omit both wire fields for the version
+number so widening it does not change a match. A blob body contributes its
+identity digest: a `b3:` blob matches the same bytes inline, but a `b3s:`
+blob does not (M25 §7.2).
+
 **Matching.** A recording's fingerprint is always recomputed from the
 recording itself, never from the configuration now. A recovery re-run
 uses the configuration of the turn's recorded epoch, which is the

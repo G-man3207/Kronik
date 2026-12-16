@@ -536,7 +536,6 @@ mod tests {
         assert_eq!(id_of(&[first]), Some(RequestId::Number(7)));
         let last = r#"{"method":"m","params":{"id":1,"s":"a\"b},{\"id\":2"}, "id" : "req-2" }"#;
         assert_eq!(id_of(&[last]), Some(RequestId::String("req-2".into())));
-        // Fed in pieces, as a long line arrives.
         let pieces: Vec<String> = last.chars().map(String::from).collect();
         let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
         assert_eq!(id_of(&pieces), Some(RequestId::String("req-2".into())));

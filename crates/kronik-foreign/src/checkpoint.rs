@@ -1059,7 +1059,6 @@ mod tests {
         let tmp = f.checkpoints_dir("echo").join(".tmp-x");
         let id = container_id("echo");
 
-        // Before the pause the data and memory take 110 bytes, which fit.
         assert_eq!(f.checkpoint_bytes(&a, "echo").await.unwrap(), 110);
         let e = f
             .checkpoint_into(&a, "echo", 5, &tmp, Some(1000))
@@ -1075,7 +1074,6 @@ mod tests {
         );
         assert!(!tmp.join("data").exists(), "nothing was copied");
 
-        // A paused tree that fits is copied.
         std::fs::remove_file(&calls).unwrap();
         let c = f
             .checkpoint_into(&a, "echo", 5, &tmp, Some(5000))
@@ -1089,7 +1087,6 @@ mod tests {
                 .contains("checkpoint --image-path=")
         );
 
-        // A data directory that cannot be read is not copied.
         std::fs::remove_dir_all(&data).unwrap();
         std::fs::remove_file(&calls).unwrap();
         let e = f
@@ -1178,14 +1175,12 @@ mod tests {
                     true => symlink(&long, data.join(n)).unwrap(),
                 }
             }
-            // The blocks of the entries under `root`.
             let taken = |root: &Path| {
                 entries
                     .iter()
                     .map(|(n, _)| allocated(&root.join(n)))
                     .sum::<u64>()
             };
-            // The file, the entries' blocks and the memory.
             let need = 10 + taken(&data) + 100;
             assert_eq!(f.checkpoint_bytes(&a, "echo").await.unwrap(), need);
 

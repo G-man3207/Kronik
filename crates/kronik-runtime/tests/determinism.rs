@@ -357,7 +357,6 @@ async fn a_turn_without_room_in_the_pool_is_marked_as_not_run() {
             .contains("maximum concurrent limit of 1 for"),
         "{outcome:?}"
     );
-    // The caller ran, and so does a guest that fails on its own.
     assert!(
         caller.committed() && !caller.pool_exhausted,
         "{:?}",

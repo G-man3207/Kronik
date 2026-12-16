@@ -51,7 +51,6 @@ test("a webhook is forwarded signed, with the secret inserted by the host", asyn
   assert.equal(header("authorization"), "Bearer tok-123");
   assert.equal(header("idempotency-key")?.length, 64);
 
-  // The record stays readable.
   assert.equal((await host.http("GET", `/hooks/acme/${delivery.id}`)).json<Delivery>().status, "delivered");
   assert.equal((await host.http("GET", "/hooks/acme/nope")).status, 404);
 });

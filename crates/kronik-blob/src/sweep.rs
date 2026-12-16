@@ -130,9 +130,6 @@ impl BlobStore {
         options: SweepOptions,
     ) -> Result<SweepReport, BlobError> {
         let _one = self.sweep.running.lock().await;
-        // First the touch sequence, then the leases: a blob named after the
-        // first is skipped as touched, one named before is leased at the
-        // second or referenced by a record the roots read later.
         let start = self.touch_seq.load(Ordering::Acquire);
         let leased_at_start = if self.mutation == Some(Mutation::SweepIgnoresLeases) {
             BTreeSet::new()
@@ -247,8 +244,6 @@ impl BlobStore {
                     .await
                     .map_err(|e| BlobError::io("syncing a blob directory", e))?;
             }
-            // A later pass begins after every touch so far: these no longer
-            // matter.
             if !options.dry_run {
                 lock(&dir.gens).touched.retain(|_, seq| *seq > start);
             }

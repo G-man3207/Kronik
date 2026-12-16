@@ -216,8 +216,6 @@ fn rollback_by_replay_after_a_migration_restores_the_old_state() {
     assert!(rb.lsn > new_code_turn);
     assert_eq!(p.node.last_rebase().unwrap(), Some((rb.lsn, info.base_lsn)));
 
-    // The old code's state: no migrated key, schema version 0, n as the old
-    // code counts; the old code runs.
     assert_eq!(kv(p, "a", "schema"), None);
     assert_eq!(kv(p, "a", "n").as_deref(), Some("4"));
     let actor = p.node.store().db().actor("counter", "a").unwrap().unwrap();
@@ -234,10 +232,8 @@ fn rollback_by_replay_after_a_migration_restores_the_old_state() {
         None,
         "no migration under the old code"
     );
-    // Main's history is kept: the new code's turns are still in the log.
     let rec = p.rt.block_on(p.node.read_record(new_code_turn)).unwrap();
     assert!(rec.is_some());
-    // Nothing reached the world during the rebase (I7).
     assert_eq!(s.hits.load(Ordering::SeqCst), s.hits_after_promote);
     // A second rollback via replay of the same deployment is refused.
     let err =
@@ -269,7 +265,6 @@ fn the_rebased_state_is_rebuilt_from_the_log() {
     let before = s.p.node.store().state_hash().unwrap();
     drop(s);
 
-    // Restart.
     let p = Proc::start(dir.path());
     assert_eq!(p.node.store().state_hash().unwrap(), before);
     assert_eq!(kv(&p, "a", "n").as_deref(), Some("4"));
@@ -436,7 +431,6 @@ fn a_switch_that_cannot_pause_in_time_writes_nothing() {
         assert_eq!(err.code, ErrorCode::ProposalStale, "{err}");
         assert!(err.message.contains("max_pause"), "{err}");
         assert_eq!(s.p.node.last_rebase().unwrap(), None);
-        // Main runs as before.
         assert_eq!(http_body(&s.p.http("b", "increment", "")), "1");
         release.store(true, Ordering::SeqCst);
         stuck.join().unwrap();
@@ -519,7 +513,6 @@ fn no_turn_starts_with_old_code_after_a_rebase_switch() {
         wait_until("the rebase switch parks", || {
             hold.parked.load(Ordering::SeqCst) == 2
         });
-        // The switch is applied: main knows the rebase.
         let (switch_lsn, _) = p.node.last_rebase().unwrap().unwrap();
         let turn = scope.spawn(|| p.http("a", "increment", ""));
         hold.release.add_permits(1);
@@ -622,7 +615,6 @@ fn a_rerun_after_a_rebase_keeps_the_rebased_code_and_schema() {
         .1;
     assert_eq!(rerun.code_hash, hash("counter"));
     assert!(rerun.config_epoch >= done.epoch);
-    // The old code keeps running: an increment, no migration.
     p.http("c", "increment", "");
     assert_eq!(kv(&p, "c", "schema"), None);
 }
@@ -1448,13 +1440,11 @@ fn a_resume_that_cannot_prove_its_staged_turns_is_refused() {
         release.store(true, Ordering::SeqCst);
         stuck.join().unwrap();
     });
-    // Staged before the pause gave up.
     let staged = rebased_turns(&s.p, &r.id).len();
     assert!(staged > 0);
     let Setup { p, props, .. } = s;
     drop(props);
     drop(p);
-    // The record of what was staged is gone.
     std::fs::remove_dir_all(dir.path().join("branches").join(&r.id).join("log")).unwrap();
     let p = Proc::reopen(dir.path());
     let props = Proposals::open(p.node.clone(), dir.path().to_path_buf())
@@ -1883,7 +1873,6 @@ fn a_rebase_promote_dry_run_writes_and_changes_nothing() {
     let branch = dir.path().join("branches").join(&r.id);
     let before = files(&branch);
     let meta = p.rt.block_on(props.get(&r.id)).unwrap();
-    // Unapproved: the dry run answers APPROVAL_REQUIRED, without writing.
     let err =
         p.rt.block_on(props.promote(&r.id, audit(), true, p.owner()))
             .unwrap_err();
@@ -1923,7 +1912,6 @@ fn a_rebase_is_refused_below_the_disk_reserve() {
     let Setup { p, props, .. } = s;
     drop(props);
     drop(p);
-    // A reserve no disk has room for.
     let p = Proc::open(
         dir.path(),
         NodeConfig {
@@ -2120,7 +2108,6 @@ fn rebase_staging_keeps_to_the_disk_reserve() {
                 .approve(&r.id, audit(), false, None, None, s.p.owner()),
         )
         .unwrap();
-    // The fork's turns as staging takes them.
     let fork_turns: Vec<(Lsn, pb::TurnRecord, kronik_sched::Born)> = (r.fork_lsn + 1
         ..=s.p.node.applied_lsn() + 64)
         .filter_map(|lsn| {
@@ -2290,7 +2277,6 @@ fn a_rebase_switch_closes_the_connections_of_the_rebased_kind() {
     p.rt.block_on(props.promote(&rebase.id, audit(), false, p.owner()))
         .unwrap();
 
-    // On the wire: both closed with 1012 `rebase`.
     for t in [&ta, &tb] {
         assert_eq!(
             t.recording().closed,
@@ -2329,7 +2315,6 @@ fn a_rebase_switch_closes_the_connections_of_the_rebased_kind() {
             .count();
         assert_eq!(closes, 1, "{id}: exactly one close input");
     }
-    // New connections open as usual.
     let (_c, tc) = join_room(&p, "lobby", "cid");
     wait_until("the welcome", || tc.recording().frames.len() == 1);
     assert!(p.node.hub().live() >= 1);

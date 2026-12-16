@@ -524,7 +524,6 @@ pub(super) fn finish(out: PathBuf, mut bytes: Vec<u8>, input: &str) -> Result<Bu
 
 pub(super) fn summary(out: &Path, bytes: &[u8]) {
     let hash = blake3::hash(bytes).to_hex();
-    // Relative to the current directory when the component is inside it.
     let cwd = std::env::current_dir()
         .and_then(|d| d.canonicalize())
         .unwrap_or_default();
@@ -583,7 +582,6 @@ pub(super) fn hash_tree(
 
 fn leb128(mut n: usize, out: &mut Vec<u8>) {
     loop {
-        // Seven bits per byte, the high bit set on all but the last.
         let byte = (n & 0x7f) as u8;
         n >>= 7;
         if n == 0 {

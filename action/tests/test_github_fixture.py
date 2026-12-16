@@ -66,8 +66,6 @@ class GithubFixtureTest(unittest.TestCase):
         self.assertEqual(set(workflow["jobs"]), {"m21", "microvm-tools", "m20", "root"})
         self.assertEqual(workflow["jobs"]["m21"]["strategy"]["matrix"]["userns"], ["restricted", "lifted"])
         self.assertEqual(workflow["jobs"]["m20"]["needs"], "microvm-tools")
-        # A dispatch may run one milestone's proofs, or the root service's, alone;
-        # the default runs all.
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]["proofs"]
         self.assertEqual((inputs["options"], inputs["default"]), (["all", "m21", "m20", "root"], "all"))
         for name, job in [("m21", "m21"), ("microvm-tools", "m20"), ("root", "root")]:

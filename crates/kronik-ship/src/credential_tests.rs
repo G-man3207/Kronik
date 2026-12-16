@@ -60,7 +60,6 @@ async fn a_file_remote_has_no_credentials_to_resolve() {
     let remote = Remote::open(&format!("file://{}", directory.path().display()), None).unwrap();
     let resolved = remote.resolve_credentials().await.unwrap();
     assert_eq!(format!("{resolved:?}"), "RemoteCredentials(none)");
-    // And opening it with them is opening it.
     Remote::open_with(
         &format!("file://{}", directory.path().display()),
         None,
@@ -187,7 +186,6 @@ fn a_file_targets_failure_names_the_directory() {
     );
     assert_eq!(e.code(), "s3_not_found");
     assert!(e.target_dir().is_none() && e.hint().is_none());
-    // The directory itself is gone.
     std::fs::remove_dir(&target).unwrap();
     let gone = remote.store_error(missing_object());
     assert_eq!(gone.code(), "file");

@@ -766,7 +766,6 @@ fn a_kept_matcher_is_rebuilt_only_for_another_coverage() {
     let scrub = |plan| LogScrubber::compiled(plan).text("one two");
     assert_eq!(scrub(Some(matcher)), "[secret:needle] two");
     assert_eq!(scrub(Some(next.clone())), "one [secret:needle]");
-    // Without a matcher every field is withheld.
     assert_eq!(scrub(None), WITHHELD);
     // An inventory too large to build leaves the entry held as it was.
     let bytes = vec![b'x'; MAX_SECRET_PATTERN_BYTES + 1];

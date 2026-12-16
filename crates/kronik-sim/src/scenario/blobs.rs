@@ -627,12 +627,8 @@ impl World {
         let edges = self.blobs().map_or(0, |w| w.edges);
         if edges > 0 && self.work.below(100) < 35 {
             let me = self.work.below(u64::from(edges));
-            // Another edge actor.
             let peer = (me + 1 + self.work.below(u64::from(edges) - 1)) % u64::from(edges);
             let to = format!("e{peer}");
-            // An edge actor's blobs are its own (sizes of their own, so no
-            // other write lands on them): what keeps one is what this
-            // workload makes keep it.
             let own = || Op::Put {
                 size: 1 + self.work.below(70_000),
             };
@@ -984,7 +980,6 @@ impl World {
                     if erased_before {
                         self.st().blobs.erased_reads.1 += 1;
                     }
-                    // Erased only once its erasure has begun.
                     subject.is_some_and(|i| self.erasure_began(i))
                 }
                 _ => true,
@@ -1613,7 +1608,6 @@ impl World {
                 continue;
             }
             let state = kept.contains(hash);
-            // The last reference as the collector sees it: the index's.
             let last = node
                 .store()
                 .db()
@@ -1808,7 +1802,6 @@ impl World {
         };
         let holds = count("SELECT count(*) FROM blob_refs");
         let pins = count("SELECT count(*) FROM blob_pins");
-        // Timer turns that read the blob their message carried.
         let mut timer_reads = 0;
         let _ = node
             .reader()

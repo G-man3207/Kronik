@@ -650,7 +650,6 @@ impl Vm {
                         }
                         connected = connect_vmm_socket(env, &vm.api, &vm.cgroup) => {
                             match connected {
-                                // The probe sends nothing; the checks were made.
                                 Ok(_) => break,
                                 Err(Dial::Unavailable(_)) => {}
                                 Err(Dial::Refused(why)) => return Err(why),
@@ -1301,7 +1300,6 @@ mod tests {
             "12:cpu:/system.slice/kronik.service/kronik-foreign-ab\n",
             vm
         ));
-        // The daemon's own cgroup, a sibling, a child and a prefix are not the VM's.
         for other in [
             "0::/system.slice/kronik.service/daemon\n",
             "0::/system.slice/kronik.service\n",
@@ -1314,7 +1312,6 @@ mod tests {
         ] {
             assert!(!peer_is_in(other, vm), "{other:?}");
         }
-        // A trailing slash is the same cgroup; an empty one is nothing.
         assert!(peer_is_in("0::/a/b/\n", "/a/b"));
         assert!(!peer_is_in("0::/\n", ""));
         assert!(!peer_is_in("0::/\n", "/"));
@@ -1332,7 +1329,6 @@ mod tests {
             fault_message(br#"{"fault_message":"a\u001b[31m\nred\tb"}"#).unwrap(),
             "a [31m red b"
         );
-        // Long messages are cut, and anything else is no message at all.
         let long = format!(r#"{{"fault_message":"{}"}}"#, "x".repeat(1000));
         assert_eq!(fault_message(long.as_bytes()).unwrap().len(), 300);
         for none in [
@@ -1353,7 +1349,6 @@ mod tests {
         while !headers.ends_with(b"\r\n\r\n") {
             headers.push(socket.read_u8().await.unwrap());
         }
-        // The request has a body: read what the headers promise.
         let text = String::from_utf8_lossy(&headers).to_ascii_lowercase();
         let length: usize = text
             .lines()
@@ -1448,13 +1443,11 @@ mod tests {
         fs::create_dir(&jail).unwrap();
         let env = Env::real(tokio::runtime::Handle::current());
         let cgroup = own_cgroup();
-        // Nothing there yet: the VMM is still starting.
         let api = jail.join("api.sock");
         assert!(matches!(
             connect_vmm_socket(&env, &api, &cgroup).await,
             Err(Dial::Unavailable(_))
         ));
-        // A socket of the right user, in the right cgroup, is connected to.
         let listener = tokio::net::UnixListener::bind(&api).unwrap();
         assert!(connect_vmm_socket(&env, &api, &cgroup).await.is_ok());
         let (_stream, _) = listener.accept().await.unwrap();
@@ -1534,14 +1527,12 @@ mod tests {
         fs::create_dir(run.join("somebody-elses-directory")).unwrap();
         fs::create_dir(run.join("kronik-foreign-not-hex")).unwrap();
         fs::create_dir(run.join(format!("kronik-copy-{}", "a".repeat(15)))).unwrap();
-        // Ours by name, but a link and a file: not real directories.
         symlink(
             directory.path(),
             run.join(format!("kronik-foreign-{}", "b".repeat(32))),
         )
         .unwrap();
         fs::write(run.join(format!("kronik-copy-{}", "c".repeat(16))), b"x").unwrap();
-        // A real stale runtime directory with nothing durable in it.
         let stale = run.join(format!("kronik-copy-{}", "d".repeat(16)));
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join(".state.tmp"), b"half").unwrap();
@@ -1561,7 +1552,6 @@ mod tests {
                 .symlink_metadata()
                 .is_ok()
         );
-        // The link's target was not entered or removed.
         assert!(run.is_dir());
     }
 
@@ -1664,7 +1654,6 @@ mod tests {
             .join(format!("kronik-foreign-{}", "a".repeat(32)));
         let (root, output) = (parent.join("jail"), directory.path().join("out"));
         let cgroup = format!("/kronik-test-{}", std::process::id());
-        // Nothing left: every start finds nothing to do.
         reclaim(&env, &root, &output, &cgroup).await.unwrap();
         let group = crate::sys::cgroup_dir(&cgroup);
         if let Err(error) = fs::create_dir(&group) {
@@ -1774,7 +1763,6 @@ mod tests {
         if std::env::var_os(SWEEP_CHILD).is_none() {
             return;
         }
-        // Not close-on-exec, and with room between them.
         let held: Vec<File> = (0..3).map(|_| File::open("/dev/null").unwrap()).collect();
         let fds: Vec<i32> = held.iter().map(File::as_raw_fd).collect();
         std::mem::forget(held);

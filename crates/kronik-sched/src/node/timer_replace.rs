@@ -891,10 +891,6 @@ async fn a_rebase_reload_queues_an_overdue_timer_where_it_was_due() {
     let a = ActorRef::parse("counter/a").unwrap();
     let b = ActorRef::parse("counter/b").unwrap();
     let c = ActorRef::parse("counter/c").unwrap();
-    // The rebased state: timers 7 and 8 of `counter/a` due at 200 and 230,
-    // timer 7 of `counter/b` due at 300; to `counter/a`, a message sent at
-    // 100 and released at 120, and one sent at 150 and released at 250.
-    // Timer 7 of `counter/c`, due at 200, is moved to 260 below.
     for (key, id, due) in [("a", 7, 200), ("a", 8, 230), ("b", 7, 300), ("c", 7, 200)] {
         let timer = vec![schedule(id, due, "increment", "")];
         node.commit(turn(&format!("{key}-timer-{id}"), key, 1, timer))

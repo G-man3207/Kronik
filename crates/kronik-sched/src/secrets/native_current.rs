@@ -254,9 +254,6 @@ impl SecretRuntime {
             let mut links = false;
             for committed in batch {
                 let name = match &committed.record {
-                    // The applied record dirties its name through its own
-                    // LSN: reads of OTHER names keep serving under the
-                    // still-valid certificate prefix (the staging swap).
                     Record::SecretVersion(row)
                         if active(row) && !row.name.is_empty() && row.version != 0 =>
                     {

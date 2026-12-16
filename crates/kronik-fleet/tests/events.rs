@@ -1151,7 +1151,6 @@ async fn a_reprepare_after_a_rotation_gives_back_the_disclosed_batch() {
     assert_eq!(same, prepared);
     assert!(matches!(sink.deliver(&same, authorization.clone()).await,
         kronik_otel::follow::Delivery::Retry { code, .. } if code == "http_503"));
-    // A millisecond later, the retry's re-prepare.
     node.env()
         .clock
         .sleep(std::time::Duration::from_millis(2))
@@ -3299,7 +3298,6 @@ async fn actual_branch_headers_bind_event_identity_not_reader_head_or_feed_selec
     drop(producer);
     assert!(!records.is_empty());
 
-    // The same committed record bytes, each under a real branch header.
     let branches = ["main", "fork-original", "rebased-main"];
     let mut logs = Vec::new();
     for branch in branches {
@@ -3376,7 +3374,6 @@ async fn actual_branch_headers_bind_event_identity_not_reader_head_or_feed_selec
                     )
                     .unwrap()
                 );
-                // A different feed selection changes neither identity nor body.
                 assert_eq!(again.id, event.id);
                 assert_eq!(again.body().unwrap(), event.body().unwrap());
                 ids_per_record[index].push(event.id.clone());

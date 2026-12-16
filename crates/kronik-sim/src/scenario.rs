@@ -808,8 +808,6 @@ impl World {
             // The start deleted what an erasure left (M26 §9.3).
             self.check_erased_files(&node, &when).await;
         }
-        // The counter, unless every client opens connections; the room
-        // with the connections workload.
         let counter = self.cfg.connections.is_none_or(|w| w.first_client > 0);
         let wasi_http = self.cfg.effects.is_some_and(|fx| fx.wasi_http);
         let guests = [
@@ -1259,7 +1257,6 @@ impl World {
                 None => self.st().crashes < self.cfg.max_crashes,
             };
             if crash && self.st().clients_done < self.cfg.clients {
-                // The connections workload also stops the node gracefully.
                 if fatal.is_none()
                     && self
                         .cfg
@@ -1276,7 +1273,6 @@ impl World {
                 self.sleep(d).await;
                 self.start_node();
             } else if fatal == Some(current) {
-                // A fatal failure after the workload: restart to check.
                 self.crash();
                 self.start_node();
             }
@@ -1799,7 +1795,6 @@ impl World {
         type Turn = (Lsn, String, u64, Option<String>);
         let mut keys: BTreeMap<(String, String), Turn> = BTreeMap::new();
         let mut times: BTreeMap<ActorRef, u64> = BTreeMap::new();
-        // The LSN of each subject's latest erasure so far.
         let mut erased: BTreeMap<String, Lsn> = BTreeMap::new();
         let mut prev = 0;
         for c in &records {
@@ -1918,7 +1913,6 @@ impl World {
                 _ => {}
             }
         }
-        // Every request committed exactly once.
         let requests = self.st().requests;
         if keys.len() != requests {
             self.violation(format!(
@@ -1926,7 +1920,6 @@ impl World {
                 keys.len()
             ));
         }
-        // The materialized state equals a rebuild from the log.
         let rebuilt = match Self::new_store() {
             Ok(s) => s,
             Err(e) => return self.violation(e),

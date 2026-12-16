@@ -265,7 +265,6 @@ async fn a_secret_placeholder_reaches_the_gate_as_a_secret_header() {
             ("x-n".to_string(), FetchHeader::Text("2".into())),
         ]
     );
-    // Two placeholders in one value: not sent, a warning in the turn's log.
     let r = run(
         &p,
         "wfetch",
@@ -759,8 +758,6 @@ async fn blob_bodies_are_deterministic_under_random_latency() {
     // The request body went out as one blob; the guest never got it.
     assert_eq!(first.effects.len(), 1);
     assert_eq!(sent(&first.effects[0].1.body), (SIZE, true));
-    // One writer, of the body's bytes, finished; then the response's
-    // frames, each read once and in order.
     let store = &first.store;
     assert_eq!(store[0], "create 1 None");
     let written: u64 = store
@@ -847,7 +844,6 @@ async fn a_request_body_above_the_threshold_becomes_a_blob() {
         );
         assert_eq!(r.store.iter().any(|e| e.starts_with("create")), as_blob);
     }
-    // Without blobs the inline limit holds.
     let text = format!("POST http://big.example/echo\nsize={}", (1 << 20) + 1);
     let r = run_blobs(&p, "wbig", &text, limits, seed(1), false, |_| {}).await;
     assert!(

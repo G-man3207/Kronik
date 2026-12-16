@@ -1648,7 +1648,6 @@ mod tests {
         let (init_args, _, _) = init.init_args(&matches).unwrap();
         assert!(init_args.rootless && !init_args.root);
         assert!(parse(&["--init", "--root", "--rootless"]).is_err());
-        // --root without --init stays refused, as before.
         assert!(parse(&["--root"]).is_err());
     }
 

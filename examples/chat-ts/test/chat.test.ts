@@ -28,7 +28,6 @@ test("messages posted over HTTP are numbered and read back after a sequence numb
   ]);
   const after = (await host.http("GET", "/chat/lobby/messages?after=1&limit=10")).json<{ messages: ChatMessage[]; last: number }>();
   assert.deepEqual(after.messages.map((x) => x.seq), [2]);
-  // Rooms are separate actors.
   assert.deepEqual((await host.http("GET", "/chat/other/messages")).json(), { messages: [], last: 0 });
 });
 

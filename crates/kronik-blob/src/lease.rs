@@ -192,7 +192,6 @@ mod tests {
         assert!(leases.is_leased(&a) && leases.is_leased(&b));
         assert_eq!(leases.leased().len(), 2);
         drop(turn);
-        // A clone keeps the lease.
         assert!(leases.is_leased(&a));
         drop(shared);
         assert!(!leases.is_leased(&a));
@@ -200,7 +199,6 @@ mod tests {
         let replay = leases.floor("replay", 40);
         let _other = leases.floor("proposal", 12);
         assert_eq!(leases.lowest_floor(), Some(12));
-        // Not renewed for longer than the TTL: no longer a root.
         clock.0.store(301, Ordering::Relaxed);
         replay.renew();
 

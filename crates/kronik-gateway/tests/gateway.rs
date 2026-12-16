@@ -247,7 +247,6 @@ async fn the_subject_from_a_header_or_jwt_tags_the_root_input() {
             .all(|h| h.value.as_ref().unwrap().subject.as_deref() == Some("user:123"))
     );
 
-    // Without the header, the input carries no subject.
     let http = recorded(
         &by_header
             .handle(post("/counter/a/increment", None, b""))
@@ -635,7 +634,6 @@ async fn timeout_then_retry_gives_one_turn_and_the_same_response() {
         let gw = Gateway::new(node.clone(), GatewayConfig::default());
         tokio::spawn(async move { gw.handle(post("/counter/a/spin", None, b"")).await })
     };
-    // Wait until the spinning turn runs.
     while node
         .probe
         .turns_run
@@ -891,7 +889,6 @@ async fn previews_answer_on_the_prefix_only_without_a_preview_domain() {
         .handle(at("/counter/a/increment", "x.v-1.p.example"))
         .await;
     assert_eq!((r.status, code(&r).as_str()), (404, "PREVIEW_NOT_FOUND"));
-    // None of it reached main.
     assert!(node.store().db().actor("counter", "a").unwrap().is_none());
 }
 
@@ -958,7 +955,6 @@ async fn a_request_held_when_the_leadership_goes_answers_not_leader() {
         .expect("answered when the node stopped")
         .unwrap();
     assert_eq!((held.status, code(&held)), (503, "NOT_LEADER".to_string()));
-    // A request after the stop is refused the same way.
     let after = gw
         .handle(post("/counter/b/increment", Some("k2"), b""))
         .await;

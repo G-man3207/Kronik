@@ -115,9 +115,6 @@ def is_fork(pr):
     return not head or head.get("full_name") != base.get("full_name")
 
 
-# Install
-
-
 def download(url):
     try:
         with urllib.request.urlopen(url, timeout=120) as response:
@@ -268,9 +265,6 @@ def timeout_seconds():
             f"input timeout must be a number with ms, s, m, h or d, such as 45m, not {inp('timeout')!r}"
         )
     return int(m[1]) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
-
-
-# kronik
 
 
 def kronik(*args, as_json=True):
@@ -441,9 +435,6 @@ def report(r, body):
     print(body)
 
 
-# GitHub
-
-
 def github(method, path, body=None):
     url = env("GITHUB_API_URL", "https://api.github.com").rstrip("/") + path
     request = urllib.request.Request(
@@ -486,9 +477,6 @@ def upsert_comment(repo, number, body):
             break
         page += 1
     github("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
-
-
-# Commands
 
 
 def propose(event):

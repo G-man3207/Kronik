@@ -70,7 +70,6 @@ async fn rebase_endpoints() {
     let epoch = v["deployment"]["epoch"].as_u64().unwrap();
     assert_eq!(increment(&api).await["reply"]["text"], "3");
 
-    // Refusals: an unknown epoch, isolated replay alone.
     let path = format!("/v1/deployments/{epoch}/rebase");
     let (s, v) = call(
         &api,
@@ -97,7 +96,6 @@ async fn rebase_endpoints() {
         "{v}"
     );
 
-    // A dry run, then the rebase proposal.
     let (s, v) = call(
         &api,
         "POST",

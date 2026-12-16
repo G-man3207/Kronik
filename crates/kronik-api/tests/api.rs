@@ -34,7 +34,6 @@ async fn endpoints() {
         );
     }
 
-    // Dry run writes nothing.
     let (s, v) = call(
         &api,
         "POST",
@@ -206,7 +205,6 @@ async fn next_is_set_only_when_another_row_follows() {
             .collect()
     };
 
-    // Two actors: a page of two is the last, a page of one is not.
     let v = get("/v1/actors?limit=2".into()).await;
     assert_eq!(ids(&v, "actors", "key"), ["a", "b"]);
     assert_eq!(v["next"], Value::Null, "{v}");
@@ -216,7 +214,6 @@ async fn next_is_set_only_when_another_row_follows() {
     assert_eq!(ids(&v, "actors", "key"), ["b"]);
     assert_eq!(v["next"], Value::Null, "{v}");
 
-    // Two dead letters, the same.
     let v = get("/v1/dead-letters".into()).await;
     let letters = ids(&v, "dead_letters", "id");
     assert_eq!((letters.len(), &v["next"]), (2, &Value::Null), "{v}");
@@ -229,7 +226,6 @@ async fn next_is_set_only_when_another_row_follows() {
     assert_eq!(ids(&v, "dead_letters", "id"), letters[1..]);
     assert_eq!(v["next"], Value::Null, "{v}");
 
-    // counter/a's turns: a page of all of them is the last.
     let v = get("/v1/actors/counter/a/history".into()).await;
     let turns = ids(&v, "turns", "turn_id");
     let n = turns.len();
@@ -321,7 +317,6 @@ async fn a_log_read_is_corrupt_only_when_the_record_is() {
         assert!(!v.to_string().contains("Stop the daemon"), "{path}: {v}");
     }
 
-    // Back, with every byte inverted: the entry fails its check.
     for seg in &segs {
         let mut bytes = std::fs::read(seg.with_extension("moved")).unwrap();
         bytes.iter_mut().for_each(|b| *b = !*b);
@@ -378,7 +373,6 @@ async fn m2_endpoints() {
         "kronik grant counter http:127.0.0.1 --reason '...'"
     );
 
-    // Grants.
     let (s, v) = call(
         &api,
         "POST",
@@ -450,7 +444,6 @@ async fn m2_endpoints() {
         (403, Some("CAPABILITY_NOT_GRANTED"))
     );
 
-    // Limits.
     let (s, v) = call(
         &api,
         "POST",
@@ -563,7 +556,6 @@ async fn m2_endpoints() {
         (404, Some("SECRET_NOT_FOUND"))
     );
 
-    // Orphans and timers.
     call(
         &api,
         "POST",
@@ -629,7 +621,6 @@ async fn m3_endpoints() {
         assert_eq!(s, 200, "{v}");
     }
 
-    // A fork at the deployment, new code in it, replay, diff.
     let (s, v) = call(
         &api,
         "POST",
@@ -706,7 +697,6 @@ async fn m3_endpoints() {
     assert_eq!(v["reply"]["text"], "8", "{v}");
     let fork_turn = v["turn_id"].as_str().unwrap().to_owned();
     assert!(fork_turn.starts_with("try:"));
-    // The fork's turn is in the fork's log.
     let (s, v) = call(&api, "GET", &format!("/v1/turns/{fork_turn}"), Value::Null).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["turn_id"], fork_turn.as_str());
@@ -720,7 +710,6 @@ async fn m3_endpoints() {
     assert_eq!((s, &v["turn"]["turn_id"]), (200, &json!(fork_turn)), "{v}");
     let (s, _) = call(&api, "GET", "/v1/turns/try:999999", Value::Null).await;
     assert_eq!(s, 404);
-    // Main is untouched.
     let (_, v) = call(&api, "GET", "/v1/actors/counter/a", Value::Null).await;
     let n = v["state"]
         .as_array()
@@ -731,7 +720,6 @@ async fn m3_endpoints() {
         .clone();
     assert_eq!(n, "3");
 
-    // Trace: a forward and the increment it caused.
     let (s, v) = call(
         &api,
         "POST",
@@ -766,10 +754,8 @@ async fn m3_endpoints() {
     assert_eq!(v["ancestors"][0]["turn_id"], root.as_str());
     assert_eq!(v["root"]["lsn"], v["ancestors"][0]["lsn"]);
 
-    // Policy: defaults, test, set.
     let (_, v) = call(&api, "GET", "/v1/policy", Value::Null).await;
     assert_eq!(v["default"], true);
-    // Review W-M5: `policy show` shows the guards in force.
     assert_eq!(v["default_guards"], true, "{v}");
     assert_eq!(v["guards"][0]["name"], "error-rate-up", "{v}");
     assert_eq!(v["guards"][0]["action"], "rollback", "{v}");
@@ -830,7 +816,6 @@ async fn m3_endpoints() {
         "{v}"
     );
 
-    // Propose under the stricter policy: approval, then promote.
     let (s, v) = call(
         &api,
         "POST",
@@ -924,7 +909,6 @@ async fn m3_endpoints() {
         (404, Some("PROPOSAL_NOT_FOUND"))
     );
 
-    // Rollback, and an unknown epoch.
     let (s, v) = call(
         &api,
         "POST",

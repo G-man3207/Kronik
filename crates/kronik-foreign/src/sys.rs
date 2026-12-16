@@ -3702,8 +3702,6 @@ int main(void) {
             let error = open_socket_entry(dir.path(), name, me).unwrap_err();
             assert_ne!(error.kind(), io::ErrorKind::NotFound, "{name}: {error}");
         }
-        // Another user's socket, a missing entry, and names that are not plain
-        // (one with a NUL byte included): refused before any system call.
         let error = open_socket_entry(dir.path(), "moved.sock", me + 1).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         let error = open_socket_entry(dir.path(), "absent.sock", me).unwrap_err();

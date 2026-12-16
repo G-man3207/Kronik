@@ -57,7 +57,9 @@ reruns this evaluation. `kronik-policy` fills the gaps:
   the `serde_json::Value` (`json.rs`), which borrows instead of copying: JSON
   integers are `int` (`uint` above `i64::MAX`), other numbers `double`,
   objects a map that iterates its keys in the JSON object's order. Lists are
-  the crate's own lists, so they compare with list literals.
+  the crate's own lists, so they compare with list literals. If `serde_json`'s
+  `arbitrary_precision` feature admits a number outside all three numeric
+  ranges, it binds as `double` NaN rather than a finite value.
 - **Determinism.** Map literals (`{…}`) are rejected at parse time, since
   CEL would iterate them in hash order. Every map a rule sees is the diff's,
   so every evaluation of a rule set against a diff gives the same
@@ -82,8 +84,10 @@ reruns this evaluation. `kronik-policy` fills the gaps:
   under `cargo test --release`. Realistic rules nest 3 to 5 levels; the
   default rules nest 3.
 - **Panics.** Parse errors are formatted by `kronik-policy`, not by
-  `ParseError`'s `Display`. Parsing and evaluation run under `catch_unwind`:
-  a panic in the crate fails that rule (a parse error, or an evaluation error
+  `ParseError`'s `Display`. For the parser's recursion error we name the
+  nesting limit and what counts toward it. Parsing and evaluation run under
+  `catch_unwind` with a fresh parser or context on each call, so a panic in
+  the crate fails that rule (a parse error, or an evaluation error
   that fires with at least `require_approval`) rather than the daemon, as long
   as panics unwind.
 - **Compile once.** `RuleSet::parse_toml` compiles every `when`, so syntax

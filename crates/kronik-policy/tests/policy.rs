@@ -1,7 +1,6 @@
 //! Rule sets: parsing, the default rules, outcomes and their JSON form
 //! (docs/design/m3-fork.md §7).
 
-// Test helpers outside #[test] functions may unwrap too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kronik_policy::{
@@ -38,7 +37,6 @@ fn rules_toml(rules: &[(&str, &str, &str)]) -> String {
     rules
         .iter()
         .map(|(name, when, action)| {
-            // A JSON string is a valid TOML basic string.
             let when = serde_json::to_string(when).unwrap();
             format!("[[rule]]\nname = \"{name}\"\nwhen = {when}\naction = \"{action}\"\n\n")
         })
@@ -100,8 +98,6 @@ fn every_fixture_gives_its_expected_policy_under_the_default_rules() {
 
 #[test]
 fn the_default_rules_match_the_documented_fixture() {
-    // The documented default rules are kept as a fixture, byte for byte. The
-    // same block appears in the build brief's "Standardregler" section.
     let block = include_str!("fixtures/default-rules.toml");
     assert_eq!(DEFAULT_RULES_TOML, block);
 
@@ -130,8 +126,6 @@ fn the_default_rules_match_the_documented_fixture() {
 #[test]
 fn payments_must_be_exact_fires_on_one_target_when_total_confidence_is_above_99_percent() {
     let mut diff = fixture_named("diff-approximate-payments.json");
-    // Thousands of exact calls to another target hide 4 approximate payments
-    // in the totals.
     diff["grounding"].as_array_mut().unwrap().insert(
         0,
         json!({"kind": "http.fetch", "method": "GET", "host": "api.example.com",
@@ -152,7 +146,6 @@ fn payments_must_be_exact_fires_on_one_target_when_total_confidence_is_above_99_
     );
     assert_eq!(evaluation.errors, []);
 
-    // The same diff with exact payments passes.
     diff["grounding"][1]["exact"] = json!(124);
     diff["grounding"][1]["approximate"] = json!(0);
     assert_eq!(RuleSet::defaults().evaluate(&diff).outcome, Action::Allow);
@@ -211,9 +204,6 @@ fn a_removed_payment_call_needs_the_effects_section() {
         ]
     );
 
-    // The payment call is replaced by another target's call at its ordinal.
-    // The pair is `changed`, the host is the successor's, and only the
-    // complete counts still see that an external effect moved.
     diff["effects"] = json!({
         "added": 0,
         "removed": 0,
@@ -258,8 +248,6 @@ fn a_rule_can_judge_one_kind_of_a_system_diff() {
         fired(&evaluation),
         [("notes-untouched", Action::RequireApproval)]
     );
-    // A diff from before M9 has no `kinds`: the rule errs, which counts as
-    // firing with at least require_approval.
     let old = fixture_named("diff-identity.json");
     let evaluation = rules.evaluate(&old);
     assert_eq!(evaluation.outcome, Action::RequireApproval);
@@ -311,7 +299,6 @@ fn the_strictest_action_among_fired_rules_wins() {
         assert_eq!(evaluation.outcome, *outcome, "{actions:?}");
         assert_eq!(evaluation.fired.len(), actions.len(), "{actions:?}");
     }
-    // Rules that don't fire count for nothing.
     let evaluation =
         rule_set(&[("off", "false", "deny"), ("on", "true", "require_approval")]).evaluate(&diff);
     assert_eq!(evaluation.outcome, Action::RequireApproval);
@@ -398,11 +385,9 @@ fn a_rule_that_fails_to_evaluate_fires_with_at_least_require_approval() {
         ]
     );
 
-    // An erroring `allow` rule alone requires approval.
     let evaluation = rule_set(&[("broken", "diff.nope", "allow")]).evaluate(&diff);
     assert_eq!(evaluation.outcome, Action::RequireApproval);
 
-    // A diff that is not an object fails every rule that reads it.
     let evaluation = RuleSet::defaults().evaluate(&Value::Null);
     assert_eq!(evaluation.outcome, Action::Deny);
     assert_eq!(evaluation.errors.len(), 6);
@@ -448,7 +433,6 @@ fn an_evaluation_renders_as_the_specified_json() {
 /// rules: not with the defaults, not with no rules at all; a `deny` stays.
 #[test]
 fn pii_masked_turns_need_at_least_an_approval() {
-    // The identity fixture is `allow` under the defaults; masked, it is not.
     let (mut diff, _) = fixture(&repo_path("docs/design/fixtures/diff-identity.json"));
     assert_eq!(RuleSet::defaults().evaluate(&diff).outcome, Action::Allow);
     diff["summary"]["pii_masked"] = json!(8);
@@ -471,7 +455,6 @@ fn pii_masked_turns_need_at_least_an_approval() {
     assert_eq!(denied.outcome, Action::Deny);
     diff["summary"]["pii_masked"] = json!(0);
     assert_eq!(rule_set(&[]).evaluate(&diff).fired, []);
-    // Identical turns of changed code that read pseudonyms count too.
     diff["summary"]["pii_masked"] = json!(1);
     diff["summary"]["pii_unverified"] = json!(2);
     let e = rule_set(&[]).evaluate(&diff);
@@ -614,7 +597,6 @@ fn guards_parse_next_to_rules_and_default_when_absent() {
     );
     assert!(eval.errors.is_empty());
 
-    // No `guard` key: the defaults, which parse.
     let defaults = RuleSet::parse_toml(DEFAULT_GUARDS_TOML).unwrap();
     assert_eq!(
         RuleSet::defaults().effective_guards(),
@@ -690,7 +672,6 @@ fn an_empty_guard_list_means_no_guards() {
             .fired
             .is_empty()
     );
-    // Rules only: the defaults still apply.
     let set = RuleSet::parse_toml("[[rule]]\nname = \"r\"\nwhen = \"true\"\naction = \"allow\"\n")
         .unwrap();
     assert!(!set.has_guard_key);
@@ -708,7 +689,6 @@ fn a_guard_that_errors_does_not_fire_and_guard_errors_name_the_guard() {
     assert_eq!(eval.errors.len(), 1);
     assert_eq!(eval.errors[0].name, "broken");
 
-    // Review W-M2: a guard sees `guard`; one that names `diff` is refused.
     let error = parse_error(
         "[[guard]]\nname = \"g\"\nwhen = \"diff.summary.turns > 0\"\naction = \"alert\"\n",
     );

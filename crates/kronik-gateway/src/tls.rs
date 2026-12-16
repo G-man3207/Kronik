@@ -771,7 +771,6 @@ mod tests {
     /// would have re-ordered as soon as it was installed (#1906).
     #[test]
     fn a_certificate_is_renewed_at_the_last_third_of_a_short_life() {
-        // 90 days and longer keep the margin.
         for days in [90, 180, 365, 5 * 365] {
             assert_eq!(
                 issued_for(days * DAY).renew_at(),
@@ -779,10 +778,8 @@ mod tests {
                 "{days} days"
             );
         }
-        // A day is renewed after 16 hours, five minutes after 200 seconds.
         assert_eq!(issued_for(DAY).renew_at(), issued() + 16 * HOUR);
         assert_eq!(issued_for(299 * SECOND).renew_at(), issued() + 200 * SECOND);
-        // One with 90 days left is still renewed 30 days before it expires.
         let half_a_year = issued_for(180 * DAY);
         assert!(!half_a_year.due_at(issued() + 90 * DAY));
         assert!(!half_a_year.due_at(issued() + 150 * DAY - SECOND));
@@ -808,7 +805,6 @@ mod tests {
         let day = issued_for(DAY);
         assert_eq!(time_until_renewal(day, issued()), 12 * HOUR);
         assert_eq!(time_until_renewal(day, issued() + 12 * HOUR), 4 * HOUR);
-        // Due or past: a minute.
         for (validity, now) in [
             (five_minutes, issued() + 200 * SECOND),
             (five_minutes, issued() + 5 * MINUTE),
@@ -936,7 +932,6 @@ mod tests {
             let (cert, other_cert) = (self_signed(&key).pem(), self_signed(&other).pem());
             let secret = key.serialize_pem();
             assert!(parse_pem(cert.as_bytes(), secret.as_bytes()).is_ok());
-            // The certificate replaced without its key, and the reverse.
             refused(&cert, &other.serialize_pem());
             refused(&other_cert, &secret);
             // A chain from the CA: the leaf comes first.
@@ -980,7 +975,6 @@ mod tests {
             Some(&leaf_of(&first_pem))
         );
 
-        // The certificate renewed, the key not yet; then the other way round.
         std::fs::write(&cert, &renewed_pem).unwrap();
         reload(&resolver, &cert, &key);
         assert_eq!(served(&resolver), installed);
@@ -989,7 +983,6 @@ mod tests {
         reload(&resolver, &cert, &key);
         assert_eq!(served(&resolver), installed);
 
-        // Both replaced: the renewal is picked up.
         std::fs::write(&cert, &renewed_pem).unwrap();
         reload(&resolver, &cert, &key);
         let now = served(&resolver);

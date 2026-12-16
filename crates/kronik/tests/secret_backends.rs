@@ -57,8 +57,6 @@ const MASTER_KEY: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
 const VALUE_1: &str = "needle-one-5f3a9c21e7b04d68";
 const VALUE_2: &str = "needle-two-91d0c4a7236be5f0";
 
-// ------------------------------------------------------- the target of fetches
-
 struct TargetState {
     seen: Vec<Req>,
     released: bool,
@@ -137,8 +135,6 @@ impl Target {
         self.state.1.notify_all();
     }
 }
-
-// -------------------------------------------------------------------- daemon
 
 impl Daemon {
     /// Starts `kronik serve` on `dir` with the master key of the tests, the
@@ -450,8 +446,6 @@ struct SecretVersion {
     phase: String,
 }
 
-// ------------------------------------------------------------------- the log
-
 /// The `SecretVersion` records of `name` that describe a usable value.
 fn recorded_versions(records: &[Record], name: &str) -> Vec<pb::SecretVersion> {
     records
@@ -489,8 +483,6 @@ fn hmac_secret_refs(records: &[Record]) -> Vec<pb::SecretRef> {
         })
         .collect()
 }
-
-// ----------------------------------------------------------------- needles
 
 /// The forms in which a value could sit in a file or an answer.
 fn forms(value: &str) -> Vec<Vec<u8>> {
@@ -549,8 +541,6 @@ fn hmac_hex(key: &[u8], data: &[u8]) -> String {
     kronik_core::ids::hex(&kronik_effects::crypto::hmac_sha256(key, data))
 }
 
-// ---------------------------------------------------------------- fixtures
-
 /// A daemon with `counter` deployed, `secret:stripe` granted to it, and the
 /// name `stripe` linked to `secret/payments#stripe` (KV version 1 holds
 /// `VALUE_1`); the first HMAC turn has not run.
@@ -576,8 +566,6 @@ fn linked() -> Linked {
 fn hash8(hash: &str) -> &str {
     &hash[..8]
 }
-
-// ------------------------------------------------------------------- tests
 
 /// The helpers of the tests are not vacuous: the needle search finds a value
 /// as it is, in hex and in base64, in nested files and in an answer.
@@ -606,8 +594,6 @@ fn the_needle_search_works() {
     );
     assert!(files_with(dir.path(), VALUE_2).is_empty());
 
-    // An answer that holds the value, in any form, fails the search; one that
-    // does not, passes.
     assert_no_needle(dir.path(), &["nothing here".to_owned()], &[VALUE_2]);
     for form in forms(VALUE_2) {
         let answer = format!("{{\"text\":\"{}\"}}", String::from_utf8(form).unwrap());
@@ -628,7 +614,6 @@ fn an_external_secret_gets_the_built_in_version_hash_and_its_value_stays_out_of_
         "the link fetched the reference once"
     );
 
-    // A turn uses it in an HMAC, with the value the backend holds.
     let turn = d.send("counter/h", "hmac", "stripe\npayload");
     assert_eq!(turn["outcome"]["kind"], "committed", "{turn}");
     assert_eq!(
@@ -672,7 +657,6 @@ fn an_external_secret_gets_the_built_in_version_hash_and_its_value_stays_out_of_
     );
     assert_eq!(set["secret"]["version"], 1, "{set}");
     assert_eq!(set["secret"]["version_hash"], logged, "{set}");
-    // `secret history` and `secret list` say it too.
     let versions = d.versions("stripe");
     assert_eq!(versions.len(), 1);
     assert_eq!(
@@ -913,7 +897,6 @@ fn committed_messages(dir: &Path, actor: &str, name: &str) -> usize {
 fn a_crash_re_run_of_a_reveal_gets_the_recorded_version_and_waits_while_the_backend_is_down() {
     let (Linked { mut d, bao, dir }, target) = linked_with_leaky();
 
-    // A turn reveals version 1 and has a fetch in flight with its value.
     reveal_in_flight(&d, &target, "leaky/a");
     target.wait_for("/hang", 1);
     assert_eq!(
@@ -921,7 +904,6 @@ fn a_crash_re_run_of_a_reveal_gets_the_recorded_version_and_waits_while_the_back
         format!("/hang?key={VALUE_1}"),
         "the first attempt went out with version 1"
     );
-    // The secret rotates while it is in flight, then the daemon dies.
     assert_eq!(bao.put("payments", "stripe", VALUE_2), 2);
     assert_eq!(d.refresh("stripe"), 2);
     d.kill9();
@@ -978,7 +960,6 @@ fn a_crash_re_run_of_a_reveal_gets_the_recorded_version_and_waits_while_the_back
     let turns = vec![rerun["turn_id"].as_str().unwrap().to_owned()];
     let answers = d.answers(&["leaky/a", "counter/a"], &turns);
     assert_no_needle(dir.path(), &answers, &[VALUE_1, VALUE_2]);
-    // The crash left the turn open; the re-run has closed it.
     assert_closed_when_quiet(&d, "after the crash re-run of a reveal");
 }
 
@@ -1059,7 +1040,6 @@ fn a_crash_re_run_of_a_reveal_fails_with_secret_version_gone_when_the_backend_de
     );
     // I8: neither value is in any file.
     assert_no_needle(dir.path(), &[], &[VALUE_1, VALUE_2]);
-    // The crash left the turn open; recovery has closed it as failed.
     assert_closed_when_quiet(&d, "after the failed re-run of a reveal");
     // The operator finds the cause in the log: the line names the recorded
     // version, and its reason is the word the metric and `kronik secret
@@ -1270,7 +1250,6 @@ fn a_restored_node_lacking_an_external_version_is_repaired_with_its_value() {
     let mut d = Daemon::start_with(&a, Some(&bao), "2s", &ship);
     d.deploy("counter.wasm");
     d.grant("counter", "secret:stripe", None);
-    // A snapshot, once `ship.json` says that the bucket has it.
     let snapshot = |d: &Daemon| {
         let taken = d.mutate(
             "POST",
@@ -1373,7 +1352,6 @@ fn a_restored_node_lacking_an_external_version_is_repaired_with_its_value() {
     assert_eq!(repaired.json()["secret"]["version"], 1, "{repaired:?}");
     assert_eq!(repaired.json()["inventory_complete"], true, "{repaired:?}");
 
-    // The same daemon answers the reads that scrub, with the placeholder.
     let inspected = d.get("/v1/actors/counter/s");
     let shown = inspected["state"]
         .as_array()
@@ -1435,7 +1413,6 @@ fn the_scrubbing_of_a_revealed_value_survives_a_restart() {
     assert_eq!(d.refresh("stripe"), 2);
     d.kill9();
 
-    // The backend is down, so the value of version 1 is not to be had.
     bao.set_mode(Mode::Unavailable);
     d = Daemon::start(dir.path(), Some(&bao), "1s");
     for path in [
@@ -1450,7 +1427,6 @@ fn the_scrubbing_of_a_revealed_value_survives_a_restart() {
         assert!(!v.to_string().contains(VALUE_1), "{path}: {v}");
     }
 
-    // The backend is back, and the node scrubs again.
     bao.set_mode(Mode::Up);
     let inspect = d.get("/v1/actors/counter/a");
     let revealed = inspect["state"]
@@ -1485,7 +1461,6 @@ fn a_backend_that_hangs_stops_only_the_turns_that_need_its_secrets() {
     bao.set_mode(Mode::Hang);
     d = Daemon::start(dir.path(), Some(&bao), "1s");
 
-    // Turns without a secret commit, each within a moment.
     let before = committed_messages(dir.path(), "counter/a", "increment");
     for _ in 0..5 {
         let started = Instant::now();
@@ -1521,7 +1496,6 @@ fn a_backend_that_hangs_stops_only_the_turns_that_need_its_secrets() {
     let outcome = sent.last().and_then(|t| t.outcome.as_ref()).unwrap();
     assert_eq!(outcome.kind, pb::OutcomeKind::Failed as i32, "{outcome:?}");
     assert_eq!(open_turns(dir.path()), 0, "the aborted turn was left open");
-    // The rebuild that cannot hold version 1 says which version it is.
     d.wait_until("the rebuild warning to name the version", |d| {
         d.log()
             .contains("failed_version=stripe@v1 on bao: the secret backend is unavailable")
@@ -1558,8 +1532,6 @@ fn a_backend_that_hangs_stops_only_the_turns_that_need_its_secrets() {
     );
     assert_closed_when_quiet(&d, "a backend that hangs");
 }
-
-// ------------------------------------------------ a turn without its secret
 
 /// One request to the gateway: the status and the body.
 fn gateway(addr: &str, path: &str, body: &str, key: Option<&str>) -> (u16, String) {
@@ -1672,7 +1644,6 @@ fn restart(linked: &mut Linked) -> String {
 #[test]
 fn a_turn_that_cannot_get_its_secret_leaves_no_open_turn() {
     let (l, target, gw) = after_a_restart_with_the_backend_down("idempotency-keyed");
-    // Through the gateway, and an operator's `send`.
     let (status, body) = gateway(&gw, "/counter/h/fetch", &fetch_spec(&target), Some("K-1"));
     println!(
         "gateway: {status} {}",
@@ -1891,7 +1862,6 @@ fn a_fork_replays_the_secret_errors_that_production_recorded() {
         "the request had no credential"
     );
 
-    // The backend returns; so does the coverage that the reads need.
     bao.set_mode(Mode::Up);
     std::thread::sleep(Duration::from_secs(7));
     d.settle();
@@ -2111,8 +2081,6 @@ fn a_name_whose_backend_is_no_longer_configured_ends_the_effect_and_the_log_says
     assert_closed_when_quiet(&d, "a backend that is no longer configured");
 }
 
-// ------------------------------------------- a fork and a name that is linked
-
 /// A message into a fork that makes `counter/h` HMAC `payload` with `secret`:
 /// the status, the body, and the effect the fork recorded for it.
 fn fork_hmac(d: &Daemon, fork: &str, secret: &str) -> (u16, Value) {
@@ -2325,7 +2293,6 @@ fn a_foreign_actor_gets_a_linked_name_through_the_resolver() {
     }
     past_the_secrets("built-in, backend down", add(&d, "plain"));
 
-    // Unlinked again: the built-in store's name, as before.
     bao.set_mode(Mode::Up);
     std::thread::sleep(Duration::from_secs(6));
     d.mutate(

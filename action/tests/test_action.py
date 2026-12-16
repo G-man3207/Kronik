@@ -69,7 +69,6 @@ class FakeGitHub(BaseHTTPRequestHandler):
         elif self.command == "GET" and url.path == f"/repos/{REPO}/pulls/7":
             status, out = 200, {"number": 7, "head": {"sha": s.head}}
         elif self.command == "GET" and url.path == f"/repos/{REPO}/actions/runs/42/approvals":
-            # An int is an error status; anything else the answer.
             status, out = (s.approvals, {"message": "nope"}) if isinstance(s.approvals, int) else (200, s.approvals)
         elif self.command == "GET" and url.path == f"/repos/{REPO}/actions/workflows/kronik.yml/runs":
             assert query["branch"] == ["main"] and query["event"] == ["push"], query
@@ -490,7 +489,6 @@ class ProposeTest(ActionTest):
                 for text in (self.gh.comments[-1]["body"], check["output"]["summary"], (self.tmp / "summary.md").read_text()):
                     self.assertIn("The summary of proposal `p-1` could not be read: `UNAVAILABLE`: UNAVAILABLE happened", text)
                     self.assertIn("Hint: a hint", text)
-        # An error without a hint leaves no hint line.
         p, _ = self.run_action("propose", scenario(diff_error="UNAVAILABLE", error_hint=""))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("Hint:", self.gh.comments[-1]["body"])
@@ -733,7 +731,6 @@ class PromoteTest(ActionTest):
         ]
         for state in finished + [{}]:
             self.assert_moved_branch_fails([dict(state, id=43, head_sha="c" * 40)], ("allow", "require_approval"))
-        # A live run of a commit main has already moved past.
         self.assert_moved_branch_fails([{"id": 43, "head_sha": "d" * 40, "status": "in_progress"}])
 
     def test_moved_branch_runs_api_error_fails(self):

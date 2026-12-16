@@ -427,7 +427,6 @@ impl Api {
                 };
                 (written, queued, out - written - queued, 0)
             }
-            // Closed with the count of frames written.
             (Some(_), _, Some(w)) => (w.min(out), 0, out - w.min(out), 0),
             // A restart ended it: whether its frames were written died with
             // the process. A live row that this node does not hold is one

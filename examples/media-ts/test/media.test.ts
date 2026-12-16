@@ -47,7 +47,6 @@ test("images are uploaded, listed, read and deleted; a blob goes with its last r
   assert.equal(got.header("content-type"), "image/png");
   assert.deepEqual(new Uint8Array(got.body), small);
 
-  // The same bytes again are the same blob in a second row.
   const again = (await upload("trip", small)).json<{ id: string; hash: string }>();
   assert.deepEqual([again.id, again.hash], ["img-2", one.hash]);
 
@@ -64,18 +63,15 @@ test("images are uploaded, listed, read and deleted; a blob goes with its last r
     ],
   );
 
-  // Deleting one of two rows of a blob keeps the album's hold for the other.
   assert.ok((await held("trip")).includes(one.hash));
   assert.equal((await host.http("DELETE", "/media/trip/images/img-1")).status, 204);
   assert.equal((await read("trip", "img-1")).status, 404);
   assert.deepEqual(new Uint8Array((await read("trip", "img-2")).body), small);
   assert.ok((await held("trip")).includes(one.hash), "the other row keeps the hold");
-  // Deleting the last row lets the blob go.
   assert.equal((await host.http("DELETE", "/media/trip/images/img-2")).status, 204);
   assert.deepEqual((await list("trip")).map((i) => i.id), ["img-3"]);
   assert.ok(!(await held("trip")).includes(one.hash), "the last row's delete releases the blob");
 
-  // What is not an image, or empty, is refused.
   assert.equal((await upload("trip", small, { "content-type": "text/plain" })).status, 415);
   assert.equal((await upload("trip", new Uint8Array())).status, 400);
   assert.equal((await host.http("DELETE", "/media/trip/images/img-9")).status, 404);
@@ -92,7 +88,6 @@ test("an album shares an image by message, and the receiver holds its own", asyn
   assert.deepEqual((await list("bob")).map((i) => [i.id, i.hash]), [["img-1", hash]]);
   assert.deepEqual(new Uint8Array((await read("bob", "img-1")).body), bytes);
 
-  // alice's delete ends alice's hold only.
   assert.deepEqual([(await held("alice")).includes(hash), (await held("bob")).includes(hash)], [true, true]);
   assert.equal((await host.http("DELETE", "/media/alice/images/img-1")).status, 204);
   assert.deepEqual([(await held("alice")).includes(hash), (await held("bob")).includes(hash)], [false, true]);
@@ -108,7 +103,6 @@ test("an image is imported from a granted host", async (t) => {
   await host.stub({ url: "http://img.test/cat.png", headers: [["content-type", "image/png"]], body: cat });
   await host.stub({ url: "http://img.test/page", headers: [["content-type", "text/html"]], body: "<html>" });
 
-  // Without a grant the fetch is denied.
   const denied = await host.http("POST", "/media/zoo/import", { body: { url: "http://img.test/cat.png" } });
   assert.equal(denied.status, 502);
   assert.match(denied.json<{ error: string }>().error, /CAPABILITY_NOT_GRANTED/);
@@ -143,7 +137,6 @@ test("an image expires when its timer fires", async (t) => {
   assert.deepEqual(await list("old"), []);
   assert.equal((await read("old", "img-1")).status, 404);
 
-  // Every turn committed: nothing became a dead letter.
   const dead = await host.api("GET", "/v1/dead-letters");
   assert.deepEqual((dead.body as { dead_letters: unknown[] }).dead_letters, []);
 });

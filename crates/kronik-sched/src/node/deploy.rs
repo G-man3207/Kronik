@@ -205,7 +205,6 @@ impl Node {
             if same {
                 continue;
             }
-            // The deployment that last switched the kind, for the message.
             let changed_by = self
                 .store()
                 .db()

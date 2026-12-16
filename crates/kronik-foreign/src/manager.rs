@@ -322,7 +322,6 @@ fn bad(m: impl Into<String>) -> ApiError {
 
 impl Drop for Foreign {
     fn drop(&mut self) {
-        // Ends the garbage collection task.
         self.ctx.gc_wake.notify_one();
     }
 }
@@ -403,7 +402,6 @@ impl Foreign {
         }
         };
         if !cleanup && run_lock.is_ok() && layout.is_ok() {
-            // Partial blobs of fetches a stopped or killed daemon left.
             let n = ctx.blobs.remove_temps();
             if n > 0 {
                 tracing::info!(files = n, "deleted partial image blobs");
@@ -1061,7 +1059,6 @@ impl Foreign {
         let files = env
             .blocking("foreign-cleanup", move || {
                 let (mut namespaces, mut failed) = (0, 0);
-                // Actor name, instance and cgroup of each kept microVM.
                 let mut held = Vec::new();
                 if let Ok(entries) = std::fs::read_dir(&netns) {
                     for e in entries.flatten() {
@@ -1127,8 +1124,6 @@ impl Foreign {
                         }
                     }
                 }
-                // Fork copies' bundles (branches/<fork>/foreign/<name>/
-                // <copy>/bundle) of copies the daemon did not stop (M14).
                 let dirs = |d: &std::path::Path| -> Vec<std::path::PathBuf> {
                     std::fs::read_dir(d)
                         .into_iter()
@@ -1397,7 +1392,6 @@ mod tests {
                 inode,
                 "the same file is kept"
             );
-            // And it is a lock: a second daemon is refused.
             let second = lock_run_dir(&run).unwrap_err();
             assert!(
                 second.contains("another kronik serve"),
@@ -1406,7 +1400,6 @@ mod tests {
             drop(lock);
             std::fs::remove_file(&name).unwrap();
         }
-        // A lock that does not exist yet is made private.
         drop(lock_run_dir(&run).unwrap());
         assert_eq!(name.metadata().unwrap().mode() & 0o7777, 0o600);
     }

@@ -147,7 +147,6 @@ impl EffectGate for Gate {
                 body: FetchResponseBody::Blob(self.document.clone()),
             }),
             (FetchBody::Blob(blob), _) => {
-                // The gate reads what it streams.
                 assert_eq!(self.blobs.bytes(blob).len() as u64, blob.size);
                 FetchOutcome::Ok(FetchResponse {
                     status: 201,
@@ -381,7 +380,6 @@ async fn an_uploaded_blob_is_read_in_ranges_and_returned_complete() {
         )
     );
 
-    // Returned as the response body: the complete reference.
     let echo = w.run(http("echo", "", body.clone())).await;
     assert_eq!(blob_answer(&echo), upload);
 }
@@ -392,7 +390,6 @@ async fn a_zero_length_get_reads_nothing_and_still_checks_the_reference() {
     let upload = w.blobs.store(vec![5u8; 2_500_000]);
     let reads = w.blobs.reads.load(Ordering::Relaxed);
 
-    // Inside the limits, and empty at either end of the blob.
     let out = w
         .run(http(
             "ranges",
@@ -546,7 +543,6 @@ async fn the_limits_of_a_call_a_turns_writes_and_its_reads_hold() {
         "{lines:?}"
     );
 
-    // The bytes one turn may create.
     let small = TurnLimits {
         blob_bytes: 3 << 20,
         ..TurnLimits::default()

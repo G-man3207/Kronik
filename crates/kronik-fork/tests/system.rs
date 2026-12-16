@@ -164,7 +164,6 @@ fn a_caller_and_its_new_callee_verify_together_and_fail_apart() {
         "nothing calls tally yet"
     );
 
-    // Three proposals, three forks; the system one holds both kinds.
     assert_eq!(p.rt.block_on(props.list()).len(), 3);
     assert_eq!(together.kinds.len(), 2);
     assert_eq!(caller.kinds.len(), 1);
@@ -193,7 +192,6 @@ fn unchanged_components_are_skipped_and_nothing_changed_is_refused() {
     assert_eq!(skipped[0].kind, "notes");
     assert_eq!(skipped[0].code_hash, hash("notes"), "the full hash is kept");
 
-    // Two builds of one kind: the error names both components.
     let err = try_propose(&p, &props, &["notes-tally", "notes-route-tally"]).unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest, "{err}");
     assert!(
@@ -259,7 +257,6 @@ fn promote_refuses_when_a_skipped_kind_changed_code() {
     let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
     let prop = try_propose(&p, &props, &["counter-step2", "notes"]).unwrap();
     assert_eq!(prop.unchanged.len(), 1, "notes is skipped");
-    // Another proposal changes notes in between.
     let other = try_propose(&p, &props, &["notes-tally"]).unwrap();
     p.rt.block_on(props.promote(&other.id, audit(), false, p.owner()))
         .unwrap();
@@ -405,7 +402,6 @@ fn no_turn_starts_with_old_code_after_a_set_switch() {
     );
     let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
     let prop = try_propose(&p, &props, &["counter-calls-tally", "notes-tally"]).unwrap();
-    // The promote goes through its hold at once.
     hold.release.add_permits(1);
     let promoted =
         p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
@@ -441,7 +437,6 @@ fn no_turn_starts_with_old_code_after_a_set_switch() {
         "the rollback is in the log"
     );
     assert_eq!(p.node.applied_lsn(), lsn, "and applied");
-    // Turns of both kinds come while it is parked.
     let arrived = hold.arrived.load(Ordering::SeqCst);
     std::thread::scope(|s| {
         s.spawn(|| p.http("a", "increment", ""));
@@ -546,7 +541,6 @@ fn rolling_back_a_set_restores_every_kind_at_one_lsn() {
         1
     );
 
-    // Both kinds behave as before the promote again.
     assert_eq!(http_body(&p.http("a", "increment", "")), "6");
     assert_eq!(
         reply(&p.send("notes/tally", "count", "").outcome),

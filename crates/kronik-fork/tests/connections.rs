@@ -210,7 +210,6 @@ fn session(dir: &Path) -> (Proc, Lsn, Vec<String>) {
             })
         });
         http_say(&p, "lemur");
-        // cid vanishes, ada kicks bob, then says bye.
         tc.client_close(None);
         wait_until("cid's close", || closed(&p, &cid));
         frame(&p, &ada, &format!("kick {bob}"));
@@ -389,7 +388,6 @@ fn a_changed_message_format_shows_as_changed_outgoing_frames() {
                 assert!(!shown.contains(WORD), "{shown}");
             }
         }
-        // The origins are those inputs' turns, and nothing else changed.
         assert_eq!(d.summary.origins, f.changed, "{mode:?}: {text}");
         assert_eq!(d.summary.consequences, 0);
         assert_eq!(d.responses.changed, 0);
@@ -514,7 +512,6 @@ fn another_rooms_connection_is_dropped_the_same_way_in_replay() {
     let (bob, tb) = join_room(&p, "kitchen", "bob", Websocket);
     p.settle();
     let welcome = tb.recording().frames.len();
-    // While bob's connection is live:
     for cmd in [
         format!("send-to {bob} sneaky"),
         format!("now-to {bob} sneaky"),
@@ -522,7 +519,6 @@ fn another_rooms_connection_is_dropped_the_same_way_in_replay() {
         frame(&p, &ada, &cmd);
         p.settle();
     }
-    // The kitchen closes it, then the lobby tries again.
     frame(&p, &bob, "bye");
     wait_until("bob's close", || closed(&p, &bob));
     for cmd in [format!("kick {bob}"), format!("send-to {bob} late")] {

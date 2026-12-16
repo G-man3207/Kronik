@@ -515,7 +515,6 @@ mod tests {
         let again = dir.path().join("again");
         fs::create_dir_all(&again).unwrap();
         assert!(copy_snapshot(&output, &again).is_err());
-        // Nor is one whose files are missing.
         fs::remove_file(output.join("checkpoint.state")).unwrap();
         assert!(crate::microvm::empty_snapshot(&output).is_err());
     }
@@ -557,7 +556,6 @@ mod tests {
             }
             let error = copy_snapshot(&output, &image).unwrap_err();
             assert!(!error.to_string().is_empty(), "{case}");
-            // Emptying (a discarded checkpoint) refuses it too.
             assert!(crate::microvm::empty_snapshot(&output).is_err(), "{case}");
             let after = fs::metadata(&victim).unwrap();
             assert_eq!(

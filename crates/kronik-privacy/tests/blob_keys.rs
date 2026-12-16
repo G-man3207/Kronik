@@ -45,7 +45,6 @@ async fn sealed_blobs_open_with_the_sealers_keys_until_erased() {
     assert_eq!(r.read_at(0, document.len()).await.unwrap(), document);
     r.verify(&access).await.unwrap();
 
-    // Without the keystore the blob cannot be read.
     assert!(matches!(
         store
             .reader(&Space::Main, &meta, &Sealer::plain().blob_key_access())

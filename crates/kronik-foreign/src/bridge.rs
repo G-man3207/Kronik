@@ -397,7 +397,6 @@ async fn finish(
 }
 
 #[cfg(test)]
-// Test harness: a std-thread HTTP server.
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
@@ -535,7 +534,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("not in the VM's cgroup"), "{error}");
-        // The server saw the connection and no byte of it.
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut seen = Vec::new();
         stream.read_to_end(&mut seen).await.unwrap();
@@ -580,7 +578,6 @@ mod tests {
                         &Pool::default(),
                         &Dialer::Vsock {
                             socket,
-                            // The fake VMM is this process.
                             cgroup: crate::sys::own_cgroup()
                                 .expect("these tests need a cgroup v2 host (a `0::` line in /proc/self/cgroup)"),
                         },

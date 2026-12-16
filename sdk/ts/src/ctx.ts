@@ -1,5 +1,3 @@
-// The turn's access to the host. Every method is a synchronous host call.
-
 import { get as stateGet, set as stateSet, setFor as stateSetFor, delete as stateDelete, keys as stateKeys } from 'kronik:actor/state@0.1.1';
 import { query as sqlQuery, execute as sqlExecute } from 'kronik:actor/sql@0.1.1';
 import { selfRef, causalId, nowMs, randomBytes } from 'kronik:actor/context@0.1.1';

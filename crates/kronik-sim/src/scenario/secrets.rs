@@ -645,7 +645,6 @@ impl World {
                     self.sleep(Duration::from_millis(10)).await;
                 }
                 self.set_secret_phase(Phase::Baseline);
-                // The baseline lasts until `warm` is cached, and `baseline`.
                 while !self.st().secrets.warmed {
                     self.sleep(Duration::from_millis(10)).await;
                 }

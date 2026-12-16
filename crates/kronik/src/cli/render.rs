@@ -307,7 +307,6 @@ pub fn inspect(r: &InspectResponse) -> String {
         }
         field8(&mut out, "SQL", &tables);
     }
-    // What it holds (M26), when it holds anything.
     if let Some(blobs) = r.blobs.filter(|b| b.held > 0) {
         let noun = if blobs.held == 1 { "blob" } else { "blobs" };
         field8(
@@ -359,8 +358,6 @@ pub fn history(actor: &str, r: &HistoryResponse, limit: Option<u32>) -> String {
     if r.turns.is_empty() {
         return format!("{actor} has no turns.\n");
     }
-    // The references a turn carries (M25/M26) are one more column, there
-    // only when a turn on this page has one.
     let with_blobs = r.turns.iter().any(|t| !t.blobs.is_empty());
     let rows = r
         .turns
@@ -422,7 +419,6 @@ pub fn history(actor: &str, r: &HistoryResponse, limit: Option<u32>) -> String {
         }
         out.push_str(&table(&header, effects));
     }
-    // M24: what the turns sent on connections, and the frames' fates.
     let ops: Vec<Vec<String>> = r
         .turns
         .iter()
@@ -530,7 +526,6 @@ fn effect_rows(effects: &[EffectSummary], with_secrets: bool) -> Vec<Vec<String>
                 e.kind.clone(),
                 e.target.clone(),
                 e.delivery.clone().unwrap_or_else(|| "-".to_owned()),
-                // A fork effect also says how it was answered (M12).
                 match (&e.grounding, &e.simulator) {
                     (Some(g), Some(s)) => format!("{} ({g}: {s})", e.status),
                     (Some(g), None) => format!("{} ({g})", e.status),
@@ -1996,7 +1991,6 @@ mod tests {
             short_connection_ids(&format!("close {ADA} client 1000")),
             "close c-3f9a0d1c… client 1000"
         );
-        // Not a connection id: unchanged.
         for s in [
             "c-xyz",
             "c-3F9A0D1C4B2E4F6A8D7C5B1E0A9F8E7D",
@@ -2447,7 +2441,6 @@ mod tests {
             "{shown}"
         );
 
-        // The error of a send, and a dead letter's.
         let shown = turn(
             &TurnResponse {
                 dry_run: false,

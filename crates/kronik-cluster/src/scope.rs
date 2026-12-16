@@ -302,7 +302,6 @@ mod tests {
         scope.stop().await;
         assert!(file.write_at(3, Bytes::from_static(b"two")).await.is_err());
         assert!(scoped_env.fs.exists(path.clone()).await.is_err());
-        // The task is gone: its sender dropped.
         while rx.recv().await.is_some() {}
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
     }

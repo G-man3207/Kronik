@@ -46,7 +46,6 @@ async fn a_copied_value_of_a_come_back_subject_is_the_tombstone() {
         .unwrap();
     assert_eq!(erased.key_version, 0);
     let erased_lsn = erased.lsn.unwrap();
-    // The subject comes back: a post-erasure value creates key version 1.
     node.set_privacy_mode(pb::PrivacyState::On, audit(), false, authority)
         .await
         .unwrap();
@@ -607,7 +606,6 @@ async fn plaintext_in_flight_at_an_erasure_reaches_no_guest_and_no_new_key() {
             .all(|v| *v == 1),
         "a value of user:1 was sealed under a newer key"
     );
-    // Both turns' records hold the tombstone in place of the input.
     for lsn in [ran.turn_id.lsn, refused.turn_id.lsn] {
         let mut record = None;
         node.reader()
@@ -1325,7 +1323,6 @@ async fn load_lines(node: &Arc<Node>, guest: &str, trigger: &str) {
             .await
             .unwrap();
     }
-    // The guest's own migration first, then the tables beside it.
     assert!(note(node, "add", "first").await.unwrap().committed());
     let mut schema = FK_SCHEMA.to_vec();
     schema.push(trigger);

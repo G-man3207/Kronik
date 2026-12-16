@@ -679,7 +679,6 @@ fn a_sealed_request_the_node_cannot_open_and_did_not_erase_fails_closed() {
         let error = scan_of(forged).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::SecretUnavailable);
 
-        // A value of a subject whose key is here, damaged.
         let data = tempfile::tempdir().unwrap();
         let node = private_node(data.path(), env()).await;
         let mut request = fetch(Some("user:9"), None).request.unwrap();
@@ -697,7 +696,6 @@ fn a_sealed_request_the_node_cannot_open_and_did_not_erase_fails_closed() {
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::SecretUnavailable);
-        // And the node does not certify over it.
         let error = node
             .refresh_secret_inventory(authority(&node))
             .await
@@ -1078,7 +1076,6 @@ fn a_reseal_stopped_after_its_rename_is_finished_by_the_next_pass() {
         .await
         .unwrap();
         assert_fixed(&node, data.path()).await;
-        // The pass resealed the rest: nothing is pending any more.
         assert_eq!(node.pending_erasures().await.unwrap(), 0);
     });
 }
@@ -1139,7 +1136,6 @@ fn privacy_status_reads_the_reseal_journal_through_the_nodes_file_system() {
         );
         hidden.store(false, Relaxed);
         assert_eq!(node.reseal_progress().await.pending_segments, 1);
-        // Each answer came from the node's file system.
         assert_eq!(listings.load(Relaxed) - before, 3);
     });
 }

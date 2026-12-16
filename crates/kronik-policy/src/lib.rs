@@ -354,7 +354,6 @@ fn compile(
 ) -> Result<(String, Arc<Expr>), PolicyError> {
     let expr = Expr::compile(when)
         .map_err(|message| PolicyError::entry(table, name, format!("invalid `when`: {message}")))?;
-    // A guard sees only `guard`; `diff` would fail at every evaluation.
     if table == "guard" && expr.mentions("diff") {
         return Err(PolicyError::entry(
             table,
@@ -494,8 +493,6 @@ impl RuleSet {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        // Differing and identical turns on pseudonyms: neither ran on the
-        // real values.
         let masked = count("pii_masked").saturating_add(count("pii_unverified"));
         if masked > 0 {
             fired.push(Fired {

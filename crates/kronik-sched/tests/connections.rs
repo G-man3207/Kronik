@@ -310,7 +310,6 @@ fn opens_frames_and_broadcasts_go_through_the_turn_and_the_hub() {
     );
 
     let (b, tb) = p.join("lobby", "bob");
-    // Ada got `joined`; Bob his welcome.
     p.until("joined", || ta.recording().frames.len() == 2);
     assert!(frames(&ta.recording())[1].1.contains("\"joined\""));
 
@@ -379,7 +378,6 @@ fn another_actors_connection_is_dropped_and_its_client_gets_nothing() {
     p.until("ada's three frame turns", || {
         p.row(&a).unwrap().frames_in == before + 3
     });
-    // Every one committed, and none is a dead letter.
     assert!(p.node.store().db().dead_letters(0, 10).unwrap().is_empty());
     let turns: Vec<pb::TurnRecord> = log(&p)
         .into_iter()
@@ -417,7 +415,6 @@ fn another_actors_connection_is_dropped_and_its_client_gets_nothing() {
     assert!(!log(&p).iter().any(
         |(_, r)| matches!(r, Record::TurnBegin(b) if b.execution_id == turns[2].execution_id)
     ));
-    // Bob's connection got nothing but its welcome, and is still open.
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(to.recording().frames.len(), 1, "{:?}", to.recording());
     assert!(to.recording().closed.is_none());
@@ -443,7 +440,6 @@ fn failed_frames_are_dead_letters_and_their_resend_runs_again() {
         "{}",
         dl.message
     );
-    // The failed turn recorded no operations.
     let t = p.record(dl.lsn);
     assert!(t.connection_ops.is_empty());
     // Resend: a new root input of the same connection and frame.
@@ -481,7 +477,6 @@ fn actor_client_and_host_closes_are_admitted_once() {
     let (b, tb) = p.join("lobby", "bob");
     let (c, tc) = p.join("lobby", "cid");
 
-    // The actor's close: `echo` first, then `bye` closes after it.
     p.frame(&a, "echo first");
     p.frame(&a, "bye");
     p.until("ada's close", || {
@@ -495,7 +490,6 @@ fn actor_client_and_host_closes_are_admitted_once() {
     assert_eq!(row.frames_written, Some(rec.frames.len() as u64));
     assert!(row.closing_lsn.is_some());
 
-    // The client's close, with its code and reason.
     tb.client_close(Some((1001, "tab closed".into())));
     p.until("bob's close", || {
         p.row(&b).is_some_and(|r| r.closed_lsn.is_some())
@@ -530,7 +524,6 @@ fn actor_client_and_host_closes_are_admitted_once() {
     assert_eq!(row.code, Some(1008));
     assert_eq!(tc.recording().closed, Some((1008, "slow-consumer".into())));
     assert_eq!(row.frames_written, Some(tc.recording().frames.len() as u64));
-    // The closes ran the close handler: no member is left.
     p.until("no member", || {
         reply(&p.send("room/lobby", "members", "")).is_empty()
     });
@@ -666,7 +659,6 @@ fn a_restart_closes_every_connection_the_last_process_held() {
         cl.reason.and_then(|r| r.subject).as_deref(),
         Some("user:ada")
     );
-    // New connections open as usual.
     let (_n, tn) = p.join("lobby", "ada");
     p.until("the new welcome", || tn.recording().frames.len() == 1);
     // The HTTP ingress path is unaffected by connections.
@@ -802,7 +794,6 @@ fn the_queues_share_a_node_wide_budget() {
     p.until("the welcomes", || {
         ta.recording().frames.len() == 2 && tb.recording().frames.len() == 1
     });
-    // Neither client reads any more.
     ta.stall(true);
     tb.stall(true);
     for i in 0..40 {
@@ -1140,7 +1131,6 @@ fn a_full_queue_times_out_send_now_and_closes_the_connection() {
         NodeConfig {
             concurrency: 8,
             connections: kronik_sched::connections::ConnectionsConfig {
-                // The welcome (88 bytes) fits; 18 tokens fill the rest.
                 outbound_queue_bytes: 100,
                 ..Default::default()
             },

@@ -179,7 +179,6 @@ mod tests {
                 "turn {turn} ran ahead of the wall clock"
             );
         }
-        // A process that starts on a log whose largest time is 1 000.
         assert_eq!(LogicalClock::new(1_000).next(&c, 0), 1_001);
     }
 

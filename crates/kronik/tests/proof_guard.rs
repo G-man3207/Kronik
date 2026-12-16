@@ -63,15 +63,12 @@ fn g1_a_machine_without_the_marker_is_refused_with_the_command_that_writes_it() 
 #[test]
 fn g1_the_marker_must_hold_this_machines_id_and_be_a_plain_file_nobody_else_writes() {
     let host = Host::new(&format!("{ID}\n"));
-    // The right content, with or without the newline, passes.
     host.write_marker(&format!("{ID}\n"), 0o644);
     host.check().unwrap();
     host.write_marker(ID, 0o600);
     host.check().unwrap();
-    // Another machine's id.
     host.write_marker("ffffffffffffffffffffffffffffffff\n", 0o644);
     assert!(message(host.check()).contains("another machine's id"));
-    // Empty, or not an id at all.
     host.write_marker("", 0o644);
     assert!(host.check().is_err());
     host.write_marker(&"x".repeat(4096), 0o644);
@@ -81,15 +78,12 @@ fn g1_the_marker_must_hold_this_machines_id_and_be_a_plain_file_nobody_else_writ
     assert!(message(host.check()).contains("nobody else can write"));
     host.write_marker(ID, 0o646);
     assert!(host.check().is_err());
-    // Owned by somebody else than root.
     host.write_marker(ID, 0o644);
     assert!(require_proof_host(&host.marker(), &host.id(), me().wrapping_add(1)).is_err());
-    // A link to a file with the right content is no marker.
     fs::remove_file(host.marker()).unwrap();
     fs::write(host.dir.path().join("real"), ID).unwrap();
     symlink(host.dir.path().join("real"), host.marker()).unwrap();
     assert!(message(host.check()).contains("regular file"));
-    // A directory is no marker.
     fs::remove_file(host.marker()).unwrap();
     fs::create_dir(host.marker()).unwrap();
     assert!(host.check().is_err());
@@ -109,7 +103,6 @@ fn g1_a_host_without_an_initialized_machine_id_cannot_be_told_from_another() {
         let text = message(host.check());
         assert!(text.contains("initialized machine id"), "{id:?}: {text}");
     }
-    // No machine-id file at all.
     let host = Host::new(ID);
     fs::remove_file(host.id()).unwrap();
     assert!(host.check().is_err());
@@ -121,7 +114,6 @@ fn fake_proc(processes: &[(&str, &str)]) -> tempfile::TempDir {
         fs::create_dir(proc.path().join(pid)).unwrap();
         fs::write(proc.path().join(pid).join("status"), status).unwrap();
     }
-    // Entries that are not processes, and a process without a readable status.
     fs::create_dir(proc.path().join("sys")).unwrap();
     fs::write(proc.path().join("version"), "Linux").unwrap();
     fs::create_dir(proc.path().join("999")).unwrap();
@@ -175,7 +167,6 @@ fn g2_a_process_that_runs_as_a_chosen_id_in_any_of_its_four_ids_is_refused() {
         "Uid:\t10003\t10003\t10003\t10003\nGid:\t10001\t10001\t10001\t10001\n",
     )]);
     require_unused_ids(&IDS, &nobody, proc.path()).unwrap();
-    // Nothing else running as them: fine.
     let proc = fake_proc(&[
         ("1", "Uid:\t0\t0\t0\t0\n"),
         ("2", "Uid:\t998\t998\t998\t998\n"),
@@ -257,10 +248,8 @@ fn g3_chosen_ids_and_ranges_must_be_nobodys_in_the_flat_files() {
     let subids = "runner:100000:65536\n";
     let fine = flat_etc(passwd, group, subids, subids);
     require_free_ranges(fine.path(), &ranges, &IDS).unwrap();
-    // A missing file holds nothing.
     let empty = tempfile::tempdir().unwrap();
     require_free_ranges(empty.path(), &ranges, &IDS).unwrap();
-    // An account that already has a chosen id, as a user or as a group.
     let taken = flat_etc(&format!("{passwd}x:x:10002:5::/:/bin/sh\n"), group, "", "");
     assert!(message(require_free_ranges(taken.path(), &ranges, &IDS)).contains("10002"));
     let taken = flat_etc(passwd, &format!("{group}x:x:10003:\n"), "", "");
@@ -268,7 +257,6 @@ fn g3_chosen_ids_and_ranges_must_be_nobodys_in_the_flat_files() {
     // A user id that is the number of a chosen group is no clash.
     let other = flat_etc(&format!("{passwd}x:x:10003:5::/:/bin/sh\n"), group, "", "");
     require_free_ranges(other.path(), &ranges, &IDS).unwrap();
-    // An account inside one of the ranges.
     let inside = flat_etc(
         &format!("{passwd}x:x:3100001:5::/:/bin/sh\n"),
         group,
@@ -293,7 +281,6 @@ fn g3_chosen_ids_and_ranges_must_be_nobodys_in_the_flat_files() {
     // A chosen id inside another account's range.
     let within = flat_etc(passwd, group, "e:10000:100\n", "");
     assert!(message(require_free_ranges(within.path(), &ranges, &IDS)).contains("e's range"));
-    // A line of the files that is no range, or overflows, is refused.
     for bad in ["f:abc:10\n", "g:4294967290:100\n"] {
         let broken = flat_etc(passwd, group, bad, "");
         assert!(
@@ -301,10 +288,8 @@ fn g3_chosen_ids_and_ranges_must_be_nobodys_in_the_flat_files() {
             "{bad}"
         );
     }
-    // A comment is no range.
     let commented = flat_etc(passwd, group, "# a:3000000:9\n", "");
     require_free_ranges(commented.path(), &ranges, &IDS).unwrap();
-    // A chosen range that overflows or is empty is no range.
     assert!(require_free_ranges(fine.path(), &[(u32::MAX - 1, 65_536)], &IDS).is_err());
     assert!(require_free_ranges(fine.path(), &[(3_000_000, 0)], &IDS).is_err());
 }
@@ -321,7 +306,6 @@ fn g4_the_copies_and_the_reserve_must_fit_and_the_refusal_says_by_how_much() {
         "{text}"
     );
     assert!(text.contains("rm -r"), "{text}");
-    // Nothing free at all, and sizes that would overflow.
     assert!(require_space(dir.path(), 0, 0).is_err());
     assert!(require_space(dir.path(), u64::MAX, u64::MAX).is_err());
     assert!(available_bytes(dir.path()).unwrap() > 0);

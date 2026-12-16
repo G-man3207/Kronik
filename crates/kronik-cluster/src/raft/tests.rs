@@ -316,7 +316,6 @@ impl Sim {
     fn step(&mut self) {
         self.now += 1;
         assert!(self.net.len() < 1_000, "the replicas flood the network");
-        // Deliver what is due, in a seeded order.
         let mut due = Vec::new();
         let mut keep = Vec::new();
         for p in self.net.drain(..) {
@@ -334,7 +333,6 @@ impl Sim {
                 continue;
             }
             if self.rng.chance(20) {
-                // Duplicate later.
                 self.net.push(Packet {
                     at: self.now + 1 + self.rng.below(self.max_delay),
                     env: p.env.clone(),
@@ -514,14 +512,12 @@ impl Sim {
         } else if r < 3 * c + k / 2 {
             let other = ids[self.rng.below(ids.len() as u64) as usize];
             if other != pick {
-                // One way only now and then: asymmetric links.
                 self.cut.insert((pick, other));
                 if self.rng.chance(700) {
                     self.cut.insert((other, pick));
                 }
             }
         } else if r < 3 * c + k {
-            // Isolate one node, both ways.
             for &o in &ids {
                 if o != pick {
                     self.cut.insert((pick, o));
@@ -1054,7 +1050,6 @@ fn a_follower_persists_its_state_only_when_an_append_changes_it() {
         assert_eq!(saved.term, term);
     };
 
-    // The first entries of a term start a run.
     hears(&mut raft, 1, 1);
     let step = raft.step(append(1, 1, (0, 0), &[1, 1], Vec::new()));
     assert_eq!(step, write(None, (1, 2)));
@@ -1082,7 +1077,6 @@ fn a_follower_persists_its_state_only_when_an_append_changes_it() {
     let saved = raft.take_persistent().expect("a truncation");
     assert_eq!(saved.runs, [(1, 1)]);
 
-    // Term 3's first entry, then a configuration in the run it started.
     let step = raft.step(append(1, 3, (5, 1), &[3], Vec::new()));
     assert_eq!(step, write(None, (6, 6)));
     let saved = raft.take_persistent().expect("a new term's first entry");
@@ -1129,16 +1123,12 @@ fn a_state_saved_ahead_of_its_log_is_saved_again_before_entries_follow() {
     assert_eq!(step, write(Some(6), (6, 7)));
     assert_eq!((saved.term, &saved.runs[..]), (3, &[(1, 1), (6, 2)][..]));
 
-    // It starts on a log that ends at 5, and saves the state without the run.
     let mut raft = Raft::new(cfg(2, 38), saved.clone(), 5, 0);
     assert!(save(&mut raft, &mut saved), "a start that dropped a run");
     assert_eq!(saved.runs, [(1, 1)]);
-    // The leader sends its entries again: they start no run, and nothing is
-    // saved for them.
     let step = raft.step(append(1, 3, (5, 1), &[1, 1], Vec::new()));
     assert_eq!(step, write(None, (6, 7)));
     assert!(!save(&mut raft, &mut saved), "entries of a run it holds");
-    // The start after them reads them as what they are.
     let raft = Raft::new(cfg(2, 39), saved.clone(), 7, 0);
     assert_eq!((raft.term_at(6), raft.term_at(7)), (Some(1), Some(1)));
 
@@ -1336,8 +1326,6 @@ fn membership_changes_one_voter_at_a_time() {
 
 #[test]
 fn history_before_the_cluster_has_term_zero_and_replicates() {
-    // A node with five entries of a single-node log becomes a group of one,
-    // then of two.
     let mut saved = Persistent {
         configs: vec![(0, Membership::voters([1]))],
         ..Persistent::default()
@@ -1453,7 +1441,6 @@ fn a_learner_catches_up_without_counting_and_is_promoted() {
     let l = sim.nodes[&4].raft.as_ref().expect("up");
     assert_eq!(l.commit(), commit);
     assert_eq!(l.role(), Role::Follower);
-    // Promotion is a one-voter change.
     let leader = sim.leader().expect("a leader");
     let raft = sim
         .nodes
@@ -1580,7 +1567,6 @@ fn a_follower_past_compaction_catches_up_from_a_snapshot() {
             .iter()
             .any(|p| p.id == away && p.needs_snapshot)
     );
-    // With one it catches up, without an election.
     sim.installs = Some(0);
     for _ in 0..200 {
         sim.step();

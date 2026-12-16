@@ -222,7 +222,6 @@ fn a_response_too_large_for_the_cluster_port_is_payload_too_large() {
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["error"]["code"], "PAYLOAD_TOO_LARGE", "{v}");
     assert!(!text.contains("retry"), "{v}");
-    // The leader's own answer: it names the turn that ran.
     let turn = refused.header("kronik-turn-id").expect(&text).to_owned();
     assert!(turn.starts_with("main:1:"), "{turn}");
     let again = post(&first.http, &path, Some("forwarded"));

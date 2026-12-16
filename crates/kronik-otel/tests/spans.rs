@@ -225,8 +225,6 @@ fn hasher(kind: &str, key: &str) -> String {
     format!("kh:{kind}-{}", key.len())
 }
 
-// ---- ids ----
-
 #[test]
 fn trace_id_is_the_root_or_a_hash_of_it() {
     assert_eq!(hex(&trace_id(ROOT)), ROOT);
@@ -294,8 +292,6 @@ fn traceparent_parsing_is_strict() {
     assert_eq!(traceparent_of(&sealed), None);
 }
 
-// ---- parents and links (§3.2) ----
-
 fn turn_span(r: &pb::TurnRecord) -> Span {
     turn_span_of(turn(r))
 }
@@ -353,8 +349,6 @@ fn every_caused_turn_has_a_typed_link_and_a_parent_while_its_cause_is_open() {
     let migrate = pb::Input {
         kind: Some(pb::input::Kind::Migrate(pb::MigrateInput::default())),
     };
-    // (key, input, the open cause, parent while open, link while open, link
-    // when gone, name, kind)
     let cases = [
         (
             causal::child(&root, &a, 3),
@@ -858,11 +852,8 @@ fn operator_sends_are_roots_and_resends_link_to_the_dead_letter() {
     assert!(s.parent_span_id.is_empty());
     assert_eq!(s.trace_id, trace_id(ROOT));
     assert_eq!(link(&s), Some((dead, "resend".into())));
-    // The dead-lettered send started its own trace.
     assert_eq!(dead.trace_id, new_trace_id(&IDS, &failed_key));
 }
-
-// ---- times (§3.3) ----
 
 #[test]
 fn times_come_from_the_record() {
@@ -888,11 +879,9 @@ fn times_come_from_the_record() {
         assert_eq!(e.parent_span_id, all[0].span_id);
         assert_eq!(e.kind, span::SpanKind::Client as i32);
     }
-    // With TurnRecord.duration_us (M11): the turn lasts that long.
     let mut timed = r.clone();
     timed.duration_us = 4_000;
     assert_eq!(turn_span(&timed).end_time_unix_nano, start + 4_000_000);
-    // Without effects: 1 µs.
     let r = record("counter/a", root_key(), http("/r", &[]), vec![]);
     let s = turn_span(&r);
     assert_eq!(s.end_time_unix_nano, start + 1_000);
@@ -940,7 +929,6 @@ fn clamp_puts_children_inside_their_parents() {
         },
         &ActorKeys::Omit,
     );
-    // Within its own record, the effect lies inside the turn.
     assert!(all[1].start_time_unix_nano >= all[0].start_time_unix_nano);
     assert!(all[1].end_time_unix_nano <= all[0].end_time_unix_nano);
     all.extend(spans(&turn(&caller), &ActorKeys::Omit));
@@ -1026,8 +1014,6 @@ fn effect_records_from_before_offset_us_start_at_the_turn() {
     assert_eq!(all[1].end_time_unix_nano, T0 * 1_000_000 + 1_500_000);
     assert_eq!(str_attr(&all[1], "server.address"), Some("api.example.com"));
 }
-
-// ---- attributes (§3.4, §3.5) ----
 
 #[test]
 fn actor_keys_are_hashed_plain_or_left_out() {
@@ -1166,8 +1152,6 @@ fn turn_and_effect_attributes() {
     assert_eq!(s.name, "counter message increment");
     assert_eq!(str_attr(&s, "kronik.message.source"), Some("actor"));
 }
-
-// ---- what never leaves (ADR 0082) ----
 
 #[test]
 fn no_needle_leaves_in_an_export_request() {
@@ -1346,8 +1330,6 @@ fn no_needle_leaves_in_an_export_request() {
     assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()));
 }
 
-// ---- the acceptance: three actors, one trace ----
-
 /// Also when the outside caller sent a `traceparent`: it is a link on the
 /// root span, and the trace stays the causal root's (review H1).
 #[test]
@@ -1440,8 +1422,6 @@ fn three_actors(headers: &[(&str, &str)]) {
         );
     }
 }
-
-// ---- golden ----
 
 fn resource() -> Resource<'static> {
     Resource {
@@ -1538,8 +1518,6 @@ fn golden_export_request() {
     }
     assert_eq!(got, std::fs::read_to_string(path).unwrap());
 }
-
-// ---- the wire format, independently of prost-build ----
 
 /// An `ExportTraceServiceRequest` as an OpenTelemetry Collector encodes it,
 /// captured by `scripts/e2e-otelcol.py --capture`, which has the request by

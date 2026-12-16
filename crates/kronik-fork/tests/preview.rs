@@ -233,7 +233,6 @@ fn preview_output_is_unavailable_when_retained_secret_loading_fails() {
 /// answer meanwhile.
 #[test]
 fn a_held_preview_request_blocks_no_operator_command() {
-    // An allowlisted host that answers when the test says so.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (got, got_rx) = std::sync::mpsc::channel();

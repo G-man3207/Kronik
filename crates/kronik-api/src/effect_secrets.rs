@@ -165,13 +165,11 @@ mod tests {
 
     #[test]
     fn effect_secrets_name_the_version_of_the_legacy_and_the_wide_identity() {
-        // The legacy identity: the unchanged u32 field.
         let legacy = effect(
             "crypto.hmac-sha256",
             crypto_request(Some(reference("stripe-key", 1, STRIPE_HASH))),
         );
         assert_eq!(of(&legacy), vec![used("stripe-key", 1, "8b705664")]);
-        // The largest legacy version and the first wide ones, up to 2^53 - 1.
         for (version, hash8) in [
             (u64::from(u32::MAX), "00112233"),
             (u64::from(u32::MAX) + 1, "00112233"),
@@ -187,7 +185,6 @@ mod tests {
                 "version {version}"
             );
         }
-        // The wide field is what the record holds for a wide version.
         let wide = reference("signing", 1 << 40, SIGNING_HASH);
         assert_eq!((wide.version, wide.wide_version), (0, 1 << 40));
     }
@@ -244,13 +241,11 @@ mod tests {
 
     #[test]
     fn effect_secrets_are_empty_for_an_effect_without_a_secret() {
-        // An HTTP effect with text headers only.
         let plain = effect(
             "http.fetch",
             http_request(vec![text_header("accept", "application/json")]),
         );
         assert!(of(&plain).is_empty());
-        // No headers, a call, a kind that records none, and no request.
         assert!(of(&effect("http.fetch", http_request(Vec::new()))).is_empty());
         let call = pb::CallEffectRequest::default().encode_to_vec();
         assert!(of(&effect("actor.call", call)).is_empty());
@@ -265,7 +260,6 @@ mod tests {
             ..Default::default()
         };
         assert!(of(&bare).is_empty());
-        // Bytes that are no request for the kind.
         assert!(of(&effect("secret.reveal", b"\xff\xff\xff".to_vec())).is_empty());
     }
 
@@ -277,7 +271,6 @@ mod tests {
             http_request(vec![secret_header("authorization", unresolved("missing"))]),
         );
         assert!(of(&denied).is_empty());
-        // Next to a resolved one, only the resolved one is listed.
         let mixed = effect(
             "http.fetch",
             http_request(vec![
@@ -341,7 +334,6 @@ mod tests {
                 vec![used("stripe-key", 3, "8b705664")],
                 "{kind}: tagged, not sealed"
             );
-            // Sealed with the subject's key.
             let sealed = pb::sealable::Value::Sealed(pb::Sealed {
                 key_version: 1,
                 nonce: vec![9; 24],

@@ -218,7 +218,6 @@ fn promote_runs_catch_up_switches_code_and_rollback_restores_it() {
     );
     assert_eq!(http_body(&p.http("a", "increment", "")), "18");
 
-    // Proposals survive a reload from their directories.
     let again = Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap();
     assert_eq!(props_get(&p, &again, &prop.id).status, "promoted");
     let md = String::from_utf8(p.rt.block_on(again.diff(&prop.id, true, false)).unwrap()).unwrap();
@@ -258,8 +257,6 @@ fn rollback_refuses_when_the_schema_version_was_raised() {
         "{}",
         err.message
     );
-    // Nothing was switched: the promote is still the newest deployment and
-    // the new code keeps serving.
     let (_, d) = last_deployment(&p);
     assert_eq!(
         (d.epoch, d.cause),
@@ -332,7 +329,6 @@ fn a_catch_up_that_finds_a_new_error_stops_promote() {
     let after = props_get(&p, &props, &prop.id);
     assert_eq!(after.status, "rejected");
     assert_eq!(after.policy["outcome"], "deny");
-    // Main kept the old code.
     assert_eq!(http_body(&p.http("a", "increment", "")), "6");
     assert_eq!(
         last_deployment(&p).1.cause,
@@ -371,7 +367,6 @@ fn a_dry_run_promote_the_policy_denies_does_not_reject_or_retire_the_fork() {
     assert_eq!(std::fs::read(branch.join("proposal.json")).unwrap(), before);
     assert_eq!(branch_files(&branch), files_before);
     assert!(branch.is_dir(), "the fork directory was removed");
-    // Main kept the old code: the dry run did not switch it.
     assert_eq!(http_body(&p.http("a", "increment", "")), "6");
     assert_eq!(
         last_deployment(&p).1.cause,
@@ -436,7 +431,6 @@ fn approximate_effects_need_an_approval_for_promote() {
         p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
             .unwrap();
     assert!(r.epoch > 0);
-    // No replay or catch-up reached the service.
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 }
 
@@ -565,7 +559,6 @@ fn payments_full_coverage_stops_promote_under_a_sample() {
         serde_json::from_slice::<serde_json::Value>(&d1).unwrap()["summary"]["replayed"],
         2
     );
-    // Full coverage passes that rule.
     let full = propose(&p, &props, "counter-step2", DiffOptions::default());
     assert_eq!(full.policy["outcome"], "allow", "{}", full.policy);
 }
@@ -668,7 +661,6 @@ fn messages_into_a_fork_reach_the_network_only_as_allowlisted_gets() {
     assert_eq!(fork_reply(&t), "200 charged 1");
     assert_eq!(t.record.effects[0].grounding, pb::Grounding::Live as i32);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    // Main never saw any of it.
     let a = kronik_core::ids::ActorRef::parse("counter/x").unwrap();
     assert!(
         p.node
@@ -805,7 +797,6 @@ fn inputs_inside_the_promote_gap_stay_unverified() {
         "unverified {} but {roots} root inputs in the gap",
         r.unverified_inputs
     );
-    // Main switched to the new code (the deployment is the promote).
     assert_eq!(d.cause, pb::DeploymentCause::Promote as i32);
 }
 
@@ -978,7 +969,6 @@ fn a_proposal_running_at_a_restart_is_failed_and_refused() {
         assert_eq!(err.code, ErrorCode::BadRequest, "{err}");
         assert!(err.message.contains("the daemon restarted"), "{err}");
     }
-    // The file says so too.
     let file = dir.path().join("branches").join(&id).join("proposal.json");
     let on_disk = std::fs::read_to_string(file).unwrap();
     assert!(on_disk.contains("\"failed\""), "{on_disk}");
@@ -1222,7 +1212,6 @@ fn an_approve_that_names_a_diff_the_proposal_no_longer_holds_is_refused() {
     p.settle();
     let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
     let prop = propose(&p, &props, "counter-step2", DiffOptions::default());
-    // The reviewer reads the diff.
     let read = props_get(&p, &props, &prop.id).diff_hash;
     assert_eq!(read, prop.diff_hash);
     let shown = p.rt.block_on(props.diff(&prop.id, false, false)).unwrap();
@@ -1252,7 +1241,6 @@ fn an_approve_that_names_a_diff_the_proposal_no_longer_holds_is_refused() {
             assert!(err.message.contains(hash.as_str()), "{}", err.message);
         }
     }
-    // A hash that is no diff at all is refused the same way.
     assert_eq!(
         approve(false, Some("b3:0000")).unwrap_err().code,
         ErrorCode::ApprovalDiffMismatch
@@ -1629,7 +1617,6 @@ fn a_proposal_takes_the_diff_file_saved_without_it() {
     let got = props_get(&p, &props, &prop.id);
     on_the_file(&got);
     assert_eq!(got.status, "evaluated");
-    // `diff show`: the proposal's hash is the hash of the diff served.
     assert_eq!(
         p.rt.block_on(props.diff(&prop.id, false, false)).unwrap(),
         diff
@@ -1736,7 +1723,6 @@ fn an_approval_recovered_for_a_diff_saved_without_its_proposal_holds_for_that_di
     };
     let err = promote().unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalRequired, "{err}");
-    // An approval of that diff covers it.
     p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
         .unwrap();
     assert!(promote().unwrap().epoch > 0);
@@ -1754,7 +1740,6 @@ fn a_read_of_a_running_proposal_leaves_its_files_to_the_job() {
     let other = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
     let (props, gate, id) = held_job(&p, dir.path());
     let branches = dir.path().join("branches");
-    // A diff file in the job's directory, here another proposal's.
     let made = propose(&p, &other, "counter-step2", DiffOptions::default());
     std::fs::copy(
         branches.join(&made.id).join("diff.json"),

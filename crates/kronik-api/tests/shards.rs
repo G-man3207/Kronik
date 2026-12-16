@@ -658,7 +658,6 @@ async fn a_token_revoked_before_another_shard_queues_its_request_stops_it() {
         copy.reload().unwrap();
         secret.unwrap()
     };
-    // Revokes `name` through the API, as an operator would.
     let revoke = |name: &str| -> BoxFuture<'static, ()> {
         let (api, path) = (api.clone(), format!("/v1/tokens/{name}/revoke"));
         Box::pin(async move {
@@ -1002,7 +1001,6 @@ async fn lists_and_resends_reach_every_shard() {
         "{v}"
     );
 
-    // Events: shard 1's source by name, and every source without one.
     let (s, v) = settled(
         &api,
         "GET",
@@ -1166,7 +1164,6 @@ async fn a_resend_on_another_shard_over_the_output_limit_says_its_turn_has_run()
     let answer = call(&api, "POST", &resend, json!({"reason": "retry"})).await;
     let turn = common::ran_over_output_limit(answer);
     assert!(turn.starts_with("main:1:"), "{turn}");
-    // It ran on shard 1, once, and committed.
     let (s, history) = call(&local1, "GET", "/v1/actors/counter/b/history", Value::Null).await;
     assert_eq!(s, 200, "{history}");
     let turns = history["turns"].as_array().unwrap();
@@ -1195,7 +1192,6 @@ async fn an_actor_of_another_shard_lists_its_blobs() {
         assert_eq!(s, 200, "{v}");
         nodes.push((node, local));
     }
-    // media/one-a holds two blobs on shard 1 and media/a one on shard 0.
     let put = |size: u32| {
         let name = format!("put?size={size}");
         json!({"name": name, "subject": "user:1", "reason": "put"})
@@ -1241,7 +1237,6 @@ async fn an_actor_of_another_shard_lists_its_blobs() {
         .collect();
     sizes.sort();
     assert_eq!(sizes, [2000, 3000], "{all}");
-    // A page of one, then the rest after its `next`.
     let (s, page) = call(&api, "GET", &format!("{list}?limit=1"), Value::Null).await;
     assert_eq!(s, 200, "{page}");
     let next = page["next"].as_str().unwrap();
@@ -1266,7 +1261,6 @@ async fn an_actor_of_another_shard_lists_its_blobs() {
         "{v}"
     );
 
-    // Shard 0's actor is listed by shard 0's node, as before.
     let (s, v) = call(&api, "GET", "/v1/actors/media/a/blobs", Value::Null).await;
     assert_eq!(s, 200, "{v}");
     let (_, local) = call(&nodes[0].1, "GET", "/v1/actors/media/a/blobs", Value::Null).await;
@@ -1296,7 +1290,6 @@ async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
         assert_eq!(s, 200, "{v}");
         nodes.push((node, local));
     }
-    // media/one-a puts a subject's blob on shard 1, media/a one on shard 0.
     for (i, actor, size) in [(1, "one-a", 3000), (0, "a", 1000)] {
         let name = format!("put?size={size}");
         let put = json!({"name": name, "subject": "user:1", "reason": "put"});
@@ -1342,7 +1335,6 @@ async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
     let (s, v) = call(&api, "GET", &format!("{inspect}?verify=true"), Value::Null).await;
     assert_eq!((s, &v["verified"]), (200, &json!(true)), "{v}");
 
-    // A hash no shard knows.
     let unknown = format!("b3:{}", "ab".repeat(32));
     let (s, v) = call(&api, "GET", &format!("/v1/blobs/{unknown}"), Value::Null).await;
     assert_eq!(
@@ -1351,7 +1343,6 @@ async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
         "{v}"
     );
 
-    // Shard 0's own blob, as shard 0's node answers it.
     let (_, mine) = call(&api, "GET", "/v1/actors/media/a/blobs", Value::Null).await;
     let own = hash_of(&mine);
     let (s, v) = call(&api, "GET", &format!("/v1/blobs/{own}"), Value::Null).await;
@@ -1374,7 +1365,6 @@ async fn a_blob_only_another_shard_stores_is_inspected_and_read() {
 
     #[cfg(feature = "server")]
     {
-        // The bytes are shard 1's.
         let (s, bytes) = download(&api, &hash).await;
         assert_eq!(s, 200, "{}", String::from_utf8_lossy(&bytes));
         assert_eq!(bytes.len(), 3000);
@@ -1506,7 +1496,6 @@ async fn a_loose_file_does_not_hide_a_shard_without_a_leader() {
             (404, &json!("BLOB_NOT_FOUND")),
             "{v}"
         );
-        // The row's bytes are shard 1's.
         let (s, bytes) = download(&leaderless, &row).await;
         assert_eq!((s, bytes.len()), (200, 3000));
         assert_eq!(bytes, download(one, &row).await.1);
@@ -1718,7 +1707,6 @@ async fn connections_of_every_shard_are_listed_and_closed() {
     let (s, v) = call(&api, "GET", &unknown, Value::Null).await;
     assert_eq!(s, 404, "{v}");
     assert_eq!(v["error"]["code"], "CONNECTION_NOT_FOUND", "{v}");
-    // The owner's history knows what became of its frames.
     let history = "/v1/actors/room/one/history";
     let (s, v) = settled(&api, "GET", history, Value::Null).await;
     assert_eq!(s, 200, "{v}");

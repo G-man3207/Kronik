@@ -142,7 +142,6 @@ fn serve_rootless_refuses_to_run_as_root() {
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("ROOTLESS_UNAVAILABLE"), "{text}");
     assert!(text.contains("unprivileged service user"), "{text}");
-    // Refused before anything was created or bound.
     assert!(!dir.path().join("data").exists());
     assert!(!dir.path().join("api.sock").exists());
 }

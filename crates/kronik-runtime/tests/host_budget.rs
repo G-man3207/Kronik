@@ -79,7 +79,6 @@ async fn every_host_accumulator_stops_at_the_budget() {
             out.connection_ops
         );
         if mode == "log" || mode == "stdout" {
-            // The entries that fit stay readable; the trap stopped the rest.
             assert!(out.logs.len() < 4, "{mode}: {:?}", out.logs);
         } else {
             assert!(out.logs.is_empty(), "{mode}: {:?}", out.logs);

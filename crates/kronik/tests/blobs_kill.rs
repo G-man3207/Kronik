@@ -114,7 +114,6 @@ fn a_crash_after_the_blob_leaves_loose_bytes() {
     let d = Daemon::start(dir.path(), &[]);
     assert_eq!(objects(&d.data()).len(), 1, "the finished blob's file");
     assert!(d.turns().is_empty(), "no record of the turn");
-    // M26: the dry run lists it as loose, and two passes delete it.
     let loose = hash(&pattern(300_000));
     assert_eq!(d.plan(), [(loose, "loose".to_owned())]);
     let first = d.gc(false);

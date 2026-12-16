@@ -142,7 +142,6 @@ async fn connections_are_listed_and_inspected() {
     );
     assert_eq!(ids(&get(&r.api, "/v1/connections?kind=room").await), all);
     assert!(ids(&get(&r.api, "/v1/connections?kind=chat").await).is_empty());
-    // Pages.
     let first = get(&r.api, "/v1/connections?limit=2").await;
     assert_eq!(ids(&first), all[..2]);
     let next = first["next"].as_str().unwrap();
@@ -204,7 +203,6 @@ async fn connections_are_listed_and_inspected() {
         "{listed}"
     );
 
-    // A frame from the client counts in `in`.
     r.node
         .hub()
         .incoming(
@@ -268,7 +266,6 @@ async fn connections_are_listed_and_inspected() {
     .await;
     assert_eq!(status, 400, "{v}");
 
-    // A closed connection: listed as closed, with its close.
     tb.client_close(Some((1001, "tab closed".into())));
     let v = r
         .until(&bob, "bob's close", |v| v["state"] == "closed")
@@ -290,7 +287,6 @@ async fn connections_are_listed_and_inspected() {
     assert_eq!(ids(&get(&r.api, "/v1/connections?state=all").await), all);
     assert!(!ids(&get(&r.api, "/v1/connections").await).contains(&bob));
 
-    // Errors.
     for (path, status) in [
         ("/v1/connections?state=gone", 400),
         ("/v1/connections?actor=room/lobby&kind=room", 400),
@@ -365,7 +361,6 @@ async fn an_unavailable_close_keeps_the_hubs_frame_counts() {
         &format!("/v1/actors/room/lobby/history?connection={id}"),
     )
     .await;
-    // Newest first: close, two echoes, welcome.
     let turns = h["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 4, "{h}");
     assert_eq!(turns[1]["connection_ops"][0]["fates"]["dropped"], 1);
@@ -406,7 +401,6 @@ async fn the_operator_closes_a_connection() {
         "{v}"
     );
 
-    // A dry run changes nothing.
     let (status, v) = call(
         &r.api,
         "POST",
@@ -471,7 +465,6 @@ async fn the_operator_closes_a_connection() {
     assert_eq!(close.audit.as_ref().unwrap().reason, "an abusive client");
     assert!(!events.iter().any(|e| e.action == "connection.close.failed"));
 
-    // Closed: not open any more.
     let (status, v) = call(&r.api, "POST", &path, json!({"reason": "again"})).await;
     assert_eq!(
         (status, v["error"]["code"].as_str()),
@@ -567,8 +560,6 @@ async fn a_frame_the_writer_has_not_confirmed_is_queued() {
         json!({"written": 0, "queued": 1, "dropped": 0, "unknown": 0}),
         "{open}"
     );
-    // The connection's own counts say the same (`kronik connections
-    // inspect`).
     let v = get(&r.api, &format!("/v1/connections/{ada}")).await;
     assert_eq!(
         v["frames"],

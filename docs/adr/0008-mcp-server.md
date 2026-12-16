@@ -182,3 +182,16 @@ other tool is one route and keeps the generated sentence.
 if the rollback text ends with the generated sentence again, and
 `tools_and_resources_take_the_tokens_scopes` (`crates/kronik/tests/mcp.rs`)
 calls each branch with exactly the scopes the text names.
+
+## Clarification (2026-12-16): advice and dispatch must agree
+
+Validate `by_replay` as a boolean and `mode` and `threads` against the
+rebase schema before choosing a route. Refuse rebase arguments without
+`by_replay: true`. Treating malformed input as a missing option could turn
+a request for a proposal into a live switch (#1357, #1718).
+
+A dry run of `propose_change` stores neither proposal nor diff. Even if it
+returns an id and an outcome, `next` only suggests repeating the call
+without `dry_run` (#1719). For a saved proposal, keep the masked-turn
+warning in the approval command as shell syntax so the command still runs
+([ADR 0031](0031-pii-masked-approval-floor.md)).

@@ -95,8 +95,6 @@ fn recording_a_label_set_the_registry_holds_allocates_nothing() {
             ));
         }),
     ];
-    // The first use of a label set interns it, so it allocates: the zeros
-    // below say something.
     let first = allocated(|| {
         for (_, record) in recorders {
             record();
@@ -108,7 +106,6 @@ fn recording_a_label_set_the_registry_holds_allocates_nothing() {
             assert_eq!(allocated(record), 0, "{what}");
         }
     }
-    // Both recorders of the label set wrote one series, in either order.
     let mut frames: Vec<_> = kronik_metrics::snapshot()
         .into_iter()
         .filter(|s| s.def.name == "kronik_connection_frames_total")

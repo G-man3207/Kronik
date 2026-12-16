@@ -969,7 +969,6 @@ mod retained_file_tests {
         .await
         .unwrap();
         stream.stop_and_join().await.unwrap();
-        // Each page once and in order, then the records after it.
         let delivered = lock(&sink.delivered).clone();
         let mut pages: Vec<(Lsn, u32)> = (1..=applied).map(|lsn| (lsn, 0)).collect();
         pages.splice(2..2, [(2, 1), (2, 2)]);
@@ -1697,14 +1696,8 @@ pub const BATCH_BYTES: usize = 4 << 20;
 const MIN_IDLE_TICK: Duration = Duration::from_millis(100);
 
 /// Runs [`follow`] as a task of its own with the sink `make` builds from
-/// the stream's saved state, and runs it again after it died (a panic, a
-/// bug), after a backoff, from the saved cursor and state: no exporter
-/// stays dead until a restart of the daemon (review Low).
-///
-/// shortcut: only the trace stream runs supervised; a dead audit export
-/// keeps its retention hold, which `kronik doctor` shows as a stall, until
-/// the daemon restarts. Supervise it too (rebuilding its sink) if one ever
-/// dies in production.
+/// the stream's saved state. After a worker failure, backs off and restarts
+/// from the saved cursor and state.
 ///
 /// With `shard`, the stream follows that shard's log instead of the node's
 /// own ([`ShardLog`]).
@@ -1832,7 +1825,6 @@ async fn follow_log<S: Sink + 'static>(
     let mut noticed = entry.lsn;
     let mut gap_backoff = FIRST_BACKOFF;
     let mut prepare_backoff = FIRST_BACKOFF;
-    // shortcut: resume offset is process-local, persist it on the export cursor if a restart walk of a long segment shows up
     let mut resume: Option<ExportResume> = None;
     stream.update(|p| p.started_wall_ms = Some(env.clock.wall_ms()));
     let lag = |cursor: Lsn| {
@@ -2108,7 +2100,6 @@ async fn follow_log<S: Sink + 'static>(
         // retained publication is judged for the last time: whatever the
         // check says, it is not the publication to deliver with.
         let mut refused = false;
-        // The delivery acknowledged a page of the records, not all of them.
         let mut partial = false;
         loop {
             if stream.is_stopping() {
@@ -2319,8 +2310,6 @@ async fn wait_applied(node: &Node, shard: Option<&dyn ShardLog>, lsn: Lsn) {
     let Some(log) = shard else {
         return node.store().applied.wait(lsn).await;
     };
-    // shortcut: polls the group's commit index; a watch on it if a webhook
-    // of another shard needs to wake sooner than this.
     while log.committed().unwrap_or(0) < lsn {
         node.env().clock.sleep(MIN_IDLE_TICK).await;
     }
@@ -2434,7 +2423,6 @@ async fn checkpoint_until_saved<S: Sink + 'static>(
 /// to the sink and, once the sink recorded it, counted. False after a
 /// failed record, once the backoff passed: the caller keeps its cursor
 /// before the gap and tries again, so a restart still sees the gap.
-// One sink-gap report's plumbing: env, sink, stream and cursors.
 #[allow(clippy::too_many_arguments)]
 async fn report_gap<S: Sink>(
     env: &Env,
@@ -2508,7 +2496,6 @@ async fn pause(env: &Env, stream: &Stream, duration: Duration) {
     }
 }
 
-// One gap check's plumbing: the followed log, sink, stream and cursors.
 #[allow(clippy::too_many_arguments)]
 async fn gap_after<S: Sink>(
     node: &Node,

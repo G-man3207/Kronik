@@ -1643,7 +1643,6 @@ mod tests {
 
     #[test]
     fn a_new_cursor_starts_per_from() {
-        // Saved wins; else the record before the first retained, or applied.
         assert_eq!(start_cursor(Some(40), false, 10, 90), 40);
         assert_eq!(start_cursor(None, false, 10, 90), 9);
         assert_eq!(start_cursor(None, true, 10, 90), 90);

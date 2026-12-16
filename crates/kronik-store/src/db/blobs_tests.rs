@@ -111,7 +111,6 @@ fn the_index_follows_references_pins_and_the_floor() {
         at(2, effect("e1", 0, vec![fetched.clone()])),
     ])
     .unwrap();
-    // Open: the input and the effect are pinned.
     assert_eq!(
         sources(&db, &upload.hash),
         [(source::OPEN_TURN, "e1".into())]
@@ -126,7 +125,6 @@ fn the_index_follows_references_pins_and_the_floor() {
         (1, 1, 10 << 20)
     );
 
-    // The record closes the turn and saves the response under its key.
     let mut done = record("e1", http(Some(&upload), "k1"), Some(&answer));
     if let Record::TurnRecord(t) = &mut done {
         t.effects.push(pb::EffectRecord {
@@ -176,7 +174,6 @@ fn the_index_follows_references_pins_and_the_floor() {
     assert_eq!(db.forget_blobs(&unrooted, 4).unwrap(), 2);
     assert!(db.blob(&upload.hash).unwrap().is_none());
     assert!(db.blob(&answer.hash).unwrap().is_some());
-    // A row that a record referenced again meanwhile is not forgotten.
     assert_eq!(
         db.forget_blobs(std::slice::from_ref(&answer.hash), 4)
             .unwrap(),
@@ -367,7 +364,6 @@ fn holds_follow_retain_and_release() {
     )])
     .unwrap();
     assert_eq!(db.held_bytes("media", "a").unwrap(), 0);
-    // Who let it go, for the dry run.
     assert_eq!(
         db.released_by(&a.hash).unwrap(),
         Some(("media".into(), "a".into(), 2))
@@ -412,7 +408,6 @@ fn holds_follow_retain_and_release() {
 #[test]
 fn a_timer_keeps_its_blob_unless_the_roots_leave_timers_out() {
     let mut db = db();
-    // Two blobs of shard 31.
     let in_31 = |n: u8, size| pb::BlobRef {
         hash: format!("b3:31{}", format!("{n:02x}").repeat(31)),
         size,
@@ -507,7 +502,6 @@ fn pins_follow_their_rows() {
         .unwrap();
     assert!(sources(&db, &m.hash).is_empty());
 
-    // The timer fires.
     let fired = pb::input::Kind::Timer(pb::TimerInput {
         timer_id: 7,
         msg: Some(msg_with(vec![t.clone()])),
@@ -636,7 +630,6 @@ fn an_erased_row_stays_while_a_pin_a_hold_or_a_record_keeps_it() {
         subject: Some("user:1".into()),
         key_version: 2,
     };
-    // Held by media/a, and the input of a turn that is still open.
     db.apply(&[at(
         1,
         turn(
@@ -738,7 +731,6 @@ fn an_actors_charge_is_its_holds_timers_messages_and_dead_letters() {
     assert_eq!(db.charged_bytes("media", "a").unwrap(), 123);
     assert!(db.charged_by_pin("media", "a", &timed.hash).unwrap());
     assert!(db.charged_by_pin("media", "a", &sent.hash).unwrap());
-    // The receiver is not charged for what it was sent.
     assert_eq!(db.charged_bytes("media", "b").unwrap(), 0);
     // The message fails at its receiver: a dead letter, still the sender's.
     let delivered = pb::input::Kind::Message(pb::MessageInput {

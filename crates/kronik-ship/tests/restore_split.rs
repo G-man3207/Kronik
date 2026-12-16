@@ -378,7 +378,6 @@ fn a_directory_that_was_replaced_after_it_was_locked_is_not_restored_into() {
             KeystoreMode::Require,
         ))
         .unwrap();
-    // Another directory at the same path.
     let moved = dst.path().with_extension("moved");
     std::fs::rename(dst.path(), &moved).unwrap();
     std::fs::create_dir(dst.path()).unwrap();

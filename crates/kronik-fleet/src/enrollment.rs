@@ -514,7 +514,6 @@ impl PreparedEnrollment {
 /// The required dispatcher receives the reserved producer after Requested.
 /// Member callers must complete their sealed original-origin handoff before
 /// consuming it; a local receipt or these public hashes are not a Member grant.
-// One enrollment drive: env, client, record, CSR material and callbacks.
 #[allow(clippy::too_many_arguments)]
 pub async fn enroll<P, D>(
     env: &Env,

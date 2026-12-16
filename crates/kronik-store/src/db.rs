@@ -907,8 +907,6 @@ impl StateDb {
                     epoch = epoch.max(d.epoch);
                     apply_deployment(&tx, c.lsn, d)?;
                 }
-                // Not written before later milestones; valid records still
-                // advance the applied LSN and the configuration epoch.
                 Record::Grant(g) => {
                     epoch = epoch.max(g.epoch);
                     config_insert(&tx, c.lsn, g.epoch, &c.record)?;
@@ -1010,7 +1008,6 @@ impl StateDb {
                 | Record::GuardTriggered(_)
                 // Ordinary free audit events do not publish control authority.
                 | Record::AuditEvent(_)
-                // Consensus bookkeeping of a replicated log (M16).
                 | Record::ClusterTerm(_)
                 | Record::ClusterConfig(_)
                 | Record::ClusterMeta(_) => {}
@@ -4007,7 +4004,6 @@ mod tests {
         ] {
             let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
             let (mut caller, call_id, mut callee) = timed_out_caller(root, compensate);
-            // When each record's turn released what it released (#1653).
             for (record, at) in [(&mut caller, 10), (&mut callee, 20)] {
                 if let Record::TurnRecord(t) = record {
                     t.released_logical_time_ms = at;
@@ -4043,7 +4039,6 @@ mod tests {
             let o = &orphans[0];
             assert_eq!(o.call_message_id, call_id, "{root}");
             assert_eq!(o.callee.to_string(), "counter/b", "{root}");
-            // The caller's record is at 1 or 2.
             assert_eq!(o.caller_lsn, if callee_first { 2 } else { 1 }, "{root}");
             assert_eq!(o.compensation_id.is_some(), compensate, "{root}");
             if !compensate {
@@ -4330,7 +4325,6 @@ mod tests {
             .unwrap();
             db.end_bulk_replay().unwrap();
             assert_eq!(db.applied_lsn().unwrap(), 6, "{kind}");
-            // The next consecutive batch applies after the window.
             db.apply(&[
                 committed(7, begin("e4", "r4", http_input())),
                 committed(8, turn("e4", "r4", http_input())),
@@ -4344,8 +4338,6 @@ mod tests {
     /// begin and its record (startup cuts batches at 131 072 records and
     /// at every segment) kept the finished turn in `open_turns` and
     /// `open_effects`, so the start re-ran it and sent its effect again.
-    /// Both apply paths, a begin that stays open, and a batch that starts
-    /// below the applied LSN with a begin the store already has.
     #[test]
     fn bulk_replay_closes_turns_begun_in_an_earlier_batch() {
         let effect = |exec: &str, ordinal: u32| {
@@ -4358,14 +4350,12 @@ mod tests {
             })
         };
         let batches = [
-            // Normal path: e1 begins and records an effect.
             vec![
                 committed(1, begin("e1", "r1", message_input())),
                 committed(2, effect("e1", 0)),
                 committed(3, begin("e2", "r2", message_input())),
                 committed(4, turn("e2", "r2", message_input())),
             ],
-            // e1's next effect and record, in the next batch.
             vec![
                 committed(5, effect("e1", 1)),
                 committed(6, turn("e1", "r1", message_input())),
@@ -4375,8 +4365,6 @@ mod tests {
             vec![committed(8, turn("e3", "r3", message_input()))],
             vec![committed(9, begin("e4", "r4", http_input()))],
             vec![committed(10, begin("e5", "r5", message_input()))],
-            // From below the applied LSN (the store skips what it has): the
-            // begin's row came from the batch before, and the record ends it.
             vec![
                 committed(10, begin("e5", "r5", message_input())),
                 committed(11, effect("e5", 0)),
@@ -4507,7 +4495,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let open = |name: &str| {
             let db = StateDb::open(Connection::open(dir.path().join(name)).unwrap()).unwrap();
-            // A key the window deletes.
             db.conn
                 .execute(
                     "INSERT INTO kv (kind, key, k, value, lsn) VALUES ('counter', 'b', 'm', x'00', 0)",
@@ -4543,7 +4530,6 @@ mod tests {
         }
         assert_eq!(bulk.applied_lsn().unwrap(), 8);
         assert_eq!(rows_of(&bulk, "open_turns").len(), 1);
-        // The failed turn above changed neither its actor's schema nor `n`.
         assert_eq!(
             bulk.conn
                 .query_row(
@@ -4997,7 +4983,6 @@ mod tests {
             plain_subjects(&db.conn).unwrap(),
             ["user:1".to_owned(), "user:2".to_owned()].into()
         );
-        // Reseal rewrites user:2's effect result.
         let mut resealed = effect("user:2", 2);
         let sealed = pb::Sealed {
             key_version: 1,
@@ -5008,7 +4993,6 @@ mod tests {
             Some(pb::sealable::Value::Sealed(sealed.clone()));
         db.fix_reseal(0, &[], &[], &[("e1".to_owned(), resealed)])
             .unwrap();
-        // Erasing user:1 tombstones its recorded value.
         db.apply(&[committed(
             4,
             Record::Erasure(pb::Erasure {
@@ -5404,7 +5388,6 @@ mod tests {
     #[test]
     fn turn_lookups_span_completed_and_open_turns() {
         let db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
-        // Completed turns at 2 and 6, an open one between them.
         db.conn
             .execute_batch(
                 "INSERT INTO turn_index (lsn, kind, key, segment, offset, outcome) VALUES \

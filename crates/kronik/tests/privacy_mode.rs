@@ -177,8 +177,6 @@ fn privacy_mode_end_to_end() {
     d.send("notes/n", "add", "note-on-user2", Some("user:2"));
     let log = log_bytes(dir);
     for secret in ["note-on-user1", "note-on-user2", "also personal"] {
-        // "also personal" was written in off mode too, by counter/off; the
-        // on-mode copies are sealed, so count occurrences instead.
         if secret != "also personal" {
             assert!(!contains(&log, secret), "{secret} is in the log in on mode");
         }
@@ -228,7 +226,6 @@ fn privacy_mode_end_to_end() {
     );
     assert!(v["summary"]["exact"].as_u64().is_some());
 
-    // ---- erase user:1.
     let e = d.api_as(
         "POST",
         "/v1/privacy/erase",
@@ -540,9 +537,6 @@ fn a_subjects_effect_values_stay_sealed_in_proposals() {
             }
         }
     }
-    // The effect turn, in main and in the fork with real values: sealed
-    // without pii:read (its input holds the request, its reply the
-    // response), plain with it.
     let diff: Value = serde_json::from_str(&api_text(
         &d,
         &format!("/v1/proposals/{with_pii}/diff"),
@@ -820,7 +814,6 @@ fn a_subjects_request_line_and_saved_replies_stay_theirs() {
     );
     assert_eq!((status, body.as_str()), (200, "1"));
 
-    // An idempotent read by user:1, saved with its response.
     let list = format!("/notes/n1?reset_token={TOKEN}");
     let (status, head, body) = gateway(
         &d,
@@ -848,7 +841,6 @@ fn a_subjects_request_line_and_saved_replies_stay_theirs() {
         );
         assert_eq!(status, 422, "{who:?}: {body}");
     }
-    // The same requester gets it again.
     let (status, head, body) = gateway(
         &d,
         "GET",
@@ -942,7 +934,6 @@ fn subjects_and_ordinary_forks_need_pii_read() {
     assert_eq!(d.post("/counter/g/increment", SUBJECT), "1");
     let h = d.api_as("GET", "/v1/actors/counter/g/history", Value::Null, None);
     let turn_id = h["turns"][0]["turn_id"].as_str().unwrap().to_owned();
-    // pii:read sees the subject.
     assert_eq!(d.state("counter/g", None)[0].2, SUBJECT);
     assert!(d.turn(&turn_id, None).to_string().contains(SUBJECT));
     assert!(h.to_string().contains(SUBJECT), "{h}");
@@ -1194,7 +1185,6 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
     d.send("notes/n", "add", NOTE2, Some("user:2"));
     d.send("counter/c1", "note", STATE1, Some("user:1"));
     d.send("counter/c2", "note", STATE2, Some("user:2"));
-    // Dead letters: a failing message of each subject.
     for (actor, text, subject) in [("c1", DEAD1, "user:1"), ("c2", "dead-u2", "user:2")] {
         let _ = common::try_api(
             &d.socket(),
@@ -1211,7 +1201,6 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
         dead.contains("counter/c1") && dead.contains("counter/c2"),
         "{dead}"
     );
-    // An idempotent request of user:1 whose saved response holds NOTE1.
     let first = get_idempotent(&d, "/notes/n", "user:1", "idem-u1");
     assert!(first.contains(NOTE1), "{first}");
 
@@ -1278,7 +1267,6 @@ fn an_erasure_leaves_nothing_in_the_data_directory() {
     assert_eq!(st[0].1, STATE2, "{st:?}");
     assert!(d.state("counter/c1", None).is_empty());
 
-    // A rebuild from the log leaves nothing either.
     d.term();
     let branch = data.join("branches/main");
     std::fs::remove_dir_all(branch.join("sql")).unwrap();
@@ -1447,7 +1435,6 @@ fn erasing_a_subject_erases_its_blobs() {
             for key in &wrapped {
                 assert!(files_containing(&data, key).is_empty(), "{when}");
             }
-            // user:2's blob reads, for the API and for its guest.
             let answer = blob_content(d, &theirs);
             assert_eq!(answer.status, 200, "{when}");
             assert!(answer.body == body2.as_bytes(), "{when}");
@@ -1599,7 +1586,6 @@ fn an_agents_probe_sees_only_pseudonyms_of_the_request_line() {
         diff["summary"]["pii_masked"].as_u64().unwrap() > 0,
         "{diff}"
     );
-    // What the probe saw: the admin reads the fork turn's failure.
     let sample = diff["samples"]["pii_masked"][0].as_str().unwrap();
     let seen = d.turn(sample, None).to_string();
     assert!(seen.contains("line POST pii:"), "{seen}");
@@ -1706,7 +1692,6 @@ fn a_retry_with_a_rotated_cookie_is_replayed() {
         "",
     );
     assert_eq!((retry.0, retry.2.as_str()), (200, "1"), "{retry:?}");
-    // Another subject with the same key is still refused.
     let other = gateway(
         &d,
         "POST",
@@ -1954,7 +1939,6 @@ fn the_diff_summary_shows_no_bodies_values_or_url_paths() {
     );
     let target = common::http_target("127.0.0.1", "pong").0;
     let pay = |body: &str| format!("POST http://{target}/v1/pay\n\n{body}");
-    // A plain value and a value with a subject, in effect bodies and state.
     d.send(
         "counter/alice-key",
         "fetch-ok",
@@ -2020,7 +2004,6 @@ fn the_diff_summary_shows_no_bodies_values_or_url_paths() {
     assert!(summary.contains("| Effects | "), "{summary}");
     let cli = cli_as(&d, &reader, &["diff", "show", &id, "--summary"]);
     for (from, summary) in [("API", &summary), ("CLI", &cli)] {
-        // The grounding table is there, without the path.
         assert!(
             summary.contains("| `http.fetch` | `POST` | `127.0.0.1` |"),
             "{from}:\n{summary}"

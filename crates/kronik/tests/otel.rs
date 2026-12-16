@@ -37,8 +37,6 @@ const COUNTER: &str = concat!(
 );
 const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
-// ---- the receiver ----
-
 #[derive(Default)]
 struct Received {
     traces: Mutex<Vec<ExportTraceServiceRequest>>,
@@ -146,8 +144,6 @@ fn receiver() -> Receiver {
     }
 }
 
-// ---- the daemon ----
-
 /// `kronik serve` for `dir` with `sections` after `[server]` and `envs`
 /// set, logging at `warn` (the tests read the log).
 fn serve(dir: &Path, sections: &str, envs: &[(&str, &str)]) -> Command {
@@ -253,8 +249,6 @@ impl Daemon {
         }
     }
 }
-
-// ---- checks ----
 
 fn attr<'a>(s: &'a Span, key: &str) -> Option<&'a str> {
     s.attributes
@@ -445,7 +439,6 @@ fn a_call_through_three_actors_reaches_an_otlp_receiver_as_one_trace() {
     assert_ne!(first[0].trace_id, second[0].trace_id);
     check_children_inside_parents(&r.got.requests());
 
-    // A metrics push with a known counter: the turns just run.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let turns = r.got.metrics.lock().unwrap().iter().any(|m| {

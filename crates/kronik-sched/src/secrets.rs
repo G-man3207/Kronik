@@ -1068,7 +1068,6 @@ impl SecretCache {
     }
 
     /// Certified scrub inventory shares the existing controlled buffers; it grants no operational access.
-    // The certified snapshot's value list: name plus zeroizing bytes.
     #[allow(clippy::type_complexity)]
     pub fn values(&self, epoch: u64) -> Result<Vec<(String, Arc<Zeroizing<Vec<u8>>>)>, ApiError> {
         Ok(self.native_snapshot(epoch)?.values)
@@ -3872,7 +3871,6 @@ impl Node {
         let Some(storage) = self.storage_config() else {
             return;
         };
-        // An empty log has nothing to resume after.
         if through == 0 {
             return;
         }
@@ -4638,7 +4636,6 @@ impl Node {
                             Err(error) => runtime.cache.failure(&scope, error),
                         }
                     }
-                    // Kept as it is only when no observation above retired it.
                     let kept = std::mem::take(&mut certified_at_start)
                         && runtime.cache.complete(node.epoch())
                         && lock(&runtime.cache.state).revision == attempt;
@@ -4693,11 +4690,6 @@ impl Node {
                                     .monotonic()
                                     .saturating_add(runtime.settings.refresh);
                             } else {
-                                // Recovery windows (restore replay, applier
-                                // catch-up) close in seconds; a retry must
-                                // not back off for longer than one fetch
-                                // window squared, or the whole stream waits
-                                // on an otherwise transient state.
                                 let backoff = runtime
                                     .settings
                                     .fetch_timeout
@@ -4715,8 +4707,6 @@ impl Node {
                     biased;
                     () = changed.notified() => true,
                     () = env.clock.sleep(delay) => false,
-                    // The node stopped: the expected end of the loop, as
-                    // its other two exits above.
                     () = original.cancelled() => {
                         tracing::debug!("secret refresh cycle cancelled");
                         return;

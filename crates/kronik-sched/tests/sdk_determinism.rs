@@ -416,7 +416,6 @@ async fn sdk_components_give_byte_identical_outcomes() {
             assert_eq!(a.calls, b.calls, "{name}: input {i} effects differ");
         }
 
-        // It got somewhere.
         let commits = first.iter().filter(|t| committed(&t.record)).count();
         let fetches = first
             .iter()

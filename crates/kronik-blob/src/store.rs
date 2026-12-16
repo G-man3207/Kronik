@@ -255,7 +255,6 @@ impl BlobStore {
             }
         }
         let writer = lock(&self.undeleted).remove(&part);
-        // The writer ends with its part file.
         drop(writer);
     }
 
@@ -299,8 +298,6 @@ impl BlobStore {
                 .await
                 .map_err(failed("creating the blob directories"))?;
         }
-        // Names a crashed process renamed into place become durable now, so
-        // a name seen after a restart is durable before anything uses it.
         for dir in shard_dirs(&root) {
             fs.sync_dir(dir)
                 .await
@@ -413,8 +410,6 @@ impl BlobStore {
             ));
         }
         self.prepare(&space).await?;
-        // The part file is created with the first frame: a writer that has
-        // written less than a frame holds no file.
         let planned = self
             .root(&space)
             .join("tmp")
@@ -482,8 +477,6 @@ impl BlobStore {
             Err(e) => return Err(BlobError::io("opening a blob", e)),
         };
         match (claimable, part) {
-            // The duplicate write's part file holds what the object does: a
-            // writer of its subject is live until it is gone (#1637).
             (true, Some(part)) => {
                 let writer = self.writers.register(LiveWriter {
                     space: space.clone(),
@@ -502,11 +495,8 @@ impl BlobStore {
                 let generation = gens.renamed;
                 gens.pending.insert(meta.id.file_name(), generation);
             }
-            // Nothing to claim and nothing to name.
             (false, None) => return Ok(false),
         }
-        // Named or claimed now, under the claim lock: a collector pass that
-        // began before does not delete it (ADR 0120 §5).
         let touched = self.touch_seq.fetch_add(1, Ordering::AcqRel) + 1;
         lock(&dir.gens).touched.insert(meta.id.file_name(), touched);
         lease.add(meta.id);
@@ -564,7 +554,6 @@ impl BlobStore {
             .await
         {
             Ok(file) => file,
-            // Not in `from`: a blob of `to` the turns received there.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return if self.install_or_claim(to, meta, false, None, lease).await? {
                     Ok(())
@@ -574,7 +563,6 @@ impl BlobStore {
             }
             Err(e) => return Err(BlobError::io("opening a blob", e)),
         };
-        // The source must be the blob its name says.
         let corrupt = |why: String| BlobError::Corrupt { id: meta.id, why };
         let head = source
             .read_at(0, HEADER_LEN)
@@ -753,8 +741,6 @@ impl BlobStore {
                 Err(e) => return Err(BlobError::io("opening a blob", e)),
             }
         }
-        // A subject's blob whose file its erasure deleted is erased, not
-        // missing (M26 §9.3).
         if let Some(subject) = &meta.subject
             && matches!(
                 keys.identity_key(subject, meta.key_version),
@@ -950,8 +936,6 @@ impl BlobWriter {
         self.written += data.len() as u64;
         while !data.is_empty() {
             if self.pending.len() == FRAME_SIZE {
-                // More data follows, so this frame is not the last; it is
-                // written now, so a writer buffers one frame at most.
                 self.encode_frame(false)?;
                 self.flush().await?;
             }
@@ -966,8 +950,6 @@ impl BlobWriter {
     /// blob (or claims an existing object with the same identity). The name
     /// is durable only after [`BlobStore::ensure_durable`].
     pub async fn finish(mut self) -> Result<BlobMeta, BlobError> {
-        // An empty blob may have had no write: its header (and a sealed
-        // one's frame) is charged here.
         self.charge_budget(self.written).await?;
         let sealed = self.frame_key().is_some();
         if !self.pending.is_empty() || (sealed && self.next_frame == 0) {
@@ -992,7 +974,6 @@ impl BlobWriter {
         if let Some(key) = self.keys.as_ref().and_then(|k| k.seal.as_deref()) {
             header.seal(key).map_err(BlobError::Io)?;
         }
-        // An empty plain blob has no frame: its file is created here.
         let file = self.file().await?;
         file.write_at(0, Bytes::copy_from_slice(&header.encode()))
             .await
@@ -1015,8 +996,6 @@ impl BlobWriter {
             .install_or_claim(&self.space, &meta, sealed, Some(&part), &self.lease)
             .await?;
         self.part = None;
-        // A new object keeps what it took from the budget; an object that
-        // was there already took it before.
         if claimed {
             self.refund();
         } else if let Some((_, charged)) = &mut self.budget {
@@ -1038,9 +1017,7 @@ impl BlobWriter {
 
 impl Drop for BlobWriter {
     fn drop(&mut self) {
-        // Unfinished (or finished with an error): nothing new is named.
         self.refund();
-        // The writer ends with its part file (`BlobStore::delete_part`).
         if let (Some(part), Some(writer)) = (self.part.take(), self.registration.take()) {
             let store = self.store.clone();
             drop(self.store.env.spawn("blob part cleanup", async move {
@@ -1113,8 +1090,6 @@ impl BlobReader {
             .await
             .map_err(|e| BlobError::io("reading a blob header", e))?;
         let header = Header::decode(&bytes).map_err(corrupt)?;
-        // Keys are looked up with the reference's subject and version, never
-        // the header's: nothing in a header is trusted before its tag.
         let key = if header.sealed {
             let subject = meta
                 .subject
@@ -1131,7 +1106,6 @@ impl BlobReader {
             header.verify(&key).map_err(corrupt)?;
             Some(key)
         } else {
-            // ADR 0118 §4: an erased subject's blob is gone, plain or sealed.
             if let Some(subject) = &meta.subject {
                 match keys.identity_key(subject, meta.key_version) {
                     KeyAnswer::Erased => return Err(BlobError::Erased),

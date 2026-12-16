@@ -3,7 +3,6 @@ import sys
 import tomllib
 import unittest
 
-# The SDK is [tool.kronik] sdk in pyproject.toml.
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["kronik"]["sdk"]))
 

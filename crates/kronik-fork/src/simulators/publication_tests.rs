@@ -985,7 +985,6 @@ async fn actual_multi_answer_cache_crosses_the_old_aggregate_bound_without_losin
     assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
     model.offline = false;
     model.secret_snapshot = live;
-    // The live half reads under certificates of its own (`recertify`).
     let mut certified = recertify(&node, &original).await;
     let (request, target, scope, fingerprint) = prepared(&model);
     assert!(

@@ -452,7 +452,6 @@ mod tests {
 
     #[test]
     fn value_and_cursor_bounds_fail_closed() {
-        // 64 KiB is the largest value.
         let response = json!({"name":format!("{PATH}/versions/1"),"payload":{"data":STANDARD.encode(vec![0; 65_536])}});
         assert_eq!(fetched(PATH, None, &response).unwrap().value.len(), 65_536);
         // `Zh==` carries trailing bits, so it is a second encoding of "f".

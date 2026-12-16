@@ -1593,7 +1593,6 @@ pub(crate) fn execute_on(
         steps: Vec::new(),
         warnings: Vec::new(),
     };
-    // The nonroot installation's data directory, as the Dir step found it.
     let mut found = None;
     for step in steps {
         let needed = step.needed()?;
@@ -1789,10 +1788,8 @@ mod tests {
             "{}",
             error.message
         );
-        // Reruns of the same kind are kept.
         admit_data_directory(Mode::Root, 0, false, SERVICE).unwrap();
         admit_data_directory(Mode::Rootless, 998, false, SERVICE).unwrap();
-        // The other kind is refused, whichever way it points.
         for (mode, owner, reason) in [
             (Mode::Rootless, 0, ROOT_INSTALLATION),
             (Mode::Root, 998, NONROOT_INSTALLATION),
@@ -2017,8 +2014,6 @@ mod tests {
         )
         .unwrap();
         let host = host(&units, None);
-        // What this installation wrote: its template with the binary's path
-        // and the configuration's path.
         let written = ROOT_UNIT
             .replace("@KRONIK@", &host.exe.to_string_lossy())
             .replace("@CONFIG@", config.to_str().unwrap());
@@ -2041,7 +2036,6 @@ mod tests {
             .find(|step| matches!(step, Step::Install { path, .. } if *path == host.unit()))
             .unwrap();
         assert_eq!(unit.needed().unwrap(), Some("update"));
-        // A rootless unit is never planned for the root service.
         assert!(
             !steps
                 .iter()
@@ -2078,7 +2072,6 @@ mod tests {
             .split_once("\n## The root unit stays the unit of v0.4.1\n")
             .and_then(|(_, rest)| rest.split("\n## ").next())
             .expect("ADR 0027 records the ruling");
-        // The settings in the first column of the table's last three rows.
         let settings: Vec<_> = section
             .lines()
             .filter(|line| line.starts_with("| `"))
@@ -2124,7 +2117,6 @@ mod tests {
             ),
         )
         .unwrap();
-        // The file the configuration already names: fine.
         plan(
             &root_args(),
             &config,
@@ -2386,7 +2378,6 @@ mod tests {
             api.hint.unwrap_or_default().contains("rerun without"),
             "the hint names the way forward"
         );
-        // What the file already says is installed as it is.
         args.overrides.http_listen = Some("0.0.0.0:80".parse().unwrap());
         plan(&args, &config_path, &host(&units, None)).unwrap();
     }
@@ -2586,7 +2577,6 @@ mod data_directory_tests {
             api.message
         );
         refused(Mode::Rootless, &service).unwrap();
-        // The same, with content.
         std::fs::create_dir(data.join("branches")).unwrap();
         assert!(refused(Mode::Root, &service).is_err());
         // Owned by somebody else than the service (an operator, as in v0.4.0)
@@ -2615,7 +2605,6 @@ mod data_directory_tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         // A mounted volume behind a link is a root installation like another.
         check_existing_data_directory(&link, Mode::Root, &|| Ok(None)).unwrap();
-        // The nonroot service says what to do instead.
         let error = check_existing_data_directory(&link, Mode::Rootless, &|| Ok(None)).unwrap_err();
         let text = error.to_string();
         assert!(
@@ -2631,7 +2620,6 @@ mod data_directory_tests {
             .unwrap();
         check_existing_data_directory(&base.path().join("absent"), Mode::Rootless, &|| Ok(None))
             .unwrap();
-        // A file is not a data directory.
         std::fs::write(base.path().join("file"), b"x").unwrap();
         assert!(
             check_existing_data_directory(&base.path().join("file"), Mode::Root, &|| Ok(None))
@@ -2680,7 +2668,6 @@ mod data_directory_tests {
         let error = prepare_data_directory(&data, 0o700, root_is_me()).unwrap_err();
         assert!(error.to_string().contains("not empty"), "{error:#}");
         assert!(!data_directory_is_unused(&data, Mode::Rootless).unwrap());
-        // `keys` that is not a directory is something else too.
         let other = base.path().join("other");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("keys"), b"x").unwrap();
@@ -2707,7 +2694,6 @@ mod data_directory_tests {
         assert!(text.contains("bind mount"), "{text}");
         assert!(!victim.join("data").exists());
         assert_eq!(ctime(&victim), before);
-        // A data directory that is itself a link is refused too.
         std::os::unix::fs::symlink(&victim, base.path().join("data")).unwrap();
         assert!(prepare_data_directory(&base.path().join("data"), 0o700, root_is_me()).is_err());
         assert_eq!(ctime(&victim), before);
@@ -2855,7 +2841,6 @@ mod data_directory_tests {
             (ctime(&victim), ctime(&victim.join("a.conf"))),
             victim_before
         );
-        // And now it is the service user's: the next run leaves it alone.
         assert_eq!(
             prepare_data_directory(&data, 0o700, who).unwrap(),
             DataDirectory::Owned
@@ -2912,7 +2897,6 @@ mod data_directory_tests {
                 "[server]\ndata_dir = \"/var/lib/kronik\"\n[keys]\nmaster_key_file = {key:?}\n"
             )))
         };
-        // The base directory is the installer's own (or root's) and closed.
         std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let closed = make("etc", 0o755);
         check(&closed.join("master.key")).unwrap();

@@ -1,5 +1,3 @@
-# Host-side tests of the SDK's pure parts, with fakes for the componentize-py bindings.
-
 import pathlib
 import sys
 import unittest
@@ -71,8 +69,6 @@ class FakeBlobs:
     def __init__(self):
         self.store = {}
         self.calls = []
-        # M26: the actor's holds, the default subject at each put, and an
-        # error the next put raises.
         self.held = set()
         self.subjects = []
         self.privacy = None
@@ -247,7 +243,6 @@ class BodyTest(unittest.TestCase):
         self.assertEqual(to_json({"n": 1, "s": "å", "l": [None, True]}), '{"n":1,"s":"å","l":[null,true]}')
 
     def test_json_has_no_nan_or_infinity(self):
-        # Review M15 N5: NaN and infinities are not JSON, either way.
         for value in [float("nan"), float("inf"), {"x": float("-inf")}]:
             with self.assertRaises(ValueError):
                 to_json(value)
@@ -565,7 +560,6 @@ class BlobTests(unittest.TestCase):
         ref = w.finish()
         self.assertIsInstance(ref, BlobRef)
         self.assertEqual(ref.size, 2 * MIB + 7)
-        # Whole frames go at once; the rest waits for finish.
         self.assertEqual([c for c in blobs.calls if c[0] == "write"], [("write", MIB), ("write", MIB), ("write", 7)])
         self.assertEqual(blobs.calls[-1], ("drop",))
 
@@ -573,13 +567,10 @@ class BlobTests(unittest.TestCase):
         blobs = FakeBlobs()
         w = Ctx(blob_host(blobs)).blobs.writer()
         w.write(b"a" * 100)
-        # The host takes the first 1 MiB call and refuses the second.
         blobs.writes_left = 1
         with self.assertRaises(KronikError) as e:
             w.write(b"b" * (2 * MIB))
         self.assertEqual(e.exception.topic, "BLOB_QUOTA_EXCEEDED")
-        # The writer is dropped: a retry and finish send nothing again and
-        # seal no blob.
         blobs.writes_left = None
         for again in (lambda: w.write(b"b" * (2 * MIB)), w.finish):
             with self.assertRaises(KronikError) as e:

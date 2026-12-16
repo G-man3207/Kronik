@@ -149,7 +149,6 @@ pub async fn check_with_pool(
     let from_engine = found.engine.unwrap_or_else(|| ENGINE_VERSION.to_owned());
     let base = pick_base(data, branch, fork_lsn, false, rebase)?;
     let mut index = ProductionIndex::load_from(&reader, base, fork_lsn, head).await?;
-    // Sealed values in the window open as they do for the daemon's forks.
     let privacy = sealer.map(|sealer| crate::privacy::ForkPrivacy {
         sealer,
         no_pii: false,

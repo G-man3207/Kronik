@@ -289,7 +289,6 @@ impl Job {
             {
                 TurnId::parse(&m.resend_of).map(|t| t.lsn)
             }
-            // M24 §4.9: a resent frame or close.
             Some(pb::input::Kind::Connection(c)) if !c.resend_of.is_empty() => {
                 TurnId::parse(&c.resend_of).map(|t| t.lsn)
             }
@@ -2474,8 +2473,6 @@ impl Node {
     /// `hold`: park on `test_hold_switch` before the install. A rebase switch
     /// then reloads the queues and timers; when that fails after the commit
     /// the node goes fatal.
-    // A code switch's admission carries the held locks, gate and deployment
-    // state: one call site, no struct worth its own name.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finish_switch<H: Send + 'static>(
         &self,
@@ -3419,7 +3416,6 @@ impl Node {
                 fxs.compensations.clone()
             },
             sql_schema,
-            // The net hold changes of a committed turn (M26 §3).
             blob_refs: if committed {
                 std::mem::take(&mut out.blob_refs)
             } else {
@@ -3680,7 +3676,6 @@ impl Node {
                 crate::blobs::TurnBlobs::secrets_of(fx.clone()),
                 kind_limits.blob_bytes_per_actor,
                 crate::blobs::HostOptions::production(),
-                // What the actor holds (M26 §2), from main's state.
                 Some(crate::blobs::Holds {
                     store: self.store.clone(),
                     actor: actor.clone(),

@@ -96,8 +96,6 @@ pub fn overhead(sealed: bool) -> usize {
     }
 }
 
-// Even u64::MAX plaintext bytes take at most 2^48 frames of up to 16
-// overhead bytes each. Only adding the plaintext size can overflow.
 fn file_overhead(size: u64, sealed: bool) -> u64 {
     HEADER_LEN as u64 + frame_count(size, sealed) * overhead(sealed) as u64
 }
@@ -414,8 +412,6 @@ mod tests {
         let decoded = Header::decode(&h.encode()).unwrap();
         decoded.verify(&key).unwrap();
         assert!(decoded.verify(&[8u8; 32]).is_err());
-        // A change to any authenticated field, with a CRC an attacker can
-        // recompute, fails the tag.
         let changes: [fn(&mut Header); 6] = [
             |h| h.size -= 1,
             |h| h.identity[0] ^= 1,
@@ -445,8 +441,6 @@ mod tests {
         let mut f0 = Vec::new();
         seal_frame(&k, 0, false, b"first", &mut f0).unwrap();
         assert_eq!(open_sealed_frame(&k, 0, false, &f0).unwrap(), b"first");
-        // Another position, the last flag, another file, another subject
-        // or version: no plaintext.
         assert!(open_sealed_frame(&k, 1, false, &f0).is_none());
         assert!(open_sealed_frame(&k, 0, true, &f0).is_none());
         let other_prefix = [3u8; 16];

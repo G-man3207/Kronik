@@ -1,6 +1,3 @@
-// Unit tests for the parts of the SDK that make no host calls:
-// node --test test/*.test.ts
-
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
@@ -105,7 +102,6 @@ test('bodies, JSON and requests', () => {
   assert.throws(() => encodeBody({ x: NaN }), KronikError);
   assert.throws(() => Frame.json(Infinity), KronikError);
   assert.equal(toJson({ x: NaN, big: 5n }, 'null'), '{"x":null,"big":5}');
-  // What JSON.stringify does not write is not checked.
   const inherited = Object.assign(Object.create({ hidden: NaN }), { n: null });
   assert.equal(toJson(inherited), '{"n":null}');
   assert.equal(toJson({ at: new Date(0), n: null, v: { toJSON: () => 1 } }), '{"at":"1970-01-01T00:00:00.000Z","n":null,"v":1}');

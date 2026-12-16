@@ -170,7 +170,6 @@ async fn live_connections_are_held_dead_ids_are_dropped() {
         (MINE.to_owned(), (true, 7)),
         (THEIRS.to_owned(), (false, 0)),
     ]));
-    // A message `kick <conn>` closes `conn` (buffered).
     let out = run_with(&room, message("kick", MINE.as_bytes()), &live).await;
     assert!(out.committed(), "{:?}", out.outcome);
     assert_eq!(out.connection_ops.len(), 1);
@@ -233,7 +232,6 @@ async fn connection_inputs_call_the_connection_handler() {
     assert_eq!(out.connection_ops.len(), 1);
     assert_eq!(out.connection_ops[0].connections, [CONN]);
     assert_eq!(out.connection_ops[0].seqs, [0]);
-    // The member was written in the same turn.
     assert!(out.writes.iter().any(|w| w.key == format!("member/{CONN}")));
 
     let out = run_full(&room, "room/a", open("user=eve&deny=1", &[])).await;
@@ -307,7 +305,6 @@ async fn connection_inputs_call_the_connection_handler() {
 async fn released_components_link_and_run_under_the_new_bindings() {
     let code = store();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compatibility/components");
-    // What the corpus holds: kind -> components.
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -329,8 +326,6 @@ async fn released_components_link_and_run_under_the_new_bindings() {
                 assert_eq!(reply(&outcome), "1", "{file}");
             }
             "notes" | "media" => assert!(!program.handles_connections(), "{file}"),
-            // The open turn accepts: the subject from the query, the offered
-            // `room.v1`, and the welcome frame at seq 0.
             "room" => {
                 assert!(program.handles_connections(), "{file}");
                 let out = run_full(&program, "room/a", open("user=ada", &["x", "room.v1"])).await;

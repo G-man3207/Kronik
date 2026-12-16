@@ -142,7 +142,6 @@ fn a_preview_runs_new_requests_on_the_new_code_without_live_effects() {
             json!({"kind": "counter", "capability": capability, "reason": "preview test"}),
         );
     }
-    // Main's state: counter/x is 1.
     assert_eq!(
         d.request("POST", "/counter/x/increment", "x", ""),
         (200, "1".into())
@@ -201,7 +200,6 @@ fn a_preview_runs_new_requests_on_the_new_code_without_live_effects() {
     let (status, body) = d.request("POST", &format!("{prefix}/counter/x/increment"), "x", "");
     assert_eq!(status, 404, "{body}");
     assert!(body.contains("ROUTE_NOT_FOUND"), "{body}");
-    // Main did not move.
     let main = d.api("GET", "/v1/actors/counter/x", Value::Null);
     assert!(main["state"].to_string().contains("\"1\""), "{main}");
 
@@ -270,7 +268,6 @@ fn a_preview_runs_new_requests_on_the_new_code_without_live_effects() {
     assert!(md.contains("| Preview inputs | 5 "), "{md}");
     assert!(md.contains("## Preview inputs"), "{md}");
 
-    // An unknown preview is a 404 with its code, whatever the label.
     for unknown in ["v-000000000000.preview.test", "x.y.preview.test"] {
         let (status, body) = d.request("POST", "/counter/x/increment", unknown, "");
         assert_eq!(status, 404, "{body}");
@@ -289,7 +286,6 @@ fn a_preview_runs_new_requests_on_the_new_code_without_live_effects() {
         (200, "3".into())
     );
 
-    // Deleting it stops its routes and removes its directory.
     let dry = d.cli_text(&["preview", "delete", &id, "--reason", "done", "--dry-run"]);
     assert!(
         dry.contains(&format!("Dry run: preview {id} can be deleted")),
@@ -313,7 +309,6 @@ fn previews_are_deleted_after_their_ttl_also_across_a_restart() {
     );
     let proposal = d.propose("counter-step2");
 
-    // Expires while the daemon runs.
     let id = d.preview(&proposal, 2_000)["id"]
         .as_str()
         .unwrap()

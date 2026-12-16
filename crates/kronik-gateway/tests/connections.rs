@@ -91,11 +91,9 @@ async fn an_accepted_websocket_answers_101() {
         t.recording().frames.len() == 1
     })
     .await;
-    // The connection holds a subject from the accept.
     let row = node.store().db().connection(&conn).unwrap().unwrap();
     assert_eq!(row.subject.as_deref(), Some("user:ada"));
 
-    // Offered nothing: none selected.
     let answer = gw
         .open_connection(upgrade("/room/lobby/ws?user=bob", &[]))
         .await;

@@ -119,7 +119,6 @@ fn watch_rolls_back_when_the_error_rate_after_promote_breaks_a_guard() {
     let w = wait_for(&watches, &w.id, |w| w.status != "watching");
     assert_eq!(w.status, "rolled_back", "{w:?}");
 
-    // The rollback went through the normal path.
     let (_, d) = p.node.store().db().deployments().unwrap().pop().unwrap();
     assert_eq!(d.cause, pb::DeploymentCause::Rollback as i32);
     assert_eq!(d.rollback_of_epoch, epoch);
@@ -182,7 +181,6 @@ fn watch_alerts_instead_of_rolling_back_a_schema_change() {
     assert!(g.reason.contains("schema version"), "{}", g.reason);
     let after = g.after.unwrap();
     assert_eq!((after.turns, after.failed), (26, 25));
-    // No rollback: the promote is still the newest deployment.
     let (_, d) = p.node.store().db().deployments().unwrap().pop().unwrap();
     assert_eq!(
         (d.epoch, d.cause),
@@ -318,7 +316,6 @@ fn a_rollback_without_its_record_is_recorded_at_resume() {
     let p = Proc::start(dir.path());
     let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
     let epoch = promote(&p, &props, "counter-fail-get", 20);
-    // The watch as it was saved, and its rollback with the watch's audit.
     let mut w = {
         let watches = watches(&p, &props, dir.path());
         p.rt.block_on(watches.watch(epoch, 60_000, audit(), true, false, p.owner()))
@@ -430,7 +427,6 @@ fn rejected_turns_do_not_roll_back() {
     let w =
         p.rt.block_on(watches.watch(epoch, 60_000, audit(), false, false, p.owner()))
             .unwrap();
-    // Evaluated on all 25 turns, a few times over.
     wait_for(&watches, &w.id, |w| {
         w.metrics
             .as_ref()

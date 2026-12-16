@@ -233,7 +233,6 @@ impl Proc {
     /// Waits until no message to `media/<key>` waits in the mailbox: its
     /// turns have been applied.
     fn delivered(&self, key: &str) {
-        // Up to 20 s.
         for _ in 0..2000 {
             let waiting: i64 = self
                 .node
@@ -409,15 +408,12 @@ fn holds_follow_put_retain_release_and_the_quota() {
     let six = blob_of(&p.ok("a", "put", "size=6000"));
     assert!(p.held("a", &six));
     assert_eq!(p.node.store().db().held_bytes("media", "a").unwrap(), 6000);
-    // The same bytes again: the same blob, held already.
     assert_eq!(blob_of(&p.ok("a", "put", "size=6000")), six);
-    // Another 5000 bytes would make 11 000.
     assert_eq!(p.ok("a", "put", "size=5000"), "quota-exceeded");
     assert_eq!(p.ok("a", "release", ""), "released");
     assert!(!p.held("a", &six));
     let five = blob_of(&p.ok("a", "put", "size=5000"));
     assert!(p.held("a", &five));
-    // Released and not retained since: another release is not-held.
     assert_eq!(p.ok("a", "release", ""), "released");
     assert_eq!(p.ok("a", "release", ""), "not-held");
     // B never held it.
@@ -484,7 +480,6 @@ fn a_timer_carries_a_blob_through_retention() {
     p.compact();
     p.collect();
     assert!(p.exists(&blob), "the timer keeps it");
-    // Up to 20 s.
     let mut waited = 0;
     while !p.held("a", &blob) {
         waited += 1;
@@ -547,7 +542,6 @@ fn a_callee_answering_with_a_blob_it_wrote_replies_with_it() {
         assert_eq!(blob.size, size);
         assert!(p.held("a", &blob));
         assert!(!p.held(callee, &blob), "the callee only wrote it");
-        // Retained, it reads in a later turn.
         assert_eq!(p.ok("a", "held-sum", ""), pattern_sum(size));
         let calls = calls_of(&p.records(), "a");
         assert_blob_reply(calls.last().unwrap(), &blob);
@@ -570,7 +564,6 @@ fn a_message_turn_calling_a_blob_writer_finishes() {
     assert!(p.held("m", &blob));
     assert_eq!(p.open_turns(), 0);
     assert_blob_reply(&calls_of(&p.records(), "m")[0], &blob);
-    // The next message runs and reads the blob it retained.
     assert_eq!(http_text(&p.send("m", "held-sum")), pattern_sum(1000));
 }
 
@@ -789,12 +782,10 @@ fn the_dry_run_lists_exactly_the_blobs_without_roots_and_why() {
     use kronik_sched::blob_gc::{BlobRoot, UnrootedReason};
     let dir = tempfile::tempdir().unwrap();
     let p = start(dir.path(), true);
-    // Held, then released.
     let released = blob_of(&p.ok("r", "put", "size=3000"));
     assert_eq!(p.ok("r", "release", ""), "released");
     // An answer: referenced by its record only.
     let answered = p.answered_blob("o", "write", "size=4000");
-    // Held.
     let held = blob_of(&p.ok("h", "put", "size=5000"));
     // In a timer a day away, after its holder released it.
     let timed = blob_of(&p.ok("t", "put", "size=6000"));
@@ -848,7 +839,6 @@ fn the_dry_run_lists_exactly_the_blobs_without_roots_and_why() {
         .collect();
     assert_eq!(got, expected, "{plan:#?}");
 
-    // What keeps the others.
     assert!(
         p.roots(&held).iter().any(|r| matches!(
             r,

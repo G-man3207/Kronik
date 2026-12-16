@@ -1442,7 +1442,6 @@ impl Raft {
         }
         let term = self.run_term(index);
         self.p.base = (index, term);
-        // Keep the run that covers `index`, drop the ones before it.
         let keep = self.p.runs.partition_point(|(i, _)| *i <= index);
         if keep > 1 {
             self.p.runs.drain(..keep - 1);

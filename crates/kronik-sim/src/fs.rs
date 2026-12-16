@@ -808,7 +808,6 @@ impl File for SimFile {
             i.durable = i.current.clone();
             i.pending.clear();
             d.fsyncs += 1;
-            // Only a watched fsync looks its file's name up.
             Ok(d.watches(CrashOp::SyncData)
                 && d.name_of(ino)
                     .is_some_and(|path| d.reached(CrashOp::SyncData, &path)))

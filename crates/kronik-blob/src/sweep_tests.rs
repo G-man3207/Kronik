@@ -1,5 +1,3 @@
-// A test drives a concurrent writer from a plain thread while a pass waits
-// in its roots.
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
@@ -124,7 +122,6 @@ async fn a_file_without_roots_goes_in_the_second_pass() {
     let first = sweep(&store, &mut roots, SweepOptions::default()).await;
     assert_eq!((first.deleted, first.candidates), (0, 1));
     assert!(exists(&store, &loose.id));
-    // The dry run now marks it as the next pass's.
     let dry = sweep(&store, &mut roots, dry_run()).await;
     assert!(dry.unrooted[0].candidate);
 
@@ -134,7 +131,6 @@ async fn a_file_without_roots_goes_in_the_second_pass() {
     assert!(!exists(&store, &loose.id));
     assert!(exists(&store, &kept.id) && exists(&store, &leased.id));
 
-    // The lease ends: `immediate` deletes at once.
     drop(lease);
     let now = sweep(&store, &mut roots, immediate()).await;
     assert_eq!((now.deleted, now.objects), (1, 1));
@@ -152,8 +148,6 @@ async fn a_claim_after_the_pass_began_keeps_the_file() {
     let first = put(&store, b"twice", store.leases().take("t")).await;
     let mut nothing = Fixed(BTreeSet::new());
     sweep(&store, &mut nothing, SweepOptions::default()).await;
-    // It is a candidate. While the next pass runs, a turn writes the same
-    // content (a claim), and its lease ends before the pass looks.
     let claimer = store.clone();
     let mut during = during_task(async move {
         let lease = claimer.leases().take("t");
@@ -162,7 +156,6 @@ async fn a_claim_after_the_pass_began_keeps_the_file() {
     let report = sweep(&store, &mut during, immediate()).await;
     assert_eq!(report.deleted, 0, "{report:?}");
     assert!(exists(&store, &first.id));
-    // The pass after that deletes it: nothing has touched it since.
     let report = sweep(&store, &mut nothing, immediate()).await;
     assert_eq!(report.deleted, 1);
 }
@@ -176,7 +169,6 @@ async fn a_lease_live_at_the_start_keeps_the_file_for_the_pass() {
     let store = open(dir.path()).await;
     let lease = store.leases().take("turn");
     let meta = put(&store, b"leased at the start", lease.clone()).await;
-    // The lease ends while the pass runs, after it began.
     let mut during = During(BTreeSet::new(), Some(move || drop(lease)));
     let report = sweep(&store, &mut during, immediate()).await;
     assert_eq!(report.deleted, 0);
@@ -207,7 +199,6 @@ async fn an_import_that_claims_a_file_during_a_pass_keeps_it() {
     let claimed = meta.clone();
     let mut during = during_task(async move {
         let lease = claimer.leases().take("rebase");
-        // Not in the fork's space: claimed in main.
         claimer
             .import(&Space::Fork("f".into()), &Space::Main, &claimed, &lease)
             .await

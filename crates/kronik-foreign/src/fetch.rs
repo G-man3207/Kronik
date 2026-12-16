@@ -763,7 +763,6 @@ mod tests {
         );
         let image = Image::open(&store, &digest).unwrap();
         assert_eq!(image.layers.len(), 1);
-        // The store no longer needs the layout.
         fs::remove_dir_all(&layout).unwrap();
         Image::open(&store, &digest).unwrap();
         assert!(store.has(&image.layers[0]));
@@ -856,7 +855,6 @@ mod tests {
     async fn a_dropped_blob_fetch_leaves_no_temporary_file() {
         let tmp = temp_dir();
         let store = BlobStore::new(tmp.path().join("blobs"));
-        // A registry that accepts connections and never answers.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let registry = listener.local_addr().unwrap().to_string();
         std::thread::Builder::new()

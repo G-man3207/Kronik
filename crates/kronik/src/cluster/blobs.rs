@@ -504,7 +504,6 @@ mod tests {
         })
         .await
         .unwrap();
-        // The follower's store is a store: it reads there.
         let mine = store(follower.path()).await;
         let r = mine.reader(&Space::Main, &meta, &NoKeys).await.unwrap();
         assert_eq!(r.read_at(0, big.len()).await.unwrap(), big[..]);

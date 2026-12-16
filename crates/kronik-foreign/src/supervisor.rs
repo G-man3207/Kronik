@@ -1532,7 +1532,6 @@ mod tests {
         let previous = "removing the actor's previous microVM";
         let error = async |a: &Arc<Actor>| start_microvm(ctx, a).await.err().unwrap();
         assert!(!error(&a).await.contains(previous));
-        // The replacement after a change of the declaration: a new id.
         let changed = pb::ForeignActor {
             memory_bytes: 512 << 20,
             ..decl
@@ -1563,7 +1562,6 @@ mod tests {
                 assert!(e.contains(previous), "{e}");
             }
             assert!(jail.exists() && out.exists(), "a busy VM's files stay");
-            // The old VMM is gone: the next start removes its files.
             std::fs::remove_dir(&group).unwrap();
             let e = error(new).await;
             assert!(!e.contains(previous), "{e}");

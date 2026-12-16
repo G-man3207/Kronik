@@ -125,7 +125,6 @@ fn the_cli_drives_a_remote_api_over_tls() {
         ("SSL_CERT_FILE", ca),
     ];
 
-    // A mutation and reads, with nothing but the environment.
     let out = remote(
         &env,
         &["--json", "deploy", &guest("counter"), "--reason", "remote"],
@@ -139,7 +138,6 @@ fn the_cli_drives_a_remote_api_over_tls() {
     let v: Value =
         serde_json::from_slice(&remote(&env, &["--json", "actors", "list"]).stdout).unwrap();
     assert_eq!(v["actors"][0]["key"], "a", "{v}");
-    // The same with --url and --token, also to the IP address.
     let ip_url = format!("https://127.0.0.1:{port}");
     let out = remote(
         &[("SSL_CERT_FILE", ca)],
@@ -370,7 +368,6 @@ fn a_proposal_outlives_its_client_and_wait_shows_progress() {
     let out = d.local(&["--json", "proposal", "wait", &id, "--timeout", "1s"]);
     assert_eq!(error_code(&out), "PROPOSAL_RUNNING", "{out:?}");
 
-    // `wait` prints the progress it sees, then the finished proposal.
     let mut wait = command()
         .arg("--socket")
         .arg(&socket)
@@ -414,7 +411,6 @@ fn a_proposal_outlives_its_client_and_wait_shows_progress() {
     assert_eq!(v["summary"]["replayed"], 20, "{v}");
     assert!(v.get("progress").is_none(), "{v}");
 
-    // --async returns at once with the running proposal.
     let v = d.local_json(&[
         "propose",
         &guest("counter-step2"),

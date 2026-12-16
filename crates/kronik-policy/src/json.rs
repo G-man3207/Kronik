@@ -37,8 +37,6 @@ fn number(n: &Number) -> Box<dyn Val> {
     } else if let Some(u) = n.as_u64() {
         Box::new(CelUInt::from(u))
     } else {
-        // Every other number is an f64 unless serde_json's
-        // `arbitrary_precision` is enabled; a NaN fails every comparison.
         Box::new(CelDouble::from(n.as_f64().unwrap_or(f64::NAN)))
     }
 }

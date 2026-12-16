@@ -665,7 +665,6 @@ fn restore_onto_a_compacted_log_with_an_idle_sql_actor_then_check_and_serve() {
         before[0]
     );
 
-    // The step before the first start passes, and says what the start does.
     let check = kronik(&[
         "--json",
         "upgrade",

@@ -206,14 +206,12 @@ fn a_crash_after_the_raise_deletes_nothing_and_the_next_pass_finishes() {
         let crashed = node.compact(&storage);
         CRASH_AFTER_RAISE.with(|c| c.set(false));
         assert!(crashed.is_err());
-        // Nothing was deleted, and the raise is there already.
         assert_eq!(node.log_first(&storage).unwrap(), 1);
         assert!(
             node.store().replay_from().unwrap() > note,
             "the idle database must be raised before the first delete"
         );
 
-        // The next pass deletes.
         let first = node.compact(&storage).unwrap();
         assert!(first > note + 1, "first {first}, note {note}");
     });
@@ -251,7 +249,6 @@ fn a_crash_after_a_delete_leaves_a_log_every_database_reaches() {
     });
     assert_hello_survives(dir.path());
 
-    // And the rest of the pass, on the restarted node.
     run(async {
         let node = start(dir.path()).await;
         let storage = node.storage_config().unwrap().clone();
@@ -588,7 +585,6 @@ fn a_head_snapshot_that_holds_erased_sql_is_replaced() {
         let (clean, m) = list(dir.path(), &branch).pop().unwrap();
         assert!(m.lsn >= erasure && m.lsn < applied, "{} {applied}", m.lsn);
 
-        // A clean snapshot at the applied LSN is the one returned.
         let head = root.join(dir_name(applied));
         std::fs::rename(&clean, &head).unwrap();
         relabel(&head, applied);
@@ -700,7 +696,6 @@ fn the_interval_replaces_a_head_that_holds_erased_sql() {
                 .collect()
         };
 
-        // A clean head at the applied LSN, with no record after it.
         let applied = node.applied_lsn();
         let head = root.join(dir_name(applied));
         std::fs::rename(&clean, &head).unwrap();
@@ -739,7 +734,6 @@ fn the_interval_replaces_a_head_that_holds_erased_sql() {
         assert!(!kronik_store::snapshot::holds_erased_sql(&head).unwrap());
         assert_eq!(user_rows_at(&head.join(&notes)), 0);
 
-        // Clean now, and only its marker follows it: not copied again.
         assert!(
             node.snapshot_if_changed("interval")
                 .await
@@ -772,7 +766,6 @@ fn a_shutdown_replaces_a_head_behind_its_marker_that_holds_erased_sql() {
                 .collect()
         };
 
-        // Clean, behind its marker: nothing changed.
         let applied = node.applied_lsn();
         assert!(node.shutdown_snapshot().await.unwrap().is_none());
         assert_eq!(node.committed_head(), applied, "a marker was appended");

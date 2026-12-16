@@ -147,7 +147,6 @@ async fn a_rotation_shows_as_a_new_version_in_history_and_old_turns_keep_theirs(
     let (api, _node) = node_with_grants(dir.path()).await;
     let target = http_target();
 
-    // Version 1 is used by an HMAC, a reveal and a fetch with a secret header.
     let v1 = set_secret(&api, FIRST).await;
     assert_eq!(v1["version"], 1);
     let hash1 = hash8(&v1);
@@ -155,14 +154,12 @@ async fn a_rotation_shows_as_a_new_version_in_history_and_old_turns_keep_theirs(
     let reveal1 = send(&api, "reveal", "signing", None).await;
     let fetch1 = send_fetch(&api, &target, None).await;
 
-    // The rotation: version 2.
     let v2 = set_secret(&api, SECOND).await;
     assert_eq!(v2["version"], 2);
     let hash2 = hash8(&v2);
     assert_ne!(hash1, hash2);
     let hmac2 = send(&api, "hmac", "signing\npayload", None).await;
     let fetch2 = send_fetch(&api, &target, None).await;
-    // A turn that uses no secret has no `secrets`.
     let plain2 = send(&api, "increment", "", None).await;
 
     let history = call(&api, "GET", "/v1/actors/counter/a/history", Value::Null).await;
@@ -187,7 +184,6 @@ async fn a_rotation_shows_as_a_new_version_in_history_and_old_turns_keep_theirs(
             .as_array()
             .is_none_or(Vec::is_empty)
     );
-    // The fetch's request line is still there, next to its secret.
     assert!(
         effect_of(&fetch1)["request"]
             .as_str()

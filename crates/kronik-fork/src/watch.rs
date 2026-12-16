@@ -335,7 +335,6 @@ impl Scan {
                 self.end = Some(lsn);
                 let own = d.cause == pb::DeploymentCause::Rollback as i32
                     && d.rollback_of_epoch == w.epoch;
-                // ``watch <id>: guard `<name>` fired``
                 if own
                     && let Some(rest) = d
                         .audit
@@ -805,7 +804,6 @@ impl Watches {
         if w.status != WATCHING {
             return Ok(true);
         }
-        // What the log already says this watch did (a resume).
         let mut triggered = w.triggered.clone();
         for (lsn, g) in &scan.logged {
             if !triggered.iter().any(|t| t.lsn == *lsn) {
@@ -878,10 +876,6 @@ impl Watches {
                         reason: format!("watch {id}: guard `{}` fired", fired.name),
                         wall_time_ms: env.clock.wall_ms(),
                     };
-                    // shortcut: the pins compare code, so a later deployment
-                    // of the very same code that lands between this tick's
-                    // read and the switch is rolled back too (to the code
-                    // the guard judged); pin by epoch if that ever matters.
                     match self.proposals.rollback_watched(w.epoch, audit).await {
                         Ok((epoch, _, _)) => (pb::GuardOutcome::RolledBack, epoch),
                         // The pins failed under the deploy lock: a later

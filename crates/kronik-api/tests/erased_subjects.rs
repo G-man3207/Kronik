@@ -281,7 +281,6 @@ fn a_keystore_without_the_key_keeps_scrubbed_outputs_unavailable_until_it_is_bac
             );
         }
     }
-    // The keystore is back.
     std::fs::remove_dir_all(&keys).unwrap();
     std::fs::rename(&kept, &keys).unwrap();
     Site::start(dir.path()).assert_available(&turn, "after the keystore is back");

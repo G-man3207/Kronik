@@ -1324,7 +1324,6 @@ mod tests {
         }
 
         let user = |s: &str| Some(s.to_owned());
-        // (subject before, subject after the first write, bytes per write)
         for (before, after, chunk) in [
             (None, user("user:123"), 8),
             (user("user:1"), user("user:2"), 8),
@@ -1535,7 +1534,6 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(spent(&host), (100, 100));
-        // The body's writer is gone with its part file; the kept one is not.
         assert_eq!(*blobs.held.lock().unwrap(), BTreeMap::from([(1, 100)]));
         assert_eq!(host.blob_state.open, [1]);
         // A MiB fits the quota from before the body.

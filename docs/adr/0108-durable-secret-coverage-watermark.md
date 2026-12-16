@@ -215,6 +215,13 @@ every 70% to 90% of `[secrets] refresh`, also on a node without secrets.
    retire the certificate at its first step describes the behavior before
    this amendment.
 
+For native current reads, mark a touched name dirty through the last
+relevant LSN of the apply batch, not just its individual record. This
+keeps the previous certificate usable for unaffected names. Restore or
+applier catch-up can block a rebuild briefly. Retry after twice the fetch
+timeout, then four times, rather than delaying recovery for a full refresh
+interval. After twenty retries, return to the periodic schedule.
+
 ## Amendment (2026-11-30): an erasure is not a secret batch
 
 The secret cache's prepare of an applier batch took an `Erasure` record as

@@ -850,7 +850,6 @@ async fn forward(
                     }
                     waiting = Instant::now();
                 }
-                // The reader went away: nothing more to do.
                 Err(_) => return,
             },
             frame = body.frame(), if pending.is_none() => match frame {
@@ -893,7 +892,6 @@ impl Read for ChannelBody {
                             "event tail cancelled",
                         ))
                     } else {
-                        // The body ended cleanly.
                         Ok(0)
                     };
                 }
@@ -1135,7 +1133,6 @@ mod tests {
         let listener = UnixListener::bind(&silent_path).unwrap();
         let silent_server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            // Hold the peer open until the client gives up and goes away.
             let mut sink = [0u8; 64];
             while socket.read(&mut sink).unwrap_or(0) > 0 {}
         });
@@ -1167,7 +1164,6 @@ mod tests {
             socket
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1\r\n\r\n")
                 .unwrap();
-            // The promised body never arrives; the socket stays up.
             let mut sink = [0u8; 64];
             while socket.read(&mut sink).unwrap_or(0) > 0 {}
         });

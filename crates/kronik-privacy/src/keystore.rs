@@ -1203,7 +1203,6 @@ mod tests {
         let ks = store(1);
         let k = ks.key_for_sealing("user:1", [7; 32], [1; 24], 10).unwrap();
         assert_eq!(k.version, 1);
-        // The second call returns the stored key, not the new material.
         let again = ks.key_for_sealing("user:1", [8; 32], [2; 24], 11).unwrap();
         assert_eq!((again.version, *again.key), (1, [7; 32]));
         let sealed = seal("user:1", &k, [3; 24], b"alice@example.com").unwrap();
@@ -1270,7 +1269,6 @@ mod tests {
             KeyLookup::Erased
         ));
         assert!(matches!(ks.key("user:1", 2).unwrap(), KeyLookup::Erased));
-        // Other subjects are untouched.
         assert!(matches!(ks.key("user:2", 1).unwrap(), KeyLookup::Found(_)));
         // The id used again gets a key numbered after the erased ones.
         let fresh = ks.key_for_sealing("user:1", [3; 32], [3; 24], 200).unwrap();

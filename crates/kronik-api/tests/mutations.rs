@@ -985,7 +985,6 @@ async fn audited_since(node: &kronik_sched::Node, after: u64) -> Vec<String> {
 /// Routes this harness cannot run to success: `foreign add` needs runsc
 /// and an image (`crates/kronik/tests/foreign.rs` covers its record). They
 /// are still called, and a failed call must write nothing.
-// shortcut: foreign add/remove are only checked to write nothing on failure here, extend once a test harness for foreign actors exists in kronik-api.
 // This file-source fixture also proves unsupported rewrap writes nothing.
 // Provider-backed rewrap and its audit use real KMS in scripts/e2e-keys.py.
 // The external secret link needs a configured provider backend; the fleet
@@ -1054,8 +1053,6 @@ async fn every_mutation_writes_its_audited_record() {
         .collect();
     writes.insert(NO_DRY_RUN[0], NO_DRY_RUN_WRITES);
 
-    // (method, template, concrete path, body without reason); `{id}` and
-    // `{epoch}` are filled from earlier answers.
     let steps: Vec<(&str, &str, &str, Value)> = vec![
         (
             "POST",

@@ -37,7 +37,9 @@ times a second would open thousands a second with 256 shards.
    shard (`<branch>:<s>:<lsn>`), so the `after` id of the last page says
    where the next one goes on: after it on its shard, then from the start
    of each later shard. The shards are asked one after another, each for
-   what the page still lacks. A dead letter written to an earlier shard
+   what the page still lacks plus one to tell whether `next` is needed,
+   including when the page ends exactly at a shard boundary (#1362).
+   A dead letter written to an earlier shard
    after a listing passed it shows on the next listing from the start.
 3. **Resend.** `POST /v1/dead-letters/{id}/resend` of another shard's dead
    letter is authorized and audited on shard 0, as one of shard 0's is, and
@@ -151,15 +153,21 @@ same for the records of the page it is asked for.
   one listing gives both the point's retained start and the readset. A page
   at or after the LSN opens no segment before it. One before it, as a
   rewind reads, captures a readset of its own, as a page before a resume
-  does. The point still reports the oldest record the log retains, so a
-  cursor behind retention gets its gap as before.
+  does. This costs a directory listing per rewind page, but does not keep
+  old segments open between pages. The point still reports the oldest
+  record the log retains, so a cursor behind retention gets its gap as before.
+- **Resume offsets** are a process-local hint, not part of the durable
+  cursor. After restart the reader can scan to the saved LSN. If resealing
+  moved a record, fall back to the LSN for this page rather than trust a
+  stale byte offset.
 - **An idle stream** captures no reader for the native source once the
   cursor has read it up to the applied head, as for a shard's source once
   this member knows its group committed nothing more. At rest, a stream that
   follows the native source waits for the applied LSN to advance instead of
   the tick. After a round that read records it keeps the tick, so traffic
-  does not speed it up, and the tick bounds the wait too, since a cluster's
-  other sources are still polled.
+  does not speed it up, and the tick bounds the wait too. For another shard,
+  poll the locally known commit index every 100 ms rather than request a
+  page from the leader while no records are ready.
 
 Consequences: a page at the head opens one segment and lists the directory
 once, and an idle stream opens none; `docs/perf.md` has the counts before

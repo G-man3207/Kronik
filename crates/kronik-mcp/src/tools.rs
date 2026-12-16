@@ -594,8 +594,6 @@ pub(crate) fn list() -> Vec<Tool> {
                 .idempotent(!spec.mutates)
                 .open_world(false);
             let description = match spec.name {
-                // #1625: `kronik/scope` is the switch back's; `by_replay`
-                // needs other scopes, which the description names.
                 "rollback" => spec.description.to_owned(),
                 _ => format!("{} Requires the `{}` scope.", spec.description, spec.scope),
             };
@@ -860,7 +858,6 @@ impl Args {
                 ));
             }
         }
-        // The rebase's own arguments: a switch back refuses them.
         const REBASE: [&str; 2] = ["mode", "threads"];
         let by_replay = self.0.get("by_replay") == Some(&Value::Bool(true));
         if !by_replay && let Some(key) = REBASE.into_iter().find(|key| self.0.contains_key(*key)) {
@@ -904,8 +901,6 @@ fn with_next_commands(mut value: Value) -> Value {
         .as_str()
         .map(str::to_owned);
     let next = match (id, outcome) {
-        // A dry run saved nothing: its id names no proposal or diff to show,
-        // approve or promote (#1719).
         _ if value["dry_run"] == true => {
             vec!["call propose_change again with the same arguments, without dry_run".to_owned()]
         }
@@ -920,7 +915,6 @@ fn with_next_commands(mut value: Value) -> Value {
                         .map(|k| summary[*k].as_u64().unwrap_or(0))
                         .sum::<u64>();
                     next.push(if masked > 0 {
-                        // A shell comment: the command still runs as given.
                         format!(
                             "kronik approve {id} --reason '...'  # {masked} pii-masked turns were not verified: re-run the proposal with a pii:read token first"
                         )
@@ -1026,8 +1020,6 @@ mod tests {
             serde_json::from_slice::<Value>(&rebase.body).unwrap(),
             json!({"mode": "both", "threads": 2, "reason": "r"})
         );
-        // #1357: a non-boolean by_replay, or a rebase argument of the wrong
-        // type, is a tool error, not a switch of production.
         for (key, wrong) in [
             ("by_replay", json!("true")),
             ("by_replay", json!(1)),
@@ -1093,7 +1085,6 @@ mod tests {
             "{text}"
         );
         assert_eq!(tool.meta.as_ref().unwrap().0["kronik/scope"], "promote");
-        // Every other tool still ends with its one scope.
         for tool in tools.iter().filter(|t| t.name != "rollback") {
             let scope = tool.meta.as_ref().unwrap().0["kronik/scope"]
                 .as_str()

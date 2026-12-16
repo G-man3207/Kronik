@@ -56,7 +56,6 @@ pub fn parse_hash(hash: &str) -> Result<(bool, [u8; 32]), String> {
     if hex.len() != 64 {
         return Err(format!("{} hex characters, not 64", hex.len()));
     }
-    // `unhex` also accepts uppercase; an identity is lowercase only.
     let digest = crate::unhex(hex)
         .filter(|_| !hex.bytes().any(|c| c.is_ascii_uppercase()))
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
@@ -122,7 +121,6 @@ pub fn outcome<'a>(o: Option<&'a pb::Outcome>, out: &mut Vec<&'a pb::BlobRef>) {
     match o.and_then(|o| o.output.as_ref()) {
         Some(pb::outcome::Output::Reply(m)) => message(Some(m), out),
         Some(pb::outcome::Output::Http(h)) => body(h.body.as_ref(), out),
-        // A connection's accept decision holds headers only (M24).
         Some(pb::outcome::Output::Accept(_)) | None => {}
     }
 }
@@ -405,7 +403,6 @@ mod tests {
         let record = Record::TurnRecord(turn_with_every_reference());
         let sizes: Vec<u64> = refs(&record).iter().map(|r| r.size).collect();
         assert_eq!(sizes, [1, 2, 3, 4, 5, 6, 7]);
-        // The mutable walk visits the same references in the same order.
         let mut t = turn_with_every_reference();
         let mut changed = Vec::new();
         turn_mut(&mut t, &mut |r| {
@@ -417,7 +414,6 @@ mod tests {
         turn(&t, &mut after);
         let after: Vec<u64> = after.iter().map(|r| r.size).collect();
         assert_eq!(after, [101, 102, 103, 104, 105, 106, 107]);
-        // So does it for the other inputs that carry references, and a reply.
         let opened = pb::connection_input::Event::Open(pb::ConnectionOpen {
             request: Some(pb::HttpInput {
                 body: Some(pb::Body {
@@ -457,7 +453,6 @@ mod tests {
             assert_eq!(walked, [8, 2, 3, 4, 5, 6, 9]);
         }
 
-        // A rebased turn carries the same references.
         let rebased = Record::StateRebase(pb::StateRebase {
             rebase_id: "r-1".into(),
             part: Some(pb::state_rebase::Part::Turn(pb::RebasedTurn {
@@ -491,7 +486,6 @@ mod tests {
     fn a_record_names_one_identity_one_way() {
         let mut t = turn_with_every_reference();
         assert!(validate(&Record::TurnRecord(t.clone())).is_ok());
-        // The same blob twice, consistently: fine.
         t.messages[0]
             .msg
             .as_mut()
@@ -499,7 +493,6 @@ mod tests {
             .blobs
             .push(plain_ref(1, 1));
         assert!(validate(&Record::TurnRecord(t.clone())).is_ok());
-        // The same identity with another size: corrupt.
         t.messages[0]
             .msg
             .as_mut()

@@ -881,7 +881,6 @@ mod tests {
     #[test]
     fn the_record_gets_the_net_hold_changes() {
         let mut state = TurnBlobs::default();
-        // Held at the start: 1 and 2; not: 3, 4 and 5.
         for n in [1, 2] {
             state.held_start.insert(blob(n).hash, Some(blob(n)));
         }
@@ -1112,7 +1111,6 @@ mod tests {
             Err(wit::BlobError::QuotaExceeded)
         ));
 
-        // Several smaller blobs that fill the quota, same sequence.
         let parts = [sized(2, 3), sized(3, 3), sized(4, 2)];
         let blobs = Arc::new(QuotaBlobs::new(parts.clone()));
         let mut host = turn(quota, blobs.clone());
@@ -1325,7 +1323,6 @@ mod tests {
         assert_eq!(gate.calls(), 0);
         assert!(host.blob_state.sent.is_empty());
 
-        // Already held, plus a compensation that would pass the quota.
         let held = sized(3, quota);
         let (mut host, gate) = calling(quota, [held.clone()]);
         let extra = finish_writer(&mut host, &[4]).await;
@@ -1375,7 +1372,6 @@ mod tests {
         assert_eq!(gate.calls(), 1);
         assert_eq!(host.blob_state.sent.len(), 1);
 
-        // A request and a compensation that fit still run.
         let (mut host, gate) = calling(quota, []);
         let request = finish_writer(&mut host, &[1; 3]).await;
         let compensate = finish_writer(&mut host, &[2; 3]).await;
@@ -1778,7 +1774,6 @@ mod tests {
         assert_eq!(blobs.write_calls.load(Ordering::Relaxed), 0);
         assert_eq!(spent(&host), (0, 0));
 
-        // Over the I/O budget: the store is not asked either.
         let blobs = Scripted::new();
         let mut host = host_budget(1 << 20, 1, blobs.clone(), None);
         let writer = open_writer(&mut host).await;
@@ -1844,7 +1839,6 @@ mod tests {
         assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 95);
         assert_eq!(spent(&host), (95, 95 + BLOB_FINISH_BYTES));
         wit::HostWriter::drop(&mut host, writer).await.unwrap();
-        // Held-back bytes that fill the quota fit; the next ones do not.
         let writer = open_writer(&mut host).await;
         assert_eq!(finish_to(&mut host, &writer).await.unwrap().size, 5);
         assert_eq!(spent(&host), (100, 100 + 2 * BLOB_FINISH_BYTES));
@@ -1918,7 +1912,6 @@ mod tests {
             let refused = finish_to(&mut host, &writer).await.unwrap_err();
             assert_refusal(&refused, &fail);
             assert_eq!(spent(&host), (0, 0));
-            // Still finished: no second refund, and no part is kept.
             assert!(host.blob_state.open.is_empty());
             assert!(blobs.parts.lock().unwrap().is_empty());
             for refused in [
@@ -1996,7 +1989,6 @@ mod tests {
             }
             wit::HostWriter::drop(&mut host, writer).await.unwrap();
             assert_eq!(spent(&host), (100, 100));
-            // The first chunk fits again, in a new writer.
             let writer = open_writer(&mut host).await;
             write_to(&mut host, &writer, vec![1; 60]).await.unwrap();
             assert_eq!(spent(&host), (700, 700));
@@ -2081,11 +2073,9 @@ mod tests {
     #[tokio::test]
     async fn every_finished_blob_pays_for_its_sync() {
         const FIN: u64 = BLOB_FINISH_BYTES;
-        // Room for two finishes and 10 bytes.
         let fuel = (2 * FIN + 10) / BLOB_BYTES_PER_FUEL + 1;
         let budget = fuel * BLOB_BYTES_PER_FUEL;
 
-        // Writers that write nothing.
         let blobs = Scripted::new();
         let mut host = host_budget(1 << 20, fuel, blobs.clone(), None);
         for n in 1..=2 {

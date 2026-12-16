@@ -609,7 +609,6 @@ mod tests {
         assert!(text.starts_with("Would pin"), "{text}");
         assert!(text.contains("no user kronik"), "{text}");
         assert!(!text.contains("setgroups"), "{text}");
-        // A pinned namespace says whether it denies setgroups(2).
         let denied = UsernsReport {
             pinned: true,
             owner: Some(1001),

@@ -1243,7 +1243,6 @@ mod tests {
             ]
         );
 
-        // The fork turn's answer is scrubbed the same way.
         let mut fork = ForkTurnResponse {
             fork: "try".into(),
             turn_id: "try:7".into(),

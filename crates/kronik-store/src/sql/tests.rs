@@ -694,7 +694,6 @@ fn a_copy_during_an_open_turn_holds_the_applied_rows() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(rows, ["applied"]);
-    // The turn goes on as if nothing happened.
     a.query("INSERT INTO notes(body) VALUES ('after the copy')", &[])
         .unwrap();
     a.end_turn(true).unwrap();
@@ -1402,7 +1401,6 @@ fn scrubbing_covers_blob_cells_and_binary_secrets() {
     let rows = a
         .query("SELECT t, typeof(b), b FROM keys ORDER BY id", &[])
         .unwrap();
-    // The host's replace is not the guest's.
     assert!(
         a.query("SELECT kronik_scrub_replace(x'01', x'01', 'x')", &[])
             .is_err()
@@ -2309,7 +2307,6 @@ fn an_erasure_during_a_turn_is_not_rolled_back_by_its_end() {
     a.begin_turn(&o).unwrap();
     a.query("INSERT INTO notes(body) VALUES ('other')", &[])
         .unwrap();
-    // The erasure's record is applied while the turn is open.
     a.erase_subject("user:1", 4).unwrap();
     let t = a.end_turn(true).unwrap();
     assert!(

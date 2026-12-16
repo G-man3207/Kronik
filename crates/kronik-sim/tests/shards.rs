@@ -1251,7 +1251,6 @@ fn check_secrets(
         .map(|(data, mac)| (blake3::hash(data.as_bytes()), (data.clone(), mac.clone())))
         .map(|(hash, answer)| (*hash.as_bytes(), answer))
         .collect();
-    // The source version of every version of the secrets.
     let sources: BTreeMap<(String, u64), u64> = logs[&0]
         .iter()
         .filter_map(|(_, record)| match record {
@@ -1400,7 +1399,6 @@ fn check_privacy(
                 if known.clone().any(|(_, through)| version <= *through) {
                     breaches.push(format!("{at}: {subject}'s erased key {version}"));
                 }
-                // The erasures before this key was made.
                 let before = want
                     .iter()
                     .filter(|(_, of, v)| *of == subject && *v < version);
@@ -1527,7 +1525,6 @@ fn run_seed(seed: u64) {
         story()
     );
 
-    // Every shard's log, once its node is gone.
     let mut logs = BTreeMap::new();
     for s in 0..SHARDS {
         w.kill(s, false);

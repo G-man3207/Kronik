@@ -199,7 +199,6 @@ fn simulators_label_every_synthetic_answer() {
         "http:127.0.0.1"
     );
     assert!(all_synthetic_by(&d, "contract"), "{d}");
-    // The fork's turns say so too (what `kronik trace --fork` shows).
     let turn =
         p.rt.block_on(props.fork_turn("try", fork_lsn + 3))
             .unwrap()
@@ -224,7 +223,6 @@ fn simulators_label_every_synthetic_answer() {
         ["SEK", "EUR"].contains(&body["currency"].as_str().unwrap()),
         "{body}"
     );
-    // The same requests get the same answers.
     assert_eq!(
         replay_with(
             &p,
@@ -297,7 +295,6 @@ fn simulators_label_every_synthetic_answer() {
     assert_eq!(d["summary"]["synthetic_by"], json!({"stub": 3}), "{d}");
     assert!(all_synthetic_by(&d, "stub"), "{d}");
 
-    // A request stub (replay options) also says stub.
     let options = DiffOptions {
         stubs: vec![StubRule {
             method: None,
@@ -311,7 +308,6 @@ fn simulators_label_every_synthetic_answer() {
     };
     let d: Value = serde_json::from_slice(&replay_with(&p, &props, "try", options)).unwrap();
     assert_eq!(d["summary"]["synthetic_by"], json!({"stub": 3}), "{d}");
-    // Nothing went out.
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
@@ -509,7 +505,6 @@ fn a_dry_run_promote_calls_no_model_and_writes_nothing() {
         .unwrap();
     let calls = seen.lock().unwrap().len();
     assert_eq!(calls, 3);
-    // New traffic for catch-up: two requests the model has not answered.
     for i in 3..5 {
         p.http(
             "pay",
@@ -817,7 +812,6 @@ action = "deny"
     let e = rules("127.0.0.1", "contract").evaluate(&d);
     assert_eq!(e.outcome, Action::Deny, "{e:?}");
     assert_eq!(e.errors, []);
-    // Another target, or another simulator: allowed.
     assert_eq!(
         rules("payments.internal", "contract").evaluate(&d).outcome,
         Action::Allow
@@ -826,7 +820,6 @@ action = "deny"
         rules("127.0.0.1", "model").evaluate(&d).outcome,
         Action::Allow
     );
-    // Any synthetic answer to the target, with the plain count.
     let any = RuleSet::parse_toml(
         r#"
 [[rule]]
@@ -909,7 +902,6 @@ fn model_taint(
     p.rt.block_on(p.node.refresh_secret_inventory(original))
         .unwrap();
     set(&p, target(vec![], b"", false, true));
-    // Tagged state for the state-read cases, and a notes row for SQL.
     for key in ["st", "b"] {
         p.http(key, "subject", "");
     }
@@ -1188,7 +1180,6 @@ fn the_model_declines_for_timers_pending_at_the_fork_point() {
     let p = Proc::start(dir.path());
     p.grant("http:127.0.0.1");
     set(&p, target(vec![], b"", false, true));
-    // A timer whose message charges through `fetch-ok`.
     p.http(
         "t",
         "schedule",
@@ -1251,7 +1242,6 @@ fn standard_fetch_is_matched_in_replay_and_meets_the_simulators() {
     }
     let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
 
-    // The same code: every request matches its recording.
     new_fork(
         &p,
         &props,

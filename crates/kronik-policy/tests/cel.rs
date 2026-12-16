@@ -2,7 +2,6 @@
 //! that must work", how the diff's JSON maps to CEL values, determinism, and
 //! the limits of ADR 0007.
 
-// Test helpers outside #[test] functions may unwrap too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kronik_policy::{Action, MAX_WHEN_BYTES, MAX_WHEN_DEPTH, MAX_WHEN_NESTING, RuleSet};
@@ -165,7 +164,6 @@ fn field_selection_and_indexing() {
 
 #[test]
 fn comparisons_mix_ints_and_doubles_numerically() {
-    // The two forms §7 names.
     assert_eq!(eval("diff.summary.sample < 1"), Ok(false));
     assert_eq!(eval("diff.errors.introduced > 0.0"), Ok(false));
     assert_true(&[
@@ -254,7 +252,6 @@ fn arithmetic() {
     ]);
     assert_eq!(eval("1 / 0 == 0"), Err("Division by zero of Int(1)".into()));
     assert_error(&[
-        // CEL arithmetic does not mix int and double, unlike comparison.
         "1 + 1.0 == 2.0",
         "diff.summary.sample * 100 == 100",
         "9223372036854775807 + 1 > 0",
@@ -313,12 +310,10 @@ fn comprehension_macros() {
         "[1, 2, 3].map(x, x * 2) == [2, 4, 6]",
         "diff.test.nested.all(l, l.all(x, x > 0))",
         "diff.test.nested.map(l, size(l)) == [2, 1]",
-        // Over a map, the macros range over its keys.
         "diff.summary.exists(k, k == 'confidence')",
         "diff.summary.all(k, k != '')",
         "size(diff.summary.filter(k, k.startsWith('turns'))) == 2",
         "diff.resources.fuel.prod.all(k, diff.resources.fuel.prod[k] == diff.resources.fuel.fork[k])",
-        // As && and ||: an error on one element is absorbed when another decides.
         "[1, 'a'].exists(x, x > 0)",
         "['a', 1].exists(x, x > 0)",
         "!(['a', 0].all(x, x > 0))",
@@ -329,9 +324,7 @@ fn comprehension_macros() {
         "[1, 2].map(x, x / 0) == []",
         "diff.grounding.exists(t, t.no_such_field > 0)",
         "1.exists(x, true)",
-        // Not a macro with one argument: a call of an undeclared function.
         "diff.grounding.exists(t)",
-        // The variable is only in scope inside the macro.
         "[1].exists(x, x == 1) && x == 1",
     ]);
     assert!(compile_error("[1, 2].exists(1, true)").starts_with("invalid `when`: "));
@@ -440,8 +433,6 @@ fn maps_iterate_in_the_json_objects_order_on_every_evaluation() {
     let fired: Vec<&str> = first.fired.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(fired, ["summary", "unordered", "first-key", "first-error"]);
     assert_eq!(first.errors.len(), 1, "{first:?}");
-    // CEL's own maps iterate in hash order, which varies between
-    // evaluations; the diff's maps don't.
     for _ in 0..200 {
         assert_eq!(set.evaluate(&diff), first);
     }
@@ -594,8 +585,6 @@ fn the_deepest_accepted_rules_evaluate_and_deeper_ones_are_rejected() {
         }
         diff["deep"] = deep;
         diff["list"] = list;
-        // Each shape as deep as accepted, `MAX_WHEN_DEPTH` levels with what
-        // surrounds it, and one link longer.
         type Shape = (&'static str, fn(usize) -> String, usize);
         let shapes: [Shape; 5] = [
             (
@@ -630,7 +619,6 @@ fn the_deepest_accepted_rules_evaluate_and_deeper_ones_are_rejected() {
             assert_eq!(eval_on(&when(deepest), &diff), Ok(true), "{shape}");
             assert_eq!(compile_error(&when(deepest + 1)), message, "{shape}");
         }
-        // Chains as long as the length limit allows parse, then fail the check.
         for (start, link) in [
             ("1", " + 1"),
             ("1", "<1"),

@@ -305,11 +305,9 @@ async fn a_send_or_resend_answer_is_scrubbed_like_the_turn_view() {
     let id = v["turn_id"].as_str().unwrap();
     let turn = call(&api, "GET", &format!("/v1/turns/{id}"), Value::Null).await;
     assert!(!turn.to_string().contains(SECRET), "{turn}");
-    // A reply without a secret value is unchanged.
     let (s, v) = send(&api, "count", "").await;
     assert_eq!((s, v["reply"]["text"].as_str()), (200, Some("1")), "{v}");
 
-    // The outcome message, on the send and on a resend of its dead letter.
     let mut dead = Vec::new();
     for _ in 0..2 {
         let (s, v) = send(&api, SECRET, "").await;
@@ -354,7 +352,6 @@ async fn a_send_or_resend_answer_is_scrubbed_like_the_turn_view() {
             (503, Some("SECRET_UNAVAILABLE")),
             "{v}"
         );
-        // The turn has run: the answer says so, and not to send it again.
         let message = v["error"]["message"].as_str().unwrap();
         assert!(message.contains("has run"), "{v}");
         assert!(!v.to_string().contains(SECRET), "{v}");
@@ -401,7 +398,6 @@ async fn a_send_or_resend_over_the_output_limit_says_its_turn_has_run() {
     let sent =
         common::ran_over_output_limit(common::call(&api, "POST", path, big(over, false)).await);
 
-    // Each ran once, committed, and `kronik history` lists it.
     let history = call(&api, "GET", "/v1/actors/counter/a/history", Value::Null).await;
     let turns = history["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 3, "{history}");
@@ -409,7 +405,6 @@ async fn a_send_or_resend_over_the_output_limit_says_its_turn_has_run() {
         let listed = turns.iter().find(|t| t["turn_id"] == **turn);
         assert_eq!(listed.unwrap()["outcome"]["kind"], "committed", "{history}");
     }
-    // A reply under the limit is answered as before.
     let (s, v) = common::call(&api, "POST", path, big("3".into(), false)).await;
     assert_eq!((s, v["reply"]["text"].as_str()), (200, Some("xxx")), "{v}");
 }
@@ -513,7 +508,6 @@ async fn a_fork_send_without_the_inventory_runs_no_turn() {
         id.strip_prefix("try:").unwrap().parse().unwrap()
     };
 
-    // The fork's reply echoes the stored value, scrubbed.
     let (s, v) = fork_send("list", "").await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["reply"]["text"], "[secret:word] [-]\n", "{v}");

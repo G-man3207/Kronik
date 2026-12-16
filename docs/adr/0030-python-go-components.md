@@ -100,7 +100,9 @@ counter), like ComponentizeJS's (ADR 0002 §5).
    component when the inputs (sources, SDK, tool versions, flags) are
    unchanged, recorded in a custom section as for TypeScript. That last
    step is what makes non-reproducible Python builds harmless for
-   `kronik propose`.
+   `kronik propose`. The Python entry point supplies the component-only
+   host bindings to `Ctx` rather than importing them in `ctx.py`, so a
+   regular Python process can import and test the SDK with fake bindings.
 3. **`kronik init --lang python|go`** creates projects with the SDK
    vendored, as for TypeScript and Rust. The brief requires only SDKs and
    examples; `init` and `build` are added because the deny adapter, the

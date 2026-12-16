@@ -142,8 +142,6 @@ pub const TURN_SCHEMA: &str = include_str!("../../../docs/reference/turn.schema.
 fn schema_file(g: &mut SchemaGenerator, name: &str, text: &str) -> Schema {
     let text = text.replace("\"#/$defs/", "\"#/components/schemas/");
     let Ok(Value::Object(mut root)) = serde_json::from_str::<Value>(&text) else {
-        // The tests parse both files; an unreadable one leaves a dangling
-        // reference, which they also catch.
         return Schema::new_ref(format!("#/components/schemas/{name}"));
     };
     root.remove("$schema");
@@ -1653,7 +1651,6 @@ mod tests {
         let approve = &doc["paths"]["/v1/proposals/{id}/approve"]["post"];
         assert_eq!(approve["x-kronik-scope"], "approve");
         assert_eq!(doc["paths"]["/v1/tokens"]["get"]["x-kronik-scope"], "admin");
-        // Every reference resolves.
         let text = doc.to_string();
         for (i, _) in text.match_indices("#/components/schemas/") {
             let name: String = text[i + "#/components/schemas/".len()..]
@@ -1662,8 +1659,6 @@ mod tests {
                 .collect();
             assert!(schemas.contains_key(&name), "dangling $ref {name}");
         }
-        // The hand-written schemas: the turn and the diff are typed, and
-        // every definition of the files is a component.
         let ok = |path: &str| {
             doc["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
                 ["$ref"]

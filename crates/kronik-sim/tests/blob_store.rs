@@ -301,7 +301,6 @@ fn durable_blobs_survive_every_crash_and_nothing_torn_remains() {
         }
     }
     let s = seen.lock().unwrap();
-    // The crash points the test is about were all reached.
     assert!(s.durable_at_crash > 0, "no crash after a durable blob");
     assert!(s.parts_at_restart > 0, "no crash during a write");
     assert!(

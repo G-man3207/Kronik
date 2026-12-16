@@ -476,7 +476,6 @@ fn no_retry_begins_after_the_deadline_and_the_run_ends_unavailable() {
     // begins there.
     assert_eq!(net.times(), [0, 100]);
     assert_eq!(env.clock.monotonic(), Duration::from_millis(250));
-    // A deadline that has passed asks the provider for nothing.
     assert!(matches!(run(), Err(KeySourceError::Unavailable)));
     assert_eq!(net.times(), [0, 100]);
 }
@@ -618,7 +617,6 @@ mod another_users_tree {
         write_envelope_as(&env, &t.data, &path, b"two", true, t.stranger).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert!(exists_as(&t.data, &path, t.stranger).unwrap());
-        // Nothing else is left in the directory.
         let names: Vec<_> = std::fs::read_dir(t.data.join("keys"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -651,7 +649,6 @@ mod another_users_tree {
             before,
         );
         assert_eq!(std::fs::read_dir(&t.victim).unwrap().count(), 2);
-        // In the process's own tree the path works as it always did.
         assert_eq!(
             read_envelope_as(&t.data, &t.data.join("keys/secrets.db"), t.owner).unwrap(),
             b"not the service's"
@@ -666,7 +663,6 @@ mod another_users_tree {
         let t = tree();
         let keys = t.data.join("keys");
         for (who, caller) in [("another user", t.stranger), ("the owner", t.owner)] {
-            // Nothing there: nothing staged, no error, as before.
             let stage = stage_stores_as(&keys, caller).unwrap();
             assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0, "{who}");
             let missing = t.data.join("absent/keys");
@@ -677,7 +673,6 @@ mod another_users_tree {
                 0,
                 "{who}"
             );
-            // A real store is copied, a staging directory is private.
             std::fs::write(keys.join("secrets.db"), b"db").unwrap();
             let stage = stage_stores_as(&keys, caller).unwrap();
             assert_eq!(
@@ -820,7 +815,6 @@ mod another_users_tree {
         let old = t.data.join("keys/master.key");
         let before = (ctime(&t.victim), ctime(&t.victim.join("master.key")));
         tick();
-        // The pieces: the key is not read, and it is not removed.
         let error = read_old_key_as(&t.data, &old, t.stranger).err().unwrap();
         assert!(error.to_string().contains("symbolic link"), "{error}");
         let error = remove_key_file(&t.data, &old, t.stranger).unwrap_err();
@@ -884,12 +878,10 @@ mod another_users_tree {
     fn a_path_is_outside_the_data_directory_by_its_spelling_and_a_dotdot_is_not_trusted() {
         let t = tree();
         std::fs::write(t.victim.join("op.key"), "ab".repeat(32)).unwrap();
-        // Outside: by path, in every tree.
         assert!(matches!(
             reach(&t.data, &t.victim.join("op.key"), t.stranger).unwrap(),
             Reach::Path
         ));
-        // Inside, in another user's tree: by name; in the owner's own: by path.
         assert!(matches!(
             reach(&t.data, &t.data.join("keys/x"), t.stranger).unwrap(),
             Reach::Name(..)
@@ -912,10 +904,8 @@ mod another_users_tree {
             reach(&t.data, &tricky, t.owner).unwrap(),
             Reach::Path
         ));
-        // One that starts with it and goes up again is refused by the walk.
         let inside = t.data.join("../data/keys/master.key");
         assert!(reach(&t.data, &inside, t.stranger).is_err());
-        // The data directory itself is not a file below it.
         assert!(reach(&t.data, &t.data, t.stranger).is_err());
     }
 
@@ -939,14 +929,12 @@ mod another_users_tree {
             .err()
             .unwrap();
         assert!(error.to_string().contains("not controlled"), "{error}");
-        // The refusal says what to do instead.
         assert!(
             error
                 .to_string()
                 .contains("run the command as the user who owns it"),
             "{error}"
         );
-        // A link in the path of the data directory is refused as well.
         let link = t.data.parent().unwrap().join("data-link");
         symlink(&t.data, &link).unwrap();
         let error = reach(&link, &link.join("keys/x"), caller(t.stranger.euid))

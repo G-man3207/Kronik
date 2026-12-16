@@ -110,7 +110,6 @@ fn blobs_status_inspect_get_and_gc() {
     let d = Daemon::start(dir.path());
     let o = d.run(&["deploy", MEDIA, "--reason", "blob commands"]);
     assert_eq!(o.code, 0, "{o:?}");
-    // A secret whose value the response blob holds (bytes 1000..1024).
     let content = pattern(200_000);
     let secret = &content[1000..1024];
     let o = d.run_with(
@@ -119,7 +118,6 @@ fn blobs_status_inspect_get_and_gc() {
     );
     assert_eq!(o.code, 0, "{o:?}");
 
-    // A response blob, and a blob a turn wrote and did not answer with.
     assert!(d.post("write", "size=200000&chunk=65536").contains(" 200 "));
     assert!(d.post("write-discard", "size=50000").contains(" 200 "));
     let kept = hash(&content);
@@ -279,7 +277,6 @@ fn blobs_status_inspect_get_and_gc() {
     let audit = d.run(&["--json", "audit", "show"]);
     assert!(audit.stdout.contains("blobs.gc"), "{audit:?}");
 
-    // A reasoned dry run goes through the pass's human rendering.
     let o = d.run(&["blobs", "gc", "--dry-run", "--reason", "check"]);
     assert_eq!(o.code, 0, "{o:?}");
     assert!(
@@ -295,7 +292,6 @@ fn holds_in_actors_inspect_blobs_list_inspect_and_the_plan() {
     let d = Daemon::start(dir.path());
     let o = d.run(&["deploy", MEDIA, "--reason", "what actors hold"]);
     assert_eq!(o.code, 0, "{o:?}");
-    // media/a puts two blobs and holds both.
     let first = d.post_body("put", "size=3000");
     let second = d.post_body("put", "size=2000");
     let hash = |answer: &str| answer.split(' ').nth(1).unwrap().to_owned();
@@ -307,7 +303,6 @@ fn holds_in_actors_inspect_blobs_list_inspect_and_the_plan() {
     let o = d.run(&["actors", "inspect", "media/a"]);
     assert!(o.stdout.contains("2 blobs held"), "{o:?}");
 
-    // A page of one, then the rest.
     let page = d
         .run(&[
             "--json", "blobs", "list", "--actor", "media/a", "--limit", "1",

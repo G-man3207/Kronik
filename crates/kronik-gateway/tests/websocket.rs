@@ -116,14 +116,13 @@ async fn websocket_connections_end_to_end() {
             "{two}"
         );
     }
-    // A binary frame back to the sender only.
     bob.send(Message::text("binary bytes")).await.unwrap();
     assert_eq!(next(&mut bob).await, Message::binary(b"bytes".to_vec()));
 
     // A message over max_frame_bytes: a `too-large` host close (1009).
     let (mut eve, _) = s.connect("/room/lobby/ws?user=eve", None).await;
     assert!(text(&mut eve).await.contains("welcome"));
-    let _ = text(&mut ada).await; // joined
+    let _ = text(&mut ada).await;
     let _ = text(&mut bob).await;
     eve.send(Message::text("x".repeat(2048))).await.unwrap();
     match next(&mut eve).await {
@@ -147,7 +146,6 @@ async fn websocket_connections_end_to_end() {
         other => panic!("expected a close, got {other:?}"),
     }
 
-    // The client's close.
     ada.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
         code: CloseCode::Away,
         reason: "tab closed".into(),
@@ -228,8 +226,6 @@ async fn keepalive_pings_and_the_ping_timeout() {
         }
     }
     assert!(pings >= 2, "{pings} pings");
-    // Nothing reads ada's socket from here on, so nothing answers the pings.
-    // The server cannot have heard the sent frame before t0.
     let t0 = tokio::time::Instant::now();
     ada.send(Message::text("echo still here")).await.unwrap();
     assert_eq!(text(&mut ada).await, "still here");
@@ -237,10 +233,6 @@ async fn keepalive_pings_and_the_ping_timeout() {
         .id
         .clone();
 
-    // Two-sided: a silent client is closed by the ping timeout, and not
-    // before it. The predicate is polled from t0, so the first observation
-    // bounds the close input's appearance from below; the budget allows the
-    // close frame's grace and the close turn on top of the decision.
     let budget = ping_interval + ping_timeout + close_timeout + Duration::from_secs(2);
     let closed_at = until("the ping timeout", budget, async || is_closed(&s, &conn)).await;
     assert!(

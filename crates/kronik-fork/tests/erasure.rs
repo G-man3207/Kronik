@@ -258,7 +258,6 @@ fn a_timer_or_message_queued_before_an_erasure_is_not_handed_to_the_fork_guest()
     .unwrap();
     let fork_lsn = p.settle();
 
-    // `store` the body in 3 s, for user:1.
     let timer = send_to(&p, "counter/t", "schedule", "3000 store\nNEEDLE", "user:1");
     assert!(timer.committed(), "{timer:?}");
     // counter/b spins, so the message counter/a sends it waits in its queue.

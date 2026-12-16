@@ -815,9 +815,6 @@ pub fn r6(x: f64) -> f64 {
     (x * 1e6).round_ties_even() / 1e6
 }
 
-// ---------------------------------------------------------------------------
-// Rendering of values.
-
 /// 16 hex of a hash that already is one (effect fingerprints).
 fn hex16(bytes: &[u8]) -> String {
     format!("b3:{}", &blake3::hash(bytes).to_hex()[..16])
@@ -992,9 +989,6 @@ fn sql_json(v: &SqlValue) -> Value {
 fn prod_id(lsn: Lsn) -> String {
     format!("main:{lsn}")
 }
-
-// ---------------------------------------------------------------------------
-// Noise filters and normalized views.
 
 #[derive(Debug, Clone, PartialEq)]
 enum PathSeg {
@@ -1405,9 +1399,6 @@ fn failed(t: &pb::TurnRecord) -> bool {
     !committed(t)
 }
 
-// ---------------------------------------------------------------------------
-// Long-lived connections (M24 §7.4, §7.5, ADR 0116).
-
 /// The kind of the `connection.send-now` effect (M24 §6.2). It is not
 /// [`external`]: its answer says nothing about a system outside, so it
 /// counts in no grounding and no confidence (§7.3).
@@ -1751,7 +1742,6 @@ fn effect_fields(
     // One effect of one turn: either side's subject makes both its data.
     let s = subject(p).or_else(|| subject(f));
     let (ps, fs) = (s.clone(), s);
-    // A field value as shown: redacted when the request has a subject.
     let shown = |subject: &Option<String>, v: Value| -> Value {
         match subject {
             Some(s) if !v.is_null() => redacted(sealer, s, v.to_string().as_bytes()),
@@ -1941,9 +1931,6 @@ fn push_capped<T>(v: &mut Vec<T>, cap: usize, x: T) {
         v.push(x);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Accumulation.
 
 #[derive(Default)]
 struct CauseAcc {
@@ -2405,7 +2392,6 @@ impl Acc {
                         }
                         2
                     }
-                    // Live and not denied by configuration: a live GET.
                     Ok(pb::Grounding::Live) if e.status != pb::EffectStatus::Denied as i32 => 3,
                     Ok(pb::Grounding::Forked) => 4,
                     _ => continue,
@@ -2695,7 +2681,6 @@ impl Acc {
             return;
         }
         self.tree_frames(prod, fork, root_lsn);
-        // Causal grouping.
         let root_turns: BTreeMap<&str, (Lsn, &pb::TurnRecord)> = pmap
             .values()
             .filter_map(|(l, r)| {
@@ -3618,8 +3603,6 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         })
         .collect();
     let errors = acc.errors;
-    // Long-lived connections (M24 §7.5): the window's connection inputs,
-    // what continuous replay skipped, and what the compared trees sent.
     let mut samples = acc.samples;
     let mut frames = acc.frames;
     for r in &index.roots {
@@ -3876,14 +3859,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        // The callee of ordinal 5 committed, the one of 6 did not.
         let committed_callee = causal::child(&key, &ActorRef::from_pb(&caller), 5);
         let committed = |k: &pb::CausalKey| *k == committed_callee;
         assert_eq!(
             Acc::orphans(&turn, &committed),
             BTreeSet::from([1, 4, 5, 8])
         );
-        // A committed turn leaves none.
         turn.outcome = Some(pb::Outcome {
             kind: pb::OutcomeKind::Committed as i32,
             ..Default::default()

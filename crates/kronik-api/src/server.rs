@@ -407,7 +407,6 @@ async fn serve_connection<S>(
                 let incoming = hyper::Request::from_parts(parts, body);
                 return Ok(crate::event_stream::serve_captured(api, req, captured, incoming).await);
             }
-            // A blob's bytes stream (M25 §15); every other answer is buffered.
             if is_blob_content(&req) {
                 return Ok(serve_blob_content(api, req, captured).await);
             }

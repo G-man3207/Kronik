@@ -1323,7 +1323,6 @@ pub async fn ship_once_with_fault(
             report.deleted += 1;
         }
     }
-    // Components.
     if let Ok(entries) = std::fs::read_dir(data.join("code")) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();

@@ -173,7 +173,6 @@ fn explain_needs_no_daemon() {
         &kronik(&none, &["--json", "explain", "no-such-topic"], None),
         "BAD_REQUEST",
     );
-    // A topic or --list is required.
     assert_eq!(kronik(&none, &["explain"], None).code, 2);
 }
 
@@ -495,7 +494,6 @@ fn every_command_against_a_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let d = Daemon::start(dir.path());
 
-    // An empty system.
     let o = d.run(&["actors", "list"]);
     assert_eq!(o.code, 0, "{o:?}");
     assert!(o.stdout.starts_with("No actors yet"), "{o:?}");
@@ -527,7 +525,6 @@ fn every_command_against_a_daemon() {
         "ACTOR_NOT_FOUND",
     );
 
-    // deploy for real, then the same code again, then a second kind.
     let o = d.run(&["deploy", COUNTER, "--reason", "first deploy"]);
     assert_eq!(o.code, 0, "{o:?}\n{}", d.log());
     assert!(o.stdout.starts_with("Deployed counter b3:"), "{o:?}");
@@ -555,7 +552,6 @@ fn every_command_against_a_daemon() {
     assert_error(&o, "IMPORT_NOT_ALLOWED");
     assert!(o.stderr.contains("wasi:filesystem"), "{o:?}");
 
-    // send: replies, a text and a file body, a dry run.
     let o = d.run(&["send", "counter/a", "increment", "--reason", "test"]);
     assert_eq!(o.code, 0, "{o:?}");
     assert!(o.stdout.starts_with("Turn main:"), "{o:?}");
@@ -622,7 +618,6 @@ fn every_command_against_a_daemon() {
     assert_eq!(o.code, 1, "{o:?}");
     assert_eq!(o.json()["outcome"]["kind"], "rejected");
 
-    // actors list and inspect.
     let o = d.run(&["actors", "list"]);
     assert_eq!(o.code, 0, "{o:?}");
     let lines: Vec<&str> = o.stdout.lines().collect();
@@ -682,7 +677,6 @@ fn every_command_against_a_daemon() {
         (&json!("n"), &json!("2"))
     );
 
-    // history, with paging.
     let o = d.run(&["history", "counter/a"]);
     assert_eq!(o.code, 0, "{o:?}");
     let code = d.run(&["--json", "history", "counter/a"]).json()["turns"][0]["code_hash"]
@@ -721,7 +715,6 @@ fn every_command_against_a_daemon() {
         .collect();
     assert_eq!(types, ["message", "message", "migrate"]);
 
-    // dead-letters list and resend.
     let o = d.run(&["dead-letters", "list"]);
     assert_eq!(o.code, 0, "{o:?}");
     assert!(o.stdout.contains(&failed), "{o:?}");
@@ -803,7 +796,6 @@ fn every_command_against_a_daemon() {
         "DEAD_LETTER_NOT_FOUND",
     );
 
-    // Errors from the daemon: human and --json.
     let o = d.run(&["actors", "inspect", "counter/zzz"]);
     assert_error(&o, "ACTOR_NOT_FOUND");
     assert!(
@@ -859,7 +851,6 @@ fn m3_commands_against_a_daemon() {
         assert_eq!(o.code, 0, "{o:?}");
     }
 
-    // A plain fork: create it, deploy new code in it, replay, diff.
     assert!(d.run(&["fork", "list"]).stdout.starts_with("No forks.\n"));
     let at = setup.to_string();
     let create = [
@@ -963,14 +954,12 @@ fn m3_commands_against_a_daemon() {
         "{o:?}"
     );
 
-    // Policy: the defaults, a test with other rules, then those rules.
     let o = d.run(&["policy", "show"]);
     assert!(
         o.stdout
             .starts_with("The default policy rules (no policy has been set):\n\n[[rule]]\n"),
         "{o:?}"
     );
-    // Review W-M5: the guards in force, here the defaults.
     assert!(
         o.stdout
             .contains("The default guards apply (the policy has no `guard` key):\n\n[[guard]]\nname = \"error-rate-up\"\n"),
@@ -1001,7 +990,6 @@ fn m3_commands_against_a_daemon() {
         false
     );
 
-    // Propose under those rules: approve, promote, roll back.
     let o = d.run(&["propose", STEP2, "--threads", "2", "--reason", "step by 2"]);
     assert_eq!(o.code, 0, "{o:?}");
     for want in [
@@ -1074,7 +1062,6 @@ fn m3_commands_against_a_daemon() {
     let forked: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
     assert_eq!(forked["fork"]["no_pii"], true, "{o:?}");
 
-    // A causal tree, from either end.
     let o = d.run(&[
         "send",
         "counter/t",
@@ -1088,7 +1075,6 @@ fn m3_commands_against_a_daemon() {
     // `send` answers when the root turn commits; its children (counter/f0,
     // counter/f1) commit after it. Wait for them before tracing.
     for child in ["counter/f0", "counter/f1"] {
-        // At most about 30 s (600 polls of 50 ms).
         for attempt in 0.. {
             let v = d.run(&["--json", "history", child]).json();
             let committed = v["turns"]
@@ -1124,7 +1110,6 @@ fn m3_commands_against_a_daemon() {
     );
     assert_error(&d.run(&["trace", "main:9999"]), "TURN_NOT_FOUND");
 
-    // Deleting the plain fork, and the argument rules.
     let o = d.run(&["fork", "delete", "try", "--reason", "done"]);
     assert!(o.stdout.starts_with("Deleted fork try\n"), "{o:?}");
     assert_error(
@@ -1406,8 +1391,6 @@ fn propose_takes_a_directory_of_components() {
         .json();
     assert_eq!(diff["kinds"].as_array().unwrap().len(), 3, "{diff}");
 
-    // Nothing changed: NOTHING_TO_PROPOSE. An empty directory: refused
-    // before sending.
     assert_error(
         &d.run(&["propose", COUNTER, NOTES, "--reason", "same"]),
         "NOTHING_TO_PROPOSE",
@@ -1576,7 +1559,6 @@ fn m2_commands_against_a_daemon() {
         "BAD_REQUEST",
     );
 
-    // With the grant the request reaches the target.
     let o = d.run(&[
         "send",
         "counter/a",
@@ -1603,7 +1585,6 @@ fn m2_commands_against_a_daemon() {
         "{v}"
     );
 
-    // revoke
     let o = d.run(&["revoke", "counter", "http:127.0.0.1", "--reason", "done"]);
     assert!(
         o.stdout
@@ -1622,7 +1603,6 @@ fn m2_commands_against_a_daemon() {
             .starts_with("No grants: every external effect is denied.\n")
     );
 
-    // limits, in human units.
     let o = d.run(&[
         "limits",
         "set",
@@ -1675,7 +1655,6 @@ fn m2_commands_against_a_daemon() {
             .contains("Next     kronik limits set counter --memory 64Mi --reason x\n"),
         "{o:?}"
     );
-    // At least one limit, and units that parse.
     assert_eq!(
         d.run(&["limits", "set", "counter", "--reason", "x"]).code,
         2
@@ -1895,7 +1874,6 @@ fn m2_commands_against_a_daemon() {
         assert_eq!(d.run(args).code, 2, "{args:?}");
     }
 
-    // Timers.
     let o = d.run(&[
         "send",
         "counter/t",
@@ -2225,7 +2203,6 @@ fn replay_and_propose_take_stub_rules() {
     assert_eq!(diff["options"]["stubs"], json!([]), "{diff}");
     assert!(diff.to_string().contains("replay: no recording"), "{diff}");
 
-    // replay takes the same rules, here as a JSON array.
     let json_rules = d.dir.join("stubs.json");
     std::fs::write(
         &json_rules,
@@ -2264,7 +2241,6 @@ fn replay_and_propose_take_stub_rules() {
     let diff = d.run(&["--json", "diff", "show", &fork]).json();
     assert_eq!(diff["options"]["stubs"][0]["error"], "timeout", "{diff}");
 
-    // A rule the API cannot use, and a file that is not one.
     std::fs::write(
         &json_rules,
         r#"[{"url_prefix": "http://a/", "error": "boom"}]"#,
@@ -2348,7 +2324,6 @@ fn watch_rolls_back_a_failing_build_against_a_daemon() {
             )
         }
     });
-    // The watch exists before the failing turns are sent.
     d.wait_until("the watch to start", |d| {
         d.api("GET", "/v1/watches", Value::Null)["watches"]
             .as_array()

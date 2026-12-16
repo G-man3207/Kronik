@@ -203,7 +203,6 @@ where
     let mut read_first = true;
     'run: loop {
         if closing.is_some_and(|deadline| now() >= deadline) {
-            // The client did not answer the close in time.
             break 'run;
         }
         let wait = match (closing, ping_sent) {
@@ -355,7 +354,6 @@ where
             }
             Event::Tick => {
                 if closing.is_some() {
-                    // The client did not answer the close in time.
                     break 'run;
                 }
                 if admitting.is_some() {

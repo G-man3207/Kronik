@@ -185,7 +185,6 @@ pub fn prepare_inline_fetch_response(
         return Ok(FetchOutcome::HostRedactionFailure);
     }
     rec.status = pb::EffectStatus::Ok as i32;
-    // A blob response (M25 §7.3) is listed with the effect's blobs.
     if let Some(blob) = &response.body_blob
         && !rec.blobs.iter().any(|listed| listed.hash == blob.hash)
     {
@@ -528,7 +527,6 @@ pub fn prepare_call_outcome(
                 subject.clone(),
                 response.encode_to_vec(),
             ));
-            // The reply's references join the call's (M26 §4).
             if let Some(reply) = &response.reply
                 && !reply.blobs.is_empty()
             {
@@ -1222,7 +1220,6 @@ impl TurnFx {
         if self.begins_late() {
             self.append_begin().await?;
         }
-        // From the effect's start (`base`) unless the effect timed itself.
         if rec.duration_us == 0 {
             rec.duration_us = self.since_start().saturating_sub(rec.offset_us);
         }
@@ -1458,9 +1455,6 @@ impl TurnFx {
                 unsafe_unrecorded,
             )
             .await?;
-        // A body the turn may not use is a denied effect (M25 §7.2): its
-        // request is recorded without the reference, which no record may
-        // list as the turn's. Blob request bodies arrive with slice B7.
         let mut blob_body = None;
         let wire_body = match &req.body {
             FetchBody::Inline(bytes) => bytes.clone(),
@@ -3415,7 +3409,6 @@ pub fn map_call_outcome(
                 validate_call_reply(Some(&message))?;
                 Some(message)
             }
-            // An HTTP answer is the reply `http <status>` with its body.
             Some(pb::outcome::Output::Http(response)) => {
                 let name = format!("http {}", response.status);
                 let message = match response.body.and_then(|body| body.value) {
@@ -3541,7 +3534,6 @@ mod target_rule_tests {
             scheme_or_port_refusal("http", "example.com", None, true),
             Some("SECRET_CLEARTEXT_REFUSED: example.com".into())
         );
-        // Without a secret, and over https, the same host passes.
         assert_eq!(
             scheme_or_port_refusal("http", "example.com", None, false),
             None
@@ -3575,7 +3567,6 @@ mod secret_tests {
             snapshot_secret_scope(&snapshot).unwrap().as_ref(),
             published.as_ref()
         );
-        // One reference for two values: unknown.
         let uncovered = crate::secrets::CertifiedSecretSnapshot {
             values: vec![("key".into(), value.clone()), ("key".into(), value.clone())],
             references: Some(published.clone()),

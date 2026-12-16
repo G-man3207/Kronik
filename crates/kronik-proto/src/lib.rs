@@ -49,14 +49,9 @@ fn invalid(what: &'static str, detail: impl Into<String>) -> DecodeError {
     }
 }
 
-// The one table of record kinds: a variant is named after its protobuf type
-// (the same name under `pb::`), with its constant in `kind` and its envelope
-// kind byte. The bytes are a persisted format: never rename or reuse one.
 macro_rules! records {
     ($($variant:ident = $kind:ident = $byte:literal),* $(,)?) => {
         /// One log record. The discriminant is the envelope `kind` byte.
-        // Records are built once per turn and moved a few times; boxing the large
-        // variants would only add noise at every construction and match.
         #[allow(clippy::large_enum_variant)]
         #[derive(Clone, Debug, PartialEq)]
         pub enum Record {
@@ -159,8 +154,6 @@ impl Record {
                 if let Some(delivery) = m.delivery {
                     enum_value::<pb::Delivery>(delivery, "Grant.delivery")?;
                 }
-                // Empty is an older record (compute). A new grant writes
-                // "compute" or "recorded" (ADR 0112).
                 if !matches!(m.in_forks.as_str(), "" | "compute" | "recorded") {
                     return Err(invalid("Grant.in_forks", "compute or recorded required"));
                 }
@@ -241,7 +234,6 @@ impl Record {
                     Ok(())
                 }
                 Some(pb::cluster_meta::Change::Tokens(t)) if t.revision != 0 => Ok(()),
-                // A keystore without a key yet has revision 0.
                 Some(pb::cluster_meta::Change::Keys(_)) => Ok(()),
                 _ => Err(invalid(
                     "ClusterMeta",
@@ -401,8 +393,6 @@ pub fn validate_proposal_approval(m: &pb::Approval) -> Result<(), DecodeError> {
             "the actual caller audit is required",
         ));
     }
-    // Reuse the full opaque-owner, subject, bound and historical-tombstone predicate.
-    // Unsupported/unknown value carriers fail closed; this adds no held wire variant.
     validate_approval(m)
 }
 
@@ -657,10 +647,6 @@ fn message(
 }
 
 fn http_input(h: &pb::HttpInput) -> Result<(), DecodeError> {
-    // The sealable request line is optional (records from before it,
-    // requests without a subject), but a present one has a value and
-    // its plain field is empty: erasure and reseal visit the sealable
-    // only, so a plain copy would outlive the subject (I9).
     let params = h
         .params
         .iter()
@@ -719,7 +705,6 @@ fn connection_input(c: &pb::ConnectionInput) -> Result<(), DecodeError> {
                 ));
             }
             frame(f.frame.as_ref(), "ConnectionFrame.frame")?;
-            // Clients send WebSocket text and binary messages, never events.
             if f.frame.as_ref().map(|f| f.kind) == Some(pb::frame::Kind::Event as i32) {
                 return Err(invalid(
                     "ConnectionFrame.frame",
@@ -737,8 +722,6 @@ fn connection_input(c: &pb::ConnectionInput) -> Result<(), DecodeError> {
                 pb::CloseCause::try_from(close.cause),
                 Ok(pb::CloseCause::Client | pb::CloseCause::Actor)
             );
-            // A host close carries an empty reason, tagged with the
-            // connection's subject (§4.10); a sealed one cannot be checked.
             if host
                 && matches!(
                     close.reason.as_ref().and_then(|r| r.value.as_ref()),
@@ -857,9 +840,6 @@ impl pb::EffectRecord {
                 || (self.status == pb::EffectStatus::HostRedactionFailure as i32
                     && self.callee_source.is_some()
                     && self.observed_callee_status == Some(pb::EffectStatus::Ok as i32))
-                // Records from v0.5.0 carry the committed fact only in the
-                // error: the host wrote this exact text for a tombstoned
-                // answer. A failed callee is not stored as these bytes.
                 || (self.status == pb::EffectStatus::Failed as i32
                     && self.callee_source.is_some()
                     && erased_call_error(&self.error)
@@ -906,9 +886,6 @@ fn effect(value: Option<&pb::EffectRecord>, what: &'static str) -> Result<(), De
                         | pb::EffectStatus::Rejected
                         | pb::EffectStatus::Failed)
                 ) => {}
-        // A failed call whose answer the erasure tombstoned still observed a
-        // committed callee (ADR 0123, ADR 0124). The error text is the host's,
-        // and the source proves where the commit is.
         Some(status)
             if e.kind == "actor.call"
                 && e.status == pb::EffectStatus::Failed as i32
@@ -1032,9 +1009,6 @@ fn turn_record(m: &pb::TurnRecord) -> Result<(), DecodeError> {
         }
         Some(pb::outcome::Output::Accept(a)) => {
             headers(&a.headers)?;
-            // SSE has no subprotocols. Whether the index is within the
-            // offered list only the runtime can check: the header may be
-            // sealed.
             let sse = connection::input(m.input.as_ref())
                 .is_some_and(|c| c.protocol == pb::ConnectionProtocol::Sse as i32);
             if sse && a.subprotocol_index.is_some() {
@@ -1315,11 +1289,8 @@ mod tests {
                 "a plain copy next to a sealable decoded"
             );
         }
-        // With a subject: the sealables only.
         decode(request("", s(p.as_bytes()), "", s(b"q=1"), "", s(b"v"))).unwrap();
-        // Without a subject: the plain fields only.
         decode(request(p, None, "q=1", None, "v", None)).unwrap();
-        // A record from before the sealable fields.
         let old = unhex(include_str!("../tests/fixtures/http-input-v1.hex").trim()).unwrap();
         decode(<pb::HttpInput as prost::Message>::decode(old.as_slice()).unwrap()).unwrap();
     }
@@ -1434,8 +1405,6 @@ mod successful_call_consumer_tests {
 
     #[test]
     fn legacy_success_needs_no_invented_callee_but_withheld_success_requires_qualified_source() {
-        // A live grounding is the valid legacy form: no historical callee
-        // source may be invented for a successful call that predates it.
         let mut effect = pb::EffectRecord {
             kind: "actor.call".into(),
             status: pb::EffectStatus::Ok as i32,
@@ -1516,14 +1485,11 @@ mod successful_call_consumer_tests {
             grounding: pb::Grounding::Live as i32,
             ..Default::default()
         };
-        // The v0.5.0 shape: committed, but the fact is only in the error.
         assert!(effect.successful_call());
         assert!(roundtrip(&effect).is_ok(), "{:?}", roundtrip(&effect));
-        // The current shape records the observation too.
         effect.observed_callee_status = Some(pb::EffectStatus::Ok as i32);
         assert!(effect.successful_call());
         assert!(roundtrip(&effect).is_ok());
-        // A failed callee, or a failure with another error, is not standing.
         effect.observed_callee_status = Some(pb::EffectStatus::Failed as i32);
         assert!(!effect.successful_call());
         assert!(roundtrip(&effect).is_err());
@@ -1534,7 +1500,6 @@ mod successful_call_consumer_tests {
         effect.error = ERASED_CALL_MESSAGE.into();
         assert!(effect.successful_call());
         assert!(roundtrip(&effect).is_ok());
-        // The source is the evidence: no source, no standing call.
         effect.callee_source = None;
         assert!(!effect.successful_call());
         assert!(roundtrip(&effect).is_err());
@@ -1754,7 +1719,6 @@ mod connection_tests {
                 "{what}"
             );
         }
-        // An SSE open and close are valid.
         let open = pb::ConnectionInput {
             protocol: pb::ConnectionProtocol::Sse as i32,
             event: Some(pb::connection_input::Event::Open(pb::ConnectionOpen {
@@ -1806,7 +1770,6 @@ mod connection_tests {
             })),
             dropped: ids(dropped),
         };
-        // ADR 0114 (amended): live targets with seqs, dropped ones without.
         for op in [
             send(&[CONN], vec![0], &[]),
             send(&[CONN], vec![0], &[OTHER]),
@@ -1888,7 +1851,6 @@ mod connection_tests {
             a.headers[0].value = None;
         }
         assert!(check(bad).is_err());
-        // An SSE open's accept selects no subprotocol.
         let mut sse = t.clone();
         if let Some(pb::Input {
             kind: Some(pb::input::Kind::Connection(c)),

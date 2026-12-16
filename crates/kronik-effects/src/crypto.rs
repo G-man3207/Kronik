@@ -10,8 +10,6 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// 64 hex characters). The decoded seed is wiped on drop.
 pub fn sign_ed25519(secret: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     use ed25519_dalek::Signer as _;
-    // Decode into the buffer that is wiped, instead of a `[u8; 32]` that is
-    // copied out of the match and left on the stack.
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     match secret.len() {
         32 => seed.copy_from_slice(secret),
@@ -19,8 +17,6 @@ pub fn sign_ed25519(secret: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
             let t = std::str::from_utf8(secret)
                 .map_err(|_| "the key is not hex")?
                 .trim();
-            // One surrounding whitespace byte is the 65-byte arm. A 65th
-            // hex digit is not a seed: `trim` used to leave it unread (#1328).
             if t.len() != 64 {
                 return Err(
                     "an ed25519 key must be a 32-byte seed (raw or 64 hex characters)".into(),
@@ -56,13 +52,10 @@ mod tests {
         let seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
         let sig = sign_ed25519(seed.as_bytes(), b"").unwrap();
         let hex = kronik_core::ids::hex(&sig);
-        // RFC 8032 §7.1 test 1, the full 64-byte signature.
         assert_eq!(
             hex,
             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
         );
-        // The same seed as raw 32 bytes, and as 65 characters with the trim
-        // the decoder allows, must produce that signature too.
         let raw = kronik_core::ids::unhex(seed).unwrap();
         assert_eq!(raw.len(), 32);
         assert_eq!(

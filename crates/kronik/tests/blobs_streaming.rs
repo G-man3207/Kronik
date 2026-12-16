@@ -522,7 +522,6 @@ fn the_log_holds_only_the_hash_above_the_threshold() {
             );
         }
     }
-    // The records hold the references.
     let mut inputs = Vec::new();
     let mut responses = Vec::new();
     for record in log_records(dir.path()) {
@@ -589,7 +588,6 @@ fn large_responses(sizes: [u64; 2]) {
     }
     constant_memory("response", sizes, growth);
     assert_eq!(requests.load(Ordering::SeqCst), 3);
-    // Written by the actor and answered: the `write` pattern.
     let size = 16 * MIB;
     let r = call(
         &d.http,

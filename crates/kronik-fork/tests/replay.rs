@@ -60,11 +60,9 @@ fn identity_step2_isolation_drift_workers_and_sampling() {
         }
         p.send(&format!("counter/m{}", i % 2), "increment", "");
     }
-    // HTTP turns reply n.
     assert_eq!(http_body(&p.http("a", "increment", "")), "11");
     let http_inputs = 31;
 
-    // Identity: the same code gives an empty diff in both modes.
     let same = replay(&p, None, fork_lsn, &opts(Mode::Both), 2);
     let s = &same.diff.summary;
     assert!(!s.changed, "{}", String::from_utf8_lossy(&same.bytes));
@@ -73,7 +71,6 @@ fn identity_step2_isolation_drift_workers_and_sampling() {
     assert_eq!(same.diff.responses.unchanged, http_inputs);
     assert_eq!(s.confidence, 1.0);
 
-    // Counter +2.
     let both = replay(&p, Some("counter-step2"), fork_lsn, &opts(Mode::Both), 2);
     let d = &both.diff;
     assert!(d.summary.changed);
@@ -163,7 +160,6 @@ fn identity_step2_isolation_drift_workers_and_sampling() {
     );
     assert!(both_sampled.diff.base.to_lsn > fork_lsn);
 
-    // Markdown renders deterministically.
     let md = kronik_fork::markdown::render(&both.diff, None);
     assert!(md.contains("41 origins"), "{md}");
     assert_eq!(md, kronik_fork::markdown::render(&both.diff, None));
@@ -324,9 +320,7 @@ fn approximate_effects_and_no_live_requests() {
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].field, "body");
     assert_eq!(f[0].fork, "amount=10 v2");
-    // The recorded responses were reused: the replies did not change.
     assert_eq!(d.responses.changed, 0);
-    // Replay never reached the server.
     assert_eq!(hits.load(Ordering::SeqCst), 5);
 }
 
@@ -587,7 +581,6 @@ fn webhook_relay_with_a_changed_body_and_a_recorded_grant() {
             .is_some_and(|text| text.contains("replay: no recording")),
         "{error:?}"
     );
-    // Replay never reached the server.
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 }
 
@@ -1100,7 +1093,6 @@ fn replay_from_a_snapshot_equals_replay_from_the_start() {
 #[test]
 fn identity_replay_over_outcome_unknown_turns_is_empty() {
     use std::io::{BufRead, BufReader};
-    // A server that reads requests and never answers.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1193,7 +1185,6 @@ fn identity_replay_over_turns_too_large_for_their_record_is_empty() {
     let s = &out.diff.summary;
     assert!(!s.changed, "{}", String::from_utf8_lossy(&out.bytes));
     assert_eq!(s.divergent_turns, 0);
-    // The replay sent nothing (I7).
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
@@ -1282,7 +1273,6 @@ fn identity_replay_over_turns_past_their_effect_bytes_is_empty() {
         refused.error
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    // A larger request is not sent at all.
     let larger = "a".repeat(40 << 10);
     let request_over = p.send("counter/c", "fetch", &post("/one", &larger));
     assert!(!request_over.committed());
@@ -1304,7 +1294,6 @@ fn identity_replay_over_turns_past_their_effect_bytes_is_empty() {
     let s = &out.diff.summary;
     assert!(!s.changed, "{}", String::from_utf8_lossy(&out.bytes));
     assert_eq!(s.divergent_turns, 0);
-    // The replay sent nothing (I7).
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 }
 
@@ -1414,7 +1403,6 @@ fn isolated_identity_over_a_failed_call_compensation_is_empty() {
             .unwrap();
         assert_eq!(n.as_deref(), Some(b"2".as_slice()), "counter/l{i}");
     }
-    // Production holds one compensation turn per failed call.
     let comps = turns_after(&p, fork_lsn)
         .iter()
         .filter(|(_, t)| {
@@ -1723,7 +1711,6 @@ fn identity_replay_over_timed_out_calls_is_empty() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // Both calls timed out in production.
     let timed_out = turns_after(&p, fork_lsn)
         .into_iter()
         .flat_map(|(_, t)| t.effects)

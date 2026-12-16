@@ -279,7 +279,6 @@ fn a_drop_that_fails_stops_the_restore_before_a_byte_is_downloaded() {
 fn a_failure_after_the_drop_leaves_the_directory_as_it_was() {
     let f = fixture();
     let name = unique_name();
-    // Nothing for the owner to restore from.
     std::fs::remove_dir_all(f.bucket.join("main/snapshots")).unwrap();
     let before = listing(&f.data);
     let url = format!("file://{}", f.bucket.display());

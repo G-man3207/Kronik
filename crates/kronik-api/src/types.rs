@@ -543,8 +543,6 @@ pub struct RetentionPinView {
     pub since_ms: u64,
 }
 
-// ------------------------------------------------------------------ M2
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GrantRequest {
     pub kind: String,
@@ -1003,9 +1001,6 @@ pub struct EffectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulator: Option<String>,
 }
-
-// ------------------------------------------------------------------ M3
-// Forks, replay, proposals, policy (docs/design/m3-fork.md §9).
 
 fn default_mode() -> String {
     "both".into()
@@ -1618,9 +1613,6 @@ pub struct RequestApprovalResponse {
     pub request: ApprovalRequest,
 }
 
-// Tokens (M5): `POST /v1/tokens`, `GET /v1/tokens`,
-// `POST /v1/tokens/{name}/revoke`, all with the `admin` scope.
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TokenCreateRequest {
     /// A lowercase letter, then up to 62 lowercase letters, digits and
@@ -1681,9 +1673,6 @@ pub struct TokenRevokeResponse {
     pub dry_run: bool,
     pub token: TokenView,
 }
-
-// ------------------------------------------------------------------ M6
-// Snapshots and integrity (docs/design/m6-storage.md).
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SnapshotCreateRequest {
@@ -1853,8 +1842,6 @@ impl JsonSchema for AuditResponse {
         )]))
     }
 }
-
-// Export (docs/design/m28-otel.md §6.2).
 
 /// `GET /v1/export`: every export stream of the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

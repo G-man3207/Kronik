@@ -449,7 +449,6 @@ impl Webhook {
         .await
     }
 
-    // The webhook stream's opening inputs.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     async fn open_at(
         host: Host,
@@ -902,11 +901,6 @@ impl Sink for Webhook {
                 Delivery::Retry { code, .. } | Delivery::Dropped { code } => return Err(code),
             }
         }
-        // The follower asks once per gap and again only after a rewind; it
-        // does not read this node's log to find an earlier line (#1535).
-        // shortcut: process-local; a crash between the line and the
-        // checkpoint writes the gap's line again. Persist it on the cursor
-        // state if those duplicates show up.
         if self.recorded_gap == Some((from, to)) {
             return Ok(());
         }
@@ -961,15 +955,12 @@ mod tests {
             "https://user@hooks.example.com/",
             "https://user:pass@hooks.example.com/kronik",
             "http://user@localhost/kronik",
-            // A fragment.
             "https://hooks.example.com/#x",
             "https://hooks.example.com/kronik#x",
-            // Another scheme.
             "ftp://hooks.example.com/kronik",
         ] {
             assert_eq!(validate_url(url), Err("webhook_config"), "{url}");
         }
-        // No URL at all: no scheme, or a character a URL cannot hold.
         for url in [
             "hooks.example.com/kronik",
             "https://hooks.example.com/kronik hook",

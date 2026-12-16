@@ -98,7 +98,6 @@ fn every_recorded_metric_is_in_the_catalog_and_every_entry_is_recorded() {
         unread.is_empty(),
         "metric names this test cannot read: {unread:?}"
     );
-    // Not vacuous: the daemon records most of its catalog in plain sight.
     assert!(names.len() >= 20, "only {names:?} found");
     let catalog: BTreeSet<String> = kronik_metrics::METRICS
         .iter()

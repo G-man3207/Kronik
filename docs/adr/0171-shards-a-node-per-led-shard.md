@@ -71,7 +71,11 @@ must hold per shard and across them.
    Its limiter starts full in each term it leads, and the margin on its
    sliding bound is 250 ms; a member whose admission took longer than that
    on the network asks again instead of sending. A wait is cut at 5 s and
-   asked again, inside the cluster port's request timeout.
+   asked again, inside the cluster port's request timeout. A rate change
+   is not a restart: discard the old window and wait one interval at the
+   new pace. This applies a lower rate immediately without making a raised
+   rate wait on a superseded grant's floor. An unchanged rate keeps its
+   window.
 8. **Leaving.** `kronik cluster leave` marks the member removed on shard 0;
    it then hands over every shard it leads, and each shard's leader takes
    it out of the group.

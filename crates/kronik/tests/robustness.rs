@@ -145,7 +145,6 @@ impl Serve {
 
     fn log(&self) -> String {
         let log = std::fs::read_to_string(self.dir.path().join("serve.log")).unwrap_or_default();
-        // Without the terminal colours.
         let mut plain = String::with_capacity(log.len());
         let mut chars = log.chars();
         while let Some(c) = chars.next() {
@@ -401,7 +400,6 @@ fn idle_connections_leave_the_log_its_descriptors() {
         "[log]\nsegment_max_age_s = 1\n",
     );
     s.deploy("counter");
-    // Served before the others pile up.
     let conn = TcpStream::connect(&s.http).unwrap();
     let idle: Vec<TcpStream> = (0..300)
         .filter_map(|_| TcpStream::connect(&s.http).ok())

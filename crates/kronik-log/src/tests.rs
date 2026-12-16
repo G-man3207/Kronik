@@ -798,7 +798,6 @@ async fn lsn_strictly_increases_across_all_record_kinds() {
     }
     lsns.sort_unstable();
     assert_eq!(lsns, (1..=2 * samples().len() as u64).collect::<Vec<_>>());
-    // The applier stream is in LSN order.
     let mut streamed = Vec::new();
     for _ in 0..2 * samples().len() {
         streamed.push(rx.recv().await.unwrap().lsn);
@@ -906,7 +905,6 @@ async fn torn_tail_is_truncated_and_appends_continue() {
     drop(log);
     let seg = h.segment_files().pop().unwrap();
     let full = std::fs::read(&seg).unwrap();
-    // Tear the last record in half.
     let mut buf = Vec::new();
     encode_entry(4, &samples()[3], &mut buf);
     let mut torn = full.clone();
@@ -949,7 +947,6 @@ async fn segments_roll_and_closed_segment_damage_is_corrupt() {
         .unwrap();
     assert_eq!(from_ten, vec![10, 11, 12]);
 
-    // Flip a byte in the first (closed) segment's last entry.
     let mut img = std::fs::read(&files[0]).unwrap();
     let n = img.len();
     img[n - 1] ^= 0xff;
@@ -962,7 +959,6 @@ async fn segments_roll_and_closed_segment_damage_is_corrupt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_record_with_valid_crc_is_storage_corrupt() {
     for (kind, payload) in [
-        // TurnRecord with an outcome kind of 0 (UNSPECIFIED).
         (
             kronik_proto::kind::TURN_RECORD,
             Record::TurnRecord(pb::TurnRecord {
@@ -975,7 +971,6 @@ async fn invalid_record_with_valid_crc_is_storage_corrupt() {
             })
             .encode(),
         ),
-        // An unknown enum value.
         (
             kronik_proto::kind::PRIVACY_MODE,
             Record::PrivacyMode(pb::PrivacyMode {
@@ -986,7 +981,6 @@ async fn invalid_record_with_valid_crc_is_storage_corrupt() {
             })
             .encode(),
         ),
-        // Unknown and zero record kinds.
         (99, vec![]),
         (0, vec![]),
     ] {
@@ -1778,7 +1772,6 @@ async fn a_complete_record_over_the_limit_is_read_and_never_truncated() {
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].0, 2);
     assert!(seen[0].1 > MAX_RECORD as usize);
-    // The positional read (history) and the bounded reader agree.
     let at = reader.read_at(seen[0].2).await.unwrap();
     assert_eq!((at.lsn, at.record.encoded_len()), (2, seen[0].1));
     let mut bounded = Vec::new();
@@ -1855,7 +1848,6 @@ async fn an_acknowledged_record_is_never_truncated() {
     drop(log);
     let seg = h.segment_files().pop().unwrap();
     let mut damaged = std::fs::read(&seg).unwrap();
-    // Flip a byte of the last record's body: its CRC fails.
     let n = damaged.len();
     damaged[n - 1] ^= 0xff;
     std::fs::write(&seg, &damaged).unwrap();
@@ -2017,7 +2009,7 @@ async fn a_header_sized_file_with_a_bad_header_is_recreated() {
     let mut damaged = header_bytes(&h.cfg.branch, 2);
     let len = damaged.len();
     assert_eq!(len, header_len(&h.cfg.branch));
-    damaged[len - 1] ^= 0xff; // the header CRC
+    damaged[len - 1] ^= 0xff;
     assert!(parse_header(&damaged).is_none());
 
     // Its start LSN was applied: refused, and the file is unchanged.

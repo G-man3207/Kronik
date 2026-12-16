@@ -458,7 +458,6 @@ fn a_record_over_64_mib_on_another_members_shard_reaches_the_feed_and_the_webhoo
         shard_1_led_by_the_second,
     );
 
-    // The feed reads past the large record, page by page.
     let mut listed: Vec<Value> = Vec::new();
     let mut cursor = String::new();
     for _ in 0..1000 {
@@ -469,7 +468,6 @@ fn a_record_over_64_mib_on_another_members_shard_reaches_the_feed_and_the_webhoo
         listed.extend(page["events"].as_array().unwrap().iter().cloned());
         cursor = format!("&cursor={}", query_escape(&page["cursor"].to_string()));
     }
-    // The operator's sends of that actor: before, the large one, after.
     let sends: Vec<Value> = listed
         .iter()
         .filter(|e| {

@@ -746,7 +746,6 @@ impl Member {
     pub async fn remove(&self, node: NodeId, audit: Option<pb::Audit>) -> Result<(), String> {
         audit.as_ref().map_or(Ok(()), check_audit)?;
         let _one = self.changes.lock().await;
-        // The book has read every member recorded so far, as for `add`.
         self.read_through(self.meta().commit()).await;
         let mut member = current_book(&self.book)
             .members
@@ -800,7 +799,6 @@ impl Member {
             if let Some((lsn, r)) = record {
                 self.apply(lsn, r);
             }
-            // Everything queued through `delivered` is taken now.
             let delivered = meta.delivered();
             while let Some((lsn, r)) = meta.try_committed() {
                 self.apply(lsn, r);
@@ -1465,7 +1463,6 @@ mod tests {
         assert_eq!(book.epoch(), 3);
         book.raise_barrier(barrier(2));
         assert_eq!(book.configs.keys().copied().collect::<Vec<_>>(), [5, 8]);
-        // An older one, delivered late, takes nothing back.
         book.raise_barrier(barrier(1));
         assert_eq!(book.barrier, Some(barrier(2)));
         book.raise_barrier(barrier(3));
@@ -1476,7 +1473,6 @@ mod tests {
     #[test]
     fn a_shard_follows_the_book_one_change_at_a_time() {
         let book = [member(1, false), member(2, false), member(3, false)];
-        // A new member is a learner first.
         let s = status(&[1, 2], &[], &[(2, 100)]);
         let next = next_membership(1, &s, &book).unwrap();
         assert_eq!(next.learners, [3].into());
@@ -1494,15 +1490,12 @@ mod tests {
             next_membership(1, &s, &book).unwrap().voters,
             [1, 2, 3].into()
         );
-        // One entry further behind, it stays a learner.
         let s = status(&[1, 2], &[3], &[(2, 100), (3, 35)]);
         assert_eq!(next_membership(1, &s, &book), None);
-        // A removed member leaves first.
         let book = [member(1, false), member(2, true), member(3, false)];
         let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
         let next = next_membership(1, &s, &book).unwrap();
         assert_eq!(next.voters, [1, 3].into());
-        // Nothing to do.
         let book = [member(1, false), member(2, false), member(3, false)];
         let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
         assert_eq!(next_membership(1, &s, &book), None);
@@ -1893,7 +1886,6 @@ mod tests {
         let leader = alone_on(env, dir, &[1]).await;
         let ready = leader.meta().wait_for(|s| s.ready).await;
         saved_through(dir, ready.commit).await;
-        // The task reads this record and stops before it has saved the book.
         let closed = gate.lock_owned().await;
         let shards = pb::cluster_meta::Change::Shards(pb::ClusterShards { count: 1 });
         leader.record(shards).await.unwrap();
@@ -2046,7 +2038,6 @@ mod tests {
         assert_eq!(join("two:7480").await, Ok(2));
         let term = leader.status().term;
         let (late, ()) = tokio::join!(join("three:7480"), async {
-            // A later term's message, and this voter leads the one after.
             let later = Envelope {
                 from: 2,
                 to: 1,
@@ -2116,7 +2107,6 @@ mod tests {
         assert_eq!(preferred_leader(0, &s), None);
         assert_eq!(preferred_leader(1, &s), Some(2));
         assert_eq!(preferred_leader(5, &s), Some(3));
-        // Not to a member that lacks entries.
         let s = status(&[1, 2, 3], &[], &[(2, 99), (3, 100)]);
         assert_eq!(preferred_leader(1, &s), None);
     }
@@ -2250,7 +2240,6 @@ mod tests {
             file.applied
         );
 
-        // A change of the book itself is still written.
         let lsn = leader
             .record(pb::cluster_meta::Change::Member(member(4, false)))
             .await

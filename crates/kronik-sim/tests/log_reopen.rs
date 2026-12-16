@@ -115,7 +115,6 @@ impl Sim {
         let cfg = self.cfg.clone();
         self.run(node, async move {
             let (tx, rx) = mpsc::unbounded_channel();
-            // The applier: what it is sent is dropped.
             std::mem::forget(rx);
             let (ftx, frx) = oneshot::channel();
             std::mem::forget(frx);

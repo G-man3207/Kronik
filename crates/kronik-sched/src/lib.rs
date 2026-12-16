@@ -211,10 +211,6 @@ pub struct NodeConfig {
     /// cluster with more than one (M16): inputs for actors of other shards
     /// go there.
     pub cluster: Option<Cluster>,
-    /// The blob store (M25, M26); `None` runs without blobs, as every node
-    /// does until M26 is complete (docs/design/m25-streaming-bodies.md
-    /// §18.2): components that import `blobs` then get inline bodies, and
-    /// the `blobs` functions trap.
     pub blobs: Option<BlobsConfig>,
 }
 

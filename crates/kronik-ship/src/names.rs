@@ -288,7 +288,6 @@ mod tests {
             "sql/ab/notes-0123abcd.db",
             "sql/ab/notes-0123abcd.db-shm",
         ]);
-        // The files a node writes, and names that only look like one.
         let dir = Path::new("/stage/snapshot");
         let fine = [
             "state.db",
@@ -341,7 +340,6 @@ mod tests {
         assert_eq!(component_hash(&format!("{hash}.wasm")).unwrap(), hash);
         let digest = blake3::hash(bytes);
         component_content(&hash, digest).unwrap();
-        // Another content under the name.
         let other = CodeHash::of(b"other").hex();
         assert!(
             matches!(component_content(&other, digest), Err(ShipError::Damaged(m)) if m.contains("does not match"))

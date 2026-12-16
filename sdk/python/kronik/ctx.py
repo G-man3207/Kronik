@@ -1,11 +1,3 @@
-# The turn's access to the host. Every method is a synchronous host call
-# through `h`, the componentize-py bindings (kronik/_host.py), passed in so
-# this module imports outside a component too.
-#
-# A message to send is a dict like TypeScript's: {"name": ..., "body": ...,
-# "content_type": ...}; the body (bytes, str, or a value as JSON) and the
-# content type (default: what follows from the body) are optional.
-
 import io
 
 from .connections import send_now_failure, to_wit_frame

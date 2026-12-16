@@ -667,7 +667,6 @@ impl World {
         let socket = Arc::new(Socket::new(id.clone(), owner, sse, capacity));
         let writer_end = ServerEnd::new(socket.clone());
         if reply.send(OpenReply::Open(socket.clone())).is_err() {
-            // The client left before the answer: nobody attaches.
             self.event(format!("{id} abandoned: its client left"));
             socket.state().ended = true;
             node.hub().abandon(&id);
@@ -675,7 +674,6 @@ impl World {
         }
         let transport = Arc::new(SimTransport::default());
         if let Err(e) = node.hub().attach(&id, transport.clone()) {
-            // Closed meanwhile: the server closes the socket.
             self.event(format!("{id} not attached: {:?}", e.code));
             {
                 let mut s = socket.state();
@@ -998,9 +996,7 @@ impl World {
                 self.client_wait(&socket, Duration::from_secs(5), true)
                     .await;
             }
-            // Gone without a close.
             40..=59 => self.client_close(&socket, None),
-            // It stops reading and waits for the server to give up on it.
             60..=79 => {
                 socket.state().stalled = true;
                 let wait = self
@@ -1010,7 +1006,6 @@ impl World {
                     self.client_close(&socket, None);
                 }
             }
-            // It stays a while, reading, then closes.
             _ => {
                 let linger = self
                     .work
@@ -1371,7 +1366,6 @@ impl World {
         if w.identity_replay {
             self.check_identity_replay("C8", node, &records).await;
         }
-        // What closed the connections, for the report line.
         let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, close) in facts.closes.values().flatten() {
             *causes
@@ -1670,7 +1664,6 @@ impl World {
         for u in unresolved {
             let key = (u.conn.clone(), u.seq);
             let got = content(&u.frame);
-            // A send-now with this seq.
             if let Some(execs) = sent_now.get(&key) {
                 self.st().conns.stats.now_ok += 1;
                 for (exec, sent) in execs {
@@ -1794,7 +1787,6 @@ impl World {
             Ok(out) => {
                 let s = &out.diff.summary;
                 if s.changed || s.divergent_turns > 0 {
-                    // The whole diff goes to a file; the violation names it.
                     let path = std::env::temp_dir()
                         .join(format!("kronik-dst-identity-seed{}.json", self.seed));
                     let kept = match std::fs::write(&path, &out.bytes) {

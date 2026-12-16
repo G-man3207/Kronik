@@ -35,8 +35,6 @@ const COUNTER_BODY_V2: &str = concat!(
     "/../../tests/guests/counter-body-v2.wasm"
 );
 
-// ---------------------------------------------------------------- test server
-
 #[derive(Debug, Clone)]
 struct Seen {
     method: String,
@@ -138,7 +136,6 @@ fn serve(req: http::Request, w: &mut TcpStream, st: &(Mutex<ServerState>, Condva
         "/fat" => "x".repeat(64),
         _ => format!("ok {count}"),
     };
-    // An echo server answers with the request's x-api-key as a header too.
     let echo = headers
         .get("x-api-key")
         .filter(|_| path.starts_with("/echo"))
@@ -150,8 +147,6 @@ fn serve(req: http::Request, w: &mut TcpStream, st: &(Mutex<ServerState>, Condva
     );
     let _ = w.write_all(resp.as_bytes());
 }
-
-// ---------------------------------------------------------------- daemon
 
 fn start_with(dir: &Path, config: NodeConfig) -> Proc {
     start_proc(dir, config)
@@ -296,8 +291,6 @@ fn assert_same_wire_request(seen: &[Seen]) {
     }
 }
 
-// ---------------------------------------------------------------- tests
-
 #[test]
 fn denied_without_grant_then_allowed() {
     let dir = tempfile::tempdir().unwrap();
@@ -333,7 +326,6 @@ fn denied_without_grant_then_allowed() {
         .filter(|r| matches!(r, Record::EffectResult(_)))
         .count();
     assert_eq!((begins, results), (1, 1));
-    // The request carried the idempotency key.
     let seen = server.seen("/ok");
     assert_eq!(
         seen[0].headers.get("idempotency-key"),
@@ -793,7 +785,6 @@ fn unsafe_effect_is_not_retried_and_dead_letters_with_outcome_unknown() {
     let e = &t.effects[0];
     assert_eq!(e.status, pb::EffectStatus::OutcomeUnknown as i32);
     assert_eq!(e.delivery, "unsafe");
-    // The dead letter's turn holds the unsent request.
     assert!(e.request.is_some());
 }
 
@@ -821,7 +812,6 @@ fn call_crash_before_the_result_is_recorded_reuses_the_saved_response() {
             .iter()
             .any(|t| t.actor.as_ref().is_some_and(|a| a.key == "a") && !t.effects.is_empty())
     });
-    // B ran exactly once.
     assert_eq!(p.kv("counter/b", "n").as_deref(), Some("1"));
     let b_turns = p
         .node
@@ -885,7 +875,6 @@ fn compensations_and_orphans() {
     assert_eq!(orphans.len(), 1);
     assert_eq!(orphans[0].callee.to_string(), "counter/c");
     assert!(orphans[0].compensation_id.is_none());
-    // Reentrant calls fail at once.
     let r = p.send("counter/a", msg("call", "counter/a increment"));
     assert!(reply(&r).contains("Reentrant"), "{}", reply(&r));
 }
@@ -1004,7 +993,6 @@ fn secrets_never_leak_without_reveal() {
     .unwrap();
     p.grant("http:127.0.0.1", None, None);
     p.grant("secret:api-key", None, None);
-    // HMAC on the host matches a local computation.
     let r = p.send("counter/a", msg("hmac", "api-key\nhello"));
     let want = kronik_core::ids::hex(&kronik_effects::crypto::hmac_sha256(
         SECRET.as_bytes(),
@@ -1026,7 +1014,6 @@ fn secrets_never_leak_without_reveal() {
         "the echo must be scrubbed: {loot}"
     );
     assert!(!loot.contains(SECRET));
-    // The secret did go to the server as a header.
     assert_eq!(
         server.seen("/echo")[0]
             .headers
@@ -1098,7 +1085,6 @@ fn standard_fetch_secret_headers_never_reach_the_guest_or_the_log() {
             .map(String::as_str),
         Some(format!("Bearer {SECRET}").as_str())
     );
-    // An unknown secret is denied too.
     p.grant("secret:missing", None, None);
     let r = p.send("counter/a", msg("wfetch", spec("missing")));
     assert_eq!(reply(&r), "error ErrorCode::HttpRequestDenied");
@@ -1183,7 +1169,6 @@ fn failed_compensation_resend_resolves_the_orphan() {
     assert!(orphans[0].compensation_id.is_some());
     let dl = p.node.store().db().dead_letters(0, 10).unwrap();
     let dead = dl.iter().find(|d| d.actor.key == "b").unwrap().lsn;
-    // Make the compensation succeed and resend it.
     p.send("counter/b", msg("allow", ""));
     let resent =
         p.rt.block_on(p.node.resend(dead, audit(), false, p.owner()))
@@ -1265,7 +1250,6 @@ fn fill_until_too_large(p: &Proc) {
     let (n, why) = failed.expect("the 64 KiB limit must stop inserts");
     assert!(n > 2, "failed too early: {n}");
     assert!(why.contains("TooLarge"), "{why}");
-    // Raising the limit lets the actor grow again.
     p.sql_limit(16 << 20);
     assert!(p.send("notes/n", msg("add", &big)).committed());
 }
@@ -1795,7 +1779,6 @@ fn a_call_that_times_out_is_an_orphan_once_its_callee_commits() {
             .find(|o| o.callee.key == key)
     };
 
-    // With a compensation.
     keep_busy(&p, "counter/b");
     let r = p.send(
         "counter/a",
@@ -1803,7 +1786,6 @@ fn a_call_that_times_out_is_an_orphan_once_its_callee_commits() {
     );
     assert!(!r.committed());
     assert!(r.outcome.message.contains("Timeout"), "{:?}", r.outcome);
-    // The callee has not run the call yet: nothing is known.
     assert!(orphan_of(&p, "b").is_none());
     assert_eq!(p.kv("counter/b", "n"), None);
     p.wait_until("the call and its compensation", |p| {
@@ -1961,7 +1943,6 @@ fn a_clock_step_back_delays_no_timer() {
         .fetch_sub(300_000, std::sync::atomic::Ordering::SeqCst);
     let after = Instant::now();
     p.send("counter/after", msg("schedule", "1000 increment"));
-    // wait_until gives up after about 10 s.
     p.wait_until("the timer set before the step", |p| {
         p.kv("counter/before", "n").as_deref() == Some("1")
     });
@@ -2028,7 +2009,6 @@ fn fingerprint_rules_apply_to_their_kind_only() {
         ))
         .unwrap()
     };
-    // The recorded request and fingerprint of one fetch.
     let fetch = |key: &str, ts: &str, tenant: &str| {
         let spec = format!(
             "GET http://{}/ok?ts={ts}&a=b\nH X-Api-Key key-{key}\nH x-tenant {tenant}",

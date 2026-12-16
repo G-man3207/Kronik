@@ -134,7 +134,6 @@ impl Node {
         if scope.backend == "file" {
             let rows = self.secret_rows(Some(&query.name)).await?;
             let row = match version {
-                // A version the turn was given, which it names again.
                 Some(version) => rows.iter().find(|row| row.version == version),
                 // The version in force at the turn's epoch, which may be older
                 // than the newest. Epoch 0 is not an epoch (ADR 0178): without
@@ -366,6 +365,5 @@ impl Node {
     }
 }
 
-// Tests run on real tokio time and tasks.
 #[cfg(test)]
 mod tests;

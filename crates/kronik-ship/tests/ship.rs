@@ -37,7 +37,6 @@ fn ship_and_restore(remote: &Remote) {
     }
     let second = p.ship(remote, src.path());
     assert!(second.objects >= 1, "{second:?}");
-    // Nothing new, nothing shipped.
     assert_eq!(p.ship(remote, src.path()).objects, 0);
     let applied = p.node.applied_lsn();
     let hash = p.node.store().state_hash().unwrap();
@@ -51,7 +50,6 @@ fn ship_and_restore(remote: &Remote) {
     assert_eq!(r.snapshot_lsn, m.lsn);
     assert_eq!(r.state_hash, m.state_hash);
     assert!(r.components >= 2, "{r:?}");
-    // A second restore over the restored state is refused without force.
     let err = restore_main(remote, dst.path()).unwrap_err();
     assert!(err.to_string().contains("--force"), "{err}");
 
@@ -151,7 +149,6 @@ fn restore_covered_snapshot(remote: &Remote) {
         b"{".to_vec(),
     ))
     .unwrap();
-    // A later directory with only a data file also appears in the listing.
     let partial = new.lsn + 1;
     p.rt.block_on(remote.put(
         &format!("main/snapshots/{partial:020}/state.db.zst"),
@@ -277,7 +274,6 @@ fn restore_fails_when_a_listed_manifest_cannot_be_read() {
     p.send("counter/a", "increment", "");
     let new = p.snapshot();
     p.ship(&remote, src.path());
-    // The newest manifest is present and listed, but corrupt.
     p.rt.block_on(remote.put(
         &format!("main/snapshots/{:020}/manifest.json", new.lsn),
         b"{".to_vec(),
@@ -294,7 +290,6 @@ fn restore_fails_when_a_listed_manifest_cannot_be_read() {
         "{e}"
     );
     assert!(new.lsn > old.lsn);
-    // The refusal wrote nothing.
     assert!(!dst.path().join("branches").exists());
 }
 
@@ -728,7 +723,6 @@ fn restore_compacted_log_with_an_idle_sql_actor(ship_early: bool) {
     assert_eq!(list.matches("after the restore").count(), 1, "{list}");
     assert!(q.node.store().replay_from().unwrap() + 1 >= first);
     drop(q);
-    // And it stays repaired: a second start has nothing to do.
     assert!(
         kronik_sched::snapshots::plan_state(dst.path(), "main", false)
             .unwrap()
@@ -804,7 +798,6 @@ fn a_forced_restore_leaves_no_later_snapshot_the_restored_log_does_not_reach() {
     q.send("notes/n", "add", "after the restore");
     let after = (q.node.applied_lsn(), q.node.store().state_hash().unwrap());
     drop(q);
-    // A second start installs nothing and keeps the restored log's turns.
     assert!(
         kronik_sched::snapshots::plan_state(src.path(), "main", false)
             .unwrap()
@@ -851,7 +844,6 @@ fn active_segment_deleted_before_it_was_closed(
         }
     }
     let (stale, _) = ShipState::load(src).unwrap().active.unwrap();
-    // The partial upload is in the bucket.
     assert!(bucket_segments(bucket).contains(&stale));
     // The bucket is out of reach for longer than `history`: once the
     // snapshot is the window's base, a retention pass deletes the segment
@@ -880,17 +872,14 @@ fn an_active_segment_retention_deleted_before_it_was_closed_leaves_the_bucket() 
     let (stale, first) =
         active_segment_deleted_before_it_was_closed(&p, src.path(), &remote, bucket.path());
 
-    // The bucket is back: the next round.
     let report = p.ship(&remote, src.path());
     assert!(report.deleted > 0, "{report:?}");
-    // The bucket's log is the node's, without the partial object.
     let local = kronik_log::segment_starts(&src.path().join("branches/main/log")).unwrap();
     assert_eq!(bucket_segments(bucket.path()), local);
     assert_eq!(bucket_first(bucket.path()), first);
     let state = ShipState::load(src.path()).unwrap();
     assert!(!state.segments.contains(&stale), "{state:?}");
     assert!(state.active.is_some_and(|(s, _)| s >= first), "{state:?}");
-    // Nothing is left to do.
     let again = p.ship(&remote, src.path());
     assert_eq!((again.objects, again.deleted), (0, 0), "{again:?}");
 }
@@ -1105,7 +1094,6 @@ fn an_incomplete_local_listing_preserves_the_bucket() {
     let restored = restore_main(&remote, dst.path()).unwrap();
     assert_eq!(restored.snapshot_lsn, snapshot.lsn);
     assert_eq!(restored.state_hash, snapshot.state_hash);
-    // With a complete listing again, cleanup resumes.
     assert_eq!(p.ship(&remote, src.path()).deleted, 1);
     assert!(!bucket.path().join(orphan).exists());
 }
@@ -1174,7 +1162,6 @@ fn a_round_stopped_after_a_snapshot_manifest_delete_does_not_wedge_the_next() {
     let state = ShipState::load(src.path()).unwrap();
     assert!(state.snapshots.contains(&shipped));
     assert!(!snapshot_objects(&p.rt, &remote, shipped).is_empty());
-    // The next round completes and forgets the half-deleted snapshot.
     let report = p.ship(&remote, src.path());
     assert!(report.deleted > 0, "{report:?}");
     let state = ShipState::load(src.path()).unwrap();
@@ -1186,7 +1173,6 @@ fn a_round_stopped_after_a_snapshot_manifest_delete_does_not_wedge_the_next() {
         .filter(|e| e.path().join("manifest.json").exists())
         .collect();
     assert_eq!(remote_snapshots.len(), p.node.snapshots().unwrap().len());
-    // Nothing is left to do.
     let again = p.ship(&remote, src.path());
     assert_eq!((again.objects, again.deleted), (0, 0), "{again:?}");
 }
@@ -1598,7 +1584,6 @@ fn retention_keeps_segments_until_the_bucket_has_them() {
     wait("the hold to be refreshed", || {
         p.node.ship_hold().age_ms(now_ms(&p)).unwrap() < late
     });
-    // Now they may go.
     p.age_and_compact();
     assert!(log_first(&p) > 1);
     shipper.abort();

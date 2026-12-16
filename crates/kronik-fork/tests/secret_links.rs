@@ -41,8 +41,6 @@ fn link(lsn: u64, name: &str, backend: &str) -> Committed {
 /// not a link: the window of a fork reads like main's own configuration.
 #[test]
 fn a_fork_sees_the_links_in_force_at_its_fork_point() {
-    // lsn 2: stripe is linked, lsn 4: it is unlinked, lsn 6: linked again;
-    // `other` is linked at lsn 3 and never unlinked.
     let records = vec![
         link(2, "stripe", "bao"),
         link(3, "other", "bao"),

@@ -191,7 +191,6 @@ fn the_cost_ignores_what_a_replay_does_not_reproduce() {
         turn_cost(&mut sealed_input, input),
         turn_cost(&mut production, input)
     );
-    // Measuring leaves the record as it was.
     assert_eq!(production, turn(3, 10));
     let mut e = effect(0, 10);
     let before = e.clone();
@@ -260,7 +259,6 @@ fn the_failed_record_of_a_turn_whose_effects_filled_the_budget_fits() {
     let mut effects: Vec<pb::EffectRecord> = (0..3).map(|o| effect(o, 5_000)).collect();
     let mut comp = compensation();
     let used: usize = effects.iter_mut().map(effect_cost).sum::<usize>() + message_cost(&mut comp);
-    // The budget the gate had: exactly what it admitted.
     let limit = base + used;
     let mut budget = Budget::new(limit, base);
     for e in &mut effects {
@@ -450,7 +448,6 @@ fn an_unknown_outcome_survives_a_record_that_is_too_large() {
     );
     assert!(turn_cost(&mut big, input) <= limit);
 
-    // `fail` (an output too large) decides the same.
     let mut output = unknown(turn(2, 10));
     assert_eq!(fail(&mut output, &[], limit * 4, input), Fit::Failed);
     assert_eq!(output.outcome.unwrap().error_code, "EFFECT_OUTCOME_UNKNOWN");
@@ -470,7 +467,6 @@ fn an_unknown_outcome_survives_a_record_that_is_too_large() {
     assert_eq!(fit(&mut committed, &[], limit * 4, input), Fit::Fits);
     assert_eq!(committed.outcome, before);
 
-    // Without such an effect, TURN_TOO_LARGE as before.
     let mut plain = turn(100, 1_000);
     assert_eq!(fit(&mut plain, &[], limit, input), Fit::Failed);
     assert_eq!(plain.outcome.unwrap().error_code, "TURN_TOO_LARGE");

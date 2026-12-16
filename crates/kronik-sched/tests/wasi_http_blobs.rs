@@ -171,7 +171,6 @@ fn a_wasi_http_exchange_above_the_threshold_goes_through_the_blob_store() {
     assert_eq!(field(&text, "sent="), field(&text, "got="), "{text}");
     assert_eq!(field(&text, "end="), "eof", "{text}");
     let expected: Vec<u8> = (0..SIZE).map(pattern).collect();
-    // The peer got the whole body, with its length.
     let (head, body) = got.lock().unwrap().pop().unwrap();
     assert!(
         head.to_ascii_lowercase()

@@ -134,7 +134,6 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
     );
     assert_eq!(*recorder.frames.lock().unwrap(), arrived);
 
-    // A member reaches member paths.
     let (status, body) = call(&addr, client_config(&two).unwrap(), "/status", Bytes::new())
         .await
         .unwrap();
@@ -157,7 +156,6 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
     let (status, _) = call(&addr, joiner, "/raft", Bytes::new()).await.unwrap();
     assert_eq!(status, 401);
 
-    // Another CA's pin does not get past the handshake.
     let other = sha256(&ca_der(&ca().0));
     assert!(
         call(&addr, pinned_config(other).unwrap(), "/join", Bytes::new())
@@ -169,7 +167,6 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
             .await
             .is_err()
     );
-    // Nor does a member of another cluster.
     let stranger = member(&ca(), 2);
     assert!(
         call(
@@ -468,7 +465,6 @@ async fn an_unbounded_call_gives_up_on_a_silent_connection() {
                         return;
                     }
                     if cut.load(Ordering::SeqCst) {
-                        // Hold both halves open.
                         std::future::pending::<()>().await;
                     }
                     if to.write_all(&buf[..n]).await.is_err() {
@@ -765,7 +761,6 @@ async fn a_recall_drops_waiting_appends_and_waits_for_the_frame_on_its_way() {
         entries: Bytes::from_static(b"entries"),
         ..Default::default()
     };
-    // Entry 12 of group 3 is on its way, held there.
     links.send(1, append(3, 11, 1));
     while held.frames.lock().unwrap().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -844,7 +839,6 @@ async fn a_timeout_now_waits_to_go_alone_and_can_be_withdrawn() {
     };
     let beat = |group| message(group, 7);
     let now = |group| message(group, 9);
-    // A frame is on its way, held there.
     links.send(1, beat(3));
     while held.frames.lock().unwrap().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;

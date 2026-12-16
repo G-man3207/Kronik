@@ -720,7 +720,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    // Test code: unwraps are fine.
     #![allow(clippy::unwrap_used)]
 
     use super::*;

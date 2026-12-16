@@ -74,7 +74,7 @@ record.
 | Use of a reference not in `T` | Result |
 | --- | --- |
 | `blobs.get`, `blobs.retain`, `blobs.release` | `blob-error::not-held` |
-| request body of `http-client.fetch` | the effect is denied: an `EffectRecord` with status `DENIED`, error `BLOB_NOT_HELD`, no fsync (deterministic, like a missing capability) |
+| request body of `http-client.fetch` | the effect is denied: an `EffectRecord` with status `DENIED`, error `BLOB_NOT_HELD`, no fsync (deterministic, like a missing capability). Omit the unheld reference from the recorded request: the turn never acquired it. |
 | `msg.blobs` in `send`, `call`, `timers.schedule`, a compensation; the body of `output::http`; `msg.blobs` of `output::reply` | the turn traps with outcome code `BLOB_NOT_HELD`; nothing it buffered commits |
 
 The same checks run in re-runs and replays. A hash that sits in state, SQL

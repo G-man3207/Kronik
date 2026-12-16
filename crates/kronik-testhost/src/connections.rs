@@ -410,7 +410,6 @@ mod flow {
             "cleared"
         );
 
-        // A second member: the first gets `joined`.
         let bob = open(&host, "lobby", "bob").await.unwrap();
         host.frames_sent(&bob, true).unwrap();
         assert_eq!(
@@ -429,8 +428,6 @@ mod flow {
             assert!(texts(&sent)[0].contains(r#""text":"hi""#), "{sent:?}");
         }
 
-        // The actor closes: the close is recorded, the other member gets
-        // `left`, and the closed connection takes no more frames.
         host.send_frame(&bob, text_frame("bye")).await.unwrap();
         let sent = host.frames_sent(&bob, false).unwrap();
         assert_eq!(sent.closed, Some((1000, "bye".to_string())));
@@ -444,7 +441,6 @@ mod flow {
             .unwrap_err();
         assert!(e.to_string().contains("is closed"), "{e}");
 
-        // The host closes for a restart; a client goes away.
         host.close_connection(&ada, CloseBy::Host(pb::CloseCause::Restart))
             .await
             .unwrap();
@@ -457,7 +453,6 @@ mod flow {
         let e = host.close_connection(&cy, CloseBy::Gone).await.unwrap_err();
         assert!(e.to_string().contains("is closed"), "{e}");
 
-        // Each close input ran the room's close handler once.
         let closes = closes(&host).await;
         for line in [
             format!("{bob} actor 1000 bye"),

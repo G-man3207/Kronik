@@ -139,7 +139,6 @@ async fn sse_streams_end_to_end() {
         ..ConnectionsConfig::default()
     })
     .await;
-    // Two messages before anyone listens.
     assert_eq!(post(s.addr, "/room/lobby/say", "one").await, "1");
     assert_eq!(post(s.addr, "/room/lobby/say", "two").await, "2");
 
@@ -160,17 +159,14 @@ async fn sse_streams_end_to_end() {
     assert!(two.starts_with("id: 2\nevent: message\ndata: {"), "{two}");
     assert!(two.contains("\"text\":\"two\""), "{two}");
 
-    // A broadcast reaches the stream as an event.
     assert_eq!(post(s.addr, "/room/lobby/say", "three").await, "3");
     let three = ada.event().await.unwrap();
     assert!(
         three.starts_with("id: 3\n") && three.contains("three"),
         "{three}"
     );
-    // An idle stream gets heartbeat comments.
     assert_eq!(ada.block().await.as_deref(), Some(": keep-alive"));
 
-    // The actor closes it: the stream ends.
     let members = ask(&s.node, "members", b"").await;
     let conn = members.split_whitespace().next().unwrap().to_owned();
     assert!(members.contains("ada sse"), "{members}");
@@ -186,7 +182,6 @@ async fn sse_streams_end_to_end() {
     // A client that goes away: a client close with 1006.
     let mut bob = Stream::open(s.addr, "/room/lobby/events?user=bob", "").await;
     assert_eq!(bob.status, 200);
-    // The messages after 0: all three.
     for _ in 0..3 {
         assert!(bob.event().await.is_some());
     }

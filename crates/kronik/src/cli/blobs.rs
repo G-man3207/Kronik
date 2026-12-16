@@ -154,7 +154,6 @@ fn inspect(ctx: &Ctx, a: InspectArgs) -> Result<ExitCode, Error> {
     }
     let body = ctx.get(&path)?;
     let r: BlobInspectResponse = ctx.decode(&body)?;
-    // A file that does not check out is a failed check, not a detail.
     let status = if r.verified == Some(false) {
         ExitCode::FAILURE
     } else {
@@ -357,7 +356,6 @@ fn gc(ctx: &Ctx, a: GcArgs) -> Result<ExitCode, Error> {
         };
         let body = ctx.get(path)?;
         let r: BlobGcPlanResponse = ctx.decode(&body)?;
-        // Drift is a failed check, not a detail.
         let status = if r.drift.as_ref().is_some_and(|d| !d.is_empty()) {
             ExitCode::FAILURE
         } else {

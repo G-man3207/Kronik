@@ -2499,7 +2499,6 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_outcome_after_requested_is_retryable_without_the_token() {
         let (dir, fleet, network, _entropy) = setup().await;
-        // The fixture controller loses its reply.
         let error = fleet
             .enroll(
                 "unix:uid=0",
@@ -3199,7 +3198,6 @@ mod tests {
                 assert!(!warning.contains(other), "{warning}");
             }
             if part == "scopes" {
-                // The enrolled value first, then the configured one.
                 assert!(
                     warning.contains(r#"changed=scopes: ["read", "fork"] -> ["read"]"#),
                     "{warning}"

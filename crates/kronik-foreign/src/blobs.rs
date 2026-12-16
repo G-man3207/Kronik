@@ -457,7 +457,6 @@ mod tests {
         store.put(&a, &b"kept"[..]).unwrap();
         store.put(&b, &b"dropped"[..]).unwrap();
         let keep: std::collections::HashSet<String> = [a.digest.clone()].into();
-        // A temporary file (a fetch that was dropped) goes too.
         fs::write(store.dir().join(".tmp-1-1"), b"partial").unwrap();
         assert_eq!(store.collect_garbage(&keep), 2);
         assert!(store.has(&a) && !store.has(&b));

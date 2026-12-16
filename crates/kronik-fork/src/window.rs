@@ -227,7 +227,6 @@ async fn newest_root(
                 Ok(())
             })
             .await?;
-        // Walking backward: the first engine marker is the newest.
         if engine.is_none() {
             engine = seg_engine;
         }

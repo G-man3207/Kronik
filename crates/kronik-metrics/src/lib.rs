@@ -363,7 +363,6 @@ fn record(
     new: SampleValue,
 ) {
     let mut at = series.partition_point(|s| s.hash < hash);
-    // Another label set with this hash (a collision) is passed over.
     while series
         .get(at)
         .is_some_and(|s| s.hash == hash && !s.has(labels))
@@ -757,7 +756,6 @@ mod tests {
             text.contains("kronik_turn_duration_seconds_sum{kind=\"counter\"} 0.02\n"),
             "{text}"
         );
-        // Every catalog entry is announced, in catalog order.
         let announced: Vec<&str> = text
             .lines()
             .filter_map(|l| l.strip_prefix("# TYPE "))
@@ -765,7 +763,6 @@ mod tests {
             .collect();
         let catalog: Vec<&str> = METRICS.iter().map(|d| d.name).collect();
         assert_eq!(announced, catalog);
-        // The read-back holds the same values.
         let samples = snapshot();
         let turns = samples
             .iter()
@@ -824,7 +821,6 @@ mod tests {
             text.contains("kronik_secret_fetch_seconds_count{backend=\"[secret:pw]\"} 2\n"),
             "{text}"
         );
-        // The OTLP read-back merges alike; the registry keeps what was recorded.
         let samples = snapshot_with(hide);
         let fetches: Vec<_> = samples.iter().filter(|s| s.def.name == fetch).collect();
         assert_eq!(fetches.len(), 1, "{fetches:?}");
@@ -887,7 +883,6 @@ mod tests {
                 _ => panic!("{:?}", s.value),
             })
             .collect();
-        // In the order they were added: a and c, then b after the run.
         assert_eq!(counts, [("a".into(), 1), ("c".into(), 2), ("b".into(), 1)]);
     }
 

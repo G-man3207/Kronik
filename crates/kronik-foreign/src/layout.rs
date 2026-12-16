@@ -213,7 +213,6 @@ mod tests {
             (mode(""), mode("blobs"), mode("actors")),
             (0o700, 0o700, 0o700)
         );
-        // A second start changes nothing.
         migrate(&f).unwrap();
         assert_eq!(tree(&f).len(), 14);
     }
@@ -296,7 +295,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let f = tmp.path().join("foreign");
         fs::create_dir_all(&f).unwrap();
-        // `.actors-new` cannot be created: a file is in the way.
         fs::write(f.join(".actors-new"), b"").unwrap();
         let e = migrate(&f).unwrap_err().to_string();
         assert!(e.contains(".actors-new"), "{e}");

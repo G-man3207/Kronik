@@ -483,7 +483,6 @@ fn a_fork_at_the_old_edge_of_the_window_works_after_the_base_moved() {
         !snapshots.contains(&first_snapshot.unwrap()),
         "the base never moved: {snapshots:?}"
     );
-    // The oldest fork point inside the window.
     let cutoff = p.node.retention_cutoff().unwrap().unwrap();
     let head = p.node.applied_lsn();
     let oldest = (log_first..=head)

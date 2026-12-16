@@ -6,7 +6,6 @@ import sys
 import tomllib
 import unittest
 
-# The SDK is [tool.kronik] sdk in pyproject.toml.
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["kronik"]["sdk"]))
 
@@ -51,7 +50,6 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(header("authorization"), "Bearer tok-123")
         self.assertEqual(len(header("idempotency-key")), 64)
 
-        # The record stays readable.
         self.assertEqual(host.http("GET", f"/hooks/acme/{delivery['id']}").json()["status"], "delivered")
         self.assertEqual(host.http("GET", "/hooks/acme/nope").status, 404)
 

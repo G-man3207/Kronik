@@ -705,7 +705,6 @@ impl Proposals {
         {
             return Err(not_found(id));
         }
-        // Read before a rebuild, as in create_preview.
         let erasure = self.erasures();
         self.drop_erased(&mut entry);
         let max = self.max_preview_requests;

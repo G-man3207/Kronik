@@ -286,12 +286,6 @@ impl ShardReader {
             Ok(records.len() < max_records && bytes < max_encoded_bytes)
         };
         let read = async {
-            // A reader captured at a resume holds the segments from there
-            // on. A page before it, as a trace resend link or rewind reads
-            // (#1533), holds only the segments it can reach.
-            // shortcut: each such page lists the log directory again; keep
-            // the held segments across pages if a long rewind below a resume
-            // shows up in a profile.
             if start < self.readset.from() {
                 let last = through
                     .min(start.saturating_add(u64::try_from(max_records - 1).unwrap_or(u64::MAX)));
@@ -324,7 +318,6 @@ impl ShardReader {
                 if anchored {
                     return Ok(());
                 }
-                // shortcut: a reseal moved this offset, walk this page once and resume after it
             }
             self.readset
                 .read_while_with_namespace(start, through, &mut consume)

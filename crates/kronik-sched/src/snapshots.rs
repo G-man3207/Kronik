@@ -794,8 +794,6 @@ pub(crate) fn prepare_member_state(
     Ok(Some(m.lsn))
 }
 
-// ---- a cluster's follower (M16) ----------------------------------------------
-
 /// Deletes the state a node left: the next one starts as for a missing
 /// `state.db` ([`prepare_state`]).
 pub fn discard_state(data: &Path, branch: &str) -> Result<(), String> {
@@ -1412,7 +1410,6 @@ impl Node {
             tracing::warn!(error = %e.message, "compaction failed");
         }
         self.prune_snapshots(storage);
-        // The blob collector runs after every retention pass (M26 §6.4).
         self.wake_blob_gc();
     }
 
@@ -1506,7 +1503,6 @@ impl Node {
     pub async fn checkpoint_foreign(
         &self,
     ) -> Vec<(String, Result<kronik_effects::foreign::Checkpoint, String>)> {
-        // Those of a cluster run on the member of shard 0's node.
         let Some(host) = self.foreign.clone().filter(|_| self.cfg.shard == 0) else {
             return Vec::new();
         };
@@ -2083,8 +2079,6 @@ impl Node {
             .last_rebase()?
             .is_some_and(|(r, _)| newest_snapshot.is_none_or(|n| n < r));
         let (free, now) = (self.measured_disk_free(), self.env.clock.wall_ms());
-        // The audit export's hold and the shipper's, and whether each has
-        // given way.
         let holds = [self.retention_hold(), &**self.ship_hold()]
             .map(|hold| (hold, hold.released(free, now)));
         // Closed segments only: never the newest (active) one, oldest first.
@@ -2114,7 +2108,6 @@ impl Node {
             if bound.is_none_or(|b| b >= cutoff) || !covered {
                 break;
             }
-            // Of each hold, the floor this segment is past.
             let floors = holds.map(|(hold, _)| hold.floor().filter(|f| last_lsn > *f));
             if std::iter::zip(holds, floors).any(|((_, gave_way), f)| f.is_some() && !gave_way) {
                 break;

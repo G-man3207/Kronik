@@ -171,13 +171,11 @@ fn the_collector_keeps_what_records_responses_and_snapshots_keep() {
     let saved = p.blob_turn(200_000, "k1");
     let loose = p.write_upload(b"no record references this");
 
-    // The dry run lists only the loose file, and why; nothing is deleted.
     let unrooted = dry(&p);
     assert_eq!(unrooted.len(), 1, "{unrooted:?}");
     assert_eq!(unrooted[0].hash, loose.hash);
     assert_eq!(unrooted[0].reason, UnrootedReason::Loose);
     assert!(!unrooted[0].candidate);
-    // Two passes: a candidate, then deleted.
     assert_eq!(p.gc(SweepOptions::default()).report.candidates, 1);
     assert!(p.exists(&loose));
     let second = p.gc(SweepOptions::default());
@@ -281,7 +279,6 @@ fn the_blobs_that_turns_wrote_and_did_not_keep_are_collected() {
     for hash in &loose {
         let id = kronik_blob::BlobId::parse(hash).unwrap();
         assert!(store.object_path(&Space::Main, &id).exists());
-        // The turn's lease ended with its record.
         assert!(!store.leases().is_leased(&id), "{hash} is still leased");
         assert!(p.node.store().db().blob(hash).unwrap().is_none());
     }
@@ -447,7 +444,6 @@ fn an_upload_waiting_past_the_lease_ttl_is_kept() {
             meta.to_pb()
         })
     };
-    // media/a is busy for 3 s with a turn that waits for a slow server.
     let addr = slow_server(Duration::from_secs(3));
     let node = p.node.clone();
     let busy = http("post", &format!("url=http://{addr}/sink"), "");

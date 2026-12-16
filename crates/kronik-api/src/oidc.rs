@@ -1130,7 +1130,6 @@ impl BrowserAuth {
     }
 
     /// Provider I/O is outside the fence; only this exact committed receipt may activate it.
-    // The OIDC publication's inputs: node, source, digests and cursors.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn publish_current(
         &self,
@@ -4406,7 +4405,6 @@ mod tests {
     async fn a_cookie_websocket_needs_the_exact_configured_origin() {
         let (auth, credential, _, _fixture) = fixture().await;
         let cookies = format!("{SESSION_COOKIE}={credential}");
-        // A page on another port of the admin host, or none at all (#1366).
         for origin in [None, Some("https://admin:8443"), Some("https://evil")] {
             let error = auth
                 .credential(None, Some(&cookies), "GET", true, origin, None)

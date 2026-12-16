@@ -282,7 +282,6 @@ fn grant_without_in_forks_decodes_as_compute() {
         panic!("not a grant");
     };
     assert!(grant.in_forks.is_empty(), "{grant:?}");
-    // The same rule Grant application uses: empty stays compute.
     let mode = match grant.in_forks.as_str() {
         "" | "compute" => "compute",
         "recorded" => "recorded",
@@ -408,7 +407,6 @@ fn secret_identity_committed_formats() {
             "secret-version-max-v1",
             secret_version(9_007_199_254_740_991, Phase::Active),
         ),
-        // A version that a cluster of several shards wrote as an epoch (#1069).
         (
             "secret-version-epoch-v1",
             pb::SecretVersion {
@@ -416,7 +414,6 @@ fn secret_identity_committed_formats() {
                 ..secret_version(3, Phase::Active)
             },
         ),
-        // A version that a start finished behind a newer one (#1468).
         (
             "secret-version-superseded-v1",
             pb::SecretVersion {
@@ -514,7 +511,6 @@ fn secret_identity_rejects_invalid_boundaries_and_provenance() {
     let mut m = valid.clone();
     m.phase = Phase::Fence as i32;
     bad.push(m);
-    // Only an active built-in version is an epoch.
     for phase in [Phase::Reserved, Phase::Failed] {
         let mut m = secret_version(1, phase);
         m.epoch = 1;
@@ -528,7 +524,6 @@ fn secret_identity_rejects_invalid_boundaries_and_provenance() {
     let mut m = secret_version(1, Phase::Active);
     m.epoch = i64::MAX as u64 + 1;
     bad.push(m);
-    // Only an active built-in version without an epoch is superseded.
     for phase in [Phase::Reserved, Phase::Failed] {
         let mut m = secret_version(1, phase);
         m.superseded = true;
@@ -689,7 +684,6 @@ fn configuration_records_need_a_positive_epoch() {
                 cause: pb::DeploymentCause::Deploy as i32,
                 ..Default::default()
             }),
-            // A rebase switch sets config_epoch from its deployment (#1753).
             state_rebase_switch(epoch),
             Record::Grant(pb::Grant {
                 epoch,
@@ -893,7 +887,7 @@ fn metadata_approval_read_domain_checks_all_fields_without_changing_native_recor
         value: None,
     }
     .encode_to_vec();
-    future.extend_from_slice(&[0x22, 0]); // Unsupported value field, not a new reader capability.
+    future.extend_from_slice(&[0x22, 0]);
     let future = pb::Sealable::decode(future.as_slice()).unwrap();
     assert!(future.value.is_none());
     let invalid = pb::Approval {
@@ -927,7 +921,6 @@ fn limits_fingerprint_rules_v1() {
         ..Default::default()
     });
     let decoded = decoded("limits-fingerprint-v1", &record);
-    // An empty list is a list (it clears), not an unset field.
     let Record::Limits(limits) = decoded else {
         unreachable!("a Limits record")
     };
@@ -1159,7 +1152,6 @@ fn connection_frame_v1() {
             data: sealed_plain(Some("user:ada"), &[0, 1, 2]),
             ..Default::default()
         })),
-        // A target no live connection had (ADR 0114, amended).
         dropped: vec!["c-00000000000000000000000000000001".into()],
     }];
     let record = Record::TurnRecord(t);
@@ -1436,9 +1428,6 @@ fn cluster_records_v1() {
             })),
         }),
     );
-    // `ClusterMember.audit` (field 6, #1196): the command that added the
-    // member or marked it removed. The record above, written without it,
-    // still decodes.
     decoded(
         "cluster-meta-member-audit-v1",
         &Record::ClusterMeta(pb::ClusterMeta {

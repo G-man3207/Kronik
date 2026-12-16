@@ -239,7 +239,11 @@ or `component-model-async`. `kronik-runtime` keeps no network code.
 - **Kind and target:** `http.fetch`, capability `http:<host>`, the same
   `FetchRequest` → `HttpEffectRequest`, fingerprint, `EffectRecord`, delivery
   class (default by method), idempotency key, rate limit and `kronik-sim`
-  simulators. No second kind and no second HTTP stack.
+  simulators. No second kind and no second HTTP stack. The gate rejects
+  userinfo, so the raw host for redaction starts immediately after `://`.
+  For grant matching, strip brackets only from IPv6 literals and leave zone
+  IDs encoded. Stripping arbitrary brackets would let `http:example.com`
+  cover `[example.com]` too.
 - **Request:** method, absolute URI as `url`, every header value as one
   `(name, FetchHeader)` entry, body collected in memory up to the kind's
   `message_bytes` (1 MiB by default), the limit `http-client.fetch` applies

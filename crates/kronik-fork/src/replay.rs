@@ -925,7 +925,6 @@ impl Runner {
             .as_ref()
             .and_then(|m| m.body.as_ref())
             .and_then(|b| b.subject.clone());
-        // A later schedule of this id replaces the queued fire.
         let old = lock(&self.timers).insert((actor.clone(), op.timer_id), order.clone());
         if let Some(old) = old.filter(|old| old != &order) {
             lock(&self.queue).remove(&old);
@@ -1312,7 +1311,6 @@ impl Runner {
         if let Some(floor) = &self.setup.blob_floor {
             floor.renew();
         }
-        // What the actor holds in the fork's state (M26 §2).
         let blob_host = fork_blob_host(
             &self.setup,
             &gate,
@@ -1438,7 +1436,6 @@ impl Runner {
                 compensations.clone()
             },
             sql_schema,
-            // The net hold changes of a committed turn (M26 §3).
             blob_refs: if committed {
                 std::mem::take(&mut out.blob_refs)
             } else {
@@ -1460,7 +1457,6 @@ impl Runner {
             // ordered by its sent time.
             released_logical_time_ms: 0,
         };
-        // The record budget, decided as production decides it.
         if output_too_large {
             kronik_sched::record_budget::fail(
                 &mut record,
@@ -1798,7 +1794,6 @@ fn every_crypto_or_reveal_record_is_a_secret_use() {
         // Computed on the host, or served from production's recording.
         record("crypto.hmac-sha256", G::Exact, S::Ok),
         record("crypto.sign-ed25519", G::Exact, S::Ok),
-        // Denied: a recorded grant or a missing or linked key, or no grant.
         record("crypto.hmac-sha256", G::Synthetic, S::Denied),
         record("crypto.sign-ed25519", G::Live, S::Denied),
         // A reveal answers a placeholder, matched or not.
@@ -1903,7 +1898,6 @@ fn fork_blob_host(
         kronik_sched::blobs::HostOptions::fork(setup.privacy.no_pii),
         Some(holds),
     );
-    // A preview's blob space has a byte budget (`[fork] preview_blob_bytes`).
     Some(match &setup.blob_budget {
         Some(budget) => host.with_budget(budget.clone()),
         None => host,
@@ -2320,7 +2314,6 @@ impl ReplayGate {
         self.matcher_with_scope().map(|(matcher, _)| matcher)
     }
 
-    // The replay's scrub plan: matcher plus the references it may mint.
     #[allow(clippy::type_complexity)]
     fn matcher_with_scope(
         &self,
@@ -2687,8 +2680,6 @@ impl ReplayGate {
                 return Ok(FetchOutcome::Denied(error));
             }
         };
-        // foreign:// is a call to a foreign actor (docs/design/m7-foreign.md
-        // §11): matched against recordings like http.fetch, never sent.
         let foreign = t.scheme == "foreign";
         let kind = if foreign {
             "foreign.http"
@@ -2860,7 +2851,6 @@ impl ReplayGate {
         }
         let setup = &self.runner.setup;
         let sims = setup.simulators.target(&original_cap);
-        // Synthetic: a stub rule of the request, then of the target.
         let rule = crate::stubs::find(&setup.stubs, &req.method, &req.url)
             .or_else(|| sims.and_then(|s| crate::stubs::find(&s.stubs, &req.method, &req.url)));
         if let Some(rule) = rule {
@@ -3342,7 +3332,6 @@ impl ReplayGate {
 
     /// A live GET from a fork (`[fork] live_allowlist`), grounding `live`.
     /// `delivery` is the grant's effective class, `replay-safe` by admission.
-    // One live fetch's admission: ordinal, capability, body and scrubber.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_live(
         &self,
@@ -3484,7 +3473,6 @@ impl ReplayGate {
         }
         let encoded = request.encode_to_vec();
         let compensate = request.compensate.take();
-        // The references the call carries, as production lists them (M26 §4).
         let blobs = request
             .msg
             .as_ref()

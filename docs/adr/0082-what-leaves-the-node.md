@@ -67,6 +67,12 @@ not sealable:
   amended).
 - Subject masking recognizes case and percent-encoded spellings at
   identifier boundaries, rather than replacing arbitrary substrings.
+- Prometheus and OTLP scrub metric labels on a copy, not in the live
+  registry. If scrubbing makes different series identical, export one
+  series with their values added. Otherwise the receiver could see two
+  samples with the same labels, or a later scrape could change what the
+  daemon records. `kronik-metrics` tests both export paths and reads the
+  original series back.
 - `reason` is capped at 4 KiB in the line and at the API (`BAD_REQUEST`
   above that limit). Do not put personal data in reasons.
 - An unavailable secret inventory fails closed: privacy-sensitive API
@@ -79,7 +85,10 @@ not sealable:
   positions are validated action-specific `u64` values, not generic
   exemptions for keys or free text.
 - `kronik export status` (scope `read`) shows a sink's scheme and host only,
-  and an error's code, not its text.
+  and an error's code, not its text. A parsed URI authority can contain
+  an opaque port. If the part after the last `@` is not a bare host or a
+  host with a numeric port, show no address rather than risk displaying
+  a credential prefix.
 
 **`traceparent`:** an incoming header is used only for its two ids, as a
 link, after a strict format check, even when sealed.

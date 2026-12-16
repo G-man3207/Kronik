@@ -18,8 +18,6 @@ use serde_json::{Value, json};
 /// The token the fake backend accepts.
 pub const BAO_TOKEN: &str = "bao-token-for-the-tests";
 
-// ------------------------------------------------------------- small servers
-
 #[derive(Debug, Clone)]
 pub struct Req {
     pub method: String,
@@ -111,8 +109,6 @@ fn connection(stream: TcpStream, handler: &(dyn Fn(&Req) -> Resp + Send + Sync))
     let _ = writer.write_all(head.as_bytes());
     let _ = writer.write_all(&response.body);
 }
-
-// -------------------------------------------------------------- fake OpenBao
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {

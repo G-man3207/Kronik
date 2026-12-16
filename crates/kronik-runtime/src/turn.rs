@@ -317,7 +317,6 @@ impl Program {
         };
         let fuel_used = fuel - store.get_fuel().unwrap_or(0);
         let mut host = store.into_data();
-        // Writers still open when the turn ends are discarded.
         let open = host.blob_state.take_open();
         if let Some(blobs) = &host.blobs {
             for writer in open {
@@ -1203,7 +1202,6 @@ mod tests {
             "{}",
             over_budget.message
         );
-        // The response with the same headers, subject and budget agrees.
         let response = response(
             headers(),
             Some(subject.clone()),
@@ -1211,7 +1209,6 @@ mod tests {
         );
         assert_eq!(response.error_code, "TURN_TOO_LARGE");
 
-        // Exactly two copies fit.
         let ok = accept_headers(
             headers(),
             Some(subject.clone()),
@@ -1320,7 +1317,6 @@ mod tests {
             assert_eq!(http.status, u32::from(status));
             assert_eq!(http.headers[0].name, "x-room");
         }
-        // A refusal keeps its own wording for a status.
         turn_failed(
             &refuse(100, Vec::new()),
             "the open's refusal has status 100; refuse with a status from 200 to 599",

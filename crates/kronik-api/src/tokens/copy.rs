@@ -223,7 +223,6 @@ mod tests {
             .unwrap();
         assert_eq!(admitted, 1);
 
-        // The leader's store, open, revokes it; the copy reloads.
         let store = TokenStore::open_file(&path).unwrap();
         store.revoke("ops", &change(), false).unwrap();
         let cancelled = lease.cancelled();

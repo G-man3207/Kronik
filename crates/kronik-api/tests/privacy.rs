@@ -41,7 +41,6 @@ fn the_privacy_mode_is_recorded_and_survives_restart_and_rebuild() {
             })
         );
 
-        // The mode is "on" or "off".
         let (s, v) = d.call(
             "POST",
             "/v1/privacy/mode",
@@ -53,7 +52,6 @@ fn the_privacy_mode_is_recorded_and_survives_restart_and_rebuild() {
             "{v}"
         );
 
-        // A dry run says what would happen and records nothing.
         let (s, v) = d.call(
             "POST",
             "/v1/privacy/mode",

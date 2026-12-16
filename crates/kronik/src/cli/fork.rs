@@ -807,7 +807,6 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
         if proposal.status == "failed" {
             return Err(failure(&proposal));
         }
-        // The response a sync propose gives.
         body = serde_json::to_vec(&ProposeResponse {
             dry_run: false,
             proposal,
@@ -1231,8 +1230,6 @@ fn diff_block(d: &Diff) -> String {
     let s = &d.summary;
     let mut out = String::new();
 
-    // Each actor kind on its own (M9): the kinds whose code or behavior
-    // changed.
     let kinds: Vec<String> = d
         .kinds
         .iter()
@@ -1378,7 +1375,6 @@ fn diff_block(d: &Diff) -> String {
         }
     }
     field(&mut out, "Grounding", &grounding, "");
-    // Copies of foreign actors (M14).
     let foreign: Vec<String> = d
         .options
         .foreign
@@ -2156,7 +2152,6 @@ pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
                 out.push('\n');
             }
             out.push('\n');
-            // The guards in force, also when the file does not name them.
             if r.default_guards {
                 out.push_str("The default guards apply (the policy has no `guard` key):\n\n");
                 for g in &r.guards {
@@ -2373,7 +2368,6 @@ mod tests {
         ] {
             assert!(shown.contains(want), "{want}: {shown}");
         }
-        // Only the kinds whose code changes are listed as code changes.
         assert_eq!(
             code_changes(&d),
             ["counter   b3:bf34162595e6 -> b3:06d907243ec0"]
@@ -2456,7 +2450,6 @@ mod tests {
              turns ran on pseudonyms or met erased data and could not be verified; a re-run \
              with a pii:read token verifies those that ran on pseudonyms\n"
         );
-        // A `--no-pii` fork without erased data: as before.
         assert_eq!(
             shown(
                 Summary {
@@ -2485,7 +2478,6 @@ mod tests {
              to production); a re-run with a pii:read token verifies those that ran on \
              pseudonyms\n"
         );
-        // Nothing masked, nothing unverifiable: no line.
         assert_eq!(
             shown(
                 Summary {

@@ -81,7 +81,6 @@ impl CredentialMatcher {
             input: patterns,
             error: None,
         };
-        // Only delimiter states have outputs; prefixes cannot copy every suffix match.
         let nfa = NFA::builder()
             .match_kind(MatchKind::Standard)
             .build(&mut encoded);

@@ -48,7 +48,6 @@ async fn trace_shows_simulator_labels() {
         assert_eq!(s, 200, "{v}");
     }
 
-    // Nothing configured yet.
     let (s, v) = call(&api, "GET", "/v1/simulators", Value::Null).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["targets"], json!([]));
@@ -72,7 +71,6 @@ async fn trace_shows_simulator_labels() {
         ]
     );
 
-    // Validation: a stub on another host, a contract that is not OpenAPI.
     let path = "/v1/simulators/http:127.0.0.1";
     let (s, v) = call(
         &api,
@@ -105,7 +103,6 @@ async fn trace_shows_simulator_labels() {
         "{v}"
     );
 
-    // A dry run writes nothing.
     let contract = json!({
         "openapi": "3.0.3",
         "info": {"title": "Charges", "version": "1"},
@@ -189,8 +186,6 @@ async fn trace_shows_simulator_labels() {
         json!({"fail-closed": 2}),
         "{d}"
     );
-    // An override in the replay request: invalid ones are refused, a valid
-    // one applies.
     let (s, v) = call(
         &api,
         "POST",

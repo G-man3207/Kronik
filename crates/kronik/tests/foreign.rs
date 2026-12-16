@@ -439,7 +439,6 @@ fn foreign_actors_end_to_end() {
     let runsc_root = dir.join("run/runsc");
     let image = format!("oci-layout:{}", layout().canonicalize().unwrap().display());
 
-    // A counter actor that makes the calls.
     let wasm = base64::engine::general_purpose::STANDARD
         .encode(std::fs::read(Path::new(ROOT).join("tests/guests/counter.wasm")).unwrap());
     d.ok(
@@ -480,7 +479,6 @@ fn foreign_actors_end_to_end() {
         v["foreign"].as_array().unwrap().is_empty(),
         "a refused microvm add declared an actor: {v}"
     );
-    // An unpinned registry image is refused.
     let (s, v) = d.api(
         "POST",
         "/v1/foreign",
@@ -492,7 +490,6 @@ fn foreign_actors_end_to_end() {
         "{v}"
     );
 
-    // Add echo; it runs in gVisor.
     let v = d.ok(
         "POST",
         "/v1/foreign",
@@ -536,7 +533,6 @@ fn foreign_actors_end_to_end() {
         .unwrap()
         .to_owned();
 
-    // The actor calls echo through the bridge.
     assert_eq!(d.fetch("GET foreign://echo/healthz"), "200 ok");
     let r = d.fetch("POST foreign://echo/echo?x=1\nH content-type text/plain\n\nhello sandbox");
     assert!(r.starts_with("200 "), "{r}");
@@ -547,7 +543,6 @@ fn foreign_actors_end_to_end() {
         echoed["headers"]["idempotency-key"].as_str().unwrap().len(),
         64
     );
-    // The secret reached the program's environment.
     let r = d.fetch("GET foreign://echo/env?name=ECHO_TOKEN");
     let env: Value = serde_json::from_str(&r[4..]).unwrap();
     assert_eq!(env["set"], true, "{r}");
@@ -574,7 +569,6 @@ fn foreign_actors_end_to_end() {
     let ns = dir.join("run/netns/echo");
     assert_eq!(kronik_foreign::sys::netns_interfaces(&ns).unwrap(), ["lo"]);
 
-    // The calls are recorded as foreign.http.
     let hist = d.ok(
         "GET",
         "/v1/actors/counter/c1/history?limit=100",
@@ -1054,7 +1048,6 @@ fn a_sandbox_starts_with_the_cached_version_of_a_linked_secret() {
     echo.runs_with(1);
     assert_eq!(run(), before, "the rotation restarted the sandbox");
 
-    // A supervised start, then an explicit one.
     echo.exit_until(ECHO_RUNNING);
     echo.runs_with(2);
     assert_eq!(run().0, before.0 + 1);
@@ -1372,7 +1365,6 @@ fn foreign_add_from_a_registry_and_by_ref_name() {
         (400, Some("IMAGE_INVALID")),
         "{v}"
     );
-    // By digest: fetched, verified, run.
     let image = format!("{registry}/kronik/echo@{digest}");
     let v = d.ok(
         "POST",
@@ -1575,7 +1567,6 @@ fn sandbox_copies_share_the_room_above_the_disk_reserve() {
     assert_ne!(left, right, "room for exactly one copy");
     assert!(disk.free() >= reserve);
 
-    // Delete the winner, then race the other fork against a new layer.
     let (winner, other) = if left {
         ("left", "right")
     } else {
@@ -1796,7 +1787,6 @@ fn actor_names_that_prefix_each_other_keep_their_own_sandboxes() {
         v
     };
 
-    // pay, then payments: both answer, each from its own sandbox.
     add(&d, "pay");
     add(&d, "payments");
     assert_eq!(listed(), ids(&["pay", "payments"]));
@@ -1812,13 +1802,11 @@ fn actor_names_that_prefix_each_other_keep_their_own_sandboxes() {
     assert_eq!(count(&d, "pay"), 3);
     assert_eq!(count(&d, "payments"), 2);
     assert_eq!(restarts(&d, "payments"), Some(0));
-    // Removing pay leaves payments running.
     remove(&d, "pay");
     assert_eq!(listed(), ids(&["payments"]));
     assert_eq!(count(&d, "payments"), 3);
     assert_eq!(restarts(&d, "payments"), Some(0));
 
-    // The reverse: payments first, then pay; payments exits, then goes.
     add(&d, "pay");
     assert_eq!(listed(), ids(&["pay", "payments"]));
     assert_eq!(count(&d, "pay"), 4);
@@ -1994,7 +1982,6 @@ fn postgres_fork_answers_from_a_copy() {
     let r = d.fetch("GET foreign://pg/egress");
     assert!(r.starts_with("200 unreachable"), "{r}");
 
-    // A continuous fork with the new code: a copy answers.
     let fork = d.ok(
         "POST",
         "/v1/forks",
@@ -2114,7 +2101,6 @@ fn postgres_fork_answers_from_a_copy() {
     assert_eq!(v["effects"][0]["grounding"], "forked", "{v}");
     let v = send(&format!("POST foreign://pg/sql\n\n{count}"));
     assert_eq!(v["reply"]["text"], format!("200 5:{count} v2\n"), "{v}");
-    // The copy cannot reach the network.
     let v = send("GET foreign://pg/egress");
     let r = v["reply"]["text"].as_str().unwrap();
     assert!(r.starts_with("200 unreachable"), "{v}");
@@ -2634,7 +2620,6 @@ fn a_hostile_actor_reaches_nothing_of_the_host_or_its_neighbour() {
     );
     assert!(own[0]["detail"].as_str().unwrap().contains("--hold-token"));
 
-    // The host: its listeners, files, processes and devices.
     let host = HostCanaries::new(&dir);
     kept_out(
         &probe(&d, "attacker", &host.network_query()),
@@ -2709,8 +2694,6 @@ fn a_hostile_actor_reaches_nothing_of_the_host_or_its_neighbour() {
     );
     host.untouched();
 
-    // The neighbour: its private TCP and UDP control port, its abstract
-    // socket, its processes and its data marker.
     let port = 20000 + u16::from_str_radix(&neighbour[..4], 16).unwrap() % 40000;
     kept_out(
         &probe(
@@ -2741,7 +2724,6 @@ fn a_hostile_actor_reaches_nothing_of_the_host_or_its_neighbour() {
         &PATH_BLOCKED,
         "neighbour data",
     );
-    // And the neighbour still has all of it.
     assert_eq!(
         reached(&probe(&d, "neighbour", "/check/control"), "control").len(),
         9

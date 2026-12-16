@@ -429,7 +429,6 @@ fn templates(
     name: &str,
     lang: Lang,
 ) -> (Vec<(&'static str, String)>, &'static [super::embed::File]) {
-    // The Rust type for the actor: the name in CamelCase, `my-app` -> `MyApp`.
     let type_name: String = name
         .split('-')
         .map(|part| {

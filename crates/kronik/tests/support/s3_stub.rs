@@ -228,7 +228,6 @@ fn route(state: &State, method: &str, path: &str, query: &str, headers: &Headers
         return (200, "ok", "application/json", body.into_bytes());
     }
     if path.starts_with("/latest/") {
-        // The metadata of an instance: not here.
         return error(404, "NotFound", "no instance metadata");
     }
     if method != "GET" && method != "HEAD" {

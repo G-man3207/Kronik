@@ -121,6 +121,11 @@ this costs one comparison per blob, not a scan of the log.
   The grace is one pass, `[blobs] gc_interval` (1 h); a restart forgets the
   candidates and starts over. `kronik blobs gc --immediate` skips the grace
   for an operator who needs the space now.
+- Before reading any shard's roots, a pass reads the sequence number of the
+  last naming or claim, then takes a copy of the live leases. It keeps both
+  objects named or claimed later and those leased at the start: a record
+  applied after the roots were read may already have released its lease.
+  The pass can discard entries up to and including its starting number.
 - Deletion holds the store's claim lock (ADR 0117 §6) and skips leased
   identities. A creation that deduplicates onto an object therefore either
   claims it before the sweep looks or finds it gone and writes it again.

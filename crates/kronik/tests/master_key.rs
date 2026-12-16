@@ -301,7 +301,6 @@ fn restore_round_trip(key: KeyAt) {
     assert!(wait(60, shipped), "snapshot {lsn} was not shipped");
     drop(a);
 
-    // B: restored with the same key source, then served.
     let b_config = config(dir, "b", key, None);
     if let KeyAt::File = key {
         // Without the key, or with another one, the keystore backup can't
@@ -403,7 +402,6 @@ fn a_start_without_the_key_over_existing_stores_is_refused() {
     assert!(err.contains("MASTER_KEY_MISSING"), "{err}");
     assert!(!key.exists(), "a new key was made over existing stores");
 
-    // Another key (here: the configured file of another node) is refused.
     std::fs::create_dir_all(dir.join("etc")).unwrap();
     std::fs::write(dir.join("etc/master.key"), format!("{KEY_HEX}\n")).unwrap();
     let err = Daemon::try_start(dir, "n", &cfg, KeyAt::File)
@@ -817,7 +815,6 @@ fn a_restore_installs_the_keystore_that_holds_every_needed_key() {
     assert_eq!(v["keystore"], "installed", "{text}");
     assert_eq!(v["keys_missing"], json!(["user:1", "user:2"]), "{text}");
     assert!(dir.join("c/data/keys/keystore.db").exists());
-    // --without-keystore installs none at all.
     let d_config = config(dir, "d", key, None);
     let (ok, v, text) = restore(&bucket, &d_config, key, &["--without-keystore"]);
     assert!(ok, "{text}");

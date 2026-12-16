@@ -65,13 +65,11 @@ fn log() -> Vec<Committed> {
         at(1, Record::Deployment(deployment(1))),
         at(2, Record::TurnRecord(set("counter", "a", "r1", "n", "1"))),
         at(3, Record::Deployment(deployment(3))),
-        // The new code: a migrated key and a new actor.
         at(
             4,
             Record::TurnRecord(set("counter", "a", "r2", "schema", "1")),
         ),
         at(5, Record::TurnRecord(set("counter", "b", "r3", "n", "7"))),
-        // The old code's replay of r2 and r3, staged.
         at(6, rebased(4, set("counter", "a", "r2", "n", "2"))),
         at(7, rebased(5, set("counter", "c", "r3", "n", "1"))),
         at(
@@ -133,8 +131,6 @@ fn a_switch_installs_the_rebased_state_and_rebuilds_the_same() {
     main.apply_with(&records[7..], &mut |_| Ok(s.clone()))
         .unwrap();
 
-    // The old code's state: no migrated key, the replayed n, no actor b,
-    // the replay's actor c; main continues on it.
     assert_eq!(kv(&main, "a", "schema"), None);
     assert_eq!(kv(&main, "a", "n").as_deref(), Some("3"));
     assert_eq!(kv(&main, "b", "n"), None);
@@ -142,11 +138,9 @@ fn a_switch_installs_the_rebased_state_and_rebuilds_the_same() {
     assert_eq!(kv(&main, "c", "n").as_deref(), Some("1"));
     assert_eq!(main.db().config_epoch().unwrap(), 2);
     assert_eq!(main.db().last_rebase().unwrap(), Some((8, 2)));
-    // The rebased turns resolve as turns; main's history is kept.
     assert!(main.db().turn(6).unwrap().is_some());
     assert!(main.db().turn(4).unwrap().is_some());
 
-    // A rebuild from the log alone gives the same state.
     let rebuilt = rebuild(&records);
     assert_eq!(rebuilt.state_hash().unwrap(), main.state_hash().unwrap());
     // A switch that names other turns is refused.
@@ -253,7 +247,6 @@ fn a_lost_actor_copy_is_redone() {
     let main = Store::memory().unwrap();
     apply_log(&main, &records).unwrap();
     assert_eq!(tables(&main), ["t1", "t3"]);
-    // The actor database as it was before the switch.
     let before = Store::memory().unwrap();
     before.apply(&records[..6]).unwrap();
     {

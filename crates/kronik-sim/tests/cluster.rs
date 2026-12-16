@@ -54,8 +54,6 @@ const CLIENT: Pid = 1;
 const LOSS: f64 = 0.02;
 const DUPLICATE: f64 = 0.01;
 const FSYNC_ERROR: f64 = 0.0005;
-// The chances that a fetch fails at once, that it is slow, and that a slow
-// fetch then fails.
 const FETCH_ERROR: f64 = 0.05;
 const SLOW_FETCH: f64 = 0.1;
 const SLOW_FETCH_ERROR: f64 = 0.3;

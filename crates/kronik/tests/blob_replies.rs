@@ -156,7 +156,6 @@ fn a_call_answered_with_a_blob_the_callee_wrote() {
     assert_ne!(hash, kept);
     assert_eq!(d.ok("/media/c/held-sum"), pattern_sum(1000));
 
-    // From a message turn: an operator's message whose turn calls.
     let turn = d.send("media/m", "call?to=m2&op=write?size=1000&keep=1");
     assert_eq!(turn["outcome"]["kind"], "committed", "{turn}");
     let (held, _) = reply_blob(turn["reply"]["text"].as_str().unwrap(), true);

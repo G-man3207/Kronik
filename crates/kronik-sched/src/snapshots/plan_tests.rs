@@ -48,20 +48,15 @@ fn base_for(snaps: &[SnapshotPoint], log_first: Lsn, lsn: Lsn) -> Option<Snapsho
 #[test]
 fn every_point_in_the_window_has_a_base_as_the_window_moves() {
     let history = 7 * DAY;
-    // Check after every hour of three weeks: the base moves many times.
     for hours in (7 * 24..21 * 24).step_by(5) {
         let (snaps, log_first, cutoff) = run(hours, history, 48);
         let oldest_in_window = (cutoff / 60_000).max(1);
-        // The log still reaches the window's start.
         assert!(log_first <= oldest_in_window, "hour {hours}");
         if log_first <= 1 {
-            // Nothing compacted yet: a replay starts at LSN 1.
             continue;
         }
         let base = base_for(&snaps, log_first, oldest_in_window)
             .unwrap_or_else(|| panic!("hour {hours}: no base for the window's oldest point"));
-        // The base is at most a step (a day) and an interval older than the
-        // window's start, so is the log's start.
         assert!(
             cutoff - base.logical_time_ms <= DAY + HOUR,
             "hour {hours}: base {} is too old for cutoff {cutoff}",
@@ -176,7 +171,6 @@ fn after_an_erasure_the_first_snapshot_after_it_is_the_base() {
     let plan = retention_plan(&snaps, 100, HOUR, 2, DAY, Some(300));
     assert_eq!(plan.base, Some(300));
     assert!(plan.keep.contains(&300));
-    // Without an erasure there is no base yet.
     assert_eq!(retention_plan(&snaps, 100, HOUR, 2, DAY, None).base, None);
 }
 

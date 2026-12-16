@@ -106,7 +106,6 @@ async fn a_drain_runs_waited_calls_only() {
     let (node, hold) = node(dir.path()).await;
     let drain = node.drain(Duration::from_secs(5)).await.unwrap();
     let before = hold.arrived.load(Ordering::SeqCst);
-    // The caller gave up on this one.
     drop(call(&node, 1));
     // This caller waits: its callee turn runs during the drain.
     let waited = tokio::time::timeout(Duration::from_secs(10), call(&node, 2))
@@ -785,7 +784,6 @@ async fn a_promote_counts_the_root_inputs_that_committed_while_it_waited() {
     assert_eq!(deployed, lsn);
     assert_eq!(deployment.unverified_inputs, unverified);
     assert_eq!(unverified, 2, "the sends committed while the switch waited");
-    // The number is the log's: every root input in the gap, no other turn.
     assert_eq!(root_inputs(&node, verified, lsn).await, unverified);
 }
 
@@ -863,7 +861,6 @@ async fn a_promote_waits_for_a_running_turn_and_counts_it() {
     let (deployed, deployment) = node.store().db().deployments().unwrap().pop().unwrap();
     assert_eq!(deployed, lsn);
     assert_eq!(deployment.unverified_inputs, unverified);
-    // The number is the log's: every root input in the gap, no other turn.
     assert_eq!(root_inputs(&node, verified, lsn).await, unverified);
 }
 

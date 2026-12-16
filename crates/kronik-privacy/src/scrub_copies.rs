@@ -364,13 +364,11 @@ mod tests {
         ] {
             assert_eq!(store.scrub_copy(&other).unwrap(), None, "{other:?}");
         }
-        // A wrong value for the version is refused before anything is kept.
         let wrong = ScrubCopy {
             version: 4,
             ..meta.clone()
         };
         assert!(store.put_scrub_copy(&wrong, value, [3; 24], 12).is_err());
-        // The built-in store's backend has no copies.
         let file = ScrubCopy {
             backend: "file".into(),
             ..meta.clone()
@@ -458,7 +456,6 @@ mod tests {
         elsewhere
             .put_scrub_copy(&meta_elsewhere, value, [1; 24], 10)
             .unwrap();
-        // The same row under the first key does not open.
         let row: (Vec<u8>, Vec<u8>) = elsewhere
             .conn()
             .query_row(

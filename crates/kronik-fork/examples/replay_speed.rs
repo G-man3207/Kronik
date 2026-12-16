@@ -62,7 +62,6 @@ fn main() {
         node.deploy(COUNTER, audit, false, authority).await.unwrap();
         let fork_lsn = node.applied_lsn();
 
-        // Record: open loop at `rate`.
         println!("recording {requests} requests at {rate} req/s over {actors} actors");
         let start = Instant::now();
         let mut waiters = Vec::with_capacity(requests);
@@ -114,7 +113,6 @@ fn main() {
             config,
             None,
         ));
-        // Isolated replay alone, without building the diff.
         let t = Instant::now();
         let trees = kronik_fork::replay::isolated(node.env(), setup.clone(), index.roots.clone(), workers)
             .await

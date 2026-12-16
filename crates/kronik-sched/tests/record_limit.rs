@@ -53,7 +53,6 @@ impl Server {
             log.lock().unwrap().push(req.path.clone());
             if req.path == "/hang" {
                 std::thread::sleep(Duration::from_secs(60));
-                // Then the connection closes, as before.
                 let _ = w.shutdown(std::net::Shutdown::Both);
                 return;
             }
@@ -292,7 +291,6 @@ fn a_turn_whose_output_does_not_fit_fails_and_every_record_fits() {
     assert_too_large(&big);
     let record = turn_record(&p, &big);
     assert!(record.writes.is_empty() && record.messages.is_empty());
-    // The failed message is a dead letter, as for any failed turn.
     assert!(
         p.node
             .store()
@@ -301,7 +299,6 @@ fn a_turn_whose_output_does_not_fit_fails_and_every_record_fits() {
             .unwrap()
             .is_some()
     );
-    // The actor goes on.
     let after = p.send("counter/a", msg("increment", b""));
     assert!(after.committed(), "{:?}", after.outcome);
     assert!(p.node.store().db().open_turns().unwrap().is_empty());
@@ -350,7 +347,6 @@ fn an_effect_that_does_not_fit_never_happens_and_the_turn_closes() {
         .filter(|(_, r, _)| matches!(r, Record::TurnBegin(_)))
         .count();
     assert_eq!(begins, 1);
-    // Nothing is run again at the next start.
     let p = start(dir.path());
     assert!(p.node.store().db().open_turns().unwrap().is_empty());
     let again = p.send("counter/b", msg("increment", b""));

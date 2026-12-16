@@ -116,7 +116,6 @@ impl Fs for RecordingFs {
     }
     fn rename(&self, from: PathBuf, to: PathBuf) -> BoxFuture<'static, io::Result<()>> {
         if to.file_name().is_some_and(|name| name == MANIFEST) {
-            // The renamed file's text, before the rename moves it.
             lock(&self.rec.manifests).push(std::fs::read_to_string(&from).unwrap_or_default());
         }
         let rec = self.rec.clone();
@@ -518,7 +517,6 @@ fn a_certificate_built_from_the_watermark_is_the_one_a_full_scan_builds() {
         .unwrap();
         certify(&node).await;
         let after_delta = node.native_secret_snapshot().unwrap();
-        // A full scan reads it too.
         std::fs::remove_file(data.path().join(MANIFEST)).unwrap();
         certify(&node).await;
         let full = node.native_secret_snapshot().unwrap();
@@ -578,7 +576,6 @@ fn the_watermark_the_v0_4_0_release_wrote_is_not_trusted() {
     run(async {
         let data = tempfile::tempdir().unwrap();
         std::fs::write(data.path().join(MANIFEST), V0_4_0_WATERMARK).unwrap();
-        // The real file: schema v1, LSN 7, a valid store generation.
         let text = std::fs::read_to_string(data.path().join(MANIFEST)).unwrap();
         assert!(text.contains(r#""schema":"kronik.secret-coverage/v1""#));
         assert!(text.contains(r#""certified_through_lsn":7"#));
@@ -616,7 +613,6 @@ fn a_start_after_a_v0_4_0_manifest_reads_the_whole_log_and_writes_v2() {
         assert_eq!(read, node.applied_lsn(), "records read at the start");
         assert!(read >= applied);
         assert!(node.secret_values().is_ok());
-        // And the file is v2 now, with the exact LSN the scan reached.
         let rewritten = manifest(data.path());
         assert_eq!(rewritten.schema, coverage::SCHEMA);
         assert_eq!(rewritten.certified_through_lsn, read);

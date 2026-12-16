@@ -256,7 +256,6 @@ fn a_restored_secret_version_reaches_every_member() {
     let mac = c.hmac();
     c.until("every member has the secret", Cluster::two_versions);
 
-    // Every member loses the newest version's row.
     for member in &mut c.members {
         member.kill();
     }

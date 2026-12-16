@@ -120,8 +120,6 @@ impl BlobStore {
                 subject: &subject,
                 key_version: plain.key_version,
             };
-            // The body digest is over the stored frames: the plain file's is
-            // checked, the sealed file's is new.
             let frames = frame_count(plain.size, true);
             let mut old_body = blake3::Hasher::new();
             let mut new_body = blake3::Hasher::new();

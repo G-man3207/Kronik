@@ -39,7 +39,6 @@ const HASHED_TABLES: &[&str] = &[
     "secret_format",
     "secret_links",
     "secret_link_history",
-    // M24: derived from the log like every table above.
     "connections",
     // M26: what actors hold. Rows only, so a state without blobs hashes as
     // before; and only who holds what ([`HASHED_COLUMNS`]).
@@ -1935,7 +1934,6 @@ mod tests {
         std::fs::remove_file(path("state.db")).unwrap();
         assert!(discard_marked_state(dir.path()).unwrap());
         assert!(!discard_marked_state(dir.path()).unwrap());
-        // A node that marked its state twice, and one that left nothing.
         fill();
         mark_state(dir.path()).unwrap();
         mark_state(dir.path()).unwrap();
@@ -2076,9 +2074,7 @@ mod tests {
         // Above the floor already, so left as it was; never lowered.
         assert_eq!(applied("b/recent"), 90);
         assert_eq!(applied("c/ahead"), 150);
-        // What replay starts from is no longer the idle actor's old change.
         assert_eq!(store.replay_from().unwrap(), 90);
-        // A second pass has nothing to do.
         assert_eq!(store.raise_idle_sql(50, 2).unwrap().raised, 0);
         // The applied LSN of a database is not state: the hash of the state
         // (which skips `_kronik%`) does not move, so no format changes and a
@@ -2125,7 +2121,6 @@ mod tests {
     fn a_missing_database_blocks_the_pass_and_is_not_created() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_with(dir.path(), 100, &[("a/idle", 5)]);
-        // The pool's connection is dropped with the store; the file goes.
         drop(store);
         let file = actor_file(&dir.path().join("sql"), "a/idle");
         std::fs::remove_file(&file).unwrap();
@@ -2164,7 +2159,6 @@ mod tests {
         assert_eq!(marker_of(&copy), 1);
         assert_eq!(store.state_hash().unwrap(), hash);
         assert_eq!(store.replay_from().unwrap(), 1);
-        // Nothing to do a second time, and the next change goes on from there.
         assert_eq!(store.checkpoint_idle("notes/idle", 2).unwrap(), 0);
         store
             .apply(&[crate::sql_turn(3, "idle", "CREATE TABLE more (body TEXT)")])
@@ -2412,7 +2406,6 @@ mod tests {
         let theirs = snap.join("sql");
         assert_eq!(marker_of(&actor_file(&theirs, "a/idle")), 5);
         assert_eq!(marker_of(&actor_file(&theirs, "b/recent")), 90);
-        // And the installed directory starts from the cut.
         let markers = read_markers(&branch, false, Some(50)).unwrap().unwrap();
         assert_eq!(
             (markers.state, markers.lowest, markers.unread),
@@ -3183,7 +3176,6 @@ mod tests {
             let seen = read_markers(dir.path(), false, first).unwrap().unwrap();
             assert_eq!((seen.state, seen.lowest), (100, 100), "{first:?}");
         }
-        // No state.db: nothing to read.
         let empty = tempfile::tempdir().unwrap();
         assert!(
             read_markers(empty.path(), false, Some(50))

@@ -394,7 +394,6 @@ mod tests {
                 .expect("a request")
                 .max_response_bytes
         };
-        // The kind's limit, the default or a raised one.
         assert_eq!(cap(10 << 20, 128 << 20), 10_485_760);
         assert_eq!(cap(20 << 20, 128 << 20), 20_971_520);
         // Past the 32 MiB of effect bytes a turn records: what the request
