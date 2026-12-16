@@ -123,12 +123,15 @@ saves the metrics in the watch. Each guard fires at most once per watch:
   ``watch <id>: guard `<name>` fired``), then a `GuardTriggered` with
   `ROLLED_BACK` and the rollback's epoch; the watch ends `rolled_back`.
   The rollback's `CodeSwitch` pins the watched deployment's kinds at its
-  code, checked under the deploy lock with the switch itself: when a later
-  deployment changed them after the read, nothing is rolled back and the
-  watch ends `superseded`. When the deployment changed a schema version
-  the rollback refuses with `ROLLBACK_SCHEMA_CHANGED`: the record says
-  `ROLLBACK_REFUSED_SCHEMA`, it alerts instead, and the watch goes on. Any
-  other refusal is `ROLLBACK_FAILED`.
+  code, and the switch checks under the deploy lock that the watched
+  deployment is still the last one of each kind: when a later deployment
+  touched them after the read, even one that put the same code back,
+  nothing is rolled back and the watch ends `superseded`. A later
+  deployment that names only other kinds does not end the watch. When
+  the deployment changed a schema version the rollback refuses with
+  `ROLLBACK_SCHEMA_CHANGED`: the record says `ROLLBACK_REFUSED_SCHEMA`, it
+  alerts instead, and the watch goes on. Any other refusal is
+  `ROLLBACK_FAILED`.
 
 The watch ends `done` when the daemon's clock passes `t_d + for` (after
 one last evaluation), `rolled_back`, `superseded` when a later deployment

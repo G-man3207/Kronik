@@ -62,9 +62,9 @@ could roll back healthy code.
 - **The rollback pins the watched code.** Its `CodeSwitch` pins the
   watched deployment's `KindVersion`s, checked under the deploy lock with
   the switch, so the plan read outside the lock holds and only the watched
-  kinds go back. A failed pin ends the watch `superseded`. The current
-  check compares code hashes, not deployment epochs. It misses a newer
-  deployment of the same code between the scan and switch (#1934).
+  kinds go back. A failed pin ends the watch `superseded`. The switch
+  also checks the watched deployment's epoch, not only its code
+  (amendment below, #1934).
 - **A rollback without its record is recorded at resume** for the guard
   its audit reason names, without evaluating again.
 - **Statistics.** No evaluation before the first turn after the
@@ -76,3 +76,21 @@ could roll back healthy code.
 - **Control.** `kronik watches stop`; `--for` at most 24 hours; a `guard`
   key, even `guard = []`, replaces the defaults, and `policy show` prints
   the guards in force.
+
+## Amendment 2026-12-16: the rollback pins the watched deployment (#1934)
+
+The pins compared code hashes only. A later deployment of a watched kind
+that put the same code back (another build, then the watched one again)
+could land between the watch's read of the log and its switch. It passed
+the pins, and the watch rolled it back: an older watch undid a newer
+deployment, which the amendment above rules out.
+
+The watch's switch (`Node::switch_code_from_guard`) now also checks, under
+the deploy lock with the pins, that the watched deployment is still the
+last one of each of its kinds: the epoch that the state's `kinds` table
+holds for the kind, which every `Deployment` and rebase switch naming the
+kind sets. Any other epoch is `PROPOSAL_STALE`: nothing is rolled back and
+the watch ends `superseded`, as its read of the log would have ended it. A
+later deployment that names only other kinds changes no watched kind's
+epoch and leaves the watch running. Promote and `kronik rollback` are
+unchanged: their pins still compare code.
