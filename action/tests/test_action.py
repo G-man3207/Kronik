@@ -104,9 +104,15 @@ def pr_event(head_repo=REPO):
     }
 
 
-def scenario(outcome="allow", status="evaluated", wait_error=None, promote_error=None, propose_error=None, error_message=None, error_hint="a hint"):
+def scenario(outcome="allow", status="evaluated", wait_error=None, promote_error=None, propose_error=None, diff_error=None, error_message=None, error_hint="a hint"):
     def error(code):
         return {"exit": 1, "stdout": {"error": {"code": code, "message": error_message or f"{code} happened", "hint": error_hint}}}
+
+    def text_error(code):
+        # Without --json kronik prints the error to stderr.
+        lines = [f"error: {code}: {error_message or f'{code} happened'}"]
+        lines += [f"hint:  {error_hint}"] if error_hint else []
+        return {"exit": 1, "stdout": "", "stderr": "\n".join([*lines, f"docs:  kronik explain {code}"]) + "\n"}
 
     info = {
         "id": "p-1",
@@ -120,7 +126,7 @@ def scenario(outcome="allow", status="evaluated", wait_error=None, promote_error
     return {
         "propose": error(propose_error) if propose_error else {"stdout": {"dry_run": False, "proposal": {"id": "p-1", "status": "running"}}},
         "wait": error(wait_error) if wait_error else {"stdout": info},
-        "diff": {"stdout": "**counter**: 3 origins changed, 0 effects changed\n"},
+        "diff": text_error(diff_error) if diff_error else {"stdout": "**counter**: 3 origins changed, 0 effects changed\n"},
         "approve": {"stdout": {"dry_run": False, "proposal": dict(info, status="approved")}},
         "promote": error(promote_error) if promote_error else {"stdout": {"dry_run": False, "deployment": {"epoch": 3, "lsn": 7}, "policy": info["policy"]}},
     }
@@ -463,6 +469,75 @@ class ProposeTest(ActionTest):
             for secret in ("kronik.example", "8443", "corp.internal"):
                 self.assertNotIn(secret, text.lower())
 
+    def test_summary_read_failure_follows_the_outcome(self):
+        # #1912: a summary that cannot be read after `proposal wait` is no
+        # verdict on the proposal: the check run and the step follow its
+        # outcome, and say why there is no summary.
+        for outcome, status, conclusion, code in (
+            ("allow", "evaluated", "success", 0),
+            ("require_approval", "evaluated", "neutral", 0),
+            ("deny", "rejected", "failure", 1),
+        ):
+            with self.subTest(outcome=outcome):
+                p, calls = self.run_action("propose", scenario(outcome, status, diff_error="UNAVAILABLE"))
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                self.assertEqual(self.subcommands(calls), ["--version", "propose", "proposal", "diff"])
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": outcome, "status": status})
+                check = self.gh.check_runs[-1]
+                self.assertEqual(check["conclusion"], conclusion)
+                notice = "::notice::Kronik: the summary of proposal p-1 could not be read: UNAVAILABLE: UNAVAILABLE happened"
+                self.assertIn(notice, p.stdout)
+                for text in (self.gh.comments[-1]["body"], check["output"]["summary"], (self.tmp / "summary.md").read_text()):
+                    self.assertIn("The summary of proposal `p-1` could not be read: `UNAVAILABLE`: UNAVAILABLE happened", text)
+                    self.assertIn("Hint: a hint", text)
+        # An error without a hint leaves no hint line.
+        p, _ = self.run_action("propose", scenario(diff_error="UNAVAILABLE", error_hint=""))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("Hint:", self.gh.comments[-1]["body"])
+
+    def test_summary_crash_is_a_notice_with_the_exit_code(self):
+        # A failure that is not a Kronik error, as a panic of the CLI, names the exit code.
+        scen = scenario()
+        scen["diff"] = {"exit": 101, "stdout": "", "stderr": "thread 'main' panicked at diff.rs:9: overflow\n"}
+        p, _ = self.run_action("propose", scen)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("The summary of proposal `p-1` could not be read: `EXIT`: `kronik diff show p-1 --summary` exited with 101", self.gh.comments[0]["body"])
+
+    def test_summary_error_is_kroniks_own(self):
+        # A message that spans lines can embed an `error:` or a `hint:` line:
+        # the code is the header's, the hint the one after the message.
+        scen = scenario(diff_error="UNAVAILABLE", error_message="first line\nerror: INTERNAL: embedded\nhint:  embedded")
+        p, _ = self.run_action("propose", scen)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = self.gh.comments[0]["body"]
+        self.assertIn("could not be read: `UNAVAILABLE`: first line", body)
+        self.assertNotIn("INTERNAL", body)
+        self.assertIn("Hint: a hint", body)
+        self.assertNotIn("Hint: embedded", body)
+
+    def test_summary_stall_is_a_notice(self):
+        # The read is bounded like every call, and its TIMEOUT is no verdict either.
+        scen = scenario()
+        scen["diff"]["sleep"] = 30
+        p, _ = self.run_action("propose", scen, timeout="1s")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = self.gh.comments[0]["body"]
+        self.assertIn("could not be read: `TIMEOUT`: `kronik diff show p-1 --summary` did not finish within 2 s", body)
+        self.assertIn("Hint: The daemon did not answer in time", body)
+        self.assertEqual(self.gh.check_runs[-1]["conclusion"], "success")
+
+    def test_summary_error_address_not_posted(self):
+        scen = scenario(
+            diff_error="UNAVAILABLE",
+            error_message=f"could not connect to {KRONIK_URL}: refused (kronik.example also at 10.0.0.5:8443)",
+            error_hint="Check that kronik.example:8443 or [fd00::1]:8443 is reachable.",
+        )
+        p, _ = self.run_action("propose", scen)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for text in (p.stdout, p.stderr, self.gh.comments[0]["body"], self.gh.check_runs[0]["output"]["summary"]):
+            for secret in ("kronik.example", "8443", "10.0.0.5", "fd00::1"):
+                self.assertNotIn(secret, text)
+
     def test_stalled_kronik_times_out(self):
         scen = scenario()
         scen["wait"]["sleep"] = 30
@@ -710,6 +785,21 @@ class PromoteTest(ActionTest):
         self.assertNotIn("promote", self.subcommands(calls)[2:])
         self.assertNotIn("approve", self.subcommands(calls))
         self.assertIn("the policy outcome is deny", p.stdout)
+
+    def test_summary_read_failure_does_not_stop_promotion(self):
+        # #1912: the summary is shown, not decided on.
+        for outcome, approvals, approve in (("allow", [], []), ("require_approval", [self.approval("bob")], ["approve"])):
+            with self.subTest(outcome=outcome):
+                self.gh.approvals = approvals
+                p, calls = self.promote(scenario(outcome, diff_error="UNAVAILABLE"))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff", *approve, "promote"])
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": outcome, "status": "promoted"})
+                self.assertIn("::notice::Kronik: the summary of proposal p-1 could not be read", p.stdout)
+                summary = (self.tmp / "summary.md").read_text()
+                self.assertIn("The summary of proposal `p-1` could not be read: `UNAVAILABLE`: UNAVAILABLE happened", summary)
+                self.assertIn("Hint: a hint", summary)
+                self.assertIn("epoch 3, lsn 7", summary)
 
     def test_promote_error_fails(self):
         p, _ = self.promote(scenario("allow", promote_error="PROPOSAL_STALE"))
