@@ -96,14 +96,21 @@ pub struct Mapper {
 }
 
 impl Mapper {
-    /// [`lines`] of a committed record, with `secrets` scrubbed.
+    /// [`lines`] of a committed record, scrubbed by a scrubber the caller
+    /// keeps across records: one matcher for a page, not one per record
+    /// (#1938).
     pub fn lines(
         &self,
         lsn: u64,
         record: &Record,
-        secrets: &[(&str, &[u8])],
+        scrubber: &LogScrubber<'_>,
     ) -> Result<Vec<Line>, ApiError> {
-        self.lines_at(SourcePos::Actor { shard: None, lsn }, record, secrets)
+        self.lines_in(
+            SourcePos::Actor { shard: None, lsn },
+            &self.branch,
+            record,
+            scrubber,
+        )
     }
 
     pub fn lines_at(

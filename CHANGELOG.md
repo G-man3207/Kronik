@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Audit scrubbing and metrics build the secret-scrub matcher once per
+  secrets publication, not once per record or field (#1938).** A page of
+  `GET /v1/audit` (`kronik audit show`) built an output matcher from the
+  whole retained inventory for every record it held, an audit event built
+  one for its reason, its target and each detail field, a mutation one for
+  its audit reason, and so did every `/metrics` scrape and OTLP metrics
+  push. Building one costs more the more secrets are retained. They now
+  share the matcher the node keeps for its certified inventory while the
+  publication is unchanged (#1914). What a page, an audit record and a
+  scrape hold is the same, and so is the withholding while the inventory
+  cannot be loaded. See
+  [performance](docs/perf.md#a-secret-scrub-matcher-per-audit-record-and-field-issue-1938).
+
 - **An audit export that died starts again (#1935).** The trace exporter
   and the event webhooks ran under a supervisor, but the audit export did
   not: if its follower died (a bug), its cursor and the retention hold it

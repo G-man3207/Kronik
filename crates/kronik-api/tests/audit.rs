@@ -1,19 +1,24 @@
-//! The native audit page walks a sparse log once, even across segments (#1878).
+//! The native audit page walks a sparse log once, even across segments
+//! (#1878), and audit scrubbing builds one secret-scrub matcher per secrets
+//! publication (#1938).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::call;
 use kronik_api::Api;
 use kronik_core::env::Env;
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
+use kronik_effects::http::output_compiles_on_thread;
 use kronik_log::{encode_entry, segment_header, segment_name};
 use kronik_proto::{Record, log::v1 as pb};
-use kronik_sched::{NodeConfig, start_local};
-use serde_json::Value;
+use kronik_sched::{Node, NodeConfig, start_local};
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn a_sparse_audit_page_reads_each_segment_once() {
@@ -114,4 +119,185 @@ async fn a_sparse_audit_page_reads_each_segment_once() {
     let (status, retained) = call(&api, "GET", "/v1/audit", Value::Null).await;
     assert_eq!(status, 200, "{retained}");
     assert_eq!(retained, last);
+}
+
+/// Sets the secret `needle` to `VALUE-NEEDLE` and waits until an inventory
+/// that holds it is certified. Nothing here builds the node's output matcher
+/// for that inventory: the first scrub after it does.
+async fn set_needle(node: &Node) {
+    let audit = pb::Audit {
+        token_id: "unix:uid=0".into(),
+        reason: "set the needle".into(),
+        wall_time_ms: node.env().clock.wall_ms(),
+    };
+    let authority = node.local_operator_authority().unwrap();
+    node.secret_set("needle", b"VALUE-NEEDLE".to_vec(), &audit, false, authority)
+        .await
+        .unwrap()
+        .unwrap();
+    let clock = &node.env().clock;
+    let deadline = clock.monotonic() + Duration::from_secs(10);
+    while !node
+        .secret_values()
+        .is_ok_and(|values| values.iter().any(|(name, _)| name == "needle"))
+    {
+        assert!(clock.monotonic() < deadline, "no certified inventory");
+        clock.sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The `AuditEvent`s of `action` in the node's log.
+async fn events(node: &Node, action: &str) -> Vec<pb::AuditEvent> {
+    let mut events = Vec::new();
+    node.reader()
+        .read(1, node.applied_lsn(), |committed| {
+            if let Record::AuditEvent(event) = committed.record
+                && event.action == action
+            {
+                events.push(event);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    events
+}
+
+#[tokio::test]
+async fn an_audit_page_compiles_one_matcher_however_many_records_it_holds() {
+    const RECORDS: u64 = 100;
+    let data = tempfile::tempdir().unwrap();
+    let log = data.path().join("branches/main/log");
+    std::fs::create_dir_all(&log).unwrap();
+    let mut image = segment_header("main", 1);
+    for lsn in 1..=RECORDS {
+        let event = Record::AuditEvent(pb::AuditEvent {
+            action: "test.audit".into(),
+            target: format!("t-{lsn}"),
+            details: BTreeMap::from([("state".into(), "ready VALUE-NEEDLE".into())]),
+            audit: Some(pb::Audit::default()),
+            ..Default::default()
+        });
+        encode_entry(lsn, &event, &mut image);
+    }
+    std::fs::write(log.join(segment_name(1)), image).unwrap();
+    let node = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        data.path(),
+        NodeConfig::default(),
+    )
+    .await
+    .unwrap();
+    set_needle(&node).await;
+    let api = Api::new(node);
+
+    let before = output_compiles_on_thread();
+    let (status, page) = call(&api, "GET", "/v1/audit", Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(output_compiles_on_thread() - before, 1);
+    let lines = page["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), RECORDS as usize);
+    for (lsn, line) in (1..).zip(lines) {
+        assert_eq!(line["lsn"], lsn);
+        assert_eq!(line["details"]["state"], "ready [secret:needle]", "{line}");
+        assert_eq!(line["details"]["target"], format!("t-{lsn}"));
+    }
+    let (status, again) = call(&api, "GET", "/v1/audit", Value::Null).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again, page);
+    let next = format!("/v1/audit?from={}", page["next"]);
+    let (status, rest) = call(&api, "GET", &next, Value::Null).await;
+    assert_eq!(status, 200, "{rest}");
+    assert!(!rest["lines"].as_array().unwrap().is_empty(), "{rest}");
+    assert!(!rest.to_string().contains("VALUE-NEEDLE"), "{rest}");
+    assert_eq!(output_compiles_on_thread() - before, 1);
+}
+
+#[tokio::test]
+async fn an_audit_event_compiles_one_matcher_for_all_its_fields() {
+    let data = tempfile::tempdir().unwrap();
+    let node = common::start_node(data.path()).await;
+    set_needle(&node).await;
+    let record = || async {
+        let details = BTreeMap::from([
+            ("note".to_owned(), "note VALUE-NEEDLE".to_owned()),
+            ("state".to_owned(), "state VALUE-NEEDLE".to_owned()),
+            ("code".to_owned(), "code VALUE-NEEDLE".to_owned()),
+        ]);
+        let audit = pb::Audit {
+            token_id: "unix:uid=0".into(),
+            reason: "reason VALUE-NEEDLE".into(),
+            wall_time_ms: node.env().clock.wall_ms(),
+        };
+        let authority = node.local_operator_authority().unwrap();
+        node.record_audit_event_authorized(
+            "test.audit",
+            "target VALUE-NEEDLE",
+            details,
+            audit,
+            authority,
+        )
+        .await
+        .unwrap();
+    };
+
+    let before = output_compiles_on_thread();
+    record().await;
+    assert_eq!(output_compiles_on_thread() - before, 1);
+    for _ in 1..50 {
+        record().await;
+    }
+    assert_eq!(output_compiles_on_thread() - before, 1);
+
+    let events = events(&node, "test.audit").await;
+    assert_eq!(events.len(), 50);
+    for event in events {
+        assert_eq!(event.audit.unwrap().reason, "reason [secret:needle]");
+        assert_eq!(event.target, "target [secret:needle]");
+        assert_eq!(
+            event.details,
+            BTreeMap::from([
+                ("note".to_owned(), "note [secret:needle]".to_owned()),
+                ("state".to_owned(), "state [secret:needle]".to_owned()),
+                ("code".to_owned(), "code [secret:needle]".to_owned()),
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn fifty_mutations_under_one_inventory_compile_one_matcher() {
+    let data = tempfile::tempdir().unwrap();
+    let node = common::start_node(data.path()).await;
+    let mut tokens =
+        kronik_api::tokens::TokenStore::open_file(&data.path().join("tokens.db")).unwrap();
+    tokens
+        .bind_before_any_issuer(node.publication_domain())
+        .unwrap();
+    let tokens = Arc::new(tokens);
+    let api = Api::new(node.clone()).with_tokens(tokens.clone()).unwrap();
+    set_needle(&node).await;
+
+    let before = output_compiles_on_thread();
+    for n in 0..50 {
+        let body = json!({
+            "name": format!("observer-{n}"),
+            "scopes": ["read"],
+            "reason": "grant VALUE-NEEDLE"
+        });
+        let (status, created) = call(&api, "POST", "/v1/tokens", body).await;
+        assert_eq!(status, 200, "{created}");
+    }
+    assert_eq!(output_compiles_on_thread() - before, 1);
+
+    let listed = tokens.list().unwrap();
+    assert_eq!(listed.len(), 50);
+    assert!(listed.iter().all(|t| t.reason == "grant [secret:needle]"));
+    let events = events(&node, "token.create").await;
+    assert_eq!(events.len(), 50);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.audit.as_ref().unwrap().reason == "grant [secret:needle]")
+    );
 }

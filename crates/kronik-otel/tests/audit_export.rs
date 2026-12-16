@@ -20,6 +20,7 @@ use kronik_otel::cursor::Cursors;
 use kronik_otel::sink::{Settings, Sink, start};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
+use kronik_sched::scrub::LogScrubber;
 use kronik_sched::snapshots::StorageConfig;
 use kronik_sched::{Node, NodeConfig, start_local};
 
@@ -1197,7 +1198,10 @@ async fn ordinary_native_reader_maps_the_actual_committed_frame_not_the_mapper_t
     assert!(verify(&expected, &ordinary, lsn, lsn).complete);
     assert_eq!(mapper.branch, "not-the-frame");
     assert_eq!(
-        mapper.lines(lsn, &committed.record, &[]).unwrap()[0].branch,
+        mapper
+            .lines(lsn, &committed.record, &LogScrubber::new(&[]))
+            .unwrap()[0]
+            .branch,
         "not-the-frame"
     );
     for field in 0..3 {

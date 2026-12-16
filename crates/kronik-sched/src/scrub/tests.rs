@@ -50,8 +50,9 @@ fn operator_tokens_and_secrets_match_original_text_once() {
         format!("[secret:{token}] [secret:token]")
     );
     assert_eq!(for_log("unknown", None), WITHHELD);
-    assert_eq!(for_target(&token, None), "[secret:token]");
-    assert_eq!(for_target(&format!("x{token}Z"), None), "x[secret:token]Z");
+    let shapes = LogScrubber::new(&[]);
+    assert_eq!(shapes.text(&token), "[secret:token]");
+    assert_eq!(shapes.text(&format!("x{token}Z")), "x[secret:token]Z");
 }
 
 #[test]

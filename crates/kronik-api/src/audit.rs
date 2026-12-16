@@ -31,8 +31,7 @@ impl Api {
             Some(f) => f,
             None => first,
         };
-        let values = self.node.secret_values()?;
-        let secrets = kronik_sched::effects::secret_patterns(&values);
+        let scrubber = self.node.secret_scrubber()?;
         let fallback;
         let mapper = match &self.audit_mapper {
             Some(m) => m.as_ref(),
@@ -49,7 +48,7 @@ impl Api {
         let mut next = Ok(None);
         reader
             .read_buffered_while(&starts, from, applied, |c| {
-                let more = match mapper.lines(c.lsn, &c.record, &secrets) {
+                let more = match mapper.lines(c.lsn, &c.record, &scrubber) {
                     Ok(more) => more,
                     Err(e) => {
                         next = Err(e);

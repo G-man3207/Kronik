@@ -124,18 +124,16 @@ pub fn request(
 }
 
 /// A push's encoded request: the registry with each label value scrubbed as
-/// span attributes and audit lines are, by one scrubber (ADR 0082). While
-/// the node's secret inventory is not certified, its error, and nothing is
-/// pushed.
+/// span attributes and audit lines are, by one scrubber (ADR 0082), the one
+/// the node keeps for its certified inventory (#1938). While the node's
+/// secret inventory is not certified, its error, and nothing is pushed.
 fn body(
     node: &Node,
     resource: &Resource,
     start_unix_nano: u64,
     now_unix_nano: u64,
 ) -> Result<Vec<u8>, ApiError> {
-    let inventory = node.secret_values()?;
-    let secrets = kronik_sched::effects::secret_patterns(&inventory);
-    let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
+    let scrubber = node.secret_scrubber()?;
     let samples = kronik_metrics::snapshot_with(|value| scrubber.text(value));
     Ok(request(resource, &samples, start_unix_nano, now_unix_nano).encode_to_vec())
 }
@@ -359,7 +357,13 @@ mod tests {
             node: "main",
             engine: "e",
         };
+        use kronik_effects::http::output_compiles_on_thread;
+        let before = output_compiles_on_thread();
+        for _ in 1..50 {
+            body(&node, &resource, 1, 2).unwrap();
+        }
         let pushed = body(&node, &resource, 1, 2).unwrap();
+        assert_eq!(output_compiles_on_thread() - before, 1);
         assert!(!pushed.windows(token.len()).any(|w| w == token.as_bytes()));
         let req = ExportMetricsServiceRequest::decode(pushed.as_slice()).unwrap();
         let names = |metric: &str| -> Vec<String> {

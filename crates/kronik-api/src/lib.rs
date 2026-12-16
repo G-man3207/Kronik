@@ -1562,15 +1562,13 @@ impl Api {
     /// operator's reason is recorded and not the placeholder; the reason is
     /// withheld only when the secrets cannot be loaded within that wait.
     /// Reads do not wait. Called at the start of a request, with no lock
-    /// held.
+    /// held. The node's matcher of that inventory scrubs it, not one built
+    /// for each mutation (#1938).
     async fn audit(&self, req: &ApiRequest, reason: String) -> pb::Audit {
-        let secrets = self.node.certified_secret_values().await;
-        let patterns = secrets
-            .as_ref()
-            .map(|values| kronik_sched::effects::secret_patterns(values));
+        let scrubber = self.node.certified_secret_scrubber().await;
         pb::Audit {
             token_id: req.token_id.clone(),
-            reason: kronik_sched::scrub::for_log(&reason, patterns.as_deref()),
+            reason: kronik_sched::scrub::for_log_with(&reason, scrubber.as_ref()),
             wall_time_ms: self.node.env().clock.wall_ms(),
         }
     }

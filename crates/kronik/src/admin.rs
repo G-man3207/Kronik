@@ -376,8 +376,8 @@ fn answer(
             // Label values leave the node scrubbed as span attributes and
             // audit lines are, and not without a certified inventory
             // (ADR 0082).
-            let inventory = match node.secret_values() {
-                Ok(inventory) => inventory,
+            let scrubber = match node.secret_scrubber() {
+                Ok(scrubber) => scrubber,
                 Err(e) => {
                     return response(
                         e.code.http_status(),
@@ -386,8 +386,6 @@ fn answer(
                     );
                 }
             };
-            let secrets = kronik_sched::effects::secret_patterns(&inventory);
-            let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
             response(
                 200,
                 "text/plain; version=0.0.4; charset=utf-8",
@@ -492,7 +490,13 @@ mod tests {
             (status, String::from_utf8(body.to_vec()).unwrap())
         };
 
+        use kronik_effects::http::output_compiles_on_thread;
+        let before = output_compiles_on_thread();
+        for _ in 1..50 {
+            scrape().await;
+        }
         let (status, text) = scrape().await;
+        assert_eq!(output_compiles_on_thread() - before, 1);
         assert_eq!(status, 200, "{text}");
         assert_ne!(scrubbed(name), name);
         let stale = format!("kronik_secret_stale{{name=\"{}\"}} 1\n", scrubbed(name));

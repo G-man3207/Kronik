@@ -73,6 +73,8 @@ rcgen = { workspace = true }
 
 [dev-dependencies]
 boon = { workspace = true }
+# The admin endpoint's tests count the secret-scrub matchers it builds (#1938).
+kronik-effects = { workspace = true, features = ["test-util"] }
 # The explicit isolation drivers (tests/isolation_fixture.rs) call getuid and friends.
 libc = { workspace = true }
 # The echo-off test of `secret set` opens a pseudo-terminal.
