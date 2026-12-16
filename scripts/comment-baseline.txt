@@ -597,7 +597,6 @@
 3 f9188cb54caa260eb777 sdk/python/kronik/connections.py
 3 23f356fc984d341c1931 sdk/python/kronik/errors.py
 3 0bccfec39773e92c2720 sdk/python/kronik/http.py
-4 e277528daf223404a9ce sdk/python/kronik/sql.py
 24 d86a1a38bbdbaff9d85b sdk/python/kronik/testkit.py
 5 431360636c7888c37b18 sdk/python/tests/test_sdk.py
 1 7e0c1d3b70e4769fdbd5 sdk/rust/src/ctx.rs

@@ -116,6 +116,12 @@ counter), like ComponentizeJS's (ADR 0002 §5).
    step runs it on the six new examples.
 5. **Limits unchanged** for Python and Go kinds: 50 M fuel and 64 MiB
    leave room; the SDK guide states the per-turn costs above.
+6. **Python SQL warnings.** When a query returns several rows, `ctx.sql.query`
+   warns if it finds no `ORDER BY`: row order can depend on SQLite's plan.
+   For this check only, replace string literals, quoted identifiers and
+   comments with spaces, even if they are unterminated. Deleting them would
+   join words. `SqlTest.test_has_order_by` checks that `ORDER /* c */ BY`
+   counts but `or/* c */der BY` does not.
 
 ## Alternatives
 

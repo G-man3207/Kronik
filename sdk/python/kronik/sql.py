@@ -1,12 +1,7 @@
-# Values and rows for ctx.sql. No host calls here, so the conversions can be
-# tested without a host.
-
 import re
 
 from .errors import KronikError
 
-# A string literal, a quoted identifier or a comment, also one that is never
-# closed. Each is replaced by a space, so that `or''der` stays two words.
 _LITERAL_OR_COMMENT = re.compile(r"'[^']*'?|\"[^\"]*\"?|`[^`]*`?|\[[^\]]*\]?|--[^\n]*|/\*[\s\S]*?(?:\*/|\Z)")
 _ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.I)
 
