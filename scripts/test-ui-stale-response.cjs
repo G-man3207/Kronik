@@ -15,6 +15,13 @@
  *   load replaced it leaves the error, the status line and focus alone; a
  *   failure of the latest load still reports and focuses the error (issue
  *   1720);
+ * - a history load in flight has its section busy and the status line
+ *   says so. The failure of the latest one puts back what the section
+ *   showed, with a retry of the page that failed, for an actor's first
+ *   page and for an older page: never "Loading turns…". A load that
+ *   succeeds ends that failure, and only that one. A load another
+ *   replaced, by a load or by a filter, leaves neither its placeholder,
+ *   its busy state nor its status line behind (issue 1913);
  * - a 401 (with a JSON body or without one) to a real resend sent with the
  *   previous bearer does not clear the bearer submitted since;
  * - a real resend that returns after its form was replaced, by opening that
@@ -233,13 +240,25 @@ async function main() {
     const PROMPT = { heading: 'Actor history', text: 'Actor historySelect an actor to read its turns.', buttons: [] };
     const HISTORY = `(() => {
       const node = document.getElementById('actor-history');
-      return { heading: node.querySelector('h2')?.textContent, text: node.textContent, buttons: [...node.querySelectorAll('button[id]')].map((b) => b.id), status: document.getElementById('status')?.textContent };
+      return {
+        heading: node.querySelector('h2')?.textContent, text: node.textContent,
+        buttons: [...node.querySelectorAll('button[id]')].map((b) => b.id),
+        rows: [...node.querySelectorAll('tbody tr')].map((tr) => tr.children[0].textContent),
+        status: document.getElementById('status')?.textContent, busy: node.getAttribute('aria-busy'),
+      };
     })()`;
     const openActor = async (name) => {
       await evaluate(`[...document.querySelectorAll('[data-testid="actor-open"]')].find((b) => b.textContent === ${JSON.stringify(name)}).click()`);
       return until(HISTORY, (x) => x.heading === `Actor history: ${name}` && x.buttons.includes('history-next'), `open ${name}`);
     };
     const prompt = (x) => ({ heading: x.heading, text: x.text, buttons: x.buttons });
+    // A history load in flight (issue 1913).
+    const loading = (name) => ({ heading: `Actor history: ${name}`, text: `Actor history: ${name}Loading turns…`, buttons: [], rows: [], status: 'Loading turns…', busy: 'true' });
+    const RETRY = 'Retry loading turns';
+    // The failure of an actor's first page: the prompt is back, with a retry.
+    const failedLoad = (name) => ({ ...PROMPT, text: `${PROMPT.text}Could not load the turns of ${name}.${RETRY}`, buttons: ['history-retry'], rows: [], status: 'Operation failed. See the error above.', busy: 'false' });
+    // A load that succeeded after one failed: nothing of the failure is left.
+    const RECOVERED = { error: '', hidden: true, status: 'Loaded 1 turns.', focus: 'actor-history' };
     v = await openActor('fast/a1');
     assert.deepEqual(v.buttons, ['history-next']);
     await evaluate(`document.getElementById('actors-next').click()`);
@@ -273,6 +292,10 @@ async function main() {
     await older.arrived;
     await filter('other');
     await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'filter during Older turns');
+    // The filter ended the load: the section is not busy, and the status
+    // line is back to what it said before the load.
+    v = await evaluate(HISTORY);
+    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 turns.' }, 'the filter left the section busy or loading');
     await release(older, '/fast/a1/history');
     assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'an older history answer filled the section after the filter');
 
@@ -287,7 +310,9 @@ async function main() {
     let before = await evaluate(REPORT);
     await release(late, '/fast/a1/history');
     assert.deepEqual(await evaluate(REPORT), before, 'a history load a filter replaced reported its failure');
-    assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT);
+    v = await evaluate(HISTORY);
+    assert.deepEqual(prompt(v), PROMPT);
+    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 turns.' }, 'the filter left the section busy or loading while a failing load was in flight');
 
     // An actor page that fails after First replaced it reports nothing: Next
     // from the middle page, then First.
@@ -313,8 +338,94 @@ async function main() {
     late = failing('GET /v1/actors/other/a1/history?limit=50', 'the latest history load');
     await press(actorButton('other/a1'));
     await late.arrived;
+    assert.deepEqual(await evaluate(HISTORY), loading('other/a1'), 'a history load in flight');
     await release(late, '/other/a1/history');
     assert.deepEqual(await evaluate(REPORT), reported('the latest history load'));
+    assert.deepEqual(await evaluate(HISTORY), failedLoad('other/a1'), 'a failed history load');
+
+    // A retry that succeeds ends the failure: the error is gone, and the
+    // status line names the load.
+    await press(`document.getElementById('history-retry')`);
+    await until(HISTORY, (x) => x.heading === 'Actor history: other/a1' && x.buttons.includes('history-next'), 'the retried history load');
+    assert.deepEqual(await evaluate(REPORT), RECOVERED, 'a successful load after a failed one');
+
+    // A failed Older turns keeps the turns on screen, with a retry of that page.
+    late = failing('GET /v1/actors/other/a1/history?limit=50&before=2', 'an older page');
+    await press(`document.getElementById('history-next')`);
+    await late.arrived;
+    assert.deepEqual(await evaluate(HISTORY), loading('other/a1'), 'an older page in flight');
+    await release(late, '/other/a1/history');
+    assert.deepEqual(await evaluate(REPORT), reported('an older page'));
+    v = await evaluate(HISTORY);
+    assert.deepEqual({ rows: v.rows, buttons: v.buttons, busy: v.busy }, { rows: ['main:2'], buttons: ['history-next', 'history-retry'], busy: 'false' }, 'a failed older page');
+    assert.ok(v.text.endsWith('Could not load older turns of other/a1.Retry loading turns'), v.text);
+    await press(`document.getElementById('history-retry')`);
+    v = await until(HISTORY, (x) => x.buttons.includes('history-newest'), 'the retried older page');
+    assert.deepEqual({ rows: v.rows, status: v.status, busy: v.busy }, { rows: ['main:1'], status: 'Loaded 1 turns.', busy: 'false' }, 'the retried older page');
+    assert.deepEqual(await evaluate(REPORT), RECOVERED, 'a successful older page after a failed one');
+
+    // A load another load replaced leaves neither its placeholder nor the
+    // busy state behind: a newer load that fails puts back what the section
+    // showed before the first one started, and the answer of the first
+    // changes nothing after it.
+    await filter('dots');
+    await shown('actors', (x) => x.rows?.[0]?.[0] === 'dots/.', 'dot keys again');
+    const page = await openActor('dots/.');
+    const olderDots = hold('GET /v1/actors/dots/%2F./history?limit=50&before=2');
+    await press(`document.getElementById('history-next')`);
+    await olderDots.arrived;
+    assert.deepEqual(await evaluate(HISTORY), loading('dots/.'));
+    late = failing('GET /v1/actors/dots/a%20b/history?limit=50', 'a load that replaced another');
+    await press(actorButton('dots/a b'));
+    await late.arrived;
+    await release(late, '/a%20b/history');
+    assert.deepEqual(await evaluate(REPORT), reported('a load that replaced another'));
+    v = await evaluate(HISTORY);
+    assert.deepEqual({ text: v.text, buttons: v.buttons, busy: v.busy, status: v.status }, { text: `${page.text}Could not load the turns of dots/a b.${RETRY}`, buttons: ['history-next', 'history-retry'], busy: 'false', status: 'Operation failed. See the error above.' }, 'a failed load that replaced another');
+    const kept = [await evaluate(HISTORY), await evaluate(REPORT)];
+    await release(olderDots, '/%2F./history');
+    assert.deepEqual([await evaluate(HISTORY), await evaluate(REPORT)], kept, 'the replaced load changed the page after a newer one failed');
+
+    // Two loads in flight and then a filter: the status line is what it
+    // said before the first, and neither answer changes it.
+    await press(`document.getElementById('history-retry')`);
+    await until(HISTORY, (x) => x.heading === 'Actor history: dots/a b' && x.buttons.includes('history-next'), 'the retried load that replaced another');
+    const first = hold('GET /v1/actors/dots/a%20b/history?limit=50&before=2');
+    await press(`document.getElementById('history-next')`);
+    await first.arrived;
+    const second = hold('GET /v1/actors/dots/%2F./history?limit=50');
+    await press(actorButton('dots/.'));
+    await second.arrived;
+    await filter('fast');
+    v = await shown('actors', (x) => x.rows?.[0]?.[0] === 'fast/a1', 'a filter during two history loads');
+    assert.equal(v.status, 'Loaded 1 turns.', 'the filter left the status line loading');
+    await release(first, '/a%20b/history');
+    await release(second, '/%2F./history');
+    assert.equal((await evaluate(HISTORY)).status, 'Loaded 1 turns.', 'a replaced load changed the status line');
+
+    // What a failed load puts back after a filter is the filter's prompt,
+    // not the actor the filter closed.
+    late = failing('GET /v1/actors/fast/a1/history?limit=50', 'the first actor after a filter');
+    await press(actorButton('fast/a1'));
+    await late.arrived;
+    await release(late, '/fast/a1/history');
+    assert.deepEqual(await evaluate(HISTORY), failedLoad('fast/a1'), 'a failed load after a filter');
+
+    // A load that succeeds ends only the failure a history load reported,
+    // and ends it once. An error of something else stays, with the text of
+    // the failure that ended: a daemon that cannot be reached gives every
+    // request the same message, and "may have been sent" must stay too.
+    await press(actorButton('fast/a1'));
+    await until(HISTORY, (x) => x.heading === 'Actor history: fast/a1' && x.buttons.includes('history-next'), 'a history load after a failed one');
+    assert.deepEqual(await evaluate(REPORT), RECOVERED, 'a successful load ended its section\'s failure');
+    late = failing('GET /v1/actors?limit=50&kind=fast&after=fast%2Fa1', 'the first actor after a filter');
+    await press(`document.getElementById('actors-next')`);
+    await late.arrived;
+    await release(late, 'after=fast%2Fa1');
+    assert.deepEqual(await evaluate(REPORT), reported('the first actor after a filter'));
+    await press(actorButton('fast/a1'));
+    await until(HISTORY, (x) => x.heading === 'Actor history: fast/a1' && x.buttons.includes('history-next'), 'a history load after another failure');
+    assert.deepEqual(await evaluate(REPORT), { ...reported('the first actor after a filter'), status: 'Loaded 1 turns.', focus: 'actor-history' }, 'a history load hid the failure of something else');
 
     // A Next in flight while a resend reloads the first page.
     await evaluate(`location.hash = '#deadletters'`);

@@ -531,6 +531,19 @@ status line does not change. So is a failed load of an actor's turns once a
 filter, another actor or another page of turns has replaced it. A failure
 of the latest load is still shown, and focus moves to it.
 
+While an actor's turns load, the status line says "Loading turns…" and the
+history section is marked busy, so assistive technology waits for its
+content to settle. A load that fails puts back what the section showed
+before, the turns that were read or the prompt to select an actor, with a
+note that names the actor and a **Retry loading turns** button for the page
+that failed; it never keeps saying that the turns are loading. A load that
+succeeds afterwards hides that error, and the status line says how many
+turns were loaded. Only the failure of a history load is hidden: an error
+of something else stays on screen, for example one that says a real
+mutation may have been sent. A filter submitted while the turns load ends
+that load: the section shows the prompt again, is no longer busy, and the
+status line says what it said before the load.
+
 The actor list's Next and First keep the kind of the last filter: an edit of
 the kind field applies only when the filter is submitted.
 

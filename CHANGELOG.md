@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI's actor history no longer stays on "Loading turns…"
+  (#1913).** When the request for an actor's turns failed, as it does while
+  the daemon restarts, the history section kept "Loading turns…" until the
+  operator left the view, and a load that succeeded afterwards left the
+  error of the failure above the turns. A failed load now puts back the
+  turns that were on screen, or the prompt to select an actor, with a note
+  and a **Retry loading turns** button, and a load that succeeds hides the
+  error of the one that failed. While the turns load, the section is marked
+  busy and the status line says "Loading turns…". See
+  [[oidc] and the embedded UI](docs/guides/operations.md#oidc-and-the-embedded-ui).
+
 - **`kronik fleet status` says why an active enrollment admits nothing after
   `[fleet]` changes (#1916).** When `url`, `ca_file`, `installation`, `node`,
   `cluster` or `scopes` changed and the daemon restarted with an active
