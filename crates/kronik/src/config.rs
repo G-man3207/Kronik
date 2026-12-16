@@ -1098,14 +1098,12 @@ impl Config {
                     "[fleet] installation/node/cluster must be nonempty identifiers".into(),
                 );
             }
-            if kronik_api::tokens::parse_scopes(&fleet.scopes)
-                .map_err(|error| error.message)?
-                .is_empty()
-            {
+            if fleet.scopes.is_empty() {
                 return Err(
                     "[fleet] scopes must explicitly allow at least one ordinary API scope".into(),
                 );
             }
+            kronik_api::tokens::parse_scopes(&fleet.scopes).map_err(|error| error.message)?;
         }
         if self.events.webhook.len() > 64 {
             return Err("[events] permits at most 64 configured webhooks".into());
@@ -2217,6 +2215,60 @@ gc_interval = "1h"
             let e = parse(text).unwrap_err();
             assert!(!e.to_string().contains("NEEDLE"), "{text}: {e}");
             assert!(e.message.contains("://c"), "{e}");
+        }
+    }
+
+    /// The `[fleet]` section of the operations guide (ADR 0105).
+    const DOCUMENTED_FLEET: &str = r#"[fleet]
+url = "https://controller.example.com:7443"
+ca_file = "/etc/kronik/fleet-controller-ca.pem"
+installation = "acme-prod"
+node = "node-1"
+cluster = "payments"
+scopes = ["read", "fork", "propose"]
+"#;
+
+    /// `document` with the line of `key` replaced by `key = value`.
+    fn with_line(document: &str, key: &str, value: &str) -> String {
+        document
+            .lines()
+            .map(|line| match line.split_once(" = ") {
+                Some((found, _)) if found == key => format!("{key} = {value}"),
+                _ => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    /// The guide's `[fleet]` section with the line of `key` replaced.
+    fn fleet(key: &str, value: &str) -> String {
+        with_line(DOCUMENTED_FLEET, key, value)
+    }
+
+    /// The message `text`, which must be refused, is refused with.
+    fn refusal(text: &str) -> String {
+        parse(text).unwrap_err().message
+    }
+
+    /// The enrolled bearer gets no more than `scopes` and the controller
+    /// cannot add one, so the list names at least one ordinary API scope.
+    #[test]
+    fn fleet_scopes_need_at_least_one_ordinary_api_scope() {
+        assert_eq!(
+            refusal(&fleet("scopes", "[]")),
+            "[fleet] scopes must explicitly allow at least one ordinary API scope"
+        );
+        for (scopes, unknown) in [
+            (r#"["root"]"#, "root"),
+            (r#"["Read"]"#, "Read"),
+            (r#"["read", "sign"]"#, "sign"),
+        ] {
+            let message = refusal(&fleet("scopes", scopes));
+            assert!(
+                message.starts_with(&format!("unknown scope {unknown:?}")),
+                "{scopes}: {message}"
+            );
         }
     }
 }

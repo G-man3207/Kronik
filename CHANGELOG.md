@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An empty `[fleet] scopes` is refused with the message of its section
+  (#1917).** `scopes = []` was answered with "a token needs at least one
+  scope", a message about tokens that names neither the section nor the
+  key: `[fleet]` had its own message for the case, which no configuration
+  could reach. It is now "[fleet] scopes must explicitly allow at least
+  one ordinary API scope". See
+  [[fleet]](docs/guides/operations.md#fleet).
+
 - **An event page, a webhook and the admin API build the secret-scrub
   matcher once per secrets publication, not once per item (#1914).** Every
   record of a page of `GET /v1/events` or of a stream, every webhook
