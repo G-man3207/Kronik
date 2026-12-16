@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik doctor` sees an export that cannot save its cursor (#1935).**
+  The trace exporter rewrites `export.json` before it starts, and waits with
+  last error `cursor_save` while it cannot. Its stall counted only from the
+  start of the follower that reads the log, so while it waited,
+  `kronik export status --json` had no `stalled_ms` and `kronik doctor`
+  reported the export streams as delivering. The stall now counts from the
+  stream's start.
+
 - **A watch never rolls back a later deployment of the same code (#1934).**
   A watch's rollback checked, under the deploy lock, only that the watched
   kinds still ran the watched code. A later deployment of them that put
