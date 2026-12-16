@@ -6,6 +6,22 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik fleet status` says why an active enrollment admits nothing after
+  `[fleet]` changes (#1916).** When `url`, `ca_file`, `installation`, `node`,
+  `cluster` or `scopes` changed and the daemon restarted with an active
+  enrollment, the node admitted no fleet request, by design: a pinned value
+  is never replaced silently. But nothing said so. `GET /v1/fleet` and
+  `kronik fleet status` answered `admitting: false` with
+  `admission_error: null` and no `recovery_hint`, the daemon logged nothing,
+  and the message that names the remedy was never reached. The status now
+  reports `admission_error: "BAD_REQUEST"` with a recovery hint that names
+  enrolling again, and the daemon logs one warning at start that names each
+  part of the plan that differs. Nothing is recorded and nothing is sent to
+  the controller. `kronik fleet enroll` with a new one-time credential
+  rotates the enrollment onto the configured values, and restoring the
+  previous values and restarting admits again. See
+  [[fleet]](docs/guides/operations.md#fleet).
+
 - **The GitHub Action reports a summary it could not read instead of failing
   a passed proposal (#1912).** After `kronik proposal wait` the action reads
   the proposal's summary with `kronik diff show --summary`, in text mode. When

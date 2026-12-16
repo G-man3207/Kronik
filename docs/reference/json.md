@@ -5201,6 +5201,7 @@ below it was is unknown, and `frames_written` is null.
 {
   "properties": {
     "admission_error": {
+      "description": "The error that withholds admission from an `active` enrollment:\n`UNAVAILABLE` when its restart credential is lost, `BAD_REQUEST` when\nthe configured plan is not the enrolled one. `null` otherwise,\nincluding for a state that is not `active`.",
       "type": [
         "string",
         "null"
@@ -5227,6 +5228,7 @@ below it was is unknown, and `frames_written` is null.
       ]
     },
     "recovery_hint": {
+      "description": "What restores admission for `admission_error`.",
       "type": [
         "string",
         "null"
