@@ -11,6 +11,7 @@
 use kronik_effects::http::{CompiledScrubber, ScrubError, ScrubLimits, Target, scrub};
 use kronik_proto::log::v1 as pb;
 use prost::Message as _;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroize as _;
 
 /// Metadata-only borrowed names and protected value slices.
@@ -1060,7 +1061,7 @@ pub fn http_response(
 
 pub struct LogScrubber<'a> {
     secrets: &'a Secrets<'a>,
-    plan: std::sync::OnceLock<Option<CompiledScrubber<'a>>>,
+    plan: std::sync::OnceLock<Option<Arc<CompiledScrubber<'a>>>>,
 }
 
 impl<'a> LogScrubber<'a> {
@@ -1071,12 +1072,26 @@ impl<'a> LogScrubber<'a> {
         }
     }
 
+    /// The same scrubbing over a matcher built elsewhere and kept across
+    /// items (#1914). `None` withholds every field, as a plan that cannot be
+    /// built does; `secrets` is never read.
+    pub fn compiled(plan: Option<Arc<CompiledScrubber<'static>>>) -> LogScrubber<'static> {
+        let scrubber = LogScrubber {
+            secrets: &[],
+            plan: std::sync::OnceLock::new(),
+        };
+        let _ = scrubber.plan.set(plan);
+        scrubber
+    }
+
     fn matcher(&self) -> Option<&CompiledScrubber<'a>> {
         self.plan
             .get_or_init(|| {
-                CompiledScrubber::new_output(self.secrets, MAX_SECRET_PATTERN_BYTES).ok()
+                CompiledScrubber::new_output(self.secrets, MAX_SECRET_PATTERN_BYTES)
+                    .ok()
+                    .map(Arc::new)
             })
-            .as_ref()
+            .as_deref()
     }
 
     pub fn text(&self, text: &str) -> String {
@@ -1090,6 +1105,40 @@ impl<'a> LogScrubber<'a> {
         reason: std::borrow::Cow<'r, str>,
     ) -> std::borrow::Cow<'r, str> {
         persisted_audit_reason(reason, self.matcher())
+    }
+}
+
+/// The output matcher of a certified inventory, kept while the publication is
+/// unchanged (#1914). Building one costs as much as the inventory is large,
+/// and the inventory changes only at a secrets publication, whose coverage
+/// fingerprint identifies it.
+#[derive(Default)]
+pub struct CertifiedScrubber {
+    held: Mutex<Option<([u8; 32], Arc<CompiledScrubber<'static>>)>>,
+}
+
+impl CertifiedScrubber {
+    /// The matcher of `snapshot`, built unless the one held covers the same
+    /// inventory. `Err` when it cannot be built; the entry held is then left
+    /// as it was.
+    pub fn get(
+        &self,
+        snapshot: &crate::secrets::CertifiedSecretSnapshot,
+    ) -> Result<Arc<CompiledScrubber<'static>>, ScrubError> {
+        if let Some((fingerprint, matcher)) = &*kronik_core::sync::lock(&self.held)
+            && *fingerprint == snapshot.fingerprint
+        {
+            return Ok(matcher.clone());
+        }
+        // Built outside the lock, which is taken only to read or to replace
+        // the entry: misses that race build one matcher each, rather than
+        // wait for one another.
+        let patterns = crate::effects::secret_patterns(&snapshot.values);
+        let matcher = Arc::new(
+            CompiledScrubber::new_output(&patterns, MAX_SECRET_PATTERN_BYTES)?.into_owned(),
+        );
+        *kronik_core::sync::lock(&self.held) = Some((snapshot.fingerprint, matcher.clone()));
+        Ok(matcher)
     }
 }
 

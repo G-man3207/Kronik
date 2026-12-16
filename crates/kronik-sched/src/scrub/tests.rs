@@ -740,3 +740,39 @@ fn a_send_now_frame_is_scrubbed_like_a_buffered_send() {
     assert_eq!(frame.event, "[secret:room-token]");
     assert_eq!(frame.id, "id-[secret:room-token]");
 }
+
+/// #1914: the matcher a `CertifiedScrubber` keeps is rebuilt only for
+/// another coverage.
+#[test]
+fn a_kept_matcher_is_rebuilt_only_for_another_coverage() {
+    let snapshot = |fingerprint: u8, value: &[u8]| crate::secrets::CertifiedSecretSnapshot {
+        values: vec![(
+            "needle".to_owned(),
+            Arc::new(zeroize::Zeroizing::new(value.to_vec())),
+        )],
+        fingerprint: [fingerprint; 32],
+        references: None,
+    };
+    let kept = CertifiedScrubber::default();
+    let first = snapshot(1, b"one");
+    let matcher = kept.get(&first).unwrap();
+    // Certified again: the same inventory has the same fingerprint.
+    assert!(Arc::ptr_eq(
+        &matcher,
+        &kept.get(&snapshot(1, b"one")).unwrap()
+    ));
+    let next = kept.get(&snapshot(2, b"two")).unwrap();
+    assert!(!Arc::ptr_eq(&matcher, &next));
+    let scrub = |plan| LogScrubber::compiled(plan).text("one two");
+    assert_eq!(scrub(Some(matcher)), "[secret:needle] two");
+    assert_eq!(scrub(Some(next.clone())), "one [secret:needle]");
+    // Without a matcher every field is withheld.
+    assert_eq!(scrub(None), WITHHELD);
+    // An inventory too large to build leaves the entry held as it was.
+    let bytes = vec![b'x'; MAX_SECRET_PATTERN_BYTES + 1];
+    assert!(matches!(
+        kept.get(&snapshot(3, &bytes)),
+        Err(ScrubError::PatternLimit)
+    ));
+    assert!(Arc::ptr_eq(&next, &kept.get(&snapshot(2, b"two")).unwrap()));
+}
