@@ -397,8 +397,10 @@ its record is applied.
   (`outcome_of_fetch`, checked against `EffectRecord.blobs`).
 - **Messages.** Until M26, a message, timer, call or reply with `blobs`
   still traps with `NOT_IMPLEMENTED` (`check_message`).
-- **Traps.** `classify_error` maps a host message starting with
-  `BLOB_NOT_HELD` to outcome code `BLOB_NOT_HELD`, like `NOT_IMPLEMENTED`.
+- **Traps.** A reference the turn may not use traps with outcome code
+  `BLOB_NOT_HELD`, like `NOT_IMPLEMENTED`. The trap carries its code in a
+  typed cause that `classify_error` reads by downcast, not from how the
+  message begins (#1918).
 - **Who reads blobs.** `Program::reads_blobs()` is true when the component
   imports `kronik:actor/blobs@0.1.x`.
 

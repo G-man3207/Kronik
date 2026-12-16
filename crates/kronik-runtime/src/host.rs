@@ -322,6 +322,30 @@ pub(crate) struct HostRedactionFailure;
 #[derive(Debug, thiserror::Error)]
 #[error("TURN_TOO_LARGE: {0}")]
 pub(crate) struct TurnTooLarge(pub(crate) String);
+
+/// A typed trap cause that carries the turn's outcome code (#1918): the
+/// turn's classification reads the code by downcast, wherever the cause is
+/// in the error's chain, and not from how a message begins, so a reworded or
+/// re-rendered message cannot change it. Its text is `CODE: message`, which
+/// the outcome keeps. Only for the codes a trap records this way:
+/// `NOT_IMPLEMENTED`, `BLOB_NOT_HELD`, `BLOB_QUOTA_EXCEEDED` and
+/// `REPLAY_DIVERGED`.
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub(crate) struct CodedTrap {
+    pub(crate) code: ErrorCode,
+    message: String,
+}
+
+impl CodedTrap {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> CodedTrap {
+        CodedTrap {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 /// The effect boundary of one turn (docs/design/m2-effects.md §3): the
 /// scheduler implements capability checks, `TurnBegin`, recording, replay of
 /// recorded results and execution. `ordinal` is the turn's operation ordinal.
@@ -752,11 +776,14 @@ impl TurnHost {
     fn gate(&self, what: &str) -> wasmtime::Result<Arc<dyn EffectGate>> {
         match &self.gate {
             Some(g) => Ok(g.clone()),
-            None => bail!("NOT_IMPLEMENTED: {what} is not available in this turn"),
+            None => bail!(CodedTrap::new(
+                ErrorCode::NotImplemented,
+                format!("{what} is not available in this turn")
+            )),
         }
     }
 
-    fn gate_failure(&mut self, e: GateError) -> wasmtime::Error {
+    pub(crate) fn gate_failure(&mut self, e: GateError) -> wasmtime::Error {
         match e {
             GateError::Host(msg) => self.host_failure(msg),
             GateError::HostRedactionFailure => wasmtime::Error::new(HostRedactionFailure),
@@ -764,7 +791,9 @@ impl TurnHost {
                 self.fatal = Some(RunError::Prerequisite(code));
                 wasmtime::format_err!("{code}")
             }
-            GateError::Diverged(msg) => wasmtime::format_err!("REPLAY_DIVERGED: {msg}"),
+            GateError::Diverged(msg) => {
+                wasmtime::Error::new(CodedTrap::new(ErrorCode::ReplayDiverged, msg))
+            }
             GateError::TurnTooLarge(msg) => wasmtime::Error::new(TurnTooLarge(msg)),
             GateError::BlobStoreFull(msg) => {
                 self.fatal = Some(RunError::BlobStoreFull(msg.clone()));
@@ -823,13 +852,13 @@ impl TurnHost {
             return Ok(Vec::new());
         }
         if self.blobs.is_none() {
-            bail!("NOT_IMPLEMENTED: blobs in messages are not available in this turn");
+            bail!(blobs::no_message_blobs());
         }
         let mut out = Vec::with_capacity(msg.blobs.len());
         for blob in &msg.blobs {
             match self.complete_ref(blob)? {
                 Some(full) => out.push(full),
-                None => bail!("{}", blobs::not_held(blob)),
+                None => bail!(blobs::not_held(blob)),
             }
         }
         Ok(out)
@@ -1150,7 +1179,7 @@ impl http_client::Host for TurnHost {
             // gate's to deny (recorded, BLOB_NOT_HELD).
             types::HttpBody::Blob(blob) => {
                 if self.blobs.is_none() {
-                    bail!("NOT_IMPLEMENTED: blob bodies are not available in this turn");
+                    bail!(blobs::no_blob_bodies());
                 }
                 // In `T`: received, created, or held (M26 §2).
                 match self.complete_ref(&blob)? {
