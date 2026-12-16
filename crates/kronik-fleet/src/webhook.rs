@@ -932,3 +932,49 @@ impl Sink for Webhook {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::validate_url;
+
+    /// A delivery carries events and their HMAC, so it goes to HTTPS, or to
+    /// HTTP on loopback only, and never to a URL with credentials or a
+    /// fragment: the `url` rule of `[[events.webhook]]` in the operations
+    /// guide.
+    #[test]
+    fn a_webhook_url_is_https_or_loopback_http_without_credentials_or_fragment() {
+        for url in [
+            "https://hooks.example.com/kronik",
+            "https://localhost/kronik",
+            "http://127.0.0.1:8080/kronik",
+            "http://localhost:8080/kronik",
+            "http://[::1]:9000/kronik",
+        ] {
+            assert_eq!(validate_url(url), Ok(()), "{url}");
+        }
+        for url in [
+            // Cleartext off loopback: by a name, and by a name that only
+            // looks like a loopback address.
+            "http://events.example.net",
+            "http://127.0.0.1.example.net/kronik",
+            // User info, on loopback too.
+            "https://user@hooks.example.com/",
+            "https://user:pass@hooks.example.com/kronik",
+            "http://user@localhost/kronik",
+            // A fragment.
+            "https://hooks.example.com/#x",
+            "https://hooks.example.com/kronik#x",
+            // Another scheme.
+            "ftp://hooks.example.com/kronik",
+        ] {
+            assert_eq!(validate_url(url), Err("webhook_config"), "{url}");
+        }
+        // No URL at all: no scheme, or a character a URL cannot hold.
+        for url in [
+            "hooks.example.com/kronik",
+            "https://hooks.example.com/kronik hook",
+        ] {
+            assert_eq!(validate_url(url), Err("webhook_url"), "{url}");
+        }
+    }
+}
