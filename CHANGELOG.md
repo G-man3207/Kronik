@@ -16,7 +16,8 @@ until the v1.0 compatibility promise takes effect.
   and takes about 1.9 µs and none. An erasure, a rotation or a new key
   through the daemon, and a new keystore copy on a shard node, are still
   seen at once. A keystore file replaced, or written by another process, is
-  seen within the second. See
+  seen within the second. A full key cache (4,096 keys) now drops its least
+  recently used key instead of every key. See
   [ADR 0198](docs/adr/0198-check-the-keystore-once-a-second.md) and
   [performance](docs/perf.md#a-keystore-check-per-sealed-value-issue-1915).
 

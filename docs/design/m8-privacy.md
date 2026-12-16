@@ -108,7 +108,8 @@ Concretely:
 | Replies (HTTP response body) | when the turn's output is recorded |
 
 - **Keys:** `key_for_sealing(subject, ..)` behind an in-memory cache of
-  unwrapped keys per subject (bounded, LRU). Erase and rotate invalidate it.
+  unwrapped keys per subject (4,096 keys; a full cache drops the least recently
+  used). Erase and rotate invalidate it.
   The nonce is 24 bytes from `Env::random_bytes` per value.
 - **SQL actor databases keep plaintext rows**, because SQLite must query
   them. Their protection is the erasure turn (§6), which deletes the rows,

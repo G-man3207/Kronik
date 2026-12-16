@@ -133,8 +133,10 @@ struct KeyCache {
     /// When `revision` was read, by the sealer's clock, and the keystore's
     /// [`Keystore::commits`] just before.
     checked: Option<(Duration, u64)>,
-    keys: BTreeMap<String, BTreeMap<u32, SubjectKey>>,
+    /// Each key with the use that touched it last.
+    keys: BTreeMap<String, BTreeMap<u32, (SubjectKey, u64)>>,
     key_count: usize,
+    uses: u64,
     newest: BTreeMap<String, u32>,
     /// The oldest version that is not erased: the one blobs use (ADR 0118).
     oldest: BTreeMap<String, u32>,
@@ -164,6 +166,65 @@ impl KeyCache {
             (Some(revision), Some((at, before)))
                 if revision.of(ks) && before == commits && now.saturating_sub(at) < RECHECK
         )
+    }
+    /// A cached key, which becomes the most recently used.
+    fn get(&mut self, subject: &str, version: u32) -> Option<SubjectKey> {
+        self.uses += 1;
+        let (key, used) = self.keys.get_mut(subject)?.get_mut(&version)?;
+        *used = self.uses;
+        Some(key.clone())
+    }
+    /// Caches `key` as the most recently used, in place of the least
+    /// recently used key when the cache is full.
+    fn insert(&mut self, subject: &str, key: &SubjectKey) {
+        self.uses += 1;
+        let used = self.uses;
+        if let Some((_, last)) = self
+            .keys
+            .get_mut(subject)
+            .and_then(|versions| versions.get_mut(&key.version))
+        {
+            *last = used;
+            return;
+        }
+        if self.key_count >= CACHE_KEYS {
+            self.evict();
+        }
+        let entry = (key.clone(), used);
+        if let Some(versions) = self.keys.get_mut(subject) {
+            versions.insert(key.version, entry);
+        } else {
+            self.keys
+                .insert(subject.to_owned(), BTreeMap::from([(key.version, entry)]));
+        }
+        self.key_count += 1;
+    }
+    /// Drops the least recently used key, found by a scan of the cache.
+    fn evict(&mut self) {
+        let Some((subject, version)) = self
+            .keys
+            .iter()
+            .flat_map(|(subject, versions)| {
+                versions
+                    .iter()
+                    .map(move |(version, (_, used))| (*used, subject, *version))
+            })
+            .min()
+            .map(|(_, subject, version)| (subject.clone(), version))
+        else {
+            return;
+        };
+        let Some(versions) = self.keys.get_mut(&subject) else {
+            return;
+        };
+        if versions.remove(&version).is_some() {
+            self.key_count -= 1;
+        }
+        if versions.is_empty() {
+            self.keys.remove(&subject);
+            self.newest.remove(&subject);
+            self.oldest.remove(&subject);
+        }
     }
 }
 
@@ -516,25 +577,8 @@ impl Sealer {
 
     fn cache_put(&self, subject: &str, key: &SubjectKey, revision: KeyRevision, sealing: bool) {
         let mut cache = lock(&self.cache);
-        if cache.key_count >= CACHE_KEYS {
-            cache.clear();
-        }
         cache.at(revision);
-        let added = if let Some(versions) = cache.keys.get_mut(subject) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = versions.entry(key.version) {
-                entry.insert(key.clone());
-                true
-            } else {
-                false
-            }
-        } else {
-            cache.keys.insert(
-                subject.to_owned(),
-                BTreeMap::from([(key.version, key.clone())]),
-            );
-            true
-        };
-        cache.key_count += usize::from(added);
+        cache.insert(subject, key);
         if sealing {
             if let Some(version) = cache.newest.get_mut(subject) {
                 *version = key.version;
@@ -555,14 +599,11 @@ impl Sealer {
             return Ok(key);
         }
         {
-            let cache = self.cache_at_revision(ks)?;
-            if let Some(version) = cache.newest.get(subject)
-                && let Some(key) = cache
-                    .keys
-                    .get(subject)
-                    .and_then(|versions| versions.get(version))
+            let mut cache = self.cache_at_revision(ks)?;
+            if let Some(version) = cache.newest.get(subject).copied()
+                && let Some(key) = cache.get(subject, version)
             {
-                return Ok(key.clone());
+                return Ok(key);
             }
         }
         self.load_sealing_key(ks, subject, fill, wall_ms)
@@ -596,13 +637,9 @@ impl Sealer {
             return Ok(KeyLookup::Missing);
         };
         {
-            let cache = self.cache_at_revision(&ks)?;
-            if let Some(key) = cache
-                .keys
-                .get(subject)
-                .and_then(|versions| versions.get(&version))
-            {
-                return Ok(KeyLookup::Found(key.clone()));
+            let mut cache = self.cache_at_revision(&ks)?;
+            if let Some(key) = cache.get(subject, version) {
+                return Ok(KeyLookup::Found(key));
             }
         }
         self.load_opening_key(&ks, subject, version)
@@ -720,14 +757,11 @@ impl Sealer {
             return Ok(key);
         }
         {
-            let cache = self.cache_at_revision(ks)?;
-            if let Some(version) = cache.oldest.get(subject)
-                && let Some(key) = cache
-                    .keys
-                    .get(subject)
-                    .and_then(|versions| versions.get(version))
+            let mut cache = self.cache_at_revision(ks)?;
+            if let Some(version) = cache.oldest.get(subject).copied()
+                && let Some(key) = cache.get(subject, version)
             {
-                return Ok(key.clone());
+                return Ok(key);
             }
         }
         let mut fresh = Zeroizing::new([0u8; 32]);
@@ -1581,6 +1615,33 @@ mod tests {
         assert_eq!(ks.revision().unwrap(), revision);
         assert_eq!(ks.stats().unwrap().keys, 1);
         assert_eq!(ks.stats().unwrap().erased, 0);
+    }
+
+    #[test]
+    fn a_full_key_cache_evicts_the_least_recently_used_key() {
+        let master = MasterKey::from_bytes([7; 32]).unwrap();
+        let ks = Arc::new(Keystore::open_memory(&master).unwrap());
+        let writer = Sealer::new(ks.clone());
+        writer.set_on(true);
+        let fill = counter_fill();
+        let values: Vec<pb::Sealable> = (0..=CACHE_KEYS)
+            .map(|subject| {
+                let mut value = val(Some(&format!("user:{subject}")), b"x");
+                writer.seal_value(&mut value, &fill, 1).unwrap();
+                value
+            })
+            .collect();
+        let reader = Sealer::new(ks.clone());
+        for value in &values[..CACHE_KEYS] {
+            assert!(reader.open(value).bytes().is_some());
+        }
+        assert!(reader.open(&values[0]).bytes().is_some());
+        assert!(reader.open(&values[CACHE_KEYS]).bytes().is_some());
+        let reads = ks.key_reads.load(Ordering::SeqCst);
+        assert!(reader.open(&values[0]).bytes().is_some());
+        assert_eq!(ks.key_reads.load(Ordering::SeqCst), reads);
+        assert!(reader.open(&values[1]).bytes().is_some());
+        assert_eq!(ks.key_reads.load(Ordering::SeqCst), reads + 1);
     }
 
     /// ADR 0123: a saved answer that goes back to its requester after one of
