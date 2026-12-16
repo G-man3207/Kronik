@@ -1324,8 +1324,9 @@ mod tests {
         })
     }
 
-    /// #1918: context added to a divergence on its way out of the guest
-    /// does not turn its code into `TURN_FAILED`.
+    /// #1918: a divergence carries its code as a typed cause, and with
+    /// context added on its way out of the guest it is still
+    /// `REPLAY_DIVERGED`, with its message.
     #[test]
     fn a_divergence_keeps_its_code_under_added_context() {
         let e = bare_host()
@@ -1333,12 +1334,34 @@ mod tests {
                 "effect 2 (http) differs from the recorded request".into(),
             ))
             .context("the http-client call failed");
+        assert_eq!(
+            e.downcast_ref::<CodedTrap>().map(|t| t.code),
+            Some(ErrorCode::ReplayDiverged)
+        );
         let outcome = classify_error(&e, false);
         assert_eq!(outcome.kind, pb::OutcomeKind::Trap as i32, "{outcome:?}");
         assert_eq!(outcome.error_code, "REPLAY_DIVERGED");
         assert_eq!(
             outcome.message,
             "REPLAY_DIVERGED: effect 2 (http) differs from the recorded request"
+        );
+    }
+
+    /// A turn that hit its memory limit is a memory-limit failure whatever
+    /// code its trap carries, as it was before the code was typed (#1918).
+    #[test]
+    fn a_coded_trap_after_the_memory_limit_is_a_memory_limit_failure() {
+        let e = wasmtime::Error::new(CodedTrap::new(ErrorCode::BlobQuotaExceeded, "why"));
+        let outcome = classify_error(&e, true);
+        assert_eq!(
+            outcome.kind,
+            pb::OutcomeKind::MemoryLimit as i32,
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.error_code, "TURN_FAILED");
+        assert_eq!(
+            outcome.message,
+            "memory limit reached, then: BLOB_QUOTA_EXCEEDED: why"
         );
     }
 

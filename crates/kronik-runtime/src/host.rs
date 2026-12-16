@@ -323,10 +323,13 @@ pub(crate) struct HostRedactionFailure;
 #[error("TURN_TOO_LARGE: {0}")]
 pub(crate) struct TurnTooLarge(pub(crate) String);
 
-/// A typed trap cause that carries the turn's outcome code: the turn's
-/// classification reads the code by downcast, so context added on the way
-/// out of the guest, or a reworded message, cannot change it (#1918). Its
-/// text is `CODE: message`, which the outcome keeps.
+/// A typed trap cause that carries the turn's outcome code (#1918): the
+/// turn's classification reads the code by downcast, wherever the cause is
+/// in the error's chain, and not from how a message begins, so a reworded or
+/// re-rendered message cannot change it. Its text is `CODE: message`, which
+/// the outcome keeps. Only for the codes a trap records this way:
+/// `NOT_IMPLEMENTED`, `BLOB_NOT_HELD`, `BLOB_QUOTA_EXCEEDED` and
+/// `REPLAY_DIVERGED`.
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
 pub(crate) struct CodedTrap {
