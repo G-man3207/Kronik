@@ -523,49 +523,37 @@ step_foreign() {
     # owns (the key source), and a restore as root that gives up root before it
     # writes. With require, a host that cannot run them fails here instead of
     # leaving them absent from every run.
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib sys::tests
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh sys::tests -p kronik-foreign --lib
     # A microVM's busy cgroup is killed before its jail is removed (#1338): the
     # test makes a cgroup of its own, which needs root.
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib microvm::tests::a_busy_cgroup_is_killed_before_its_jail_is_removed
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh microvm::tests::a_busy_cgroup_is_killed_before_its_jail_is_removed -p kronik-foreign --lib
     # A new actor of the name, after a declaration change, reclaims that busy
     # cgroup before it starts (#1498): the test makes a threaded cgroup, as root.
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib supervisor::tests::a_new_actor_of_the_name_reclaims_a_busy_microvm_first
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh supervisor::tests::a_new_actor_of_the_name_reclaims_a_busy_microvm_first -p kronik-foreign --lib
     # The startup sweep goes past a leftover microVM it cannot reclaim, killing
     # the VMMs after it, and holds back only that actor's name (#1499): the
     # tests put a process in a cgroup and make a threaded one, as root.
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib microvm::tests::stale_ownership_state_cannot_target_the_daemon_cgroup_or_stop_the_sweep
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-foreign --lib supervisor::tests::a_leftover_the_startup_sweep_keeps_holds_back_its_actor_only
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh microvm::tests::stale_ownership_state_cannot_target_the_daemon_cgroup_or_stop_the_sweep -p kronik-foreign --lib
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh supervisor::tests::a_leftover_the_startup_sweep_keeps_holds_back_its_actor_only -p kronik-foreign --lib
     # A microVM guest's final flush returns a failed writeback (#1483): the
     # test mounts a drive on a loop device that cannot write back, as root.
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-guest-init --lib sys::tests::a_flush_whose_writeback_fails_returns_the_error
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --bin kronik data_directory_tests
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh sys::tests::a_flush_whose_writeback_fails_returns_the_error -p kronik-guest-init --lib
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh data_directory_tests -p kronik --bin kronik
     # A root client's refusal of a swapped API socket in a directory that
     # another user owns: it needs root and a second uid.
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --bin kronik cli::http::tests::root_
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh cli::http::tests::root_ -p kronik --bin kronik
     # `serve --rootless` fails closed as root, which docs/guides/security.md
     # and ADR 0060 rely on. Its test skips on a non-root host, so run it here
     # and fail when libtest did not run it: a filter that matches nothing
     # exits 0.
-    local privilege_log
-    privilege_log="$(mktemp)"
-    if ! KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik \
-        --test serve_privilege serve_rootless_refuses_to_run_as_root \
-        -- --test-threads=1 2>&1 | tee "$privilege_log"; then
-        rm -f "$privilege_log"
-        return 1
-    fi
-    if ! grep -Eq '^test serve_rootless_refuses_to_run_as_root \.\.\. ok$' "$privilege_log"; then
-        rm -f "$privilege_log"
-        echo "error: serve_rootless_refuses_to_run_as_root did not run" >&2
-        return 1
-    fi
-    rm -f "$privilege_log"
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik-privacy --lib key_source::tests
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh serve_rootless_refuses_to_run_as_root \
+        -p kronik --test serve_privilege -- --test-threads=1
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh key_source::tests -p kronik-privacy --lib
     # `kronik restore` as root into the nonroot service's directory, with the
     # real drop of privileges: it needs root, a second uid and a private
     # mount namespace in which /etc is a small tree the test writes with that
     # user (no copy of the host's /etc).
-    KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --bin kronik restore::tests
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh restore::tests -p kronik --bin kronik
     KRONIK_FOREIGN_TESTS=require cargo test --locked -p kronik --test restore_drop
     # Cluster members under the nonroot service (#1078): `cluster init` and
     # `join` as root over that user's directories, and two members as
