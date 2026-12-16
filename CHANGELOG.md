@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI keeps a resend completed when the list reload after it fails
+  (#1940).** A real resend that succeeds reloads the Dead letters list. When
+  that reload failed while the letter was still open, the page contradicted
+  the result it had just shown: an HTTP error made the status line say
+  "Operation failed", a closed connection said the resend **may have been
+  sent**, and Refresh during the reload said that the resend failed, with the
+  browser's cancellation message as the error. The reload's failure is now
+  reported as its own: its error is shown and takes focus, and the result, the
+  note under the button and the status line still say that the resend
+  completed. A reload that Refresh cancels shows no error. See
+  [[oidc] and the embedded UI](docs/guides/operations.md#oidc-and-the-embedded-ui).
+
 - **The admin UI says a real mutation "may have been sent" when its success
   answer cannot be read (#1939).** A real approve, promote or resend answered
   with a 2xx status and a body that is not JSON, such as a proxy's page or a
