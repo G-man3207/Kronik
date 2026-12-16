@@ -503,6 +503,18 @@ class ProposeTest(ActionTest):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("The summary of proposal `p-1` could not be read: `EXIT`: `kronik diff show p-1 --summary` exited with 101", self.gh.comments[0]["body"])
 
+    def test_summary_error_is_kroniks_own(self):
+        # A message that spans lines can embed an `error:` or a `hint:` line:
+        # the code is the header's, the hint the one after the message.
+        scen = scenario(diff_error="UNAVAILABLE", error_message="first line\nerror: INTERNAL: embedded\nhint:  embedded")
+        p, _ = self.run_action("propose", scen)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = self.gh.comments[0]["body"]
+        self.assertIn("could not be read: `UNAVAILABLE`: first line", body)
+        self.assertNotIn("INTERNAL", body)
+        self.assertIn("Hint: a hint", body)
+        self.assertNotIn("Hint: embedded", body)
+
     def test_summary_error_address_not_posted(self):
         scen = scenario(
             diff_error="UNAVAILABLE",

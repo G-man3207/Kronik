@@ -304,11 +304,14 @@ def kronik(*args, as_json=True):
         relay.join(5)
     if not as_json:
         if p.returncode:
+            # kronik's error block is `error: CODE: message`, then `hint:  ...`. A message
+            # that spans lines can embed either: the code is the first `error:` line's, the
+            # hint the last `hint:` line's.
             stderr = "".join(kept)
             errors = re.findall(r"^error: ([A-Z0-9_]+): (.*)$", stderr, re.M)
             hints = re.findall(r"^hint:  (.*)$", stderr, re.M)
             if errors:
-                code, message = errors[-1]
+                code, message = errors[0]
                 raise KronikError(code, message, hints[-1] if hints else "")
             raise KronikError("EXIT", f"`{shlex.join(argv)}` exited with {p.returncode}")
         return p.stdout
