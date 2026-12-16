@@ -503,7 +503,9 @@ failed, or may have been sent, and a failure moves focus to the error.
 A connection that closes before the answer, as when a proxy times out while
 a promotion catches up or the daemon restarts, is one whose request may have
 reached the server: the browser reports it like a refused connection, and the
-UI cannot tell the two apart. A real mutation with such an answer is reported
+UI cannot tell the two apart. A success status (2xx) whose body is not JSON,
+such as a proxy's page or a body cut short, is an answer that cannot be read
+and says no more. A real mutation with either answer is reported
 as one that **may have been sent**, never as not sent and never with "try
 again". The status line and the error name the view to refresh for its
 status: this proposal for an approval or a promotion, the Dead letters view

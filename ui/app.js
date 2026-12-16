@@ -252,7 +252,7 @@
       if (error.name === "AbortError") throw error;
       // fetch rejects alike for a refused connection and for a socket closed
       // while the answer was pending: `unanswered` lets a real mutation say so (#1909).
-      throw Object.assign(new Error("The API could not be reached. Check the connection and try again."), { unanswered: true });
+      throw Object.assign(new Error("The API could not be reached. Check the connection and try again."), { unanswered: "the API did not answer" });
     }
     let data = null;
     if (response.status !== 204) {
@@ -260,7 +260,9 @@
         if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
         // No code to read: a 401 or 403 here is an auth failure.
         if ((response.status === 401 || response.status === 403) && version === authVersion) clearAuth();
-        throw new Error(`The API returned an invalid JSON response (HTTP ${response.status}).`);
+        const error = new Error(`The API returned an invalid JSON response (HTTP ${response.status}).`);
+        if (response.ok) error.unanswered = `its answer (HTTP ${response.status}) could not be read`;
+        throw error;
       }
     }
     if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
@@ -357,12 +359,12 @@
   // No answer is not "was not sent": the server may have made the change. The
   // page says so, and `refresh` names the view that shows whether it ran. An
   // HTTP error is a recorded failure (#1909).
-  function lostAnswer(label, refresh) {
+  function lostAnswer(label, refresh, why) {
     const note = `${label} may have been sent. ${refresh}`;
     return {
       note,
       status: `${note} See the error above.`,
-      error: new Error(`${label} may have been sent: the API did not answer, so the server may have made the change. ${refresh}`),
+      error: new Error(`${label} may have been sent: ${why}, so the server may have made the change. ${refresh}`),
     };
   }
 
@@ -441,7 +443,7 @@
           // and keeps its retry (#1909).
           if (!body.dry_run && error.unanswered) {
             completed = true;
-            const lost = lostAnswer(label, options.refresh);
+            const lost = lostAnswer(label, options.refresh, error.unanswered);
             if (form.isConnected) {
               report(lost.error);
               $("status").textContent = lost.status;

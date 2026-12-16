@@ -90,9 +90,11 @@ syntax-checks `ui/app.js` and runs the admin UI's Node+Chrome test scripts
 `scripts/test-ui-approve-diff.cjs`, `scripts/test-ui-oidc-refusal.cjs`,
 `scripts/test-ui-fork-turn-link.cjs`, `scripts/test-ui-cluster-null.cjs` and
 `scripts/test-ui-stale-response.cjs`),
-which drive a real Chrome over CDP; it
-needs Node.js 22.20 or later, and a Chrome at `/usr/bin/google-chrome`
-unless `KRONIK_CHROME` names another binary. The `s3` step runs the
+which drive a real Chrome over CDP and check some states with axe-core; it
+needs Node.js 22.20 or later with npm and network access, since it installs
+`ui/`'s pinned packages (`npm ci --prefix ui`, which downloads no browser),
+and a Chrome at `/usr/bin/google-chrome` unless `KRONIK_CHROME` names
+another binary. The `s3` step runs the
 S3 variants of the shipping, restore, blob and audit-sink tests (every test
 with `s3` in its name in `kronik-ship`'s `ship` and `blobs` and
 `kronik-otel`'s `audit_export`) against moto's S3 server in Docker

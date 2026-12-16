@@ -559,7 +559,7 @@
 10 89bb5ee7939ae7835224 scripts/test-ui-paging-end.cjs
 3 50cc866e647e69b714b2 scripts/test-ui-paging-focus.cjs
 28 e6389099a36453cd1e9b scripts/test-ui-proposal-view.cjs
-14 a1d626fc3d132f94e25b scripts/test-ui-session-retry.cjs
+11 da812732f634cb76592b scripts/test-ui-session-retry.cjs
 61 666cb873a6fb91796f02 scripts/test-ui-stale-response.cjs
 2 4465facaa821f96987ab scripts/tests/test_benchmark_single_node.py
 4 cac63cb10be327e40272 scripts/tests/test_build_microvm_tools.py

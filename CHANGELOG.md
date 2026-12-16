@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI says a real mutation "may have been sent" when its success
+  answer cannot be read (#1939).** A real approve, promote or resend answered
+  with a 2xx status and a body that is not JSON, such as a proxy's page or a
+  body cut short, was reported as a plain failure, "The API returned an
+  invalid JSON response", and its button was enabled again, although the
+  server may have made the change: a second click or Enter could repeat it.
+  It is now reported like an answer the connection lost (#1909): the status
+  line and the error say the change **may have been sent** and name the view
+  to refresh, and the form is not offered again until that view is
+  refreshed. A dry run keeps its error and its retry. See
+  [[oidc] and the embedded UI](docs/guides/operations.md#oidc-and-the-embedded-ui).
+
 - **Audit scrubbing and metrics build the secret-scrub matcher once per
   secrets publication, not once per record or field (#1938).** A page of
   `GET /v1/audit` (`kronik audit show`) built an output matcher from the
