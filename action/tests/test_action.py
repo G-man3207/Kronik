@@ -515,6 +515,17 @@ class ProposeTest(ActionTest):
         self.assertIn("Hint: a hint", body)
         self.assertNotIn("Hint: embedded", body)
 
+    def test_summary_stall_is_a_notice(self):
+        # The read is bounded like every call, and its TIMEOUT is no verdict either.
+        scen = scenario()
+        scen["diff"]["sleep"] = 30
+        p, _ = self.run_action("propose", scen, timeout="1s")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = self.gh.comments[0]["body"]
+        self.assertIn("could not be read: `TIMEOUT`: `kronik diff show p-1 --summary` did not finish within 2 s", body)
+        self.assertIn("Hint: The daemon did not answer in time", body)
+        self.assertEqual(self.gh.check_runs[-1]["conclusion"], "success")
+
     def test_summary_error_address_not_posted(self):
         scen = scenario(
             diff_error="UNAVAILABLE",
@@ -777,14 +788,18 @@ class PromoteTest(ActionTest):
 
     def test_summary_read_failure_does_not_stop_promotion(self):
         # #1912: the summary is shown, not decided on.
-        p, calls = self.promote(scenario("allow", diff_error="UNAVAILABLE"))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff", "promote"])
-        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "allow", "status": "promoted"})
-        summary = (self.tmp / "summary.md").read_text()
-        self.assertIn("The summary of proposal `p-1` could not be read: `UNAVAILABLE`: UNAVAILABLE happened", summary)
-        self.assertIn("Hint: a hint", summary)
-        self.assertIn("epoch 3, lsn 7", summary)
+        for outcome, approvals, approve in (("allow", [], []), ("require_approval", [self.approval("bob")], ["approve"])):
+            with self.subTest(outcome=outcome):
+                self.gh.approvals = approvals
+                p, calls = self.promote(scenario(outcome, diff_error="UNAVAILABLE"))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff", *approve, "promote"])
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": outcome, "status": "promoted"})
+                self.assertIn("::notice::Kronik: the summary of proposal p-1 could not be read", p.stdout)
+                summary = (self.tmp / "summary.md").read_text()
+                self.assertIn("The summary of proposal `p-1` could not be read: `UNAVAILABLE`: UNAVAILABLE happened", summary)
+                self.assertIn("Hint: a hint", summary)
+                self.assertIn("epoch 3, lsn 7", summary)
 
     def test_promote_error_fails(self):
         p, _ = self.promote(scenario("allow", promote_error="PROPOSAL_STALE"))
