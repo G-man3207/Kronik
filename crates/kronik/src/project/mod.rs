@@ -64,10 +64,10 @@ pub struct BuildArgs {
 
 /// A local error from `init`, `build` and `test-host`.
 ///
-/// Human output matches [`crate::cli::report_error`]: the stable code, the
-/// message, a hint (the code's default when none was set) and the
-/// documentation command. `--json` prints the standard error object, using
-/// that same default hint.
+/// It is printed by [`crate::cli::report_error`], as other commands print
+/// their errors: the stable code, the message, a hint (the code's default
+/// when none was set) and the documentation command. `--json` prints the
+/// standard error object, using that same default hint.
 #[derive(Debug)]
 pub struct Failure {
     code: ErrorCode,
@@ -150,10 +150,7 @@ fn report<T: Serialize>(
 ) -> ExitCode {
     match result {
         Ok(out) => emit(out, json, human),
-        Err(f) if json => {
-            println!("{}", f.api_error().to_json());
-            ExitCode::FAILURE
-        }
+        Err(f) if json => crate::cli::report_error(true, &f.api_error()),
         Err(f) => crate::cli::report_error(false, &f.human_error()),
     }
 }
