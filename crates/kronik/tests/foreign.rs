@@ -767,6 +767,139 @@ fn foreign_actors_end_to_end() {
     assert!(!serve_log.contains(SECRET));
 }
 
+/// #1932: the export and mutation matrices (`audit.rs`, `mutations.rs`)
+/// drive foreign add and remove only to a refusal. Here both succeed, each
+/// after a dry run: the log holds one `ForeignActor` record apiece with the
+/// operator's reason, and the audit export has their lines at those LSNs,
+/// in the same order.
+#[test]
+fn a_successful_add_and_remove_are_audited_in_the_log_and_the_export() {
+    if !should_run() {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("kronik-m28-foreign-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
+        .keep();
+    let _cleanup = Cleanup(dir.clone());
+    let sink = dir.join("audit");
+    let d = Daemon::start_config(
+        &dir,
+        &[],
+        &format!(
+            "[audit]\nsink = \"file://{}/\"\ninterval = \"100ms\"\nmax_hold = \"30d\"\n",
+            sink.display()
+        ),
+    );
+    let (caller, add_reason, remove_reason) = (
+        "unix:uid=0",
+        "audit test: add echo",
+        "audit test: remove echo",
+    );
+    let image = format!("oci-layout:{}", layout().canonicalize().unwrap().display());
+    let add = json!({"name": "echo", "image": image, "port": 8080, "reason": add_reason});
+    let mut dry_add = add.clone();
+    dry_add["dry_run"] = json!(true);
+    d.ok("POST", "/v1/foreign", dry_add);
+    let added = d.ok("POST", "/v1/foreign", add)["foreign"].clone();
+    assert_eq!(added["status"]["state"], "running", "{added}");
+    d.ok(
+        "DELETE",
+        "/v1/foreign/echo",
+        json!({"reason": remove_reason, "dry_run": true}),
+    );
+    let removed = d.ok(
+        "DELETE",
+        "/v1/foreign/echo",
+        json!({"reason": remove_reason}),
+    )["removed"]
+        .clone();
+    let (add_lsn, remove_lsn) = (
+        added["lsn"].as_u64().unwrap(),
+        removed["lsn"].as_u64().unwrap(),
+    );
+    d.wait_until("the audit export of the remove", |d| {
+        d.ok("GET", "/v1/export", Value::Null)["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "audit" && s["cursor"].as_u64() >= Some(remove_lsn))
+    });
+
+    let records: Vec<pb::ForeignActor> = common::log_records(&dir)
+        .into_iter()
+        .filter_map(|r| match r {
+            kronik_proto::Record::ForeignActor(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    let records: Vec<_> = records
+        .iter()
+        .map(|f| {
+            let (reason, token) = f
+                .audit
+                .as_ref()
+                .map_or(("", ""), |a| (a.reason.as_str(), a.token_id.as_str()));
+            (f.op, f.name.as_str(), reason, token)
+        })
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (pb::ForeignOp::Add as i32, "echo", add_reason, caller),
+            (pb::ForeignOp::Remove as i32, "echo", remove_reason, caller),
+        ]
+    );
+
+    let index: Value =
+        serde_json::from_slice(&std::fs::read(layout().join("index.json")).unwrap()).unwrap();
+    let digest = &index["manifests"][0]["digest"];
+    let lines: Vec<kronik_otel::audit::Line> = kronik_otel::sink::files(&sink)
+        .unwrap()
+        .iter()
+        .flat_map(|file| {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let lines: Vec<_> = lines
+        .iter()
+        .filter(|l| l.kind == "foreign_actor")
+        .map(|l| {
+            (
+                l.action.as_str(),
+                l.lsn,
+                l.reason.as_str(),
+                l.token_id.as_str(),
+                Value::Object(l.details.clone()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (
+                "foreign.add",
+                Some(add_lsn),
+                add_reason,
+                caller,
+                json!({"name": "echo", "image": digest, "port": 8080, "secrets": []}),
+            ),
+            (
+                "foreign.remove",
+                Some(remove_lsn),
+                remove_reason,
+                caller,
+                json!({"name": "echo"}),
+            ),
+        ]
+    );
+}
+
 /// The values behind `secret/payments#stripe`, by KV version.
 const LINKED: [&str; 3] = [
     "linked-one-5f3a9c21e7b04d68",
