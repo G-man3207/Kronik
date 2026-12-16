@@ -120,3 +120,35 @@ encoding of a request that it was given by field names. It replaces the sample
 encoded by hand, and the job fails when the two no longer agree. Two things are
 not covered: the sample has no metrics, and the Collector is reached over plain
 HTTP on loopback, not over https.
+
+## Amendment 2026-12-16: encoded header values (#1933)
+
+`headers_env` takes the format of `OTEL_EXPORTER_OTLP_HEADERS`, which is W3C
+Baggage without properties: the text is split at the commas and each pair at
+its first `=`, and then the value is percent-decoded. Kronik split the text but
+sent each value as written, so a comma could not be part of a value. It now
+decodes the value: `%2C` is a comma, `%25` a `%`, and `+` stays a plus, because
+a value is not a form. A key is not decoded. A value with a malformed escape,
+with bytes that are not UTF-8 once decoded, or with a byte that a header cannot
+carry (a CR or LF) stops the start. The error names the variable and the pair's
+position, as for a pair without `=`, and never the value, which is usually a
+credential.
+
+The audit webhook's `[audit] headers_env` goes through the same parser, so its
+values are decoded too: one format for both variables. That is the
+compatibility decision. A value that holds a literal `%` must now be written
+`%25`; otherwise the start fails with the error above, or the value changes
+when the `%` is followed by two hex digits. The release notes say so.
+
+## Amendment 2026-12-16: dated `Retry-After` (#1933)
+
+RFC 9110 allows seconds or an HTTP-date, and a recipient accepts the date in
+three forms. Kronik read seconds only, so a collector that named a date was
+retried on the ordinary backoff, sometimes sooner than it asked. The date is
+now parsed with `httpdate`, which is already in the tree through hyper, so no
+crate is added to the build. The wait is counted from the wall time of
+`Env::clock` when the answer came (ADR 0004). A date that is not later than
+that asks for no wait of its own: the ordinary backoff applies, as without the
+header, so a collector whose clock runs behind is not retried at once in a
+loop. The trace export, the audit webhook and the event webhooks share this
+function. Every wait is still cut to an hour (`MAX_RETRY_AFTER`).

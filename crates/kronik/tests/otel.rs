@@ -615,9 +615,10 @@ fn refusing_s3(allow_listing: bool) -> String {
 }
 
 /// Review M9: what the daemon logs never holds credential text: not a
-/// malformed `headers_env` pair, not a rejected endpoint's userinfo, path
-/// or query, not an S3 store's error body. The log names the variable,
-/// the scheme and host, and a classified code instead.
+/// malformed `headers_env` pair or value of OTLP or the audit webhook
+/// (#1933), not a rejected endpoint's userinfo, path or query, not an S3
+/// store's error body. The log names the variable, the scheme and host, and
+/// a classified code instead.
 #[test]
 fn credentials_never_reach_the_daemons_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -627,16 +628,31 @@ fn credentials_never_reach_the_daemons_log() {
         d
     };
 
-    let log = serve_fails(
-        &sub("headers"),
-        "[otel]\nendpoint = \"http://127.0.0.1:4318\"\nheaders_env = \"KRONIK_TEST_HEADERS\"\n",
-        &[(
-            "KRONIK_TEST_HEADERS",
-            &format!("x-team=a,authorization: Bearer {NEEDLE}"),
-        )],
-    );
-    assert!(log.contains("KRONIK_TEST_HEADERS"), "{log}");
-    assert!(!log.contains(NEEDLE), "{log}");
+    for (name, section, headers) in [
+        (
+            "headers",
+            "[otel]\nendpoint = \"http://127.0.0.1:4318\"",
+            format!("x-team=a,authorization: Bearer {NEEDLE}"),
+        ),
+        (
+            "otel-value",
+            "[otel]\nendpoint = \"http://127.0.0.1:4318\"",
+            format!("x-team=a,authorization=Bearer%zz{NEEDLE}"),
+        ),
+        (
+            "audit-value",
+            "[audit]\nsink = \"http://127.0.0.1:4318/audit\"\nmax_hold = \"30d\"",
+            format!("x-team=a,authorization=Bearer {NEEDLE}%0D%0Ax-injected: 1"),
+        ),
+    ] {
+        let log = serve_fails(
+            &sub(name),
+            &format!("{section}\nheaders_env = \"KRONIK_TEST_HEADERS\"\n"),
+            &[("KRONIK_TEST_HEADERS", &headers)],
+        );
+        assert!(log.contains("KRONIK_TEST_HEADERS: header 2"), "{log}");
+        assert!(!log.contains(NEEDLE), "{log}");
+    }
 
     let log = serve_fails(
         &sub("endpoint"),

@@ -834,7 +834,7 @@ stays the same when it is replayed again.
 | `interval` | `"5s"` | A batch smaller than `batch_spans` waits this long for more | |
 | `metrics_interval` | `"60s"` | How often metrics are pushed | |
 | `batch_spans` | `512` | At most this many log records per request (and at most 4 MiB of them; a larger record goes alone) | |
-| `headers_env` | none | The environment variable holding extra headers, `key=value,…` (as `OTEL_EXPORTER_OTLP_HEADERS`); with it, `http://` is refused unless the host is loopback | |
+| `headers_env` | none | The environment variable holding extra headers, `key=value,…` (as `OTEL_EXPORTER_OTLP_HEADERS`: each value is percent-decoded, so a comma in a value is `%2C` and a `%` is `%25`); with it, `http://` is refused unless the host is loopback | |
 
 ### [audit]
 
@@ -845,7 +845,7 @@ stays the same when it is replayed again.
 | `batch_records` | `500` | At most this many log records per delivery (and at most 4 MiB of them; a larger record goes alone) | |
 | `interval` | `"1s"` | A smaller batch waits this long for more | |
 | `file_max_bytes` | `"64MiB"` | A directory sink starts a new file at this size | |
-| `headers_env` | none | The environment variable holding a webhook's extra headers, `key=value,…` | |
+| `headers_env` | none | The environment variable holding a webhook's extra headers, `key=value,…` with percent-decoded values, as `[otel] headers_env` | |
 | `from` | `"start"` | Where a first export starts: `"start"` (the first retained record) or `"now"` | |
 | `max_hold` | `"0s"` | Retention ignores the audit hold once it is older (`"0s"`: no cap) | |
 | `hold_release` | `"2x"` | Retention ignores the hold below this much free disk: a multiple of `[log] disk_reserve`, or a size. With a sink it must be above `disk_reserve` unless `max_hold` is set (so `disk_reserve = "0B"` needs a size here) | |

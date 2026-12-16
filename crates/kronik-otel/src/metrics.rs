@@ -194,7 +194,7 @@ pub async fn push_loop(
             original.clone(),
         )
         .await;
-        let delivery = crate::traces::otlp_delivery(resp, |b| {
+        let delivery = crate::traces::otlp_delivery(resp, node.env().clock.wall_ms(), |b| {
             ExportMetricsServiceResponse::decode(b)
                 .ok()
                 .and_then(|r| r.partial_success)

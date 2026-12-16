@@ -2241,6 +2241,7 @@ dependencies = [
  "blake3",
  "bytes",
  "http",
+ "httpdate",
  "kronik-core",
  "kronik-effects",
  "kronik-log",

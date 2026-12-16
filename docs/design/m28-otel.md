@@ -42,7 +42,7 @@ Fixes to the export follower and traces:
   rewind past open turns, which would refuse almost every rewind of a busy
   node. Limit: a turn begun before the first retained record and still
   open or kept there is unknown.
-- A malformed `headers_env` pair is reported by the variable and
+- A malformed `headers_env` pair or value is reported by the variable and
   its position, a rejected `[otel] endpoint` by scheme and host, and S3
   failures (audit sink log and status, `audit verify`) by a classified code
   (`s3_forbidden`, `s3_not_found`, …), never by their text.
@@ -383,11 +383,20 @@ under their own purpose (§3.1).
   - 2xx advances the cursor.
   - 400 (the collector refused the batch) is logged and skipped, with
     `kronik_export_dropped_total{stream="traces"}`.
-  - 429 and 5xx are retried, honouring `Retry-After`.
+  - 429 and 5xx are retried, honouring `Retry-After` (#1933): seconds, or
+    an HTTP-date in any of the three forms RFC 9110 has a recipient
+    accept, counted from the wall time of `env.clock` when the answer came.
+    A date that is not later asks for no wait of its own: the backoff
+    applies. Either wait is cut to an hour.
 - **Settings:**
   - `[otel] headers_env` names an environment variable that holds extra
     headers (`key=value,…`, as `OTEL_EXPORTER_OTLP_HEADERS`). Credentials
-    stay out of the config file.
+    stay out of the config file. As there (W3C Baggage, #1933), the text
+    is split at the commas and each pair at its first `=`, and then the
+    value is percent-decoded: `a%2Cb` is `a,b`, a literal `%` is `%25`, and
+    `+` stays a plus. A malformed escape, a value that is not UTF-8 once
+    decoded, or one with a byte a header cannot carry (a CR or LF) stops
+    the start, reported by the variable and the pair's position.
   - `https://` endpoints use the native roots.
   - `http://` to a host that is not loopback is refused at config check when
     `headers_env` is set: the headers usually carry credentials.
@@ -690,7 +699,8 @@ frozen, and the lines in them are `kronik.audit/v3`.
   - 4xx other than 408 and 429 stops the export with
     `kronik_export_errors_total{stream="audit"}` and a warning. It retries
     with backoff, because dropping audit lines is never automatic.
-  - Credentials come from `[audit] headers_env`, as for OTLP.
+  - Credentials come from `[audit] headers_env`, as for OTLP: the same
+    format, percent-decoded the same way (§3.6).
   - `http://` is allowed only to a loopback address.
 - **Object storage:** `s3://bucket/prefix` with `[audit] endpoint`, using
   `kronik-ship`'s `Remote` and the same `AWS_*` credentials/ring provider.

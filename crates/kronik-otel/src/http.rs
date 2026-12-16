@@ -107,9 +107,14 @@ pub fn env_headers(var: Option<&str>) -> Result<Vec<(String, String)>, String> {
     parse_headers(var, &text)
 }
 
-/// `text` as `key=value,…`. An error names the variable and the pair's
-/// position, never its text: it is usually a credential, and the error
-/// reaches the daemon's log (review M9).
+/// `text` as `key=value,…`, split at the commas and each pair at its first
+/// `=`; then the value is percent-decoded, as OTLP's W3C Baggage format has
+/// it: `a%2Cb` is `a,b`, `%25` a literal `%`, and `+` stays a plus. A value
+/// that does not decode to text a header can carry (a malformed escape,
+/// bytes that are not UTF-8, a CR or LF) is refused, as a pair without `=`
+/// is: every POST with it would fail. An error names the variable and the
+/// pair's position, never its text: it is usually a credential, and the
+/// error reaches the daemon's log (review M9).
 fn parse_headers(var: &str, text: &str) -> Result<Vec<(String, String)>, String> {
     text.split(',')
         .filter(|p| !p.trim().is_empty())
@@ -118,18 +123,43 @@ fn parse_headers(var: &str, text: &str) -> Result<Vec<(String, String)>, String>
             let (k, v) = p
                 .split_once('=')
                 .ok_or_else(|| format!("${var}: header {} is not key=value", i + 1))?;
-            Ok((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            let v = kronik_core::http::percent_decode(v.trim(), false)
+                .filter(|v| http::HeaderValue::from_str(v).is_ok())
+                .ok_or_else(|| {
+                    format!(
+                        "${var}: header {} has an invalid percent-encoded value",
+                        i + 1
+                    )
+                })?;
+            Ok((k.trim().to_ascii_lowercase(), v))
         })
         .collect()
 }
 
-/// `Retry-After` in seconds.
-pub fn retry_after(resp: &HttpResponse) -> Option<Duration> {
-    resp.headers
+/// `Retry-After`: delay-seconds, or an HTTP-date in any of its three forms
+/// counted from `now_ms`, the wall time of the node's clock when the answer
+/// came. A date that is not after `now_ms` asks for no wait of its own: the
+/// caller backs off as without the header.
+pub fn retry_after(resp: &HttpResponse, now_ms: u64) -> Option<Duration> {
+    let value = resp
+        .headers
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
-        .and_then(|(_, v)| v.trim().parse().ok())
-        .map(Duration::from_secs)
+        .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))?
+        .1
+        .trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    let date_ms = date
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .saturating_mul(1000);
+    date_ms
+        .checked_sub(now_ms)
+        .filter(|wait| *wait > 0)
+        .map(Duration::from_millis)
 }
 
 /// `scheme://host[:port]` of a URL: no user, password, path or query,
@@ -216,15 +246,61 @@ mod tests {
         assert!(!is_loopback("http://10.0.0.1"));
     }
 
+    fn busy(retry_after: &str) -> HttpResponse {
+        HttpResponse {
+            status: 429,
+            headers: vec![("Retry-After".into(), retry_after.into())],
+            body: Bytes::new(),
+        }
+    }
+
     #[test]
     fn retry_after_is_seconds() {
-        let resp = |v: &str| HttpResponse {
-            status: 429,
-            headers: vec![("Retry-After".into(), v.into())],
-            body: Bytes::new(),
+        assert_eq!(retry_after(&busy("7"), 0), Some(Duration::from_secs(7)));
+        assert_eq!(
+            retry_after(&busy(" 7 "), u64::MAX),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(retry_after(&busy("0"), 0), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_retry_after_date_counts_from_the_clock() {
+        const OCT_21_2015_07_28_00_GMT_MS: u64 = 1_445_412_480_000;
+        let imf_fixdate = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let rfc_850 = "Wednesday, 21-Oct-15 07:28:00 GMT";
+        let asctime = "Wed Oct 21 07:28:00 2015";
+        for date in [imf_fixdate, rfc_850, asctime] {
+            let after = |now_ms| retry_after(&busy(date), now_ms);
+            let date_ms = OCT_21_2015_07_28_00_GMT_MS;
+            assert_eq!(
+                after(date_ms - 90_000),
+                Some(Duration::from_secs(90)),
+                "{date}"
+            );
+            assert_eq!(
+                after(date_ms - 1_500),
+                Some(Duration::from_millis(1_500)),
+                "{date}"
+            );
+            assert_eq!(after(date_ms), None, "{date}");
+            assert_eq!(after(date_ms + 1), None, "{date}");
+        }
+        for malformed in [
+            "Thu, 21 Oct 2015 07:28:00 GMT",
+            "Wed, 32 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 07:28:00 +0000",
+            "-1",
+            "1.5",
+            "",
+        ] {
+            assert_eq!(retry_after(&busy(malformed), 0), None, "{malformed:?}");
+        }
+        let unset = HttpResponse {
+            headers: Vec::new(),
+            ..busy("")
         };
-        assert_eq!(retry_after(&resp("7")), Some(Duration::from_secs(7)));
-        assert_eq!(retry_after(&resp("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(retry_after(&unset, 0), None);
     }
 
     #[test]
@@ -233,6 +309,32 @@ mod tests {
         assert_eq!(ok, [("a".into(), "1".into()), ("b".into(), "2".into())]);
         let e = parse_headers("V", "x-id=1,authorization: Bearer NEEDLE").unwrap_err();
         assert_eq!(e, "$V: header 2 is not key=value");
+    }
+
+    #[test]
+    fn header_values_are_percent_decoded_after_the_split() {
+        let ok = parse_headers("V", "x-example=a%2Cb, k = a+b%3D%25 ,UTF8=%C3%A4").unwrap();
+        assert_eq!(
+            ok,
+            [
+                ("x-example".into(), "a,b".into()),
+                ("k".into(), "a+b=%".into()),
+                ("utf8".into(), "ä".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invalid_header_value_names_its_position_not_its_text() {
+        for value in [
+            "NEEDLE%",
+            "NEEDLE%zz",
+            "NEEDLE%FF",
+            "NEEDLE%0D%0Ax-injected: 1",
+        ] {
+            let e = parse_headers("V", &format!("x-id=1,authorization={value}")).unwrap_err();
+            assert_eq!(e, "$V: header 2 has an invalid percent-encoded value");
+        }
     }
 
     /// A network that answers each authorized request with the queued
