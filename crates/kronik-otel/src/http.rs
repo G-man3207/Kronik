@@ -107,9 +107,14 @@ pub fn env_headers(var: Option<&str>) -> Result<Vec<(String, String)>, String> {
     parse_headers(var, &text)
 }
 
-/// `text` as `key=value,…`. An error names the variable and the pair's
-/// position, never its text: it is usually a credential, and the error
-/// reaches the daemon's log (review M9).
+/// `text` as `key=value,…`, split at the commas and each pair at its first
+/// `=`; then the value is percent-decoded, as OTLP's W3C Baggage format has
+/// it: `a%2Cb` is `a,b`, `%25` a literal `%`, and `+` stays a plus. A value
+/// that does not decode to text a header can carry (a malformed escape,
+/// bytes that are not UTF-8, a CR or LF) is refused, as a pair without `=`
+/// is: every POST with it would fail. An error names the variable and the
+/// pair's position, never its text: it is usually a credential, and the
+/// error reaches the daemon's log (review M9).
 fn parse_headers(var: &str, text: &str) -> Result<Vec<(String, String)>, String> {
     text.split(',')
         .filter(|p| !p.trim().is_empty())
@@ -118,7 +123,15 @@ fn parse_headers(var: &str, text: &str) -> Result<Vec<(String, String)>, String>
             let (k, v) = p
                 .split_once('=')
                 .ok_or_else(|| format!("${var}: header {} is not key=value", i + 1))?;
-            Ok((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            let v = kronik_core::http::percent_decode(v.trim(), false)
+                .filter(|v| http::HeaderValue::from_str(v).is_ok())
+                .ok_or_else(|| {
+                    format!(
+                        "${var}: header {} has an invalid percent-encoded value",
+                        i + 1
+                    )
+                })?;
+            Ok((k.trim().to_ascii_lowercase(), v))
         })
         .collect()
 }
@@ -233,6 +246,32 @@ mod tests {
         assert_eq!(ok, [("a".into(), "1".into()), ("b".into(), "2".into())]);
         let e = parse_headers("V", "x-id=1,authorization: Bearer NEEDLE").unwrap_err();
         assert_eq!(e, "$V: header 2 is not key=value");
+    }
+
+    #[test]
+    fn header_values_are_percent_decoded_after_the_split() {
+        let ok = parse_headers("V", "x-example=a%2Cb, k = a+b%3D%25 ,UTF8=%C3%A4").unwrap();
+        assert_eq!(
+            ok,
+            [
+                ("x-example".into(), "a,b".into()),
+                ("k".into(), "a+b=%".into()),
+                ("utf8".into(), "ä".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invalid_header_value_names_its_position_not_its_text() {
+        for value in [
+            "NEEDLE%",
+            "NEEDLE%zz",
+            "NEEDLE%FF",
+            "NEEDLE%0D%0Ax-injected: 1",
+        ] {
+            let e = parse_headers("V", &format!("x-id=1,authorization={value}")).unwrap_err();
+            assert_eq!(e, "$V: header 2 has an invalid percent-encoded value");
+        }
     }
 
     /// A network that answers each authorized request with the queued

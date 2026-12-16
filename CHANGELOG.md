@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`headers_env` values are percent-decoded (#1933).** `[otel]
+  headers_env` and `[audit] headers_env` take headers as
+  `OTEL_EXPORTER_OTLP_HEADERS` writes them, but each value was sent as
+  written: `x-example=a%2Cb` arrived as `a%2Cb`, not `a,b`, so no value
+  could hold a comma. The value is now percent-decoded after the pairs are
+  split, as the OpenTelemetry specification has it: `%2C` is a comma, `%25`
+  a `%`, and `+` stays a plus. **A literal `%` in a value must now be
+  written `%25`.** A value with a malformed escape, bytes that are not
+  UTF-8, or a decoded CR or LF stops `kronik serve` with an error that
+  names the variable and the pair's position, never the value. See
+  [[otel]](docs/guides/operations.md#otel) and the
+  [amendment to ADR 0081](docs/adr/0081-otlp-over-http-without-otel-crates.md#amendment-2026-12-16-encoded-header-values-1933).
+
 - **The daemon checks the privacy keystore once a second, not before every
   cached key (#1915).** Each value a node sealed or opened checked the
   custody of `keys/keystore.db` and read its revision with three SQLite
