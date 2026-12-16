@@ -2349,15 +2349,17 @@ version = 1
     fn fleet_identities_are_nonempty_bounded_identifiers() {
         const MESSAGE: &str = "[fleet] installation/node/cluster must be nonempty identifiers";
         for key in ["installation", "node", "cluster"] {
-            let refused = |value: &str| {
+            let refuses = |value: &str| {
                 let document = fleet(key, &quoted(value));
                 assert_eq!(refusal(&document), MESSAGE, "{key} = {value:?}");
             };
-            refused("");
-            refused(&"a".repeat(257));
-            refused("acme prod");
-            refused("acme/prod");
-            refused("acme café");
+            refuses("");
+            refuses(&"a".repeat(257));
+            refuses("acme prod");
+            refuses("acme/prod");
+            refuses("acme café");
+            // Every character the guide allows, and the bound, are accepted.
+            parse(&fleet(key, &quoted("acme.prod_1:a-b"))).unwrap();
             let at_bound = fleet(key, &quoted(&"a".repeat(256)));
             let section = parse(&at_bound).unwrap().fleet.unwrap();
             let value = match key {
@@ -2438,17 +2440,17 @@ version = 1
     #[test]
     fn a_webhook_needs_a_unique_token_style_name_a_secret_and_a_positive_version() {
         const MESSAGE: &str = "[events.webhook] needs a unique token-style name and explicit immutable secret/version";
-        let refused = |key: &str, value: &str| {
+        let refuses = |key: &str, value: &str| {
             let document = webhook(key, value);
             assert_eq!(refusal(&document), MESSAGE, "{key} = {value}");
         };
         for name in ["", "Billing-events", "1billing", "billing_events"] {
-            refused("name", &quoted(name));
+            refuses("name", &quoted(name));
         }
-        refused("name", &quoted(&"a".repeat(64)));
-        refused("secret", &quoted(""));
-        refused("secret", &quoted("   "));
-        refused("version", "0");
+        refuses("name", &quoted(&"a".repeat(64)));
+        refuses("secret", &quoted(""));
+        refuses("secret", &quoted("   "));
+        refuses("version", "0");
         assert_eq!(
             refusal(&format!("{DOCUMENTED_WEBHOOK}{DOCUMENTED_WEBHOOK}")),
             MESSAGE

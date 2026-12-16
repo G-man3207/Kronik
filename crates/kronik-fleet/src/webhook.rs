@@ -939,7 +939,8 @@ mod tests {
 
     /// A delivery carries events and their HMAC, so it goes to HTTPS, or to
     /// HTTP on loopback only, and never to a URL with credentials or a
-    /// fragment (ADR 0106).
+    /// fragment: the `url` rule of `[[events.webhook]]` in the operations
+    /// guide.
     #[test]
     fn a_webhook_url_is_https_or_loopback_http_without_credentials_or_fragment() {
         for url in [
