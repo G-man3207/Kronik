@@ -289,12 +289,15 @@ jobs:
           cache-dependency-path: |
             sdk/ts/package-lock.json
             examples/package-lock.json
+            ui/package-lock.json
 
       # Each step runs the same command as scripts/ci.sh does locally.
       - name: examples
         run: scripts/ci.sh examples
-      # The admin UI: its scripts drive a real Chrome over CDP. The runner
-      # image ships Chrome; $KRONIK_CHROME names another binary.
+      # The admin UI: its scripts drive a real Chrome over CDP, and check
+      # some states with ui/'s pinned axe-core, which the step installs with
+      # npm. The runner image ships Chrome; $KRONIK_CHROME names another
+      # binary.
       - name: ui
         run: scripts/ci.sh ui
       - name: ts

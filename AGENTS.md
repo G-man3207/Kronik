@@ -121,7 +121,8 @@ maintainer runs `ci.yml` on the commit to be tagged before each release
   `CONTRIBUTING.md` describes, in `KRONIK_TEST_PYTHON`. The step checks it
   first; the tests that need it fail without it, they do not skip.
 - `ts` needs Node.js 22.20 or later with npm and network access.
-- `ui` needs Node.js 22.20 or later and a Chrome for the UI scripts'
+- `ui` needs Node.js 22.20 or later with npm and network access (it
+  installs `ui/`'s pinned axe-core) and a Chrome for the UI scripts'
   driver (`KRONIK_CHROME` names another binary than
   `/usr/bin/google-chrome`).
 - `sdks` installs the pinned Python and Go toolchains with

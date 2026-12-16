@@ -20,6 +20,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
+const AXE = path.join(__dirname, '..', 'ui', 'node_modules', 'axe-core', 'axe.min.js');
 const TOKEN = 'fixture-bearer';
 const KEPT = 'kept-secret';
 const PRINCIPAL = 'fixture-operator';
@@ -32,6 +33,18 @@ async function withPage(profile, fn) {
   } finally {
     page.close();
   }
+}
+
+async function axeViolations(send) {
+  if (!fs.existsSync(AXE)) throw new Error(`axe-core missing, run npm ci --prefix ui: ${AXE}`);
+  await send('Runtime.evaluate', { expression: fs.readFileSync(AXE, 'utf8') });
+  const { result, exceptionDetails } = await send('Runtime.evaluate', {
+    expression: "axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } }).then((report) => report.violations.map((item) => item.id + ' x' + item.nodes.length))",
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (exceptionDetails) throw new Error(`axe failed: ${exceptionDetails.exception?.description || exceptionDetails.text}`);
+  return result.value;
 }
 
 
@@ -132,6 +145,9 @@ const cases = [
   { name: 'promote-refresh-lost', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'lost', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
   { name: 'promote-dry-refresh', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'dry', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
   { name: 'promote-real-failed', recipe: 'real-failed', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic real failure.') },
+  { name: 'promote-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', label: 'Promote proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
+  { name: 'approve-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'approve', label: 'Approve proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
+  { name: 'promote-dry-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
   // The connection closes after the request left the browser and before any
   // answer: the server may have made the change. `form` is the form submitted;
   // `dry` leaves its dry run on, which changes nothing and keeps its retry.
@@ -196,8 +212,9 @@ async function finish(ok, detail) {
 }
 async function release() { await fetch('/release', { method: 'POST' }); }
 // What the page says of a real mutation whose connection closed before its
-// answer (issue 1909): it may have been sent, the view to refresh is named,
-// and nothing says the request was not sent or to try again.
+// answer (issue 1909), or whose 200 answer could not be read (issue 1939): it
+// may have been sent, the view to refresh is named, and nothing says the
+// request was not sent or to try again.
 function assertLost(label, view) {
   const page = document.getElementById('status').textContent;
   const error = errorBox().textContent;
@@ -206,6 +223,13 @@ function assertLost(label, view) {
   for (const phrase of ['was not sent', 'try again', 'could not be reached', 'Check the connection']) {
     assert(!page.includes(phrase) && !error.includes(phrase), 'said "' + phrase + '": ' + page + ' / ' + error);
   }
+}
+// axe-core's WCAG 2.2 AA rules on the page as it is now.
+async function accessible() {
+  const reply = await fetch('/axe', { method: 'POST' });
+  const text = await reply.text();
+  assert(reply.ok, 'axe did not run: ' + text);
+  assert(text === '[]', 'WCAG violations: ' + text);
 }
 async function run() {
   if (!recipe) throw new Error('unknown case');
@@ -403,8 +427,8 @@ async function run() {
       }
     }
   } else if (recipe === 'lost-answer') {
-    // The connection closes while the request is pending and the form stays
-    // on the page (issue 1909).
+    // The connection closes while the request is pending, or its 200 answer
+    // cannot be read, and the form stays on the page (issues 1909, 1939).
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
     const id = (part) => document.getElementById(detail.form + '-' + part);
     await waitFor(() => id('button') && !id('button').disabled, 'form');
@@ -419,8 +443,8 @@ async function run() {
     await release();
     if (detail.dry) {
       // A dry run could not have changed anything: it keeps its retry.
-      await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes('try again'), 'dry run error');
-      assert(errorBox().textContent === 'The API could not be reached. Check the connection and try again.', 'dry run error: ' + errorBox().textContent);
+      const message = detail.outcome === 'unreadable' ? 'The API returned an invalid JSON response (HTTP 200).' : 'The API could not be reached. Check the connection and try again.';
+      await waitFor(() => document.activeElement === errorBox() && errorBox().textContent === message, 'dry run error');
       assert(document.getElementById('status').textContent === 'Operation failed. See the error above.', 'dry run status: ' + document.getElementById('status').textContent);
       assert(!id('button').disabled, 'the dry run cannot be repeated');
     } else {
@@ -430,6 +454,14 @@ async function run() {
       assert(id('button').disabled, 'the form offers the change again');
       assert(id('scope').textContent.includes('may have been sent'), 'the disabled button does not say why: ' + id('scope').textContent);
       assert(id('form'), 'form gone');
+      await accessible();
+      // Neither Enter in the reason field nor a click sends it again: the
+      // fixture counts the requests (issue 1939).
+      const pressed = await fetch('/press-enter?form=' + detail.form, { method: 'POST' });
+      assert(pressed.ok, 'press-enter failed');
+      id('button').click();
+      await sleep(400);
+      assert(id('button').disabled && errorBox().textContent.includes('may have been sent'), 'a second submit changed the page: ' + errorBox().textContent);
     }
   } else if (recipe === 'real-failed') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
@@ -496,12 +528,10 @@ function expects(item, seen) {
     return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && body
       && body.dry_run === false && body.reason === 'Synthetic real failure';
   }
-  // One request left the browser and its connection was closed, and nothing
-  // was sent again from the page: Chrome's own retry of the POST is killed by
-  // the fixture before it is counted.
   if (item.recipe === 'lost-answer') {
     const body = seen.promoteBodies && seen.promoteBodies[0];
-    return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && seen.promoteAborted
+    const settled = item.outcome === 'unreadable' ? seen.promoteReplied && !seen.promoteAborted : seen.promoteAborted;
+    return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && settled
       && body && body.dry_run === Boolean(item.dry) && body.reason === 'Synthetic lost answer'
       && (item.form !== 'approve' || body.diff_hash === 'abc');
   }
@@ -604,14 +634,25 @@ async function main() {
       });
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/axe') {
+      withPage(activeProfile, axeViolations).then((violations) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(violations));
+      }, (error) => {
+        res.writeHead(500, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+        res.end(String(error && error.message || error));
+      });
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/press-enter') {
+      const reason = `${url.searchParams.get('form') || 'promote'}-reason`;
       (async () => {
         try {
           const name = await withPage(activeProfile, async (send) => {
             await send('Accessibility.enable');
             const tree = await send('Accessibility.getFullAXTree');
             const button = (tree.nodes || []).find((node) => node.role && node.role.value === 'button' && String(node.name && node.name.value || '').includes('production will change'));
-            await send('Runtime.evaluate', { expression: "document.getElementById('promote-reason').focus()" });
+            await send('Runtime.evaluate', { expression: `document.getElementById(${JSON.stringify(reason)}).focus()` });
             await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
             await send('Input.dispatchKeyEvent', { type: 'char', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: String.fromCharCode(13) });
             await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });

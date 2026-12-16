@@ -661,6 +661,7 @@ step_musl() {
 # another binary.
 step_ui() {
     node --check ui/app.js
+    npm ci --prefix ui --no-audit --no-fund
     node scripts/test-ui-session-retry.cjs
     node scripts/test-ui-paging-focus.cjs
     node scripts/test-ui-paging-end.cjs
