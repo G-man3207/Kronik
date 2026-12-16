@@ -472,20 +472,40 @@
     const selected = section(content, "Actor history", "actor-history");
     selected.append(element("p", "Select an actor to read its turns."));
     let selection = 0;
+    // What the section shows with no load in flight. A failed load puts it
+    // back (#1913), never the placeholder of a load another replaced.
+    let shown = [...selected.childNodes];
+    // The failure the section's latest load reported, which a later load that succeeds ends.
+    let failure = "";
+    // What the status line said before a load said the turns are loading, for a filter that ends the load.
+    let statusBefore = "";
     let loads = 0;
     async function loadActor(actor, before) {
       const current = ++selection;
-      const shown = [...selected.childNodes];
+      // A load in flight replaced the line already: what it said before that one is kept.
+      if (selected.getAttribute("aria-busy") !== "true") statusBefore = $("status").textContent;
       selected.replaceChildren(element("h2", `Actor history: ${actor.kind}/${actor.key}`));
       selected.append(element("p", "Loading turns…"));
+      selected.setAttribute("aria-busy", "true");
+      $("status").textContent = "Loading turns…";
       const query = new URLSearchParams({ limit: "50" });
       if (before !== undefined) query.set("before", before);
       // fetch removes whole dot segments, even %2E and %2E%2E. History
       // accepts an encoded slash prefix for just these two keys (#1723).
       const key = actor.key === "." || actor.key === ".." ? `%2F${actor.key}` : encodeURIComponent(actor.key);
       // A load a newer one replaced neither fills the section nor reports its failure (#1720).
-      const data = await request(`/v1/actors/${encodeURIComponent(actor.kind)}/${key}/history?${query}`, { signal }).catch((error) => { if (current === selection) throw error; });
+      // The latest one that fails puts back what the section showed, with a retry of its page (#1913).
+      const data = await request(`/v1/actors/${encodeURIComponent(actor.kind)}/${key}/history?${query}`, { signal }).catch((error) => {
+        if (current !== selection) return;
+        selected.replaceChildren(...shown);
+        notice(selected, `Could not load ${before === undefined ? "the turns" : "older turns"} of ${actor.kind}/${actor.key}.`);
+        selected.append(button("Retry loading turns", () => loadActor(actor, before), { id: "history-retry" }));
+        selected.setAttribute("aria-busy", "false");
+        failure = error.message;
+        throw error;
+      });
       if (current !== selection) return;
+      selected.setAttribute("aria-busy", "false");
       const noOlderTurns = before !== undefined && !data.turns.length;
       if (noOlderTurns) {
         selected.replaceChildren(...shown);
@@ -500,8 +520,15 @@
         if (before !== undefined) selected.append(button("Newest turns", () => loadActor(actor), { id: "history-newest" }));
         if (data.next !== null && data.next !== undefined) selected.append(button("Older turns", () => loadActor(actor, data.next), { id: "history-next" }));
       }
+      shown = [...selected.childNodes];
       selected.setAttribute("tabindex", "-1");
       selected.focus();
+      // A load that succeeds ends the failure of the load before it, and only that one: an error of something else stays on screen, as one that says a mutation may have been sent.
+      if (failure && failure === $("error").textContent) {
+        $("error").hidden = true;
+        $("error").textContent = "";
+      }
+      failure = "";
       $("status").textContent = noOlderTurns ? "No further turns." : `Loaded ${data.turns.length} turns.`;
     }
     // Only the latest load fills the list or reports a failure: a filter, Next and First can be in flight together (#1364, #1720).
@@ -529,7 +556,11 @@
       // A filter closes the open actor, and its load in flight no longer fills the section (#1623).
       // Next and First keep it.
       selection += 1;
-      selected.replaceChildren(element("h2", "Actor history"), element("p", "Select an actor to read its turns."));
+      shown = [element("h2", "Actor history"), element("p", "Select an actor to read its turns.")];
+      selected.replaceChildren(...shown);
+      selected.setAttribute("aria-busy", "false");
+      // A load the filter ended left the line saying the turns are loading: back to what it said before.
+      if ($("status").textContent === "Loading turns…") $("status").textContent = statusBefore;
       perform(() => loadActors(kind.value));
     });
     await loadActors();
