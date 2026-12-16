@@ -30,7 +30,7 @@ def jobs(workflow):
                 found[name] += line + "\n"
             continue
         if not line[0].isspace():
-            break  # the next top-level key
+            break
         width = len(line) - len(line.lstrip())
         if indent is None:
             indent = width
@@ -48,8 +48,6 @@ def jobs(workflow):
 def calls(text, steps):
     """The ci.sh steps that the commands in `text` run, in order."""
     runs = []
-    # The workflow uses literal shell commands; join shell continuations before
-    # taking every argument up to a shell operator (foreign ends in || status=$?).
     for line in re.sub(r"\\\n[ \t]*", " ", text).splitlines():
         if line.lstrip().startswith("#"):
             continue
@@ -63,12 +61,10 @@ def calls(text, steps):
             if arg and arg[0] in ";&|()<>":
                 break
             args.append(arg)
-        runs.extend(args or steps)  # ci.sh without arguments runs the defaults.
+        runs.extend(args or steps)
     return runs
 
 
-# The steps that skip without their environment, and the variable that makes
-# a skip a failure.
 REQUIRED = {"foreign": "KRONIK_FOREIGN_TESTS", "s3": "KRONIK_TEST_S3",
             "identity": "KRONIK_TEST_FAKETIME"}
 

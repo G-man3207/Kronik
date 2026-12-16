@@ -32,7 +32,7 @@ import tempfile
 import urllib.error
 import urllib.request
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import Daemon, ROOT, artifact, command, docker_image, free_port, wait_for, write  # noqa: E402
 
 # otel/opentelemetry-collector-contrib 0.166.0: the core distribution has no

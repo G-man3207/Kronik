@@ -37,7 +37,6 @@ tool_ok() {
     [ -n "$tools" ] && [ -x "$tools/bin/$1" ]
 }
 
-# Names in "$@" that are not executable in the SDK tools bin.
 missing_tools() {
     local missing=() tool
     for tool in "$@"; do

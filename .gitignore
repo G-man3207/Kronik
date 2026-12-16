@@ -21,4 +21,11 @@ __pycache__/
 # Locally installed AI-agent skills (`npx skills`): contributor tooling, not
 # part of the project.
 .agents/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/delete-comment/
+/.agents/skills/delete-comment/*
+!/.agents/skills/delete-comment/SKILL.md
 skills-lock.json

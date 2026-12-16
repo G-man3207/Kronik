@@ -36,6 +36,12 @@ someone starts it from the Actions tab or with `gh workflow run`.
 One manual nightly run still starts every job in that workflow. Run the same
 commands locally when a hosted run is not needed.
 
+Keep the workflow's `scripts/ci.sh` invocations literal so `check-ci-steps.py`
+can compare them with the local defaults without running shell code. Join
+continued lines and stop at shell operators: a failure handler is not a
+step. A job that could skip a check must set its `KRONIK_*` variable to
+`require`, including `KRONIK_TEST_FAKETIME` for the `todo-ts` replay.
+
 Do not convert `.github/workflows/kronik.yml` to `workflow_dispatch`. Its jobs
 require a real pull request and a real bot push; a manual run would not be the
 proof, and the workflow must not grow a dispatch path that pretends to be one.

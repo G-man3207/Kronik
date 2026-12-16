@@ -69,7 +69,6 @@ measure() { # BIN LABEL MODE -> JSON lines on stdout
     secret=$(curl -sf --unix-socket "$dir/api.sock" -X POST \
         -d '{"name":"bench","scopes":["operate"],"reason":"bench"}' http://kronik/v1/tokens |
         python3 -c 'import json,sys; print(json.load(sys.stdin)["secret"])')
-    # Log size and records before and after each workload: bytes per record.
     local b0 r0 c0 b1 r1 c1 out
     b0=$(log_bytes "$dir"); r0=$(applied "$dir"); c0=$(cpu_ticks "$pid")
     for w in counter send notes; do

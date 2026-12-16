@@ -131,7 +131,7 @@ async function main() {
   const timed = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, detail: 'chrome timeout' }), 45000); });
   const outcome = await Promise.race([result, timed]);
   clearTimeout(timer);
-  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+  try { process.kill(-child.pid, 'SIGKILL'); } catch {}
   const connected = await page.catch(() => null);
   if (connected) connected.close();
   fs.rmSync(profile, { recursive: true, force: true });

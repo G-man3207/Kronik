@@ -26,7 +26,6 @@ benchmark = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(benchmark)
 run_json = benchmark.run_json
 digest = benchmark.digest
-# The standard-library WebSocket and SSE clients of M24's acceptance scripts.
 ws_spec = importlib.util.spec_from_file_location("m24_ws", Path(__file__).with_name("m24_ws.py"))
 m24_ws = importlib.util.module_from_spec(ws_spec)
 ws_spec.loader.exec_module(m24_ws)
@@ -46,8 +45,6 @@ REPORTED_VERSION = {"v0.1.0": "kronik 0.1.0-dev"}
 # case, stays exactly as it was.
 BLOBS_AND_CONNECTIONS = (5, 0)
 SCENARIOS = ["counter", "notes", "blobs", "connections"]
-# The `media` kind's blob threshold in the corpus: bodies above 64 KiB are
-# blobs.
 BLOB_THRESHOLD = 64 << 10
 # The size of each blob of the scenario: above the threshold, at most 300 KB
 # and so far below a corpus file's 2 MiB.
@@ -64,7 +61,6 @@ BLOB_HASH = re.compile(r"b3s?:[0-9a-f]{64}")
 # off; the cases from v0.6.0 on record the call, and the verifier checks it
 # with the other blobs and holds that a case's manifest lists.
 CALLEE_WRITTEN_REPLY = True
-# The room of the connection scenario, and what its members send and see.
 ROOM = "compat"
 ROOM_QUERIES = ("messages", "closes", "seq")
 SAID = "released corpus hello"
@@ -894,9 +890,6 @@ def verify(args):
         after = checked_api(daemon, "GET", f"/v1/integrity?through={manifest['integrity']['applied_lsn']}")
         if after.get("through_lsn") != manifest["integrity"]["applied_lsn"]:
             raise Violation("candidate did not confirm the requested historical integrity bound; use a candidate supporting through_lsn")
-        # Semantic checks first: they are the compatibility contract across a
-        # producer-revision boundary, and their evidence must print before any
-        # internal-projection hash comparison.
         checked_api(daemon, "POST", "/v1/forks", {"at": manifest["stable_lsn"], "name": "released-identity", "reason": REASON})
         replays = {}
         for mode in ("isolated", "continuous"):
@@ -922,7 +915,6 @@ def verify(args):
                   "candidate_binary_sha256": digest(binary), "manifest_sha256": digest(manifest_file),
                   "integrity": after, "upgrade": report, "replays": replays, "passed": True}
         if extended:
-            # Additive: what the blob and connection checks covered.
             result["scenarios"] = manifest["scenarios"]
             result["blobs"] = len(observations["blobs"]["blobs"])
             result["connections"] = len(observations["connections"]["transcripts"])

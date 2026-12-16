@@ -186,7 +186,6 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
-// Focuses the element body names, if any, and presses Enter.
 async function activate(send, body) {
   if (body.testid || body.id) await focusOn(send, body);
   const enter = {
@@ -312,7 +311,7 @@ async function main() {
   const timed = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, detail: 'chrome timeout' }), 45000); });
   const outcome = await Promise.race([result, timed]);
   clearTimeout(timer);
-  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+  try { process.kill(-child.pid, 'SIGKILL'); } catch {}
   fs.rmSync(profile, { recursive: true, force: true });
   server.close();
   // One dry run, then one real change from a second Enter, for each form;

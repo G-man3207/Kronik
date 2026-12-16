@@ -54,7 +54,6 @@ RUN apt-get update \\
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 """
-# The scripts, in the order they run.
 CHECKS = ["cluster-partition.py", "cluster-slow-call.py", "cluster-failover.py",
           "cluster-lists.py", "cluster-secrets.py", "cluster-connections.py",
           "cluster-retention.py", "cluster-privacy.py", "cluster-leave.py"]
@@ -237,7 +236,6 @@ def check(name, binary, d, timeout):
                      "{{range .IPAM.Config}}{{.Gateway}}{{end}}", NETWORK]).strip()
         form(binary, proxy)
         deploy(proxy)
-        # Its arguments besides --hosts.
         args = {"cluster-partition.py": ["--out", str(d / "partition-attempts.jsonl")],
                 "cluster-slow-call.py": ["--serve-host", proxy]}.get(name, [])
         with open(d / "output.log", "w") as log:

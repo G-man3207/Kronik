@@ -30,7 +30,6 @@ if ! command -v cargo >/dev/null 2>&1 && [ -f "${CARGO_HOME:-$HOME/.cargo}/env" 
 fi
 
 bin="$(realpath "${KRONIK_BIN:-${CARGO_TARGET_DIR:-target}/release/kronik}")"
-# WORKDIR is optional: ci.sh passes only `--only ...` when libfaketime is missing.
 dir=/var/tmp/kronik-identity
 if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
     dir="$1"

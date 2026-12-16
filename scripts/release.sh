@@ -57,11 +57,9 @@ if [ "$with_keyhelper" = yes ] && [ "$host" != x86_64 ]; then
     echo "the optional GNU helper must be built on the supported x86_64 GNU host" >&2
     exit 1
 fi
-# zig, checked against its pinned SHA-256, and cargo-zigbuild, pinned.
 zig_dir="$(scripts/install-zig.sh "$tools")"
 export PATH="$zig_dir:$tools/bin:$PATH"
 
-# cargo-cyclonedx, pinned.
 if [ "$(cargo cyclonedx --version 2>/dev/null)" != "cargo-cyclonedx-cyclonedx $cyclonedx_version" ]; then
     cargo install --locked --root "$tools" --version "$cyclonedx_version" cargo-cyclonedx
 fi

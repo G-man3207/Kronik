@@ -67,7 +67,6 @@ const dotKeys = [
 const LETTERS = 51;
 const pad = (n) => String(n).padStart(3, '0');
 const resent = new Map();
-// The Authorization header of each dead-letter list request, in order.
 const listAuth = [];
 
 // Held requests by "METHOD /path?query", answered when the script releases
@@ -103,14 +102,12 @@ function answer(req, url, body) {
       const actors = dotKeys.map(([key]) => ({ kind, key, schema_version: 1, turns: 2, last_turn_id: 'main:2', sql: false }));
       return { status: 200, body: { actors, next: null } };
     }
-    // Three pages of one actor each: a1, then a2 and a3 after Next.
     const after = url.searchParams.get('after');
     const n = after ? Number(after.slice(-1)) + 1 : 1;
     return { status: 200, body: { actors: [{ kind, key: `a${n}`, schema_version: 1, turns: 2, last_turn_id: 'main:2', sql: false }], next: n < 3 ? `${kind}/a${n}` : null } };
   }
   const history = url.pathname.match(/^\/v1\/actors\/([^/]+)\/([^/]+)\/history$/);
   if (history) {
-    // Two pages of one turn each: main:2, then main:1 before it.
     const lsn = url.searchParams.get('before') ? 1 : 2;
     const turns = [{ turn_id: `main:${lsn}`, lsn, logical_time_ms: lsn, input: { type: 'message', summary: `${history[1]}/${history[2]}` }, outcome: 'ok', writes: [], sql_changes: 0, fuel_used: 1, effects: 0 }];
     return { status: 200, body: { turns, next: lsn === 2 ? '2' : null } };
@@ -129,7 +126,6 @@ function answer(req, url, body) {
   return { status: 404, body: { error: { code: 'NOT_FOUND', message: url.pathname } } };
 }
 
-// A list section's rows as cell texts, its controls, and the page's state.
 const READ = (section) => `(() => {
   const node = document.getElementById(${JSON.stringify(section)});
   return {
@@ -190,7 +186,6 @@ async function main() {
   }
   const shown = (section, ready, detail) => until(READ(section), ready, detail);
   const settled = (fragment) => evaluate(`window.__settled.filter((url) => url.includes(${JSON.stringify(fragment)})).length`);
-  // Sends a held answer and waits until the app has read it.
   async function release(entry, fragment) {
     const before = await settled(fragment);
     entry.release();
@@ -208,13 +203,11 @@ async function main() {
     document.getElementById('resend-form').requestSubmit();
   })()`);
   const loaded = (x) => x.status === 'Dead letters loaded.' && x.rows && x.rows.length > 0;
-  // Holds a request to answer it with a failure that names `what`.
   const failing = (name, what) => hold(name, { status: 500, body: { error: { code: 'INTERNAL', message: `Synthetic failure of ${what}.` } } });
   // Holds a request to close its connection without an answer, as a proxy or
   // a restarting daemon does while a real mutation is pending. Its release
   // sends nothing to wait for: wait for what the page reports instead.
   const drop = (name) => hold(name, { drop: true });
-  // What reporting a failure changes: the error, the status line and focus.
   const REPORT = `(() => {
     const box = document.getElementById('error');
     return { error: box.textContent, hidden: box.hidden, status: document.getElementById('status').textContent, focus: document.activeElement?.id || null };
@@ -252,12 +245,9 @@ async function main() {
       return until(HISTORY, (x) => x.heading === `Actor history: ${name}` && x.buttons.includes('history-next'), `open ${name}`);
     };
     const prompt = (x) => ({ heading: x.heading, text: x.text, buttons: x.buttons });
-    // A history load in flight (issue 1913).
     const loading = (name) => ({ heading: `Actor history: ${name}`, text: `Actor history: ${name}Loading turns…`, buttons: [], rows: [], status: 'Loading turns…', busy: 'true' });
     const RETRY = 'Retry loading turns';
-    // The failure of an actor's first page: the prompt is back, with a retry.
     const failedLoad = (name) => ({ ...PROMPT, text: `${PROMPT.text}Could not load the turns of ${name}.${RETRY}`, buttons: ['history-retry'], rows: [], status: 'Operation failed. See the error above.', busy: 'false' });
-    // A load that succeeded after one failed: nothing of the failure is left.
     const RECOVERED = { error: '', hidden: true, status: 'Loaded 1 turns.', focus: 'actor-history' };
     v = await openActor('fast/a1');
     assert.deepEqual(v.buttons, ['history-next']);
@@ -292,8 +282,6 @@ async function main() {
     await older.arrived;
     await filter('other');
     await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'filter during Older turns');
-    // The filter ended the load: the section is not busy, and the status
-    // line is back to what it said before the load.
     v = await evaluate(HISTORY);
     assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 turns.' }, 'the filter left the section busy or loading');
     await release(older, '/fast/a1/history');
@@ -343,8 +331,6 @@ async function main() {
     assert.deepEqual(await evaluate(REPORT), reported('the latest history load'));
     assert.deepEqual(await evaluate(HISTORY), failedLoad('other/a1'), 'a failed history load');
 
-    // A retry that succeeds ends the failure: the error is gone, and the
-    // status line names the load.
     await press(`document.getElementById('history-retry')`);
     await until(HISTORY, (x) => x.heading === 'Actor history: other/a1' && x.buttons.includes('history-next'), 'the retried history load');
     assert.deepEqual(await evaluate(REPORT), RECOVERED, 'a successful load after a failed one');
@@ -489,7 +475,6 @@ async function main() {
       assert.equal(listAuth[listAuth.length - 1], `Bearer ${bearer}`, 'the bearer in memory is not the one submitted last');
     }
 
-    // A real resend that returns after its form was replaced (issue 1722).
     const DETAIL = `(() => {
       const node = document.getElementById('deadletter-detail');
       return { heading: node.querySelector('h2')?.textContent, form: document.getElementById('resend-form') !== null, resent: node.querySelector('[data-testid="turn-open"]')?.textContent ?? null, focus: document.activeElement?.id || null };
@@ -610,7 +595,7 @@ async function main() {
     assert.equal((await evaluate(READ('deadletter-list'))).rows[20][4], '—');
   } finally {
     page.close();
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     fs.rmSync(profile, { recursive: true, force: true });
     server.close();
   }

@@ -26,7 +26,7 @@ import time
 from contextlib import closing
 import urllib.parse
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import UnixConnection, free_port, wait_for  # noqa: E402
 
 MAX = 1 << 20

@@ -27,7 +27,7 @@ import sys
 import tempfile
 import uuid
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import wait_for  # noqa: E402
 
 CAP = 1_048_576

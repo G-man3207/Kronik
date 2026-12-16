@@ -31,8 +31,6 @@ const CAUGHT_UP = `b3:${'2'.repeat(64)}`;
 const policy = { outcome: 'require_approval', fired: [{ name: 'any-change', action: 'require_approval' }], errors: [] };
 const band = { p50: 1, p95: 1, p99: 1 };
 
-// What the daemon holds: the proposal's current diff, the approvals it
-// recorded, and what it was asked.
 let held = READ;
 const approvals = [];
 const posts = [];
@@ -159,10 +157,8 @@ async function main() {
     const failed = !error.hidden && status.includes('Operation failed');
     return failed || Boolean(document.getElementById('${name}-result')?.textContent);
   })()`;
-  // The proposal view finished loading a page that offers the two forms.
   const LOADED = `document.getElementById('status')?.textContent === 'Proposals loaded.' && !!document.getElementById('approve-form') && !!document.getElementById('promote-form') && document.getElementById('view-content')?.getAttribute('aria-busy') === 'false'`;
 
-  // Fills a mutation form and submits it, as the button does.
   async function submit(name, { dryRun, reason }) {
     await evaluate(`(() => {
       document.getElementById('${name}-reason').value = ${JSON.stringify(reason)};
@@ -174,7 +170,6 @@ async function main() {
   const errorText = () => evaluate(`(document.getElementById('error')?.hidden ?? true) ? '' : document.getElementById('error').textContent`);
   const status = () => evaluate(`document.getElementById('status')?.textContent ?? ''`);
   const session = () => evaluate(`document.getElementById('session-status')?.textContent ?? ''`);
-  // A fresh page on a proposal that holds the diff first read.
   async function fresh() {
     await fixture('reset');
     await evaluate(`location.reload()`);
@@ -199,7 +194,6 @@ async function main() {
     assert.ok((await status()).includes('Operation failed'), 'the refusal is announced');
     assert.equal(await evaluate(`document.activeElement?.id`), 'error', 'the refusal is not focused');
     assert.equal(await evaluate(`document.getElementById('promote-reason').value`), 'ship it', 'the typed reason was dropped');
-    // Approve from that page: it names the diff the page shows now.
     await submit('approve', { dryRun: false, reason: 'reviewed the caught-up diff' });
     assert.equal(sent('approve').at(-1).diff_hash, CAUGHT_UP, 'the approval does not name the diff on screen');
     assert.deepEqual(approvals, [{ diff_hash: CAUGHT_UP, reason: 'reviewed the caught-up diff' }]);
@@ -220,7 +214,6 @@ async function main() {
     assert.equal(await evaluate(SHOWN_HASH), CAUGHT_UP, 'the page did not reload to the current diff');
     assert.ok((await session()).startsWith('Authenticated session.'), 'the refusal signed out');
     assert.equal(await evaluate(`document.getElementById('approve-reason').value`), 'reviewed the diff I read', 'the typed reason was dropped');
-    // From the reloaded page the approval names the current diff.
     await submit('approve', { dryRun: false, reason: 'reviewed the current diff' });
     assert.equal(sent('approve').at(-1).diff_hash, CAUGHT_UP);
     assert.deepEqual(approvals, [{ diff_hash: CAUGHT_UP, reason: 'reviewed the current diff' }]);
@@ -284,7 +277,7 @@ async function main() {
     assert.equal(posts.length, 1, 'retried the refused approval');
   } finally {
     page.close();
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     fs.rmSync(profile, { recursive: true, force: true });
     server.close();
   }

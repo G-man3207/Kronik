@@ -77,7 +77,7 @@ import tempfile
 import time
 import uuid
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import artifact, command, stop_process, unix_api, write  # noqa: E402
 from kronikd import wait_for as kronik_wait_for  # noqa: E402
 
@@ -91,8 +91,6 @@ MODULE_CANDIDATES = ["/usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so", "/usr/l
 REASON = "M23 PKCS#11 acceptance"
 GATEWAY = 47180
 
-
-# ------------------------------------------------------------------ PKCS#11
 
 CK_ULONG = ctypes.c_ulong
 CKF_RW_SESSION, CKF_SERIAL_SESSION = 0x2, 0x4
@@ -211,9 +209,6 @@ class Pkcs11:
 
     def close(self):
         self.call("C_Finalize", None)
-
-
-# ------------------------------------------------------------------- daemon
 
 
 class Daemon:
@@ -550,7 +545,6 @@ def main():
                              {"name": "hmac", "text": "signing\npayload", "reason": REASON})
             return reply["reply"]["text"]
 
-        # Shipping, and a staged restore of what was shipped.
         bucket = root / "bucket"
         shipped_path = bucket / "wrapped/current.wrapped"
         write_config(key_id, probe, ship=bucket)
@@ -688,7 +682,7 @@ def main():
         module_copy.parent.mkdir(mode=0o755)
         shutil.copy2(module, module_copy)
         write_config(key_id, probe, module=str(module_copy))
-        command(binary, "keys", "enroll", "--config", config, "--json", env=env)  # the same bytes: accepted
+        command(binary, "keys", "enroll", "--config", config, "--json", env=env)
         with module_copy.open("ab") as appended:
             appended.write(b"\0")
         refused("KEY_HELPER_FAILED", "PKCS11_MODULE")

@@ -95,7 +95,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import UnixConnection, artifact, command, docker_image, stop_process, unix_api, write  # noqa: E402
 from kronikd import wait_for as kronik_wait_for  # noqa: E402
 
@@ -106,8 +106,6 @@ wait_for = functools.partial(kronik_wait_for, retry=(OSError, http.client.HTTPEx
 ROOT = Path(__file__).resolve().parent.parent
 GUESTS = ROOT / "tests/guests"
 
-# Every image by digest. The first three are the ones scripts/e2e-keys.py pins
-# for the KMS lifecycle (B1); the GCP Secret Manager emulator is its own.
 IMAGES = {
     "openbao": "openbao/openbao@sha256:5046911075e137e154ce49ab051502f4ec7cf367d484ae4a4dce665d9b90561f",
     "aws": "motoserver/moto@sha256:59a1965d845249b04def37a0e2565f9cc6c44543cb89b68e90f28f344b3b0d1a",
@@ -117,7 +115,6 @@ IMAGES = {
 PROVIDERS = ["openbao", "openbao-approle", "aws", "gcp", "azure"]
 # Host ports, all on 127.0.0.1 and in 47100-47199.
 PORTS = {"openbao": 47110, "openbao-approle": 47111, "aws": 47120, "gcp": 47130, "azure": 47140}
-# The loopback shim in front of moto (see MotoShim).
 MOTO_SHIM_PORT = 47122
 TARGET_PORT = 47150
 AUTH_PORT = 47160
@@ -133,9 +130,6 @@ FETCH_TIMEOUT = 2.0
 OWNED = set()
 CREATED = set()
 DAEMONS = []
-
-
-# ----------------------------------------------------------------- helpers
 
 
 def hmac_hex(key, data):
@@ -224,8 +218,6 @@ def request(url, data=None, headers=None, tls=None, status=200, method=None, raw
     assert code in accepted, (url, code, text[:600])
     return json.loads(text) if text.strip() else {}
 
-
-# ------------------------------------------------------------ the log reader
 
 def _crc32c_table():
     table = []
@@ -380,8 +372,6 @@ COMMITTED, FAILED = 1, 3
 OK, DENIED = 1, 2
 
 
-# ------------------------------------------------------------ host fixtures
-
 class Target(http.server.ThreadingHTTPServer):
     """The fetches of the leaky guest: /hang... answers once released."""
     daemon_threads = True
@@ -503,8 +493,6 @@ class AuthHandler(http.server.BaseHTTPRequestHandler):
             self.server.counted("rejected")
             self.send({"error": "invalid_client"}, 401)
 
-
-# ---------------------------------------------------------------- services
 
 class Service:
     """One secret service in a container, and the reference Kronik links."""
@@ -850,8 +838,6 @@ class Azure(Service):
                 "authority_endpoint": self.auth.base, "ca_file": str(self.root / "certs/ca.pem")}
 
 
-# ------------------------------------------------------------ real clouds
-
 def cli_json(*args, data=None):
     r = command(*args, data=data, timeout=180)
     out = r.stdout.decode()
@@ -996,8 +982,6 @@ class AzureCloud(Cloud):
                 "client_id": environment("KRONIK_E2E_AZURE_CLIENT_ID"),
                 "client_secret_file": environment("KRONIK_E2E_AZURE_CLIENT_SECRET_FILE")}
 
-
-# ------------------------------------------------------------------ daemon
 
 def toml_value(value):
     if isinstance(value, list):
@@ -1195,8 +1179,6 @@ def needle_hits(dirs, files, texts, values):
                 hits.append(f"{value[:12]}... in answer {i}: {answer[:200]}")
     return hits
 
-
-# --------------------------------------------------------------- criteria
 
 def turn_named(d, actor, message, count=1, seconds=120):
     """Waits until `actor` has `count` TurnRecords for `message` in the log."""

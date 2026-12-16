@@ -169,7 +169,6 @@ class BlobScenarioTest(unittest.TestCase):
         pattern = CORPUS["media_pattern"]
         self.assertEqual(bytes([7, 38, 69, 100, 131]), pattern(5))
         self.assertEqual(1000, len(pattern(1000)))
-        # Period 251: byte 251 is byte 0 again.
         self.assertEqual(pattern(256)[:5], pattern(256)[251:256])
 
     def test_the_checksum_is_fnv1a_64(self):

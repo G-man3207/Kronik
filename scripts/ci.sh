@@ -1,27 +1,8 @@
 #!/usr/bin/env bash
-# Runs the checks that CI runs (.github/workflows/ci.yml), with the same
-# commands. Exits non-zero as soon as a step fails.
-#
-# Usage: scripts/ci.sh [STEP...]
-# Steps: fmt, clippy, keyhelper, hygiene, test, docs, book, examples, ui, ts,
-# sdks, dst, deny,
-# musl (the release target, linked against the release's zig and musl),
-# foreign (needs root and runsc; skipped with a message otherwise, a failure
-# with KRONIK_FOREIGN_TESTS=require; the trusted actor also needs runc at
-# /usr/bin/runc, and under require that absence fails the foreign test),
-# s3 (needs docker; skipped with a message otherwise, a failure with
-# KRONIK_TEST_S3=require),
-# identity (without libfaketime, todo-ts is skipped with a message too, a
-# failure with KRONIK_TEST_FAKETIME=require),
-# ui (the admin UI's Node+Chrome scripts; Chrome comes with the runner
-# image, and KRONIK_CHROME names another binary),
-# action.
-# Without arguments, all steps run in order.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# rustup may be installed without being added to PATH.
 if ! command -v cargo >/dev/null 2>&1 && [ -f "${CARGO_HOME:-$HOME/.cargo}/env" ]; then
     # shellcheck source=/dev/null
     . "${CARGO_HOME:-$HOME/.cargo}/env"
@@ -203,8 +184,8 @@ for b in bad:
     print("error: " + b, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
-    # The workflow must run all default steps, including multi-step calls.
     python3 scripts/check-ci-steps.py
+    python3 -B scripts/check-comments.py
     # Every commit in the history is authored and committed as the project
     # (AGENTS.md). GitHub's merge button and `gh pr merge` record the person
     # who merges. The error names the commit, never the identity: hosted CI
@@ -319,7 +300,6 @@ step_ts() {
     npm ci --prefix sdk/ts --no-audit --no-fund
     (cd sdk/ts && npm run --silent check && node --test test/*.test.ts && npm run --silent types && check_generated types)
     cargo build --locked --release -p kronik
-    # Where cargo put it, also with CARGO_TARGET_DIR set.
     kronik="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/kronik"
     # The SDK's blobs (M25) in an actor the test kit builds and runs.
     (cd sdk/ts && KRONIK_BIN="$kronik" node --test test/e2e/*.test.ts)
@@ -373,14 +353,12 @@ step_sdks() {
     cmp wit/kronik-actor.wit sdk/go/wit/deps/kronik-actor/kronik-actor.wit
     (cd sdk/go && PATH="$tools/bin:$PATH" ./generate.sh && check_generated internal/wit)
     python3 -m unittest discover -s sdk/python/tests
-    # The SDK package's own tests (sdk_test.go, host_test.go) and testkit.
     (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go vet . ./testkit/... &&
         PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go test . ./testkit/...)
     # A blob body's size where int has 32 bits, as in a wasm32 guest. Only
     # this test: the cm bindings' variants are not pointer-safe under gc on 386.
     (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local GOARCH=386 go test -run '^TestABlobBodyLargerThanAnIntFails$' .)
     cargo build --locked --release -p kronik
-    # Where cargo put it, also with CARGO_TARGET_DIR set.
     kronik="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/kronik"
     # The testkits' WebSocket and SSE connections (M24) against a test host
     # and the room guest (tests/guests/room), in Python, Go and Rust (the
@@ -669,7 +647,6 @@ step_s3() {
 # KRONIK_TEST_FAKETIME=require.
 step_identity() {
     cargo build --locked --release -p kronik
-    # Where cargo put it, also with CARGO_TARGET_DIR set.
     local kronik
     kronik="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/kronik"
     KRONIK_BIN="$kronik" scripts/identity-examples.sh
@@ -724,7 +701,7 @@ fi
 
 for step in "$@"; do
     declare -F "step_$step" >/dev/null ||
-        { echo "error: unknown step '$step'; the steps are listed at the top of scripts/ci.sh" >&2; exit 2; }
+        { echo "error: unknown step '$step'; see the step list in CONTRIBUTING.md" >&2; exit 2; }
     echo "==> $step"
     "step_$step"
 done

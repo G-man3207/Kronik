@@ -530,7 +530,7 @@ async function runCase(origin, item) {
     child.on('exit', (code) => done({ ok: false, detail: `chrome exited ${code}`, stderr }));
     global.currentResult = done;
   });
-  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+  try { process.kill(-child.pid, 'SIGKILL'); } catch {}
   fs.rmSync(profile, { recursive: true, force: true });
   return result;
 }
@@ -636,7 +636,6 @@ async function main() {
       : url.pathname === '/v1/actors' ? 'actors'
       : url.pathname === '/v1/proposals/p-1' && req.method === 'GET' ? 'proposal'
       : url.pathname === '/v1/proposals/p-1/diff' && req.method === 'GET' ? 'diff'
-      // Approve takes promote's route: held, dropped and counted the same way.
       : ['/v1/proposals/p-1/promote', '/v1/proposals/p-1/approve'].includes(url.pathname) && req.method === 'POST' ? 'promote'
       : '';
     if (!route) {

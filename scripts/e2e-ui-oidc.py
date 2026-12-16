@@ -119,7 +119,7 @@ import traceback
 from urllib.parse import parse_qs, urlencode, urlsplit
 from types import SimpleNamespace
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))  # the Rust fixture loads this file through runpy.run_path, which leaves scripts/ off sys.path
 from kronikd import UnixConnection  # noqa: E402

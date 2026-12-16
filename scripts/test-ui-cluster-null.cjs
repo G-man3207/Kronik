@@ -46,8 +46,6 @@ const report = {
 };
 let status = report;
 
-// The cluster section as text: its fields by name, and each table's rows
-// as objects keyed by the column headings.
 const READ = `(() => {
   const area = document.getElementById('cluster-status');
   if (!area) return null;
@@ -85,7 +83,6 @@ async function main() {
     if (reply.exceptionDetails) throw new Error(`${expression.slice(0, 60)}: ${JSON.stringify(reply.exceptionDetails)}`);
     return reply.result.value;
   };
-  // The cluster view has loaded and `ready` holds for what it shows.
   async function shown(ready) {
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
       const view = await evaluate(`document.getElementById('status')?.textContent === 'Cluster loaded.' ? ${READ} : null`);
@@ -117,14 +114,13 @@ async function main() {
     assert.equal(silent.live, 'false');
     assert.equal(silent['engine version'], 'null');
 
-    // A node that is not a member answers {member: false}: still false.
     status = { member: false };
     await evaluate(`document.getElementById('refresh-button').click()`);
     const alone = await shown((v) => !('cluster id' in v.fields));
     assert.deepEqual(alone, { fields: { member: 'false' }, tables: {}, dash: false });
   } finally {
     page.close();
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     fs.rmSync(profile, { recursive: true, force: true });
     server.close();
   }

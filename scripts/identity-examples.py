@@ -58,7 +58,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import Daemon, Violation, free_port  # noqa: E402
 
 REASON = "identity replay of the examples"
@@ -174,9 +174,6 @@ class Example:
             self.daemon.stop()
 
 
-# ----------------------------------------------------------------- counter
-
-
 def counter_traffic(ex):
     for key in ("alice", "bob", "carol"):
         for n in range(1, 4):
@@ -191,9 +188,6 @@ def counter_traffic(ex):
     ex.check("GET /counter/alice", ex.expect("GET", "/counter/alice", 200) == {"n": 4})
     ex.check("GET /counter/bob", ex.expect("GET", "/counter/bob", 200) == {"n": 5})
     ex.expect("GET", "/counter/alice/nope", 404)
-
-
-# ------------------------------------------------------------------- notes
 
 
 def notes_traffic(ex):
@@ -213,9 +207,6 @@ def notes_traffic(ex):
     ex.dead_letter_resent("notes/alice", "archive")
 
 
-# -------------------------------------------------------------------- chat
-
-
 def chat_traffic(ex):
     for i, (user, text) in enumerate([("ada", "hello"), ("bob", "hi ada"), ("ada", "how are you?")]):
         m = ex.expect("POST", "/chat/lobby/messages", 201, {"user": user, "text": text, "id": f"m{i}"})
@@ -230,9 +221,6 @@ def chat_traffic(ex):
     ex.expect("POST", "/chat/lobby/messages", 400, {"user": "Ada!", "text": "x"})
     ex.expect("GET", "/chat/lobby/messages?after=x", 400)
     ex.dead_letter_resent("chat/lobby", "archive")
-
-
-# ----------------------------------------------------------- webhook-relay
 
 
 class RelayTarget:
@@ -309,9 +297,6 @@ def relay_traffic(ex):
     ex.dead_letter_resent("webhook-relay/acme", "configure", {"target": "ftp://example.com/"})
 
 
-# ------------------------------------------------------------------ uptime
-
-
 class UptimeTarget:
     """What uptime-ts checks: /up answers 200, /down 503, each after a random
     delay of up to 30 ms (the answers arrive in varying order)."""
@@ -365,7 +350,7 @@ def uptime_traffic(ex):
     # state, the stores hold it sealed) and not in its output.
     for root, _, files in os.walk(ex.dir):
         for f in files:
-            if not os.path.isfile(os.path.join(root, f)):  # the API socket
+            if not os.path.isfile(os.path.join(root, f)):
                 continue
             with open(os.path.join(root, f), "rb") as fh:
                 ex.check(f"the token is not in {os.path.relpath(os.path.join(root, f), ex.dir)}",
@@ -379,9 +364,6 @@ def uptime_traffic(ex):
     ex.expect("GET", "/uptime/shop", 200)
     ex.expect("GET", "/uptime/none", 404)
     ex.dead_letter_resent("uptime/shop", "configure", {"targets": ["ftp://example.com/"]})
-
-
-# -------------------------------------------------------------------- todo
 
 
 def todo_traffic(ex):
@@ -409,9 +391,6 @@ def todo_traffic(ex):
     ex.check("no sweep is pending", ex.api("GET", "/v1/actors/todo/home/timers")["timers"] == [])
     item = ex.expect("POST", "/todo/home", 201, {"title": "a day later"})
     ex.check("the daemon's clock is a day ahead", item["created_ms"] > (time.time() + 24 * 3600) * 1000, item)
-
-
-# ----------------------------------------------------------------- billing
 
 
 def billing_setup(ex):
@@ -478,9 +457,6 @@ def billing_traffic(ex):
     ex.check("inv-2 is paid", ex.expect("POST", "/billing/lagom/invoices/inv-2/finalize", 200)["status"] == "paid")
     ex.dead_letter_resent("billing/acme", "refund", {"invoice": "inv-1"})
     ex.dead_letter_resent("ledger/acme", "post", {"invoice": "inv-9"})
-
-
-# ------------------------------------------------------------------- media
 
 
 def picture(n, seed=7):
@@ -555,7 +531,6 @@ def media_traffic(ex):
     ex.expect("DELETE", "/media/trip/images/img-2", 204)
     ex.check("the receiver keeps its own hold", read("family", "img-1") == other)
 
-    # Imports through the granted host: small, a blob, and not an image.
     for path, want in (("/cat.png", 201), ("/big.png", 201), ("/page", 502)):
         ex.expect("POST", "/media/zoo/import", want, {"url": images.url + path})
     ex.check("the imports read back", [read("zoo", "img-1"), read("zoo", "img-2")]
@@ -641,9 +616,7 @@ EXAMPLES = {
 }
 
 
-# The configuration an example needs beyond the defaults (a kronik.toml).
 CONFIG: dict[str, str] = {
-    # Subjects from a header, for privacy mode.
     "media-ts-private": "[gateway]\ntrusted_proxies = [\"127.0.0.1\"]\n\n[privacy]\nsubject_from = \"header:x-user-id\"\n",
 }
 
@@ -715,7 +688,6 @@ def main():
             sys.exit(f"error: KRONIK_TEST_FAKETIME=require, but {why}")
         if names == ["todo-ts"]:
             sys.exit(f"error: {why}")
-        # Skip todo-ts with a message, as the foreign and s3 steps do.
         names.remove("todo-ts")
         print(f"skipped: {why}", flush=True)
     shutil.rmtree(args.dir, ignore_errors=True)

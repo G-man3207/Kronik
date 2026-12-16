@@ -49,6 +49,16 @@ website, which links the pointer paths.
   binary on a clean host, using the page's own commands. For v0.6.0 that
   walk passed on 2026-11-30, in a fresh Ubuntu 24.04 container.
 
+### What the reference checks count as an example
+
+`scripts/check-doc-surface.py` accepts a CLI example for an endpoint only
+when the JSON reference maps that command to the endpoint. Otherwise it
+requires an HTTP example. WIT exports need a guest definition, not a call;
+resource methods are called on the resource, not the interface. Check the
+operations guide against the top-level configuration tables and the
+security guide against the isolation levels in the release history. A new
+level needs its vocabulary in the check as well as a guide entry.
+
 ## Alternatives
 
 - **Move the two guides back into the book**, with the wiki pages pointing

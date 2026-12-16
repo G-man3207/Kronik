@@ -127,7 +127,6 @@ class OwnerTree(unittest.TestCase):
             root, cfg = self.tree(directory)
             with mock.patch.object(Path, "lstat", vanishing):
                 proof.owner_tree([str(root)], cfg)
-            # A file of another owner is still refused.
             if os.geteuid() == 0:
                 os.chown(root / "kept", 0, 0)
                 with self.assertRaises(proof.Violation):

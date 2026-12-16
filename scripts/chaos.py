@@ -72,7 +72,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import Daemon, Violation, artifact  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -226,7 +226,7 @@ class Turns:
     def __init__(self, daemon, retry_budget):
         self.daemon = daemon
         self.retry_budget = retry_budget
-        self.retries = 0  # history reads repeated after a 503
+        self.retries = 0
         self.by = {}  # actor -> its turns fetched so far, oldest first
 
     def fetch(self, actor):
@@ -310,7 +310,6 @@ def rebuild_check(daemon, data):
     if live != rebuilt:
         raise Violation(f"the recovered derived state ({live[:12]}, kept in {kept}) is not the "
                         f"state rebuilt from the log ({rebuilt[:12]})")
-    # The recovered files and the snapshots go back; the rebuilt ones go.
     for name in os.listdir(branch):
         if name.startswith("state.db"):
             os.remove(os.path.join(branch, name))
@@ -489,7 +488,6 @@ def main():
             deadline = time.time() + 180
             threads = [threading.Thread(target=clients.worker, args=(jobs[i::args.clients], deadline))
                        for i in range(args.clients)]
-            # The effects start at random moments before the kill.
             threads += [threading.Thread(target=effect_worker, args=(daemon, actor, spec, rng.random() * kill_after))
                         for actor, spec in effects]
             for t in threads:

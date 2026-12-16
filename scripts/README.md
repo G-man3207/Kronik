@@ -2,7 +2,8 @@
 
 Every script here is run by `scripts/ci.sh`, a workflow under
 `.github/workflows/`, another script, or a documented manual procedure. Each
-file starts with a comment that gives its usage and requirements.
+check below runs from the repository root; the tool requirements are in
+[Contributing](../CONTRIBUTING.md).
 
 ## CI and repository checks
 
@@ -11,6 +12,8 @@ file starts with a comment that gives its usage and requirements.
 | `ci.sh` | Runs the CI steps locally, with the same commands as `ci.yml` |
 | `lib.sh` | Shell helpers that the other scripts and the demos source |
 | `check-ci-steps.py` | The workflow runs every default `ci.sh` step exactly once |
+| `check-comments.py` | `hygiene` rejects new implementation comments. Use `--list [PATH]` for review, `--stats [PATH]` for line counts and `--ratchet` to lower `comment-baseline.txt` after deletions ([ADR 0195](../docs/adr/0195-implementation-comment-ratchet.md)) |
+| `source_tokens.py` | Source comment inventory and the Rust token scanner shared with `check-doc-surface.py` |
 | `check-doc-surface.py` | The CLI, API, WIT and error catalog have examples, and the security model matches the released isolation levels and cluster |
 | `check-book-links.py` | Internal links and anchors in the built book resolve |
 | `unsafe-allowlist.txt` | The files that may contain `unsafe` code, each with a reason (`ci.sh hygiene`) |

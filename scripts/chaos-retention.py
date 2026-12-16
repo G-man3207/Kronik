@@ -38,7 +38,7 @@ import sys
 import threading
 import time
 
-sys.dont_write_bytecode = True  # no __pycache__ in scripts/
+sys.dont_write_bytecode = True
 from kronikd import Daemon, Violation  # noqa: E402
 
 CONFIG = """[log]

@@ -126,7 +126,6 @@ class ExplicitFixture(unittest.TestCase):
         create, calls = self.sequence("microvm")
         self.assertEqual(create[-3:], ["/tools", "--max-runtime", "3600"])
         self.assertIn("--microvm-proof", calls[1])
-        # A failed init skips the harness, never the cleanup.
         _, calls = self.sequence("gvisor", init_status=1)
         self.assertEqual([call[1] for call in calls], ["init", "cleanup"])
 
@@ -298,7 +297,6 @@ class Verdict(unittest.TestCase):
                         {"run/foreign-root.json": None}, {"run/foreign-root.unit": None},
                         {"run/host-facts.json": None}):
             self.assertFalse(self.verdict("root", None, **{**evidence, **changes})["passed"], changes)
-        # The other jobs still owe theirs.
         self.assertFalse(self.verdict("m21", None, **{"run/userns.json": json.dumps({"mode": "lifted"})})["passed"])
 
     def test_the_recorded_user_namespace_mode_must_be_the_jobs(self):

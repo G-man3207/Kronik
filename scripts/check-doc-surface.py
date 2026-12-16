@@ -11,6 +11,9 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from source_tokens import rust_tokens
+
 
 class InvalidSurface(ValueError):
     pass
@@ -48,9 +51,6 @@ def fences(text):
             for match in re.finditer(r"^```([^\n]*)\n(.*?)^```\s*$", text, re.MULTILINE | re.DOTALL)]
 
 
-# The isolation levels that a release can ship as an opt-in, and the words a
-# page may use for each. A level added here is checked in every release whose
-# changelog records it.
 ISOLATION_LEVELS = {
     "nonroot": ("nonroot", "non-root", "rootless"),
     "microVM": ("microvm",),
@@ -244,8 +244,6 @@ def wit_functions(text):
         if depth:
             raise InvalidSurface("unterminated WIT interface")
         body = text[interface.end():end - 1]
-        # A resource's methods are listed as `<resource>.<method>`: they are
-        # called on the resource, not on the interface.
         resources = []
         for resource in re.finditer(r"\bresource\s+([a-z][a-z0-9-]*)\s*\{", body):
             inner = 1
@@ -267,24 +265,15 @@ def wit_functions(text):
 
 def rust_views(text):
     """Keep literal code plus delimiter layout, masking comments and literals."""
-    token = re.compile(r'//[^\n]*|/\*|r(?P<hashes>#{0,32})".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'', re.DOTALL)
     code, layout = [], []
     position = 0
-    while match := token.search(text, position):
-        start, end = match.span()
-        comment = match.group().startswith(("//", "/*"))
-        if match.group() == "/*":
-            depth = 1
-            for marker in re.finditer(r"/\*|\*/", text[end:]):
-                depth += 1 if marker.group() == "/*" else -1
-                if depth == 0:
-                    end += marker.end()
-                    break
-            else:
-                raise InvalidSurface("unterminated Rust block comment")
-        code.extend((text[position:start], " " * (end - start) if comment else text[start:end]))
-        layout.extend((text[position:start], " " * (end - start)))
-        position = end
+    try:
+        for start, end, comment in rust_tokens(text):
+            code.extend((text[position:start], " " * (end - start) if comment else text[start:end]))
+            layout.extend((text[position:start], " " * (end - start)))
+            position = end
+    except ValueError as error:
+        raise InvalidSurface(str(error)) from error
     code.append(text[position:])
     layout.append(text[position:])
     return "".join(code), "".join(layout)
@@ -551,8 +540,6 @@ def check(root, binary):
         (root / "SECURITY.md").read_text(),
         (root / "CHANGELOG.md").read_text(),
     ))
-    # The operations guide makes every key below applied: an undocumented
-    # top-level table is an unknown key that stops the start.
     missing.extend("kronik.toml table: " + field for field in undocumented_config(
         (root / "crates/kronik/src/config.rs").read_text(),
         (root / "docs/guides/operations.md").read_text(),
@@ -567,8 +554,6 @@ def check(root, binary):
             missing.append("CLI example: " + name)
         else:
             examples.add(name)
-    # The generated JSON reference maps real CLI consumers to their API schema.
-    # Endpoints without a CLI consumer require their own explicit HTTP example.
     json_doc = (root / "docs/reference/json.md").read_text()
     additional = (root / "docs/reference/api-examples.md").read_text()
     api = json.loads((root / "docs/reference/openapi.json").read_text())
@@ -604,13 +589,9 @@ def check(root, binary):
     wit = wit_functions((root / "wit/kronik-actor.wit").read_text())
     for interface, function in wit:
         body = wit_doc.get(interface, "") + "\n" + wit_examples.get(interface, "")
-        # The exports (`handler`, M24's `connection-handler`) are implemented
-        # by the guest, so their example is the function definition.
         if interface in ("handler", "connection-handler"):
             token = r"\bfn\s+" + re.escape(function.replace("-", "_")) + r"\s*\("
         elif "." in function:
-            # A resource method is a call on the resource, such as
-            # `writer.write(` or `Writer::finish(`.
             resource, method = function.split(".", 1)
             token = r"(?i)\b" + re.escape(resource.replace("-", "_")) + r"\w*(?:::|\.)" + re.escape(method.replace("-", "_")) + r"\s*\("
         else:

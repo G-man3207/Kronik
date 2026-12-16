@@ -29,8 +29,6 @@ const counts = { dead: 50, actors: 50, audits: 0, turns: 50 };
 let vanish = false;
 const pad = (n) => String(n).padStart(3, '0');
 
-// Rows from index start, at most limit, and the cursor of the last row
-// when another follows.
 function page(total, start, limit, row, cursor) {
   const rows = [];
   for (let i = start; i < Math.min(total, start + limit); i += 1) rows.push(row(i));
@@ -62,7 +60,6 @@ function answer(url) {
     return { actors: p.rows, next: p.next };
   }
   if (url.pathname.endsWith('/history')) {
-    // Newest first: row i is LSN turns - i.
     const lsn = (i) => counts.turns - i;
     const start = before ? counts.turns - Number(before) + 1 : 0;
     const p = vanish && before ? { rows: [], next: null } : page(counts.turns, start, limit, (i) => ({
@@ -74,7 +71,6 @@ function answer(url) {
   return null;
 }
 
-// A section's rows, controls and text.
 const READ = (section) => `(() => {
   const node = document.getElementById(${JSON.stringify(section)});
   if (!node) return null;
@@ -113,7 +109,6 @@ async function main() {
     if (reply.exceptionDetails) throw new Error(`${expression.slice(0, 60)}: ${JSON.stringify(reply.exceptionDetails)}`);
     return reply.result.value;
   };
-  // The section once ready holds for it.
   async function shown(section, ready, detail) {
     let last = null;
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
@@ -124,19 +119,16 @@ async function main() {
   }
   // Focuses a control and activates it, as a keyboard user would.
   const click = (id) => evaluate(`(() => { const b = document.getElementById(${JSON.stringify(id)}); b.focus(); b.click(); })()`);
-  // Opens a view afresh, with the counts as they are now.
   async function open(view, section, title) {
     await evaluate(`location.hash === '#${view}' ? document.getElementById('refresh-button').click() : (location.hash = '#${view}')`);
     return shown(section, (v) => v.status === `${title} loaded.` && v.rows.length > 0, `open ${view}`);
   }
   const emptyList = (v) => /: no entries\./.test(v.text);
   try {
-    // Dead letters: exactly one page has no Next.
     let v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows.length > 0, 'dead letters');
     assert.equal(v.rows.length, 50);
     assert.deepEqual(v.buttons, [], 'a full last page offers another');
 
-    // 51: the second page is the last letter, with no Next.
     counts.dead = 51;
     v = await open('deadletters', 'deadletter-list', 'Dead letters');
     assert.deepEqual(v.buttons, ['deadletters-next']);
@@ -145,7 +137,6 @@ async function main() {
     assert.deepEqual(v.rows, ['dl050']);
     assert.deepEqual(v.buttons, ['deadletters-first']);
 
-    // 100: two pages, and the second has no Next.
     counts.dead = 100;
     v = await open('deadletters', 'deadletter-list', 'Dead letters');
     await click('deadletters-next');
@@ -166,7 +157,6 @@ async function main() {
     assert.equal(await evaluate(`document.activeElement.id`), 'deadletter-list', 'focus left the list');
     vanish = false;
 
-    // Actors and one actor's turns: exactly 50 offer no further page.
     v = await open('history', 'actors', 'History');
     assert.equal(v.rows.length, 50);
     assert.deepEqual(v.buttons, [], 'a full last actor page offers another');
@@ -175,7 +165,6 @@ async function main() {
     assert.equal(v.rows.length, 50);
     assert.deepEqual(v.buttons, [], 'a full last history page offers another');
 
-    // A nonempty older page announces its own count.
     counts.turns = PAGE + 2;
     await open('history', 'actors', 'History');
     await evaluate(`document.querySelector('[data-testid="actor-open"]').click()`);
@@ -185,7 +174,6 @@ async function main() {
     assert.deepEqual(v.rows, ['main:2', 'main:1']);
     assert.equal(v.status, 'Loaded 2 turns.');
 
-    // Empty continuations of both keep their rows.
     counts.actors = 51;
     counts.turns = 51;
     vanish = true;
@@ -228,7 +216,6 @@ async function main() {
     assert.equal(v.rows[0], 'counter/a000', 'First did not return to the filtered kind');
     assert.equal(v.rows.length, 50);
     assert.deepEqual(v.buttons, ['actors-next']);
-    // An empty next page of the filtered kind still keeps its rows.
     vanish = true;
     await click('actors-next');
     v = await shown('actors', (x) => x.text.includes('no further entries'), 'empty continuation of the filtered kind');
@@ -236,7 +223,6 @@ async function main() {
     assert.equal(v.rows[0], 'counter/a000');
     assert.deepEqual(v.buttons, []);
     vanish = false;
-    // Filter applies the edited kind and closes the open history.
     await evaluate(`document.getElementById('actor-filter').requestSubmit()`);
     v = await shown('actors', (x) => x.rows[0] === 'audit/a000', 'audit filter');
     assert.deepEqual(v.rows, ['audit/a000']);
@@ -244,7 +230,7 @@ async function main() {
     assert.equal(v.error, '');
   } finally {
     page.close();
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     fs.rmSync(profile, { recursive: true, force: true });
     server.close();
   }

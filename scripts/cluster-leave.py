@@ -148,8 +148,8 @@ def main():
           f"and leaves after {a.leave_at}s", flush=True)
 
     lock = threading.Lock()
-    acks = {}  # key -> the answers to its increments
-    sent = {}  # key -> its increments
+    acks = {}
+    sent = {}
     unanswered = []
     leave = {}
     stop = threading.Event()

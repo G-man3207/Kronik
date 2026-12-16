@@ -48,7 +48,6 @@ WASI_VIRT_REV=bca61c27499d2c290b5431cfcff013737b3ba01d
 WASM_TOOLS=1.262.0
 RUST=1.99.1
 
-# fetch URL FILE SHA256: downloads once into downloads/ and checks the hash.
 fetch() {
     local url=$1 file="$dir/downloads/$2" sha=$3
     if [ ! -f "$file" ]; then

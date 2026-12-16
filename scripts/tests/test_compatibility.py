@@ -188,7 +188,6 @@ class ReleaseTagCoverageTest(unittest.TestCase):
         self.revisions = {case["release"]: case["producer_revision"] for case in self.cases}
 
     def test_a_published_release_tag_needs_a_corpus_case(self):
-        # The minor release after the newest case, which has no case yet.
         tag = f"v0.{max(VERIFY['corpus'].release_version(release)[0] for release in self.revisions) + 1}.0"
         revisions = {**self.revisions, tag: "f" * 40}
         with self.assertRaisesRegex(VERIFY["Violation"], tag.replace(".", "\\.") + " has no corpus case"):

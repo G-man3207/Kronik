@@ -97,7 +97,6 @@ class SetVersionTest(unittest.TestCase):
         self.assertEqual((openapi["info"]["version"], openapi["components"]["example"]["version"]),
                          ("0.6.0-dev", "0.5.0"))
         self.assertIn('"version":"0.6.0-dev"', after["docs/design/m1-core.md"])
-        # A second run changes nothing, and every site now agrees.
         BUMP(self.root, "0.5.0", "0.6.0-dev")
         self.assertEqual(self.snapshot(), after)
         BUMP(self.root, "0.6.0-dev", "0.6.0-dev", write=False)

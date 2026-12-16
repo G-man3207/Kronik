@@ -1032,7 +1032,6 @@ def conformance(root, cfg, isolation):
                 time.sleep(0.2)
             controls = report_items(fetch(name, "/check/control"), 9, reached=True)
             identity = identity_report(fetch(name, "/check/identity"), isolation)
-            # The guest's own view of the network: loopback and nothing else.
             interfaces = report_items(fetch(name, "/check/interfaces"), 1, reached=True)
             require(interfaces[0]["detail"] == "lo", f"the actor sees a network interface: {interfaces}")
             fields = dict(line.split(":",1) for line in identity[0]["detail"].splitlines() if ":" in line)

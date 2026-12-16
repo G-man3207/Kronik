@@ -51,11 +51,8 @@ const diff = (fork, noPii) => {
 const forks = { 'p-1': false, 'p-2': true };
 const SECTIONS = ['diff-responses', 'diff-frames', 'diff-effects', 'diff-errors', 'diff-causes', 'diff-samples'];
 
-// Every turn id the page asked for, in order.
 const turnRequests = [];
 
-// Per section of the diff: the turn ids it links, and the fork turn ids it
-// shows as text.
 const READ_TURNS = `(() => Object.fromEntries(${JSON.stringify(SECTIONS)}.map((id) => {
   const area = document.getElementById(id);
   const links = [...new Set([...area.querySelectorAll('a[href^="#turn/"]')].map((a) => decodeURIComponent(a.getAttribute('href').slice(6))))].sort();
@@ -105,7 +102,6 @@ async function main() {
     if (reply.exceptionDetails) throw new Error(`${expression.slice(0, 60)}: ${JSON.stringify(reply.exceptionDetails)}`);
     return reply.result.value;
   };
-  // The view has loaded with `heading` as its first section's heading.
   async function loaded(status, heading) {
     const expected = JSON.stringify([status, heading]);
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
@@ -129,7 +125,6 @@ async function main() {
     for (const id of SECTIONS) {
       assert.deepEqual(closed[id], { links: id === 'diff-causes' ? [] : ['main:10'], text: ['p-1:r10.0'] }, id);
     }
-    // Following every remaining link keeps the session.
     await openTurn('main:10');
     assert.ok(await evaluate(SIGNED_IN), 'a production turn link signed the operator out');
     assert.deepEqual(turnRequests, ['main:10'], 'no request for a fork turn the session cannot read');
@@ -157,7 +152,7 @@ async function main() {
     assert.deepEqual(turnRequests, ['main:10', 'p-2:r10.0', 'p-2:r10.0', 'p-1:r10.0']);
   } finally {
     page.close();
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     fs.rmSync(profile, { recursive: true, force: true });
     server.close();
   }

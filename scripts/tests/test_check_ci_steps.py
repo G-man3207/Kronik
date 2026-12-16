@@ -63,7 +63,6 @@ class CheckCiSteps(unittest.TestCase):
                 CHECK["check"](script, text(s3_env, foreign_cmd))
 
     def test_identity_needs_libfaketime_required(self):
-        # Without libfaketime the identity step skips todo-ts's replay.
         script = 'if [ "$#" -eq 0 ]; then\n    set -- test identity\nfi\n'
         def text(identity):
             return ("name: CI\njobs:\n"

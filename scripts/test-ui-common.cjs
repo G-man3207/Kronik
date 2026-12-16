@@ -26,10 +26,6 @@ async function devtoolsPort(profile) {
   }
 }
 
-// The DevTools client of the headless Chrome the fixture launched: waits
-// for the profile's DevToolsActivePort, attaches to the page target and
-// returns send(method, params) — a promise per CDP call with a 5 s timeout —
-// plus close().
 async function connect(profile) {
   const port = await devtoolsPort(profile);
   const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((reply) => reply.json());
@@ -65,8 +61,6 @@ async function connect(profile) {
   return { send, close: () => ws.close() };
 }
 
-// Chrome's headless flags the UI fixtures launch it with: a fresh profile
-// per run and DevTools on an ephemeral port.
 function chromeArgs(profile, url) {
   return [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
@@ -75,10 +69,6 @@ function chromeArgs(profile, url) {
   ];
 }
 
-// Serves the files a fixture's Chrome session loads: index.html with the
-// driver script injected after app.js, the driver source itself, and the
-// app's static files. Returns 'page', 'driver' or 'file' when the request
-// was served, null for anything else.
 function serveUi(req, res, driver) {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (req.method === 'GET' && (url.pathname === '/ui' || url.pathname === '/ui/')) {

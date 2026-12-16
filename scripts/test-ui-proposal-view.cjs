@@ -53,7 +53,6 @@ responses.splice(57, 0, response(199, [{ op: 'replace', path: '', prod: { ok: tr
   [{ name: 'content-type', prod: ['application/json'], fork: ['text/plain'] }]));
 responses.push({ ...response(200, Array.from({ length: 9 }, (_, n) => ({ op: 'add', path: `/f${n}`, prod: null, fork: n }))), route: 'GET /orders/{id}' });
 const charge = (n) => ({ change: 'changed', kind: 'http.fetch', method: 'POST', host: 'pay.example', route: '/charge', grounding: 'approximate', turn_prod: `main:${10 + n}`, turn_fork: `p-1:r${10 + n}.1`, fields: [{ field: 'body', prod: 'a', fork: 'b' }] });
-// An added effect lists every field it has.
 const audit = { change: 'added', kind: 'http.fetch', method: 'GET', host: 'audit.example', route: '/log', grounding: 'live', turn_prod: null, turn_fork: 'p-1:r3.1',
   fields: [{ field: 'method', prod: null, fork: 'GET' }, { field: 'url', prod: null, fork: 'https://audit.example/log' }, { field: 'header:accept', prod: null, fork: '*/*' }] };
 const counter = (n) => ({ actor: `counter/k${n}`, keys: [{ key: 'n', op: 'set', prod: String(n), fork: String(n + 1) }], sql: [] });
@@ -104,7 +103,6 @@ const diff = {
   samples: { origins: sampleIds(1201), consequences: [], responses_changed: sampleIds(1201), effects_changed: [], errors_introduced: [], synthetic: [], preview: previews },
 };
 
-// What the page shows, read in the page.
 const READ_LIST = `[...document.querySelectorAll('#view-content tbody tr')].map((row) => row.cells[4].textContent)`;
 const READ_POLICY = `(() => {
   const dd = [...document.querySelectorAll('#proposal-detail dt')].find((dt) => dt.textContent === 'policy').nextElementSibling;
@@ -180,7 +178,6 @@ async function main() {
     return reply.result.value;
   };
   const width = (pixels) => page.send('Emulation.setDeviceMetricsOverride', { width: pixels, height: 900, deviceScaleFactor: 1, mobile: false });
-  // The list, or the proposal `id`, has loaded.
   async function loaded(id) {
     const heading = JSON.stringify(id && `Proposal ${id}`);
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
@@ -265,14 +262,13 @@ async function main() {
     await sleep(100);
     assert.ok(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), 'horizontal overflow at 375 px with every group open');
 
-    // A diff without connections or frames has no frames section.
     await width(1280);
     await evaluate(`location.hash = '#proposals/p-3'`);
     await loaded('p-3');
     assert.ok(await evaluate(`!document.getElementById('diff-frames') && !!document.getElementById('diff-effects')`), 'no frames section without frames');
   } finally {
     page.close();
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     fs.rmSync(profile, { recursive: true, force: true });
     server.close();
   }
