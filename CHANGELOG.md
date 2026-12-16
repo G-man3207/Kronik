@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A failed `kronik init` or `kronik build` prints its `--json` error as the
+  other commands print theirs (#1931).** The two printed the error object
+  through a JSON value, which sorts its members, so it read `code`, `docs`,
+  `hint`, `message`; the errors the CLI reports itself for its other
+  commands read `code`, `message`, `hint`, `docs`, the order of the
+  [error catalog](docs/errors.md). `init` and `build` now go through the
+  same error reporter and print that order. The members and their values,
+  the exit code and the streams are unchanged: the JSON on stdout, the human
+  form on stderr. An error the daemon answers is still printed as the daemon
+  sent it.
+
 - **An empty `[fleet] scopes` is refused with the message of its section
   (#1917).** `scopes = []` was answered with "a token needs at least one
   scope", a message about tokens that names neither the section nor the

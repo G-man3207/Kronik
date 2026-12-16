@@ -397,6 +397,62 @@ fn init_names_a_bad_project_name() {
     );
 }
 
+/// #1931: a failed `init` or `build` is reported as other commands report
+/// theirs: with `--json`, one error object on stdout in its declared order
+/// (code, message, hint, docs); without, the human form on stderr; exit 1.
+#[test]
+fn init_and_build_report_errors_like_other_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("empty")).unwrap();
+    let run = |args: &[&str]| -> Out {
+        Command::new(KRONIK)
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("KRONIK_URL")
+            .env_remove("KRONIK_API_SOCKET")
+            .env_remove("KRONIK_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+            .into()
+    };
+    for args in [
+        &["init", "Not-A-Name"][..],
+        &["build", "--dir", "empty"],
+        &["mcp", "--url", "https://x:1"],
+        &["explain", "no-such-topic"],
+    ] {
+        let json = run(&[&["--json"][..], args].concat());
+        assert_eq!(json.code, 1, "{json:?}");
+        assert!(json.stderr.is_empty(), "{json:?}");
+        let v = json.json();
+        let e = &v["error"];
+        assert_eq!(e["code"], "BAD_REQUEST", "{json:?}");
+        assert_eq!(e["docs"], "kronik explain BAD_REQUEST", "{json:?}");
+        assert_eq!(
+            json.stdout,
+            format!(
+                "{{\"error\":{{\"code\":{},\"message\":{},\"hint\":{},\"docs\":{}}}}}\n",
+                e["code"], e["message"], e["hint"], e["docs"]
+            ),
+            "{args:?}"
+        );
+
+        let human = run(args);
+        assert_eq!(human.code, 1, "{human:?}");
+        assert!(human.stdout.is_empty(), "{human:?}");
+        assert_eq!(
+            human.stderr,
+            format!(
+                "error: BAD_REQUEST: {}\nhint:  {}\ndocs:  kronik explain BAD_REQUEST\n",
+                e["message"].as_str().unwrap(),
+                e["hint"].as_str().unwrap()
+            ),
+            "{args:?}"
+        );
+    }
+}
+
 /// `kronik build` of a TypeScript project checks Node.js before it runs the
 /// toolchain: a missing or old `node` is a clear error, not one from jco.
 #[test]
