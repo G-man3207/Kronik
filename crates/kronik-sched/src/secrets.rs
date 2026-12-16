@@ -36,7 +36,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 use crate::Node;
-use crate::scrub::CertifiedScrubber;
+use crate::scrub::{CertifiedScrubber, LogScrubber};
 
 /// The action of the audit event of a `secret restore` that wrote its value
 /// (ADR 0177). A cluster's follower copies the leader's secret store when it
@@ -1776,6 +1776,17 @@ impl Node {
             .scrubber
             .get(snapshot)
     }
+    /// [`Node::certified_scrubber`] as a [`LogScrubber`]. A matcher that
+    /// cannot be built withholds every field, as one built per item does.
+    pub(crate) fn log_scrubber(&self, snapshot: &CertifiedSecretSnapshot) -> LogScrubber<'static> {
+        LogScrubber::compiled(self.certified_scrubber(snapshot).ok())
+    }
+    /// [`Node::secret_values`] as a scrubber over the matcher the node keeps
+    /// for them (#1938): audit text, an audit page and metric labels match
+    /// one secrets publication with one matcher, not one per field or item.
+    pub fn secret_scrubber(&self) -> Result<LogScrubber<'static>, ApiError> {
+        Ok(self.log_scrubber(&self.native_secret_snapshot()?))
+    }
     /// Native-only: member factories bind their physical global certificate instead.
     pub fn native_secret_snapshot(&self) -> Result<CertifiedSecretSnapshot, ApiError> {
         self.check_alive()?;
@@ -1945,23 +1956,28 @@ impl Node {
     /// one while it waits waits for itself until the bound runs out.
     #[allow(clippy::type_complexity)]
     pub async fn certified_secret_values(&self) -> Option<Vec<(String, Arc<Zeroizing<Vec<u8>>>)>> {
-        self.wait_for_secret_values(true).await
+        Some(self.wait_for_secret_snapshot(true).await?.values)
+    }
+
+    /// [`Node::certified_secret_values`] as a scrubber over the matcher the
+    /// node keeps for them, as [`Node::secret_scrubber`] (#1938).
+    pub async fn certified_secret_scrubber(&self) -> Option<LogScrubber<'static>> {
+        Some(self.log_scrubber(&self.wait_for_secret_snapshot(true).await?))
     }
 
     /// The loop behind [`Node::certified_secret_values`]. An audit event
     /// waits out its whole bound (`give_up_when_failing` false), also while
     /// the rebuild fails.
-    #[allow(clippy::type_complexity)]
-    pub(crate) async fn wait_for_secret_values(
+    pub(crate) async fn wait_for_secret_snapshot(
         &self,
         give_up_when_failing: bool,
-    ) -> Option<Vec<(String, Arc<Zeroizing<Vec<u8>>>)>> {
+    ) -> Option<CertifiedSecretSnapshot> {
         let runtime = self.secret_runtime.as_ref()?;
         let mut polls = 0u32;
         let mut deadline = None;
         loop {
-            if let Ok(values) = self.secret_values() {
-                return Some(values);
+            if let Ok(snapshot) = self.native_secret_snapshot() {
+                return Some(snapshot);
             }
             if self.check_alive().is_err()
                 || (give_up_when_failing && !runtime.rebuild_may_certify())
@@ -2029,9 +2045,7 @@ impl Node {
         // An operator reason requires a certified inventory: an unreadable
         // one refuses the mutation (#268). Callers have waited out the
         // rebuild window before taking their locks.
-        let inventory = self.secret_values()?;
-        let patterns = crate::effects::secret_patterns(&inventory);
-        audit.reason = crate::scrub::for_log(&audit.reason, Some(&patterns));
+        audit.reason = self.secret_scrubber()?.text(&audit.reason);
         Ok(audit)
     }
     async fn secret_rows(&self, name: Option<&str>) -> Result<Vec<pb::SecretVersion>, ApiError> {
@@ -3188,8 +3202,9 @@ impl Node {
             patterns.push((name, value));
             patterns
         });
+        let scrubber = patterns.as_deref().map(LogScrubber::new);
         let record =
-            self.audit_event_record_scrubbed(action, name, details, audit, patterns.as_deref())?;
+            self.audit_event_record_scrubbed(action, name, details, audit, scrubber.as_ref())?;
         self.commit_authorized(record, auth).await.map(drop)
     }
 

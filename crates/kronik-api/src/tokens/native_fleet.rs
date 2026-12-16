@@ -14,13 +14,8 @@ impl TokenStore {
         authority: kronik_core::authority::AuthLease,
     ) -> Result<(TokenMeta, Option<String>), ApiError> {
         authority.check()?;
-        audit.reason = {
-            let values = node.certified_secret_values().await;
-            let patterns = values
-                .as_ref()
-                .map(|values| kronik_sched::effects::secret_patterns(values));
-            kronik_sched::scrub::for_log(&audit.reason, patterns.as_deref())
-        };
+        let scrubber = node.certified_secret_scrubber().await;
+        audit.reason = kronik_sched::scrub::for_log_with(&audit.reason, scrubber.as_ref());
         let meta = self.preview_create(
             name,
             scopes,
@@ -75,13 +70,8 @@ impl TokenStore {
         authority: kronik_core::authority::AuthLease,
     ) -> Result<TokenMeta, ApiError> {
         authority.check()?;
-        audit.reason = {
-            let values = node.certified_secret_values().await;
-            let patterns = values
-                .as_ref()
-                .map(|values| kronik_sched::effects::secret_patterns(values));
-            kronik_sched::scrub::for_log(&audit.reason, patterns.as_deref())
-        };
+        let scrubber = node.certified_secret_scrubber().await;
+        audit.reason = kronik_sched::scrub::for_log_with(&audit.reason, scrubber.as_ref());
         let change = Change {
             by: &audit.token_id,
             reason: &audit.reason,

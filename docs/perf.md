@@ -1896,6 +1896,59 @@ checks and key reads: a thousand opens of one value check the keystore once
 and read its key once, and 64 subjects opened again after a warm-up read no
 key.
 
+## A secret-scrub matcher per audit record and field (issue #1938)
+
+#1914 kept the output matcher of the certified inventory on the node for the
+API's answers and the webhooks. The audit paths still built one from the
+whole retained inventory for each item. `GET /v1/audit`, behind
+`kronik audit show`, built one for every record of a page. An audit event
+built one for its reason, its target and each detail field, and a mutation
+one for its audit reason. Every `/metrics` scrape and every OTLP metrics
+push built one for its label values.
+
+They now share the matcher the node keeps while the secrets publication is
+unchanged: one per publication. An audit event scrubbed against a value the
+inventory does not hold yet, the candidate of a `secret restore`, builds
+one matcher for all its fields. What is written and read is the same as
+before. A matcher that cannot be built withholds every field. Without a
+certified inventory the page and the scrape answer `SECRET_UNAVAILABLE`, an
+operator's audit event is refused, and a system event withholds its reason
+and keeps its target.
+
+### Results (2026-12-16)
+
+Release builds of `main` at `66d2826a` and of the same commit with the
+change, on a machine of the gate machine's type (AMD EPYC Genoa, 4 vCPU). A
+throwaway test read `GET /v1/audit` pages of 100 audited records, each with
+a secret in a detail field, and recorded audit events with a reason, a
+target and three detail fields. Each time is the median of 31 pages, after
+the first, or of 31 events, and the range is that of three alternating
+runs.
+
+| | Before | After |
+| --- | ---: | ---: |
+| A page of 100 audited records: matchers built | 100 | 1 |
+| The same page, one secret: time | 1.9 to 2.1 ms | 0.79 to 0.92 ms |
+| The same page, 100 secrets: time | 25 to 27 ms | 1.7 to 1.9 ms |
+| An audit event with a reason, a target and three details: matchers built | 5 | 1 |
+| The same event, 100 secrets, with its commit: time | 5.2 to 5.5 ms | 4.1 to 4.7 ms |
+| Fifty `POST /v1/tokens` under one inventory: matchers built | 251 | 1 |
+| Fifty `/metrics` scrapes, or fifty OTLP metrics pushes: matchers built | 50 | 1 |
+
+The first page after a publication builds the matcher: 2.0 to 2.7 ms with
+100 secrets, against 27 to 30 ms before. Under 100 secrets a page and an
+event still cost about 1 ms more than under one. That is the certified read
+they start with, which loads the store row of every retained value
+(`probe_store_identity`): alone it took 0.83 ms for 100 secrets and 8 µs
+for one.
+
+`crates/kronik-api/tests/audit.rs`, `crates/kronik/src/admin.rs` and
+`crates/kronik-otel/src/metrics.rs` count the builds with kronik-effects'
+`test-util` counter. A page of 100 records builds one matcher and the pages
+after it none, and an audit event with a reason, a target and three detail
+fields builds one. Fifty audit events, fifty token creations, fifty scrapes
+and fifty pushes under one inventory build one each.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

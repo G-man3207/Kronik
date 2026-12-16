@@ -1144,10 +1144,13 @@ impl CertifiedScrubber {
 /// Operator text is matched once against BOTH original token bytes and
 /// original secret values. Generated markers never become another input.
 pub fn for_log(text: &str, secrets: Option<&Secrets<'_>>) -> String {
-    let Some(secrets) = secrets else {
-        return WITHHELD.to_owned();
-    };
-    LogScrubber::new(secrets).text(text)
+    for_log_with(text, secrets.map(LogScrubber::new).as_ref())
+}
+
+/// [`for_log`] under a scrubber the caller keeps across fields and items
+/// (#1938). `None`, an inventory that cannot be loaded, withholds.
+pub fn for_log_with(text: &str, scrubber: Option<&LogScrubber<'_>>) -> String {
+    scrubber.map_or_else(|| WITHHELD.to_owned(), |scrubber| scrubber.text(text))
 }
 
 /// Project an already-persisted audit reason, never mutable operator input.
@@ -1167,9 +1170,6 @@ pub fn persisted_audit_reason<'a>(
     } else {
         reason
     }
-}
-pub fn for_target(text: &str, secrets: Option<&Secrets<'_>>) -> String {
-    LogScrubber::new(secrets.unwrap_or_default()).text(text)
 }
 
 pub const WITHHELD: &str = "[withheld: secrets could not be loaded]";

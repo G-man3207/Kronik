@@ -309,6 +309,7 @@ async fn unreadable_scrub_inventory_refuses_operator_records_and_withholds_syste
                 kronik_sched::scrub::WITHHELD,
                 "the reason must withhold, never record the raw free text"
             );
+            assert_eq!(event.target, "fleet-primary");
             Ok(())
         })
         .await

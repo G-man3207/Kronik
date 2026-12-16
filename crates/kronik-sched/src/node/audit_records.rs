@@ -86,9 +86,7 @@ impl Node {
         // unscrubbed (#268). A rebuild window is waited out first, as for
         // a mutation reason, so only a failing keystore refuses.
         self.wait_out_rebuild_window().await;
-        let secrets = self.secret_values()?;
-        let patterns = crate::effects::secret_patterns(&secrets);
-        approval.command = crate::scrub::for_log(&approval.command, Some(&patterns));
+        approval.command = self.secret_scrubber()?.text(&approval.command);
         self.commit_authorized(Record::Approval(approval), authority)
             .await
     }
@@ -127,8 +125,8 @@ impl Node {
         // cannot be read: the reason withholds and the structured fields
         // stay, as for the metadata-gap receipt. Operator free text never
         // flows through here; it goes through `audit_event_record`.
-        let secrets = match self.secret_values() {
-            Ok(values) => Some(values),
+        let scrubber = match self.secret_scrubber() {
+            Ok(scrubber) => Some(scrubber),
             Err(error) => {
                 tracing::warn!(
                     code = %error.code,
@@ -137,11 +135,8 @@ impl Node {
                 None
             }
         };
-        let patterns = secrets
-            .as_ref()
-            .map(|values| crate::effects::secret_patterns(values));
         let record =
-            self.audit_event_record_scrubbed(action, target, details, audit, patterns.as_deref())?;
+            self.audit_event_record_scrubbed(action, target, details, audit, scrubber.as_ref())?;
         self.commit_authorized(record, authority).await
     }
 
@@ -175,10 +170,10 @@ impl Node {
         if self.secret_runtime.is_none() {
             return self.audit_event_record(action, target, details, audit);
         }
-        match self.wait_for_secret_values(false).await {
-            Some(values) => {
-                let patterns = crate::effects::secret_patterns(&values);
-                self.audit_event_record_scrubbed(action, target, details, audit, Some(&patterns))
+        match self.wait_for_secret_snapshot(false).await {
+            Some(snapshot) => {
+                let scrubber = self.log_scrubber(&snapshot);
+                self.audit_event_record_scrubbed(action, target, details, audit, Some(&scrubber))
             }
             None => self.audit_event_record(action, target, details, audit),
         }
@@ -194,23 +189,23 @@ impl Node {
         // Operator free text must be matched against a certified
         // inventory: an unreadable one refuses the record rather than
         // persisting fields the node could not verify (#268).
-        let secrets = self.secret_values()?;
-        let patterns = crate::effects::secret_patterns(&secrets);
-        self.audit_event_record_scrubbed(action, target, details, audit, Some(&patterns))
+        let scrubber = self.secret_scrubber()?;
+        self.audit_event_record_scrubbed(action, target, details, audit, Some(&scrubber))
     }
 
     /// Builds an audit event against a proven scrub inventory. Callers that
     /// await the inventory first use this so the reason is scrubbed against
     /// the exact inventory they observed: checking certification and then
     /// re-fetching it would race a retirement in between and withhold a
-    /// reason that the inventory was available for.
+    /// reason that the inventory was available for. `None` is an inventory
+    /// that cannot be loaded.
     pub(crate) fn audit_event_record_scrubbed(
         &self,
         action: &str,
         target: &str,
         mut details: std::collections::BTreeMap<String, String>,
         mut audit: pb::Audit,
-        patterns: Option<&crate::scrub::Secrets<'_>>,
+        scrubber: Option<&crate::scrub::LogScrubber<'_>>,
     ) -> Result<Record, ApiError> {
         self.check_alive()?;
         if action == "audit.gap" && details.contains_key("namespace") {
@@ -221,8 +216,10 @@ impl Node {
         }
         let positions = crate::scrub::AuditPositions::parse(action, &details)
             .map_err(|message| ApiError::new(ErrorCode::BadRequest, message))?;
-        audit.reason = crate::scrub::for_log(&audit.reason, patterns);
-        let target = crate::scrub::for_target(target, patterns);
+        let shapes = crate::scrub::LogScrubber::new(&[]);
+        let metadata = scrubber.unwrap_or(&shapes);
+        audit.reason = crate::scrub::for_log_with(&audit.reason, scrubber);
+        let target = metadata.text(target);
         // Detail keys whose value is operator free text: they carry the same
         // withholding contract as the reason. Every other detail field is
         // operator metadata (codes, names, identifiers, positions) and is
@@ -236,9 +233,9 @@ impl Node {
                 .is_none()
             {
                 *value = if FREE_TEXT_DETAIL_KEYS.contains(&field.as_str()) {
-                    crate::scrub::for_log(value, patterns)
+                    crate::scrub::for_log_with(value, scrubber)
                 } else {
-                    crate::scrub::for_target(value, patterns)
+                    metadata.text(value)
                 };
             }
         }
@@ -383,9 +380,8 @@ impl Node {
         // An operator reason requires a certified inventory: an unreadable
         // one refuses the control record (#268). Callers have waited out
         // the rebuild window before taking their locks.
-        let secrets = self.secret_values()?;
-        let patterns = crate::effects::secret_patterns(&secrets);
-        self.control_audit_record_scrubbed(operation, audit, Some(&patterns))
+        let scrubber = self.secret_scrubber()?;
+        self.control_audit_record_scrubbed(operation, audit, Some(&scrubber))
     }
 
     /// The control record of a fixed system producer, the installation
@@ -397,8 +393,8 @@ impl Node {
         audit: pb::Audit,
     ) -> Result<Record, ApiError> {
         self.check_alive()?;
-        let secrets = match self.secret_values() {
-            Ok(values) => Some(values),
+        let scrubber = match self.secret_scrubber() {
+            Ok(scrubber) => Some(scrubber),
             Err(error) => {
                 tracing::warn!(
                     code = %error.code,
@@ -407,19 +403,16 @@ impl Node {
                 None
             }
         };
-        let patterns = secrets
-            .as_ref()
-            .map(|values| crate::effects::secret_patterns(values));
-        self.control_audit_record_scrubbed(operation, audit, patterns.as_deref())
+        self.control_audit_record_scrubbed(operation, audit, scrubber.as_ref())
     }
 
     fn control_audit_record_scrubbed(
         &self,
         operation: pb::audit_event::Operation,
         mut audit: pb::Audit,
-        patterns: Option<&crate::scrub::Secrets<'_>>,
+        scrubber: Option<&crate::scrub::LogScrubber<'_>>,
     ) -> Result<Record, ApiError> {
-        audit.reason = crate::scrub::for_log(&audit.reason, patterns);
+        audit.reason = crate::scrub::for_log_with(&audit.reason, scrubber);
         let event = pb::AuditEvent {
             action: operation.action().into(),
             target: operation.target().into(),
