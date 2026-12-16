@@ -579,6 +579,18 @@ fn a_rerun_message_turn_takes_the_saved_blob_answer() {
     let p = start_holding(dir.path(), true, true, None);
     p.send_detached("m", "call?to=w&op=write?size=1000&keep=1");
     p.wait_until("the callee's turn", |p| p.turns("w") == 1);
+    let open = p.node.store().db().open_turns().unwrap();
+    assert_eq!(open.len(), 1, "the caller's turn is open: {open:?}");
+    let recorded = p
+        .node
+        .store()
+        .db()
+        .open_effects(&open[0].execution_id)
+        .unwrap();
+    assert!(
+        recorded.is_empty(),
+        "the caller recorded nothing: {recorded:?}"
+    );
     drop(p);
     let p = start(dir.path(), false);
     p.wait_until("the caller's turn", |p| p.turns("m") == 1);
