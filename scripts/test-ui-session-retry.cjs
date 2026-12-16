@@ -19,8 +19,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
-const AXE = path.join(__dirname, '..', 'ui', 'node_modules', 'axe-core', 'axe.min.js');
+const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations } = require('./test-ui-common.cjs');
 const TOKEN = 'fixture-bearer';
 const KEPT = 'kept-secret';
 const PRINCIPAL = 'fixture-operator';
@@ -33,18 +32,6 @@ async function withPage(profile, fn) {
   } finally {
     page.close();
   }
-}
-
-async function axeViolations(send) {
-  if (!fs.existsSync(AXE)) throw new Error(`axe-core missing, run npm ci --prefix ui: ${AXE}`);
-  await send('Runtime.evaluate', { expression: fs.readFileSync(AXE, 'utf8') });
-  const { result, exceptionDetails } = await send('Runtime.evaluate', {
-    expression: "axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } }).then((report) => report.violations.map((item) => item.id + ' x' + item.nodes.length))",
-    awaitPromise: true,
-    returnByValue: true,
-  });
-  if (exceptionDetails) throw new Error(`axe failed: ${exceptionDetails.exception?.description || exceptionDetails.text}`);
-  return result.value;
 }
 
 

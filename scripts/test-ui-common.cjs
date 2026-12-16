@@ -11,6 +11,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 
 const ui = path.join(__dirname, '..', 'ui');
 const chromeBin = process.env.KRONIK_CHROME || '/usr/bin/google-chrome';
+const AXE = path.join(ui, 'node_modules', 'axe-core', 'axe.min.js');
 
 async function devtoolsPort(profile) {
   const file = path.join(profile, 'DevToolsActivePort');
@@ -96,4 +97,16 @@ function serveUi(req, res, driver) {
   return null;
 }
 
-module.exports = { chromeBin, sleep, connect, chromeArgs, serveUi };
+async function axeViolations(send) {
+  if (!fs.existsSync(AXE)) throw new Error(`axe-core missing, run npm ci --prefix ui: ${AXE}`);
+  await send('Runtime.evaluate', { expression: fs.readFileSync(AXE, 'utf8') });
+  const { result, exceptionDetails } = await send('Runtime.evaluate', {
+    expression: "axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } }).then((report) => report.violations.map((item) => item.id + ' x' + item.nodes.length))",
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (exceptionDetails) throw new Error(`axe failed: ${exceptionDetails.exception?.description || exceptionDetails.text}`);
+  return result.value;
+}
+
+module.exports = { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations };

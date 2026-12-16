@@ -38,7 +38,7 @@ class UiSleepTest(unittest.TestCase):
     def test_sleep_is_the_node_timer_and_stays_exported(self):
         source = UI_COMMON.read_text()
         self.assertIn("const { setTimeout: sleep } = require('node:timers/promises');", source)
-        self.assertIn("module.exports = { chromeBin, sleep, connect, chromeArgs, serveUi };", source)
+        self.assertIn("module.exports = { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations };", source)
         self.assertNotIn("new Promise((resolve) => setTimeout(resolve, ms))", source)
         subprocess.run(["node", "--check", str(UI_COMMON)], check=True)
         result = subprocess.run(
