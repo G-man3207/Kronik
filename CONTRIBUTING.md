@@ -108,7 +108,11 @@ client's refusal of an API socket that another user swapped, the key
 source's work in a tree that another user owns and `kronik restore` as root
 into the nonroot service's directory (`--test restore_drop`, which really
 gives up root), so that a host that cannot run them fails the step instead
-of leaving them out. It also runs the conformance harness's own regressions
+of leaving them out. The runs that pick their tests by name go through
+`scripts/cargo-test-ran.sh`, which fails the step unless a test whose name
+contains the filter passed: `cargo test` exits 0 when its filter matches
+nothing, so a renamed, moved or ignored test would otherwise drop out
+unnoticed. It also runs the conformance harness's own regressions
 (`scripts/isolation-conformance-test.py`): one audits the owner of a separate
 actor root, which needs root, so the suite fails without it and lives
 outside `scripts/tests`. The trusted actor needs runc at `/usr/bin/runc` (CI
