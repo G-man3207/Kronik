@@ -11,12 +11,12 @@ use wasmtime::{Engine, Store, Trap};
 use crate::engine::FUEL_YIELD_INTERVAL;
 use crate::host::bindings::ActorPre;
 use crate::host::bindings::kronik::actor::types;
-use crate::host::blobs::{BlobHost, TurnBlobs, not_held};
+use crate::host::blobs::{BlobHost, TurnBlobs, no_blob_bodies, no_message_blobs, not_held};
 use crate::host::connection_bindings::ActorConnectionsPre;
 use crate::host::connection_bindings::kronik::actor::connections as conn_wit;
 use crate::host::{
-    CONNECTION_HANDLER_EXPORT, EffectGate, HostInit, LogEvent, SqlHost, StateView, TurnHost,
-    TurnLimits, build_linker, message_to_pb,
+    CONNECTION_HANDLER_EXPORT, CodedTrap, EffectGate, HostInit, LogEvent, SqlHost, StateView,
+    TurnHost, TurnLimits, build_linker, message_to_pb,
 };
 
 /// The import name prefix of the `blobs` interface: a component that
@@ -598,21 +598,8 @@ fn committed(
             let mut blobs = Vec::with_capacity(m.blobs.len());
             for blob in &m.blobs {
                 match refs.map(|refs| refs.complete(blob)) {
-                    None => {
-                        return failed(
-                            pb::OutcomeKind::Trap,
-                            "NOT_IMPLEMENTED",
-                            "NOT_IMPLEMENTED: blobs in messages are not available in this turn"
-                                .into(),
-                        );
-                    }
-                    Some(None) => {
-                        return failed(
-                            pb::OutcomeKind::Trap,
-                            ErrorCode::BlobNotHeld.as_str(),
-                            not_held(blob),
-                        );
-                    }
+                    None => return trapped(&no_message_blobs()),
+                    Some(None) => return trapped(&not_held(blob)),
                     Some(Some(full)) => blobs.push(full),
                 }
             }
@@ -663,20 +650,8 @@ fn committed(
                     pb::body::Value::Inline(pb::Sealable::new_plain(subject.clone(), b))
                 }
                 types::HttpBody::Blob(blob) => match refs.map(|refs| refs.complete(&blob)) {
-                    None => {
-                        return failed(
-                            pb::OutcomeKind::Trap,
-                            "NOT_IMPLEMENTED",
-                            "NOT_IMPLEMENTED: blob bodies are not available in this turn".into(),
-                        );
-                    }
-                    Some(None) => {
-                        return failed(
-                            pb::OutcomeKind::Trap,
-                            ErrorCode::BlobNotHeld.as_str(),
-                            not_held(&blob),
-                        );
-                    }
+                    None => return trapped(&no_blob_bodies()),
+                    Some(None) => return trapped(&not_held(&blob)),
                     Some(Some(full)) => pb::body::Value::Blob(full),
                 },
             };
@@ -784,18 +759,24 @@ fn classify_error(e: &wasmtime::Error, memory_limit_hit: bool) -> pb::Outcome {
             format!("memory limit reached, then: {msg}"),
         );
     }
-    let code = if msg.starts_with("NOT_IMPLEMENTED") {
-        "NOT_IMPLEMENTED"
-    } else if msg.starts_with("BLOB_NOT_HELD") {
-        ErrorCode::BlobNotHeld.as_str()
-    } else if msg.starts_with("BLOB_QUOTA_EXCEEDED") {
-        ErrorCode::BlobQuotaExceeded.as_str()
-    } else if msg.starts_with("REPLAY_DIVERGED") {
-        "REPLAY_DIVERGED"
-    } else {
-        "TURN_FAILED"
-    };
-    failed(pb::OutcomeKind::Trap, code, msg)
+    if let Some(trap) = e.downcast_ref::<CodedTrap>() {
+        return trapped(trap);
+    }
+    let code = [
+        ErrorCode::NotImplemented,
+        ErrorCode::BlobNotHeld,
+        ErrorCode::BlobQuotaExceeded,
+        ErrorCode::ReplayDiverged,
+    ]
+    .into_iter()
+    .find(|code| msg.starts_with(code.as_str()))
+    .unwrap_or(ErrorCode::TurnFailed);
+    failed(pb::OutcomeKind::Trap, code.as_str(), msg)
+}
+
+/// The outcome of a typed trap: its code, and its text.
+fn trapped(trap: &CodedTrap) -> pb::Outcome {
+    failed(pb::OutcomeKind::Trap, trap.code.as_str(), trap.to_string())
 }
 
 fn describe_error(e: &wasmtime::Error) -> String {
@@ -995,9 +976,10 @@ fn input_to_wit(input: &pb::Input) -> Result<types::Input, RunError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ACCEPT_HEADER_BYTES, MAX_ACCEPT_HEADERS, committed, conn_wit, open_outcome, pb, types,
+        ActorRef, CodedTrap, ErrorCode, HostInit, MAX_ACCEPT_HEADER_BYTES, MAX_ACCEPT_HEADERS,
+        TurnHost, TurnLimits, classify_error, committed, conn_wit, open_outcome, pb, types,
     };
-    use crate::host::HostBudget;
+    use crate::host::{GateError, HostBudget};
 
     fn budget() -> HostBudget {
         HostBudget::new(1 << 20)
@@ -1321,5 +1303,69 @@ mod tests {
             &refuse(100, Vec::new()),
             "the open's refusal has status 100; refuse with a status from 200 to 599",
         );
+    }
+
+    fn bare_host() -> TurnHost {
+        TurnHost::new(HostInit {
+            actor: ActorRef {
+                kind: "counter".into(),
+                key: "a".into(),
+            },
+            causal_key: kronik_core::causal::root("codes".into()),
+            now_ms: 0,
+            seed: [0; 32],
+            limits: TurnLimits::default(),
+            subject: None,
+            state: None,
+            sql: None,
+            gate: None,
+            blobs: None,
+            describe_only: false,
+        })
+    }
+
+    /// #1918: context added to a divergence on its way out of the guest
+    /// does not turn its code into `TURN_FAILED`.
+    #[test]
+    fn a_divergence_keeps_its_code_under_added_context() {
+        let e = bare_host()
+            .gate_failure(GateError::Diverged(
+                "effect 2 (http) differs from the recorded request".into(),
+            ))
+            .context("the http-client call failed");
+        let outcome = classify_error(&e, false);
+        assert_eq!(outcome.kind, pb::OutcomeKind::Trap as i32, "{outcome:?}");
+        assert_eq!(outcome.error_code, "REPLAY_DIVERGED");
+        assert_eq!(
+            outcome.message,
+            "REPLAY_DIVERGED: effect 2 (http) differs from the recorded request"
+        );
+    }
+
+    /// #1918: the code is the typed cause's, wherever it is in the chain,
+    /// and not chosen by how the root cause's text begins. Text raised
+    /// elsewhere that begins with one of the four codes keeps it.
+    #[test]
+    fn a_trap_code_is_read_from_its_type_and_not_its_text() {
+        for (code, want) in [
+            (ErrorCode::NotImplemented, "NOT_IMPLEMENTED"),
+            (ErrorCode::BlobNotHeld, "BLOB_NOT_HELD"),
+            (ErrorCode::BlobQuotaExceeded, "BLOB_QUOTA_EXCEEDED"),
+            (ErrorCode::ReplayDiverged, "REPLAY_DIVERGED"),
+        ] {
+            let e = wasmtime::Error::msg("a host call failed").context(CodedTrap::new(code, "why"));
+            let outcome = classify_error(&e, false);
+            assert_eq!(outcome.kind, pb::OutcomeKind::Trap as i32, "{outcome:?}");
+            assert_eq!(outcome.error_code, want);
+            assert_eq!(outcome.message, format!("{want}: why"));
+        }
+        let from_text =
+            |text: &'static str| classify_error(&wasmtime::Error::msg(text), false).error_code;
+        assert_eq!(
+            from_text("REPLAY_DIVERGED: from elsewhere"),
+            "REPLAY_DIVERGED"
+        );
+        assert_eq!(from_text("BLOB_NOT_HELD: from elsewhere"), "BLOB_NOT_HELD");
+        assert_eq!(from_text("a guest failure"), "TURN_FAILED");
     }
 }

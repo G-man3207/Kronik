@@ -14,13 +14,14 @@
 use std::collections::BTreeMap;
 
 use kronik_core::env::BoxFuture;
+use kronik_core::error::ErrorCode;
 use kronik_proto::log::v1 as pb;
 use wasmtime::component::Resource;
 use wasmtime::{Trap, bail};
 
-use super::TurnHost;
 use super::bindings::kronik::actor::blobs as wit;
 use super::bindings::kronik::actor::types::BlobRef;
+use super::{CodedTrap, TurnHost};
 use crate::turn::RunError;
 
 /// The most data one `get`, `put` or `write` call moves.
@@ -259,12 +260,31 @@ impl TurnBlobs {
     }
 }
 
-/// The text a trap carries when a guest uses a reference it may not; the
-/// turn's outcome code becomes `BLOB_NOT_HELD`.
-pub(crate) fn not_held(blob: &BlobRef) -> String {
-    format!(
-        "BLOB_NOT_HELD: the turn neither holds nor received the blob {} ({} bytes)",
-        blob.hash, blob.size
+/// The trap of a guest that uses a reference it may not: the turn's outcome
+/// code becomes `BLOB_NOT_HELD`.
+pub(crate) fn not_held(blob: &BlobRef) -> CodedTrap {
+    CodedTrap::new(
+        ErrorCode::BlobNotHeld,
+        format!(
+            "the turn neither holds nor received the blob {} ({} bytes)",
+            blob.hash, blob.size
+        ),
+    )
+}
+
+/// The trap of a message that carries blobs in a turn without a blob host.
+pub(crate) fn no_message_blobs() -> CodedTrap {
+    CodedTrap::new(
+        ErrorCode::NotImplemented,
+        "blobs in messages are not available in this turn",
+    )
+}
+
+/// The trap of a blob body in a turn without a blob host.
+pub(crate) fn no_blob_bodies() -> CodedTrap {
+    CodedTrap::new(
+        ErrorCode::NotImplemented,
+        "blob bodies are not available in this turn",
     )
 }
 
@@ -281,7 +301,10 @@ impl TurnHost {
         self.deny_in_describe("blobs")?;
         match &self.blobs {
             Some(host) => Ok(host.clone()),
-            None => bail!("NOT_IMPLEMENTED: {what} is not available in this turn"),
+            None => bail!(CodedTrap::new(
+                ErrorCode::NotImplemented,
+                format!("{what} is not available in this turn")
+            )),
         }
     }
 
@@ -532,11 +555,14 @@ impl TurnHost {
         }
         let total = self.would_charge(blobs)?;
         if total > self.limits.blob_bytes {
-            bail!(
-                "BLOB_QUOTA_EXCEEDED: the actor would keep {total} blob bytes in its holds, \
-                 timers and messages, more than its quota of {} (blob_bytes_per_actor)",
-                self.limits.blob_bytes
-            );
+            bail!(CodedTrap::new(
+                ErrorCode::BlobQuotaExceeded,
+                format!(
+                    "the actor would keep {total} blob bytes in its holds, timers and messages, \
+                     more than its quota of {} (blob_bytes_per_actor)",
+                    self.limits.blob_bytes
+                )
+            ));
         }
         let mut added = Vec::new();
         for blob in blobs {
@@ -1249,8 +1275,8 @@ mod tests {
     }
 
     fn assert_quota(err: wasmtime::Error) {
-        let msg = err.root_cause().to_string();
-        assert!(msg.starts_with("BLOB_QUOTA_EXCEEDED"), "{msg}");
+        let code = err.downcast_ref::<crate::host::CodedTrap>().map(|t| t.code);
+        assert_eq!(code, Some(ErrorCode::BlobQuotaExceeded), "{err}");
     }
 
     async fn finish_writer(host: &mut crate::host::TurnHost, bytes: &[u8]) -> BlobRef {
