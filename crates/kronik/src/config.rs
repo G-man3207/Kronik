@@ -2218,7 +2218,8 @@ gc_interval = "1h"
         }
     }
 
-    /// The `[fleet]` section of the operations guide (ADR 0105).
+    /// The `[fleet]` section and the `[[events.webhook]]` entry of the
+    /// operations guide (ADR 0105, ADR 0106).
     const DOCUMENTED_FLEET: &str = r#"[fleet]
 url = "https://controller.example.com:7443"
 ca_file = "/etc/kronik/fleet-controller-ca.pem"
@@ -2226,6 +2227,12 @@ installation = "acme-prod"
 node = "node-1"
 cluster = "payments"
 scopes = ["read", "fork", "propose"]
+"#;
+    const DOCUMENTED_WEBHOOK: &str = r#"[[events.webhook]]
+name = "billing-events"
+url = "https://hooks.example.com/kronik"
+secret = "billing-webhook-signing-key"
+version = 1
 "#;
 
     /// `document` with the line of `key` replaced by `key = value`.
@@ -2246,9 +2253,120 @@ scopes = ["read", "fork", "propose"]
         with_line(DOCUMENTED_FLEET, key, value)
     }
 
+    /// The guide's `[[events.webhook]]` entry with the line of `key`
+    /// replaced.
+    fn webhook(key: &str, value: &str) -> String {
+        with_line(DOCUMENTED_WEBHOOK, key, value)
+    }
+
+    /// `value` as a TOML basic string.
+    fn quoted(value: &str) -> String {
+        format!("\"{value}\"")
+    }
+
     /// The message `text`, which must be refused, is refused with.
     fn refusal(text: &str) -> String {
         parse(text).unwrap_err().message
+    }
+
+    /// `count` valid `[[events.webhook]]` tables, named `hook-0` and so on.
+    fn webhooks(count: usize) -> String {
+        (0..count)
+            .map(|i| webhook("name", &quoted(&format!("hook-{i}"))))
+            .collect()
+    }
+
+    /// The guide's `[fleet]` section parses to its values. `url` is the
+    /// controller's canonical origin, exactly as it is written: the
+    /// enrollment pins it, and `kronik fleet enroll` refuses another.
+    #[test]
+    fn fleet_url_must_be_a_canonical_https_origin() {
+        assert_eq!(
+            parse(DOCUMENTED_FLEET).unwrap().fleet,
+            Some(Fleet {
+                url: "https://controller.example.com:7443".into(),
+                ca_file: "/etc/kronik/fleet-controller-ca.pem".into(),
+                installation: "acme-prod".into(),
+                node: Some("node-1".into()),
+                cluster: Some("payments".into()),
+                scopes: vec!["read".into(), "fork".into(), "propose".into()],
+            })
+        );
+        // A URL that parses, but is not written the way the daemon names it.
+        for url in [
+            "https://controller.example.com:7443/",
+            "https://controller.example.com:443",
+            "https://Controller.example.com:7443",
+        ] {
+            assert_eq!(
+                refusal(&fleet("url", &quoted(url))),
+                "[fleet] url must be a canonical HTTPS origin without a trailing slash",
+                "{url}"
+            );
+        }
+        for url in [
+            "http://controller.example.com:7443",
+            "https://controller.example.com:7443/api",
+            "https://admin@controller.example.com:7443",
+            "https://controller.example.com:7443?enroll=1",
+            "https://controller.example.com:7443#enroll",
+        ] {
+            assert_eq!(
+                refusal(&fleet("url", &quoted(url))),
+                "invalid fleet configuration: controller must be an HTTPS origin",
+                "{url}"
+            );
+        }
+        for url in ["https://", ""] {
+            assert_eq!(
+                refusal(&fleet("url", &quoted(url))),
+                "invalid fleet configuration: controller URL",
+                "{url}"
+            );
+        }
+    }
+
+    /// A relative `ca_file` is read from the daemon's working directory, so
+    /// it could name another CA than the controller's.
+    #[test]
+    fn fleet_ca_file_must_be_an_absolute_path() {
+        for path in [
+            "fleet-controller-ca.pem",
+            "./fleet-controller-ca.pem",
+            "../etc/fleet-controller-ca.pem",
+        ] {
+            assert_eq!(
+                refusal(&fleet("ca_file", &quoted(path))),
+                "[fleet] ca_file must be an absolute protected file path",
+                "{path}"
+            );
+        }
+    }
+
+    /// Each identity is at most 256 ASCII letters, digits, `-`, `_`, `.`
+    /// and `:`, as the operations guide says.
+    #[test]
+    fn fleet_identities_are_nonempty_bounded_identifiers() {
+        const MESSAGE: &str = "[fleet] installation/node/cluster must be nonempty identifiers";
+        for key in ["installation", "node", "cluster"] {
+            let refused = |value: &str| {
+                let document = fleet(key, &quoted(value));
+                assert_eq!(refusal(&document), MESSAGE, "{key} = {value:?}");
+            };
+            refused("");
+            refused(&"a".repeat(257));
+            refused("acme prod");
+            refused("acme/prod");
+            refused("acme café");
+            let at_bound = fleet(key, &quoted(&"a".repeat(256)));
+            let section = parse(&at_bound).unwrap().fleet.unwrap();
+            let value = match key {
+                "installation" => section.installation,
+                "node" => section.node.unwrap(),
+                _ => section.cluster.unwrap(),
+            };
+            assert_eq!(value.len(), 256, "{key}");
+        }
     }
 
     /// The enrolled bearer gets no more than `scopes` and the controller
@@ -2270,5 +2388,73 @@ scopes = ["read", "fork", "propose"]
                 "{scopes}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn at_most_64_webhooks_are_configured() {
+        assert_eq!(parse(&webhooks(64)).unwrap().events.webhook.len(), 64);
+        assert_eq!(
+            refusal(&webhooks(65)),
+            "[events] permits at most 64 configured webhooks"
+        );
+    }
+
+    /// The guide's `[[events.webhook]]` entry parses to its values. Each
+    /// delivery carries events and their HMAC, so its URL is HTTPS, or HTTP
+    /// on loopback only, without user info or a fragment.
+    #[test]
+    fn webhook_urls_are_https_or_loopback_http_without_credentials_or_fragment() {
+        assert_eq!(
+            parse(DOCUMENTED_WEBHOOK).unwrap().events.webhook,
+            [EventWebhook {
+                name: "billing-events".into(),
+                url: "https://hooks.example.com/kronik".into(),
+                secret: "billing-webhook-signing-key".into(),
+                version: 1,
+            }]
+        );
+        for url in ["http://127.0.0.1:8080/hook", "http://localhost:8080/hook"] {
+            parse(&webhook("url", &quoted(url))).unwrap();
+        }
+        for url in [
+            "http://events.example.net/kronik",
+            "https://user@hooks.example.com/kronik",
+            "http://user@127.0.0.1:8080/hook",
+            "https://hooks.example.com/#x",
+            "https://hooks.example.com/kronik#x",
+            "ftp://hooks.example.com/kronik",
+            "hooks.example.com/kronik",
+        ] {
+            assert_eq!(
+                refusal(&webhook("url", &quoted(url))),
+                "[events.webhook] url must be HTTPS or loopback HTTP without credentials or fragment",
+                "{url}"
+            );
+        }
+    }
+
+    /// A webhook signs with a secret's version, which never changes, and
+    /// its streams are named `<name>:<source>`, so the name is a token's.
+    #[test]
+    fn a_webhook_needs_a_unique_token_style_name_a_secret_and_a_positive_version() {
+        const MESSAGE: &str = "[events.webhook] needs a unique token-style name and explicit immutable secret/version";
+        let refused = |key: &str, value: &str| {
+            let document = webhook(key, value);
+            assert_eq!(refusal(&document), MESSAGE, "{key} = {value}");
+        };
+        for name in ["", "Billing-events", "1billing", "billing_events"] {
+            refused("name", &quoted(name));
+        }
+        refused("name", &quoted(&"a".repeat(64)));
+        refused("secret", &quoted(""));
+        refused("secret", &quoted("   "));
+        refused("version", "0");
+        assert_eq!(
+            refusal(&format!("{DOCUMENTED_WEBHOOK}{DOCUMENTED_WEBHOOK}")),
+            MESSAGE
+        );
+        let at_bound = webhook("name", &quoted(&"a".repeat(63)));
+        assert_eq!(parse(&at_bound).unwrap().events.webhook.len(), 1);
+        parse(&webhooks(2)).unwrap();
     }
 }
