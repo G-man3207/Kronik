@@ -2088,7 +2088,11 @@ deletes as before, and the export writes an `audit.gap` event naming the
 lost range and counts `kronik_export_gaps_total{stream="audit"}`. Free
 disk is measured for this with `[log] disk_reserve = "0B"` too. A sink
 that stays down shows in `kronik export status`, in
-`kronik_export_lag_records{stream="audit"}`, and in `kronik doctor`.
+`kronik_export_lag_records{stream="audit"}`, and in `kronik doctor`. An
+export that died (a bug) is started again from its saved cursor after a
+backoff, with last error `panic`. Until the new export moves the hold, it
+stays where the dead one left it, and a writer latched as `storage_sync`
+stays latched.
 
 **Checking a sink.** `kronik audit verify` reads the data directory and
 the master key without needing a running daemon. As root against a nonroot

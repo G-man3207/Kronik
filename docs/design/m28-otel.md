@@ -51,12 +51,15 @@ Fixes to the export follower and traces:
   schema version, and its link names the trace its input will join; the
   lag gauge is set on every failed delivery; an idle, caught-up follower
   refreshes the audit hold's time each interval, so `max_hold` measures
-  lag, not idleness; the trace exporter runs under a supervisor that
-  restarts it from its saved cursor after a panic (`last_error = "panic"`).
-  The audit export is not supervised: its sink is not rebuilt from saved
-  state, and a dead audit export keeps its hold, which `kronik doctor`
-  reports as a stall once older than `[retention] history`, until the
-  daemon is restarted. Clamping stays per batch (§3.3, documented).
+  lag, not idleness; the trace exporter and the audit export run under a
+  supervisor that restarts a dead follower from its saved cursor after a
+  backoff (`last_error = "panic"`). Each start first rewrites
+  `export.json` and waits (`cursor_save`) while it cannot. The audit sink
+  is built again from the same target: it reads its gap coverage and its
+  S3 slot again and shares the file writer, so a latched `storage_sync`
+  stays latched. The hold stays where the dead follower left it, at or
+  before its saved cursor, until the new follower moves it (#1935).
+  Clamping stays per batch (§3.3, documented).
 
 B3 (audit export) is implemented, with these refinements:
 - The audit cursor of a first start is the record before the first
@@ -796,13 +799,14 @@ the export cursor equals the applied LSN.
   After remote acknowledgement, local persistence can requalify the same
   preparation but does not resend the acknowledged request.
 - **Worker lifecycle:** names are owned `Arc<str>` values, not leaked static
-  strings. A stream is bound to its exact Cursors Arc. Configured audit, trace
-  supervisor and metric workers register their real Env join handles before
-  publication. Stop is sticky and wakes idle/backoff/control waits; concurrent
-  or cancelled stop callers retain the same join receipt. Already admitted
-  bounded sends finish at their owned EOF rather than being detached by stop or
-  rewind. Stop joins workers and drains active control before returning; it is
-  not a replacement authority or a claim that a failed worker completed.
+  strings. A stream is bound to its exact Cursors Arc. Configured audit and
+  trace supervisors and metric workers register their real Env join handles
+  before publication. Stop is sticky and wakes idle/backoff/control waits;
+  concurrent or cancelled stop callers retain the same join receipt. Already
+  admitted bounded sends finish at their owned EOF rather than being detached
+  by stop or rewind. Stop joins workers and drains active control before
+  returning; it is not a replacement authority or a claim that a failed worker
+  completed.
 - **Cursor:** `<data>/export.json` holds per-stream entries, written by
   temp file, sync, rename and directory sync. Optional version-1 `control`
   contains the applied 128-bit generation and durable pending replay's

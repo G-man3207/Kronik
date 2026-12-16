@@ -139,7 +139,8 @@ pub struct Progress {
     /// The last LSN delivered.
     pub cursor: Lsn,
     pub last_success_wall_ms: Option<u64>,
-    /// When the follower started: the stall's start before a first success.
+    /// When the follower, or the supervisor that runs it, last started: the
+    /// stall's start before a first success.
     pub started_wall_ms: Option<u64>,
     /// The last failure's code (`http_503`, `connect`, ...), never its text,
     /// which can contain the URL.
@@ -1697,7 +1698,9 @@ const MIN_IDLE_TICK: Duration = Duration::from_millis(100);
 
 /// Runs [`follow`] as a task of its own with the sink `make` builds from
 /// the stream's saved state. After a worker failure, backs off and restarts
-/// from the saved cursor and state.
+/// from the saved cursor and state. The stream's stall counts from this
+/// start, so a stream that cannot save its cursors and starts no follower
+/// still shows it.
 ///
 /// With `shard`, the stream follows that shard's log instead of the node's
 /// own ([`ShardLog`]).
@@ -1716,6 +1719,7 @@ pub async fn supervise<S, F, Fut>(
     let env = node.env().clone();
     let cursors = stream.cursors.clone();
     let mut backoff = FIRST_BACKOFF;
+    stream.update(|p| p.started_wall_ms = Some(env.clock.wall_ms()));
     loop {
         if stream.is_stopping() || original.check().is_err() {
             return;

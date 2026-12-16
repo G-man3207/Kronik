@@ -630,6 +630,48 @@ fn a_panicked_follower_restarts() {
     assert_eq!(stream.progress().last_error.as_deref(), Some("panic"));
 }
 
+/// #1935: a supervisor that cannot rewrite `export.json` starts no
+/// follower, and the stream's stall counts from the supervisor's start, so
+/// that `stalled_ms` and `kronik doctor` see it. Once the file can be
+/// written, the follower starts.
+#[test]
+fn a_supervisor_that_cannot_save_the_cursors_stalls_from_its_start() {
+    let f = Fixture::new(false);
+    f.send("counter/a", "increment", b"");
+    let temporary = f._dir.path().join("export.json.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    let seen = Arc::new(Seen::default());
+    let stream = Stream::new("stuck", true, String::new(), 0, f.cursors.clone());
+    let (sink_seen, cursors) = (seen.clone(), f.cursors.clone());
+    let make = move |_: Entry| {
+        let sink = Fake {
+            seen: sink_seen.clone(),
+            cursors: cursors.clone(),
+            name: "stuck",
+        };
+        async move { Ok(sink) }
+    };
+    stream.own_task(f.node.env().spawn(
+        "test-supervise",
+        supervise(
+            f.node.clone(),
+            None,
+            stream.clone(),
+            OPTS,
+            make,
+            f.original.clone(),
+        ),
+    ));
+    f.wait("a failed cursor save", || {
+        stream.progress().last_error.as_deref() == Some("cursor_save")
+    });
+    let progress = stream.progress();
+    assert!(progress.started_wall_ms.is_some(), "{progress:?}");
+    assert!(seen.batches.lock().unwrap().is_empty());
+    std::fs::remove_dir(&temporary).unwrap();
+    f.wait("the follower", || f.caught_up(&stream));
+}
+
 /// Review Low: the audit hold's age is the time the export lagged, so an
 /// export that is caught up and idle longer than `max_hold` keeps its hold.
 #[test]

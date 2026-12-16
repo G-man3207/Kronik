@@ -8,12 +8,12 @@
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kronik_core::env::Env;
+use kronik_core::env::{BoxFuture, Env, Spawner};
 use kronik_core::ids::ActorRef;
 use kronik_otel::audit::{Keys, Line, Mapper, verify};
 use kronik_otel::cursor::Cursors;
@@ -417,11 +417,34 @@ fn retries_keep_the_key_but_an_identical_rewind_reaches_the_receiver_again() {
     assert_ne!(attempts.first().unwrap().0, attempts.last().unwrap().0);
 }
 
+/// Spawns on the real runtime. When it spawns an export worker
+/// (`export-follow`), which the supervisor does once it has saved the
+/// cursors, a directory takes the place of the cursor file's next version,
+/// so that no later cursor write succeeds.
+struct BlockCursorWrites {
+    real: Arc<dyn Spawner>,
+    temporary: PathBuf,
+}
+
+impl Spawner for BlockCursorWrites {
+    fn spawn(&self, name: &'static str, task: BoxFuture<'static, ()>) {
+        if name == "export-follow" {
+            let _ = std::fs::create_dir(&self.temporary);
+        }
+        self.real.spawn(name, task);
+    }
+
+    fn spawn_blocking(&self, name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) {
+        self.real.spawn_blocking(name, job);
+    }
+}
+
 #[test]
 fn source_gap_coverage_survives_a_failed_checkpoint_but_not_a_new_incarnation() {
     let data = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
-    let open = || {
+    let temporary = data.path().join("export.json.tmp");
+    let open = |block: Option<&Path>| {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -430,8 +453,15 @@ fn source_gap_coverage_survives_a_failed_checkpoint_but_not_a_new_incarnation() 
         let node = rt.block_on(async {
             let mut storage = StorageConfig::new(data.path().to_path_buf());
             storage.history = Duration::ZERO;
+            let mut env = Env::real(tokio::runtime::Handle::current());
+            if let Some(temporary) = block {
+                env.spawner = Arc::new(BlockCursorWrites {
+                    real: env.spawner.clone(),
+                    temporary: temporary.to_owned(),
+                });
+            }
             start_local(
-                Env::real(tokio::runtime::Handle::current()),
+                env,
                 data.path(),
                 NodeConfig {
                     storage: Some(storage),
@@ -473,7 +503,7 @@ fn source_gap_coverage_survives_a_failed_checkpoint_but_not_a_new_incarnation() 
             cursors.get("audit")
         );
     };
-    let (rt, node) = open();
+    let (rt, node) = open(Some(&temporary));
     for i in 0..80 {
         grant(
             &rt,
@@ -527,8 +557,6 @@ fn source_gap_coverage_survives_a_failed_checkpoint_but_not_a_new_incarnation() 
     );
     rt.block_on(cursors.save("audit", kronik_otel::cursor::Entry::default()))
         .unwrap();
-    let temporary = data.path().join("export.json.tmp");
-    std::fs::create_dir(&temporary).unwrap();
     let stream = rt
         .block_on(start(
             node.clone(),
@@ -567,7 +595,7 @@ fn source_gap_coverage_survives_a_failed_checkpoint_but_not_a_new_incarnation() 
     drop(rt);
     std::fs::remove_dir(&temporary).unwrap();
 
-    let (rt, node) = open();
+    let (rt, node) = open(None);
     assert_eq!(
         node.log_first(node.storage_config().unwrap()).unwrap(),
         first
@@ -599,7 +627,7 @@ fn source_gap_coverage_survives_a_failed_checkpoint_but_not_a_new_incarnation() 
 
     // A new deletion passes the old notice's own LSN. Its coverage cannot
     // justify suppressing this larger missing range.
-    let (rt, node) = open();
+    let (rt, node) = open(None);
     for i in 0..80 {
         grant(
             &rt,
@@ -643,7 +671,7 @@ fn source_gap_coverage_survives_a_failed_checkpoint_but_not_a_new_incarnation() 
 
     // A restore marker starts a new source incarnation, even if an old
     // notice with the identical range remains in the restored source.
-    let (rt, node) = open();
+    let (rt, node) = open(None);
     let through = node.applied_lsn();
     rt.block_on(node.record_system_audit_event(
         kronik_sched::SystemAudit::Restore,
