@@ -236,6 +236,36 @@ impl Node {
         Ok(())
     }
 
+    /// `PROPOSAL_STALE` unless deployment `epoch` is still the last one of
+    /// every pinned kind. A watch's rollback undoes the watched deployment
+    /// only: a later deployment of its kinds, even of the same code, ends
+    /// the watch (ADR 0024). Checked under the deploy lock.
+    fn check_last_deployment(
+        &self,
+        epoch: u64,
+        pinned: &[pb::KindVersion],
+    ) -> Result<(), ApiError> {
+        let kinds = self.store().db().kinds().map_err(store_err)?;
+        for v in pinned {
+            let last = kinds
+                .iter()
+                .find(|k| k.version.kind == v.kind)
+                .map_or(0, |k| k.epoch);
+            if last != epoch {
+                return Err(ApiError::new(
+                    ErrorCode::ProposalStale,
+                    format!(
+                        "deployment {epoch} is no longer the latest deployment of kind {:?}: \
+                         deployment {last} changed it since",
+                        v.kind
+                    ),
+                )
+                .with_hint("See what changed it: kronik deployments list"));
+            }
+        }
+        Ok(())
+    }
+
     /// Switches a set of kinds to other code with one `Deployment` (promote,
     /// rollback): one epoch and one LSN for the whole set. Turns that start
     /// after it run the new code of every kind in the set, running turns
@@ -253,8 +283,14 @@ impl Node {
         authority: AuthLease,
     ) -> Result<(u64, Lsn, u64), ApiError> {
         authority.check()?;
-        self.switch_code_impl(switch, audit, dry_run, OperationOrigin::Request(authority))
-            .await
+        self.switch_code_impl(
+            switch,
+            audit,
+            dry_run,
+            OperationOrigin::Request(authority),
+            None,
+        )
+        .await
     }
 
     /// Configured Watch rollback only; ordinary requests cannot choose this host origin.
@@ -302,7 +338,8 @@ impl Node {
         switch.cause = pb::DeploymentCause::Rollback;
         audit.token_id.clear();
         audit.token_id.push_str("kronik");
-        self.switch_code_impl(switch, audit, false, OperationOrigin::Internal)
+        let watched = Some(switch.rollback_of_epoch);
+        self.switch_code_impl(switch, audit, false, OperationOrigin::Internal, watched)
             .await
     }
 
@@ -366,12 +403,15 @@ impl Node {
             .await
     }
 
+    /// `watched`: a watch's rollback, of the deployment that must still be
+    /// the last one of every pinned kind.
     async fn switch_code_impl(
         &self,
         switch: CodeSwitch,
         audit: pb::Audit,
         dry_run: bool,
         origin: OperationOrigin,
+        watched: Option<u64>,
     ) -> Result<(u64, Lsn, u64), ApiError> {
         origin.check()?;
         // Promote and rollback: needed in an incident, also on a full disk.
@@ -380,6 +420,9 @@ impl Node {
             OperationOrigin::Internal => self.deploy_lock.clone().lock_owned().await,
             OperationOrigin::Request(authority) => self.lock_deploy_authorized(authority).await?,
         };
+        if let Some(epoch) = watched {
+            self.check_last_deployment(epoch, &switch.pinned)?;
+        }
         self.check_pins(&switch.pinned)?;
         self.check_set_routes(&switch.kinds)?;
         let mut installs = Vec::with_capacity(switch.kinds.len());

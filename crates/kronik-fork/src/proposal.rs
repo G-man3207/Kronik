@@ -2871,8 +2871,9 @@ impl Proposals {
         Ok((new_epoch, lsn, kinds))
     }
 
-    /// A watch's rollback of `epoch` returns `PROPOSAL_STALE` if a watched
-    /// kind's code hash no longer matches under the deploy lock.
+    /// A watch's rollback of `epoch` returns `PROPOSAL_STALE` if, under the
+    /// deploy lock, `epoch` is no longer the last deployment of a watched
+    /// kind, even when a later one put the same code back.
     pub async fn rollback_watched(
         &self,
         epoch: u64,

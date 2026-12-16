@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A watch never rolls back a later deployment of the same code (#1934).**
+  A watch's rollback checked, under the deploy lock, only that the watched
+  kinds still ran the watched code. A later deployment of them that put
+  the same code back (another build, then the watched one again) and
+  landed between the watch's read of the log and its rollback passed that
+  check, and the watch rolled it back. The rollback now also requires the
+  watched deployment to still be the last one of each of its kinds;
+  otherwise nothing is rolled back and the watch ends `superseded`. A
+  later deployment that names only other kinds leaves the watch running.
+  Promote and `kronik rollback` are unchanged. See the
+  [amendment to ADR 0024](docs/adr/0024-watch-guards.md#amendment-2026-12-16-the-rollback-pins-the-watched-deployment-1934).
+
 - **A `Retry-After` date is honoured (#1933).** A collector, an audit
   webhook or an event webhook that answered with `Retry-After` as an
   HTTP-date was retried on the ordinary backoff, from one second up,

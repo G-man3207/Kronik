@@ -253,6 +253,59 @@ fn a_watched_rollback_after_a_later_promote_is_stale() {
     assert!(rollbacks(&p).is_empty());
 }
 
+/// #1934: a later deployment that put the watched code back (another build,
+/// then the watched one again) replaced the watched deployment as well. The
+/// code hashes match again, but the rollback would undo that later
+/// deployment: it is stale too.
+#[test]
+fn a_watched_rollback_after_the_watched_code_came_back_is_stale() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let epoch = promote(&p, &props, "counter-fail-get", 5);
+    promote(&p, &props, "counter-body-v2", 5);
+    let restored = promote(&p, &props, "counter-fail-get", 5);
+    let running = p.node.deployed("counter").unwrap();
+    assert_eq!(running.code_hash, hash("counter-fail-get"));
+    let watch_audit = pb::Audit {
+        token_id: "kronik".into(),
+        reason: "watch w-stale: guard `error-rate-up` fired".into(),
+        wall_time_ms: 0,
+    };
+    let e =
+        p.rt.block_on(props.rollback_watched(epoch, watch_audit))
+            .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ProposalStale, "{e}");
+    assert!(e.message.contains(&format!("deployment {restored}")), "{e}");
+    assert!(rollbacks(&p).is_empty());
+    assert_eq!(p.node.deployed("counter").unwrap(), running);
+}
+
+/// #1934: a later deployment that names only other kinds neither ends the
+/// watch nor makes its rollback stale; the rollback leaves those kinds alone.
+#[test]
+fn a_later_deployment_of_other_kinds_does_not_supersede_the_watch() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let epoch = promote(&p, &props, "counter-fail-get", 20);
+    p.deploy("notes");
+    let notes = p.node.deployed("notes").unwrap();
+    assert!(p.node.epoch() > epoch);
+    get_n(&p, 25);
+    p.settle();
+    let watches = watches(&p, &props, dir.path());
+    let w =
+        p.rt.block_on(watches.watch(epoch, 60_000, audit(), false, false, p.owner()))
+            .unwrap();
+    let w = wait_for(&watches, &w.id, |w| w.status != "watching");
+    assert_eq!(w.status, "rolled_back", "{w:?}");
+    let [rollback] = rollbacks(&p).try_into().unwrap();
+    assert_eq!(rollback.rollback_of_epoch, epoch);
+    assert_eq!(http_body(&p.http("a", "get", "")), "20");
+    assert_eq!(p.node.deployed("notes").unwrap(), notes);
+}
+
 /// Review W-H1: after a manual rollback of the watched deployment, the
 /// watch ends without rolling back a second time.
 #[test]
