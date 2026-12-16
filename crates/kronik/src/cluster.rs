@@ -4889,8 +4889,10 @@ impl Ctx {
                 let answer = self.handle.link.privacy(0, query).await;
                 let answer = answer.and_then(kronik_sched::PrivacyAnswer::result);
                 answer.map_err(|e| e.message)?;
-                let sealer = Sealer::shared(self.handle.keystore.clone());
-                Ok::<_, String>(Arc::new(sealer.with_pseudonyms(pseudonyms)))
+                let sealer = Sealer::shared(self.handle.keystore.clone())
+                    .with_pseudonyms(pseudonyms)
+                    .with_clock(self.env.clock.clone());
+                Ok::<_, String>(Arc::new(sealer))
             };
             match synced.await {
                 Ok(sealer) => return sealer,

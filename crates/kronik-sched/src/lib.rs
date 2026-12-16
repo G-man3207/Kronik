@@ -594,6 +594,9 @@ pub async fn start_local_locked(
     if let Some(c) = &config.cluster {
         c.keystore.set(keystore.clone());
     }
+    let sealer = kronik_privacy::sealer::Sealer::new(keystore)
+        .with_pseudonyms(kronik_privacy::keystore::Pseudonyms::new(master).map_err(key_error)?)
+        .with_clock(env.clock.clone());
     Node::start(NodeParts {
         env,
         config,
@@ -601,11 +604,7 @@ pub async fn start_local_locked(
         store,
         code,
         secrets: Some(secrets),
-        sealer: Some(Arc::new(
-            kronik_privacy::sealer::Sealer::new(keystore).with_pseudonyms(
-                kronik_privacy::keystore::Pseudonyms::new(master).map_err(key_error)?,
-            ),
-        )),
+        sealer: Some(Arc::new(sealer)),
         key_source: Some(source),
         ownership: Some(ownership),
         blobs,

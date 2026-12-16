@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "revision_tests/erasure_floor.rs"]
 mod erasure_floor_tests;
+#[path = "revision_tests/recheck.rs"]
+mod recheck_tests;
 
 struct Pair {
     owner: crate::key_source::DataOwnership,

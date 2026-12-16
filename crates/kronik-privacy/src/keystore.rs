@@ -9,7 +9,8 @@
 //! Keys never leave this module except as [`SubjectKey`], whose `Debug`
 //! hides them, and nothing here logs.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -162,6 +163,14 @@ pub struct Keystore {
     custody: Custody,
     /// [`Keystore::store`].
     store: u64,
+    /// [`Keystore::commits`], shared by the handles of one store.
+    commits: Arc<AtomicU64>,
+    /// Custody and revision probes: [`Keystore::cache_revision`] calls.
+    #[cfg(test)]
+    pub(crate) probes: AtomicU64,
+    /// [`Keystore::key_at_revision`] calls.
+    #[cfg(test)]
+    pub(crate) key_reads: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,23 +182,30 @@ pub(crate) struct KeyRevision {
     data_version: u64,
 }
 
+impl KeyRevision {
+    /// Whether it was read from `keystore`.
+    pub(crate) fn of(&self, keystore: &Keystore) -> bool {
+        self.store == keystore.store
+    }
+}
+
 fn next_store() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn semantic_revision(conn: &Connection) -> Result<u64, PrivacyError> {
-    let value: i64 = conn.query_row(
-        "SELECT revision FROM keystore_revision WHERE id = 1",
-        [],
-        |row| row.get(0),
-    )?;
+    let value: i64 = conn
+        .prepare_cached("SELECT revision FROM keystore_revision WHERE id = 1")?
+        .query_row([], |row| row.get(0))?;
     u64::try_from(value)
         .map_err(|_| PrivacyError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(0, value)))
 }
 
 fn data_version(conn: &Connection) -> Result<u64, PrivacyError> {
-    let value: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    let value: i64 = conn
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |row| row.get(0))?;
     u64::try_from(value)
         .map_err(|_| PrivacyError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(0, value)))
 }
@@ -288,7 +304,13 @@ impl Keystore {
             check: master.check_value(),
             custody,
             store: next_store(),
+            commits: Arc::default(),
+            #[cfg(test)]
+            probes: Default::default(),
+            #[cfg(test)]
+            key_reads: Default::default(),
         };
+        store.count_commits()?;
         {
             let conn = store.conn();
             if store.custody.readonly() {
@@ -329,9 +351,24 @@ impl Keystore {
             check: self.check,
             custody,
             store: next_store(),
+            commits: self.commits.clone(),
+            #[cfg(test)]
+            probes: Default::default(),
+            #[cfg(test)]
+            key_reads: Default::default(),
         };
+        store.count_commits()?;
         drop(store.checked_conn()?);
         Ok(store)
+    }
+
+    fn count_commits(&self) -> Result<(), PrivacyError> {
+        let commits = self.commits.clone();
+        self.conn().commit_hook(Some(move || {
+            commits.fetch_add(1, Ordering::Relaxed);
+            false
+        }))?;
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -346,9 +383,11 @@ impl Keystore {
     }
 
     fn check_master(&self, conn: &Connection) -> Result<(), PrivacyError> {
-        let matches = conn.query_row("SELECT value FROM key_check WHERE id = 1", [], |row| {
-            Ok(matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Blob(value) if value == self.check))
-        })?;
+        let matches = conn
+            .prepare_cached("SELECT value FROM key_check WHERE id = 1")?
+            .query_row([], |row| {
+                Ok(matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Blob(value) if value == self.check))
+            })?;
         if matches {
             Ok(())
         } else {
@@ -371,7 +410,16 @@ impl Keystore {
         self.store
     }
 
+    /// Write transactions committed through this store's handles in this
+    /// process so far. A revision read after this count stays current while
+    /// the count does, unless another process writes or replaces the file.
+    pub(crate) fn commits(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn cache_revision(&self) -> Result<KeyRevision, PrivacyError> {
+        #[cfg(test)]
+        self.probes.fetch_add(1, Ordering::SeqCst);
         let conn = self.checked_conn()?;
         let data_version = data_version(&conn)?;
         Ok(KeyRevision {
@@ -617,6 +665,8 @@ impl Keystore {
         subject: &str,
         version: u32,
     ) -> Result<(KeyRevision, KeyLookup), PrivacyError> {
+        #[cfg(test)]
+        self.key_reads.fetch_add(1, Ordering::SeqCst);
         let mut conn = self.checked_conn()?;
         let data_version = data_version(&conn)?;
         let tx = conn.transaction()?;

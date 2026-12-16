@@ -14,8 +14,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
+use kronik_core::env::Clock;
 use kronik_core::sync::lock;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -31,6 +33,10 @@ mod prepared;
 
 /// Unwrapped keys kept in memory at most.
 const CACHE_KEYS: usize = 4096;
+
+/// How long a sealer with a clock ([`Sealer::with_clock`]) answers from its
+/// cache before it checks the keystore's custody and revision again.
+pub const RECHECK: Duration = Duration::from_secs(1);
 
 /// What reading a `Sealable` gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,11 +123,16 @@ pub struct Sealer {
     cache: Mutex<KeyCache>,
     /// For `--no-pii` forks (§9).
     pseudonyms: Option<Pseudonyms>,
+    /// [`Sealer::with_clock`].
+    clock: Option<Arc<dyn Clock>>,
 }
 
 #[derive(Default)]
 struct KeyCache {
     revision: Option<KeyRevision>,
+    /// When `revision` was read, by the sealer's clock, and the keystore's
+    /// [`Keystore::commits`] just before.
+    checked: Option<(Duration, u64)>,
     keys: BTreeMap<String, BTreeMap<u32, SubjectKey>>,
     key_count: usize,
     newest: BTreeMap<String, u32>,
@@ -137,12 +148,22 @@ impl KeyCache {
         self.oldest.clear();
         self.erasure_floors.clear();
         self.revision = None;
+        self.checked = None;
     }
     fn at(&mut self, revision: KeyRevision) {
         if self.revision != Some(revision) {
             self.clear();
             self.revision = Some(revision);
         }
+    }
+    /// Whether the revision was read from `ks` less than [`RECHECK`] before
+    /// `now`, and nothing was committed through `ks` since.
+    fn current(&self, ks: &Keystore, commits: u64, now: Duration) -> bool {
+        matches!(
+            (self.revision, self.checked),
+            (Some(revision), Some((at, before)))
+                if revision.of(ks) && before == commits && now.saturating_sub(at) < RECHECK
+        )
     }
 }
 
@@ -261,6 +282,7 @@ impl Sealer {
             keys: Keys::Own(keystore),
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
+            clock: None,
         }
     }
 
@@ -275,6 +297,7 @@ impl Sealer {
             },
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
+            clock: None,
         }
     }
 
@@ -303,6 +326,7 @@ impl Sealer {
                 copy: copy.clone(),
                 grants: Mutex::new(grants),
             },
+            clock: self.clock.clone(),
             ..sealer
         })
     }
@@ -310,6 +334,17 @@ impl Sealer {
     /// Adds the pseudonym key (derived from the master key).
     pub fn with_pseudonyms(mut self, p: Pseudonyms) -> Sealer {
         self.pseudonyms = Some(p);
+        self
+    }
+
+    /// Answers from cached keys without checking the keystore's custody and
+    /// revision again until [`RECHECK`] has passed on `clock`. A commit
+    /// through the keystore in this process, or another keystore in the
+    /// slot of a [`Sealer::shared`], is seen at once; a replaced file or a
+    /// commit by another process within [`RECHECK`]. Without a clock the
+    /// sealer checks before every cached key.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Sealer {
+        self.clock = Some(clock);
         self
     }
 
@@ -360,6 +395,7 @@ impl Sealer {
             keys: Keys::Without,
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
+            clock: None,
         }
     }
 
@@ -457,6 +493,14 @@ impl Sealer {
         &self,
         ks: &Keystore,
     ) -> Result<std::sync::MutexGuard<'_, KeyCache>, PrivacyError> {
+        let now = self.clock.as_ref().map(|clock| clock.monotonic());
+        let commits = ks.commits();
+        if let Some(now) = now {
+            let cache = lock(&self.cache);
+            if cache.current(ks, commits, now) {
+                return Ok(cache);
+            }
+        }
         let revision = match ks.cache_revision() {
             Ok(revision) => revision,
             Err(error) => {
@@ -466,6 +510,7 @@ impl Sealer {
         };
         let mut cache = lock(&self.cache);
         cache.at(revision);
+        cache.checked = now.map(|now| (now, commits));
         Ok(cache)
     }
 
