@@ -1854,6 +1854,48 @@ kronik-effects' `test-util` counter: a page of 100 records and ten webhook
 deliveries each build one, fifty responses under one inventory build one,
 and a kept matcher is rebuilt only for another coverage fingerprint.
 
+## A keystore check per sealed value (issue #1915)
+
+A sealer keeps unwrapped subject keys in a cache bound to the keystore's
+revision ([M8 §2](design/m8-privacy.md#2-keystore)). Before it used a cached
+key it checked that revision: the custody of `keys/keystore.db`, the master
+check, `data_version` and the semantic revision, three statements compiled
+anew each time, under the keystore's connection lock. Every value a turn
+sealed and every value an event page, a state read or a turn's input
+opened paid for that check.
+
+The daemon's sealers now check at most once a second (`RECHECK`,
+[ADR 0198](adr/0198-check-the-keystore-once-a-second.md)) and answer from
+the cache in between. A commit through the keystore in the daemon, such as
+an erasure, and a new keystore copy in a shard node's slot are still seen at
+once. The statements of the check are prepared once per connection.
+
+### Results (2026-12-16)
+
+Release builds of `kronik-privacy`'s unit tests at `main` (`ee63d778`) and
+of the same commit with the change, on a machine of the gate machine's type
+(AMD EPYC Genoa, 4 vCPU). A throwaway test sealed the values of one subject
+or of 64, opened each once to warm the cache, then timed 200 000 opens;
+each time is the median of five alternating runs. `strace -f -c` counted
+the system calls of 1 000 and of 21 000 opens, and the table gives the
+difference per open.
+
+| | Before | After |
+| --- | ---: | ---: |
+| An open of a sealed value, one subject | 25.4 µs | 1.9 µs |
+| The same, 64 subjects in turn | 25.4 µs | 1.9 µs |
+| System calls per open | 15 | 0 |
+| Keystore checks in 1 000 opens of one value | 1 000 | 1 |
+
+Of the 15 system calls, eight were `fcntl` locks of the WAL index around
+SQLite's reads, and seven were the custody check: four `statx`, an
+`openat`, a `close` and a `newfstatat`.
+
+`crates/kronik-privacy/src/keystore/revision_tests/recheck.rs` counts the
+checks and key reads: a thousand opens of one value check the keystore once
+and read its key once, and 64 subjects opened again after a warm-up read no
+key.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

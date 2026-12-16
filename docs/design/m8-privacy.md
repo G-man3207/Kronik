@@ -47,6 +47,13 @@ and `state.set-for` reject anything else. A value has at most one subject.
   requires reopening it; arbitrary raw in-place writes outside SQLite are not a
   supported concurrent update path. These revisions are housekeeping metadata:
   `KRKSTOR1` backups and master-keyed audit identity remain unchanged.
+- The daemon's sealers, the node's and a cluster member's shard nodes', check
+  the file's custody and the revision at most once a second (`RECHECK`,
+  [ADR 0198](../adr/0198-check-the-keystore-once-a-second.md)), not before
+  every cached key. A commit through the keystore in the daemon is seen at
+  once, and so is another keystore in a shard node's slot; a replaced file or
+  another process's commit is seen within that second. Other sealers check
+  before every cached key.
 - `Sealer::erasure_floor(subject)` is a noncreating point read through the same
   revision-bound cache. `Some(0)` is actual erasure history; `None` only observes
   no local row and is not a complete-history or OriginalSourcePos proof. Missing
@@ -101,7 +108,8 @@ Concretely:
 | Replies (HTTP response body) | when the turn's output is recorded |
 
 - **Keys:** `key_for_sealing(subject, ..)` behind an in-memory cache of
-  unwrapped keys per subject (bounded, LRU). Erase and rotate invalidate it.
+  unwrapped keys per subject (4,096 keys; a full cache drops the least recently
+  used). Erase and rotate invalidate it.
   The nonce is 24 bytes from `Env::random_bytes` per value.
 - **SQL actor databases keep plaintext rows**, because SQLite must query
   them. Their protection is the erasure turn (§6), which deletes the rows,

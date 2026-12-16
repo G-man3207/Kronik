@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The daemon checks the privacy keystore once a second, not before every
+  cached key (#1915).** Each value a node sealed or opened checked the
+  custody of `keys/keystore.db` and read its revision with three SQLite
+  statements before it used a cached key, under the keystore's lock. The
+  node's sealer and those of a cluster member's shard nodes now check at
+  most once a second and answer from their cache in between: an open of a
+  sealed value took about 25 µs and 15 system calls on a four-vCPU machine,
+  and takes about 1.9 µs and none. An erasure, a rotation or a new key
+  through the daemon, and a new keystore copy on a shard node, are still
+  seen at once. A keystore file replaced, or written by another process, is
+  seen within the second. A full key cache (4,096 keys) now drops its least
+  recently used key instead of every key. See
+  [ADR 0198](docs/adr/0198-check-the-keystore-once-a-second.md) and
+  [performance](docs/perf.md#a-keystore-check-per-sealed-value-issue-1915).
+
 - **A failed `kronik init` or `kronik build` prints its `--json` error as the
   other commands print theirs (#1931).** The two printed the error object
   through a JSON value, which sorts its members, so it read `code`, `docs`,

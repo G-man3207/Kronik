@@ -14,8 +14,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
+use kronik_core::env::Clock;
 use kronik_core::sync::lock;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -31,6 +33,10 @@ mod prepared;
 
 /// Unwrapped keys kept in memory at most.
 const CACHE_KEYS: usize = 4096;
+
+/// How long a sealer with a clock ([`Sealer::with_clock`]) answers from its
+/// cache before it checks the keystore's custody and revision again.
+pub const RECHECK: Duration = Duration::from_secs(1);
 
 /// What reading a `Sealable` gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,13 +123,20 @@ pub struct Sealer {
     cache: Mutex<KeyCache>,
     /// For `--no-pii` forks (§9).
     pseudonyms: Option<Pseudonyms>,
+    /// [`Sealer::with_clock`].
+    clock: Option<Arc<dyn Clock>>,
 }
 
 #[derive(Default)]
 struct KeyCache {
     revision: Option<KeyRevision>,
-    keys: BTreeMap<String, BTreeMap<u32, SubjectKey>>,
+    /// When `revision` was read, by the sealer's clock, and the keystore's
+    /// [`Keystore::commits`] just before.
+    checked: Option<(Duration, u64)>,
+    /// Each key with the use that touched it last.
+    keys: BTreeMap<String, BTreeMap<u32, (SubjectKey, u64)>>,
     key_count: usize,
+    uses: u64,
     newest: BTreeMap<String, u32>,
     /// The oldest version that is not erased: the one blobs use (ADR 0118).
     oldest: BTreeMap<String, u32>,
@@ -137,11 +150,80 @@ impl KeyCache {
         self.oldest.clear();
         self.erasure_floors.clear();
         self.revision = None;
+        self.checked = None;
     }
     fn at(&mut self, revision: KeyRevision) {
         if self.revision != Some(revision) {
             self.clear();
             self.revision = Some(revision);
+        }
+    }
+    /// Whether the revision was read from `ks` less than [`RECHECK`] before
+    /// `now`, and nothing was committed through `ks` since.
+    fn current(&self, ks: &Keystore, commits: u64, now: Duration) -> bool {
+        matches!(
+            (self.revision, self.checked),
+            (Some(revision), Some((at, before)))
+                if revision.of(ks) && before == commits && now.saturating_sub(at) < RECHECK
+        )
+    }
+    /// A cached key, which becomes the most recently used.
+    fn get(&mut self, subject: &str, version: u32) -> Option<SubjectKey> {
+        self.uses += 1;
+        let (key, used) = self.keys.get_mut(subject)?.get_mut(&version)?;
+        *used = self.uses;
+        Some(key.clone())
+    }
+    /// Caches `key` as the most recently used, in place of the least
+    /// recently used key when the cache is full.
+    fn insert(&mut self, subject: &str, key: &SubjectKey) {
+        self.uses += 1;
+        let used = self.uses;
+        if let Some((_, last)) = self
+            .keys
+            .get_mut(subject)
+            .and_then(|versions| versions.get_mut(&key.version))
+        {
+            *last = used;
+            return;
+        }
+        if self.key_count >= CACHE_KEYS {
+            self.evict();
+        }
+        let entry = (key.clone(), used);
+        if let Some(versions) = self.keys.get_mut(subject) {
+            versions.insert(key.version, entry);
+        } else {
+            self.keys
+                .insert(subject.to_owned(), BTreeMap::from([(key.version, entry)]));
+        }
+        self.key_count += 1;
+    }
+    /// Drops the least recently used key, found by a scan of the cache.
+    fn evict(&mut self) {
+        let Some((subject, version)) = self
+            .keys
+            .iter()
+            .flat_map(|(subject, versions)| {
+                versions
+                    .iter()
+                    .map(move |(version, (_, used))| (*used, subject, *version))
+            })
+            .min()
+            .map(|(_, subject, version)| (subject.clone(), version))
+        else {
+            return;
+        };
+        let Some(versions) = self.keys.get_mut(&subject) else {
+            return;
+        };
+        if versions.remove(&version).is_some() {
+            self.key_count -= 1;
+        }
+        if versions.is_empty() {
+            self.keys.remove(&subject);
+            self.newest.remove(&subject);
+            self.oldest.remove(&subject);
         }
     }
 }
@@ -261,6 +343,7 @@ impl Sealer {
             keys: Keys::Own(keystore),
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
+            clock: None,
         }
     }
 
@@ -275,6 +358,7 @@ impl Sealer {
             },
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
+            clock: None,
         }
     }
 
@@ -303,6 +387,7 @@ impl Sealer {
                 copy: copy.clone(),
                 grants: Mutex::new(grants),
             },
+            clock: self.clock.clone(),
             ..sealer
         })
     }
@@ -310,6 +395,17 @@ impl Sealer {
     /// Adds the pseudonym key (derived from the master key).
     pub fn with_pseudonyms(mut self, p: Pseudonyms) -> Sealer {
         self.pseudonyms = Some(p);
+        self
+    }
+
+    /// Answers from cached keys without checking the keystore's custody and
+    /// revision again until [`RECHECK`] has passed on `clock`. A commit
+    /// through the keystore in this process, or another keystore in the
+    /// slot of a [`Sealer::shared`], is seen at once; a replaced file or a
+    /// commit by another process within [`RECHECK`]. Without a clock the
+    /// sealer checks before every cached key.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Sealer {
+        self.clock = Some(clock);
         self
     }
 
@@ -360,6 +456,7 @@ impl Sealer {
             keys: Keys::Without,
             cache: Mutex::new(KeyCache::default()),
             pseudonyms: None,
+            clock: None,
         }
     }
 
@@ -457,6 +554,14 @@ impl Sealer {
         &self,
         ks: &Keystore,
     ) -> Result<std::sync::MutexGuard<'_, KeyCache>, PrivacyError> {
+        let now = self.clock.as_ref().map(|clock| clock.monotonic());
+        let commits = ks.commits();
+        if let Some(now) = now {
+            let cache = lock(&self.cache);
+            if cache.current(ks, commits, now) {
+                return Ok(cache);
+            }
+        }
         let revision = match ks.cache_revision() {
             Ok(revision) => revision,
             Err(error) => {
@@ -466,30 +571,14 @@ impl Sealer {
         };
         let mut cache = lock(&self.cache);
         cache.at(revision);
+        cache.checked = now.map(|now| (now, commits));
         Ok(cache)
     }
 
     fn cache_put(&self, subject: &str, key: &SubjectKey, revision: KeyRevision, sealing: bool) {
         let mut cache = lock(&self.cache);
-        if cache.key_count >= CACHE_KEYS {
-            cache.clear();
-        }
         cache.at(revision);
-        let added = if let Some(versions) = cache.keys.get_mut(subject) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = versions.entry(key.version) {
-                entry.insert(key.clone());
-                true
-            } else {
-                false
-            }
-        } else {
-            cache.keys.insert(
-                subject.to_owned(),
-                BTreeMap::from([(key.version, key.clone())]),
-            );
-            true
-        };
-        cache.key_count += usize::from(added);
+        cache.insert(subject, key);
         if sealing {
             if let Some(version) = cache.newest.get_mut(subject) {
                 *version = key.version;
@@ -510,14 +599,11 @@ impl Sealer {
             return Ok(key);
         }
         {
-            let cache = self.cache_at_revision(ks)?;
-            if let Some(version) = cache.newest.get(subject)
-                && let Some(key) = cache
-                    .keys
-                    .get(subject)
-                    .and_then(|versions| versions.get(version))
+            let mut cache = self.cache_at_revision(ks)?;
+            if let Some(version) = cache.newest.get(subject).copied()
+                && let Some(key) = cache.get(subject, version)
             {
-                return Ok(key.clone());
+                return Ok(key);
             }
         }
         self.load_sealing_key(ks, subject, fill, wall_ms)
@@ -551,13 +637,9 @@ impl Sealer {
             return Ok(KeyLookup::Missing);
         };
         {
-            let cache = self.cache_at_revision(&ks)?;
-            if let Some(key) = cache
-                .keys
-                .get(subject)
-                .and_then(|versions| versions.get(&version))
-            {
-                return Ok(KeyLookup::Found(key.clone()));
+            let mut cache = self.cache_at_revision(&ks)?;
+            if let Some(key) = cache.get(subject, version) {
+                return Ok(KeyLookup::Found(key));
             }
         }
         self.load_opening_key(&ks, subject, version)
@@ -675,14 +757,11 @@ impl Sealer {
             return Ok(key);
         }
         {
-            let cache = self.cache_at_revision(ks)?;
-            if let Some(version) = cache.oldest.get(subject)
-                && let Some(key) = cache
-                    .keys
-                    .get(subject)
-                    .and_then(|versions| versions.get(version))
+            let mut cache = self.cache_at_revision(ks)?;
+            if let Some(version) = cache.oldest.get(subject).copied()
+                && let Some(key) = cache.get(subject, version)
             {
-                return Ok(key.clone());
+                return Ok(key);
             }
         }
         let mut fresh = Zeroizing::new([0u8; 32]);
@@ -1536,6 +1615,33 @@ mod tests {
         assert_eq!(ks.revision().unwrap(), revision);
         assert_eq!(ks.stats().unwrap().keys, 1);
         assert_eq!(ks.stats().unwrap().erased, 0);
+    }
+
+    #[test]
+    fn a_full_key_cache_evicts_the_least_recently_used_key() {
+        let master = MasterKey::from_bytes([7; 32]).unwrap();
+        let ks = Arc::new(Keystore::open_memory(&master).unwrap());
+        let writer = Sealer::new(ks.clone());
+        writer.set_on(true);
+        let fill = counter_fill();
+        let values: Vec<pb::Sealable> = (0..=CACHE_KEYS)
+            .map(|subject| {
+                let mut value = val(Some(&format!("user:{subject}")), b"x");
+                writer.seal_value(&mut value, &fill, 1).unwrap();
+                value
+            })
+            .collect();
+        let reader = Sealer::new(ks.clone());
+        for value in &values[..CACHE_KEYS] {
+            assert!(reader.open(value).bytes().is_some());
+        }
+        assert!(reader.open(&values[0]).bytes().is_some());
+        assert!(reader.open(&values[CACHE_KEYS]).bytes().is_some());
+        let reads = ks.key_reads.load(Ordering::SeqCst);
+        assert!(reader.open(&values[0]).bytes().is_some());
+        assert_eq!(ks.key_reads.load(Ordering::SeqCst), reads);
+        assert!(reader.open(&values[1]).bytes().is_some());
+        assert_eq!(ks.key_reads.load(Ordering::SeqCst), reads + 1);
     }
 
     /// ADR 0123: a saved answer that goes back to its requester after one of
