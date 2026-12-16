@@ -627,7 +627,8 @@ impl AuditExport {
                                 "audit sink: the webhook refuses the batch; retrying until it accepts it"
                             );
                         }
-                        Err((format!("http_{}", r.status), http::retry_after(&r)))
+                        let now = self.node.env().clock.wall_ms();
+                        Err((format!("http_{}", r.status), http::retry_after(&r, now)))
                     }
                     Err(code) => Err((code.into(), None)),
                 }
@@ -1084,6 +1085,126 @@ mod tests {
                         .all(|l| l.reason == reason && l.details["message"] == message)
                 );
             }
+        }
+    }
+
+    /// Both exporters count a `Retry-After` date from the node's clock,
+    /// which here stands years before the host's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_exporters_count_a_retry_after_date_from_the_node_clock() {
+        use crate::follow::Sink as _;
+        use crate::keys::KeyHasher;
+        use crate::traces::{KeyMode, TraceSink};
+        use kronik_core::env::{BoxFuture, Clock, Env, HttpRequest, HttpResponse, Net, NetError};
+
+        const OCT_21_2015_07_26_30_GMT_MS: u64 = 1_445_412_390_000;
+        struct Wall(Arc<dyn Clock>);
+        impl Clock for Wall {
+            fn wall_ms(&self) -> u64 {
+                OCT_21_2015_07_26_30_GMT_MS
+            }
+            fn monotonic(&self) -> Duration {
+                self.0.monotonic()
+            }
+            fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+                self.0.sleep(duration)
+            }
+        }
+        /// Answers every request with 503 and this `Retry-After`.
+        struct Busy(Mutex<&'static str>);
+        impl Net for Busy {
+            fn http(&self, _: HttpRequest) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
+                Box::pin(async { Err(NetError::Connect("unused".into())) })
+            }
+            fn http_authorized(
+                &self,
+                _: HttpRequest,
+                _: AuthLease,
+            ) -> BoxFuture<'static, Result<HttpResponse, NetError>> {
+                let headers = vec![("Retry-After".to_owned(), lock(&self.0).to_owned())];
+                Box::pin(async move {
+                    Ok(HttpResponse {
+                        status: 503,
+                        headers,
+                        body: Bytes::new(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = Env::real(tokio::runtime::Handle::current());
+        env.clock = Arc::new(Wall(env.clock.clone()));
+        let busy = Arc::new(Busy(Mutex::new("")));
+        env.net = busy.clone();
+        let node = kronik_sched::start_local(env, dir.path(), Default::default())
+            .await
+            .unwrap();
+        let original = node.local_operator_authority().unwrap();
+        let mut traces = TraceSink::open(
+            node.clone(),
+            crate::traces::Settings {
+                endpoint: "http://collector.test".into(),
+                headers: Vec::new(),
+                service_name: "test".into(),
+                keys: KeyMode::Omit,
+            },
+            KeyHasher::Local([7; 32]),
+            dir.path(),
+            &serde_json::Value::Null,
+            0,
+        )
+        .await
+        .unwrap();
+        let mut audit = AuditExport {
+            node: node.clone(),
+            mapper: Arc::new(Mapper {
+                keys: crate::audit::Keys::Omit,
+                sealer: node.sealer().clone(),
+                branch: "main".into(),
+            }),
+            target: Target::Webhook {
+                url: "http://collector.test/audit".into(),
+                headers: Vec::new(),
+            },
+            gap_coverage: None,
+        };
+        let spans = Some(Bytes::from_static(b"spans"));
+        let lines = Batch {
+            first: 1,
+            last: 1,
+            generation: [0; 16],
+            body: Bytes::from_static(b"{}\n"),
+        };
+        for (retry_after, after) in [
+            (
+                "Wed, 21 Oct 2015 07:28:00 GMT",
+                Some(Duration::from_secs(90)),
+            ),
+            (
+                "Wednesday, 21-Oct-15 07:26:31 GMT",
+                Some(Duration::from_secs(1)),
+            ),
+            ("Wed Oct 21 07:26:30 2015", None),
+            ("Wed, 21 Oct 2015 07:00:00 GMT", None),
+            ("7", Some(Duration::from_secs(7))),
+            ("later", None),
+        ] {
+            *lock(&busy.0) = retry_after;
+            let retry = Delivery::Retry {
+                code: "http_503".into(),
+                after,
+            };
+            assert_eq!(
+                traces.deliver(&spans, original.clone()).await,
+                retry,
+                "traces: {retry_after}"
+            );
+            assert_eq!(
+                audit.deliver(&lines, original.clone()).await,
+                retry,
+                "audit: {retry_after}"
+            );
         }
     }
 

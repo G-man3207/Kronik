@@ -290,6 +290,7 @@ impl Sink for TraceSink {
                 original,
             )
             .await,
+            self.node.env().clock.wall_ms(),
             |body| {
                 ExportTraceServiceResponse::decode(body)
                     .ok()
@@ -380,9 +381,11 @@ impl Sink for TraceSink {
 }
 
 /// OTLP/HTTP's answers (§3.6): 2xx delivered (a partial success is
-/// logged), 400 dropped, anything else retried, honouring `Retry-After`.
+/// logged), 400 dropped, anything else retried, honouring `Retry-After`
+/// (a date counted from `now_ms`, the node clock's wall time).
 pub(crate) fn otlp_delivery(
     resp: Result<kronik_core::env::HttpResponse, &'static str>,
+    now_ms: u64,
     rejected: impl Fn(&[u8]) -> Option<i64>,
 ) -> Delivery {
     let resp = match resp {
@@ -406,7 +409,7 @@ pub(crate) fn otlp_delivery(
         },
         status => Delivery::Retry {
             code: format!("http_{status}"),
-            after: crate::http::retry_after(&resp),
+            after: crate::http::retry_after(&resp, now_ms),
         },
     }
 }

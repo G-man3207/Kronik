@@ -136,13 +136,30 @@ fn parse_headers(var: &str, text: &str) -> Result<Vec<(String, String)>, String>
         .collect()
 }
 
-/// `Retry-After` in seconds.
-pub fn retry_after(resp: &HttpResponse) -> Option<Duration> {
-    resp.headers
+/// `Retry-After`: delay-seconds, or an HTTP-date in any of its three forms
+/// counted from `now_ms`, the wall time of the node's clock when the answer
+/// came. A date that is not after `now_ms` asks for no wait of its own: the
+/// caller backs off as without the header.
+pub fn retry_after(resp: &HttpResponse, now_ms: u64) -> Option<Duration> {
+    let value = resp
+        .headers
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
-        .and_then(|(_, v)| v.trim().parse().ok())
-        .map(Duration::from_secs)
+        .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))?
+        .1
+        .trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    let date_ms = date
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .saturating_mul(1000);
+    date_ms
+        .checked_sub(now_ms)
+        .filter(|wait| *wait > 0)
+        .map(Duration::from_millis)
 }
 
 /// `scheme://host[:port]` of a URL: no user, password, path or query,
@@ -229,15 +246,61 @@ mod tests {
         assert!(!is_loopback("http://10.0.0.1"));
     }
 
+    fn busy(retry_after: &str) -> HttpResponse {
+        HttpResponse {
+            status: 429,
+            headers: vec![("Retry-After".into(), retry_after.into())],
+            body: Bytes::new(),
+        }
+    }
+
     #[test]
     fn retry_after_is_seconds() {
-        let resp = |v: &str| HttpResponse {
-            status: 429,
-            headers: vec![("Retry-After".into(), v.into())],
-            body: Bytes::new(),
+        assert_eq!(retry_after(&busy("7"), 0), Some(Duration::from_secs(7)));
+        assert_eq!(
+            retry_after(&busy(" 7 "), u64::MAX),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(retry_after(&busy("0"), 0), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_retry_after_date_counts_from_the_clock() {
+        const OCT_21_2015_07_28_00_GMT_MS: u64 = 1_445_412_480_000;
+        let imf_fixdate = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let rfc_850 = "Wednesday, 21-Oct-15 07:28:00 GMT";
+        let asctime = "Wed Oct 21 07:28:00 2015";
+        for date in [imf_fixdate, rfc_850, asctime] {
+            let after = |now_ms| retry_after(&busy(date), now_ms);
+            let date_ms = OCT_21_2015_07_28_00_GMT_MS;
+            assert_eq!(
+                after(date_ms - 90_000),
+                Some(Duration::from_secs(90)),
+                "{date}"
+            );
+            assert_eq!(
+                after(date_ms - 1_500),
+                Some(Duration::from_millis(1_500)),
+                "{date}"
+            );
+            assert_eq!(after(date_ms), None, "{date}");
+            assert_eq!(after(date_ms + 1), None, "{date}");
+        }
+        for malformed in [
+            "Thu, 21 Oct 2015 07:28:00 GMT",
+            "Wed, 32 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 07:28:00 +0000",
+            "-1",
+            "1.5",
+            "",
+        ] {
+            assert_eq!(retry_after(&busy(malformed), 0), None, "{malformed:?}");
+        }
+        let unset = HttpResponse {
+            headers: Vec::new(),
+            ..busy("")
         };
-        assert_eq!(retry_after(&resp("7")), Some(Duration::from_secs(7)));
-        assert_eq!(retry_after(&resp("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(retry_after(&unset, 0), None);
     }
 
     #[test]

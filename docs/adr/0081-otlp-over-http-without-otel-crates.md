@@ -139,3 +139,16 @@ values are decoded too: one format for both variables. That is the
 compatibility decision. A value that holds a literal `%` must now be written
 `%25`; otherwise the start fails with the error above, or the value changes
 when the `%` is followed by two hex digits. The release notes say so.
+
+## Amendment 2026-12-16: dated `Retry-After` (#1933)
+
+RFC 9110 allows seconds or an HTTP-date, and a recipient accepts the date in
+three forms. Kronik read seconds only, so a collector that named a date was
+retried on the ordinary backoff, sometimes sooner than it asked. The date is
+now parsed with `httpdate`, which is already in the tree through hyper, so no
+crate is added to the build. The wait is counted from the wall time of
+`Env::clock` when the answer came (ADR 0004). A date that is not later than
+that asks for no wait of its own: the ordinary backoff applies, as without the
+header, so a collector whose clock runs behind is not retried at once in a
+loop. The trace export, the audit webhook and the event webhooks share this
+function. Every wait is still cut to an hour (`MAX_RETRY_AFTER`).

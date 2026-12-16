@@ -823,7 +823,7 @@ impl Sink for Webhook {
                 Ok(response) => {
                     return Delivery::Retry {
                         code: format!("http_{}", response.status),
-                        after: http::retry_after(&response),
+                        after: http::retry_after(&response, env.clock.wall_ms()),
                     };
                 }
                 Err(code) => {

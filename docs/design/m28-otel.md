@@ -383,7 +383,11 @@ under their own purpose (§3.1).
   - 2xx advances the cursor.
   - 400 (the collector refused the batch) is logged and skipped, with
     `kronik_export_dropped_total{stream="traces"}`.
-  - 429 and 5xx are retried, honouring `Retry-After`.
+  - 429 and 5xx are retried, honouring `Retry-After` (#1933): seconds, or
+    an HTTP-date in any of the three forms RFC 9110 has a recipient
+    accept, counted from the wall time of `env.clock` when the answer came.
+    A date that is not later asks for no wait of its own: the backoff
+    applies. Either wait is cut to an hour.
 - **Settings:**
   - `[otel] headers_env` names an environment variable that holds extra
     headers (`key=value,…`, as `OTEL_EXPORTER_OTLP_HEADERS`). Credentials
