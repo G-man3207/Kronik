@@ -282,10 +282,12 @@ def kronik(*args, as_json=True):
     # The wait itself is bounded by --timeout; this also bounds a stalled
     # connection, with a margin for kronik to report its own timeout first.
     limit = timeout_seconds() + min(timeout_seconds(), 60)
-    # kronik's stderr (progress, retries) is relayed as it comes, redacted:
-    # the runner masks only KRONIK_URL's exact text.
+    # kronik's stderr (progress, retries) is relayed as it comes, redacted,
+    # and kept: without --json kronik prints its error there. The runner masks
+    # only KRONIK_URL's exact text.
     read_end, write_end = os.pipe()
-    relay = threading.Thread(target=relay_stderr, args=(read_end,), daemon=True)
+    kept = []
+    relay = threading.Thread(target=relay_stderr, args=(read_end, kept), daemon=True)
     relay.start()
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=write_end, text=True, env=child_env, timeout=limit)
@@ -302,6 +304,12 @@ def kronik(*args, as_json=True):
         relay.join(5)
     if not as_json:
         if p.returncode:
+            stderr = "".join(kept)
+            errors = re.findall(r"^error: ([A-Z0-9_]+): (.*)$", stderr, re.M)
+            hints = re.findall(r"^hint:  (.*)$", stderr, re.M)
+            if errors:
+                code, message = errors[-1]
+                raise KronikError(code, message, hints[-1] if hints else "")
             raise KronikError("EXIT", f"`{shlex.join(argv)}` exited with {p.returncode}")
         return p.stdout
     try:
@@ -339,7 +347,15 @@ def fetch(r):
     policy = info.get("policy") or {}
     r["status"], r["outcome"] = info.get("status", ""), policy.get("outcome", "error")
     r["fired"] = policy.get("fired") or []
-    r["summary"] = kronik("diff", "show", r["id"], "--summary", as_json=False)
+    try:
+        r["summary"] = kronik("diff", "show", r["id"], "--summary", as_json=False)
+    except KronikError as e:
+        # The proposal is decided; its summary is only shown, so an error of
+        # this read is no verdict on it.
+        annotate("notice", f"Kronik: the summary of proposal {r['id']} could not be read: {e.code}: {redact(e.message)}")
+        r["summary"] = f"The summary of proposal `{r['id']}` could not be read: `{e.code}`: {redact(e.message)}"
+        if e.hint:
+            r["summary"] += f"\n\nHint: {redact(e.hint)}"
 
 
 def evaluate(reason):
@@ -382,10 +398,12 @@ def redact(text):
     return re.sub(r"(\[[0-9A-Fa-f:.]+\]|localhost|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+):\d{1,5}\b", "<host:port>", text)
 
 
-def relay_stderr(fd):
+def relay_stderr(fd, kept):
     with os.fdopen(fd, errors="replace") as f:
         for line in f:
-            sys.stderr.write(redact(line))
+            line = redact(line)
+            kept.append(line)
+            sys.stderr.write(line)
             sys.stderr.flush()
 
 

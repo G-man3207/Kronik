@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The GitHub Action reports a summary it could not read instead of failing
+  a passed proposal (#1912).** After `kronik proposal wait` the action reads
+  the proposal's summary with `kronik diff show --summary`, in text mode. When
+  that call failed, because the daemon was unreachable for a moment, the
+  token lacked the scope the read needs or the diff could not be rendered,
+  the action raised `EXIT` with only "exited with 1": the CLI's `error:`,
+  `hint:` and `docs:` lines went to the job log and nowhere else, and the
+  proposal was reported as failed. A change the policy allowed then got a
+  `failure` check run and a comment with neither a code nor a hint, and in
+  `promote` the same failure stopped the promotion. A text-mode error now
+  carries the code, the message and the hint kronik prints to stderr. A
+  summary that cannot be read once the proposal is decided is a notice: the
+  check run's conclusion and the step's result follow the policy outcome,
+  `promote` goes on, and the comment, the check run and the job summary say
+  that the summary could not be read, with the error's code, message and
+  hint. See [the GitHub Action guide](docs/guides/github-action.md).
+
 - **The admin UI says a real mutation "may have been sent" when its answer is
   lost (#1909).** A real approve, promote or resend whose connection closed
   before the answer, as when a proxy times out while a promotion catches up,
