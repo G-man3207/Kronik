@@ -37,7 +37,9 @@ impl AsRef<[u8]> for RetainedFrameBytes {
 
 fn failure_bytes(error: &ApiError, sse: bool) -> Vec<u8> {
     // The stable code is sufficient; never repeat a failed payload or secrets.
-    let data = serde_json::json!({"error":{"code":error.code.as_str(),"message":"event stream unavailable","hint":"Reconnect with the last acknowledged cursor after resolving the failure."}});
+    let data = ApiError::new(error.code, "event stream unavailable")
+        .with_hint("Reconnect with the last acknowledged cursor after resolving the failure.")
+        .to_json();
     if sse {
         format!("event: error\ndata: {data}\n\n").into_bytes()
     } else {
@@ -1324,6 +1326,32 @@ mod tests {
         assert!(frame.starts_with("event: error\ndata: "), "{frame}");
         assert!(frame.contains("\"code\":\"UNAVAILABLE\""), "{frame}");
         assert!(body.next().await.is_none());
+    }
+
+    #[test]
+    fn sse_and_websocket_error_frames_are_the_stable_error_json() {
+        let error = kronik_core::error::ApiError::new(
+            kronik_core::error::ErrorCode::SecretUnavailable,
+            "the secret sk-fixture-value is unavailable",
+        );
+        let sse = String::from_utf8(super::failure_bytes(&error, true)).unwrap();
+        let sse = sse
+            .strip_prefix("event: error\ndata: ")
+            .and_then(|data| data.strip_suffix("\n\n"))
+            .unwrap_or_else(|| panic!("not one SSE error event: {sse:?}"));
+        let websocket = super::failure_bytes(&error, false);
+        for frame in [sse.as_bytes(), &websocket] {
+            let frame: serde_json::Value = serde_json::from_slice(frame).unwrap();
+            assert_eq!(
+                frame,
+                serde_json::json!({"error": {
+                    "code": "SECRET_UNAVAILABLE",
+                    "message": "event stream unavailable",
+                    "hint": "Reconnect with the last acknowledged cursor after resolving the failure.",
+                    "docs": "kronik explain SECRET_UNAVAILABLE",
+                }})
+            );
+        }
     }
 
     #[tokio::test]
