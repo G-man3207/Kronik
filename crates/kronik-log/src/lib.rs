@@ -2005,21 +2005,27 @@ impl LogReader {
             return Ok(());
         }
         let starts = self.starts().await?;
-        self.read_listed_while(&starts, from, upto, None, f).await
+        self.read_listed_while(&starts, from, None, upto, None, f)
+            .await
     }
 
     /// Like [`Self::read_while`], but for long sequential scans. Reuse the
     /// listing from [`Self::starts`] that established the retained range and
     /// read ahead up to 64 KiB in the current segment. A stop still ends
     /// validation and decoding immediately, before opening another segment.
+    /// `at` is record `from`'s position, when the caller knows it: the read
+    /// starts there, and neither reads nor checks the records before it in
+    /// its segment (#1948). Bytes there that are not record `from`, as after
+    /// a reseal moved it, are not trusted: the segment is read from its start.
     pub async fn read_buffered_while(
         &self,
         starts: &[Lsn],
         from: Lsn,
+        at: Option<Position>,
         upto: Lsn,
         mut f: impl FnMut(Committed) -> Result<bool, LogError>,
     ) -> Result<(), LogError> {
-        self.read_listed_while(starts, from, upto, Some(64 << 10), |_, c| f(c))
+        self.read_listed_while(starts, from, at, upto, Some(64 << 10), |_, c| f(c))
             .await
     }
 
@@ -2027,6 +2033,7 @@ impl LogReader {
         &self,
         starts: &[Lsn],
         from: Lsn,
+        at: Option<Position>,
         upto: Lsn,
         chunk_size: Option<usize>,
         mut f: impl FnMut(&str, Committed) -> Result<bool, LogError>,
@@ -2043,21 +2050,29 @@ impl LogReader {
                 break;
             }
             let (path, file, length, header) = self.open_segment(start).await?;
-            let progress = readset::read_segment(
-                file.as_ref(),
-                length,
-                &header,
-                &path,
-                start,
-                from,
-                upto,
-                index + 1 == starts.len(),
-                expected,
-                None,
-                chunk_size,
-                &mut f,
-            )
-            .await?;
+            let mut resume = at
+                .filter(|at| at.segment == start)
+                .map(|at| (at.offset, from));
+            let progress = loop {
+                let progress = readset::read_segment(
+                    file.as_ref(),
+                    length,
+                    &header,
+                    &path,
+                    start,
+                    from,
+                    upto,
+                    index + 1 == starts.len(),
+                    expected,
+                    resume.take(),
+                    chunk_size,
+                    &mut f,
+                )
+                .await?;
+                if !progress.moved {
+                    break progress;
+                }
+            };
             if progress.stopped {
                 return Ok(());
             }

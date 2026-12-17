@@ -47,7 +47,7 @@ impl Api {
         let mut lines = Vec::new();
         let mut next = Ok(None);
         reader
-            .read_buffered_while(&starts, from, applied, |c| {
+            .read_buffered_while(&starts, from, None, applied, |c| {
                 let more = match mapper.lines(c.lsn, &c.record, &scrubber) {
                     Ok(more) => more,
                     Err(e) => {
