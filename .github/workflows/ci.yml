@@ -128,7 +128,7 @@ jobs:
         run: |
           python3 -m venv target/oidc-test-python
           target/oidc-test-python/bin/python3 -m pip install --only-binary=:all: \
-            -r scripts/requirements-oidc-tests.txt
+            --require-hashes -r scripts/requirements-oidc-tests.txt
 
       - name: test
         env:

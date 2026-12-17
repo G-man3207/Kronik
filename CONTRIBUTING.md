@@ -28,9 +28,13 @@ installs packages, skips missing dependencies, or substitutes a mock identity:
 ```sh
 python3 -m venv target/oidc-test-python
 target/oidc-test-python/bin/python3 -m pip install --only-binary=:all: \
-    -r scripts/requirements-oidc-tests.txt
+    --require-hashes -r scripts/requirements-oidc-tests.txt
 export KRONIK_TEST_PYTHON="$PWD/target/oidc-test-python/bin/python3"
 ```
+
+The requirements pin each package's version and the SHA-256 of its wheels:
+with `--require-hashes`, pip refuses a wheel with any other digest and a
+requirement without a hash.
 
 On Debian/Ubuntu, creating that environment requires the `python3-venv` system
 package. The fixture uses that exact interpreter in isolated mode and checks
