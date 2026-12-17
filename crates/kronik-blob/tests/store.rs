@@ -881,6 +881,60 @@ async fn adopt_names_a_received_file_as_it_is() {
     ));
 }
 
+/// A plain size whose file length, added without an overflow check, wraps
+/// around to `len`.
+fn wrapping_size(len: u64) -> u64 {
+    let overhead =
+        |size| HEADER_LEN as u64 + format::frame_count(size, false) * format::PLAIN_OVERHEAD as u64;
+    let mut size = u64::MAX;
+    for _ in 0..8 {
+        size = len.wrapping_sub(overhead(size));
+    }
+    assert_eq!(size.wrapping_add(overhead(size)), len);
+    size
+}
+
+/// #1945: a header whose size overflows the file length is damaged, also
+/// when that length wraps around to the file's own: a reader and an import
+/// refuse it as corrupt, and a claim does not take it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_whose_file_length_overflows_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let blob = put(&store, None, &content(41, 10), 10).await;
+    let path = object(dir.path(), &blob);
+    let pristine = std::fs::read(&path).unwrap();
+    let fork = Space::Fork("f-1".into());
+    for size in [u64::MAX, wrapping_size(pristine.len() as u64)] {
+        std::fs::write(&path, &pristine).unwrap();
+        rewrite(&path, |b| edit_header(b, |h| h.size = size));
+        let meta = BlobMeta {
+            size,
+            ..blob.clone()
+        };
+        assert!(
+            matches!(
+                store.reader(&Space::Main, &meta, &NoKeys).await,
+                Err(BlobError::Corrupt { .. })
+            ),
+            "a reader, size {size}"
+        );
+        let lease = store.leases().take("test");
+        assert!(
+            matches!(
+                store.import(&Space::Main, &fork, &meta, &lease).await,
+                Err(BlobError::Corrupt { .. })
+            ),
+            "an import, size {size}"
+        );
+        assert!(!store.contains(&fork, &meta.id).await.unwrap());
+        assert!(
+            !store.adopt(None, &meta, &lease).await.unwrap(),
+            "a claim, size {size}"
+        );
+    }
+}
+
 /// Writes `data` as one blob of `space`, charged to `budget`.
 async fn put_budgeted(
     store: &Arc<BlobStore>,
