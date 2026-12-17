@@ -248,13 +248,19 @@ pub fn thinning_step(storage: &StorageConfig) -> u64 {
 
 /// The retention plan for `snapshots` (oldest first) of a log that starts
 /// at `log_first`, a window that starts at logical time `cutoff`, keeping
-/// the newest `kept` and one per `step_ms` between them and the base.
+/// the newest `kept` usable snapshots and one per `step_ms` between them
+/// and the base. A usable snapshot is one the log continues and not one
+/// from before an erasure (#1941): a snapshot the log no longer continues
+/// is never kept.
 ///
-/// After an erasure the snapshots before it are deleted (m8-privacy §6.6):
-/// a fork point before the erasure that the log alone cannot reach is
-/// outside retention anyway. When that left no snapshot older than the
-/// window, the oldest snapshot after the erasure is the base, so retention
-/// does not stop for as long as erasures keep coming.
+/// After an erasure the snapshots before it are deleted (m8-privacy §6.6)
+/// once one after it exists. Until then the newest `kept` that the log
+/// continues stay, as the erasure's own job keeps them: a start can still
+/// install one and replay the erasure. A fork point before the erasure
+/// that the log alone cannot reach is outside retention anyway. When that
+/// left no snapshot older than the window, the oldest snapshot after the
+/// erasure is the base, so retention does not stop for as long as erasures
+/// keep coming.
 pub fn retention_plan(
     snapshots: &[SnapshotPoint],
     log_first: Lsn,
@@ -263,10 +269,14 @@ pub fn retention_plan(
     step_ms: u64,
     erasure_floor: Option<Lsn>,
 ) -> RetentionPlan {
-    let usable: Vec<SnapshotPoint> = snapshots
+    let continued: Vec<SnapshotPoint> = snapshots
         .iter()
         .copied()
         .filter(|s| log_first <= 1 || s.lsn + 1 >= log_first)
+        .collect();
+    let usable: Vec<SnapshotPoint> = continued
+        .iter()
+        .copied()
         .filter(|s| erasure_floor.is_none_or(|f| s.lsn >= f))
         .collect();
     let mut base = usable
@@ -277,15 +287,20 @@ pub fn retention_plan(
     if base.is_none() && erasure_floor.is_some() {
         base = usable.first().map(|s| s.lsn);
     }
-    let newest_from = snapshots.len().saturating_sub(kept.max(1));
+    let newest = if usable.is_empty() {
+        &continued
+    } else {
+        &usable
+    };
+    let newest_from = newest.len().saturating_sub(kept.max(1));
     let mut keep: std::collections::BTreeSet<Lsn> =
-        snapshots[newest_from..].iter().map(|s| s.lsn).collect();
+        newest[newest_from..].iter().map(|s| s.lsn).collect();
     // The chain from the base (or, before there is one, from the oldest
     // usable snapshot, the base to be) to the newest kept: one per step.
     let anchor = base.or_else(|| usable.first().map(|s| s.lsn));
     if let Some(anchor) = anchor {
         keep.insert(anchor);
-        let newest_kept = snapshots.get(newest_from).map(|s| s.lsn);
+        let newest_kept = newest.get(newest_from).map(|s| s.lsn);
         let mut last = usable
             .iter()
             .find(|s| s.lsn == anchor)

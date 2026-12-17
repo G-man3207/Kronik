@@ -191,3 +191,35 @@ fn a_snapshot_the_log_no_longer_continues_is_never_the_base() {
     assert_eq!(plan.base, Some(50));
     assert!(!plan.keep.contains(&10));
 }
+
+/// The newest `snapshots_kept` are snapshots retention may still use
+/// (#1941): however many are kept, none the log no longer continues, and
+/// none from before an erasure once one after it exists.
+#[test]
+fn the_newest_kept_skip_snapshots_behind_the_log_or_before_an_erasure() {
+    let snaps = [10, 50, 100, 300, 360].map(|lsn| SnapshotPoint {
+        lsn,
+        logical_time_ms: lsn * 60_000,
+    });
+    let kept = |floor| {
+        let plan = retention_plan(&snaps, 40, 0, 48, DAY, floor);
+        plan.keep.into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(kept(None), [50, 100, 300, 360]);
+    assert_eq!(kept(Some(300)), [300, 360]);
+}
+
+/// Until a snapshot after an erasure exists, those before it stay, as the
+/// erasure's own job keeps them (m8-privacy §6.6): a start can still
+/// install one and replay the erasure. One the log no longer continues
+/// does not stay.
+#[test]
+fn snapshots_before_an_erasure_stay_until_one_after_it_exists() {
+    let snaps = [10, 50, 100].map(|lsn| SnapshotPoint {
+        lsn,
+        logical_time_ms: lsn * 60_000,
+    });
+    let plan = retention_plan(&snaps, 40, 0, 48, DAY, Some(300));
+    assert_eq!(plan.base, None);
+    assert_eq!(plan.keep.into_iter().collect::<Vec<_>>(), [50, 100]);
+}

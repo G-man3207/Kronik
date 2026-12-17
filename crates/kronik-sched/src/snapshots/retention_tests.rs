@@ -517,6 +517,77 @@ fn retention_deletes_a_snapshot_durably() {
     });
 }
 
+/// Retention deletes a snapshot the log no longer continues, though fewer
+/// than `snapshots_kept` are left (#1941): nothing can start from it.
+#[test]
+fn retention_deletes_a_snapshot_the_log_no_longer_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        history(&node).await;
+        let storage = node.storage_config().unwrap().clone();
+        let mut taken = Vec::new();
+        for _ in 0..3 {
+            for i in 0..40 {
+                send(&node, &format!("counter/k{}", i % 5), "increment", "").await;
+            }
+            age(&node).await;
+            taken.push(node.snapshot_configured("manual").await.unwrap().lsn);
+        }
+        let first = node.log_first(&storage).unwrap();
+        assert!(first > taken[0] + 1, "log first {first}, taken {taken:?}");
+        let listed: Vec<Lsn> = list(dir.path(), node.branch())
+            .into_iter()
+            .map(|(_, m)| m.lsn)
+            .collect();
+        assert_eq!(listed, taken[1..]);
+    });
+}
+
+/// Retention deletes a snapshot from before an erasure once one after it
+/// exists, though fewer than `snapshots_kept` are left (#1941). This one
+/// was out of the erasure's reach while its job ran, as a failed delete or
+/// a stop leaves one.
+#[test]
+fn retention_deletes_a_snapshot_older_than_an_erasure() {
+    use crate::durable::test_ops::watch;
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        history(&node).await;
+        let branch = node.branch().to_owned();
+        let root = snapshots_dir(dir.path(), &branch);
+        let storage = node.storage_config().unwrap().clone();
+        let older = node.snapshot_configured("manual").await.unwrap().lsn;
+        let older_dir = root.join(dir_name(older));
+        let aside = dir.path().join("aside");
+        std::fs::rename(&older_dir, &aside).unwrap();
+        let owner = node.local_operator_authority().unwrap();
+        let erased = node
+            .erase_subject("user:1", audit(), false, owner)
+            .await
+            .unwrap();
+        let erasure = erased.lsn.unwrap();
+        std::fs::rename(&aside, &older_dir).unwrap();
+        let first = node.log_first(&storage).unwrap();
+        assert!(first <= older + 1, "log first {first}, snapshot {older}");
+
+        let watching = watch(&root, |_| false);
+        node.prune_snapshots(&storage);
+        let ops = watching.ops();
+        drop(watching);
+        assert_discarded(&ops, &root, &older_dir);
+        let listed: Vec<Lsn> = list(dir.path(), &branch)
+            .into_iter()
+            .map(|(_, m)| m.lsn)
+            .collect();
+        assert!(
+            !listed.is_empty() && listed.iter().all(|lsn| *lsn >= erasure),
+            "{listed:?}"
+        );
+    });
+}
+
 /// `user:1`'s rows in a notes database.
 fn user_rows(conn: &rusqlite::Connection) -> i64 {
     conn.query_row(
