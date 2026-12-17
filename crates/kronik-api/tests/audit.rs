@@ -1,6 +1,7 @@
 //! The native audit page walks a sparse log once, even across segments
-//! (#1878), and audit scrubbing builds one secret-scrub matcher per secrets
-//! publication (#1938).
+//! (#1878), the next page starts where the last one stopped (#1948), and
+//! audit scrubbing builds one secret-scrub matcher per secrets publication
+//! (#1938).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
@@ -119,6 +120,82 @@ async fn a_sparse_audit_page_reads_each_segment_once() {
     let (status, retained) = call(&api, "GET", "/v1/audit", Value::Null).await;
     assert_eq!(status, 200, "{retained}");
     assert_eq!(retained, last);
+}
+
+/// The page after one that stopped 100,000 records into a segment starts
+/// where that one stopped: after the segment's header, it reads nothing
+/// before its first record, where every page from a later LSN read and
+/// CRC-checked the whole prefix again (#1948). Nothing tells the first page
+/// where its first record is, so it reads the segment from the start.
+#[tokio::test]
+async fn the_next_audit_page_starts_where_the_last_one_stopped() {
+    const DEEP: u64 = 100_000;
+    const LIMIT: u64 = 1000;
+    let data = tempfile::tempdir().unwrap();
+    let log = data.path().join("branches/main/log");
+    std::fs::create_dir_all(&log).unwrap();
+    let segment = log.join(segment_name(1));
+    let mut image = segment_header("main", 1);
+    let header = image.len();
+    let mut offset_of = vec![0];
+    for lsn in 1..=DEEP + 2 * LIMIT {
+        offset_of.push(image.len() as u64);
+        let event = Record::AuditEvent(pb::AuditEvent {
+            action: "test.audit".into(),
+            target: format!("t-{lsn}"),
+            audit: Some(pb::Audit::default()),
+            ..Default::default()
+        });
+        encode_entry(lsn, &event, &mut image);
+    }
+    std::fs::write(&segment, image).unwrap();
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    env.fs = hooked(env.fs.clone(), {
+        let (reads, segment) = (reads.clone(), segment.clone());
+        move |call| {
+            if let FsCall::ReadAt { path, offset, len } = call
+                && path == &segment
+            {
+                reads.lock().unwrap().push((*offset, *len));
+            }
+            Then::Forward
+        }
+    });
+    let node = start_local(env, data.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    node.secret_cycle_settled().await;
+    let api = Api::new(node);
+    let reads_of_page = async |from: u64| {
+        reads.lock().unwrap().clear();
+        let path = format!("/v1/audit?from={from}&limit={LIMIT}");
+        let (status, page) = call(&api, "GET", &path, Value::Null).await;
+        assert_eq!(status, 200, "{page}");
+        let lines = page["lines"].as_array().unwrap();
+        assert_eq!(lines.len() as u64, LIMIT);
+        for (lsn, line) in (from..).zip(lines) {
+            assert_eq!(line["lsn"], lsn);
+            assert_eq!(line["details"]["target"], format!("t-{lsn}"));
+        }
+        assert_eq!(page["next"], from + LIMIT);
+        std::mem::take(&mut *reads.lock().unwrap())
+    };
+
+    let first = reads_of_page(DEEP).await;
+    assert!(first.iter().any(|&(offset, _)| offset == offset_of[1]));
+    let start = offset_of[(DEEP + LIMIT) as usize];
+    let next = reads_of_page(DEEP + LIMIT).await;
+    let skipped: Vec<_> = next
+        .iter()
+        .filter(|&&(offset, len)| (offset, len) != (0, header) && offset < start)
+        .collect();
+    assert!(
+        skipped.is_empty(),
+        "read before offset {start}: {skipped:?}"
+    );
+    assert!(next.iter().any(|&(offset, _)| offset == start));
 }
 
 /// Sets the secret `needle` to `VALUE-NEEDLE` and waits until an inventory
