@@ -1967,6 +1967,37 @@ fn a_read_only_plan_does_not_pass_when_an_actor_database_cannot_be_read() {
     );
 }
 
+/// #1946: a `state.db` without its applied LSN is not read as one at LSN 0.
+/// That passed the check of a log from LSN 1, whose start then replayed the
+/// log over the state, and installed a snapshot over a compacted one. The
+/// check and the start stop with the same error instead, and change nothing.
+#[test]
+fn a_state_db_without_its_applied_lsn_stops_the_check_and_the_start() {
+    let young = tempdir();
+    let p = compacting(young.path());
+    p.deploy("notes");
+    p.send("notes/n", "add", "hello");
+    drop(p);
+    let compacted = tempdir();
+    compacted_past_an_idle_actor(compacted.path());
+    for dir in [young.path(), compacted.path()] {
+        let state = dir.join("branches/main/state.db");
+        rusqlite::Connection::open(&state)
+            .unwrap()
+            .execute("DELETE FROM meta WHERE k = 'applied_lsn'", [])
+            .unwrap();
+        let before = std::fs::read(&state).unwrap();
+        let check = kronik_sched::snapshots::plan_state(dir, "main", true).unwrap_err();
+        assert!(check.contains("state.db"), "{check}");
+        let (_rt, node) = try_start_with(dir, 48, Some(Duration::ZERO), Some(4096), None);
+        assert!(
+            matches!(node, Err(kronik_sched::StartError::Corrupt(m)) if m == check),
+            "the start must refuse with the check's words"
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), before, "{}", dir.display());
+    }
+}
+
 /// A pass that cannot make an actor database current does not delete: the
 /// database is the idle actor's, and a turn of it is parked with its
 /// savepoint open (the test hook, as in the snapshot test above), so a stamp

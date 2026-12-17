@@ -1538,6 +1538,9 @@ pub struct Markers {
 /// that applied LSN from a private copy of the file and its WAL, without
 /// taking the lock or writing the original. A database that still cannot be
 /// read is counted in [`Markers::unread`] and is not treated as current.
+/// `state.db`'s own applied LSN is never assumed: a missing or corrupt
+/// `meta` row, or a file that cannot be read, is an error, not LSN 0 (#1946).
+/// Only a `state.db` with no table but `meta`, which holds nothing, reads 0.
 pub fn read_markers(
     branch_dir: &Path,
     read_only: bool,
@@ -1549,11 +1552,13 @@ pub fn read_markers(
     }
     let conn = Connection::open_with_flags(&state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sqlite)?;
-    let state = conn
-        .query_row("SELECT v FROM meta WHERE k = 'applied_lsn'", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .map_or(0, |v| v as Lsn);
+    let state = match conn.query_row("SELECT v FROM meta WHERE k = 'applied_lsn'", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(v) => v as Lsn,
+        Err(_) if holds_nothing(&conn)? => 0,
+        Err(e) => return Err(sqlite(e)),
+    };
     let first = log_first.unwrap_or(1);
     if first <= 1 || state + 1 < first {
         return Ok(Some(Markers {
@@ -1607,6 +1612,19 @@ pub fn read_markers(
         }
     }
     Ok(Some(out))
+}
+
+/// Whether a `state.db` has no table but `meta`: a crash or a power loss left
+/// it before its schema was complete (the schema is in a WAL that is not
+/// synced). It holds nothing, and the store that opens it completes the
+/// schema at applied LSN 0.
+fn holds_nothing(conn: &Connection) -> Result<bool, StoreError> {
+    conn.query_row(
+        "SELECT count(*) = 0 FROM sqlite_schema WHERE name <> 'meta'",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(sqlite)
 }
 
 /// `applied_lsn` of an actor database, without waiting for a lock the caller
@@ -3205,6 +3223,70 @@ mod tests {
             after, before,
             "reading applied_lsn checkpointed the actor WAL"
         );
+    }
+
+    /// #1946: `state.db`'s applied LSN is read, not taken as 0 when the read
+    /// fails. As 0, a log from LSN 1 passed the start's question, and a
+    /// compacted log installed a snapshot.
+    #[test]
+    fn an_applied_lsn_state_db_cannot_give_is_an_error() {
+        for (what, damage) in [
+            (
+                "no applied_lsn row",
+                Some("DELETE FROM meta WHERE k = 'applied_lsn'"),
+            ),
+            (
+                "an applied_lsn that is not an integer",
+                Some("UPDATE meta SET v = 'seven' WHERE k = 'applied_lsn'"),
+            ),
+            ("a file that is not a database", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            drop(store_with(dir.path(), 100, &[("a/idle", 5)]));
+            let state = dir.path().join("state.db");
+            match damage {
+                Some(sql) => {
+                    Connection::open(&state).unwrap().execute(sql, []).unwrap();
+                }
+                None => std::fs::write(&state, [0x5a; 4096]).unwrap(),
+            }
+            for read_only in [true, false] {
+                for first in [None, Some(50)] {
+                    let read = read_markers(dir.path(), read_only, first);
+                    assert!(
+                        read.is_err(),
+                        "{what}, read-only {read_only}, log from {first:?}: {read:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A `state.db` a crash left before its schema was complete has no table
+    /// but `meta`: it holds nothing, and reads 0 as the store that opens it
+    /// does. The schema is in a WAL that is not synced, so a power loss soon
+    /// after the first start can leave one.
+    #[test]
+    fn a_state_db_whose_schema_a_crash_cut_short_has_applied_nothing() {
+        for cut in [
+            "PRAGMA journal_mode = WAL;",
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            Connection::open(dir.path().join("state.db"))
+                .unwrap()
+                .execute_batch(cut)
+                .unwrap();
+            for read_only in [true, false] {
+                let seen = read_markers(dir.path(), read_only, Some(50))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((seen.state, seen.lowest, seen.unread), (0, 0, 0), "{cut}");
+            }
+            let store = crate::file_store(dir.path(), 4);
+            assert_eq!(store.replay_from().unwrap(), 0, "{cut}");
+        }
     }
 
     fn applied_of(file: &Path) -> i64 {

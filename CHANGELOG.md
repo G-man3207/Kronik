@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The start and `kronik upgrade check` no longer take an unreadable
+  `state.db` applied LSN as 0 (#1946).** Before the store opens, the start
+  reads the applied LSN in `state.db` to ask whether the log still reaches
+  the databases, and `kronik upgrade check` asks the same. A missing or
+  damaged `meta` row, a file that is not a database, or any other failed
+  read was taken as LSN 0. With a log from LSN 1 the check passed, and the
+  start put the row back at 0 and replayed the log over the existing
+  state: that failed with a constraint error and left the damage hidden
+  from every later check. With a compacted log, both chose the newest
+  snapshot, and the start installed it over `state.db`. Both now stop with
+  `STORAGE_CORRUPT` and leave the directory as it is. A `state.db` that a
+  crash left before its schema was complete holds nothing and still reads
+  as 0, so the start rebuilds it as before.
+
 - **A blob header whose size overflows the file length is corrupt
   (#1945).** A blob file's header could name a size so large that the
   file length and frame offsets computed from it did not fit in 64 bits.
