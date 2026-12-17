@@ -913,7 +913,7 @@ impl kronik_gateway::ShardRouter for Silent {
     }
 }
 
-/// #1327: a kind whose code does not read blobs keeps `[gateway] max_body`
+/// #1327: a kind whose code does not read blobs keeps the gateway's `max_body`
 /// for a request bound for another shard, refused before it is forwarded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inline_body_for_another_shard_keeps_max_body() {

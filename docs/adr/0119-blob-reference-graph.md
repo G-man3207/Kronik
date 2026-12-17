@@ -46,7 +46,7 @@ program, so it is a function of the code hash. Only for such a component
 does the host produce a `blob` body: an HTTP request body or an effect
 response above the threshold (ADR 0117 §7), and the bodies of standard
 `fetch`. Every other component keeps the v0.4 behaviour byte for byte: 413
-above `[gateway] max_body`, inline effect responses up to
+above the gateway's fixed 1 MiB (`max_body`), inline effect responses up to
 `effect_response_bytes`. Every SDK built for v0.5 imports the interface.
 
 ### 2. The turn's references

@@ -203,7 +203,7 @@ for sealed values today).
 | main's turns, main's gateway | `Main` |
 | a fork's continuous replay, catch-up, `send_to_fork`, a preview's requests | `Fork(name)` |
 | one root input's tree in isolated replay | `Scratch`, deleted when the tree's result is merged |
-| `kronik upgrade check` | `Scratch` under `--scratch-dir` (default the system temporary directory), never the data directory |
+| `kronik upgrade check` | A space of its own, removed when the check ends. (As built: `Fork("upgrade-<engine version>")`, under the data directory's `branches`; no fork can have that name.) |
 
 ### 4.6 Keys
 
@@ -446,8 +446,8 @@ implementation. The order of `Gateway::serve`:
 
 ### 6.2 The body phase
 
-For a kind that does not read blobs, the body is read into memory up to
-`[gateway] max_body` exactly as today (413 above it).
+For a kind that does not read blobs, the body is read into memory up to the
+gateway's fixed `max_body`, 1 MiB, exactly as today (413 above it).
 
 For a kind that reads blobs (`RouteEntry.blobs = Some(limits)`):
 
@@ -469,8 +469,9 @@ For a kind that reads blobs (`RouteEntry.blobs = Some(limits)`):
    what it read and streams the rest: each chunk as hyper delivers it, at
    most 64 KiB buffered, BLAKE3 of the plaintext computed on the way.
 5. More than `upload_bytes` is 413 (the part file is deleted); no data for
-   `[gateway] body_idle_timeout` (30 s) is 400 `BAD_REQUEST` ("the request
-   body stopped arriving"); a client that goes away aborts the spool.
+   the gateway's fixed `body_idle_timeout`, 30 s, is 400 `BAD_REQUEST`
+   ("the request body stopped arriving"); a client that goes away aborts
+   the spool.
 6. `finish` (fsync, name), then `ensure_durable`: the blob is durable before
    the input exists. The input's body is `Body.blob` with the complete
    reference; the upload lease goes into the job and ends when the turn's
@@ -820,9 +821,12 @@ turn permits.
 | `[blobs] disk_reserve` | `"2x"` | A multiple of `[log] disk_reserve`, or a size. Below it, bodies that would become blobs are refused with 503 `BLOB_STORE_FULL`, and blob writes in turns wait (§4.7) |
 | `[blobs] gc_interval` | `"1h"` | The collector's pass (M26 §6); `"0s"` runs it only on `kronik blobs gc` |
 | `[blobs] lease_ttl` | `"5m"` | How long a lease lives without renewal |
-| `[gateway] body_idle_timeout` | `"30s"` | An upload that sends nothing for this long is refused |
 | `[gateway] upload_min_rate` | `"8KiB"` | Once `upload_rate_grace` (`"30s"`) has passed, a body read as it arrives must average this per second over the last `upload_rate_window` (`"30s"`), else 408 `UPLOAD_TOO_SLOW` (review I-1); `"0B"` turns it off |
 | `[fork] preview_blob_bytes` | `"256MiB"` | What a preview's blob space holds: its uploads and its turns' blobs; past it an upload is 409 `PREVIEW_FULL`, a turn's write `quota-exceeded` (review M-1) |
+
+(As built: the gateway's body limits are fixed, not keys. For a kind that
+does not read blobs a body is at most 1 MiB (`max_body`), and an upload
+that sends nothing for 30 s (`body_idle_timeout`) is refused.)
 
 Limits per kind (history, `kronik limits set`, `POST /v1/limits`):
 
@@ -846,8 +850,11 @@ labels:
 | `kronik_blob_read_bytes_total` | counter | `reader`: `guest`, `gateway`, `ship`, `api` |
 | `kronik_blob_store_below_reserve` | gauge | |
 | `kronik_blob_turn_retries_total` | counter | |
-| `kronik_gateway_uploads_total` | counter | `outcome`: `inline`, `blob`, `too_large`, `store_full`, `aborted` |
 | `kronik_blob_missing_total` | counter | |
+
+(As built: there is no counter of uploads by outcome. An upload's answer
+is counted in `kronik_gateway_requests_total` by status, and the bytes it
+stores in `kronik_blob_written_bytes_total` with `source` `upload`.)
 
 `/v1/health` and `/healthz` add `"blobs_low_disk": true` below the blob
 reserve.

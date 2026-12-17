@@ -1443,9 +1443,10 @@ actor's shard. The API socket and `admin_listen` answer only on the leader
 of shard 0. A request that fails with `NOT_LEADER` during an election is
 safe to retry with the same `Idempotency-Key`.
 
-A request's body gets its actor type's limits on every shard:
-`[gateway] max_body`, or for a type whose code imports `kronik:actor/blobs`
-its upload size, under `body_idle_timeout` and `upload_min_rate`. For a
+A request's body gets its actor type's limits on every shard: 1 MiB, a
+fixed limit of the gateway, or for a type whose code imports
+`kronik:actor/blobs` its upload size, under the gateway's fixed 30 s idle
+timeout and `[gateway] upload_min_rate`. For a
 shard that the leader of shard 0 also leads, the body streams to that
 shard's node, as on one node. For a shard another member leads, the leader
 of shard 0 reads the body into memory and sends it over the cluster port,
