@@ -100,10 +100,17 @@ bytes; a manifest without it (v0.4) reads as none.
   erasure deleted the snapshots before it (m8 §6.6) and none after it is
   old enough yet, the oldest one after it is the base: a fork point before
   the erasure that the log alone cannot reach is outside retention anyway.
-  Before 0.5 this kept the newest `snapshots_kept` and the oldest snapshot
-  the log continued, while compaction deleted by the newest snapshot, so
-  up to all but the newest `snapshots_kept` intervals of the window could
-  not be forked (#66).
+  The newest `snapshots_kept` are of the snapshots the log continues and,
+  once one after an erasure exists, of those after it (#1941): a snapshot
+  the log no longer continues is deleted, and so is one from before an
+  erasure that the erasure's job left, however few remain. Until one after
+  the erasure exists, those before it stay, as that job keeps them: a start
+  can still install one and replay the erasure. v0.6.5 and older counted
+  every snapshot, so those stayed while they were among the newest
+  `snapshots_kept`. Before 0.5 this kept the newest `snapshots_kept` and
+  the oldest snapshot the log continued, while compaction deleted by the
+  newest snapshot, so up to all but the newest `snapshots_kept` intervals
+  of the window could not be forked (#66).
 - `kronik snapshot list` (`GET /v1/snapshots`): `{"snapshots": [{"id",
   "lsn", "created_wall_ms", "engine_version", "bytes", "shipped"}]}`.
 

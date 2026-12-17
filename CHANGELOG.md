@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Retention deletes a snapshot that the log no longer continues, and one
+  from before an erasure once a snapshot after the erasure exists, however
+  few are kept (#1941).** Retention kept the newest `[retention]
+  snapshots_kept` (48 by default) counted over every snapshot. A snapshot
+  from before an erasure, which still holds the erased subject's rows,
+  stayed while it was among them if the erasure's own job had not deleted
+  it, and a snapshot behind the compacted log, from which nothing can
+  start, used the disk for as long. The newest `snapshots_kept` now count
+  only the snapshots the log continues and, once one after an erasure
+  exists, those after it. Until then the snapshots from before the erasure
+  stay, as the erasure's job keeps them: a start can still install one and
+  replay the erasure. The window's base, compaction and the snapshots a
+  follower copies are unchanged. See
+  [Snapshots and retention](docs/guides/operations.md#snapshots-and-retention).
+
 - **The admin UI keeps a resend completed when the list reload after it fails
   (#1940).** A real resend that succeeds reloads the Dead letters list. When
   that reload failed while the letter was still open, the page contradicted

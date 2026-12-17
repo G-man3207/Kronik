@@ -2598,7 +2598,9 @@ After each snapshot the daemon applies retention. It keeps the newest
 `snapshots_kept` snapshots (48 by default), the window's base (the newest
 snapshot from before the start of the `[retention] history` window, 7 days
 by default), and between them about one snapshot a day (a seventh of
-`history`). It deletes closed log segments older than the window whose
+`history`). A snapshot that the log no longer continues is deleted, and so
+is one from before an erasure once a snapshot after the erasure exists,
+however few snapshots remain (#1941). It deletes closed log segments older than the window whose
 records the base already covers, so every point inside the window can
 still be forked, replayed and read: the log on disk reaches back at most
 about a day further than `history`, and a node keeps about 48 + 6
