@@ -3008,6 +3008,10 @@ mod tests {
     #[test]
     fn a_namespace_has_only_loopback_and_it_is_up() {
         if !is_root() {
+            assert!(
+                std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                "KRONIK_FOREIGN_TESTS=require, but network namespaces need root"
+            );
             eprintln!("skipped: network namespaces need root");
             return;
         }

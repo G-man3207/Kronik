@@ -103,8 +103,11 @@ creates and listing by prefix, which the directory buckets of the `test`
 step do not reach. Without Docker it is skipped with a message; under
 `KRONIK_TEST_S3=require`, as in CI, a skip in the step or in a test fails, and
 so does a binary in which no S3 test ran. Run as root, the
-`foreign` step also runs, under `KRONIK_FOREIGN_TESTS=require`, the
-rehearsals of the microVM launcher (`sys::tests` of `kronik-foreign`), the
+`foreign` step also runs, under `KRONIK_FOREIGN_TESTS=require`, every unit
+test of `kronik-foreign` (`--lib`, whole, so that a root test in any of its
+modules runs as root: the rehearsals of the microVM launcher in `sys::tests`,
+and the tests that make cgroups, mount a tmpfs, apply an image's owners or
+give a lock file to another user), the
 installer's hand-over of a data directory to another user, a root
 client's refusal of an API socket that another user swapped, the key
 source's work in a tree that another user owns and `kronik restore` as root

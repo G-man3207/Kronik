@@ -1884,6 +1884,10 @@ mod tests {
     #[test]
     fn owners_come_from_the_headers_but_setid_bits_do_not() {
         if !crate::sys::is_root() {
+            assert!(
+                std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                "KRONIK_FOREIGN_TESTS=require, but chown needs root"
+            );
             eprintln!("skipped: chown needs root");
             return;
         }
