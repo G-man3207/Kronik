@@ -31,8 +31,17 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::Mutation;
 use crate::node::{Node, OperationOrigin};
 
-fn not_granted(cap: &str) -> String {
+/// The recorded error of an effect whose capability `cap` the actor type is
+/// not granted; a fork's replay records the same words.
+pub fn not_granted(cap: &str) -> String {
     format!("{}: {cap}", ErrorCode::CapabilityNotGranted.as_str())
+}
+
+/// The capability a [`not_granted`] error names, else `None`.
+pub fn not_granted_capability(error: &str) -> Option<&str> {
+    error
+        .strip_prefix(ErrorCode::CapabilityNotGranted.as_str())?
+        .strip_prefix(": ")
 }
 
 /// `Some` when a granted `http:` host still cannot cover the fetch target
@@ -3542,6 +3551,27 @@ mod target_rule_tests {
             scheme_or_port_refusal("https", "example.com", None, true),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod not_granted_tests {
+    use super::{not_granted, not_granted_capability};
+
+    /// #1951: the error production records for a capability the actor type
+    /// lacks, and the capability read back from it. A bare code or another
+    /// code names none.
+    #[test]
+    fn a_denial_names_its_capability_and_reads_it_back() {
+        let error = not_granted("http:api.example.com");
+        assert_eq!(error, "CAPABILITY_NOT_GRANTED: http:api.example.com");
+        assert_eq!(not_granted_capability(&error), Some("http:api.example.com"));
+        for other in [
+            "CAPABILITY_NOT_GRANTED",
+            "HTTP_PORT_REFUSED: example.com:8443",
+        ] {
+            assert_eq!(not_granted_capability(other), None, "{other}");
+        }
     }
 }
 
