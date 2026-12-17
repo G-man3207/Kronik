@@ -894,10 +894,8 @@ class LintTest(unittest.TestCase):
         def git(*args):
             return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
 
-        if shutil.which("git") is None or git("rev-parse", "--git-dir").returncode != 0:
-            self.skipTest("not a Git checkout")
-        if git("rev-parse", "--is-shallow-repository").stdout.strip() == "true":
-            self.skipTest("a shallow clone lacks the history")
+        self.assertEqual(git("rev-parse", "--is-shallow-repository").stdout.strip(), "false",
+                         "needs the full Git history, not a shallow clone: git fetch --unshallow --tags")
         pins = set(re.findall(r"G-man3207/Kronik/action@([0-9a-f]{40})", WORKFLOW.read_text()))
         self.assertEqual(len(pins), 1, pins)
         (sha,) = pins

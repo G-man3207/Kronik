@@ -130,7 +130,10 @@ maintainer runs `ci.yml` on the commit to be tagged before each release
   pip, network access).
 - `book` downloads the pinned mdBook and `action` the pinned actionlint, both
   checksum-verified; a failed download or check fails the step. `action` also
-  needs PyYAML and HTTPS access.
+  needs PyYAML, shellcheck, the full Git history with the release tags (not a
+  shallow clone) and HTTPS access. It checks for the first three before it
+  starts and fails without them, and it fails when one of its Python tests
+  is skipped.
 - `musl` links `kronik` for `x86_64-unknown-linux-musl` as the release does,
   with the release's pinned zig and cargo-zigbuild
   (`scripts/install-zig.sh`, into `target/tools`, checksum-verified; network

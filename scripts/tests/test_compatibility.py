@@ -206,8 +206,7 @@ class ReleaseTagCoverageTest(unittest.TestCase):
 
     def test_the_checked_in_catalog_matches_the_release_tags(self):
         revisions = VERIFY["release_tag_revisions"](FIXTURES)
-        if revisions is None:
-            self.skipTest("release tags are not available in this checkout")
+        self.assertIsNotNone(revisions, "needs a Git clone with the release tags: git fetch --unshallow --tags")
         VERIFY["check_release_tags"](self.cases, revisions)
 
 
@@ -216,8 +215,8 @@ class ContractLineageTest(unittest.TestCase):
 
     def setUp(self):
         self.cases = VERIFY["load_index"](FIXTURES / "releases.json")
-        if not VERIFY["contract_lineage"](self.cases, FIXTURES):
-            self.skipTest("the producer revisions are not in this clone (a shallow clone)")
+        self.assertTrue(VERIFY["contract_lineage"](self.cases, FIXTURES),
+                        "needs the producer revisions in the Git history: git fetch --unshallow --tags")
 
     def edited(self, cases):
         return next(contract for case in cases for contract in case["contracts"].values()

@@ -142,7 +142,12 @@ binds `/dev/kvm` itself. The `action` step
 installs checksum-verified actionlint 1.7.12 into `target/tools/` and lints
 the actual workflows and composite action; a download or lint failure
 fails the step. Its YAML structure checks of the workflows need PyYAML
-(Debian and Ubuntu: `python3-yaml`), and the step fails without it.
+(Debian and Ubuntu: `python3-yaml`), the check of the `run:` blocks needs
+shellcheck, and the history checks need the full Git history with the
+release tags, not a shallow clone (`git fetch --unshallow --tags`). The
+step checks for all three before it starts and fails without them. Its
+unittest discoveries of `action/tests` and `scripts/tests` go through
+`scripts/unittest-ran.sh`, so a skipped test fails the step too.
 The same step runs `scripts/e2e-release-signatures.py`: genuine public
 Sigstore bundles through the actual source/standalone installer and Action,
 including wrong-identity/artifact refusal and real authenticated EFBIG faults.
