@@ -112,6 +112,13 @@ CI: `scripts/ci.sh sdks` installs the pinned tools, checks the Go bindings
 are generated from the WIT, runs the SDKs' unit tests, builds the examples
 with `kronik build`, checks their imports, runs the examples' tests, the
 determinism test on them, and `scripts/e2e-init.sh` for Python and Go.
+Its test runs fail the step when their tests did not run, since a filter
+that matches nothing, a skipped test and a package without tests all exit
+0: each Python discovery must run a test and skip none
+(`scripts/unittest-ran.sh`); the Go 386 test, the Go host tests and the
+Rust testkit tests must each pass by name (`scripts/go-test-ran.sh`,
+`scripts/cargo-test-ran.sh`); and each Go example must pass a test and
+skip none.
 It then runs `scripts/acceptance-m15.sh`, the M1 to M3 commands in the
 table above, for both languages. That script is runnable on its own. It
 prints a skip and exits 0 when the pinned tools are absent, and it does
