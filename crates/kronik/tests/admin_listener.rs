@@ -1,7 +1,9 @@
 //! The TLS admin listener is a public API client: it serves every documented
 //! `/v1` GET operation, including the streamed blob content that the buffered
 //! router refuses (issue #123). A subject's blob content needs `pii:read` on
-//! that listener, the Unix socket and the TCP API (issue #171).
+//! that listener, the Unix socket and the TCP API (issue #171). It and the TCP
+//! API each hold a budget of request bodies of their own, and neither reads
+//! the body of a GET (issue #1942).
 
 // Test harness code: unwraps, std threads and std time are fine here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -202,6 +204,42 @@ impl Daemon {
         self.tls_get(&self.admin, path, bearer, streaming)
     }
 
+    /// A TLS connection to `addr` (the admin listener or the TCP API).
+    fn tls(&self, addr: &str) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let connection = rustls::ClientConnection::new(Arc::new(self.tls.clone()), name).unwrap();
+        let socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        rustls::StreamOwned::new(connection, socket)
+    }
+
+    /// `request`, sent as it is over TLS to `addr`, and its answer.
+    fn tls_raw(&self, addr: &str, request: &str) -> Answer {
+        let mut stream = self.tls(addr);
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        read_answer(stream)
+    }
+
+    /// The open connection to `addr` that sent the request head `head` and
+    /// was asked for its body with `100 Continue`.
+    fn continued(
+        &self,
+        addr: &str,
+        head: &str,
+    ) -> BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+        let mut stream = self.tls(addr);
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        assert_eq!(status, "HTTP/1.1 100 Continue\r\n", "{addr}");
+        reader
+    }
+
     /// `GET path` with `bearer` on the Unix socket, the TCP API and the TLS
     /// admin listener. The socket sends the token: without one the peer has
     /// every scope, including `pii:read`.
@@ -390,6 +428,80 @@ fn an_unauthorized_admin_response_carries_the_bearer_challenge() {
     let events = d.admin_get("/v1/events", "kronik_wrong", false);
     assert_eq!(events.status, 401);
     assert_eq!(events.header("www-authenticate"), Some("Bearer"));
+}
+
+/// The TLS admin listener and the TCP API each hold at most `MAX_IN_FLIGHT`
+/// bytes of request bodies at once, a budget of their own (issue #1942). With
+/// the admin listener's budget taken by declared bodies that it waits for, it
+/// refuses another body before reading it, while the TCP API still reads one
+/// until its own budget is taken too, and a GET without a body still runs.
+/// Neither reads the body of a GET.
+#[test]
+fn each_listener_refuses_bodies_beyond_its_own_budget() {
+    use kronik_api::server::{MAX_IN_FLIGHT, MAX_REQUEST};
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    let bearer = d.token("request-bodies", &["admin"]);
+    let declared = |length: usize, expect: &str| {
+        format!(
+            "POST /v1/policy/test HTTP/1.1\r\nhost: localhost\r\n\
+             authorization: Bearer {bearer}\r\n{expect}content-length: {length}\r\n\r\n"
+        )
+    };
+    let hold = |addr: &str| d.continued(addr, &declared(MAX_REQUEST, "expect: 100-continue\r\n"));
+    let refused = |addr: &str| {
+        let answer = d.tls_raw(addr, &format!("{}x", declared(1, "")));
+        assert_eq!(
+            (answer.status, answer.error_code().as_deref()),
+            (503, Some("UNAVAILABLE")),
+            "{addr}: {}\n{}",
+            String::from_utf8_lossy(&answer.body),
+            d.log()
+        );
+    };
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT / MAX_REQUEST {
+        held.push(hold(&d.admin));
+    }
+    refused(&d.admin);
+    let token =
+        json!({"name": "probe", "scopes": ["read"], "reason": "a body on the TCP API"}).to_string();
+    let created = d.tls_raw(
+        &d.api,
+        &format!(
+            "POST /v1/tokens HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {bearer}\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{token}",
+            token.len()
+        ),
+    );
+    assert_eq!(
+        created.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    assert_eq!(d.admin_get("/v1/health", &bearer, false).status, 200);
+    for _ in 0..MAX_IN_FLIGHT / MAX_REQUEST {
+        held.push(hold(&d.api));
+    }
+    refused(&d.api);
+
+    for addr in [&d.admin, &d.api] {
+        let answer = d.tls_raw(
+            addr,
+            &format!(
+                "GET /v1/health HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {bearer}\r\n\
+                 content-length: 5\r\nconnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(
+            (answer.status, answer.error_code().as_deref()),
+            (413, Some("PAYLOAD_TOO_LARGE")),
+            "{addr}: {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
 }
 
 /// `bytes` with every `secret` replaced by `[secret:name]`, as the output

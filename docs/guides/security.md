@@ -455,6 +455,19 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
   it is buffered, at once when `Content-Length` declares it. A logout with
   its session and the other API operations, which need a credential, keep
   the API's 64 MiB.
+- **Request bodies.** The API reads a request body of at most 64 MiB on the
+  Unix socket, the TCP API and the admin listener, and refuses a larger one
+  with `PAYLOAD_TOO_LARGE`, at once when `Content-Length` declares it. A GET
+  or HEAD takes no body: one with a body is refused the same way before it
+  is buffered, or left unread by the routes that stream their answer (events
+  and blob content). Each of those listeners holds at most 256 MiB of
+  request bodies at once, across its connections: the bodies it is reading
+  or handling ([ADR 0199](../adr/0199-request-body-budget.md)). A declared
+  length counts before any of the body arrives, and a chunked body's chunks
+  as they arrive. A body that does not fit is refused with `UNAVAILABLE`
+  (503) before it is buffered; a request without a body is not affected. So
+  a caller with any token, even one with only `read`, cannot make a listener
+  hold more than 256 MiB of bodies, whatever its connection cap.
 
 The MCP server is served at `/mcp` on the Unix socket and, with
 `--api-listen`, on TCP. It makes every tool call as an API request with the

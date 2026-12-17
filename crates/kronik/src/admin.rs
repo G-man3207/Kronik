@@ -8,13 +8,12 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use http_body_util::{BodyExt as _, Limited};
-use hyper::body::{Body as _, Bytes};
+use hyper::body::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use kronik_api::oidc::BrowserAuth;
-use kronik_api::server::response;
+use kronik_api::server::{BodyBudget, response};
 use kronik_api::{Api, ApiRequest};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_effects::foreign::Usage;
@@ -26,7 +25,8 @@ use tokio_rustls::rustls::ServerConfig;
 /// How long a client may take to send a request head.
 const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Browser assets and API routes are mounted only on this listener over TLS.
+/// Browser assets and API routes are mounted only on this listener over TLS,
+/// the request bodies of all its connections in one [`BodyBudget`].
 pub async fn serve(
     listener: TcpListener,
     node: Arc<Node>,
@@ -37,6 +37,7 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let budget = BodyBudget::default();
     let mut failures = 0;
     loop {
         let Ok(slot) = slots.clone().acquire_owned().await else {
@@ -50,17 +51,22 @@ pub async fn serve(
             }
         };
         failures = 0;
-        let (node, api, browser, acceptor) =
-            (node.clone(), api.clone(), browser.clone(), acceptor.clone());
+        let (node, api, browser, acceptor, budget) = (
+            node.clone(),
+            api.clone(),
+            browser.clone(),
+            acceptor.clone(),
+            budget.clone(),
+        );
         tokio::spawn(async move {
             if let Some(acceptor) = acceptor {
                 if let Ok(Ok(stream)) =
                     tokio::time::timeout(HEADER_TIMEOUT, acceptor.accept(stream)).await
                 {
-                    connection(stream, node, api, browser, true).await;
+                    connection(stream, node, api, browser, budget, true).await;
                 }
             } else {
-                connection(stream, node, api, browser, false).await;
+                connection(stream, node, api, browser, budget, false).await;
             }
             drop(slot);
         });
@@ -72,15 +78,17 @@ async fn connection<S>(
     node: Arc<Node>,
     api: Arc<Api>,
     browser: Arc<BrowserAuth>,
+    budget: BodyBudget,
     admin_tls: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let service = service_fn(move |request| {
-        let (node, api, browser) = (node.clone(), api.clone(), browser.clone());
+        let (node, api, browser, budget) =
+            (node.clone(), api.clone(), browser.clone(), budget.clone());
         async move {
             let response = if admin_tls {
-                match browser_request(request, &node, &api, &browser).await {
+                match browser_request(request, &node, &api, &browser, &budget).await {
                     Ok(response) => response,
                     Err(error) => response(
                         error.code.http_status(),
@@ -133,6 +141,7 @@ async fn browser_request(
     node: &Node,
     api: &Arc<Api>,
     browser: &BrowserAuth,
+    budget: &BodyBudget,
 ) -> Result<hyper::Response<kronik_api::server::Body>, ApiError> {
     let (parts, body) = request.into_parts();
     if let Some(origin) = browser.origin() {
@@ -221,25 +230,23 @@ async fn browser_request(
     let (limit, too_large) = if protocol && !(req.method == "POST" && req.path == "/v1/auth/logout")
     {
         (0, "authentication request takes no body")
+    } else if matches!(req.method.as_str(), "GET" | "HEAD") {
+        (0, "GET and HEAD requests take no body")
     } else {
         (
             kronik_api::server::MAX_REQUEST,
             "admin request body exceeds the API limit",
         )
     };
-    if body.size_hint().lower() > limit as u64 {
-        return Err(ApiError::new(ErrorCode::PayloadTooLarge, too_large));
-    }
     let read = async {
         tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            Limited::new(body, limit).collect(),
+            kronik_api::server::read_body(body, limit, too_large, budget),
         )
         .await
         .map_err(|_| ApiError::new(ErrorCode::BadRequest, "admin request body timed out"))?
-        .map_err(|e| kronik_api::server::body_error(&*e, too_large))
     };
-    let body = if let Some(captured) = &captured {
+    let (body, _held) = if let Some(captured) = &captured {
         tokio::select! {
             biased;
             () = captured.authority().cancelled() => {
@@ -250,7 +257,7 @@ async fn browser_request(
     } else {
         read.await?
     };
-    req.body = body.to_bytes().to_vec();
+    req.body = body;
     if let Some(captured) = &captured {
         captured.authority().check()?;
     }
@@ -426,6 +433,7 @@ fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt as _;
 
     #[test]
     fn authentication_headers_must_be_unique_and_text() {

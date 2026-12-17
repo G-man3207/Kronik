@@ -6,6 +6,25 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The API's listeners bound the request bodies they hold at once, and a
+  GET or HEAD no longer buffers a body (#1942).** Every buffered request
+  read its body, up to 64 MiB, before it was routed, and no listener
+  bounded the bodies it held: the TCP API and the TLS admin listener capped
+  their connections (up to 256), and the Unix socket not even those. So a
+  caller with any token, even one with only `read`, could make the TCP API
+  hold 64 MiB for each connection it allows, and a GET or HEAD buffered a
+  body that no route reads. Each listener now holds
+  at most 256 MiB of request bodies at once, those it is reading or
+  handling: a declared `Content-Length` counts before any of the body is
+  read and a chunked body's chunks as they arrive, and a body that does not
+  fit is refused with `UNAVAILABLE` (503) before it is buffered. A GET or
+  HEAD with a body is refused with `PAYLOAD_TOO_LARGE` (413), unless its
+  route streams the answer (events and blob content) and leaves the body
+  unread, and so is a body whose `Content-Length` is over 64 MiB, now
+  before any of it is read.
+  See [ADR 0199](docs/adr/0199-request-body-budget.md) and
+  [API access](docs/guides/security.md#api-access).
+
 - **Retention deletes a snapshot that the log no longer continues, and one
   from before an erasure once a snapshot after the erasure exists, however
   few are kept (#1941).** Retention kept the newest `[retention]
