@@ -1999,6 +1999,53 @@ once and take its length once, and read each turn twice.
 `crates/kronik-log/src/tests.rs` checks the reader alone, and that it reads
 a turn appended to the segment it holds and one a rewrite moved.
 
+## A segment's prefix read again for every audit page (issue #1948)
+
+`GET /v1/audit`, behind `kronik audit show`, reads a page with one buffered
+scan of the log from the page's `from` LSN (#1878). The scan started at the
+header of the segment that holds `from`: every record before it was read
+again in 64 KiB chunks and its CRC checked, though the page made no line
+of it. A page 90% into a full segment read about 59 MB before its first
+record, and paging through a segment read its prefix again for every page,
+so the cost grew with the square of the segment.
+
+The API now keeps, for the 16 most recent pages, where the record after the
+last one each read is, while no reseal rewrites a segment. A page that
+starts at one of those LSNs, the `next` of a page or the LSN after its
+`applied_lsn`, reads the segment's header and then its own records from
+there, each still CRC-checked. Bytes there that are not the record are not
+trusted: the segment is then read from its start. A page from any other LSN
+reads its segment from the start, as before.
+
+### Results (2026-12-17)
+
+Release builds of `main` at `4017468f` and of the same commit with the
+change, on a machine of the gate machine's type (AMD EPYC Genoa, 4 vCPU). A
+throwaway test wrote one 63 MiB segment of 551 429 audit events, on ext4,
+started a node over it and read pages of 1 000 lines. The next page starts
+at the `next` of the page before it, and a first page at an LSN no page
+stopped at. Each time is the median of 31 requests after the first, and the
+range is that of three alternating runs.
+
+| | Before | After |
+| --- | ---: | ---: |
+| The next page, 10% into the segment | 13.7 to 17.1 ms | 6.0 to 6.2 ms |
+| The next page, 50% in | 48.7 to 48.9 ms | 6.0 to 6.8 ms |
+| The next page, 90% in | 80.6 to 88.9 ms | 5.8 to 6.2 ms |
+| A first page, 90% in | 86.3 to 92.1 ms | 85.1 to 86.3 ms |
+| All 552 pages of the segment, from LSN 1 | 27.9 to 28.4 s | 3.6 to 3.8 s |
+
+What a page still costs is its own 1 000 records: reading, checking and
+decoding them and making their lines, wherever they are in the segment.
+
+`crates/kronik-api/tests/audit.rs` counts the reads through the test `Env`'s
+file system: the page after one that stopped 100 000 records into a segment
+reads the segment's header and then nothing before its first record.
+`crates/kronik-log/src/tests.rs` checks the reader alone: a read from a
+record's position reads nothing before it and still checks the CRC of the
+records it reads, and one from a position that does not hold the record
+reads the segment from its start.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

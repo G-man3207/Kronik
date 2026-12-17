@@ -459,7 +459,7 @@ async fn buffered_scan_checks_skipped_frames_and_stops_before_a_corrupt_tail() {
     let reader = LogReader::new(h.env, h.cfg.dir, "main");
     let mut seen = Vec::new();
     reader
-        .read_buffered_while(&[1], 2, 3, |c| {
+        .read_buffered_while(&[1], 2, None, 3, |c| {
             seen.push((c.lsn, c.record));
             Ok(false)
         })
@@ -467,13 +467,79 @@ async fn buffered_scan_checks_skipped_frames_and_stops_before_a_corrupt_tail() {
         .unwrap();
     assert_eq!(seen, vec![(2, large)]);
     assert!(matches!(
-        reader.read_buffered_while(&[1], 2, 3, |_| Ok(true)).await,
+        reader
+            .read_buffered_while(&[1], 2, None, 3, |_| Ok(true))
+            .await,
         Err(LogError::Corrupt(_))
     ));
     image[header_len("main") + ENVELOPE_LEN] ^= 1;
     std::fs::write(path, image).unwrap();
     assert!(matches!(
-        reader.read_buffered_while(&[1], 2, 2, |_| Ok(true)).await,
+        reader
+            .read_buffered_while(&[1], 2, None, 2, |_| Ok(true))
+            .await,
+        Err(LogError::Corrupt(_))
+    ));
+}
+
+/// A buffered read from its first record's known position, as an audit page
+/// that starts where the last one stopped, reads the header and then
+/// nothing before that record, and still checks the CRC of every record it
+/// reads. Bytes there that are not the record, as after a reseal moved it,
+/// are not trusted: the segment is read from its start instead (#1948).
+#[tokio::test]
+async fn a_buffered_read_starts_at_its_first_records_known_position() {
+    let mut h = harness();
+    std::fs::create_dir_all(&h.cfg.dir).unwrap();
+    let path = h.cfg.dir.join(segment_name(1));
+    let mut image = header_bytes("main", 1);
+    let turn = samples().swap_remove(2);
+    let mut offset_of = vec![0];
+    for lsn in 1..=300 {
+        offset_of.push(image.len() as u64);
+        encode_entry(lsn, &turn, &mut image);
+    }
+    std::fs::write(&path, &image).unwrap();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    h.env.fs = recording(h.env.fs.clone(), reads.clone(), Default::default());
+    let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main");
+    let from_offset = async |offset: u64| {
+        reads.lock().unwrap().clear();
+        let at = Position { segment: 1, offset };
+        let mut seen = Vec::new();
+        reader
+            .read_buffered_while(&[1], 250, Some(at), 300, |c| {
+                seen.push((c.lsn, c.pos.offset));
+                Ok(true)
+            })
+            .await
+            .map(|()| seen)
+    };
+    let records: Vec<(Lsn, u64)> = (250..=300)
+        .map(|lsn| (lsn, offset_of[lsn as usize]))
+        .collect();
+    let header = (0, header_len("main"));
+
+    assert_eq!(from_offset(offset_of[250]).await.unwrap(), records);
+    let skipped: Vec<_> = reads
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|&(offset, len)| (offset, len) != header && offset < offset_of[250])
+        .collect();
+    assert!(skipped.is_empty(), "read before record 250: {skipped:?}");
+
+    for moved in [offset_of[100], offset_of[250] + 1] {
+        assert_eq!(from_offset(moved).await.unwrap(), records);
+        let reads = reads.lock().unwrap();
+        assert!(reads.iter().any(|&(offset, _)| offset == offset_of[1]));
+    }
+
+    image[offset_of[260] as usize + ENVELOPE_LEN] ^= 1;
+    std::fs::write(&path, &image).unwrap();
+    assert!(matches!(
+        from_offset(offset_of[250]).await,
         Err(LogError::Corrupt(_))
     ));
 }

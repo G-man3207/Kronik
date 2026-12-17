@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik audit show` pages start where the last page stopped
+  (#1948).** `GET /v1/audit` read a page from its `from` LSN by scanning
+  the segment that holds it from the start: every record before `from` was
+  read again and its CRC checked, so paging through a segment read its
+  prefix again for every page. In a 63 MiB segment, the page after one that
+  stopped 90% in took 81 to 89 ms, and all 552 pages 28 s. The API now
+  keeps the position of the record after the last one each of the 16 most
+  recent pages read. A page that starts at one of those LSNs, a page's
+  `next` or the LSN after its `applied_lsn`, reads the segment's header
+  and then only its own records, each still CRC-checked: that page now
+  takes 6 ms, and the 552 pages 3.7 s. A reseal that rewrites a segment
+  drops the positions, and bytes at a position that are not its record
+  are not trusted: the segment is then read from its start, as a page from
+  any other LSN is. The pages and the errors are the same as before.
+
 - **`kronik history` and `kronik trace` open each log segment once, not
   once per turn (#1947).** `GET /v1/actors/{kind}/{key}/history` and
   `GET /v1/turns/{id}/trace` read each turn at the position `state.db`

@@ -209,6 +209,8 @@ pub struct Api {
     /// How `GET /v1/audit` builds lines (`[otel] actor_keys`); without it,
     /// actor keys are left out.
     audit_mapper: Option<Arc<kronik_otel::audit::Mapper>>,
+    /// Where recent `GET /v1/audit` pages stopped (#1948).
+    audit_resumes: audit::Resumes,
     /// The export streams (M28) `GET /v1/export` shows.
     exports: Vec<Arc<kronik_otel::follow::Stream>>,
     browser: Option<Arc<oidc::BrowserAuth>>,
@@ -1081,6 +1083,7 @@ impl Api {
             events: None,
             foreign: None,
             audit_mapper: None,
+            audit_resumes: audit::Resumes::default(),
             exports: Vec::new(),
             browser: None,
             integrity_log: m6::IntegrityLog::new(),
