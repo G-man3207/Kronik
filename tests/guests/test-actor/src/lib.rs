@@ -729,7 +729,7 @@ impl Guest for TestActor {
                         .map(|(_, v)| v.clone())
                         .unwrap_or_default(),
                 };
-                #[cfg(feature = "respond")] if op == "respond" { return Ok(Output::Http(respond(&body))); } let reply = run(&op, &body)?;
+                #[cfg(feature = "respond")] if op == "respond" { return Ok(respond(&body)); } let reply = run(&op, &body)?;
                 Ok(Output::Http(HttpResponse {
                     status: 200,
                     headers: Vec::new(),
@@ -762,7 +762,7 @@ export!(TestActor);
 // shares a line, and this code is below `export!` and compiled only with the
 // feature, so the other guests keep their bytes.
 #[cfg(feature = "respond")]
-fn respond(body: &[u8]) -> HttpResponse {
+fn respond(body: &[u8]) -> Output {
     let n = increment();
     messaging::send(
         &context::self_ref(),
@@ -776,19 +776,29 @@ fn respond(body: &[u8]) -> HttpResponse {
     let text = String::from_utf8_lossy(body);
     let (head, rest) = text.split_once("\n\n").unwrap_or((text.as_ref(), ""));
     let mut lines = head.lines();
-    let status = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(200);
-    let headers = lines
+    let status = lines.next().unwrap_or("").trim();
+    let headers: Vec<_> = lines
         .filter_map(|l| l.split_once(": "))
         .map(|(name, value)| kronik::actor::types::Header {
             name: name.to_string(),
             value: value.replace("\\n", "\n"),
         })
         .collect();
-    HttpResponse {
-        status,
-        headers,
-        body: HttpBody::Inline(rest.as_bytes().to_vec()),
+    let body = rest.as_bytes().to_vec();
+    if status == "reply" {
+        let content_type = headers.into_iter().find(|h| h.name == "content-type");
+        return Output::Reply(Message {
+            name: "reply".to_string(),
+            content_type: content_type.map(|h| h.value).unwrap_or_default(),
+            body,
+            blobs: Vec::new(),
+        });
     }
+    Output::Http(HttpResponse {
+        status: status.parse().unwrap_or(200),
+        headers,
+        body: HttpBody::Inline(body),
+    })
 }
 
 #[cfg(feature = "wasi-http")]

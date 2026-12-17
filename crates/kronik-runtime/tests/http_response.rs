@@ -1,6 +1,7 @@
 //! A handle response the gateway could not send, with a status outside 200
 //! to 599 or a header such as one with a newline, fails the turn before it
-//! is recorded (#1576): a client told that the turn failed finds none of its
+//! is recorded (#1576), and so does a reply whose content type is such a
+//! value (#1944): a client told that the turn failed finds none of its
 //! writes or messages committed.
 
 // Test helpers outside #[test] functions may unwrap too.
@@ -19,7 +20,8 @@ const COUNTER_RESPOND: &[u8] = include_bytes!("../../../tests/guests/counter-res
 /// `POST /counter/a/respond`: the guest increments its counter, sends itself
 /// a `note`, then answers with the response `spelled` gives,
 /// `<status>\n<name>: <value>\n...\n\n<body>`; the guest makes a `\n`
-/// written in a value a newline.
+/// written in a value a newline. A status of `reply` answers with a message
+/// of the spelled `content-type`.
 async fn respond(program: &Program, spelled: &str) -> TurnOutput {
     let param = |name: &str, value: &str| pb::Param {
         name: name.into(),
@@ -72,6 +74,10 @@ async fn a_bad_status_or_header_fails_the_turn_and_keeps_nothing() {
             "200\nx-ok: 1\nx-room: a\u{7f}b\n\nhi",
             "the response has an invalid header \"x-room\"",
         ),
+        (
+            "reply\ncontent-type: text/plain\\nx-room: 1\n\nhi",
+            "the reply has an invalid content type",
+        ),
     ] {
         let out = respond(&program, spelled).await;
         assert_eq!(
@@ -101,6 +107,20 @@ async fn a_bad_status_or_header_fails_the_turn_and_keeps_nothing() {
     assert_eq!(http.status, 200);
     assert_eq!(http.headers.len(), 1);
     assert_eq!(http.headers[0].name, "x-room");
+    assert_eq!(out.writes.len(), 1, "{:?}", out.writes);
+    assert_eq!(out.messages.len(), 1, "{:?}", out.messages);
+
+    let out = respond(&program, "reply\ncontent-type: application/json\n\n{}").await;
+    assert_eq!(
+        out.outcome.kind,
+        pb::OutcomeKind::Committed as i32,
+        "{:?}",
+        out.outcome
+    );
+    let Some(pb::outcome::Output::Reply(reply)) = &out.outcome.output else {
+        panic!("{:?}", out.outcome);
+    };
+    assert_eq!(reply.content_type, "application/json");
     assert_eq!(out.writes.len(), 1, "{:?}", out.writes);
     assert_eq!(out.messages.len(), 1, "{:?}", out.messages);
 }

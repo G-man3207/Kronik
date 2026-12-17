@@ -122,7 +122,9 @@ are not copied. A response the gateway could not send fails the turn the
 same way, before anything is recorded: a status outside 200 to 599, or a
 header whose name is not an HTTP token or whose value holds a control
 character other than a tab, such as a newline. An open's refusal follows the
-same rules.
+same rules. The gateway sends a reply's content type as the `content-type`
+header, so a reply whose content type holds such a character fails the turn
+the same way, whatever its input.
 
 A failed turn writes a failed turn record and discards its writes, SQL
 changes, messages and timers; there is no automatic retry. A failed message

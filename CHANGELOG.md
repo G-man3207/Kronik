@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A reply whose content type the gateway could not send fails the turn
+  (#1944).** The gateway answers an HTTP request with a reply as 200 with
+  the reply's content type as its `content-type` header, but the runtime
+  checked only the reply's body and blobs. A content type with a newline,
+  or another control character than a tab, committed the turn with its
+  state writes, messages and timers, and the client then got a 500
+  `INTERNAL` without the turn id. The runtime now checks the content type
+  before the turn is recorded, as it does a response's headers (#1576), and
+  fails the turn with `TURN_FAILED`; nothing it buffered is kept. A reply
+  to any input is checked, so a reply to a message or a call cannot pass
+  such a value on either. A valid content type is unchanged.
+
 - **The API's listeners bound the request bodies they hold at once, and a
   GET or HEAD no longer buffers a body (#1942).** Every buffered request
   read its body, up to 64 MiB, before it was routed, and no listener

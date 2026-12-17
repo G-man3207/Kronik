@@ -254,7 +254,9 @@ fn connect_from(source: &str, addr: &str) -> TcpStream {
 
 /// An actor's response cannot set the connection's headers or the turn id:
 /// a false `content-length` would hand the rest of its body to the next
-/// request on the connection, maybe another user's.
+/// request on the connection, maybe another user's. A reply's content type
+/// is a header too (#1944): `respond` answers a status of `reply` with a
+/// message of the spelled `content-type`.
 #[test]
 fn an_actor_cannot_set_connection_headers_or_the_turn_id() {
     let s = Serve::start();
@@ -342,12 +344,36 @@ fn an_actor_cannot_set_connection_headers_or_the_turn_id() {
         "{body}"
     );
     assert_eq!(header(&headers, "kronik-turn-id").len(), 1, "{headers:?}");
+    let (status, headers, body) = request(
+        &s.http,
+        "POST",
+        "/counter/b/respond",
+        "",
+        "reply\ncontent-type: text/plain\\nx-room: 1\n\n",
+    );
+    assert_eq!(status, 500);
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("\"TURN_FAILED\"") && body.contains("invalid content type"),
+        "{body}"
+    );
+    assert_eq!(header(&headers, "kronik-turn-id").len(), 1, "{headers:?}");
     // Each of those turns incremented the counter; none committed it.
     let (status, _, body) = request(&s.http, "GET", "/counter/b", "", "");
     assert_eq!(
         (status, String::from_utf8_lossy(&body).as_ref()),
         (200, "0")
     );
+    let (status, headers, body) = request(
+        &s.http,
+        "POST",
+        "/counter/b/respond",
+        "",
+        "reply\ncontent-type: application/json\n\n{}",
+    );
+    assert_eq!((status, body.as_slice()), (200, b"{}".as_slice()));
+    assert_eq!(header(&headers, "content-type"), ["application/json"]);
+    assert_eq!(header(&headers, "kronik-turn-id").len(), 1, "{headers:?}");
 }
 
 /// Over TCP the token is checked before the body is read: a bogus token with

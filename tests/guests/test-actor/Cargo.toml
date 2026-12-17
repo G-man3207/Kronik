@@ -39,7 +39,8 @@ route-tally = []
 # Gateway tests: POST /counter/{key}/respond answers with the status,
 # headers and body that the request body spells out (a `\n` in a header
 # value is a newline), after incrementing the counter and sending itself a
-# `note`.
+# `note`; a status of `reply` answers with a message of the spelled
+# `content-type` instead.
 respond = []
 # Privacy tests (v0.1): every HTTP request fails with its request line
 # (`fail-line`, an agent's probe); with `notes`, `add-call` inserts its
