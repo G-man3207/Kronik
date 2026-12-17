@@ -547,8 +547,8 @@ enum CompiledMatcher {
 
 /// One ordered matcher. Secret values are compiled once; only names remain borrowed.
 pub struct CompiledScrubber<'a> {
-    names: Vec<std::borrow::Cow<'a, [u8]>>,
-    matcher: Option<CompiledMatcher>,
+    names: std::sync::Arc<[std::borrow::Cow<'a, [u8]>]>,
+    matcher: Option<std::sync::Arc<CompiledMatcher>>,
     max_len: usize,
     pattern_bytes: usize,
     /// Values replaced so far (M25 §7.6: a spooled request body warns).
@@ -589,13 +589,26 @@ impl<'a> CompiledScrubber<'a> {
         CompiledScrubber {
             names: self
                 .names
-                .into_iter()
-                .map(|name| std::borrow::Cow::Owned(name.into_owned()))
+                .iter()
+                .map(|name| std::borrow::Cow::Owned(name.to_vec()))
                 .collect(),
             matcher: self.matcher,
             max_len: self.max_len,
             pattern_bytes: self.pattern_bytes,
             replaced: self.replaced,
+        }
+    }
+
+    /// The same matcher over the same compiled values and names, with its
+    /// own count of replaced values: a stream over the matcher a node keeps
+    /// for its inventory compiles nothing (#1949).
+    pub fn share(&self) -> CompiledScrubber<'a> {
+        CompiledScrubber {
+            names: self.names.clone(),
+            matcher: self.matcher.clone(),
+            max_len: self.max_len,
+            pattern_bytes: self.pattern_bytes,
+            replaced: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -632,21 +645,21 @@ impl<'a> CompiledScrubber<'a> {
         }
         let matcher = if credentials {
             max_len = max_len.max(50);
-            Some(CompiledMatcher::Output(Box::new(
+            Some(std::sync::Arc::new(CompiledMatcher::Output(Box::new(
                 credential_output::CredentialMatcher::build(
                     patterns.iter().map(|(value, _)| *value),
                 )?,
-            )))
+            ))))
         } else if patterns.is_empty() {
             None
         } else {
-            Some(CompiledMatcher::Literals(
+            Some(std::sync::Arc::new(CompiledMatcher::Literals(
                 aho_corasick::AhoCorasick::builder()
                     .kind(Some(aho_corasick::AhoCorasickKind::NoncontiguousNFA))
                     .match_kind(aho_corasick::MatchKind::LeftmostLongest)
                     .build(patterns.iter().map(|(value, _)| *value))
                     .map_err(|_| ScrubError::MatcherUnavailable)?,
-            ))
+            )))
         };
         let names = patterns
             .into_iter()
@@ -663,10 +676,12 @@ impl<'a> CompiledScrubber<'a> {
 
     /// Test original bytes without allocating replacement output.
     pub fn is_match(&self, bytes: &[u8]) -> bool {
-        self.matcher.as_ref().is_some_and(|matcher| match matcher {
-            CompiledMatcher::Literals(matcher) => matcher.is_match(bytes),
-            CompiledMatcher::Output(matcher) => matcher.is_match(bytes),
-        })
+        self.matcher
+            .as_deref()
+            .is_some_and(|matcher| match matcher {
+                CompiledMatcher::Literals(matcher) => matcher.is_match(bytes),
+                CompiledMatcher::Output(matcher) => matcher.is_match(bytes),
+            })
     }
 
     /// None means no original match, not merely byte-identical replacement output.
@@ -675,7 +690,7 @@ impl<'a> CompiledScrubber<'a> {
         bytes: &[u8],
         output_limit: usize,
     ) -> Result<Option<Vec<u8>>, ScrubError> {
-        match &self.matcher {
+        match self.matcher.as_deref() {
             Some(CompiledMatcher::Literals(matcher)) => self.collect_matches(
                 bytes,
                 matcher.find_iter(bytes).map(ScrubMatch::from),
@@ -724,7 +739,7 @@ impl<'a> CompiledScrubber<'a> {
         output_limit: usize,
         scratch: &mut credential_output::Scratch,
     ) -> Result<usize, ScrubError> {
-        match &self.matcher {
+        match self.matcher.as_deref() {
             Some(CompiledMatcher::Literals(matcher)) => self.emit_matches(
                 bytes,
                 stable_through,
@@ -1033,6 +1048,28 @@ mod tests {
             out.extend(stream.finish().unwrap());
             assert_eq!(out, whole, "cut at {cut}");
         }
+    }
+
+    /// #1949: a stream over a node's kept matcher scrubs as that matcher does
+    /// and counts only the values it replaced itself.
+    #[test]
+    fn a_shared_matcher_scrubs_as_its_source_and_counts_its_own_values() {
+        let patterns = [("one", b"aaaa".to_vec()), ("two", b"xyz".to_vec())];
+        let limits = limits(1 << 16);
+        let source = CompiledScrubber::new_output(&patterns, limits.pattern_bytes)
+            .unwrap()
+            .into_owned();
+        for _ in 0..2 {
+            let mut stream =
+                StreamScrubber::from_compiled(source.share(), limits, 1 << 16).unwrap();
+            let mut out = stream.push(b"q aaaa w xy").unwrap().to_vec();
+            out.extend_from_slice(stream.push(b"z e aaaa").unwrap());
+            let (rest, replaced) = stream.finish_counted().unwrap();
+            out.extend(rest);
+            assert_eq!(out, b"q [secret:one] w [secret:two] e [secret:one]");
+            assert_eq!(replaced, 3);
+        }
+        assert_eq!(source.replaced(), 0);
     }
 
     #[test]
