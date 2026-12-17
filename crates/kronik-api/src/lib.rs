@@ -2269,6 +2269,7 @@ impl Api {
         let mut turns = Vec::new();
         let mut fates = connections::FateCache::new();
         let mut scanned = 0usize;
+        let mut log = self.node.reader().position_reader();
         let next = 'pages: loop {
             let refs = self
                 .node
@@ -2279,10 +2280,8 @@ impl Api {
             for r in &refs {
                 scanned += 1;
                 before = Some(r.lsn);
-                let c = self
-                    .node
-                    .reader()
-                    .read_at(r.pos)
+                let c = log
+                    .read(r.lsn, r.pos)
                     .await
                     .map_err(kronik_sched::log_err)?;
                 // A rebased turn (M13) is a turn of the history too.
