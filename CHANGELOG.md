@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A blob header whose size overflows the file length is corrupt
+  (#1945).** A blob file's header could name a size so large that the
+  file length and frame offsets computed from it did not fit in 64 bits.
+  A debug build panicked, and a release build wrapped the length, so a
+  crafted header whose wrapped length matched its file passed the length
+  check: a reader opened the file, an import copied it into the target
+  space, and a claim of an existing object took it. Such a header no
+  longer decodes: it is `STORAGE_CORRUPT`, like one whose CRC fails,
+  before any length or frame offset is computed from it. No file the
+  blob store wrote is affected.
+
 - **A reply whose content type the gateway could not send fails the turn
   (#1944).** The gateway answers an HTTP request with a reply as 200 with
   the reply's content type as its `content-type` header, but the runtime
