@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik blobs get` reads a part of a blob once and builds no matcher
+  per download (#1949).** `GET /v1/blobs/{hash}/content` answers with the
+  exact `Content-Length` of the blob as the secret output matcher scrubs
+  it. It counted that length by reading, checking and scrubbing every frame
+  of the blob, then read the frames again to send them, even for a part
+  named by `offset` and `len`, and each pass built the matcher from the
+  whole secret inventory. With 100 secrets, 64 KiB at the start of a
+  100 MiB blob read 1,602 frames and took 1 s. The counting pass now stops
+  at the frame that completes the part and keeps a part of up to 1 MiB,
+  which is sent without a second pass, and both passes share the matcher
+  the node keeps for its inventory: that part reads 2 frames and takes
+  2 ms, and 64 KiB at the end reads each frame once, not twice. A larger
+  part, a whole blob over 1 MiB among them, is still read again as it is
+  sent, so the length stays exact and a frame that fails then still cuts
+  the transfer short. Every frame a part needs is still checked, but a
+  damaged frame past those no longer fails it.
+
 - **`kronik audit show` pages start where the last page stopped
   (#1948).** `GET /v1/audit` read a page from its `from` LSN by scanning
   the segment that holds it from the start: every record before `from` was
