@@ -674,8 +674,11 @@ kronik cluster init --config /etc/kronik/kronik.toml --advertise 192.0.2.1:7480 
 
 Prints a token that one node joins the cluster with: the cluster's id, this
 member's address, the SHA-256 of the cluster's CA and an expiry, signed with
-the cluster's token key. Anyone with the token can join until it expires, and
-a member receives the cluster's keys, so treat it as a secret.
+the cluster's token key. `--ttl-minutes` (default 60, 1 to 525600, a year)
+is how long the token is valid; a value outside that range is an invalid
+argument (exit 2), and no token is printed. Anyone with the token can join
+until it expires, and a member receives the cluster's keys, so treat it as a
+secret.
 
 ```sh
 kronik cluster token --config /etc/kronik/kronik.toml
