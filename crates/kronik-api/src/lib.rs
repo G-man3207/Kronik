@@ -692,9 +692,7 @@ fn effect_summaries(t: &pb::TurnRecord) -> Vec<EffectSummary> {
         .iter()
         .map(|e| {
             let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
-            let hint = e
-                .error
-                .strip_prefix("CAPABILITY_NOT_GRANTED: ")
+            let hint = kronik_sched::effects::not_granted_capability(&e.error)
                 .map(|cap| format!("kronik grant {kind} {cap} --reason '...'"));
             EffectSummary {
                 ordinal: e.ordinal,

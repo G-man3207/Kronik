@@ -932,6 +932,52 @@ fn identity_replay_over_a_fetch_to_a_refused_port_is_empty() {
     assert_eq!(s.divergent_turns, 0);
 }
 
+/// A capability the actor type lacks is denied in production's words
+/// (#1951): a reveal, a fetch to a host without a grant, a secret header
+/// and an HMAC each record `CAPABILITY_NOT_GRANTED` with the capability,
+/// and the fork records the same error bytes, so the identity replay is
+/// empty.
+#[test]
+fn identity_replay_over_capabilities_not_granted_is_empty() {
+    use kronik_proto::log::v1 as pb;
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    p.grant("http:example.com");
+    let fork_lsn = p.settle();
+    p.send("counter/a", "exfiltrate", "api-key https://example.org/x");
+    p.send("counter/b", "exfiltrate", "api-key https://example.com/x");
+    let denied = |t: &pb::TurnRecord| -> Vec<String> {
+        t.effects
+            .iter()
+            .filter(|e| e.status == pb::EffectStatus::Denied as i32)
+            .map(|e| e.error.clone())
+            .collect()
+    };
+    let prod = turns_after(&p, fork_lsn);
+    assert_eq!(
+        prod.iter().flat_map(|(_, t)| denied(t)).collect::<Vec<_>>(),
+        [
+            "CAPABILITY_NOT_GRANTED: secret-reveal:api-key",
+            "CAPABILITY_NOT_GRANTED: http:example.org",
+            "CAPABILITY_NOT_GRANTED: secret:api-key",
+            "CAPABILITY_NOT_GRANTED: secret-reveal:api-key",
+            "CAPABILITY_NOT_GRANTED: secret:api-key",
+            "CAPABILITY_NOT_GRANTED: secret:api-key",
+        ]
+    );
+    let out = replay(&p, None, fork_lsn, &opts(Mode::Continuous), 1);
+    assert!(
+        !out.diff.summary.changed,
+        "{}",
+        String::from_utf8_lossy(&out.bytes)
+    );
+    let turns = out.continuous.unwrap().turns();
+    for (lsn, t) in &prod {
+        let twin = turns.iter().find(|f| f.prod_lsn == Some(*lsn)).unwrap();
+        assert_eq!(denied(&twin.record), denied(t), "{lsn}");
+    }
+}
+
 /// An answer a fork makes up is fitted to what is left of the turn's record
 /// as a live answer is (review of the integration branch, item 6): a stub
 /// answer larger than that is `too-large` for the guest, which goes on,

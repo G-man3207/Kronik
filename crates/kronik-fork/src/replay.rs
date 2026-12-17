@@ -30,7 +30,7 @@ use kronik_runtime::{
 };
 use kronik_sched::body_subject;
 use kronik_sched::effects::{
-    erased_subject_blob, map_call_outcome, outcome_of_fetch, outcome_of_send_now,
+    erased_subject_blob, map_call_outcome, not_granted, outcome_of_fetch, outcome_of_send_now,
 };
 use kronik_sched::host::{SqlHandle, SqlTurn};
 use kronik_store::Store;
@@ -3050,7 +3050,7 @@ impl ReplayGate {
                     kronik_effects::config::http_capability_host(host)
                 )
             };
-            let e = format!("CAPABILITY_NOT_GRANTED: {named}");
+            let e = not_granted(&named);
             // Production withholds a rejected target's host (`http:[withheld]`);
             // the denial's audited error still names the capability.
             let withheld = if foreign {
@@ -3095,7 +3095,7 @@ impl ReplayGate {
                 } => {
                     let scap = format!("secret:{secret}");
                     if self.config().grant(&self.actor.kind, &scap).is_none() {
-                        let e = format!("CAPABILITY_NOT_GRANTED: {scap}");
+                        let e = not_granted(&scap);
                         self.push(self.denied(ordinal, kind, scap, e.clone()))?;
                         return Ok(Err(FetchOutcome::Denied(e)));
                     }
@@ -3731,7 +3731,7 @@ impl ReplayGate {
         };
         let cap = format!("secret:{secret}");
         let Some(grant) = self.config().grant(&self.actor.kind, &cap) else {
-            let e = format!("CAPABILITY_NOT_GRANTED: {cap}");
+            let e = not_granted(&cap);
             self.push(self.denied(ordinal, kind, cap, e.clone()))?;
             return Ok(CryptoOutcome::Denied(e));
         };
@@ -3900,7 +3900,7 @@ impl ReplayGate {
         };
         let cap = kronik_effects::Capability::SEND_NOW;
         if self.config().grant(&self.actor.kind, cap).is_none() {
-            let e = format!("CAPABILITY_NOT_GRANTED: {cap}");
+            let e = not_granted(cap);
             self.push(self.denied(ordinal, KIND, target.clone(), e.clone()))?;
             return Ok(SendNowOutcome::Denied(e));
         }
@@ -3961,7 +3961,7 @@ impl ReplayGate {
         let kind = "secret.reveal";
         let cap = format!("secret-reveal:{name}");
         if self.config().grant(&self.actor.kind, &cap).is_none() {
-            let e = format!("CAPABILITY_NOT_GRANTED: {cap}");
+            let e = not_granted(&cap);
             self.push(self.denied(ordinal, kind, cap, e.clone()))?;
             return Ok(Err(e));
         }
