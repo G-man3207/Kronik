@@ -389,12 +389,14 @@ mod content {
     type Sender = tokio::sync::mpsc::Sender<Frame<Bytes>>;
 
     /// One push of the scrubber emits at most this much (a frame is 64 KiB
-    /// of plaintext; the markers that replace secret values are longer).
+    /// of plaintext; the markers that replace secret values are longer). A
+    /// part of the output no longer than this is kept by the pass that
+    /// counts it, and sent without a second pass.
     const CHUNK_BYTES: usize = 1 << 20;
 
     /// The part of `bytes`, which are the output positions `start..`, that
     /// falls in `skip..skip + take`.
-    fn window(bytes: &[u8], start: u64, skip: u64, take: u64) -> Option<Bytes> {
+    fn window(bytes: &[u8], start: u64, skip: u64, take: u64) -> Option<&[u8]> {
         let end = start + bytes.len() as u64;
         let from = skip.max(start);
         let to = end.min(skip.saturating_add(take));
@@ -403,18 +405,52 @@ mod content {
         }
         let a = usize::try_from(from - start).ok()?;
         let b = usize::try_from(to - start).ok()?;
-        Some(Bytes::copy_from_slice(&bytes[a..b]))
+        Some(&bytes[a..b])
+    }
+
+    /// Where a pass puts the bytes of its part.
+    enum Out<'a> {
+        /// Kept while they fit in a chunk, and `None` once they do not: the
+        /// pass that counts.
+        Keep(&'a mut Option<Vec<u8>>),
+        /// Sent, a chunk at a time.
+        Send(&'a Sender),
+    }
+
+    impl Out<'_> {
+        /// False once the receiver of a send is gone.
+        async fn put(&mut self, bytes: &[u8]) -> bool {
+            match self {
+                Out::Keep(kept) => {
+                    if kept
+                        .as_ref()
+                        .is_some_and(|k| k.len() + bytes.len() > CHUNK_BYTES)
+                    {
+                        **kept = None;
+                    }
+                    if let Some(k) = kept.as_mut() {
+                        k.extend_from_slice(bytes);
+                    }
+                    true
+                }
+                Out::Send(out) => out
+                    .send(Frame::data(Bytes::copy_from_slice(bytes)))
+                    .await
+                    .is_ok(),
+            }
+        }
     }
 
     /// The scrubbed bytes of `reader` at output positions `skip..skip +
-    /// take`, sent to `out` in chunks; with `out` None it only counts. Returns
-    /// how many bytes the scrubbed blob has (up to where it stopped).
+    /// take`, put in `out`. It reads no frame after the one that completes
+    /// them. Returns how many bytes the scrubbed blob has up to where it
+    /// stopped: all of them when the part reaches the blob's end.
     async fn scrubbed(
         reader: &BlobReader,
         matcher: CompiledScrubber<'static>,
         skip: u64,
         take: u64,
-        out: Option<&Sender>,
+        mut out: Out<'_>,
     ) -> Result<u64, ApiError> {
         let limits = ScrubLimits {
             output_bytes: usize::MAX,
@@ -424,7 +460,7 @@ mod content {
             .map_err(crate::output_scrub::scrub_error)?;
         let mut produced = 0u64;
         for index in 0..reader.frames() {
-            if out.is_some() && produced >= skip.saturating_add(take) {
+            if produced >= skip.saturating_add(take) {
                 return Ok(produced);
             }
             let plain = reader
@@ -436,8 +472,8 @@ mod content {
                 .map_err(crate::output_scrub::scrub_error)?;
             let part = window(chunk, produced, skip, take);
             produced += chunk.len() as u64;
-            if let (Some(bytes), Some(out)) = (part, out)
-                && out.send(Frame::data(bytes)).await.is_err()
+            if let Some(bytes) = part
+                && !out.put(bytes).await
             {
                 return Ok(produced);
             }
@@ -445,11 +481,10 @@ mod content {
         let rest = scrubber
             .finish()
             .map_err(crate::output_scrub::scrub_error)?;
-        let part = window(&rest, produced, skip, take);
-        produced += rest.len() as u64;
-        if let (Some(bytes), Some(out)) = (part, out) {
-            let _ = out.send(Frame::data(bytes)).await;
+        if let Some(bytes) = window(&rest, produced, skip, take) {
+            out.put(bytes).await;
         }
+        produced += rest.len() as u64;
         Ok(produced)
     }
 
@@ -489,10 +524,13 @@ mod content {
     /// `GET /v1/blobs/{hash}/content?offset=&len=` (`kronik blobs get`):
     /// the blob's bytes through the secret output matcher of the moment,
     /// streamed. `offset` and `len` are positions in that output (the
-    /// blob's own when it holds no secret value). A first pass reads every
-    /// frame (each is checked as it is read) and counts the output, so the
-    /// response has its exact `Content-Length`, and a failure in the second
-    /// pass shows as a cut stream, never as a short success. A subject's
+    /// blob's own when it holds no secret value). A first pass reads the
+    /// frames up to the end of that part (each is checked as it is read)
+    /// and counts the output, so the response has its exact
+    /// `Content-Length`. It keeps a part that fits in a chunk, which is
+    /// then sent as it is; a larger part is sent by a second pass, whose
+    /// failure shows as a cut stream, never as a short success. Both use
+    /// the matcher the node keeps for its inventory (#1949). A subject's
     /// blob needs `pii:read`.
     pub async fn serve_content(
         api: Arc<Api>,
@@ -514,34 +552,46 @@ mod content {
             if row.subject.is_some() {
                 captured.require_scope(Scope::PiiRead)?;
             }
-            let values = api.node.secret_values()?;
-            let patterns = kronik_sched::effects::secret_patterns(&values);
-            let compile = || {
-                CompiledScrubber::new_output(&patterns, MAX_SECRET_PATTERN_BYTES)
-                    .map(CompiledScrubber::into_owned)
-                    .map_err(crate::output_scrub::scrub_error)
-            };
-            let total = scrubbed(&reader, compile()?, 0, u64::MAX, None).await?;
-            if offset > total {
+            let matcher = api
+                .node
+                .certified_scrubber(&api.node.native_secret_snapshot()?)
+                .map_err(crate::output_scrub::scrub_error)?;
+            let mut kept = Some(Vec::new());
+            let counted =
+                scrubbed(&reader, matcher.share(), offset, len, Out::Keep(&mut kept)).await?;
+            if offset > counted {
                 return Err(ApiError::new(
                     ErrorCode::BadRequest,
-                    format!("offset {offset} is past the blob's {total} bytes"),
+                    format!("offset {offset} is past the blob's {counted} bytes"),
                 ));
             }
-            let length = len.min(total - offset);
-            Ok::<_, ApiError>((row.size, reader, compile()?, offset, length))
+            let length = len.min(counted - offset);
+            Ok::<_, ApiError>((row.size, reader, matcher, offset, length, kept))
         };
-        let (size, reader, matcher, offset, length) = match prepared.await {
+        let (size, reader, matcher, offset, length, kept) = match prepared.await {
             Ok(p) => p,
             Err(error) => return crate::server::error_response(&error),
         };
         let (send, mut receive) = tokio::sync::mpsc::channel::<Frame<Bytes>>(1);
         let authority = captured.authority().clone();
         api.node.env().spawn("blob-content", async move {
+            let sent = async {
+                match kept {
+                    Some(part) => {
+                        if !part.is_empty() {
+                            let _ = send.send(Frame::data(Bytes::from(part))).await;
+                        }
+                        Ok(())
+                    }
+                    None => scrubbed(&reader, matcher.share(), offset, length, Out::Send(&send))
+                        .await
+                        .map(|_| ()),
+                }
+            };
             tokio::select! {
                 biased;
                 () = authority.cancelled() => {}
-                r = scrubbed(&reader, matcher, offset, length, Some(&send)) => {
+                r = sent => {
                     if let Err(e) = r {
                         tracing::warn!(error = %e.message, "a blob download stopped");
                     }
