@@ -298,14 +298,14 @@ that a turn generated from `random-bytes`.
   hold at most half the slots. A `/join` request body must fit in 32 KiB
   and arrive within 10 s. These limits do not replace the firewall rule.
 - **Admission.** `kronik cluster token` prints a bearer token valid for
-  60 minutes by default (`--ttl-minutes`). It names the cluster, the
-  issuing member's address, the CA's SHA-256 fingerprint and an expiry.
-  The joiner pins the CA to that fingerprint; the cluster checks the
-  token's keyed BLAKE3 hash, cluster id and expiry. Send the token
-  privately: anyone who holds it and can reach the port can reuse it
-  until expiry. There is no per-token revocation. A new member joins as
-  a learner and becomes a voter after catching up; token expiry does
-  not undo admission.
+  60 minutes by default (`--ttl-minutes`, 1 to 525600: a year at most).
+  It names the cluster, the issuing member's address, the CA's SHA-256
+  fingerprint and an expiry. The joiner pins the CA to that fingerprint;
+  the cluster checks the token's keyed BLAKE3 hash, cluster id and
+  expiry. Send the token privately: anyone who holds it and can reach the
+  port can reuse it until expiry. There is no per-token revocation. A new
+  member joins as a learner and becomes a voter after catching up; token
+  expiry does not undo admission.
 - **Keys on disk.** The leader issues the new member an id, a certificate
   and a private key (`node.pem`, `node.key`). It also sends the shared CA
   certificate and signing key (`ca.pem`, `ca.key`), and the shared key

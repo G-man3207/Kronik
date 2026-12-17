@@ -117,12 +117,15 @@ pub struct InitArgs {
     mutation: Mutation,
 }
 
+/// The longest a join token is valid, in minutes: a year (#1955).
+const MAX_TOKEN_TTL_MINUTES: u64 = 365 * 24 * 60;
+
 #[derive(Debug, clap::Args)]
 pub struct TokenArgs {
     #[command(flatten)]
     config: ConfigArg,
-    /// How long the token is valid, in minutes.
-    #[arg(long, default_value_t = 60)]
+    /// How long the token is valid, in minutes (1-525600, a year).
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=MAX_TOKEN_TTL_MINUTES))]
     ttl_minutes: u64,
 }
 
@@ -637,12 +640,24 @@ fn cluster_key(dir: &Path) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow!("cluster.key is not 32 bytes"))
 }
 
+/// A join token for `member`, valid for `ttl`. An expiry that does not fit
+/// in a u64 of milliseconds is refused, not wrapped (#1955): so is the TTL
+/// of a `--ttl-minutes` whose seconds `token` saturated.
 fn make_token(dir: &Path, member: &MemberFile, ttl: Duration) -> anyhow::Result<String> {
+    let expires_ms = u64::try_from(ttl.as_millis())
+        .ok()
+        .and_then(|ms| unix_ms().checked_add(ms))
+        .ok_or_else(|| {
+            anyhow!(
+                "the join token's expiry overflows; --ttl-minutes takes 1 to \
+                 {MAX_TOKEN_TTL_MINUTES}"
+            )
+        })?;
     let body = serde_json::to_vec(&TokenBody {
         cluster: member.cluster_id.clone(),
         address: member.advertise.clone(),
         ca_sha256: hex(&ca_pin(&read(dir, "ca.pem")?)?),
-        expires_ms: unix_ms() + ttl.as_millis() as u64,
+        expires_ms,
         nonce: hex(&random32()?[..8]),
     })?;
     let mac = sign(&cluster_key(dir)?, &body);
@@ -957,10 +972,8 @@ fn token(args: TokenArgs) -> anyhow::Result<()> {
     let config = load_config(&args.config.config)?;
     let dir = cluster_dir(&config);
     let member = require_member(&dir)?;
-    println!(
-        "{}",
-        make_token(&dir, &member, Duration::from_secs(args.ttl_minutes * 60))?
-    );
+    let ttl = Duration::from_secs(args.ttl_minutes.saturating_mul(60));
+    println!("{}", make_token(&dir, &member, ttl)?);
     Ok(())
 }
 
@@ -6519,6 +6532,70 @@ mod tests {
             );
         }
         assert_eq!(join(valid).await.0, 200);
+    }
+
+    /// #1955: `--ttl-minutes` takes 1 to 525600, a year. 0 printed a token
+    /// that had already expired, and u64::MAX overflowed the expiry; both
+    /// are usage errors that name the range.
+    #[test]
+    fn token_ttl_minutes_takes_one_minute_to_a_year() {
+        use clap::Parser as _;
+        let ttl = |argv: &[&str]| {
+            let cli = crate::Cli::try_parse_from([&["kronik", "cluster", "token"], argv].concat())?;
+            let crate::Command::Cluster(ClusterCommand::Token(args)) = cli.command else {
+                panic!("expected cluster token");
+            };
+            Ok::<_, clap::Error>(args.ttl_minutes)
+        };
+        assert_eq!(ttl(&[]).unwrap(), 60);
+        assert_eq!(ttl(&["--ttl-minutes", "1"]).unwrap(), 1);
+        assert_eq!(ttl(&["--ttl-minutes", "525600"]).unwrap(), 525_600);
+        let max = u64::MAX.to_string();
+        for refused in ["0", "525601", &max] {
+            let err = ttl(&["--ttl-minutes", refused]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(err.to_string().contains("1..=525600"), "{err}");
+        }
+    }
+
+    /// #1955: a token made for a minute, the shortest `--ttl-minutes`, is
+    /// valid and expires a minute after it was made. An expiry past a u64
+    /// of milliseconds is refused, naming the range, instead of wrapping:
+    /// the u64::MAX seconds of a saturated `--ttl-minutes`, seconds whose
+    /// milliseconds a cast to u64 would wrap to 384, and u64::MAX
+    /// milliseconds, which the clock overflows.
+    #[test]
+    fn a_token_expires_after_its_ttl_and_an_overflowing_ttl_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = MemberFile {
+            cluster_id: "c1a57e25".into(),
+            node: 1,
+            listen: "127.0.0.1:7480".into(),
+            advertise: "one.test:7480".into(),
+            gateway: "one.test:80".into(),
+            shards: 1,
+        };
+        let (ca, _) = new_ca(&file.cluster_id).unwrap();
+        write_private(&dir.path().join("ca.pem"), ca.as_bytes()).unwrap();
+        write_private(&dir.path().join("cluster.key"), hex(&[7; 32]).as_bytes()).unwrap();
+
+        let before = unix_ms();
+        let token = make_token(dir.path(), &file, Duration::from_secs(60)).unwrap();
+        let after = unix_ms();
+        let expires = read_token(&token, Some(&[7; 32])).unwrap().expires_ms;
+        assert!(
+            (before + 60_000..=after + 60_000).contains(&expires),
+            "expires at {expires}, made between {before} and {after}"
+        );
+
+        for ttl in [
+            Duration::from_secs(u64::MAX),
+            Duration::from_secs(18_446_744_073_709_552),
+            Duration::from_millis(u64::MAX),
+        ] {
+            let err = make_token(dir.path(), &file, ttl).unwrap_err();
+            assert!(err.to_string().contains("1 to 525600"), "{err}");
+        }
     }
 
     /// #1172: two `/join` requests that overlap, from two addresses, get an
