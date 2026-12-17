@@ -51,10 +51,14 @@
   }
 
   function section(parent, title, id) {
-    const node = element("section", null, id ? { id } : {});
-    node.append(element("h2", title));
+    const node = element("section", null, id ? { id, "aria-labelledby": `${id}-title` } : {});
+    node.append(heading(node, title));
     parent.append(node);
     return node;
+  }
+
+  function heading(node, title) {
+    return element("h2", title, node.id ? { id: `${node.id}-title` } : {});
   }
 
   // Call before replacing children: a removed focused control returns here, a heading stays.
@@ -486,7 +490,7 @@
       const current = ++selection;
       // A load in flight replaced the line already: what it said before that one is kept.
       if (selected.getAttribute("aria-busy") !== "true") statusBefore = $("status").textContent;
-      selected.replaceChildren(element("h2", `Actor history: ${actor.kind}/${actor.key}`));
+      selected.replaceChildren(heading(selected, `Actor history: ${actor.kind}/${actor.key}`));
       selected.append(element("p", "Loading turns…"));
       selected.setAttribute("aria-busy", "true");
       $("status").textContent = "Loading turns…";
@@ -513,7 +517,7 @@
         selected.replaceChildren(...shown);
         noFurther(selected, "history-next", "Turns (newest first)");
       } else {
-        selected.replaceChildren(element("h2", `Actor history: ${actor.kind}/${actor.key}`), fields({ schema_version: actor.schema_version, turns: actor.turns, sql: actor.sql }));
+        selected.replaceChildren(heading(selected, `Actor history: ${actor.kind}/${actor.key}`), fields({ schema_version: actor.schema_version, turns: actor.turns, sql: actor.sql }));
         table(selected, "Turns (newest first)", [
           ["Turn", (turn) => turnLink(turn.turn_id)], ["LSN / logical time (ms)", (turn) => `${turn.lsn} / ${turn.logical_time_ms}`],
           ["Input", (turn) => `${turn.input.type}: ${turn.input.summary}`], ["Outcome", (turn) => turn.outcome],
@@ -540,11 +544,19 @@
       const query = new URLSearchParams({ limit: "50" });
       if (filter) query.set("kind", filter);
       if (after) query.set("after", after);
-      const data = await request(`/v1/actors?${query}`, { signal }).catch((error) => { if (current === loads) throw error; });
+      actors.setAttribute("aria-busy", "true");
+      const data = await request(`/v1/actors?${query}`, { signal }).catch((error) => {
+        if (current !== loads) return;
+        actors.setAttribute("aria-busy", "false");
+        throw error;
+      });
       if (current !== loads) return;
-      if (after && !data.actors.length) return noFurther(actors, "actors-next", "Actors in kind/key order");
+      actors.setAttribute("aria-busy", "false");
+      const end = after && !data.actors.length;
+      $("status").textContent = end ? "No further actors." : `Loaded ${data.actors.length} actors.`;
+      if (end) return noFurther(actors, "actors-next", "Actors in kind/key order");
       const restore = keepSectionFocus(actors);
-      actors.replaceChildren(element("h2", "Actors"));
+      actors.replaceChildren(heading(actors, "Actors"));
       table(actors, "Actors in kind/key order", [
         ["Actor", (actor) => button(`${actor.kind}/${actor.key}`, () => loadActor(actor), { "data-testid": "actor-open" })],
         ["Schema", (actor) => actor.schema_version], ["Turns", (actor) => actor.turns], ["Last turn", (actor) => turnLink(actor.last_turn_id)],
@@ -558,7 +570,7 @@
       // A filter closes the open actor, and its load in flight no longer fills the section (#1623).
       // Next and First keep it.
       selection += 1;
-      shown = [element("h2", "Actor history"), element("p", "Select an actor to read its turns.")];
+      shown = [heading(selected, "Actor history"), element("p", "Select an actor to read its turns.")];
       selected.replaceChildren(...shown);
       selected.setAttribute("aria-busy", "false");
       // A load the filter ended left the line saying the turns are loading: back to what it said before.
@@ -861,15 +873,23 @@
     let loads = 0;
     // Only the latest load fills the list, selects from it or reports a
     // failure: an older page would undo a resend's reload (#1364, #1720).
-    async function load(after) {
+    async function load(after, quiet) {
       const current = ++loads;
       const query = new URLSearchParams({ limit: "50" });
       if (after) query.set("after", after);
-      const data = await request(`/v1/dead-letters?${query}`, { signal }).catch((error) => { if (current === loads) throw error; });
+      listing.setAttribute("aria-busy", "true");
+      const data = await request(`/v1/dead-letters?${query}`, { signal }).catch((error) => {
+        if (current !== loads) return;
+        listing.setAttribute("aria-busy", "false");
+        throw error;
+      });
       if (current !== loads) return;
-      if (after && !data.dead_letters.length) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
+      listing.setAttribute("aria-busy", "false");
+      const end = after && !data.dead_letters.length;
+      if (!quiet) $("status").textContent = end ? "No further dead letters." : `Loaded ${data.dead_letters.length} dead letters.`;
+      if (end) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
       const restore = keepSectionFocus(listing);
-      listing.replaceChildren(element("h2", "Dead letters"));
+      listing.replaceChildren(heading(listing, "Dead letters"));
       table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => select(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", (letter) => turnLink(letter.resent_as)]], data.dead_letters);
       if (after) listing.append(button("First dead letters", () => load(), { id: "deadletters-first" }));
       if (data.next) listing.append(button("Next dead letters", () => load(data.next), { id: "deadletters-next" }));
@@ -881,7 +901,7 @@
     }
     function select(letter, focus = true) {
       selectedLetter = letter;
-      selected.replaceChildren(element("h2", `Dead letter ${letter.id}`), fields(letter));
+      selected.replaceChildren(heading(selected, `Dead letter ${letter.id}`), fields(letter));
       if (letter.resent_as) {
         selected.append(element("p", "Already resent as "), turnLink(letter.resent_as));
       } else {
@@ -903,7 +923,7 @@
         select(letter, false);
         restore();
       }
-      await load();
+      await load(undefined, true);
     };
     selected.append(element("p", "Select a dead letter to review and resend it."));
     await load();

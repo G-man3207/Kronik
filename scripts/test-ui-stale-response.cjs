@@ -47,7 +47,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations } = require('./test-ui-common.cjs');
+const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations, accessible } = require('./test-ui-common.cjs');
 
 // Records each response body the app has read, once read: everything the
 // app does with it runs in the same task, before the next CDP evaluate.
@@ -134,6 +134,7 @@ const READ = (section) => `(() => {
     status: document.getElementById('status')?.textContent,
     session: document.getElementById('session-status')?.textContent,
     error: document.getElementById('error')?.textContent,
+    busy: node ? node.getAttribute('aria-busy') : null,
   };
 })()`;
 
@@ -177,6 +178,7 @@ async function main() {
     return reply.result.value;
   };
   const violations = () => axeViolations(page.send);
+  const named = (id) => accessible(page.send, `document.getElementById(${JSON.stringify(id)})`);
   async function until(what, check, detail) {
     let last = null;
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
@@ -220,6 +222,7 @@ async function main() {
   try {
     // An older actor filter's answer arrives after the newer one's.
     let v = await shown('actors', (x) => x.status === 'History loaded.' && x.rows && x.rows.length > 0, 'history');
+    assert.deepEqual(await named('actor-history'), { role: 'region', name: 'Actor history' }, 'actor history before a load is not named by its heading');
     const slow = hold('GET /v1/actors?limit=50&kind=slow');
     await filter('slow');
     await slow.arrived;
@@ -229,6 +232,21 @@ async function main() {
     v = await evaluate(READ('actors'));
     assert.deepEqual(v.rows.map((row) => row[0]), ['fast/a1'], 'the older filter replaced the newer one');
     assert.equal(await evaluate(`document.getElementById('actor-kind').value`), 'fast');
+    const failed = failing('GET /v1/actors?limit=50&kind=gone', 'a filter two others replaced');
+    await filter('gone');
+    await failed.arrived;
+    const replaced = hold('GET /v1/actors?limit=50&kind=other');
+    await filter('other');
+    await replaced.arrived;
+    const replacing = hold('GET /v1/actors?limit=50&kind=fast');
+    await filter('fast');
+    await replacing.arrived;
+    await release(failed, 'kind=gone');
+    await release(replaced, 'kind=other');
+    assert.equal((await evaluate(READ('actors'))).busy, 'true', 'the answers to replaced filters ended the busy state of the filter in flight');
+    await release(replacing, 'kind=fast');
+    v = await evaluate(READ('actors'));
+    assert.deepEqual({ rows: v.rows.map((row) => row[0]), busy: v.busy, status: v.status, error: v.error }, { rows: ['fast/a1'], busy: 'false', status: 'Loaded 1 actors.', error: '' }, 'the latest filter');
 
     // A filter clears the open actor's history; paging the actor list keeps it.
     const PROMPT = { heading: 'Actor history', text: 'Actor historySelect an actor to read its turns.', buttons: [] };
@@ -262,6 +280,7 @@ async function main() {
     await filter('other');
     await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'other filter');
     assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'the filter left the previous actor\'s history');
+    assert.deepEqual(await named('actor-history'), { role: 'region', name: 'Actor history' }, 'the prompt the filter put back is not named by its heading');
 
     // Chrome removes even percent-encoded dot segments (#1723). The
     // fixture echoes the actual request path in the turn's input.
@@ -284,7 +303,7 @@ async function main() {
     await filter('other');
     await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'filter during Older turns');
     v = await evaluate(HISTORY);
-    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 turns.' }, 'the filter left the section busy or loading');
+    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 actors.' }, 'the filter left the section busy or loading');
     await release(older, '/fast/a1/history');
     assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'an older history answer filled the section after the filter');
 
@@ -301,7 +320,7 @@ async function main() {
     assert.deepEqual(await evaluate(REPORT), before, 'a history load a filter replaced reported its failure');
     v = await evaluate(HISTORY);
     assert.deepEqual(prompt(v), PROMPT);
-    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 turns.' }, 'the filter left the section busy or loading while a failing load was in flight');
+    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 actors.' }, 'the filter left the section busy or loading while a failing load was in flight');
 
     // An actor page that fails after First replaced it reports nothing: Next
     // from the middle page, then First.
@@ -324,10 +343,12 @@ async function main() {
     await late.arrived;
     await release(late, 'after=other%2Fa1');
     assert.deepEqual(await evaluate(REPORT), reported('the latest actor page'));
+    assert.equal((await evaluate(READ('actors'))).busy, 'false', 'a failed actor page left the list busy');
     late = failing('GET /v1/actors/other/a1/history?limit=50', 'the latest history load');
     await press(actorButton('other/a1'));
     await late.arrived;
     assert.deepEqual(await evaluate(HISTORY), loading('other/a1'), 'a history load in flight');
+    assert.deepEqual(await named('actor-history'), { role: 'region', name: 'Actor history: other/a1' }, 'a history load in flight is not named by its heading');
     await release(late, '/other/a1/history');
     assert.deepEqual(await evaluate(REPORT), reported('the latest history load'));
     assert.deepEqual(await evaluate(HISTORY), failedLoad('other/a1'), 'a failed history load');
@@ -383,12 +404,17 @@ async function main() {
     const second = hold('GET /v1/actors/dots/%2F./history?limit=50');
     await press(actorButton('dots/.'));
     await second.arrived;
+    const filtered = hold('GET /v1/actors?limit=50&kind=fast');
     await filter('fast');
+    await filtered.arrived;
+    v = await evaluate(READ('actors'));
+    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'true', status: 'Loaded 1 turns.' }, 'the filter left the status line loading');
+    await release(filtered, 'kind=fast');
     v = await shown('actors', (x) => x.rows?.[0]?.[0] === 'fast/a1', 'a filter during two history loads');
-    assert.equal(v.status, 'Loaded 1 turns.', 'the filter left the status line loading');
+    assert.deepEqual({ busy: v.busy, status: v.status }, { busy: 'false', status: 'Loaded 1 actors.' }, 'the filter did not say what it loaded');
     await release(first, '/a%20b/history');
     await release(second, '/%2F./history');
-    assert.equal((await evaluate(HISTORY)).status, 'Loaded 1 turns.', 'a replaced load changed the status line');
+    assert.equal((await evaluate(HISTORY)).status, 'Loaded 1 actors.', 'a replaced load changed the status line');
 
     // What a failed load puts back after a filter is the filter's prompt,
     // not the actor the filter closed.
@@ -448,6 +474,7 @@ async function main() {
     await late.arrived;
     await release(late, 'after=dl049');
     assert.deepEqual(await evaluate(REPORT), reported('the latest dead-letter page'));
+    assert.equal((await evaluate(READ('deadletter-list'))).busy, 'false', 'a failed dead-letter page left the list busy');
 
     // A real resend sent with one bearer is refused after the next bearer is in.
     let bearer = 'first';
@@ -621,6 +648,19 @@ async function main() {
       assert.deepEqual(await evaluate(RESEND), { result: ['Resend dead letter result', resent.get(letter)], explanation: 'This input has been resent. Select its new turn to inspect the outcome.', disabled: true }, `the failed reload changed the result of the resend of ${letter}`);
       assert.deepEqual(await violations(), [], `WCAG violations with the result of the resend of ${letter} and the error of its reload`);
     }
+    const replacedPage = failing('GET /v1/dead-letters?limit=50&after=dl049', 'a dead-letter page another replaced');
+    await press(`document.getElementById('deadletters-next')`);
+    await replacedPage.arrived;
+    const replacingPage = hold('GET /v1/dead-letters?limit=50&after=dl049');
+    await press(`document.getElementById('deadletters-next')`);
+    await replacingPage.arrived;
+    before = await evaluate(REPORT);
+    await release(replacedPage, 'after=dl049');
+    assert.deepEqual(await evaluate(REPORT), before, 'a dead-letter page another replaced reported its failure');
+    assert.equal((await evaluate(READ('deadletter-list'))).busy, 'true', 'the failure of a replaced page ended the busy state of the page in flight');
+    await release(replacingPage, 'after=dl049');
+    v = await evaluate(READ('deadletter-list'));
+    assert.deepEqual({ first: v.rows[0][0], busy: v.busy, status: v.status }, { first: 'dl050', busy: 'false', status: 'Loaded 1 dead letters.' }, 'the latest dead-letter page');
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}

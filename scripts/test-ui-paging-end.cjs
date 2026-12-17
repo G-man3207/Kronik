@@ -155,6 +155,7 @@ async function main() {
     assert.deepEqual(v.buttons, []);
     assert.equal(emptyList(v), false, v.text);
     assert.equal(await evaluate(`document.activeElement.id`), 'deadletter-list', 'focus left the list');
+    assert.equal(v.status, 'No further dead letters.');
     vanish = false;
 
     v = await open('history', 'actors', 'History');
@@ -183,6 +184,7 @@ async function main() {
     assert.equal(v.rows.length, 50);
     assert.deepEqual(v.buttons, []);
     assert.equal(emptyList(v), false, v.text);
+    assert.equal(v.status, 'No further actors.');
     await evaluate(`document.querySelector('[data-testid="actor-open"]').click()`);
     v = await shown('actor-history', (x) => x.buttons.includes('history-next'), 'actor history page 1');
     const firstPage = v.rows;
@@ -226,6 +228,7 @@ async function main() {
     await evaluate(`document.getElementById('actor-filter').requestSubmit()`);
     v = await shown('actors', (x) => x.rows[0] === 'audit/a000', 'audit filter');
     assert.deepEqual(v.rows, ['audit/a000']);
+    assert.equal(v.status, 'Loaded 1 actors.');
     assert.equal((await evaluate(READ('actor-history'))).text, 'Actor historySelect an actor to read its turns.');
     assert.equal(v.error, '');
   } finally {

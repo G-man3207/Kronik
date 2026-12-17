@@ -528,14 +528,24 @@ not as the resend's. A dry run is still cancelled with the view.
 Paging the actor list or the dead-letter list replaces that section. Only
 the latest filter, page or reload fills it: an answer to an earlier one that
 arrives later is ignored, so the list matches the last filter, and a page
-requested before a resend does not undo the reload that shows it. When
-keyboard focus was inside it, focus moves to the section, as older turns
-already do. Choosing a row still moves focus to that row's detail, and
-opening a view still moves focus to the view heading. An earlier filter,
-page or reload that fails is ignored too: its error is not shown and the
-status line does not change. So is a failed load of an actor's turns once a
-filter, another actor or another page of turns has replaced it. A failure
-of the latest load is still shown, and focus moves to it.
+requested before a resend does not undo the reload that shows it. The
+section is marked busy until that latest load ends, so assistive technology
+waits for its content to settle. A filter, Next or First then says in the
+status line how many entries it loaded, such as "Loaded 50 actors." or
+"Loaded 1 dead letters.". The first load of a view says that the view loaded
+instead, and the reload after a resend leaves the status line saying that
+the resend completed. When keyboard focus was inside the section, focus
+moves to the section, as older turns already do. Choosing a row still moves
+focus to that row's detail, and opening a view still moves focus to the view
+heading. Each section of a view, apart from the state changes of a
+proposal's diff, is a region named by its heading, such as "Actors" or "Dead
+letter" and the letter's id, so assistive technology says where focus went,
+not only the text it holds, and lists the section among the page's
+landmarks. An earlier filter, page or reload that fails is ignored too: its
+error is not shown and the status line does not change. So is a failed load
+of an actor's turns once a filter, another actor or another page of turns
+has replaced it. A failure of the latest load is still shown, and focus
+moves to it.
 
 While an actor's turns load, the status line says "Loading turns…" and the
 history section is marked busy, so assistive technology waits for its
@@ -548,7 +558,10 @@ turns were loaded. Only the failure of a history load is hidden: an error
 of something else stays on screen, for example one that says a real
 mutation may have been sent. A filter submitted while the turns load ends
 that load: the section shows the prompt again, is no longer busy, and the
-status line says what it said before the load.
+status line says what it said before the load until the filtered list has
+loaded and says how many actors it holds. A Next or First on the actor list
+that loads while the turns load replaces "Loading turns…" with what it
+loaded.
 
 The actor list's Next and First keep the kind of the last filter: an edit of
 the kind field applies only when the filter is submitted.
@@ -560,7 +573,9 @@ of the page. If the list changes between requests and the next page is
 empty, the entries stay on screen with a note that no further entries
 follow. In actor history, choosing Older turns moves focus back to the
 history section. The status line announces how many turns were loaded
-or, if the older page was empty, "No further turns."
+or, if the older page was empty, "No further turns." Next on the actor
+list or the dead-letter list says "No further actors." or "No further dead
+letters." in that case.
 
 A proposal's diff groups its responses, effects and state changes by what
 changed, not by the values. A response's change is its route, its status,

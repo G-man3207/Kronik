@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI names the sections it moves focus to, and its lists say
+  when they load and what they loaded (#1954).** Paging the actor or
+  dead-letter list and choosing an actor or a dead letter moved keyboard
+  focus to a section with no accessible name, which assistive technology
+  could only read out as all of its text. Each section of a view, apart
+  from the state changes of a proposal's diff, is now a region named by
+  its heading, such as "Actors" or "Dead letter" and the letter's id,
+  and is listed among the page's landmarks. A filter, Next and First
+  replaced their list without a word: the list is now marked busy while
+  it loads, and the status line then says what was loaded, such as
+  "Loaded 50 actors." or "Loaded 1 dead letters.", or "No further
+  actors." or "No further dead letters." when a further page comes back
+  empty. A view's first load and the reload after a resend leave the
+  status line as before.
+
 - **A fork turn and its trace read only their own records (#1950).**
   `GET /v1/turns/{fork}:{lsn}`, behind `kronik trace` and MCP `trace_turn`
   for a fork's turns, read the whole log segment that holds the turn, and
