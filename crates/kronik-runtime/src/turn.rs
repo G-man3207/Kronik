@@ -566,7 +566,8 @@ fn failed(kind: pb::OutcomeKind, code: &str, message: String) -> pb::Outcome {
 /// The outcome of a turn that returned `output`. A blob body must be one of
 /// the turn's references (`refs`; None: blobs are off). A response's status
 /// is from 200 to 599, its headers are valid and capped like an open accept,
-/// and each is charged for the subject copied onto it.
+/// and each is charged for the subject copied onto it. A reply's content
+/// type is a valid header value, as the gateway sends it as one.
 fn committed(
     output: types::Output,
     subject: Option<String>,
@@ -593,6 +594,13 @@ fn committed(
                         m.blobs.len(),
                         crate::host::blobs::MAX_MESSAGE_BLOBS
                     ),
+                );
+            }
+            if http::HeaderValue::from_str(&m.content_type).is_err() {
+                return failed(
+                    pb::OutcomeKind::Trap,
+                    "TURN_FAILED",
+                    "the reply has an invalid content type".into(),
                 );
             }
             let mut blobs = Vec::with_capacity(m.blobs.len());
@@ -1303,6 +1311,43 @@ mod tests {
             &refuse(100, Vec::new()),
             "the open's refusal has status 100; refuse with a status from 200 to 599",
         );
+    }
+
+    fn reply(content_type: &str) -> pb::Outcome {
+        committed(
+            types::Output::Reply(types::Message {
+                name: "reply".into(),
+                content_type: content_type.into(),
+                body: b"hi".to_vec(),
+                blobs: Vec::new(),
+            }),
+            None,
+            1 << 20,
+            None,
+            &budget(),
+        )
+    }
+
+    /// #1944: the gateway sends a reply's content type as a header, so one
+    /// it could not send fails the turn before it is recorded, as a
+    /// response's header does. An empty one (sent as
+    /// application/octet-stream), a tab and bytes above ASCII can be sent.
+    #[test]
+    fn a_reply_with_a_content_type_the_gateway_cannot_send_fails_the_turn() {
+        for content_type in ["text/plain\nx-a: 1", "text/plain\r", "text/\u{7f}", "\0"] {
+            turn_failed(
+                &reply(content_type),
+                "the reply has an invalid content type",
+            );
+        }
+        for content_type in ["", "application/json; charset=utf-8", "a\tb", "text/é"] {
+            let ok = reply(content_type);
+            assert_eq!(ok.kind, pb::OutcomeKind::Committed as i32, "{ok:?}");
+            let Some(pb::outcome::Output::Reply(m)) = &ok.output else {
+                panic!("{ok:?}");
+            };
+            assert_eq!(m.content_type, content_type);
+        }
     }
 
     fn bare_host() -> TurnHost {
