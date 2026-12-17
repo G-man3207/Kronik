@@ -2115,6 +2115,67 @@ the second pass leaves the body short of its `Content-Length`.
 `crates/kronik-effects/src/http.rs` checks that streams over a shared
 matcher scrub as its source does and count their own values.
 
+## A fork turn or trace scanned the whole fork log (issue #1950)
+
+`GET /v1/turns/{fork}:{lsn}`, behind `kronik trace` and MCP `trace_turn`
+for a fork's turns, read the whole segment that holds the turn to find it.
+Its trace read the turn so, then read, checked and decoded every record of
+the fork's log to keep the turns of one causal tree. The trace of an
+isolated turn read all of `isolated.jsonl` and decoded every line. What a
+fork turn or trace cost grew with the fork, not with the tree.
+
+A fork now keeps `log/turns.db`, each turn's position and causal root, and
+`isolated.idx`, the byte range of each isolated tree's lines in
+`isolated.jsonl` ([ADR 0200](adr/0200-index-a-forks-turns.md)). A turn
+reads its own record, a trace its tree's records with one open per segment,
+as production's traces do (#1947), and an isolated trace its tree's lines.
+
+### Results (2026-12-17)
+
+Release builds of `main` at `037cb576` and of the same commit with the
+change, on a machine of the gate machine's type (AMD EPYC Genoa, 4 vCPU). A
+throwaway test wrote a fork log of 10 000 and one of 100 000 turns of about
+325 bytes each, in appends of 10 000 records, which fit one segment, and an
+`isolated.jsonl` of 1 000 trees of 4 turns (1.8 MB), on ext4. It then
+called `Proposals::fork_turn` and `fork_tree`, which the API's handlers
+call, for a turn of a tree of 4 near the log's end, and for an isolated
+turn. Each time is the median of 31 calls after the first ones, and the
+range is that of three alternating runs. The bytes are those one call read
+from the fork's segments and `isolated.jsonl`.
+
+| | Before | After |
+| --- | ---: | ---: |
+| A fork turn among 10 000: bytes read | 3.25 MB | 343 B |
+| The same turn: time | 1.3 to 1.5 ms | 0.16 to 0.27 ms |
+| A fork turn among 100 000: bytes read | 32.5 MB | 343 B |
+| The same turn: time | 11.3 to 14.3 ms | 0.17 ms |
+| A trace of 4 turns among 10 000: opens, bytes read | 2, 6.50 MB | 1, 1 711 B |
+| The same trace: time | 9.7 to 10.0 ms | 0.31 to 0.34 ms |
+| A trace of 4 turns among 100 000: opens, bytes read | 2, 65.0 MB | 1, 1 711 B |
+| The same trace: time | 102 to 106 ms | 0.32 to 0.35 ms |
+| An isolated trace of 4 turns among 1 000 trees: bytes read | 1.83 MB | 1 828 B |
+| The same trace: time | 1.4 to 1.7 ms | 0.10 to 0.13 ms |
+
+An isolated trace also reads `isolated.idx` whole: 18 KB for 1 000 trees.
+
+The index costs its writes. Indexing 10 000 turns as they were appended
+took 14 to 17 ms on top of the 57 to 68 ms of the appends, and 100 000
+turns 117 to 132 ms on top of 807 to 938 ms. A write of one turn took 1.3
+to 1.9 ms more, the index's transaction; the write itself took 13.6 to
+14.1 ms with 10 000 turns in the log and 97 to 100 ms with 100 000, and
+grows with the log's active segment, before the change as after it. The
+index takes about 100 bytes a turn: 0.97 MB for 10 000 turns and 9.9 MB
+for 100 000.
+
+`crates/kronik-fork/src/proposal/turn_index.rs` counts the calls through
+the test `Env`'s file system: a fork turn near the newest of 1 000 and of
+10 000 opens its segment once and reads its record twice, its trace opens
+each segment of its tree once and reads each of its records twice, and an
+isolated trace reads its tree's lines with one read, the same bytes at both
+lengths. `crates/kronik-fork/tests/proposals.rs` checks that a replay and
+its catch-up leave an index of every turn of the fork's log, of the length
+of its newest segment, which reads then use.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
