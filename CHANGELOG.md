@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The gateway's last-resort answer and the event streams' error frames
+  are the stable error JSON (#1952).** When hyper refused a response the
+  gateway built, such as one with a header that an older binary committed,
+  the client got a 500 whose body was written by hand: no `content-type`,
+  no `hint` or `docs`, and a message that named the fault. That answer now
+  comes from the gateway's error helper: `content-type: application/json`,
+  `{"error":{"code","message","hint","docs"}}` with `INTERNAL`'s generic
+  message, and the fault in the daemon's log, as for any other failure
+  inside Kronik. The `event: error` frame of `GET /v1/events/stream` and
+  the error message of `GET /v1/events/ws` lacked `docs`; they are built
+  from the same error type now, with the code, message and hint they had.
+
 - **`kronik blobs get` reads a part of a blob once and builds no matcher
   per download (#1949).** `GET /v1/blobs/{hash}/content` answers with the
   exact `Content-Length` of the blob as the secret output matcher scrubs

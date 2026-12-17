@@ -212,8 +212,9 @@ Resume with the actual saved cursor in `Last-Event-ID`; that standard header
 takes precedence over the query cursor. Do not manufacture a cursor or treat
 an already-open stream as permanent authority after revocation.
 
-A `event: error` frame carries a stable `{"error":{"code",...}}` object and ends
-the stream; it is not an operational event and never advances the resume
+An `event: error` frame carries the error JSON,
+`{"error":{"code","message","hint","docs"}}` as an error response has it, and
+ends the stream; it is not an operational event and never advances the resume
 cursor. The daemon reports an early end this way before closing the body, so a
 client that reaches EOF without either that frame or its own cancellation
 should treat the stream as disconnected, not caught up.
@@ -236,6 +237,10 @@ Sec-WebSocket-Version: 13
 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
 Content-Length: 0
 ```
+
+A failure the daemon reports on this stream is one text message with the same
+error JSON as the SSE `event: error` frame, not an operational event; the
+connection then ends.
 
 ## GET /v1/events/schemas
 
