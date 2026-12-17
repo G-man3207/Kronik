@@ -352,30 +352,36 @@ step_sdks() {
     export KRONIK_SDK_TOOLS="$tools"
     cmp wit/kronik-actor.wit sdk/go/wit/deps/kronik-actor/kronik-actor.wit
     (cd sdk/go && PATH="$tools/bin:$PATH" ./generate.sh && check_generated internal/wit)
-    python3 -m unittest discover -s sdk/python/tests
+    scripts/unittest-ran.sh -s sdk/python/tests
     (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go vet . ./testkit/... &&
         PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go test . ./testkit/...)
     # A blob body's size where int has 32 bits, as in a wasm32 guest. Only
     # this test: the cm bindings' variants are not pointer-safe under gc on 386.
-    (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local GOARCH=386 go test -run '^TestABlobBodyLargerThanAnIntFails$' .)
+    (cd sdk/go && PATH="$tools/bin:$PATH" GOTOOLCHAIN=local GOARCH=386 ../../scripts/go-test-ran.sh -run TestABlobBodyLargerThanAnIntFails .)
     cargo build --locked --release -p kronik
     kronik="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/kronik"
     # The testkits' WebSocket and SSE connections (M24) against a test host
     # and the room guest (tests/guests/room), in Python, Go and Rust (the
     # TypeScript testkit's run as chat-ts's tests in the ts step), and the
     # SDKs' blobs (M25) in actors the test kits build and run.
-    KRONIK_BIN="$kronik" python3 -m unittest discover -s sdk/python/host_tests
-    (cd sdk/go && KRONIK_BIN="$kronik" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go test -tags kronikhost -run 'TestATestPlaysTheClient|TestBlobsInAnActor|TestBlobHoldsAndMessages' .)
-    KRONIK_BIN="$kronik" cargo test --manifest-path examples/Cargo.toml --locked -p kronik-sdk --test testkit_connections --test testkit_blobs -- --ignored
+    KRONIK_BIN="$kronik" scripts/unittest-ran.sh -s sdk/python/host_tests
+    (cd sdk/go && KRONIK_BIN="$kronik" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local ../../scripts/go-test-ran.sh \
+        -run 'TestATestPlaysTheClient|TestBlobsInAnActor|TestBlobsInAnActorUnderAQuota|TestBlobHoldsAndMessages' -tags kronikhost .)
+    local name
+    for name in a_test_plays_the_client an_actor_reads_answers_writes_and_sends_blobs \
+        an_actor_holds_blobs_across_turns_and_sends_them_in_messages a_write_that_fails_under_the_quota_keeps_none_of_its_bytes; do
+        KRONIK_BIN="$kronik" scripts/cargo-test-ran.sh "$name" --manifest-path examples/Cargo.toml -p kronik-sdk \
+            --test testkit_connections --test testkit_blobs -- --ignored
+    done
     KRONIK_BIN="$kronik" scripts/build-examples-py-go.sh py
     KRONIK_BIN="$kronik" scripts/build-examples-py-go.sh go
     cargo run --quiet --locked -p kronik-runtime --example check_imports -- examples/dist/*-py*.wasm examples/dist/*-go*.wasm
     local example
     for example in counter-py notes-py webhook-relay-py; do
-        (cd "examples/$example" && KRONIK_BIN="$kronik" python3 -m unittest discover -s tests)
+        (cd "examples/$example" && KRONIK_BIN="$kronik" ../../scripts/unittest-ran.sh -s tests)
     done
     for example in counter-go notes-go webhook-relay-go; do
-        (cd "examples/$example/test" && KRONIK_BIN="$kronik" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go test ./...)
+        (cd "examples/$example/test" && KRONIK_BIN="$kronik" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local ../../../scripts/go-test-ran.sh ./...)
     done
     # Absolute: cargo runs the test in the crate's directory.
     KRONIK_DETERMINISM_COMPONENTS="$(printf '%s:' "$PWD"/examples/dist/{counter,notes,webhook-relay}-{py,go}.wasm)" \
