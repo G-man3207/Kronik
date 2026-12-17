@@ -17,7 +17,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
+const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations, accessible } = require('./test-ui-common.cjs');
 
 function actor(n) {
   return { kind: 'counter', key: 'a' + n, schema_version: 1, turns: 1, last_turn_id: 't' + n, sql: false };
@@ -124,6 +124,20 @@ function assertFocus(id, detail) {
     throw new Error(detail + ' active=' + (active && (active.id || active.tagName)) + ' tabindex=' + (node && node.getAttribute('tabindex')));
   }
 }
+async function inspect(path) {
+  const reply = await fetch(path);
+  if (!reply.ok) throw new Error(path + ' failed ' + reply.status + ' ' + await reply.text());
+  return reply.json();
+}
+async function assertRegion(id, name, detail) {
+  assertFocus(id, detail);
+  const focused = await inspect('/focused');
+  if (focused.role !== 'region' || focused.name !== name) {
+    throw new Error('focused ' + id + ' is ' + focused.role + ' ' + JSON.stringify(focused.name) + ', not region ' + JSON.stringify(name));
+  }
+  const violations = await inspect('/axe');
+  if (violations.length) throw new Error('WCAG violations with focus on ' + id + ': ' + violations.join(', '));
+}
 async function activate(body) {
   const reply = await fetch('/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!reply.ok) throw new Error('activate failed ' + reply.status + ' ' + await reply.text());
@@ -139,26 +153,26 @@ async function run() {
   if (!document.getElementById('deadletters-next')) throw new Error('next dead letters missing');
   await activate({ id: 'deadletters-next' });
   await waitFor(() => document.getElementById('deadletters-first') && document.getElementById('view-content').textContent.includes('dl50'), 'dead letter page 2');
-  assertFocus('deadletter-list', 'next dead letters dropped focus');
+  await assertRegion('deadletter-list', 'Dead letters', 'next dead letters dropped focus');
   await activate({ id: 'deadletters-first' });
   await waitFor(() => document.getElementById('deadletters-next') && !document.getElementById('deadletters-first'), 'dead letter page 1');
-  assertFocus('deadletter-list', 'first dead letters dropped focus');
+  await assertRegion('deadletter-list', 'Dead letters', 'first dead letters dropped focus');
   await activate({ testid: 'deadletter-open' });
   await waitFor(() => document.getElementById('deadletter-detail').textContent.includes('Dead letter dl0'), 'dead letter detail');
-  assertFocus('deadletter-detail', 'choosing a dead letter did not move focus');
+  await assertRegion('deadletter-detail', 'Dead letter dl0', 'choosing a dead letter did not move focus');
   await activate({ id: 'nav-history' });
   await waitFor(() => status().includes('History loaded.'), 'history again');
   assertFocus('view-title', 'opening history stole focus');
   if (!document.getElementById('actors-next')) throw new Error('next actors missing');
   await activate({ id: 'actors-next' });
   await waitFor(() => document.getElementById('actors-first') && document.getElementById('view-content').textContent.includes('counter/a2'), 'actor page 2');
-  assertFocus('actors', 'next actors dropped focus');
+  await assertRegion('actors', 'Actors', 'next actors dropped focus');
   await activate({ id: 'actors-first' });
   await waitFor(() => document.getElementById('actors-next') && !document.getElementById('actors-first'), 'actor page 1');
-  assertFocus('actors', 'first actors dropped focus');
+  await assertRegion('actors', 'Actors', 'first actors dropped focus');
   await activate({ testid: 'actor-open' });
   await waitFor(() => status().includes('Loaded 1 turns.'), 'actor history');
-  assertFocus('actor-history', 'choosing an actor did not move focus');
+  await assertRegion('actor-history', 'Actor history: counter/a0', 'choosing an actor did not move focus');
   await activate({ id: 'nav-proposals' });
   await waitFor(() => status() === 'Proposals loaded.', 'proposals');
   await activate({ testid: 'proposal-open' });
@@ -246,6 +260,14 @@ async function main() {
       }).catch((error) => {
         res.writeHead(400);
         res.end(String(error));
+      });
+      return;
+    }
+    const inspections = { '/focused': (send) => accessible(send, 'document.activeElement'), '/axe': axeViolations };
+    if (req.method === 'GET' && Object.hasOwn(inspections, url.pathname)) {
+      sendReady.then(inspections[url.pathname]).then((value) => json(200, value), (error) => {
+        res.writeHead(500, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+        res.end(String(error && error.message || error));
       });
       return;
     }

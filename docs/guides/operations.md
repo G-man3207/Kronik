@@ -531,7 +531,11 @@ arrives later is ignored, so the list matches the last filter, and a page
 requested before a resend does not undo the reload that shows it. When
 keyboard focus was inside it, focus moves to the section, as older turns
 already do. Choosing a row still moves focus to that row's detail, and
-opening a view still moves focus to the view heading. An earlier filter,
+opening a view still moves focus to the view heading. Each section of a
+view, apart from the state changes of a proposal's diff, is a region named
+by its heading, such as "Actors" or "Dead letter" and the letter's id, so
+assistive technology says where focus went, not only the text it holds, and
+lists the section among the page's landmarks. An earlier filter,
 page or reload that fails is ignored too: its error is not shown and the
 status line does not change. So is a failed load of an actor's turns once a
 filter, another actor or another page of turns has replaced it. A failure

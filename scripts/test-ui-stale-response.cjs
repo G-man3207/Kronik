@@ -47,7 +47,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations } = require('./test-ui-common.cjs');
+const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations, accessible } = require('./test-ui-common.cjs');
 
 // Records each response body the app has read, once read: everything the
 // app does with it runs in the same task, before the next CDP evaluate.
@@ -177,6 +177,7 @@ async function main() {
     return reply.result.value;
   };
   const violations = () => axeViolations(page.send);
+  const named = (id) => accessible(page.send, `document.getElementById(${JSON.stringify(id)})`);
   async function until(what, check, detail) {
     let last = null;
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
@@ -220,6 +221,7 @@ async function main() {
   try {
     // An older actor filter's answer arrives after the newer one's.
     let v = await shown('actors', (x) => x.status === 'History loaded.' && x.rows && x.rows.length > 0, 'history');
+    assert.deepEqual(await named('actor-history'), { role: 'region', name: 'Actor history' }, 'actor history before a load is not named by its heading');
     const slow = hold('GET /v1/actors?limit=50&kind=slow');
     await filter('slow');
     await slow.arrived;
@@ -262,6 +264,7 @@ async function main() {
     await filter('other');
     await shown('actors', (x) => x.rows?.[0]?.[0] === 'other/a1', 'other filter');
     assert.deepEqual(prompt(await evaluate(HISTORY)), PROMPT, 'the filter left the previous actor\'s history');
+    assert.deepEqual(await named('actor-history'), { role: 'region', name: 'Actor history' }, 'the prompt the filter put back is not named by its heading');
 
     // Chrome removes even percent-encoded dot segments (#1723). The
     // fixture echoes the actual request path in the turn's input.
@@ -328,6 +331,7 @@ async function main() {
     await press(actorButton('other/a1'));
     await late.arrived;
     assert.deepEqual(await evaluate(HISTORY), loading('other/a1'), 'a history load in flight');
+    assert.deepEqual(await named('actor-history'), { role: 'region', name: 'Actor history: other/a1' }, 'a history load in flight is not named by its heading');
     await release(late, '/other/a1/history');
     assert.deepEqual(await evaluate(REPORT), reported('the latest history load'));
     assert.deepEqual(await evaluate(HISTORY), failedLoad('other/a1'), 'a failed history load');

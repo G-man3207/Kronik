@@ -109,4 +109,10 @@ async function axeViolations(send) {
   return result.value;
 }
 
-module.exports = { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations };
+async function accessible(send, expression) {
+  const { result } = await send('Runtime.evaluate', { expression });
+  const { nodes } = await send('Accessibility.getPartialAXTree', { objectId: result.objectId, fetchRelatives: false });
+  return { role: nodes[0]?.role?.value, name: nodes[0]?.name?.value };
+}
+
+module.exports = { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations, accessible };
