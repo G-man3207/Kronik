@@ -693,7 +693,10 @@ Proposal `status`: `evaluated`, `approved`, `promoted`, `rejected`
   trace too: `<fork>:<lsn>` from the fork's log, `<fork>:r<root>.<n>` from
   `branches/<fork>/isolated.jsonl`, where every isolated tree the diff
   names (samples, causes, changed responses, effects, errors) is persisted
-  with the diff, so the diff's turn ids survive a restart.
+  with the diff, so the diff's turn ids survive a restart. A fork trace
+  reads only its tree's records too ([ADR 0200](../adr/0200-index-a-forks-turns.md)):
+  the fork log's `turns.db` holds each turn's position and causal root,
+  and `isolated.idx` the byte range of each isolated tree's lines.
 - **Send to a fork** (MCP `send_to_fork`): a message into an actor of a
   fork, run under the fork's code on the fork's continuous store with the
   replay gate: no recording matches, so every external effect is synthetic
@@ -761,7 +764,11 @@ differs from it:
   continuous turn (and messages sent into the fork) at the LSN it was
   applied at in the fork's store, so `<fork>:<lsn>` ids are the log's.
   Catch-up appends; a new replay of a fork rewrites its log. `GET
-  /v1/turns/<fork>:<lsn>` reads them. Isolated turns
+  /v1/turns/<fork>:<lsn>` reads them. `log/turns.db` indexes the log's
+  turns by LSN and causal root after each append that continues what it
+  holds, and goes with the log when a new replay removes it; a read uses it
+  only while the log's newest segment has the length it recorded, and
+  scans the log otherwise. Isolated turns
   (`<fork>:r<root>.<n>`) exist only in the diff's samples and in memory.
   Isolated trees the diff names are kept in `isolated.jsonl` (see Trace,
   §9). **Promote after a restart**: the catch-up state (every isolated

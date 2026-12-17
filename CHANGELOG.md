@@ -6,6 +6,23 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A fork turn and its trace read only their own records (#1950).**
+  `GET /v1/turns/{fork}:{lsn}`, behind `kronik trace` and MCP `trace_turn`
+  for a fork's turns, read the whole log segment that holds the turn, and
+  its trace then read and decoded every record of the fork's log to find
+  one causal tree; an isolated turn's trace read and parsed all of the
+  fork's `isolated.jsonl`. With 100,000 turns in a fork, a turn read
+  32.5 MB and took 11 to 14 ms, and a trace read 65 MB and took 102 to
+  106 ms. A fork now keeps an index beside each file (ADR 0200):
+  `log/turns.db`, each turn's position and causal root, and `isolated.idx`,
+  where each isolated tree's lines are. A turn reads its own record, 343
+  bytes in 0.17 ms, and a trace its tree's, 1,711 bytes in 0.3 ms for 4
+  turns, however long the fork. A file without an index that matches it,
+  such as a fork log written before this change or one appended past its
+  index by a crash, is read as before until a new replay rewrites it. Each
+  write to a fork's log also commits the index, about 1 to 2 ms, and the
+  index takes about 100 bytes a turn.
+
 - **The gateway's last-resort answer and the event streams' error frames
   are the stable error JSON (#1952).** When hyper refused a response the
   gateway built, such as one with a header that an older binary committed,
