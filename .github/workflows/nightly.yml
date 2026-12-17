@@ -369,7 +369,7 @@ jobs:
         run: |
           python3 -m venv target/oidc-test-python
           target/oidc-test-python/bin/python3 -m pip install --only-binary=:all: \
-            -r scripts/requirements-oidc-tests.txt
+            --require-hashes -r scripts/requirements-oidc-tests.txt
       # As root, for systemd-run and the loop-mounted scratch; NODE names
       # setup-node's node, which is not on sudo's PATH. A single node stops at
       # the last gate, a cluster member in the cluster view, which needs M16:

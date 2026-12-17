@@ -17,9 +17,9 @@ from pathlib import Path
 signal.alarm(180)
 if sys.version_info < (3, 11):
     raise SystemExit('OIDC fixture requires prepared Python 3.11+')
-for requirement in Path(sys.argv[1]).with_name('requirements-oidc-tests.txt').read_text().splitlines():
+for requirement in Path(sys.argv[1]).with_name('requirements-oidc-tests.txt').read_text().replace('\\\n', ' ').splitlines():
     if requirement and not requirement.startswith('#'):
-        package, version = requirement.split('==', 1)
+        package, version = requirement.split()[0].split('==', 1)
         if importlib.metadata.version(package) != version:
             raise SystemExit('Prepare the pinned OIDC test environment from CONTRIBUTING.md')
 fixture = runpy.run_path(sys.argv[1], run_name='kronik_owned_oidc_fixture')
