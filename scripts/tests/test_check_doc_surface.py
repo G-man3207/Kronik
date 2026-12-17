@@ -89,6 +89,104 @@ class DocumentationSurfaceTest(unittest.TestCase):
             (root / "docs/guides/operations.md").read_text(),
         ))
 
+    def test_struct_inventory_reads_only_the_named_struct(self):
+        source = '''
+        pub struct GatewayConfig { pub max_body: usize }
+        #[serde(deny_unknown_fields, default)]
+        pub struct Gateway {
+            /// Reverse proxies: their connections are exempt.
+            pub timeout: Dur,
+            pub upload_min_rate: Size,
+        }
+        '''
+        self.assertEqual(["timeout", "upload_min_rate"], SURFACE["struct_fields"](source, "Gateway"))
+
+    def test_gateway_keys_must_be_fields_of_the_gateway_struct(self):
+        source = '''
+        pub struct Gateway {
+            pub timeout: Dur,
+            pub upload_min_rate: Size,
+        }
+        '''
+        guide = '''
+## kronik.toml
+
+### [gateway]
+
+| Key | Default |
+|---|---|
+| `timeout` | `"30s"` |
+| `max_body` | `"1MiB"` |
+
+### [log]
+
+| `group_commit_ms` | `2` |
+'''
+        documents = [
+            ("guide.md", guide + "Bodies wait `[gateway] timeout` under `[gateway] upload_min_rate`.\n"),
+            ("design.md", "| `[gateway] body_idle_timeout` | `\"30s\"` |\n`[gateway] timeout = \"60s\"`\n"),
+        ]
+        self.assertEqual(
+            ["operations guide [gateway] table: max_body", "design.md: body_idle_timeout"],
+            SURFACE["unknown_gateway_keys"](source, guide, documents),
+        )
+
+    def test_gateway_key_check_fails_closed_without_its_reference_table(self):
+        source = "pub struct Gateway { pub timeout: Dur }"
+        for guide in ("## kronik.toml\n### [log]\n| `timeout` | x |\n",
+                      "## kronik.toml\n### [gateway]\nNo table.\n"):
+            with self.subTest(guide=guide), self.assertRaises(SURFACE["InvalidSurface"]):
+                SURFACE["unknown_gateway_keys"](source, guide, [])
+
+    def test_the_documentation_names_only_real_gateway_keys(self):
+        root = Path(__file__).resolve().parents[2]
+        self.assertEqual([], SURFACE["unknown_gateway_keys"](
+            (root / "crates/kronik/src/config.rs").read_text(),
+            (root / "docs/guides/operations.md").read_text(),
+            SURFACE["documentation"](root),
+        ))
+
+    def test_metrics_must_be_in_the_catalog_and_crates_are_not_metrics(self):
+        catalog = '''
+        pub const METRICS: &[Def] = &[
+            Def { name: "kronik_blob_bytes", help: "Unlike kronik_blob_gone.", kind: Type::Gauge },
+        ];
+        '''
+        note = '''
+| `kronik_blob_bytes` | gauge |
+| `kronik_gateway_uploads_total` | counter |
+`kronik_blob_gone` and `kronik_proto` gains `kronik_runtime::Engine`.
+'''
+        self.assertEqual(
+            ["kronik_blob_gone", "kronik_gateway_uploads_total"],
+            SURFACE["unknown_metrics"](note, catalog, {"kronik_proto", "kronik_runtime"}),
+        )
+
+    def test_metric_check_fails_closed_without_a_catalog(self):
+        with self.assertRaises(SURFACE["InvalidSurface"]):
+            SURFACE["unknown_metrics"]("`kronik_blob_bytes`", "pub const METRICS: &[Def] = &[];", set())
+
+    def test_the_m25_note_names_only_catalog_metrics(self):
+        root = Path(__file__).resolve().parents[2]
+        self.assertEqual([], SURFACE["unknown_metrics"](
+            (root / "docs/design/m25-streaming-bodies.md").read_text(),
+            (root / "crates/kronik-metrics/src/lib.rs").read_text(),
+            SURFACE["workspace_crates"](root),
+        ))
+
+    def test_flags_must_be_listed_by_the_actual_cli_help(self):
+        helps = [
+            "Usage: kronik [OPTIONS] <COMMAND>\n\nOptions:\n      --json  Print JSON\n",
+            "Usage: kronik limits set [OPTIONS] <KIND>\n      --upload-size <SIZE>  Largest body\n",
+        ]
+        note = '''
+| --- | --- |
+<!-- an aside -- not a flag -->
+`kronik limits set <kind> --upload-size <size>`, with --json.
+| `kronik upgrade check` | `Scratch` under `--scratch-dir` |
+'''
+        self.assertEqual(["--scratch-dir"], SURFACE["unknown_flags"](note, helps))
+
     def test_cluster_security_guide_identifies_credentials_written_at_join(self):
         root = Path(__file__).resolve().parents[2]
         guide = SURFACE["sections"]((root / "docs/guides/security.md").read_text())

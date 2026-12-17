@@ -196,7 +196,8 @@ re-runs and replays never make it again.
   not recorded, like SQL's `too-large`.
 - `Limits.upload_bytes` (default 64 MiB): the largest HTTP request body the
   gateway accepts for a kind that reads blobs (413 `PAYLOAD_TOO_LARGE` above
-  it). A kind that does not read blobs keeps `[gateway] max_body`.
+  it). A kind that does not read blobs keeps the gateway's fixed 1 MiB
+  (`max_body`).
 - `Limits.effect_response_bytes` (default 10 MiB, unchanged): the largest
   effect response, inline or blob.
 

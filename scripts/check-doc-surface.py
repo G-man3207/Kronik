@@ -440,22 +440,27 @@ def ui_asset_api(root):
     return operations
 
 
-def config_fields(text):
-    """The top-level TOML tables of the server's `Config` struct.
+def struct_fields(text, name):
+    """The fields of the Rust struct `name`, for a `kronik.toml` struct its keys.
 
-    A field's name is its table: `events: Events` is `[events]`. The body is
-    read with the Rust delimiter layout, so braces in comments and literals
-    cannot move its end.
+    The body is read with the Rust delimiter layout, so braces in comments and
+    literals cannot move its end.
     """
     code, layout = rust_views(text)
-    declaration = re.search(r"\bpub\s+struct\s+Config\s*\{", layout)
+    declaration = re.search(r"\bpub\s+struct\s+" + re.escape(name) + r"\s*\{", layout)
     if declaration is None:
-        raise InvalidSurface("no server Config struct")
+        raise InvalidSurface(f"no {name} struct")
     body = code[declaration.end():delimited_end(layout, declaration.end() - 1)]
     fields = re.findall(r"^\s*(?:pub\s+)?([a-z][a-z0-9_]*)\s*:", body, re.MULTILINE)
     if not fields or len(fields) != len(set(fields)):
-        raise InvalidSurface("invalid or empty server Config field inventory")
+        raise InvalidSurface(f"invalid or empty {name} field inventory")
     return fields
+
+
+def config_fields(text):
+    """The top-level TOML tables of the server's `Config` struct: a field's
+    name is its table, `events: Events` is `[events]`."""
+    return struct_fields(text, "Config")
 
 
 def config_tables(guide):
@@ -479,6 +484,55 @@ def undocumented_config(source, guide):
     return [field for field in config_fields(source)
             if not any(table == field or table.startswith(field + ".")
                        for table in documented)]
+
+
+def documentation(root):
+    """Every Markdown document under docs/, as (path, text) pairs."""
+    return [(str(path.relative_to(root)), path.read_text())
+            for path in sorted((root / "docs").rglob("*.md"))]
+
+
+def unknown_gateway_keys(source, guide, documents):
+    """The `[gateway]` keys that the `Gateway` struct lacks, named by the
+    operations guide's `[gateway]` table or a document's `[gateway] key`.
+
+    `kronik serve` refuses an unknown key, so such a name stops the start.
+    """
+    fields = set(struct_fields(source, "Gateway"))
+    table = sections(sections(guide).get("kronik.toml", ""), level=3).get("[gateway]")
+    if table is None:
+        raise InvalidSurface("kronik.toml reference has no [gateway] table")
+    named = [("operations guide [gateway] table", key)
+             for key in re.findall(r"^\|\s*`([a-z][a-z0-9_]*)`\s*\|", table, re.MULTILINE)]
+    if not named:
+        raise InvalidSurface("[gateway] reference table lists no keys")
+    named += [(name, key) for name, text in documents
+              for key in re.findall(r"`\[gateway\]\s+([a-z][a-z0-9_]*)", text)]
+    return [f"{name}: {key}" for name, key in named if key not in fields]
+
+
+def workspace_crates(root):
+    """The workspace's crate names as Rust paths: `kronik_proto` is no metric."""
+    return {path.name.replace("-", "_") for path in (root / "crates").iterdir()
+            if (path / "Cargo.toml").is_file()}
+
+
+def unknown_metrics(text, catalog, crates):
+    """The `kronik_*` names in code spans of `text` that are neither metrics of
+    the catalog (`kronik-metrics`' `METRICS`) nor workspace crates."""
+    metrics = set(re.findall(r'\bname:\s*"(kronik_[a-z0-9_]+)"', catalog))
+    if not metrics:
+        raise InvalidSurface("empty metrics catalog")
+    return sorted(set(re.findall(r"`(kronik_[a-z0-9_]+)", text)) - metrics - crates)
+
+
+FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
+
+
+def unknown_flags(text, helps):
+    """The `--flags` of `text` that no help text of the actual CLI lists."""
+    known = {flag for help_text in helps for flag in FLAG.findall(help_text)}
+    return sorted(set(FLAG.findall(text)) - known)
 
 
 def actual_api(root):
@@ -543,12 +597,18 @@ def check(root, binary):
         (root / "SECURITY.md").read_text(),
         (root / "CHANGELOG.md").read_text(),
     ))
-    missing.extend("kronik.toml table: " + field for field in undocumented_config(
-        (root / "crates/kronik/src/config.rs").read_text(),
-        (root / "docs/guides/operations.md").read_text(),
-    ))
+    config_source = (root / "crates/kronik/src/config.rs").read_text()
+    guide = (root / "docs/guides/operations.md").read_text()
+    missing.extend("kronik.toml table: " + field for field in undocumented_config(config_source, guide))
+    missing.extend("Unknown [gateway] key: " + key
+                   for key in unknown_gateway_keys(config_source, guide, documentation(root)))
     cli_doc = sections((root / "docs/reference/cli.md").read_text())
     cli = cli_leaves(binary, root)
+    m25 = (root / "docs/design/m25-streaming-bodies.md").read_text()
+    missing.extend("Unknown M25 metric: " + name for name in unknown_metrics(
+        m25, (root / "crates/kronik-metrics/src/lib.rs").read_text(), workspace_crates(root)))
+    missing.extend("Unknown M25 flag: " + flag for flag in unknown_flags(
+        m25, [help_output(binary, command) for command in [[], *cli]]))
     examples = set()
     for command in cli:
         name = " ".join(command)
