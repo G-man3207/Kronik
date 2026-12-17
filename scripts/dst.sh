@@ -34,6 +34,10 @@ jobs="${2:-$(nproc)}"
 shift $(($# < 2 ? $# : 2))
 start="${seeds%..*}"
 end="${seeds#*..}"
+if ! [[ $seeds =~ ^(0|[1-9][0-9]*)\.\.[1-9][0-9]*$ ]] || ((start >= end)); then
+    echo "dst.sh: SEEDS must be A..B in decimal with A < B, not $seeds" >&2
+    exit 2
+fi
 
 harness="$(cargo test --locked --release -p kronik-sim --test dst --no-run --message-format=json |
     python3 -c '
@@ -63,6 +67,13 @@ if [ "$status" -ne 0 ]; then
     grep -h -B2 -A24 'violation\|nondeterminism\|ended after' "$logs"/shard-*.log | head -200 || true
 fi
 runs=$(cat "$logs"/shard-*.log | grep -cE '^[a-z-]+ +seed ' || true)
-failed=$(grep -h '^dst:' "$logs"/shard-*.log | sed -E 's/.*, ([0-9]+) failed.*/\1/' | awk '{ n += $1 } END { print n + 0 }')
+read -r reported named failed < <(
+    sed -nE 's/^dst: ([0-9]+) seeds x \[([^]]*)\], ([0-9]+) failed.*/\1 \2 \3/p' "$logs"/shard-*.log |
+        awk '{ seeds += $1; runs += $1 * (NF - 2); failed += $NF } END { print seeds + 0, runs + 0, failed + 0 }'
+)
 echo "dst.sh: seeds $seeds in $jobs processes ($*): $runs runs, $failed failed seeds, ${SECONDS} s; logs in $logs"
+if [ "$reported" -ne $((end - start)) ] || [ "$runs" -ne "$named" ] || [ "$runs" -eq 0 ]; then
+    echo "dst.sh: the shards reported $reported seeds of $((end - start)) and $runs runs of $named" >&2
+    status=1
+fi
 exit "$status"

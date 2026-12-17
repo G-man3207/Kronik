@@ -249,7 +249,7 @@ fn mutants(seeds: std::ops::Range<u64>) -> ExitCode {
 
 fn parse_range(s: &str) -> Option<std::ops::Range<u64>> {
     let (a, b) = s.split_once("..")?;
-    Some(a.parse().ok()?..b.parse().ok()?)
+    Some(a.parse().ok()?..b.parse().ok()?).filter(|r| !r.is_empty())
 }
 
 fn main() -> ExitCode {
@@ -284,7 +284,7 @@ fn main() -> ExitCode {
                     i += 1;
                 }
                 None => {
-                    eprintln!("--seeds needs A..B");
+                    eprintln!("--seeds needs A..B with A < B");
                     return ExitCode::FAILURE;
                 }
             },
@@ -369,6 +369,10 @@ fn main() -> ExitCode {
         .clone()
         .flat_map(|s| scenarios.iter().map(move |sc| (s, *sc)))
         .collect();
+    if runs.is_empty() {
+        eprintln!("dst: no run in seeds {seeds:?} x {scenarios:?}");
+        return ExitCode::FAILURE;
+    }
     for (seed, scenario) in runs {
         let r = run_checked(seed, config(seed, scenario), twice);
         println!("{scenario:<8} {}", r.line());
