@@ -17,6 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Body as _;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -29,6 +30,9 @@ use crate::{Api, ApiRequest};
 
 /// Largest API request body (a deploy carries the component as base64).
 pub const MAX_REQUEST: usize = 64 << 20;
+/// Request body bytes that one listener holds at once, across its
+/// connections: four bodies of the largest size (#1942).
+pub const MAX_IN_FLIGHT: usize = 4 * MAX_REQUEST;
 /// One maximum typed resume cursor plus bounded request headroom.
 pub const MAX_HEADER_BYTES: usize = 2 * kronik_fleet::events::MAX_CURSOR_BYTES + 8192;
 
@@ -160,14 +164,15 @@ pub fn bearer(headers: &hyper::HeaderMap) -> Result<Option<String>, ApiError> {
     }
 }
 
-/// Serves until the task is dropped, each connection a task; `mount`, if
-/// given, answers the requests to its path, or below it, instead of the JSON
-/// API.
+/// Serves until the task is dropped, each connection a task, all of them in
+/// one [`BodyBudget`]; `mount`, if given, answers the requests to its path,
+/// or below it, instead of the JSON API.
 pub async fn serve_with(
     listener: UnixListener,
     api: Arc<Api>,
     mount: Option<(&'static str, Mount)>,
 ) -> std::io::Result<()> {
+    let budget = BodyBudget::default();
     let mut failures = 0;
     loop {
         let stream = match listener.accept().await {
@@ -188,6 +193,7 @@ pub async fn serve_with(
             api.clone(),
             mount.clone(),
             None,
+            budget.clone(),
         ));
     }
 }
@@ -201,6 +207,7 @@ pub async fn serve_accepted(
     api: Arc<Api>,
     mount: Option<(&'static str, Mount)>,
 ) -> std::io::Result<()> {
+    let budget = BodyBudget::default();
     while let Some((stream, uid)) = conns.recv().await {
         let stream = match stream
             .set_nonblocking(true)
@@ -223,6 +230,7 @@ pub async fn serve_accepted(
             api.clone(),
             mount.clone(),
             None,
+            budget.clone(),
         ));
     }
     Err(std::io::Error::other("the API socket's acceptor stopped"))
@@ -230,7 +238,8 @@ pub async fn serve_accepted(
 
 /// The API and `mount` on TCP, where every request needs a bearer token;
 /// over TLS with `tls` (the gateway's certificate configuration). Serves
-/// until the task is dropped, with at most `max_connections` at once.
+/// until the task is dropped, with at most `max_connections` at once, all of
+/// them in one [`BodyBudget`].
 pub async fn serve_tcp(
     listener: TcpListener,
     api: Arc<Api>,
@@ -240,6 +249,7 @@ pub async fn serve_tcp(
 ) -> std::io::Result<()> {
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let budget = BodyBudget::default();
     let mut failures = 0;
     loop {
         // The semaphore is never closed.
@@ -256,11 +266,11 @@ pub async fn serve_tcp(
         };
         failures = 0;
         let identity = format!("tcp:{peer}");
-        let (api, mount) = (api.clone(), mount.clone());
+        let (api, mount, budget) = (api.clone(), mount.clone(), budget.clone());
         match &acceptor {
             None => {
                 tokio::spawn(async move {
-                    serve_connection(stream, identity, api, mount, None).await;
+                    serve_connection(stream, identity, api, mount, None, budget).await;
                     drop(slot);
                 });
             }
@@ -270,7 +280,9 @@ pub async fn serve_tcp(
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
                         .await
                     {
-                        Ok(Ok(tls)) => serve_connection(tls, identity, api, mount, None).await,
+                        Ok(Ok(tls)) => {
+                            serve_connection(tls, identity, api, mount, None, budget).await
+                        }
                         Ok(Err(e)) => {
                             tracing::debug!(%peer, error = %e, "API TLS handshake failed")
                         }
@@ -285,6 +297,7 @@ pub async fn serve_tcp(
 
 /// The outbound controller receives only this already captured ordinary credential.
 /// No remote header, cookie, request field or fresh post-handoff lookup selects identity.
+/// The controller opens one connection at a time, which has a [`BodyBudget`] of its own.
 pub async fn serve_fleet_connection(
     stream: tokio::io::DuplexStream,
     api: Arc<Api>,
@@ -296,7 +309,7 @@ pub async fn serve_fleet_connection(
     tokio::select! {
         biased;
         () = lifetime.cancelled() => {},
-        () = serve_connection(stream, "tcp:fleet".into(), api, mount, Some(captured)) => {},
+        () = serve_connection(stream, "tcp:fleet".into(), api, mount, Some(captured), BodyBudget::default()) => {},
     }
     Ok(())
 }
@@ -332,13 +345,91 @@ pub fn body_error(error: &(dyn std::error::Error + 'static), too_large: &str) ->
     )
 }
 
-/// One connection: HTTP/1.1 requests to the JSON API or to `mount`.
+/// The request body bytes that one listener holds at once, at most
+/// [`MAX_IN_FLIGHT`] across its connections (#1942).
+#[derive(Clone)]
+pub struct BodyBudget(Arc<tokio::sync::Semaphore>);
+
+impl Default for BodyBudget {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)))
+    }
+}
+
+impl BodyBudget {
+    /// `held` grown to `bytes`, or `UNAVAILABLE` when the listener's other
+    /// request bodies leave less than that.
+    fn hold(
+        &self,
+        held: Option<tokio::sync::OwnedSemaphorePermit>,
+        bytes: usize,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ApiError> {
+        let more = bytes.saturating_sub(held.as_ref().map_or(0, |held| held.num_permits()));
+        if more == 0 {
+            return Ok(held);
+        }
+        let permit = u32::try_from(more)
+            .ok()
+            .and_then(|more| self.0.clone().try_acquire_many_owned(more).ok())
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "request bodies on this listener are limited to {} MiB at once",
+                        MAX_IN_FLIGHT >> 20
+                    ),
+                )
+                .with_hint("Retry shortly, once the listener's other requests with large bodies have finished.")
+            })?;
+        Ok(Some(match held {
+            Some(mut held) => {
+                held.merge(permit);
+                held
+            }
+            None => permit,
+        }))
+    }
+}
+
+/// `body` read whole, at most `limit` bytes, and the share of `budget` it
+/// holds until that permit is dropped: its declared length before any of it
+/// is read, then whatever arrives beyond that. A body over `limit` is
+/// `PAYLOAD_TOO_LARGE` with `too_large`, at once when its length says so.
+/// One that does not fit in what the listener's other requests leave of
+/// `budget` is `UNAVAILABLE` before it is buffered (#1942).
+pub async fn read_body(
+    body: hyper::body::Incoming,
+    limit: usize,
+    too_large: &str,
+    budget: &BodyBudget,
+) -> Result<(Vec<u8>, Option<tokio::sync::OwnedSemaphorePermit>), ApiError> {
+    let declared = usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX);
+    if declared > limit {
+        return Err(ApiError::new(ErrorCode::PayloadTooLarge, too_large));
+    }
+    let mut held = budget.hold(None, declared)?;
+    let mut body = Limited::new(body, limit);
+    let (mut frames, mut length) = (Vec::<Bytes>::new(), 0);
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| body_error(&*e, too_large))?;
+        if let Ok(data) = frame.into_data() {
+            length += data.len();
+            held = budget.hold(held, length)?;
+            frames.push(data);
+        }
+    }
+    Ok((frames.concat(), held))
+}
+
+/// One connection: HTTP/1.1 requests to the JSON API or to `mount`, their
+/// bodies held in its listener's `budget`.
 async fn serve_connection<S>(
     stream: S,
     identity: String,
     api: Arc<Api>,
     mount: Option<(&'static str, Mount)>,
     trusted: Option<crate::CapturedRequest>,
+    budget: BodyBudget,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -348,6 +439,7 @@ async fn serve_connection<S>(
         let identity = identity.clone();
         let mount = mount.clone();
         let trusted = trusted.clone();
+        let budget = budget.clone();
         async move {
             let (mut parts, body) = req.into_parts();
             let identity_is_fleet = trusted.is_some();
@@ -416,9 +508,14 @@ async fn serve_connection<S>(
                     crate::event_stream::serve_page_captured(api, req, captured, incoming).await,
                 );
             }
+            let (limit, too_large) = if matches!(req.method.as_str(), "GET" | "HEAD") {
+                (0, "GET and HEAD requests take no body")
+            } else {
+                (MAX_REQUEST, "API request body exceeds its limit")
+            };
             let read = async {
-                let read = Limited::new(body, MAX_REQUEST).collect();
-                let read = if tcp {
+                let read = read_body(body, limit, too_large, &budget);
+                if tcp {
                     tokio::time::timeout(BODY_TIMEOUT, read)
                         .await
                         .map_err(|_| {
@@ -426,34 +523,29 @@ async fn serve_connection<S>(
                         })?
                 } else {
                     read.await
-                };
-                read.map_err(|e| body_error(&*e, "API request body exceeds its limit"))
+                }
             };
             let read = tokio::select! {
                 biased;
                 () = authority.cancelled() => return Ok(error_response(&ApiError::new(ErrorCode::Unauthenticated, "Request authority revoked while reading the body"))),
                 read = read => read,
             };
-            let body = match read {
-                Ok(body) => body.to_bytes(),
+            let (body, _held) = match read {
+                Ok(read) => read,
                 Err(error) => return Ok(error_response(&error)),
             };
             if let Err(error) = authority.check() {
                 return Ok(error_response(&error));
             }
             if mounted && let Some((_, mount)) = &mount {
-                return Ok(
-                    mount(captured, hyper::Request::from_parts(parts, Full::new(body))).await,
-                );
+                return Ok(mount(
+                    captured,
+                    hyper::Request::from_parts(parts, Full::new(Bytes::from(body))),
+                )
+                .await);
             }
             let r = api
-                .handle_admitted(
-                    ApiRequest {
-                        body: body.to_vec(),
-                        ..req
-                    },
-                    captured,
-                )
+                .handle_admitted(ApiRequest { body, ..req }, captured)
                 .await;
             Ok(response(r.status, r.content_type, r.body))
         }
@@ -621,20 +713,19 @@ mod body_tests {
         writer.await.unwrap();
         let text = String::from_utf8(answer).unwrap();
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
-        (
-            head[9..12].parse().unwrap(),
-            serde_json::from_str(body).unwrap(),
-        )
+        let body = if body.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(body).unwrap()
+        };
+        (head[9..12].parse().unwrap(), body)
     }
 
-    /// A body that ends before its length or its last chunk is a bad request
-    /// with hyper's reason, not "send less data"; one over the limit is still
-    /// too large, and a whole one still arrives (#1618).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_body_that_ends_early_is_a_bad_request_not_too_large() {
-        let data = tempfile::tempdir().unwrap();
+    /// The API on the connections sent to the returned channel, with `/echo`
+    /// answering each request with its body.
+    async fn serve_echo(data: &Path) -> Conns {
         let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
-        let node = kronik_sched::start_local(env, data.path(), Default::default())
+        let node = kronik_sched::start_local(env, data, Default::default())
             .await
             .unwrap();
         let api = Arc::new(Api::new(node));
@@ -645,7 +736,40 @@ mod body_tests {
             })
         });
         let (conns, rx) = tokio::sync::mpsc::channel(1);
-        let _server = tokio::spawn(serve_accepted(rx, api, Some(("/echo", echo))));
+        tokio::spawn(serve_accepted(rx, api, Some(("/echo", echo))));
+        conns
+    }
+
+    /// A connection whose request declares a body of `MAX_REQUEST` bytes and
+    /// sends none of it, returned once the listener asks for the body with
+    /// `100 Continue`.
+    async fn hold(conns: &Conns) -> tokio::net::UnixStream {
+        let (client, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
+        conns.send((accepted, 0)).await.unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut client = tokio::net::UnixStream::from_std(client).unwrap();
+        let head = format!(
+            "POST /echo HTTP/1.1\r\nHost: local\r\nExpect: 100-continue\r\n\
+             Content-Length: {MAX_REQUEST}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = [0; 25];
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client
+    }
+
+    /// A body that ends before its length or its last chunk is a bad request
+    /// with hyper's reason, not "send less data"; one whose declared length is
+    /// over the limit is too large before any of it is read, and a whole one
+    /// still arrives (#1618, #1942).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_that_ends_early_is_a_bad_request_not_too_large() {
+        let data = tempfile::tempdir().unwrap();
+        let conns = serve_echo(data.path()).await;
 
         let head = "POST /v1/actors/notes/n/messages HTTP/1.1\r\nHost: local\r\n\
                     Connection: close\r\n";
@@ -668,10 +792,8 @@ mod body_tests {
             assert!(!hint.contains("Send less data"), "{answer}");
         }
 
-        let mut oversized =
-            format!("{head}Content-Length: {}\r\n\r\n", MAX_REQUEST + 1).into_bytes();
-        oversized.resize(oversized.len() + MAX_REQUEST + 1, b'x');
-        let (status, answer) = send(&conns, oversized, false).await;
+        let oversized = format!("{head}Content-Length: {}\r\n\r\n", MAX_REQUEST + 1);
+        let (status, answer) = send(&conns, oversized.into_bytes(), false).await;
         assert_eq!(status, 413, "{answer}");
         assert_eq!(answer["error"]["code"], "PAYLOAD_TOO_LARGE", "{answer}");
 
@@ -683,5 +805,72 @@ mod body_tests {
         );
         let (status, answer) = send(&conns, request.into_bytes(), false).await;
         assert_eq!((status, answer), (200, serde_json::json!({"whole": true})));
+    }
+
+    /// GET and HEAD take no body on the buffered routes: one is refused with
+    /// `PAYLOAD_TOO_LARGE` instead of being buffered, at once when its length
+    /// is declared and at its first chunk otherwise (#1942).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_get_or_head_with_a_body_is_refused_before_it_is_buffered() {
+        let data = tempfile::tempdir().unwrap();
+        let conns = serve_echo(data.path()).await;
+        let health = "/v1/health HTTP/1.1\r\nHost: local\r\nConnection: close\r\n";
+        for request in [
+            format!("GET {health}Content-Length: 5\r\n\r\nhello"),
+            format!("GET {health}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+            format!("HEAD {health}Content-Length: 5\r\n\r\nhello"),
+        ] {
+            let (status, answer) = send(&conns, request.clone().into_bytes(), false).await;
+            assert_eq!(status, 413, "{request}: {answer}");
+            if request.starts_with("GET") {
+                assert_eq!(answer["error"]["code"], "PAYLOAD_TOO_LARGE", "{answer}");
+            }
+        }
+        let empty = format!("GET {health}Content-Length: 0\r\n\r\n");
+        let (status, answer) = send(&conns, empty.into_bytes(), false).await;
+        assert_eq!((status, &answer["status"]), (200, &serde_json::json!("ok")));
+    }
+
+    /// One listener holds at most `MAX_IN_FLIGHT` bytes of request bodies at
+    /// once, across its connections (#1942). A declared length counts before
+    /// any of the body arrives and a chunked body's chunks as they arrive, so
+    /// with the budget taken either is refused with `UNAVAILABLE` instead of
+    /// being buffered. A request without a body still runs, and a body is
+    /// taken again once a request that held the budget has ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listener_refuses_bodies_beyond_its_budget_until_one_ends() {
+        let data = tempfile::tempdir().unwrap();
+        let conns = serve_echo(data.path()).await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT / MAX_REQUEST {
+            held.push(hold(&conns).await);
+        }
+        let echo = "POST /echo HTTP/1.1\r\nHost: local\r\nConnection: close\r\n";
+        for request in [
+            format!("{echo}Transfer-Encoding: chunked\r\n\r\n1\r\n1\r\n0\r\n\r\n"),
+            format!("{echo}Expect: 100-continue\r\nContent-Length: 1\r\n\r\n"),
+        ] {
+            let (status, answer) = send(&conns, request.clone().into_bytes(), false).await;
+            assert_eq!(status, 503, "{request}: {answer}");
+            assert_eq!(answer["error"]["code"], "UNAVAILABLE", "{answer}");
+        }
+        let health = "GET /v1/health HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n";
+        assert_eq!(send(&conns, health.into(), false).await.0, 200);
+
+        drop(held.pop());
+        let one = format!("{echo}Content-Length: 1\r\n\r\n1");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match send(&conns, one.clone().into_bytes(), false).await {
+                (200, answer) => {
+                    assert_eq!(answer, serde_json::json!(1));
+                    break;
+                }
+                (503, _) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                (status, answer) => panic!("{status}: {answer}"),
+            }
+        }
     }
 }

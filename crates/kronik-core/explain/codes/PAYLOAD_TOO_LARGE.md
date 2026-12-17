@@ -1,5 +1,7 @@
 The request body or the message is larger than the limit, so it was rejected before any turn ran. Messages and state values are limited to 1 MiB each by default, and the limits can be set per actor type; the gateway and the API also limit the size of requests. This code exists, rather than `BAD_REQUEST`, because the request is otherwise valid: only its size is the problem.
 
+The API takes a request body of at most 64 MiB on the Unix socket, the TCP API and the TLS admin listener, and refuses a larger one at once when its `Content-Length` says so. A GET or HEAD request takes no body: one with a body gets this code before the body is read (ADR 0199), except from the routes that stream their answer, such as event streams and blob content, which leave it unread. Send it without one.
+
 For an actor type whose code imports `kronik:actor/blobs` (M25, the SDKs' blob API), an HTTP request body may be larger than a message: a body above the type's blob threshold becomes a blob, up to the type's upload size (64 MiB by default). A larger body gets this code, at once when its `Content-Length` says so, and the hint names the limit:
 
     kronik limits set media --upload-size 1Gi --reason "albums take camera originals"

@@ -185,6 +185,16 @@ $ kronik serve --api-listen 0.0.0.0:7443
 2026-10-25T05:51:41.350726Z ERROR kronik: kronik serve stopped error="server.api_listen = \"0.0.0.0:7443\" is not a loopback address and [tls] is off: bearer tokens would cross the network in the clear; turn TLS on or listen on 127.0.0.1"
 ```
 
+**Request bodies.** On the Unix socket, the TCP API and the TLS admin
+listener, a request body may be up to 64 MiB. A larger one is refused with
+413 `PAYLOAD_TOO_LARGE`, at once when its `Content-Length` says so, and so
+is a GET or HEAD with a body, which the routes that stream their answer
+(events and blob content) leave unread instead. Each listener holds at most
+256 MiB of request bodies at once, across its connections; a body that does
+not fit is refused with 503 `UNAVAILABLE` before it is buffered. Retry it
+once other large requests, such as deployments, have finished
+([ADR 0199](../adr/0199-request-body-budget.md)).
+
 **Metrics and health (M6).** With TLS, the admin address serves the embedded
 `/ui/`, the same-origin public `/v1` router, `/metrics` and `/healthz`, using
 the gateway certificate. Plain HTTP serves only `/metrics` and `/healthz`. A
