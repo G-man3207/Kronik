@@ -327,10 +327,11 @@ jobs:
           persist-credentials: false
           # The full history: two of the step's tests check it, that the
           # action commit the reference workflow pins is an ancestor of HEAD
-          # and that every contract snapshot is its release's, and a shallow
-          # checkout would skip them.
+          # and that every contract snapshot is its release's, and the step
+          # fails in a shallow checkout.
           fetch-depth: 0
 
-      # Python, PyYAML and curl come with the runner; the step runs no cargo.
+      # Python, PyYAML, shellcheck and curl come with the runner; the step
+      # fails without PyYAML or shellcheck, and it runs no cargo.
       - name: action
         run: scripts/ci.sh action

@@ -12,7 +12,7 @@ check below runs from the repository root; the tool requirements are in
 | `ci.sh` | Runs the CI steps locally, with the same commands as `ci.yml` |
 | `cargo-test-ran.sh` | `cargo-test-ran.sh FILTER [ARGS...]` runs `cargo test --locked ARGS FILTER` and fails unless a test whose name contains `FILTER` passed: a filter that matches nothing exits 0 (`ci.sh foreign` and `sdks`) |
 | `go-test-ran.sh` | `go-test-ran.sh [-run NAME[\|NAME...]] [ARGS...]` runs `go test -v ARGS`, with `-run '^(NAME\|...)$'` when names are given, and fails unless each named test passed, or without names a test passed, and when a test was skipped: a filter that matches nothing, a skip and a package without test files exit 0 (`ci.sh sdks`) |
-| `unittest-ran.sh` | `unittest-ran.sh [ARGS...]` runs `python3 -m unittest discover ARGS` and fails unless it ran a test and skipped none: a skip exits 0, and before Python 3.12 so does a discovery that finds no test (`ci.sh sdks`) |
+| `unittest-ran.sh` | `unittest-ran.sh [ARGS...]` runs `python3 -m unittest discover ARGS` and fails unless it ran a test and skipped none: a skip exits 0, and before Python 3.12 so does a discovery that finds no test (`ci.sh sdks` and `action`) |
 | `lib.sh` | Shell helpers that the other scripts and the demos source |
 | `check-ci-steps.py` | The workflow runs every default `ci.sh` step exactly once |
 | `check-comments.py` | `hygiene` rejects new implementation comments. Use `--list [PATH]` for review, `--stats [PATH]` for line counts and `--ratchet` to lower `comment-baseline.txt` after deletions ([ADR 0195](../docs/adr/0195-implementation-comment-ratchet.md)) |

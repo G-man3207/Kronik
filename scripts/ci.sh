@@ -672,10 +672,16 @@ step_ui() {
 # checksum-verified actionlint rather than silently skipping it.
 step_action() {
     local actionlint
+    python3 -c 'import yaml' 2>/dev/null ||
+        { echo "error: the action step needs PyYAML (Debian and Ubuntu: python3-yaml)" >&2; return 1; }
+    command -v shellcheck >/dev/null ||
+        { echo "error: the action step needs shellcheck (Debian and Ubuntu: shellcheck)" >&2; return 1; }
+    [ "$(git rev-parse --is-shallow-repository)" = false ] ||
+        { echo "error: the action step needs the full Git history, not a shallow clone: git fetch --unshallow --tags" >&2; return 1; }
     actionlint="$(scripts/install-actionlint.sh)"
     "$actionlint"
-    PATH="$(dirname "$actionlint"):$PATH" python3 -B -m unittest discover -v -s action/tests
-    python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'
+    PATH="$(dirname "$actionlint"):$PATH" PYTHONDONTWRITEBYTECODE=1 scripts/unittest-ran.sh -v -s action/tests
+    PYTHONDONTWRITEBYTECODE=1 scripts/unittest-ran.sh -s scripts/tests -p 'test_*.py'
     python3 -B scripts/e2e-release-signatures.py
 }
 
