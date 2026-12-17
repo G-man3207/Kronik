@@ -2069,11 +2069,20 @@ impl LogReader {
         Ok(())
     }
 
+    /// Reads records at known positions, keeping a segment open from one
+    /// read to the next ([`PositionReader`]).
+    pub fn position_reader(&self) -> PositionReader<'_> {
+        PositionReader {
+            log: self,
+            held: None,
+        }
+    }
+
     /// Reads the record at a known position.
     pub async fn read_at(&self, pos: Position) -> Result<Committed, LogError> {
         let path = self.dir.join(segment_name(pos.segment));
         let file = self.env.fs.open(path, OpenMode::Read).await?;
-        read_entry_at(file.as_ref(), pos).await
+        read_entry_at(file.as_ref(), pos, None).await
     }
 
     /// Reads the actual native header namespace and CRC-checked record from the
@@ -2095,18 +2104,62 @@ impl LogReader {
                 "native segment header mismatch at {pos:?}"
             )));
         }
-        let record = read_entry_at(file.as_ref(), pos).await?;
+        let record = read_entry_at(file.as_ref(), pos, None).await?;
         Ok((header.branch, record))
+    }
+}
+
+/// Reads records at the positions `state.db` gives, as
+/// [`LogReader::read_at`] does, but keeps the segment it read last open,
+/// with the length it had then, for the next read (#1947). A walk that reads
+/// each segment's records together, such as a history page newest first,
+/// opens each segment once, not once a record, and holds one file at a
+/// time, as `read_at` does.
+pub struct PositionReader<'a> {
+    log: &'a LogReader,
+    /// The segment read last: its start, its file and its length when opened.
+    held: Option<(Lsn, Arc<dyn File>, u64)>,
+}
+
+impl PositionReader<'_> {
+    /// The record at `pos`, which should be record `lsn`. When the held
+    /// segment does not have it there, because the writer appended it after
+    /// the open or a rewrite such as a reseal replaced the file, the segment
+    /// is opened again: the answer, errors included, is then
+    /// [`LogReader::read_at`]'s.
+    pub async fn read(&mut self, lsn: Lsn, pos: Position) -> Result<Committed, LogError> {
+        if let Some((segment, file, length)) = &self.held
+            && *segment == pos.segment
+            && let Ok(read) = read_entry_at(file.as_ref(), pos, Some(*length)).await
+            && read.lsn == lsn
+        {
+            return Ok(read);
+        }
+        let path = self.log.dir.join(segment_name(pos.segment));
+        let file = self.log.env.fs.open(path, OpenMode::Read).await?;
+        let length = file.len().await?;
+        let read = read_entry_at(file.as_ref(), pos, Some(length)).await;
+        self.held = Some((pos.segment, file, length));
+        read
     }
 }
 
 /// The length field never sizes a read past the end of the file: a damaged
 /// one is `STORAGE_CORRUPT`, not an allocation. A body over [`MAX_RECORD`]
 /// that is complete and passes its CRC reads (a release before 0.5 wrote it).
-async fn read_entry_at(file: &dyn File, pos: Position) -> Result<Committed, LogError> {
+/// `file_len` is the file's length when the caller took it, or `None` to
+/// take it here.
+async fn read_entry_at(
+    file: &dyn File,
+    pos: Position,
+    file_len: Option<u64>,
+) -> Result<Committed, LogError> {
     let head = file.read_at(pos.offset, ENVELOPE_LEN).await?;
     let len = u32_at(&head, 0).ok_or_else(|| corrupt("short entry header"))?;
-    let file_len = file.len().await?;
+    let file_len = match file_len {
+        Some(file_len) => file_len,
+        None => file.len().await?,
+    };
     let end = pos.offset.checked_add(ENVELOPE_LEN as u64 + u64::from(len));
     if end.is_none_or(|end| end > file_len) {
         return Err(corrupt(format!(

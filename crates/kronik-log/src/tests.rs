@@ -273,6 +273,96 @@ async fn native_positional_read_binds_the_actual_header_and_record() {
     ));
 }
 
+/// A walk by position newest first, as a history page reads, opens each
+/// segment and takes its length once, then reads each record's envelope and
+/// body: not an open and three calls for every record, as `read_at` makes
+/// (#1947).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_reader_opens_each_segment_once() {
+    let mut h = harness();
+    h.cfg.segment_max_bytes = 600;
+    let (log, _, mut rx) = h.open().await.unwrap();
+    let mut committed = Vec::new();
+    for i in 0..40 {
+        log.append(finished(&format!("k{i}"))).await.unwrap();
+        committed.push(rx.recv().await.unwrap());
+    }
+    drop(log);
+    let segments: std::collections::BTreeSet<Lsn> =
+        committed.iter().map(|c| c.pos.segment).collect();
+    assert!(
+        segments.len() > 2 && segments.len() * 4 < committed.len(),
+        "{segments:?}"
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let fs = hooked(h.env.fs.clone(), {
+        let calls = calls.clone();
+        move |call| {
+            calls.lock().unwrap().push(call.clone());
+            Then::Forward
+        }
+    });
+    let env = Env {
+        fs,
+        ..h.env.clone()
+    };
+    let reader = LogReader::new(env, h.cfg.dir.clone(), "main");
+    let mut positions = reader.position_reader();
+    for c in committed.iter().rev() {
+        let read = positions.read(c.lsn, c.pos).await.unwrap();
+        assert_eq!(
+            (read.lsn, read.pos, &read.record),
+            (c.lsn, c.pos, &c.record)
+        );
+    }
+    let calls = calls.lock().unwrap();
+    let count = |f: fn(&FsCall) -> bool| calls.iter().filter(|c| f(c)).count();
+    assert_eq!(count(|c| matches!(c, FsCall::Open(..))), segments.len());
+    assert_eq!(count(|c| matches!(c, FsCall::Len(_))), segments.len());
+    assert_eq!(
+        count(|c| matches!(c, FsCall::ReadAt { .. })),
+        2 * committed.len()
+    );
+    assert_eq!(calls.len(), 2 * segments.len() + 2 * committed.len());
+}
+
+/// A segment the reader holds changes: a record the writer appends after
+/// is read, not refused as past the end, and a rewrite such as a reseal,
+/// which moves the records after the one it changed, is opened again
+/// (#1947).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_reader_follows_a_held_segment_that_changed() {
+    let h = harness();
+    let (log, _, mut rx) = h.open().await.unwrap();
+    log.append(begin("a")).await.unwrap();
+    let first = rx.recv().await.unwrap();
+    let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main");
+    let mut positions = reader.position_reader();
+    positions.read(first.lsn, first.pos).await.unwrap();
+    log.append(finished("a")).await.unwrap();
+    let second = rx.recv().await.unwrap();
+    let read = positions.read(second.lsn, second.pos).await.unwrap();
+    assert_eq!(
+        (read.lsn, read.pos, &read.record),
+        (second.lsn, second.pos, &second.record)
+    );
+
+    drop(log);
+    let path = h.cfg.dir.join(segment_name(first.pos.segment));
+    let (lsn, offset) = rewrite_segment(&path, longer_id).unwrap().offsets[1];
+    let moved = Position {
+        segment: first.pos.segment,
+        offset,
+    };
+    assert_eq!(lsn, second.lsn);
+    assert_ne!(moved, second.pos);
+    let read = positions.read(lsn, moved).await.unwrap();
+    assert_eq!(
+        (read.lsn, read.pos, &read.record),
+        (second.lsn, moved, &second.record)
+    );
+}
+
 /// `fs`, recording the reads, `(offset, len)`, in `reads` and the syncs,
 /// `("dir", path)` and `("data", path)`, in `syncs`.
 fn recording(
