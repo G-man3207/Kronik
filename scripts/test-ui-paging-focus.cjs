@@ -124,6 +124,23 @@ function assertFocus(id, detail) {
     throw new Error(detail + ' active=' + (active && (active.id || active.tagName)) + ' tabindex=' + (node && node.getAttribute('tabindex')));
   }
 }
+function watchBusy(id) {
+  const node = document.getElementById(id);
+  const records = [];
+  const observer = new MutationObserver((list) => records.push(...list));
+  observer.observe(node, { attributeFilter: ['aria-busy'], attributeOldValue: true });
+  return () => {
+    records.push(...observer.takeRecords());
+    observer.disconnect();
+    return records.slice(1).map((record) => record.oldValue).concat(node.getAttribute('aria-busy'));
+  };
+}
+function assertLoaded(busy, message, detail) {
+  const values = busy();
+  if (JSON.stringify(values) !== '["true","false"]' || status() !== message) {
+    throw new Error(detail + ' aria-busy=' + JSON.stringify(values) + ' status=' + status());
+  }
+}
 async function inspect(path) {
   const reply = await fetch(path);
   if (!reply.ok) throw new Error(path + ' failed ' + reply.status + ' ' + await reply.text());
@@ -151,12 +168,16 @@ async function run() {
   await waitFor(() => status().includes('Dead letters loaded.'), 'dead letters');
   assertFocus('view-title', 'opening dead letters stole focus');
   if (!document.getElementById('deadletters-next')) throw new Error('next dead letters missing');
+  let busy = watchBusy('deadletter-list');
   await activate({ id: 'deadletters-next' });
   await waitFor(() => document.getElementById('deadletters-first') && document.getElementById('view-content').textContent.includes('dl50'), 'dead letter page 2');
   await assertRegion('deadletter-list', 'Dead letters', 'next dead letters dropped focus');
+  assertLoaded(busy, 'Loaded 1 dead letters.', 'next dead letters');
+  busy = watchBusy('deadletter-list');
   await activate({ id: 'deadletters-first' });
   await waitFor(() => document.getElementById('deadletters-next') && !document.getElementById('deadletters-first'), 'dead letter page 1');
   await assertRegion('deadletter-list', 'Dead letters', 'first dead letters dropped focus');
+  assertLoaded(busy, 'Loaded 50 dead letters.', 'first dead letters');
   await activate({ testid: 'deadletter-open' });
   await waitFor(() => document.getElementById('deadletter-detail').textContent.includes('Dead letter dl0'), 'dead letter detail');
   await assertRegion('deadletter-detail', 'Dead letter dl0', 'choosing a dead letter did not move focus');
@@ -164,12 +185,16 @@ async function run() {
   await waitFor(() => status().includes('History loaded.'), 'history again');
   assertFocus('view-title', 'opening history stole focus');
   if (!document.getElementById('actors-next')) throw new Error('next actors missing');
+  busy = watchBusy('actors');
   await activate({ id: 'actors-next' });
   await waitFor(() => document.getElementById('actors-first') && document.getElementById('view-content').textContent.includes('counter/a2'), 'actor page 2');
   await assertRegion('actors', 'Actors', 'next actors dropped focus');
+  assertLoaded(busy, 'Loaded 1 actors.', 'next actors');
+  busy = watchBusy('actors');
   await activate({ id: 'actors-first' });
   await waitFor(() => document.getElementById('actors-next') && !document.getElementById('actors-first'), 'actor page 1');
   await assertRegion('actors', 'Actors', 'first actors dropped focus');
+  assertLoaded(busy, 'Loaded 2 actors.', 'first actors');
   await activate({ testid: 'actor-open' });
   await waitFor(() => status().includes('Loaded 1 turns.'), 'actor history');
   await assertRegion('actor-history', 'Actor history: counter/a0', 'choosing an actor did not move focus');

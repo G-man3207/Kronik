@@ -544,9 +544,17 @@
       const query = new URLSearchParams({ limit: "50" });
       if (filter) query.set("kind", filter);
       if (after) query.set("after", after);
-      const data = await request(`/v1/actors?${query}`, { signal }).catch((error) => { if (current === loads) throw error; });
+      actors.setAttribute("aria-busy", "true");
+      const data = await request(`/v1/actors?${query}`, { signal }).catch((error) => {
+        if (current !== loads) return;
+        actors.setAttribute("aria-busy", "false");
+        throw error;
+      });
       if (current !== loads) return;
-      if (after && !data.actors.length) return noFurther(actors, "actors-next", "Actors in kind/key order");
+      actors.setAttribute("aria-busy", "false");
+      const end = after && !data.actors.length;
+      $("status").textContent = end ? "No further actors." : `Loaded ${data.actors.length} actors.`;
+      if (end) return noFurther(actors, "actors-next", "Actors in kind/key order");
       const restore = keepSectionFocus(actors);
       actors.replaceChildren(heading(actors, "Actors"));
       table(actors, "Actors in kind/key order", [
@@ -865,13 +873,21 @@
     let loads = 0;
     // Only the latest load fills the list, selects from it or reports a
     // failure: an older page would undo a resend's reload (#1364, #1720).
-    async function load(after) {
+    async function load(after, quiet) {
       const current = ++loads;
       const query = new URLSearchParams({ limit: "50" });
       if (after) query.set("after", after);
-      const data = await request(`/v1/dead-letters?${query}`, { signal }).catch((error) => { if (current === loads) throw error; });
+      listing.setAttribute("aria-busy", "true");
+      const data = await request(`/v1/dead-letters?${query}`, { signal }).catch((error) => {
+        if (current !== loads) return;
+        listing.setAttribute("aria-busy", "false");
+        throw error;
+      });
       if (current !== loads) return;
-      if (after && !data.dead_letters.length) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
+      listing.setAttribute("aria-busy", "false");
+      const end = after && !data.dead_letters.length;
+      if (!quiet) $("status").textContent = end ? "No further dead letters." : `Loaded ${data.dead_letters.length} dead letters.`;
+      if (end) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
       const restore = keepSectionFocus(listing);
       listing.replaceChildren(heading(listing, "Dead letters"));
       table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => select(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", (letter) => turnLink(letter.resent_as)]], data.dead_letters);
@@ -907,7 +923,7 @@
         select(letter, false);
         restore();
       }
-      await load();
+      await load(undefined, true);
     };
     selected.append(element("p", "Select a dead letter to review and resend it."));
     await load();
