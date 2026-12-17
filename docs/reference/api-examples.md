@@ -42,9 +42,10 @@ A blob's bytes, streamed through the secret output matcher (`kronik blobs
 get`), with their exact `Content-Length`; `X-Kronik-Blob-Size` is the blob's
 own size. `offset` and `len` select a part of that output, which is the
 blob's own bytes when it holds no secret value. A subject's blob needs
-`pii:read`. The answer starts once the daemon has read the blob once, to
-count and check it; a transfer that stops before `Content-Length` is a
-failure.
+`pii:read`. The answer starts once the daemon has read the blob up to the
+end of the part, to count and check it. A part of at most 1 MiB is sent
+from that read; a larger one is read again as it is sent. A transfer that
+stops before `Content-Length` is a failure.
 
 ```http
 GET /v1/blobs/b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9/content HTTP/1.1
