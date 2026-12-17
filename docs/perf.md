@@ -2046,6 +2046,75 @@ record's position reads nothing before it and still checks the CRC of the
 records it reads, and one from a position that does not hold the record
 reads the segment from its start.
 
+## A blob download read twice (issue #1949)
+
+`GET /v1/blobs/{hash}/content`, behind `kronik blobs get`, answers with the
+exact `Content-Length` of the blob as the secret output matcher scrubs it.
+It read the whole blob to count that length and then read it again to send
+it: each pass read every frame, checked its CRC or opened its seal, and
+scrubbed it. A part named by `offset` and `len` was counted the same way,
+so 64 KiB at the start of a 100 MiB blob read all its 1 600 frames before
+it sent a byte. Each request also built the output matcher from the whole
+secret inventory twice, once for each pass.
+
+A download now uses the matcher the node keeps for its certified inventory
+(#1914), which both passes share without building it. The counting pass
+stops at the frame that completes the part, and it keeps a part of at most
+1 MiB, which is then sent without a second pass. A larger part, and so a
+whole blob larger than 1 MiB, is still read again as it is sent: the
+response keeps its exact `Content-Length`, and a frame that fails then
+still cuts the body short of it. What a download holds still does not grow
+with the blob: the part it keeps is at most 1 MiB.
+
+### Results (2026-12-17)
+
+Release builds of `main` at `5d717095` and of the same commit with the
+change, on a machine of the gate machine's type (AMD EPYC Genoa, 4 vCPU). A
+throwaway test had the `media` guest write blobs of 10 MiB and 100 MiB,
+which hold no secret value, on ext4, registered 100 secrets and timed
+downloads through the API after a first one: the whole blob 11 times, and
+64 KiB at its start, in its middle and at its end 51 times each. Each time
+is a median, the CPU time is the process's user and system time per
+request, and the range is that of three alternating runs. The frame reads,
+the reads of the blob's file after its header, were the same in every run.
+
+| Download | Frame reads before | Frame reads after | Time before | Time after | CPU before | CPU after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 MiB, whole | 320 | 320 | 194 to 205 ms | 194 to 219 ms | 195 to 208 ms | 195 to 221 ms |
+| 10 MiB, 64 KiB at the start | 162 | 2 | 101 to 103 ms | 1.6 to 1.7 ms | 101 to 103 ms | 1.6 to 1.8 ms |
+| 10 MiB, 64 KiB in the middle | 242 | 82 | 151 to 152 ms | 51 to 61 ms | 151 to 152 ms | 51 to 61 ms |
+| 10 MiB, 64 KiB at the end | 320 | 160 | 199 to 204 ms | 99 to 122 ms | 200 to 204 ms | 99 to 121 ms |
+| 100 MiB, whole | 3 200 | 3 200 | 1.99 to 2.01 s | 1.97 to 2.27 s | 1.99 to 2.00 s | 1.98 to 2.26 s |
+| 100 MiB, 64 KiB at the start | 1 602 | 2 | 0.97 to 1.00 s | 1.6 to 2.2 ms | 0.96 to 0.99 s | 1.6 to 2.2 ms |
+| 100 MiB, 64 KiB in the middle | 2 402 | 802 | 1.45 to 1.55 s | 487 to 592 ms | 1.45 to 1.54 s | 485 to 590 ms |
+| 100 MiB, 64 KiB at the end | 3 200 | 1 600 | 1.94 to 2.02 s | 0.98 to 1.20 s | 1.93 to 2.01 s | 0.97 to 1.19 s |
+
+Each download built two matchers before the change and none after it: the
+first download under the inventory built the one the node keeps. The
+second run with the change was the slowest of the three in every case,
+which widens its ranges. A whole download of a blob larger than 1 MiB still
+reads it twice and takes as long as before: the two matchers it no longer
+builds took little next to its frames.
+
+With 1 000 secrets, in two alternating runs on a second machine of the same
+type, 64 KiB at the start of the 10 MiB blob took 111 to 112 ms before the
+change and 9.3 ms after it, and at the start of the 100 MiB blob 0.98 to
+1.01 s and 9.9 to 10.0 ms. A request still takes a snapshot of the
+inventory and checks it against the secret store, as it did before the
+change, and that grows with the inventory: about 8 ms more for 1 000
+secrets than for 100.
+
+`crates/kronik-api/tests/blob_content.rs` counts the matchers with
+kronik-effects' `test-util` counter and the frame reads through the test
+`Env`'s file system: fifty downloads under one inventory build one matcher.
+In a blob of 31 frames, the first 16 bytes read at most the first two
+frames and the last 16 bytes each frame once, and the whole blob, which is
+larger than 1 MiB, reads each frame twice. Every part, kept or sent by a
+second pass, is that part of the whole output, and a frame that fails in
+the second pass leaves the body short of its `Content-Length`.
+`crates/kronik-effects/src/http.rs` checks that streams over a shared
+matcher scrub as its source does and count their own values.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
