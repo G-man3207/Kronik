@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik cluster token` takes a `--ttl-minutes` of 1 to 525600, a year
+  (#1955).** The option had no range. `--ttl-minutes 0` printed a token
+  that had already expired and exited 0, so the mistake showed only when
+  `cluster join` refused the token. A value too large for the expiry
+  wrapped to an unintended one, or panicked in a debug build:
+  `--ttl-minutes 307445734561826` gave a token valid for 8 seconds. Any
+  other value is now an invalid argument (exit 2), and no token is
+  printed; `--ttl-minutes 0` says `0 is not in 1..=525600`. See
+  [kronik cluster token](docs/reference/cli.md#kronik-cluster-token).
+
 - **The admin UI names the sections it moves focus to, and its lists say
   when they load and what they loaded (#1954).** Paging the actor or
   dead-letter list and choosing an actor or a dead letter moved keyboard
