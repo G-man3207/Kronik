@@ -487,7 +487,11 @@ on the form. A real approve, promote or resend that succeeds leaves its
 form done: the button stays disabled, the note under it says what was done,
 and focus moves to the result's heading, so the next Enter does not send it
 again. A refused one is not done: the refusal is shown, and the form can be
-submitted again. A real
+submitted again. A resend that succeeds also reloads the Dead letters list,
+which then shows its new turn. When that reload fails, its error is shown and
+takes focus, and the resend stays done: its result, its note and the status
+line still say that it completed, and nothing says that it failed or may have
+been sent. Refresh during that reload cancels it and shows no error. A real
 promotion's button names the proposal and says production will change, and
 that warning is part of the button's description. Neither Approve nor Promote
 is offered while the proposal is running or has failed: there is no diff to

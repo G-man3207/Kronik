@@ -198,17 +198,17 @@
     parent.append(element("p", message, { class: "notice" }));
   }
 
-  function report(error) {
+  function report(error, status = "Operation failed. See the error above.") {
     if (error.name === "AbortError") return;
     const box = $("error");
     box.textContent = error.message || "The operation failed.";
     box.hidden = false;
     box.focus();
-    $("status").textContent = "Operation failed. See the error above.";
+    $("status").textContent = status;
   }
 
-  async function perform(action) {
-    try { await action(); } catch (error) { report(error); }
+  async function perform(action, status) {
+    try { await action(); } catch (error) { report(error, status); }
   }
 
   function clearAuth() {
@@ -434,7 +434,7 @@
           if (!body.dry_run) {
             completed = true;
             explanation.textContent = options.done;
-            if (onSuccess) await onSuccess(data);
+            if (onSuccess) await perform(() => onSuccess(data), `${label} completed.`);
           }
         } catch (error) {
           // A real request without an answer may have changed production, so

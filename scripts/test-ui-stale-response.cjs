@@ -47,7 +47,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
+const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations } = require('./test-ui-common.cjs');
 
 // Records each response body the app has read, once read: everything the
 // app does with it runs in the same task, before the next CDP evaluate.
@@ -176,6 +176,7 @@ async function main() {
     if (reply.exceptionDetails) throw new Error(`${expression.slice(0, 60)}: ${JSON.stringify(reply.exceptionDetails)}`);
     return reply.result.value;
   };
+  const violations = () => axeViolations(page.send);
   async function until(what, check, detail) {
     let last = null;
     for (const start = Date.now(); Date.now() - start < 8000; await sleep(20)) {
@@ -593,6 +594,33 @@ async function main() {
     await post.release();
     assert.deepEqual(await until(REPORT, (x) => !x.hidden, 'a resend whose answer was lost after Refresh'), { ...LOST_REPORT, status: `Dead letters loaded. ${LOST}. ${REFRESH} See the error above.` });
     assert.equal((await evaluate(READ('deadletter-list'))).rows[20][4], '—');
+    await openLetter('dl021');
+    const cancelled = hold('GET /v1/dead-letters?limit=50');
+    await resendNow();
+    await cancelled.arrived;
+    await press(`document.getElementById('refresh-button')`);
+    await shown('deadletter-list', (x) => x.rows?.[21]?.[4] === resent.get('dl021'), 'Refresh during the reload after a resend on screen');
+    cancelled.release();
+    assert.deepEqual(await evaluate(REPORT), { error: '', hidden: true, status: 'Dead letters loaded.', focus: 'view-title' }, 'Refresh during the reload after a resend on screen reported the resend');
+    const RESEND = `(() => ({
+      result: [...document.querySelectorAll('#resend-result h3, #resend-result [data-testid="turn-open"]')].map((node) => node.textContent),
+      explanation: document.getElementById('resend-scope').textContent,
+      disabled: document.getElementById('resend-button').disabled,
+    }))()`;
+    for (const [letter, failure, error] of [
+      ['dl022', () => failing('GET /v1/dead-letters?limit=50', 'the reload after a resend on screen'), 'INTERNAL\nSynthetic failure of the reload after a resend on screen.'],
+      ['dl023', () => drop('GET /v1/dead-letters?limit=50'), 'The API could not be reached. Check the connection and try again.'],
+    ]) {
+      await openLetter(letter);
+      const reload = failure();
+      await resendNow();
+      await reload.arrived;
+      reload.release();
+      v = await until(REPORT, (x) => !x.hidden, `the failed reload after the resend of ${letter}`);
+      assert.deepEqual(v, { error, hidden: false, status: 'Resend dead letter completed.', focus: 'error' }, `the failed reload changed the report of the resend of ${letter}`);
+      assert.deepEqual(await evaluate(RESEND), { result: ['Resend dead letter result', resent.get(letter)], explanation: 'This input has been resent. Select its new turn to inspect the outcome.', disabled: true }, `the failed reload changed the result of the resend of ${letter}`);
+      assert.deepEqual(await violations(), [], `WCAG violations with the result of the resend of ${letter} and the error of its reload`);
+    }
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}
