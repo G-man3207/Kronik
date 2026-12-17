@@ -44,6 +44,29 @@ fn last_deployment(p: &Proc) -> (u64, pb::Deployment) {
     p.node.store().db().deployments().unwrap().pop().unwrap()
 }
 
+/// Asserts that the index of the fork log in `log` holds its `turns` turns,
+/// up to `next_lsn`, and the length of its newest segment, so that a fork
+/// turn or trace reads through it (#1950).
+fn assert_indexed(log: &std::path::Path, next_lsn: u64, turns: i64) {
+    let index = rusqlite::Connection::open_with_flags(
+        log.join("turns.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (next, segment, len): (i64, i64, i64) = index
+        .query_row("SELECT next_lsn, segment, len FROM log_end", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(next as u64, next_lsn);
+    let count: i64 = index
+        .query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, turns);
+    let newest = log.join(kronik_log::segment_name(segment as u64));
+    assert_eq!(std::fs::metadata(newest).unwrap().len(), len as u64);
+}
+
 /// Issue #90: the default window is one hour of logical time back from the
 /// newest root input, not from HEAD. Two quiet hours (a deployment advances
 /// HEAD but is not a root input) must not make the default proposal empty.
@@ -179,6 +202,11 @@ fn promote_runs_catch_up_switches_code_and_rollback_restores_it() {
         p.rt.block_on(props.fork_turn(&prop.id, first + 15))
             .unwrap()
             .is_none()
+    );
+    assert_indexed(
+        &dir.path().join("branches").join(&prop.id).join("log"),
+        first + 15,
+        15,
     );
     // Every fork turn ran the proposed code — the five catch-up turns at
     // first+10..=first+14 included: each carries the new component's code

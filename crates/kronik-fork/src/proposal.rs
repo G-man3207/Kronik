@@ -37,6 +37,7 @@ use crate::{CodeEntry, fork_kinds, markdown, sample};
 mod copies;
 pub mod preview;
 mod rebase;
+mod turn_index;
 pub use rebase::{RebaseDone, RebaseInfo, RebaseRequest};
 
 /// A failed lifecycle attempt keeps its intent and original error.
@@ -687,8 +688,9 @@ impl Proposals {
         // cannot delete the subject's keys between the tombstone check and
         // the key version a sample's seal creates (ADR 0123 §7).
         let fence = self.node.fork_seal_fence().await;
-        let mut out = Vec::new();
+        let mut trees = Vec::new();
         for tree in live.trees.iter().filter(|t| roots.contains(&t.root_lsn)) {
+            let mut lines = Vec::new();
             for t in &tree.turns {
                 // Sealed like production's log: the fork's turns hold the
                 // values it revealed (m8-privacy §5).
@@ -696,19 +698,15 @@ impl Proposals {
                 self.node
                     .seal_fork_record_fenced(&fence, &mut record, self.fork_born(t))
                     .await?;
-                let line = serde_json::json!({
-                    "id": t.id,
-                    "root_lsn": tree.root_lsn,
-                    "record": base64::engine::general_purpose::STANDARD.encode(match &record {
-                        Record::TurnRecord(r) => r.encode_to_vec(),
-                        _ => Vec::new(),
-                    }),
-                });
-                out.extend(line.to_string().into_bytes());
-                out.push(b'\n');
+                let bytes = match &record {
+                    Record::TurnRecord(r) => r.encode_to_vec(),
+                    _ => Vec::new(),
+                };
+                lines.extend(turn_index::isolated_line(&t.id, tree.root_lsn, &bytes));
             }
+            trees.push((tree.root_lsn, lines));
         }
-        write_atomic(&self.dir(id).join("isolated.jsonl"), &out)?;
+        turn_index::write_isolated(&self.dir(id), &trees)?;
         drop(fence);
         Ok(())
     }
@@ -725,8 +723,9 @@ impl Proposals {
             return Ok(None);
         }
         if let Some((_, root, _)) = isolated_id(turn_id) {
-            let path = self.dir(fork).join("isolated.jsonl");
-            let Ok(text) = std::fs::read_to_string(path) else {
+            let Some(text) =
+                turn_index::isolated_lines(self.node.env(), &self.dir(fork), root).await
+            else {
                 return Ok(None);
             };
             let mut turns = Vec::new();
@@ -753,6 +752,10 @@ impl Proposals {
         let Ok(lsn) = rest.parse::<Lsn>() else {
             return Ok(None);
         };
+        let dir = self.dir(fork).join("log");
+        if let Some(tree) = turn_index::tree(self.node.env(), &dir, fork, lsn).await {
+            return Ok(tree);
+        }
         let Some(target) = self.fork_turn(fork, lsn).await? else {
             return Ok(None);
         };
@@ -761,7 +764,6 @@ impl Proposals {
             .as_ref()
             .map(|k| k.root.clone())
             .unwrap_or_default();
-        let dir = self.dir(fork).join("log");
         let reader = kronik_log::LogReader::new(self.node.env().clone(), dir, fork);
         let mut turns = Vec::new();
         reader
@@ -1249,10 +1251,10 @@ impl Proposals {
         if records.is_empty() {
             return Ok(());
         }
-        let mut cfg = kronik_log::LogConfig::new(dir, id);
+        let mut cfg = kronik_log::LogConfig::new(dir.clone(), id);
         cfg.group_commit_window = self.node.group_commit_window();
         cfg.first_lsn = live.index.fork_lsn + 1;
-        let (committed, _) = tokio::sync::mpsc::unbounded_channel();
+        let (committed, mut appended) = tokio::sync::mpsc::unbounded_channel();
         let (fatal, _) = tokio::sync::oneshot::channel();
         let (log, opened) = kronik_log::Log::open(self.node.env(), cfg, committed, fatal)
             .await
@@ -1280,6 +1282,13 @@ impl Proposals {
             live.logged_to = last;
         }
         drop(fence);
+        let mut written = Vec::new();
+        while let Ok(c) = appended.try_recv() {
+            written.push(c);
+        }
+        if let Err(e) = turn_index::add_log(&dir, live.index.fork_lsn + 1, &written) {
+            tracing::warn!(fork = %id, error = %e, "the fork's turn index was not updated; its turns are read by scanning its log");
+        }
         Ok(())
     }
 
@@ -1294,6 +1303,9 @@ impl Proposals {
         let dir = self.dir(fork).join("log");
         if !dir.exists() {
             return Ok(None);
+        }
+        if let Some(turn) = turn_index::turn(self.node.env(), &dir, fork, lsn).await {
+            return Ok(turn);
         }
         let reader = kronik_log::LogReader::new(self.node.env().clone(), dir, fork);
         let mut out = None;
