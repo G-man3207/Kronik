@@ -1006,7 +1006,11 @@ acceptance scripts at the end of the list with the commands below. It does not r
   60 cycles.
 - **DST:** the `dst-seeds` and `dst-relay-ts` jobs run
   `scripts/dst.sh [SEEDS] [JOBS] [harness options]`; it drives kronik-sim's
-  harness over a range of seeds, split across processes.
+  harness over a range of seeds, split across processes. `SEEDS` is `A..B`
+  with A < B, and the harness's `--seeds` refuses an empty range too. The
+  script fails unless the shards report every seed of the range and a run
+  of each seed in each of their scenarios, so a shard that ran fewer seeds
+  or runs than it was given fails the run (#1960).
   - `--twice` runs every seed twice and compares the traces.
   - `--scenario wasi-http`, part of the default, is the effects workload
     through `wasi:http` (ADR 0070). It replays every run's log.
@@ -1030,8 +1034,11 @@ acceptance scripts at the end of the list with the commands below. It does not r
   groups on simulated disks), `tests/shards.rs` and
   `tests/shard_connections.rs` over a range of seeds, split across
   processes. `KRONIK_SIM_SEEDS=A..B` gives one of them a range and
-  `KRONIK_SIM_SEED=N` one seed. A replica that answers an append before its
-  fsync, a planted bug, must fail `tests/cluster.rs` in its first 16 seeds.
+  `KRONIK_SIM_SEED=N` one seed. The script refuses an empty range and fails
+  unless each of the three simulations reports every seed of it, so a
+  simulation that a filter or a rename leaves out fails the run (#1960). A
+  replica that answers an append before its fsync, a planted bug, must fail
+  `tests/cluster.rs` in its first 16 seeds.
 - **DST long run:** the `dst-long` job runs
   `cargo test --release -p kronik-sim --test dst -- --long 1000000 --twice`.
   This runs the counter workload as one run of at least 1 000 000 executor

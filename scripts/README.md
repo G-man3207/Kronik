@@ -20,8 +20,8 @@ check below runs from the repository root; the tool requirements are in
 | `check-doc-surface.py` | The CLI, API, WIT and error catalog have examples, and the security model matches the released isolation levels and cluster |
 | `check-book-links.py` | Internal links and anchors in the built book resolve |
 | `unsafe-allowlist.txt` | The files that may contain `unsafe` code, each with a reason (`ci.sh hygiene`) |
-| `dst.sh` | Deterministic simulation at the Definition of done's scale |
-| `cluster-sim.sh` | kronik-sim's cluster simulations over a range of seeds |
+| `dst.sh` | Deterministic simulation at the Definition of done's scale: refuses an empty seed range and fails unless the shards report every seed of the range and a run of each seed in each scenario |
+| `cluster-sim.sh` | kronik-sim's cluster simulations over a range of seeds: refuses an empty seed range and fails unless each of the three simulations reports every seed of it |
 | `tests/` | Unit tests for these scripts (`ci.sh action`) |
 
 ## Building

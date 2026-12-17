@@ -27,6 +27,10 @@ seeds="${1:-0..200}"
 jobs="${2:-$(nproc)}"
 start="${seeds%..*}"
 end="${seeds#*..}"
+if ! [[ $seeds =~ ^(0|[1-9][0-9]*)\.\.[1-9][0-9]*$ ]] || ((start >= end)); then
+    echo "cluster-sim.sh: SEEDS must be A..B in decimal with A < B, not $seeds" >&2
+    exit 2
+fi
 # Slices small enough that the heaviest simulation (shards, about 2 s a
 # seed) spreads over every process.
 slice=20
@@ -69,4 +73,9 @@ fi
 # A seed's summary line; the first of a slice follows libtest's test name.
 seeded=$(cat "$logs"/*.log | grep -cE '^(test [a-z_]+ \.\.\. )?seed [0-9]+: [0-9a-z]' || true)
 echo "cluster-sim.sh: seeds $seeds of 3 simulations in $jobs processes: $seeded seeds reported, ${SECONDS} s; logs in $logs"
+expected=$((3 * (end - start)))
+if [ "$seeded" -ne "$expected" ]; then
+    echo "cluster-sim.sh: the simulations reported $seeded seeds of $expected" >&2
+    status=1
+fi
 exit "$status"
