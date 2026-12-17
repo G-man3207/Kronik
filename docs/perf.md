@@ -1949,6 +1949,56 @@ after it none, and an audit event with a reason, a target and three detail
 fields builds one. Fifty audit events, fifty token creations, fifty scrapes
 and fifty pushes under one inventory build one each.
 
+## A segment open per turn of a history or a trace (issue #1947)
+
+`GET /v1/actors/{kind}/{key}/history`, behind `kronik history`, and
+`GET /v1/turns/{id}/trace`, behind `kronik trace`, read each turn at the
+position `state.db` gives it. Every read opened the turn's segment, read
+the entry's envelope, took the file's length and read the body: four trips
+to the blocking pool, the open among them. A page of 100 turns made 400,
+and a history filtered to one connection, which reads up to 5 000 turns,
+20 000. A trace did the same for its turn and every turn of its causal
+tree, and looked each one up in `state.db` again first.
+
+A request now reads through one `PositionReader`, which keeps the segment
+it read last open, with the length it had then: one open and one length
+per segment, then two reads per turn. History reads newest first across
+its pages, and a trace reads the turns in its turn's segment first and
+then the others in log order, so each comes to a segment once.
+
+### Results (2026-12-17)
+
+Release builds of `main` at `d06533fa` and of the same commit with the
+change, on a machine of the gate machine's type (AMD EPYC Genoa, 4 vCPU). A
+throwaway test wrote 6 000 turns of one actor, each with a 200-byte state
+write, 500 to a segment, on ext4, started a node over them and timed the
+requests. Each time is the median of 31 requests after the first, and the
+range is that of three alternating runs. The calls are those of one
+request on segment files.
+
+| | Before | After |
+| --- | ---: | ---: |
+| A history page of 100 turns in one segment: opens, lengths, reads | 100, 100, 200 | 1, 1, 200 |
+| The same page: time | 7.0 to 9.9 ms | 3.6 to 4.3 ms |
+| A history filtered to a connection, 5 000 turns in 10 segments: opens, lengths, reads | 5 000, 5 000, 10 000 | 10, 10, 10 000 |
+| The same history: time | 334 to 358 ms | 160 to 170 ms |
+| A trace of a tree of 4 turns in one segment: opens | 5 | 1 |
+| The same trace: time | 0.38 to 0.71 ms | 0.25 to 0.33 ms |
+| A trace of a tree of 998 turns in 12 segments: opens | 999 | 12 |
+| The same trace: time | 70 to 82 ms | 34 to 39 ms |
+
+Each read that remains, a turn's envelope and then its body, is still a
+trip to the blocking pool: about 16 µs each here, and most of what the
+scan of 5 000 turns still takes.
+
+`crates/kronik-api/tests/positional_reads.rs` counts the same calls through
+the test `Env`'s file system: a page of 100 turns across two segments, a
+history filtered to a connection that reads 5 000 turns and a trace whose
+turn is in a later segment than its root each open every segment they read
+once and take its length once, and read each turn twice.
+`crates/kronik-log/src/tests.rs` checks the reader alone, and that it reads
+a turn appended to the segment it holds and one a rewrite moved.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

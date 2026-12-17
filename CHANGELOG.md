@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik history` and `kronik trace` open each log segment once, not
+  once per turn (#1947).** `GET /v1/actors/{kind}/{key}/history` and
+  `GET /v1/turns/{id}/trace` read each turn at the position `state.db`
+  gives it, and every read opened the turn's segment and made three more
+  trips to the blocking pool: the entry's envelope, the file's length and
+  the body. A page of 100 turns made 400, and a history filtered to one
+  connection, which reads up to 5,000 turns, made 20,000. A request now
+  keeps the segment it read last open for the next turn: one open and one
+  length per segment, then two reads per turn. A trace reads the turns in
+  its turn's segment first, then the rest in log order. A held segment that
+  does not have the turn where `state.db` says, because the writer appended
+  it since or a reseal replaced the file, is opened again, so the turns
+  and the errors are the same as before.
+
 - **The start and `kronik upgrade check` no longer take an unreadable
   `state.db` applied LSN as 0 (#1946).** Before the store opens, the start
   reads the applied LSN in `state.db` to ask whether the log still reaches

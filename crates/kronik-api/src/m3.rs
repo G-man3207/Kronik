@@ -643,10 +643,13 @@ impl Api {
         self.main_trace(id, pii).await
     }
 
-    /// The part of the causal tree held in this shard's log and index.
+    /// The part of the causal tree held in this shard's log and index. One
+    /// reader reads the turn, then the tree's turns in the segment it holds
+    /// and the others in log order, so it opens each segment once (#1947).
     pub(super) async fn main_trace(&self, id: &str, pii: bool) -> Result<ApiResponse> {
         let lsn = self.turn_id(id)?;
-        let c = match self.node.read_record(lsn).await? {
+        let mut log = self.node.reader().position_reader();
+        let c = match self.node.read_record_in(&mut log, lsn).await? {
             Some(c) => c,
             None => return Err(self.missing_turn(id, lsn).await),
         };
@@ -660,15 +663,19 @@ impl Api {
             .causal_key
             .as_ref()
             .ok_or_else(|| internal("turn without causal key"))?;
-        let refs = self.node.store().db().tree(&key.root).map_err(internal)?;
+        let mut refs = self.node.store().db().tree(&key.root).map_err(internal)?;
+        refs.sort_by_key(|r| r.pos.segment != c.pos.segment);
         let mut turns = Vec::with_capacity(refs.len());
         for r in refs {
-            if let Some(c) = self.node.read_record(r.lsn).await?
-                && let kronik_proto::Record::TurnRecord(t) = c.record
-            {
-                turns.push((self.node.turn_id(c.lsn).to_string(), c.lsn, t));
+            let read = log
+                .read(r.lsn, r.pos)
+                .await
+                .map_err(kronik_sched::log_err)?;
+            if let kronik_proto::Record::TurnRecord(t) = read.record {
+                turns.push((self.node.turn_id(read.lsn).to_string(), read.lsn, t));
             }
         }
+        turns.sort_by_key(|(_, lsn, _)| *lsn);
         let selected = self.node.turn_id(c.lsn);
         self.trace_response(selected.to_string(), selected.lsn, target, turns, pii)
     }

@@ -14,7 +14,7 @@ use kronik_core::time::LogicalClock;
 use kronik_effects::http::FingerprintRules;
 use kronik_effects::rate::RateLimiter;
 use kronik_effects::{Capability, Config, ConfigHistory, Delivery, KindLimits, Rate};
-use kronik_log::{Committed, Log, LogConfig, LogError, LogReader, Stop};
+use kronik_log::{Committed, Log, LogConfig, LogError, LogReader, PositionReader, Stop};
 use kronik_privacy::SecretStore;
 use kronik_privacy::sealer::{Opened, Sealer};
 use kronik_proto::Record;
@@ -4990,10 +4990,21 @@ impl Node {
 
     /// Reads one record of this branch's log.
     pub async fn read_record(&self, lsn: Lsn) -> Result<Option<Committed>, ApiError> {
+        self.read_record_in(&mut self.reader.position_reader(), lsn)
+            .await
+    }
+
+    /// [`Self::read_record`] through `log`, which keeps the segment it read
+    /// open for the reads after (#1947).
+    pub async fn read_record_in(
+        &self,
+        log: &mut PositionReader<'_>,
+        lsn: Lsn,
+    ) -> Result<Option<Committed>, ApiError> {
         let Some(t) = self.store.db().turn(lsn).map_err(store_err)? else {
             return Ok(None);
         };
-        self.reader.read_at(t.pos).await.map(Some).map_err(log_err)
+        log.read(t.lsn, t.pos).await.map(Some).map_err(log_err)
     }
 
     /// Logical time of the latest turn with `lsn <= at_most`. `None` when
