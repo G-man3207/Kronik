@@ -94,7 +94,7 @@ pack() {
     local name=$1 rootfs=$2 out=$3
     local user=nobody
     [ "$name" != foreign-probe ] || user=0
-    cargo run -q --release -p kronik-foreign --example oci_pack -- \
+    cargo run -q --release --locked -p kronik-foreign --example oci_pack -- \
         --out "$out" \
         --ref "$name:dev" \
         --layer "gzip:$rootfs" \
@@ -119,7 +119,7 @@ image_pg() {
     docker export "$cid" | tar -x -C "$rootfs"
     docker rm "$cid" >/dev/null
     install -m 0755 "$target_dir/$target/release/foreign-pg" "$rootfs/usr/local/bin/foreign-pg"
-    cargo run -q --release -p kronik-foreign --example oci_pack -- \
+    cargo run -q --release --locked -p kronik-foreign --example oci_pack -- \
         --out "$out" \
         --ref "foreign-pg:dev" \
         --layer "gzip:$rootfs" \
