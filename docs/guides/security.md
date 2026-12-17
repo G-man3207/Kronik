@@ -468,6 +468,16 @@ See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
   (503) before it is buffered; a request without a body is not affected. So
   a caller with any token, even one with only `read`, cannot make a listener
   hold more than 256 MiB of bodies, whatever its connection cap.
+- **Pending sign-ins.** `GET /v1/auth/login` on the admin listener needs no
+  credential. Each request starts a sign-in that stays pending until its
+  callback, for at most five minutes, and the daemon keeps at most 256
+  pending sign-ins. When all 256 are in use, a new sign-in replaces the
+  oldest pending one of the client address that holds the most: the
+  connection's IPv4 address, or its IPv6 address's /64. So a client that
+  starts sign-ins faster than they expire replaces its own. It cannot keep
+  another address from starting a sign-in, and an address's only pending
+  sign-in is replaced only when 256 addresses each hold one. Clients
+  behind one NAT or proxy count as one address.
 
 The MCP server is served at `/mcp` on the Unix socket and, with
 `--api-listen`, on TCP. It makes every tool call as an API request with the

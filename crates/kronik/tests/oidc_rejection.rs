@@ -1,7 +1,8 @@
 //! Rejected OIDC ID tokens mint no browser session, and an accepted one's
 //! session ends at its `exp`, at most an hour after login. A session cookie
 //! opens the event WebSocket only from the configured Origin (#1366). A public
-//! authentication request takes no body (#1522).
+//! authentication request takes no body (#1522). One client cannot fill the
+//! pending sign-ins and keep another from signing in (#1961).
 //!
 //! `verify` turns off the JWT library's expiry and `nbf` checks and enforces
 //! issuer, audience, `azp`, `nbf`, skew, expiry, nonce, algorithm and a header
@@ -16,7 +17,6 @@ mod common;
 mod oidc_provider;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -351,6 +351,16 @@ fn event_handshake(provider: &oidc_provider::OwnedOidc, headers: &str) -> common
 /// `start`, the `host` header, then `rest` sent as they are over TLS to the
 /// admin listener that `provider`'s origin names.
 fn admin_raw(provider: &oidc_provider::OwnedOidc, start: &str, rest: &str) -> common::Answer {
+    admin_raw_from("127.0.0.1", provider, start, rest)
+}
+
+/// [`admin_raw`] from the local address `source`, another client.
+fn admin_raw_from(
+    source: &str,
+    provider: &oidc_provider::OwnedOidc,
+    start: &str,
+    rest: &str,
+) -> common::Answer {
     use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
     let mut roots = rustls::RootCertStore::empty();
     roots
@@ -368,7 +378,7 @@ fn admin_raw(provider: &oidc_provider::OwnedOidc, start: &str, rest: &str) -> co
     // The listener answers only the configured redirect_uri's authority.
     let host = provider.origin.strip_prefix("https://").unwrap();
     let port = host.rsplit(':').next().unwrap();
-    let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let mut socket = common::connect_from(source, &format!("127.0.0.1:{port}"));
     socket
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
@@ -466,4 +476,34 @@ fn a_public_authentication_request_takes_no_body() {
         "{}",
         String::from_utf8_lossy(&login.body)
     );
+}
+
+/// A client that starts more sign-ins than the daemon keeps pending (256)
+/// replaces its own, and another address still signs in while it goes on
+/// (#1961).
+#[test]
+fn one_client_cannot_crowd_out_another_clients_sign_in() {
+    let (mut provider, _dir, _daemon) = admitted(&["read"]);
+    let issuer = format!("{}/", provider.issuer);
+    let started = |source: &str, provider: &oidc_provider::OwnedOidc| {
+        let answer = admin_raw_from(source, provider, "GET /v1/auth/login HTTP/1.1", "\r\n");
+        let location = answer.header("location").unwrap_or("").to_owned();
+        assert_eq!(answer.status, 303, "{location}");
+        assert!(location.starts_with(&issuer), "{source}: {location}");
+        let cookie = answer.header("set-cookie").unwrap().split(';').next();
+        (location, cookie.unwrap().to_owned())
+    };
+    for _ in 0..=256 {
+        started("127.0.0.1", &provider);
+    }
+    let (location, cookie) = started("127.0.0.2", &provider);
+    for _ in 0..256 {
+        started("127.0.0.1", &provider);
+    }
+    let authorize = provider.request("GET", &location, json!({}), None);
+    assert_eq!(authorize["status"], 302, "{authorize}");
+    let callback = oidc_provider::header(&authorize, "location");
+    let callback = provider.request("GET", &callback, json!({"Cookie": cookie}), None);
+    assert_eq!(callback["status"], 303, "{callback}");
+    assert!(minted_session(&callback), "{callback}");
 }

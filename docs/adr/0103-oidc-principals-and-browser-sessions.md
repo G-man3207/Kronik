@@ -2,7 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-30
-- **Updated:** 2026-12-06 (a refused login or callback returns the browser to the UI)
+- **Updated:** 2026-12-06 (a refused login or callback returns the browser to the UI),
+  2026-12-17 (a full state table replaces the busiest client's oldest login)
 
 ## Context
 
@@ -28,7 +29,11 @@ provider CA roots never enter the guest effect client.
 A single-use random state is bound to an independent HttpOnly, Secure,
 SameSite=Lax host-only login cookie. State, PKCE verifier and nonce expire after
 five minutes and are consumed before exchange, including on failed callbacks.
-The state table and provider payloads are bounded. Callback query parameters
+The state table and provider payloads are bounded. The table holds 256 logins.
+A login that finds it full is not refused: it replaces the oldest login of the
+client address (an IPv4 address, or an IPv6 /64) that holds the most, so an
+unauthenticated client that starts logins replaces its own and cannot keep
+another address from signing in (#1961). Callback query parameters
 cannot be duplicated. Authorization codes, verifiers, ID/access tokens and
 cookies are not logged, audited, returned to JavaScript or persisted.
 

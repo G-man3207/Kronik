@@ -6,6 +6,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use hyper::body::Bytes;
@@ -43,7 +44,7 @@ pub async fn serve(
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return Ok(());
         };
-        let (stream, _) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
                 kronik_core::http::pause_after_accept_error(&mut failures, &error, "admin").await;
@@ -63,10 +64,10 @@ pub async fn serve(
                 if let Ok(Ok(stream)) =
                     tokio::time::timeout(HEADER_TIMEOUT, acceptor.accept(stream)).await
                 {
-                    connection(stream, node, api, browser, budget, true).await;
+                    connection(stream, peer.ip(), node, api, browser, budget, true).await;
                 }
             } else {
-                connection(stream, node, api, browser, budget, false).await;
+                connection(stream, peer.ip(), node, api, browser, budget, false).await;
             }
             drop(slot);
         });
@@ -75,6 +76,7 @@ pub async fn serve(
 
 async fn connection<S>(
     stream: S,
+    peer: IpAddr,
     node: Arc<Node>,
     api: Arc<Api>,
     browser: Arc<BrowserAuth>,
@@ -88,7 +90,7 @@ async fn connection<S>(
             (node.clone(), api.clone(), browser.clone(), budget.clone());
         async move {
             let response = if admin_tls {
-                match browser_request(request, &node, &api, &browser, &budget).await {
+                match browser_request(request, peer, &node, &api, &browser, &budget).await {
                     Ok(response) => response,
                     Err(error) => response(
                         error.code.http_status(),
@@ -138,6 +140,7 @@ fn header<'a>(headers: &'a hyper::HeaderMap, name: &str) -> Result<Option<&'a st
 
 async fn browser_request(
     request: hyper::Request<hyper::body::Incoming>,
+    peer: IpAddr,
     node: &Node,
     api: &Arc<Api>,
     browser: &BrowserAuth,
@@ -263,7 +266,7 @@ async fn browser_request(
     }
     if protocol {
         let result = browser
-            .route(&req, cookies, api, captured)
+            .route(&req, peer, cookies, api, captured)
             .await
             .ok_or_else(|| {
                 ApiError::new(
