@@ -662,8 +662,8 @@ pub struct StatePlan {
 ///
 /// An error is a start that cannot succeed, or a check that cannot tell:
 /// the log starts after what the databases hold and no snapshot reaches it,
-/// or the active segment or an actor database the check needed could not
-/// be read.
+/// or `state.db`'s applied LSN, the active segment or an actor database the
+/// check needed could not be read.
 pub fn plan_state(data: &Path, branch: &str, read_only: bool) -> Result<StatePlan, String> {
     let branch_dir = data.join("branches").join(branch);
     let mut log = kronik_log::LogConfig::new(branch_dir.join("log"), branch);

@@ -155,7 +155,11 @@ may run beside the old daemon, which holds actor databases exclusively. It
 reads those applied LSNs from a private copy of the file and its WAL, without
 taking the lock, waiting, or writing the data directory. A database it still
 cannot read is not treated as current: the check fails rather than reporting
-a pass the start would refuse. An installed snapshot carries its cut
+a pass the start would refuse. Nor is `state.db`'s own applied LSN taken as 0
+when it cannot be read: the check and the start stop (#1946). Only a
+`state.db` with no table but `meta`, which a crash leaves before the schema in
+its unsynced WAL reaches the disk, reads 0: it holds nothing, and the store
+completes it. An installed snapshot carries its cut
 to every database it installs: a
 snapshot is a consistent cut, complete through its LSN for each of them
 (`install` stamps the copies; the snapshot's own files are untouched, its
