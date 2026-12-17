@@ -182,13 +182,16 @@ fn with_body(
         b = b.header(n, v);
     }
     b.body(body).unwrap_or_else(|e| {
-        let mut resp = hyper::Response::new(ResponseBody::Inline(
-            format!(
-                "{{\"error\":{{\"code\":\"INTERNAL\",\"message\":\"invalid response from the actor: {e}\"}}}}"
-            )
-            .into_bytes(),
+        let error = crate::error(&kronik_core::error::ApiError::new(
+            kronik_core::error::ErrorCode::Internal,
+            format!("invalid response from the actor: {e}"),
         ));
+        let mut resp = hyper::Response::new(ResponseBody::Inline(error.body));
         *resp.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+        resp.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/json"),
+        );
         resp
     })
 }
@@ -750,5 +753,29 @@ mod tests {
         });
         guarded.write_all(&[7; 4096]).await.unwrap();
         assert_eq!(reader.await.unwrap(), 4096);
+    }
+
+    #[test]
+    fn a_response_hyper_refuses_is_answered_with_the_stable_internal_error() {
+        let resp = with_body(
+            200,
+            &[("bad name".into(), "v".into())],
+            ResponseBody::Inline(b"the actor's body".to_vec()),
+        );
+        assert_eq!(resp.status(), 500);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let ResponseBody::Inline(body) = resp.into_body() else {
+            panic!("the error body is not inline");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"error": {
+                "code": "INTERNAL",
+                "message": "the request failed inside Kronik; its log has the details",
+                "hint": "This is a bug in Kronik; please report it with the daemon log.",
+                "docs": "kronik explain INTERNAL",
+            }})
+        );
     }
 }
