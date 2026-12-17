@@ -402,7 +402,7 @@ pub struct IngressExtras {
 /// How the gateway reads a request body for a kind (M25 §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyPolicy {
-    /// Into memory, up to `[gateway] max_body`.
+    /// Into memory, up to the gateway's `max_body`.
     Inline,
     /// The kind's code reads blobs and the node has a blob store: a body
     /// above `threshold` bytes becomes a blob, up to `upload_bytes`.

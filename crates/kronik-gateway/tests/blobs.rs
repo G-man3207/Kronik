@@ -637,7 +637,7 @@ fn far(op: &str, headers: &[(&str, &str)]) -> HttpRequest {
 }
 
 /// #1327: a request for an actor of another shard gets its kind's body
-/// phase (M25 §6.2), not `[gateway] max_body` and the 30 s whole-body
+/// phase (M25 §6.2), not `max_body` and the 30 s whole-body
 /// timeout: from this member's node of that shard, or before it goes to
 /// another member. A body between `max_body` and the upload size becomes a
 /// blob, a larger one is 413 with the hint, one that stops arriving meets

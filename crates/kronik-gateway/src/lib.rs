@@ -1175,7 +1175,7 @@ impl Gateway {
         }
     }
 
-    /// Reads a body into memory, up to `[gateway] max_body`, within
+    /// Reads a body into memory, up to `max_body`, within
     /// [`BODY_TIMEOUT`].
     async fn read_inline(&self, body: RequestBody) -> Result<Vec<u8>, ApiError> {
         let max = self.cfg.max_body;
@@ -1259,7 +1259,7 @@ impl Gateway {
     }
 
     /// The next chunk of an upload, which must come within
-    /// `[gateway] body_idle_timeout` and keep the body's pace
+    /// `body_idle_timeout` and keep the body's pace
     /// (`[gateway] upload_min_rate`).
     async fn next_chunk(
         &self,
@@ -1278,7 +1278,7 @@ impl Gateway {
     /// up to `threshold` bytes is held; a larger one is written to a blob
     /// as it arrives, up to `upload_bytes`, with no more than a frame of it
     /// in memory; the retry of a request running or answered is only
-    /// hashed. Each chunk must arrive within `[gateway] body_idle_timeout`.
+    /// hashed. Each chunk must arrive within `body_idle_timeout`.
     /// The blob goes to `space`: main's, or a preview's (§6.4), charged to
     /// the preview's `budget`.
     #[allow(clippy::too_many_arguments)]
