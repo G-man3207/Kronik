@@ -257,7 +257,7 @@ mod tests {
 
     /// An old actor directory that is a mount point cannot be moved: it
     /// stays, and `actors/<name>` links to it. Needs root (a tmpfs mount);
-    /// skipped otherwise.
+    /// elsewhere it says so, or fails under `KRONIK_FOREIGN_TESTS=require`.
     #[test]
     fn a_mounted_actor_directory_stays_and_is_linked() {
         let tmp = tempfile::tempdir().unwrap();
@@ -267,9 +267,12 @@ mod tests {
         let mounted = std::process::Command::new("mount")
             .args(["-t", "tmpfs", "-o", "size=1m", "tmpfs"])
             .arg(&echo)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !mounted {
+            .status();
+        if !mounted.as_ref().is_ok_and(|s| s.success()) {
+            assert!(
+                std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
+                "KRONIK_FOREIGN_TESTS=require, but the test cannot mount a tmpfs: {mounted:?}"
+            );
             eprintln!("skipped: mounting a tmpfs needs root");
             return;
         }
