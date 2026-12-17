@@ -197,8 +197,9 @@ impl Header {
     }
 
     /// Parses and checks the structure of a header (magic, version, CRC,
-    /// frame size, flags, subject, zero padding). For a sealed file, the
-    /// fields are trustworthy only after [`Header::verify`].
+    /// frame size, flags, a size whose file length fits in a `u64`, subject,
+    /// zero padding). For a sealed file, the fields are trustworthy only
+    /// after [`Header::verify`].
     pub fn decode(bytes: &[u8]) -> Result<Header, String> {
         if bytes.len() != HEADER_LEN {
             return Err(format!("a header of {} bytes", bytes.len()));
@@ -223,6 +224,12 @@ impl Header {
             return Err(format!("a frame size of {frame}"));
         }
         let sealed = flags & FLAG_SEALED != 0;
+        let size = u64::from_le_bytes(take(&bytes[16..]));
+        if checked_file_len(size, sealed).is_none() {
+            return Err(format!(
+                "a size of {size} bytes, whose file length overflows"
+            ));
+        }
         let len = usize::from(u16::from_le_bytes(take(&bytes[112..])));
         if len > MAX_SUBJECT {
             return Err(format!("a subject of {len} bytes"));
@@ -245,7 +252,7 @@ impl Header {
         };
         let header = Header {
             sealed,
-            size: u64::from_le_bytes(take(&bytes[16..])),
+            size,
             key_version: u32::from_le_bytes(take(&bytes[28..])),
             identity: take(&bytes[32..]),
             body_digest: take(&bytes[64..]),
@@ -402,6 +409,38 @@ mod tests {
             assert!(Header::decode(&damaged).is_err(), "byte {at}");
         }
         assert!(Header::decode(&bytes[..511]).is_err());
+    }
+
+    #[test]
+    fn a_size_whose_file_length_overflows_does_not_decode() {
+        for sealed in [false, true] {
+            let largest = (0..u64::BITS).rev().fold(0u64, |size, bit| {
+                let more = size | 1 << bit;
+                if checked_file_len(more, sealed).is_some() {
+                    more
+                } else {
+                    size
+                }
+            });
+            let mut h = header(sealed);
+            h.size = largest;
+            let fits = Header::decode(&h.encode()).unwrap();
+            let last = fits.frames() - 1;
+            let end =
+                fits.frame_offset(last) + (fits.frame_plain_len(last) + fits.overhead()) as u64;
+            assert_eq!(
+                (end, fits.file_len()),
+                (u64::MAX, u64::MAX),
+                "sealed {sealed}"
+            );
+            for size in [largest + 1, u64::MAX] {
+                h.size = size;
+                assert!(
+                    Header::decode(&h.encode()).is_err(),
+                    "sealed {sealed}, size {size}"
+                );
+            }
+        }
     }
 
     #[test]

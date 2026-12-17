@@ -103,7 +103,9 @@ missing last frame, a frame from another file (another nonce prefix) or
 frames in another order fail their tags, and each is `STORAGE_CORRUPT`.
 Overhead: 512 bytes per file and 4 (plain) or 16 (sealed) bytes per 64 KiB.
 Even `u64::MAX` plaintext bytes need at most 2^48 frames, so only adding the
-plaintext size to the overhead can overflow `u64`.
+plaintext size to the overhead can overflow `u64`. A header whose size makes
+that sum overflow does not decode: it is `STORAGE_CORRUPT` before any length
+or frame offset is computed from it (#1945).
 
 *Amended 2026-11-13: streaming-compatible framing.* The accepted text put the
 identity digest into each frame's associated data. The identity is a hash of
