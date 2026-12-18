@@ -25,6 +25,9 @@ const COUNTER: &str = concat!(
 );
 const KEY_HEX: &str = "c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25";
 
+/// The lines of each member's log that a failure prints.
+const LOG_LINES: usize = 40;
+
 /// A receiver that answers every POST with 200 and keeps its JSON body.
 fn receiver() -> (String, Arc<Mutex<Vec<Value>>>) {
     receiver_while(Arc::new(AtomicBool::new(true)))
@@ -72,7 +75,7 @@ fn receiver_while(open: Arc<AtomicBool>) -> (String, Arc<Mutex<Vec<Value>>>) {
 }
 
 /// `GET /v1/events?<query>`: its page is streamed, so it is read as one.
-fn events(daemon: &common::Daemon, query: &str) -> Value {
+fn events_answer(daemon: &common::Daemon, query: &str) -> (u16, Value) {
     let mut socket = UnixStream::connect(daemon.socket()).unwrap();
     write!(
         socket,
@@ -80,8 +83,13 @@ fn events(daemon: &common::Daemon, query: &str) -> Value {
     )
     .unwrap();
     let answer = common::read_answer(socket);
-    let page = serde_json::from_slice(&answer.body).unwrap();
-    assert_eq!(answer.status, 200, "{page}");
+    (answer.status, serde_json::from_slice(&answer.body).unwrap())
+}
+
+/// The page of [`events_answer`], which must be a 200.
+fn events(daemon: &common::Daemon, query: &str) -> Value {
+    let (status, page) = events_answer(daemon, query);
+    assert_eq!(status, 200, "{page}");
     page
 }
 
@@ -299,12 +307,119 @@ fn cluster(dir: &Path, args: &[&str]) -> common::Out {
     common::Out::from(out)
 }
 
+/// The shards as the member of `dir` sees them: `[shard, leader, term]`.
+fn shards(dir: &Path) -> Value {
+    let status: Value = serde_json::from_str(&cluster(dir, &["status"]).stdout).unwrap_or_default();
+    let shards = status["shards"].as_array().into_iter().flatten();
+    shards
+        .map(|s| json!([s["shard_id"], s["leader_member_id"], s["local"]["term"]]))
+        .collect()
+}
+
+/// Members 1 and 2. A test that fails prints who leads the shards and the
+/// end of both logs.
+struct Pair {
+    first: common::Daemon,
+    second: common::Daemon,
+}
+
+impl Pair {
+    fn leaders(&self) -> String {
+        format!(
+            "[shard, leader, term] by member 1: {}, by member 2: {}",
+            shards(&self.first.dir),
+            shards(&self.second.dir)
+        )
+    }
+
+    /// Waits until both members name member 1 as shard 0's leader and
+    /// member 2 as shard 1's, in the same terms, and member 2's node of
+    /// shard 1 answers member 1. That node runs once a majority, here both
+    /// members, has every entry of the shard.
+    fn wait_until_settled(&self) {
+        self.first.wait_until("member 2 serves shard 1", |first| {
+            let seen = shards(&first.dir);
+            seen == shards(&self.second.dir)
+                && seen[0][1] == 1
+                && seen[1][1] == 2
+                && events_answer(first, "source=actor-1&limit=1").0 == 200
+        });
+    }
+
+    /// The actor's state, or its error after 10 s: an `increment` that
+    /// committed is in it.
+    fn actor(&self, key: &str) -> String {
+        let path = format!("/v1/actors/counter/{key}");
+        let mut answer = None;
+        for _ in 0..100 {
+            answer = self.first.try_api("GET", &path, Value::Null);
+            if matches!(answer, Some((200 | 404, _))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        format!("{:.600}", format!("{answer:?}"))
+    }
+
+    /// Sends `name` to `counter/<key>` once. An answer that is not
+    /// `expected` fails the test with the phase, the leaders before the
+    /// call, and the actor before and after it.
+    fn send(
+        &self,
+        phase: &str,
+        key: &str,
+        name: &str,
+        text: &str,
+        expected: impl Fn(u16, &Value) -> bool,
+    ) -> Value {
+        let (leaders, actor) = (self.leaders(), self.actor(key));
+        let path = format!("/v1/actors/counter/{key}/messages");
+        let body = json!({"name": name, "text": text, "reason": "test"});
+        match self.first.try_api("POST", &path, body) {
+            Some((status, answer)) if expected(status, &answer) => answer,
+            answer => panic!(
+                "{phase}: {name} to counter/{key} answered {:.1000}\n\
+                 before: {leaders}\nbefore: {actor}\nafter: {}",
+                format!("{answer:?}"),
+                self.actor(key)
+            ),
+        }
+    }
+
+    fn increment(&self, phase: &str, key: &str) -> (String, u64) {
+        let answer = self.send(phase, key, "increment", "", |status, _| status == 200);
+        let turn = answer["turn_id"].as_str().unwrap().to_owned();
+        let lsn = turn.rsplit(':').next().unwrap().parse().unwrap();
+        (turn, lsn)
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        eprintln!("now: {}", self.leaders());
+        for member in [&self.first, &self.second] {
+            let log = member.log();
+            let lines: Vec<&str> = log.lines().collect();
+            let end = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
+            eprintln!("{}/serve.log ends with:\n{end}", member.dir.display());
+        }
+    }
+}
+
 /// #1516: a record larger than the 64 MiB that used to cap an answer
 /// between members, on a shard that another member leads. Shard 0's leader
 /// reads it for a page of events and for a webhook: the feed lists it, and
 /// the webhook POSTs it and the record after it. Two members of the real
 /// binary, two shards, shard 1 led by the member that does not serve the
 /// feed.
+///
+/// A debug build takes longer than an election timeout to write and
+/// replicate that record, so its leader can lose the shard before the turn
+/// is answered (#1993). The proof waits for a settled cluster before its
+/// first send and after that record.
 #[test]
 fn a_record_over_64_mib_on_another_members_shard_reaches_the_feed_and_the_webhook() {
     let root = tempfile::Builder::new()
@@ -381,28 +496,17 @@ fn a_record_over_64_mib_on_another_members_shard_reaches_the_feed_and_the_webhoo
         .stderr(log)
         .spawn()
         .unwrap();
-    let _second = common::Daemon {
-        dir: two.clone(),
-        child: Some(second),
-        http: String::new(),
+    let pair = Pair {
+        first,
+        second: common::Daemon {
+            dir: two.clone(),
+            child: Some(second),
+            http: String::new(),
+        },
     };
+    let first = &pair.first;
     // Shard 1's preferred leader is the second member; shard 0 stays.
-    let shard_1_led_by_the_second = |_: &common::Daemon| {
-        let Ok(status) = serde_json::from_str::<Value>(&cluster(&one, &["status"]).stdout) else {
-            return false;
-        };
-        let leader = |shard: u64| {
-            status["shards"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|g| g["shard_id"] == shard)
-                .and_then(|g| g["leader_member_id"].as_u64())
-        };
-        let me = status["local_member_id"].as_u64();
-        leader(0) == me && leader(1).is_some_and(|l| Some(l) != me)
-    };
-    first.wait_until("the second member leads shard 1", shard_1_led_by_the_second);
+    pair.wait_until_settled();
 
     let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(COUNTER).unwrap());
     first.api_as(
@@ -424,39 +528,28 @@ fn a_record_over_64_mib_on_another_members_shard_reaches_the_feed_and_the_webhoo
         }),
         None,
     );
-    let send = |key: &str, name: &str, text: &str| {
-        let path = format!("/v1/actors/counter/{key}/messages");
-        let body = json!({"name": name, "text": text, "reason": "test"});
-        common::try_api(&first.socket(), "POST", &path, &body, None).unwrap()
-    };
-    let sent = |answer: (u16, Value)| {
-        assert_eq!(answer.0, 200, "{}", answer.1);
-        let turn = answer.1["turn_id"].as_str().unwrap().to_owned();
-        let lsn: u64 = turn.rsplit(':').next().unwrap().parse().unwrap();
-        (turn, lsn)
-    };
     let (key, before) = (0..64)
         .map(|i| format!("k{i}"))
         .find_map(|key| {
-            let (turn, lsn) = sent(send(&key, "increment", ""));
+            let (turn, lsn) = pair.increment("key selection", &key);
             turn.starts_with("main:1:").then_some((key, lsn))
         })
         .expect("no actor on shard 1");
     // A reply of 100 MiB: the turn commits on shard 1, and its answer is
     // over the 64 MiB that `/run` answers between members still carry.
-    let (status, answer) = send(&key, "big", &(100u64 << 20).to_string());
-    assert_eq!(
-        (status, &answer["error"]["code"]),
-        (503, &json!("UNAVAILABLE")),
-        "{answer}"
-    );
-    let (_, after) = sent(send(&key, "increment", ""));
-    // Writing that record can cost its leader the shard for a moment; the
-    // preferred leader takes it back.
-    first.wait_until(
-        "the second member leads shard 1 again",
-        shard_1_led_by_the_second,
-    );
+    let lost = format!("the message to counter/{key} may have run on shard 1: ");
+    let size = (100u64 << 20).to_string();
+    pair.send("the large record", &key, "big", &size, |status, answer| {
+        let error = &answer["error"];
+        let message = error["message"].as_str().unwrap_or_default();
+        match (status, error["code"].as_str()) {
+            (413, Some("PAYLOAD_TOO_LARGE")) => message.contains("too large for the cluster port"),
+            (503, Some("UNAVAILABLE")) => message.starts_with(&lost),
+            _ => false,
+        }
+    });
+    pair.wait_until_settled();
+    let (_, after) = pair.increment("after the large record", &key);
 
     let mut listed: Vec<Value> = Vec::new();
     let mut cursor = String::new();
@@ -464,7 +557,7 @@ fn a_record_over_64_mib_on_another_members_shard_reaches_the_feed_and_the_webhoo
         if listed.iter().any(|e| e["source"]["lsn"] == after) {
             break;
         }
-        let page = events(&first, &format!("source=actor-1&limit=256{cursor}"));
+        let page = events(first, &format!("source=actor-1&limit=256{cursor}"));
         listed.extend(page["events"].as_array().unwrap().iter().cloned());
         cursor = format!("&cursor={}", query_escape(&page["cursor"].to_string()));
     }

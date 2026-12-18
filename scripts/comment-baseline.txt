@@ -393,7 +393,7 @@
 13 9f0aa8267cbf70528d1d crates/kronik/tests/cluster_rejoin_empty.rs
 1 5cfc90e9aead5e67ab25 crates/kronik/tests/cluster_secrets.rs
 1 bdd41d476b0a7795f1d4 crates/kronik/tests/cluster_ship.rs
-20 971acdf42a6a7f2ac87a crates/kronik/tests/cluster_webhooks.rs
+18 a17302e353733e4dd85e crates/kronik/tests/cluster_webhooks.rs
 4 a66253a7bb04245e94af crates/kronik/tests/common/mod.rs
 13 943b4748bf564ec1965a crates/kronik/tests/connections.rs
 101 69c60ff361de2f0e6d2e crates/kronik/tests/foreign.rs
