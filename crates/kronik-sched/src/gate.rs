@@ -91,6 +91,8 @@ impl TurnGate {
 /// Main's turns held (ADR 0018); dropping it lets them start again.
 pub struct Drain {
     node: std::sync::Arc<Node>,
+    /// When it closed admission.
+    closed: Duration,
     deadline: Duration,
     /// A rebase switch's drain holds the deploy lock (taken before it).
     deploy: Option<OwnedMutexGuard<()>>,
@@ -128,6 +130,9 @@ impl Drain {
 impl Drop for Drain {
     fn drop(&mut self) {
         lock(&self.node.gate.drain).drained = false;
+        if let Some(hold) = &self.node.cfg.test_hold_switch {
+            lock(&hold.drains).push((self.closed, self.node.env().clock.monotonic()));
+        }
         self.node.gate.changed.notify_waiters();
     }
 }
@@ -198,6 +203,7 @@ impl Node {
         }
         let drain = Drain {
             node,
+            closed: self.env().clock.monotonic(),
             deadline,
             deploy,
         };

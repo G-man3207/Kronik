@@ -127,7 +127,18 @@ with the old code; that is not enough here.
   be late by one such step, not by the round.
   `a_deadline_stops_a_rebase_replay_between_turns` pins it without a real
   clock.
+- The consumer-facing check measures admission: how long the drain kept it
+  closed, and how long each held request waited until its turn was admitted
+  (the turn's logical time), for busy turns and for short ones. How long that
+  turn then ran, and how long requests outside the pause took, follow the
+  machine's load; a failure reports the first and compares neither with the
+  bound. The check used to take the slowest of all requests, from sending to
+  answer. On 8 CPUs overloaded with busy loops and synchronous writes it
+  failed 17 of 132 runs, 16 of them on a request answered before the pause
+  began. The corrected one passed all 66 runs of both cases under that load;
+  the longest wait was 280 ms, the limit is 400 ms.
 - Verified by `the_pause_holds_requests_at_most_max_pause`,
+  `the_pause_is_bounded_over_many_short_turns`,
   `consequences_in_flight_at_the_pause_run_on_main_after_the_switch`,
   `a_resume_that_cannot_prove_its_staged_turns_is_refused` and
   `a_deployment_after_the_rebase_makes_its_promote_stale`.
