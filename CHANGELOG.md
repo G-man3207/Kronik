@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik restore` refuses a log with a gap (#1989).** It did not compare
+  a segment with the one before it. A bucket that had lost a segment in the
+  middle of its log restored with exit 0, with `--force` also over a data
+  directory that worked, and only the next `kronik serve` stopped, with
+  `STORAGE_CORRUPT: segment 23 starts at lsn 23, expected 17`. With the gap
+  before the snapshot the node did start, but it answered reads with
+  `SECRET_UNAVAILABLE` and could take no snapshot. Restore now names both
+  LSNs and writes nothing. It also refuses segments that overlap, which a
+  change of shard 0's leader can leave in a cluster's bucket. See
+  [what to do about it](docs/guides/operations.md#shipping-to-object-storage).
+
 - **One client cannot fill the pending sign-ins and keep everyone else
   out of the admin UI (#1961).** `GET /v1/auth/login` needs no credential,
   and each request kept a sign-in pending for five minutes. Once 256 were

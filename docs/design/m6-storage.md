@@ -381,6 +381,9 @@ is refused unless `--force`):
    history within it comes back. Measure the highest record LSN in those
    segments, or 0 if there are none
    ([ADR 0146](../adr/0146-restore-installs-the-newest-snapshot-its-log-reaches.md)).
+   Take the segments in LSN order. If one does not start right after the
+   last record of the one before it, report the LSN it starts at and the
+   one expected, and stop (#1989).
    A segment is held whole while its records are checked, so one that
    decodes to more than 4 GiB is refused as damaged before it is written
    (#1631). A segment closes at `[log] segment_max_mb` and the batch that

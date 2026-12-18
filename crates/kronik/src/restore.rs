@@ -785,10 +785,10 @@ fn ship_error(e: ShipError) -> ApiError {
         }
         ShipError::LogShort(m) => ApiError::new(ErrorCode::BadRequest, format!("restore: {m}"))
             .with_hint(
-                "Nothing was written. The bucket has lost the segment objects that reach its \
-                 snapshots, and another snapshot does not bring them back: put them back into its \
-                 segments/ from a copy of the bucket, or ship the source to a fresh path and \
-                 restore from that one (operations guide, Shipping to object storage).",
+                "Nothing was written. Another snapshot does not bring back segment objects that \
+                 the bucket has lost: put them back into its segments/ from a copy of the bucket, \
+                 or ship the source to a fresh path and restore from that one (operations guide, \
+                 Shipping to object storage).",
             ),
         ShipError::Restore(m) => ApiError::new(ErrorCode::BadRequest, format!("restore: {m}")),
         ShipError::Store(e) => {

@@ -1,7 +1,9 @@
 # 0146. Restore installs the newest snapshot its log reaches
 
 - **Status:** Accepted (2026-11-15). Amended on 2026-12-09: the refusal is
-  the typed `ShipError::LogShort` (#1380; see the amendment).
+  the typed `ShipError::LogShort` (#1380; see the amendment). Amended on
+  2026-12-18: a log that is not continuous is refused too (#1989; see the
+  second amendment).
 - **Date:** 2026-11-15
 
 ## Context
@@ -96,7 +98,7 @@ keep their `snapshot_lsn`.
   bucket, if the gap matters.
 - The restore still verifies coverage at the log's end, not contiguity inside
   the retained window; a bucket missing a middle segment remains a separate
-  concern.
+  concern (until the second amendment, #1989).
 - Revisit if the bucket can cheaply prove a snapshot's record range, or if
   operators need to pin a particular older snapshot for an upgrade check.
 
@@ -111,3 +113,33 @@ lost segments back (#1380). It is now its own variant, `ShipError::LogShort`,
 still `BAD_REQUEST`, and its hint asks for the lost segment objects or a
 fresh shipping path. Only an empty listing keeps `ShipError::NoSnapshot` and
 "take a snapshot". The rest of the decision is unchanged.
+
+## Amendment (2026-12-18): a log that is not continuous is refused
+
+The consequences above left a bucket that misses a middle segment as a
+separate concern. Restore installed such a log and exited 0, with `--force`
+over a directory that worked, and only the next `kronik serve` refused it:
+`STORAGE_CORRUPT: segment 23 starts at lsn 23, expected 17` (#1989).
+
+Restore now takes the segments in LSN order and refuses one that does not
+start right after the last record of the one before it. The error is
+`ShipError::LogShort` and names the LSN found and the one expected. Restore
+is still staging then, so it has replaced nothing. As before, the log may
+start later than LSN 1, as retention leaves it, and its highest segment may
+end in a torn record.
+
+The start itself accepts a break before the part of the log that it replays.
+Restore does not, because the node that comes up cannot be used: the secret
+inventory reads the whole log, so reads and new snapshots answer
+`SECRET_UNAVAILABLE`, and `kronik integrity` answers `STORAGE_CORRUPT`.
+
+Segments that overlap are refused for the same reason. In a cluster each
+leader of shard 0 ships the segments it cut itself, so after a change of
+leader the bucket can hold overlapping segments of two members. Such a
+bucket gave no usable node before either.
+
+Restore could leave out the log before a break, as retention does, and still
+bring back the state. That drops history which the operator has not agreed to
+lose, so it stays a manual step on a copy of the bucket. The
+[operations guide](../guides/operations.md#shipping-to-object-storage)
+describes it.

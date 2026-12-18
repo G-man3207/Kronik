@@ -74,8 +74,9 @@ pub enum ShipError {
     /// The bucket lists no snapshot.
     #[error("restore: {0}")]
     NoSnapshot(String),
-    /// The bucket's log ends before its oldest snapshot: segment objects
-    /// are missing, and the bucket has to be repaired (ADR 0146).
+    /// The bucket's log ends before its oldest snapshot, or a segment does
+    /// not start right after the one before it. The bucket has to be
+    /// repaired (ADR 0146).
     #[error("restore: {0}")]
     LogShort(String),
     /// The master key is missing or another key than the keystore
@@ -2291,11 +2292,18 @@ async fn stage_after_keys(
         // one never moves `through_lsn` (#1635).
         objects.push((n, seg, names::segment_start(seg)?));
     }
+    objects.sort_unstable_by_key(|&(_, _, start)| start);
     // Only the highest segment is the active one, whose torn tail `kronik
     // serve` truncates. Bytes after the last record of any earlier, closed
     // segment are damage: startup would refuse the log (#1531).
     let active = objects.iter().map(|&(_, _, start)| start).max();
     for (n, seg, start) in objects {
+        if !segments.is_empty() && start != through_lsn + 1 {
+            return Err(ShipError::LogShort(format!(
+                "the bucket's log is not continuous: a segment starts at lsn {start}, expected {}",
+                through_lsn + 1
+            )));
+        }
         let rel = format!("{branch}/segments/{n}");
         // Held whole for the scan below, so it is bounded (#1631).
         let bytes = get_decoded(remote, &rel, segment_max_bytes(), Vec::new())
