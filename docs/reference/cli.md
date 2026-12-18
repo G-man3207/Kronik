@@ -3514,6 +3514,11 @@ still selects a reachable local Unix API when the controller is unavailable.
 Human output renders the API response as indented JSON; `--json` prints the
 response unchanged, without inventing an installation identity.
 
+On a cluster, ask the member that leads shard 0. After another member has
+taken shard 0, the enrollment is `active` there with `admitting: false` and
+`admission_error: "UNAVAILABLE"`, because its key and bearer are on the member
+that enrolled: see [`[fleet]`](../guides/operations.md#fleet) for the recovery.
+
 ```sh
 kronik fleet status
 ```

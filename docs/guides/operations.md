@@ -924,6 +924,46 @@ cluster = "payments"
 scopes = ["read", "fork", "propose"]
 ```
 
+On a [cluster](#a-cluster) the member that leads shard 0 holds the
+enrollment and its outbound connection. Give every member the same `[fleet]`
+table, and its own private copy of `ca_file`: a member that starts to lead
+shard 0 with an active enrollment and cannot read that file stops at startup.
+Set `cluster`, and leave `node` out: a `node` of its own gives each member
+another plan, and the next leader then reports `BAD_REQUEST`.
+
+Every member has the enrollment's record and scopes from shard 0's log. The
+client key and the bearer stay in `keys/fleet/` under the data directory of
+the member that enrolled. Do not copy them to another member. So when another
+member takes shard 0:
+
+- The former leader's connection closes when it finds that it no longer
+  leads. What it admitted before that may finish. A request that it forwards
+  to another shard after that shard's leader knows the new leader of shard 0
+  is refused before it is queued.
+- The new leader opens no connection and admits no fleet request. `kronik
+  fleet status` there shows the enrollment as `active` with
+  `admitting: false`, `admission_error: "UNAVAILABLE"` and a `recovery_hint`.
+  The local API and CLI work as before.
+
+Shard 0 does not go back by itself. If the member that enrolled leads it
+again, the same enrollment connects again with its identity and scopes. To
+restore fleet control without waiting for that, enroll the new leader, with a
+new one-time credential from the controller:
+
+```sh
+# On the member that leads shard 0 (metadata.leader_member_id):
+kronik cluster status --config /etc/kronik/kronik.toml
+kronik fleet status
+kronik fleet revoke --reason "shard 0 moved to this member"
+kronik fleet enroll https://controller.example.com:7443 \
+  --token-file /run/secrets/fleet-enrollment --reason "shard 0 moved to this member"
+kronik fleet status   # admitting: true, the next epoch
+```
+
+The revocation ends the former member's bearer on the whole cluster. If that
+member leads shard 0 again later, it reports `UNAVAILABLE` in its turn, and
+the same steps apply there.
+
 ### [events]
 
 Operational event webhooks (M30, [ADR
@@ -1421,6 +1461,9 @@ Each member needs:
   anyone else: it is mutually authenticated TLS 1.3, but only members need
   it, and the gateway port between them as well (a follower of shard 0
   forwards its gateway to the leader's);
+- with a fleet controller, the same `[fleet]` table and its own copy of
+  `ca_file`; see [\[fleet\]](#fleet) for what happens when another member
+  takes shard 0;
 - a service manager that restarts the daemon on failure (the systemd unit
   above does): a member that loses its leadership of shard 0 exits non-zero,
   and comes back as a follower. Losing the leadership of another shard does
