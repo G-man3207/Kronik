@@ -3,12 +3,13 @@
 //! correlation and not reversible without the key. The key is the master
 //! key's hash key when the node has one, else a node-local key (review M5).
 
+use std::ffi::OsStr;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use kronik_privacy::keystore::keyed_hash;
+use kronik_privacy::owned_tree::Dir;
 use kronik_privacy::sealer::Sealer;
 
 use crate::spans::{ID_KEY_PURPOSE, IdKey, KEY_HASH_PURPOSE, key_label};
@@ -26,7 +27,8 @@ pub enum KeyHasher {
 
 impl KeyHasher {
     /// The master key's hasher, else the local key, created at first use
-    /// from `random`.
+    /// from `random`. A local key that others may have written or read is
+    /// refused ([`Dir::private_file`]).
     pub fn open(
         sealer: Arc<Sealer>,
         data_dir: &Path,
@@ -35,25 +37,20 @@ impl KeyHasher {
         if sealer.keyed_hash(KEY_HASH_PURPOSE, &[]).is_some() {
             return Ok(KeyHasher::Master(sealer));
         }
-        let path = data_dir.join(LOCAL_KEY_FILE);
-        let created = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path);
-        match created {
+        let dir = Dir::open(data_dir)?;
+        let name = OsStr::new(LOCAL_KEY_FILE);
+        match dir.create_file(name, 0o600) {
             Ok(mut f) => {
                 let key = random();
                 f.write_all(&key)?;
                 f.sync_all()?;
-                if let Ok(dir) = std::fs::File::open(data_dir) {
-                    dir.sync_all()?;
-                }
+                dir.sync()?;
                 Ok(KeyHasher::Local(key))
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                dir.private_file(name)?;
                 let mut key = [0; 32];
-                std::fs::File::open(&path)?.read_exact(&mut key)?;
+                dir.open_regular(name, u64::MAX)?.read_exact(&mut key)?;
                 Ok(KeyHasher::Local(key))
             }
             Err(e) => Err(e),
@@ -97,6 +94,38 @@ mod tests {
         let meta = std::fs::metadata(dir.path().join(LOCAL_KEY_FILE)).unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    /// #1905: whoever could have written `otel.key` can reverse the labels
+    /// that leave the node.
+    #[test]
+    fn a_local_key_that_is_not_the_nodes_alone_is_refused() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("theirs");
+        let key = dir.path().join(LOCAL_KEY_FILE);
+        let chmod =
+            |path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        let refused = |says: &str| {
+            let opened = KeyHasher::open(Arc::new(Sealer::plain()), dir.path(), || [9; 32]);
+            let error = opened.err().unwrap_or_else(|| panic!("opened: {says}"));
+            let error = error.to_string();
+            assert!(
+                error.contains("BAD_REQUEST") && error.contains(says),
+                "{error}"
+            );
+        };
+        std::fs::write(&theirs, [7; 32]).unwrap();
+        chmod(&theirs, 0o600).unwrap();
+        symlink(&theirs, &key).unwrap();
+        refused("a symbolic link");
+        std::fs::remove_file(&key).unwrap();
+        std::fs::hard_link(&theirs, &key).unwrap();
+        refused("link count 2");
+        std::fs::remove_file(&theirs).unwrap();
+        chmod(&key, 0o644).unwrap();
+        refused("mode 0644");
+        assert_eq!(std::fs::read(&key).unwrap(), [7; 32]);
     }
 
     #[test]

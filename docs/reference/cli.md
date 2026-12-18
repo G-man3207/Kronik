@@ -176,9 +176,12 @@ endpoint `/mcp` also listen on TCP, where every request needs
 `Authorization: Bearer <token>`; without one, or with an unknown or revoked
 token, the answer is 401 `UNAUTHENTICATED`. Tokens come from
 [`kronik token create`](#kronik-token-create) and live as hashes in
-`<data dir>/keys/tokens.db` (mode 0600). With `[tls]` in the file the TCP
-API uses the gateway's certificate; without TLS only a loopback address is
-accepted, so that tokens never cross a network in the clear:
+`<data dir>/keys/tokens.db` (mode 0600); `serve` does not start when others
+could have written that file
+([why](../guides/security.md#who-owns-the-data-directory)). With `[tls]` in
+the file the TCP API uses the gateway's certificate; without TLS only a
+loopback address is accepted, so that tokens never cross a network in the
+clear:
 
 ```text
 $ kronik serve --api-listen 0.0.0.0:7443
@@ -281,7 +284,11 @@ unchanged; a host that v0.4.1 set up is left as it is; v0.4.0's unit differs in
 one comment line, which a rerun rewrites). An existing installation of the other
 kind is refused with `ROOTLESS_UNAVAILABLE`, before anything changes, so a root
 installation is rerun with `--root`; the operations guide says how to move
-one. With `--domain` the file asks for a TLS certificate
+one. With `--root`, a data directory that another user owns is given to root,
+with a warning, and `--init` stops with `BAD_REQUEST` while anything directly
+in it belongs to another user
+([why](../guides/security.md#who-owns-the-data-directory)). With `--domain`
+the file asks for a TLS certificate
 by ACME for those names (`--acme-email` receives the CA's notices); without it
 the gateway serves plain HTTP on port 80. `--master-key-file` selects the key
 file for both the key step and the nonroot unit's credential; the root service
@@ -307,7 +314,7 @@ foreign actor you add is the real proof.
 Checks what this host can run (M6): the configuration file, the kernel,
 gVisor's `runsc`, KVM, cgroups, whether it runs as root, and for foreign
 actors `runc`, network namespaces, the run directory and a sandbox; then
-free disk for the data directory, clock synchronization, the TLS
+the data directory's owner and its free disk, clock synchronization, the TLS
 certificate, shipping and the master key's source; and, from a daemon that
 answers on the API socket, its export streams, its secret backends and
 whether an open turn keeps the log past `[retention] history` (`retention`).
@@ -343,11 +350,12 @@ $ kronik doctor
   pass  netns   network namespaces with only lo can be created
   pass  run_dir /run/kronik is usable for sandbox state
   pass  sandbox runsc --platform=systrap runs a sandbox
+  pass  data_dir /var/lib/kronik belongs to root
   pass  disk    7.9 GiB free for /var/lib/kronik
   pass  clock   synchronized by NTP
   pass  tls     TLS is off: the gateway serves plain HTTP
   pass  ship    shipping is off
-13 passed, 1 warnings, 0 failed
+14 passed, 1 warnings, 0 failed
 ```
 
 ## kronik restore

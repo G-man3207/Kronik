@@ -874,7 +874,7 @@ def verify(args):
     work = args.workdir.resolve()
     work.mkdir(mode=0o700)
     data, sock = work / "data", work / "api.sock"
-    shutil.copytree(source / "data", data, symlinks=False)
+    shutil.copytree(source / "data", data, symlinks=False, copy_function=shutil.copyfile)
     binary = args.binary.resolve(strict=True)
     env = configure(work, data, sock)
     command = [str(binary), "--socket", str(sock), "--json"]

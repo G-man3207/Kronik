@@ -53,11 +53,11 @@ enum Status {
 #[derive(Debug, Serialize, JsonSchema)]
 struct Check {
     /// Stable: config, kernel, runsc, kvm, cgroup, root, runc, netns,
-    /// run_dir, caps, sandbox, disk, clock, tls, dns01_hook, wildcard, ship,
-    /// export, key_source, secrets; with `--rootless` also userns, uid_view,
-    /// subid, pin and delegate, and service_identity when a root invocation
-    /// becomes the service user; microvm where a microVM tool bundle is
-    /// installed and the root service runs; retention, connections.
+    /// run_dir, caps, sandbox, data_dir, disk, clock, tls, dns01_hook,
+    /// wildcard, ship, export, key_source, secrets; with `--rootless` also
+    /// userns, uid_view, subid, pin and delegate, and service_identity when a
+    /// root invocation becomes the service user; microvm where a microVM tool
+    /// bundle is installed and the root service runs; retention, connections.
     name: &'static str,
     status: Status,
     /// An error code from the catalog. Set on every failure, and on a
@@ -164,6 +164,7 @@ pub fn run(args: DoctorArgs, json: bool) -> ExitCode {
             Config::default()
         }
     };
+    let data_dir_owner = data_dir(&config.server.data_dir);
     // The nonroot service's checks are asked for, never added on their own: a
     // plain `kronik doctor` reports what it always did.
     let rootless_mode = args.rootless;
@@ -255,6 +256,7 @@ pub fn run(args: DoctorArgs, json: bool) -> ExitCode {
     } else {
         sandbox(&config.foreign.runsc_path, config.foreign.platform)
     });
+    checks.push(data_dir_owner);
     checks.push(disk(&config.server.data_dir));
     checks.push(clock());
     checks.push(tls(&config));
@@ -1081,6 +1083,50 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     let existing = dir.ancestors().find(|p| p.exists())?;
     let s = rustix::fs::statvfs(existing).ok()?;
     Some(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+/// Who owns the data directory.
+fn data_dir(dir: &Path) -> Check {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = match std::fs::metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let text = format!("{} does not exist yet", dir.display());
+            return check("data_dir", Status::Pass, text);
+        }
+        Err(e) => return check("data_dir", Status::Warn, format!("{}: {e}", dir.display())),
+    };
+    let service = crate::init::user_ids().ok().flatten().map(|ids| ids.0);
+    let me = kronik_foreign::sys::euid();
+    data_dir_of(dir, meta.uid(), meta.mode() & 0o7777, service, me)
+}
+
+/// [`data_dir`] for a directory of `owner`, given the nonroot service's user
+/// (`service`) and the user who runs this command (`me`). The daemon accepts
+/// every token whose hash is in its data directory, so `kronik serve` does not
+/// start on one that belongs to another user.
+fn data_dir_of(dir: &Path, owner: u32, mode: u32, service: Option<u32>, me: u32) -> Check {
+    let dir = dir.display();
+    if owner == 0 {
+        return check("data_dir", Status::Pass, format!("{dir} belongs to root"));
+    }
+    if service == Some(owner) {
+        let text = format!("{dir} belongs to the service user, uid {owner}");
+        return check("data_dir", Status::Pass, text);
+    }
+    let text = format!(
+        "{dir} belongs to uid {owner} (mode {mode:04o}), which is neither root nor the service user"
+    );
+    if owner == me {
+        let text = format!("{text}: only a daemon that you start yourself should use it");
+        return check("data_dir", Status::Warn, text);
+    }
+    failed(
+        "data_dir",
+        format!("{text}: its owner could have written the tokens that the daemon accepts"),
+        ErrorCode::BadRequest,
+        "before the next start, check what is in it and give it to the user the service runs as: see docs/guides/security.md, Who owns the data directory",
+    )
 }
 
 fn disk(data_dir: &Path) -> Check {
@@ -2403,6 +2449,40 @@ mod tests {
             "{}",
             ship(&config).message
         );
+    }
+
+    /// #1905: the daemon believes every token in its data directory, so one
+    /// that neither root nor the service user owns is reported. A developer's
+    /// daemon runs as the developer, whose own directory only warns.
+    #[test]
+    fn a_data_directory_of_neither_root_nor_the_service_user_is_reported() {
+        let row = |owner, me| data_dir_of(Path::new("/srv/kronik"), owner, 0o755, Some(998), me);
+        for (owner, whose) in [(0, "root"), (998, "the service user")] {
+            let c = row(owner, 1000);
+            assert_eq!(c.status, Status::Pass, "{}", c.message);
+            assert!(c.message.contains(whose), "{}", c.message);
+        }
+        let (own, another) = (row(1000, 1000), row(1000, 0));
+        assert_eq!(own.status, Status::Warn, "{}", own.message);
+        assert_i12(&another, "BAD_REQUEST");
+        for c in [own, another] {
+            for part in ["/srv/kronik ", "uid 1000 ", "mode 0755"] {
+                assert!(c.message.contains(part), "{}", c.message);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(data_dir(&dir.path().join("absent")).status, Status::Pass);
+        let root = rustix::process::geteuid().is_root();
+        let mine = data_dir(dir.path());
+        let expected = if root { Status::Pass } else { Status::Warn };
+        assert_eq!(mine.status, expected, "{}", mine.message);
+        if root {
+            std::os::unix::fs::chown(dir.path(), Some(65_534), None).unwrap();
+            let theirs = data_dir(dir.path());
+            assert_i12(&theirs, "BAD_REQUEST");
+            assert!(theirs.message.contains("uid 65534 "), "{}", theirs.message);
+        }
     }
 
     fn assert_i12(c: &Check, code: &str) {

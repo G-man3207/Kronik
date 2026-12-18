@@ -543,6 +543,8 @@ step_foreign() {
     # exits 0.
     KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh serve_rootless_refuses_to_run_as_root \
         -p kronik --test serve_privilege -- --test-threads=1
+    KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh serve_refuses_a_token_store_that_another_user_planted \
+        -p kronik --test serve_privilege -- --test-threads=1
     KRONIK_FOREIGN_TESTS=require scripts/cargo-test-ran.sh key_source::tests -p kronik-privacy --lib
     # `kronik restore` as root into the nonroot service's directory, with the
     # real drop of privileges: it needs root, a second uid and a private

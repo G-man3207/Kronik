@@ -19,7 +19,7 @@ pub(super) struct Ids {
     pub gid_start: u32,
 }
 
-pub(super) fn user_ids() -> anyhow::Result<Option<(u32, u32)>> {
+pub(crate) fn user_ids() -> anyhow::Result<Option<(u32, u32)>> {
     let out = Command::new("getent").args(["passwd", "kronik"]).output()?;
     if !out.status.success() {
         return Ok(None);

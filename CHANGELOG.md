@@ -6,6 +6,24 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A token store that another user could have written is refused
+  (#1905).** The daemon accepts every API token whose hash is in
+  `keys/tokens.db`, and opened that file by path whoever had put it there.
+  A root service whose data directory belonged to another user, such as a
+  directory an operator had made before the install, took a store of that
+  user's, and with it an `admin` token they had made themselves. `kronik
+  serve` now stops with `BAD_REQUEST`, and names the path, its owner and its
+  mode, when the data directory or `keys/` belongs to another user than the
+  one it runs as, or when `tokens.db` is another user's, a link, or has any
+  permission for the group or others. `otel.key` has to meet the same rule.
+  So a root daemon no longer starts on a directory of another user, such as
+  a bind mount, until it is given to root, and a start no longer corrects
+  the mode of `tokens.db`: `chmod 600` one that a copy or a backup gave a
+  wider mode. `kronik serve --init --root` gives an existing data directory
+  to root, and stops while anything directly in it belongs to another user.
+  `kronik doctor` reports the owner as `data_dir`. See
+  [who owns the data directory](docs/guides/security.md#who-owns-the-data-directory).
+
 - **`kronik restore` refuses a log with a gap (#1989).** It did not compare
   a segment with the one before it. A bucket that had lost a segment in the
   middle of its log restored with exit 0, with `--force` also over a data

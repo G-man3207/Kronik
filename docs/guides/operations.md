@@ -35,7 +35,10 @@ installs the root service, the one of v0.1 to v0.4 and the default before
    (which can be repeated) the gateway listens on `0.0.0.0:443` with a
    certificate from Let's Encrypt. Without it, the gateway listens on
    `0.0.0.0:80` without TLS.
-2. It creates the data directory `/var/lib/kronik` (mode 0700).
+2. It creates the data directory `/var/lib/kronik` (mode 0700). It gives an
+   existing one to root, and stops while something in it belongs to another
+   user: see [who owns the data
+   directory](security.md#who-owns-the-data-directory).
 3. It creates or loads the master key through `[keys] source`. The default
    is `/etc/kronik/master.key` (mode 0600); a KMS source stores only a
    wrapped key. See [the master key](#the-master-key). The daemon runs as
@@ -196,13 +199,17 @@ by root is a root installation: `--init --root` reruns it, and a plain
 hint names `--init --root`. One owned by the `kronik` user is a nonroot
 installation, even when it is empty, with the same rule the other way round:
 a plain `--init` or `--init --rootless` reruns it, and `--init --root` is
-refused. Beyond that the root service asks nothing, as in
-v0.4.0: a directory behind a symbolic link (a mounted volume) is followed, and
-a directory that another user owns is rerun, so that an installation can always
-be repaired. The nonroot service accepts only a directory that root owns (a
-first run) or the `kronik` user owns, reached without a symbolic link in its
-path, because root changes the owner of what is in it; any other owner is
-refused.
+refused. Beyond that the root service is rerun as in v0.4.0, so that an
+installation can always be repaired: a directory behind a symbolic link (a
+mounted volume) is followed, and one that another user owns is given to root,
+with a warning that names the owner. That user could have put an `admin` token
+of their own in it, so the run stops with `BAD_REQUEST` while anything
+directly in it belongs to another user, or others could have written the token
+store: see [who owns the data
+directory](security.md#who-owns-the-data-directory). The nonroot service
+accepts only a directory that root owns (a first run) or the `kronik` user
+owns, reached without a symbolic link in its path, because root changes the
+owner of what is in it; any other owner is refused.
 
 To move an installation:
 
@@ -1194,7 +1201,9 @@ nonroot unit and says where the root unit differs:
   `serve --init --rootless` with mode 0700, owned by `kronik`; the nonroot unit has no
   `StateDirectory=`, because systemd would change the owner of the whole tree
   to `User=` and hand foreign actors' data, owned by the subordinate range,
-  to `kronik`. The root unit keeps `StateDirectory=kronik`.
+  to `kronik`. The root unit keeps `StateDirectory=kronik`; [the security
+  guide](security.md#who-owns-the-data-directory) says what that means for a
+  directory that another user owned.
   `LogsDirectory=kronik` (`/var/log/kronik`, mode 0750) makes the default
   audit sink, `file:///var/log/kronik/audit/`, writable.
 - Hardening of the nonroot unit: `ProtectSystem=strict`, `ProtectHome`,
@@ -1877,6 +1886,7 @@ rather than fail, unless `kronik.toml` asks for what is missing
 | `run_dir` | `[foreign] run_dir` can't be created or written (warning) | Point it at a writable directory, ideally on a tmpfs |
 | `caps` | The running root `kronik.service` (or, without one, `kronik doctor` itself) lacks `CAP_SETUID`, which `runsc` needs: no foreign actor can start (`FOREIGN_UNAVAILABLE`, failure); skipped without runsc. A nonroot `kronik.service` is not examined, because it holds no host capability by design: doctor then looks at itself, and with `--rootless` an ordinary user's missing namespace-local `CAP_SETUID` is a warning instead of a failure. With `--rootless`, a process that cannot clear its own host capabilities fails (`ROOTLESS_UNAVAILABLE`): the nonroot service would refuse to start | For a root unit, remove `User=` from it and its drop-ins ([ADR 0027](../adr/0027-systemd-unit-hardening.md)). For the nonroot service, check the pinned namespace and the delegated unit with `doctor --rootless` |
 | `sandbox` | `runsc ... do /bin/true` fails (`FOREIGN_UNAVAILABLE`): a warning, or a failure with `platform = "kvm"`; skipped without runsc or namespace-root authority, and not proven when the service identity is unavailable | See gVisor's compatibility notes and the host's seccomp/AppArmor setup |
+| `data_dir` | The data directory belongs to a user that is neither root nor the `kronik` user (`BAD_REQUEST`, failure; a warning when it is the user who runs doctor, whose own daemon may use it). Its owner could have written the tokens that the daemon accepts | Check what is in it and give it to the user the service runs as: see [who owns the data directory](security.md#who-owns-the-data-directory) |
 | `disk` | Under 1 GiB free in the data directory (`UNAVAILABLE`, failure) or under 5 GiB (warning) | Free space or move `server.data_dir` |
 | `clock` | The clock is not synchronized by NTP (warning) | `timedatectl set-ntp true` |
 | `tls` | The certificate has expired, can't be read or doesn't match its key (`CERTIFICATE_INVALID`, failure), or expires within 30 days (warning). With `acme` and no certificate cached yet, it warns | Renew the files, as a certificate with its key; for ACME see [TLS](#tls): the gateway orders a certificate when it starts |

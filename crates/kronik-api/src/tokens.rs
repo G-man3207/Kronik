@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use base64::Engine as _;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::sync::lock;
+use kronik_privacy::owned_tree::private_database;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -290,26 +291,20 @@ fn all(conn: &Connection) -> rusqlite::Result<Vec<TokenMeta>> {
 
 impl TokenStore {
     /// Opens `path`, creating it with mode 0600 (and its directory) when
-    /// missing, and giving it, its `-wal` and its `-shm` mode 0600 when not.
+    /// missing. One that others may have written or read is refused, not
+    /// repaired ([`private_database`]): a token that is in it is believed.
     pub fn open_file(path: &Path) -> Result<TokenStore, String> {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("creating {}: {e}", path.display()))?;
-        for suffix in ["", "-wal", "-shm"] {
-            let mut file = path.as_os_str().to_owned();
-            file.push(suffix);
-            let file = Path::new(&file);
-            if file.exists() {
-                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("setting the mode of {}: {e}", file.display()))?;
-            }
+        if !private_database(path).map_err(|e| e.to_string())? {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("creating {}: {e}", path.display()))?;
         }
         let conn =
             Connection::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
@@ -1102,6 +1097,8 @@ mod tests {
         ) WITHOUT ROWID;",
         )
         .unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(&path, mode).unwrap();
         let mut ordinary = Vec::new();
         for (index, name) in ["fleet-1", "fleet-team"].into_iter().enumerate() {
             let bearer = format!(
@@ -1437,6 +1434,70 @@ mod tests {
                 .caller(&token)
                 .is_none()
         );
+    }
+
+    /// #1905: a token is found by its hash alone, so whoever could have
+    /// written the store chose the scopes of a token they know.
+    #[test]
+    fn a_store_that_is_not_the_daemons_alone_is_refused() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let forged = dir.path().join("forged.db");
+        TokenStore::open_file(&forged)
+            .unwrap()
+            .create(
+                "evil",
+                [Scope::Admin].into(),
+                [6; 32],
+                &change("forged"),
+                false,
+            )
+            .unwrap();
+        type Plant = fn(&Path, &Path);
+        let cases: [(&str, Plant, &str); 4] = [
+            (
+                "link",
+                |from, to| symlink(from, to).unwrap(),
+                "a symbolic link",
+            ),
+            (
+                "shared",
+                |from, to| std::fs::hard_link(from, to).unwrap(),
+                "link count 2",
+            ),
+            (
+                "readable",
+                |from, to| {
+                    std::fs::copy(from, to).unwrap();
+                    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o640)).unwrap();
+                },
+                "mode 0640",
+            ),
+            (
+                "journal",
+                |from, to| {
+                    std::fs::copy(from, to).unwrap();
+                    symlink(from, to.with_extension("db-journal")).unwrap();
+                },
+                "tokens.db-journal",
+            ),
+        ];
+        for (case, plant, says) in cases {
+            let keys = dir.path().join(case);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&keys)
+                .unwrap();
+            let path = keys.join("tokens.db");
+            plant(&forged, &path);
+            let refused = TokenStore::open_file(&path)
+                .err()
+                .unwrap_or_else(|| panic!("{case}: the store was opened"));
+            assert!(
+                refused.contains("BAD_REQUEST") && refused.contains(says),
+                "{case}: {refused}"
+            );
+        }
     }
 
     #[test]
