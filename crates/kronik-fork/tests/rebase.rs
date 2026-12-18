@@ -1082,7 +1082,11 @@ fn a_pause_deadline_releases_admission_before_catch_up_io_finishes() {
         hold.arrived.load(Ordering::SeqCst) == before + 1
     });
     assert_eq!(hold.arrived.load(Ordering::SeqCst), before + 1);
-    assert_eq!(s.p.node.env().clock.monotonic() - started, max_pause);
+    assert_eq!(
+        *hold.drains.lock().unwrap(),
+        [(started, started + max_pause)],
+        "admission was not closed for exactly rebase.max_pause"
+    );
     wait_until("the admitted request commits without catch-up I/O", || {
         let next = pause.sleepers.lock().unwrap().iter().min().copied();
         if let Some(next) = next {
@@ -1100,15 +1104,62 @@ fn a_pause_deadline_releases_admission_before_catch_up_io_finishes() {
     // waiter wake-up and host scheduling; it is not drain occupancy.
 }
 
+/// One keyed call of the pause test, on the environment's monotonic clock:
+/// when the caller sent it, when its turn was admitted (the turn's logical
+/// time), and when the caller had the answer.
+#[derive(Debug)]
+struct Call {
+    sent: Duration,
+    admitted: Duration,
+    answered: Duration,
+}
+
+impl Call {
+    fn wait(&self) -> Duration {
+        self.admitted.saturating_sub(self.sent)
+    }
+
+    fn own_work(&self) -> Duration {
+        self.answered.saturating_sub(self.admitted)
+    }
+}
+
 /// H5: the whole pause is bounded by `rebase.max_pause`: with a last round
-/// far longer than it, held requests wait at most about that long.
+/// far longer than it, held requests wait at most about that long. Busy
+/// turns on 6 actors run in parallel on main (8 workers) but one after
+/// another in the fork.
 #[test]
 fn the_pause_holds_requests_at_most_max_pause() {
+    assert_held_at_most_max_pause("3000000");
+}
+
+/// H5, #1992: the same with a last round of hundreds of turns, each too
+/// short to give way to the pause's deadline by itself.
+#[test]
+fn the_pause_is_bounded_over_many_short_turns() {
+    assert_held_at_most_max_pause("10");
+}
+
+/// Promotes a rebase while 6 actors run `spin` turns without a break. A
+/// request's wait ends when its turn is admitted: how long the turn then
+/// runs, and how long calls outside the pause take, is the machine's load
+/// and no part of the bound (#1992).
+fn assert_held_at_most_max_pause(spin: &str) {
     let dir = tempdir();
     let max_pause = Duration::from_millis(150);
+    let hold = Arc::new(SwitchHold::default());
+    hold.release.add_permits(2);
     let Setup {
         p, props, epoch, ..
-    } = setup(dir.path(), max_pause);
+    } = setup_with(
+        dir.path(),
+        max_pause,
+        NodeConfig {
+            concurrency: 8,
+            test_hold_switch: Some(hold.clone()),
+            ..NodeConfig::default()
+        },
+    );
     // One catch-up round before the pause; the rest is the last round.
     // propose holds the proposals in an Arc: open them again with the option.
     drop(props);
@@ -1133,29 +1184,23 @@ fn the_pause_holds_requests_at_most_max_pause() {
         )
         .unwrap();
     let go = AtomicBool::new(true);
-    // Busy turns on 6 actors run in parallel on main (8 workers) but one
-    // after another in the fork: the last round is far longer than the
-    // pause.
-    let (mut held, result) = std::thread::scope(|scope| {
+    let clock = s.p.node.env().clock.clone();
+    let wall_at_zero = Duration::from_millis(clock.wall_ms()) - clock.monotonic();
+    let (answers, result) = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..6)
             .map(|t| {
-                let (p, go) = (&s.p, &go);
+                let (p, go, clock) = (&s.p, &go, &clock);
                 scope.spawn(move || {
-                    let mut held = Vec::new();
+                    let mut answers = Vec::new();
                     let mut i = 0;
                     while go.load(Ordering::SeqCst) {
-                        let at = std::time::Instant::now();
-                        keyed_op(
-                            p,
-                            &format!("h{t}"),
-                            "spin",
-                            "3000000",
-                            &format!("h-{t}-{i}"),
-                        );
-                        held.push(at.elapsed());
+                        let sent = clock.monotonic();
+                        let turn =
+                            keyed_op(p, &format!("h{t}"), "spin", spin, &format!("h-{t}-{i}"));
+                        answers.push((turn.turn_id.lsn, sent, clock.monotonic()));
                         i += 1;
                     }
-                    held
+                    answers
                 })
             })
             .collect();
@@ -1165,25 +1210,61 @@ fn the_pause_holds_requests_at_most_max_pause() {
                 .block_on(s.props.promote(&r.id, audit(), false, s.p.owner()));
         std::thread::sleep(Duration::from_millis(200));
         go.store(false, Ordering::SeqCst);
-        let held: Vec<Duration> = workers
+        let answers: Vec<(Lsn, Duration, Duration)> = workers
             .into_iter()
             .flat_map(|w| w.join().unwrap())
             .collect();
-        (held, result)
+        (answers, result)
     });
     if let Err(e) = &result {
         assert_eq!(e.code, ErrorCode::ProposalStale, "{e}");
     }
-    // Measured on the dev host: about 190 ms with the bound, 770 ms with an
-    // unbounded last round. A held request also waits for its own busy
-    // turn, which takes longer when the machine (or the tests beside this
-    // one) is busy: the slack scales with the median request of this run.
-    held.sort();
-    let (worst, typical) = (held[held.len() - 1], held[held.len() / 2]);
-    let slack = Duration::from_millis(250).max(typical * 3);
+    let drains = hold.drains.lock().unwrap().clone();
+    let [(closed, reopened)] = drains[..] else {
+        panic!("one promote closes admission once: {drains:?} ({result:?})");
+    };
+    let mut held: Vec<Call> = answers
+        .into_iter()
+        .map(|(lsn, sent, answered)| {
+            let record = s.p.rt.block_on(s.p.node.read_record(lsn)).unwrap().unwrap();
+            let Record::TurnRecord(turn) = record.record else {
+                panic!("{lsn} is not a turn: {record:?}");
+            };
+            Call {
+                sent,
+                admitted: Duration::from_millis(turn.logical_time_ms) - wall_at_zero,
+                answered,
+            }
+        })
+        .filter(|call| call.sent < reopened && call.admitted >= closed)
+        .collect();
+    held.sort_by_key(|call| std::cmp::Reverse(call.wait()));
+    let evidence = || {
+        let calls: Vec<String> = held
+            .iter()
+            .map(|call| {
+                format!(
+                    "waited {:?}, then worked {:?}: {call:?}",
+                    call.wait(),
+                    call.own_work()
+                )
+            })
+            .collect();
+        format!(
+            "admission closed at {closed:?} and reopened at {reopened:?}, after {:?}\n\
+             promote: {result:?}\nheld calls:\n{}",
+            reopened - closed,
+            calls.join("\n")
+        )
+    };
+    let scheduling_slack = Duration::from_millis(250);
+    let bound = max_pause + scheduling_slack;
+    assert!(reopened - closed < bound, "{}", evidence());
+    let longest = held.first().map(Call::wait);
     assert!(
-        worst < max_pause + slack,
-        "a request was held {worst:?}, the median one {typical:?} ({result:?})"
+        longest.is_some_and(|wait| wait < bound),
+        "the longest wait for admission was {longest:?}\n{}",
+        evidence()
     );
 }
 
