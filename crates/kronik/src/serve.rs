@@ -559,7 +559,8 @@ pub(crate) fn foreign_config(
 /// One that belongs to another user is refused, and so is a token store that
 /// others may have written: the daemon would believe every token in it. That
 /// is checked here, before the daemon recovers the log, starts an actor or
-/// sends anything.
+/// sends anything. Under the root unit systemd has made `/var/lib/kronik`
+/// root's by then, so `serve --init --root` checks it first.
 fn restrict_data_dir(data_dir: &Path, api_socket: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("creating {}", data_dir.display()))?;

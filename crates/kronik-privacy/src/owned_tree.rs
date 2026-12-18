@@ -513,6 +513,16 @@ impl Dir {
         own(&self.label, &self.stat()?)
     }
 
+    /// [`Dir::check_owner`] for everything directly in this directory.
+    pub fn check_entries(&self) -> io::Result<()> {
+        for (name, _) in self.entries()? {
+            if let Some(meta) = self.entry(&name)? {
+                own(&self.label.join(name), &meta)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the file `name` exists, for a file that this process trusts.
     /// Refuses one that others may have written or read: it has to be a
     /// regular file with one link that belongs to the user the process runs

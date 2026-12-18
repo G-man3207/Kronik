@@ -35,7 +35,10 @@ installs the root service, the one of v0.1 to v0.4 and the default before
    (which can be repeated) the gateway listens on `0.0.0.0:443` with a
    certificate from Let's Encrypt. Without it, the gateway listens on
    `0.0.0.0:80` without TLS.
-2. It creates the data directory `/var/lib/kronik` (mode 0700).
+2. It creates the data directory `/var/lib/kronik` (mode 0700). It gives an
+   existing one to root, and stops while something in it belongs to another
+   user: see [who owns the data
+   directory](security.md#who-owns-the-data-directory).
 3. It creates or loads the master key through `[keys] source`. The default
    is `/etc/kronik/master.key` (mode 0600); a KMS source stores only a
    wrapped key. See [the master key](#the-master-key). The daemon runs as
@@ -196,13 +199,17 @@ by root is a root installation: `--init --root` reruns it, and a plain
 hint names `--init --root`. One owned by the `kronik` user is a nonroot
 installation, even when it is empty, with the same rule the other way round:
 a plain `--init` or `--init --rootless` reruns it, and `--init --root` is
-refused. Beyond that the root service asks nothing, as in
-v0.4.0: a directory behind a symbolic link (a mounted volume) is followed, and
-a directory that another user owns is rerun, so that an installation can always
-be repaired. The nonroot service accepts only a directory that root owns (a
-first run) or the `kronik` user owns, reached without a symbolic link in its
-path, because root changes the owner of what is in it; any other owner is
-refused.
+refused. Beyond that the root service is rerun as in v0.4.0, so that an
+installation can always be repaired: a directory behind a symbolic link (a
+mounted volume) is followed, and one that another user owns is given to root,
+with a warning that names the owner. That user could have put an `admin` token
+of their own in it, so the run stops with `BAD_REQUEST` while anything
+directly in it belongs to another user, or others could have written the token
+store: see [who owns the data
+directory](security.md#who-owns-the-data-directory). The nonroot service
+accepts only a directory that root owns (a first run) or the `kronik` user
+owns, reached without a symbolic link in its path, because root changes the
+owner of what is in it; any other owner is refused.
 
 To move an installation:
 
@@ -1194,7 +1201,9 @@ nonroot unit and says where the root unit differs:
   `serve --init --rootless` with mode 0700, owned by `kronik`; the nonroot unit has no
   `StateDirectory=`, because systemd would change the owner of the whole tree
   to `User=` and hand foreign actors' data, owned by the subordinate range,
-  to `kronik`. The root unit keeps `StateDirectory=kronik`.
+  to `kronik`. The root unit keeps `StateDirectory=kronik`; [the security
+  guide](security.md#who-owns-the-data-directory) says what that means for a
+  directory that another user owned.
   `LogsDirectory=kronik` (`/var/log/kronik`, mode 0750) makes the default
   audit sink, `file:///var/log/kronik/audit/`, writable.
 - Hardening of the nonroot unit: `ProtectSystem=strict`, `ProtectHome`,

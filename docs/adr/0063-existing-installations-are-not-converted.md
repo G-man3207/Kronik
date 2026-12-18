@@ -1,8 +1,8 @@
 # 0063. An existing installation is not converted in place
 
-- **Status:** Accepted (2026-11-13). Implemented as the behavior of `kronik serve --init`. An in-place migration is the alternative; it is kept out of this decision as a separate, optional patch.
+- **Status:** Accepted (2026-11-13). Implemented as the behavior of `kronik serve --init`. An in-place migration is the alternative; it is kept out of this decision as a separate, optional patch. The amendment of 2026-12-18 is proposed: it ships with the fix for #1905 and awaits a maintainer's acceptance.
 - **Date:** 2026-11-07
-- **Updated:** 2026-12-04 (what has run under systemd), 2026-12-05 (which kind a plain `serve --init` asks for)
+- **Updated:** 2026-12-04 (what has run under systemd), 2026-12-05 (which kind a plain `serve --init` asks for), 2026-12-18 (a root installation's directory that another user owns)
 
 ## Context
 
@@ -42,3 +42,21 @@ The consequence that nothing here had run on a host with systemd described the t
 - The `root` job of the same workflow runs `kronik serve --init --root` on a fresh runner; it passed on 2026-12-03 ([ADR 0027](0027-systemd-unit-hardening.md), "The foreign suite under the installed root unit").
 
 No run refuses an installation of the other kind. That refusal and the rerun of the same kind are still checked only by the unit tests of `admit_data_directory` in `crates/kronik/src/init.rs`.
+
+## Amendment (2026-12-18): the root service takes its directory, and nothing of another user's in it (#1905)
+
+Proposed. Ships with the fix for #1905 and awaits a maintainer's acceptance.
+
+The decision has `--init --root` ask nothing about the owner of a directory that is not the service user's. That owner can replace anything in it, and the daemon accepts every API token whose hash is in `keys/tokens.db`, so a user who put a token store of their own there held an `admin` token of a root daemon (#1905).
+
+- **The daemon** refuses to start, with `BAD_REQUEST`, when the data directory, `keys/` or the token store is not its own user's alone. The message names the path, its owner and its mode. It corrects nothing: a file that others could write may already hold their token. `otel.key` follows the same rule where the daemon opens it.
+- **The installer** still takes such a directory for the root service, so that an installation can be repaired. It warns whose the directory is, gives the directory itself to `root:kronik` and takes the write permission of others away. Then it refuses, with the same code, while anything directly in it belongs to another user or the token store is not root's alone.
+- **Why it looks at what is in it.** With `StateDirectory=kronik`, systemd gives root everything in `/var/lib/kronik` at a start, unless the directory is `root:kronik` already, and afterwards nobody can tell whose a file was. `--init --root` relied on that for a directory of another user, whose planted files became root's. Now the directory is `root:kronik` before the first start, and after a refusal too, so systemd leaves what is in it alone, a later start still sees whose the token store is, and the files of foreign actors keep their owners.
+- **One level.** The installer looks at the entries of the directory and at the token store, and does not walk the tree, as this record wants. What is further down is the operator's to give to root, and the hint names the command (`chown -R --from=<uid>`).
+
+This was run under systemd 257 with the unit that `--init --root` installs, against `main` and against the fix: a first install over a directory with a planted store, one over a data directory that was another user's throughout, a directory given away after the install, and an empty directory that an operator had made.
+
+Two things are left to a maintainer:
+
+- **A restart alone.** When `/var/lib/kronik` is given to another user after the install and the service is only restarted, systemd takes the directory back before the daemon looks, and a planted store is accepted. Only a unit without `StateDirectory=` closes that, and the root unit stays the one of v0.4.1 byte for byte (#1099, [ADR 0027](0027-systemd-unit-hardening.md)). The security guide gives the drop-in with which the daemon sees the owner at every start.
+- **The rule itself.** A directory of another user with that user's files in it was accepted before and is refused now, until the operator has given them to root. The installer could also refuse every directory of another user, as the nonroot one does. That would be simpler, and it would stop the rerun of an installation whose directory only has the wrong owner, and the first install over an empty directory that an operator made.

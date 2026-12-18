@@ -14,7 +14,7 @@ use std::process::Command;
 use anyhow::{Context as _, bail};
 use clap::Args;
 use kronik_core::error::{ApiError, ErrorCode};
-use kronik_privacy::owned_tree::{Ancestors, Dir, Kind};
+use kronik_privacy::owned_tree::{Ancestors, Dir, Kind, private_database};
 
 use crate::config::{Config, DEFAULT_PATH};
 
@@ -172,7 +172,7 @@ impl Step {
                 Ok(_) => Some("update"),
                 Err(_) => Some("create"),
             },
-            Step::Group => (!group_exists()?).then_some("create"),
+            Step::Group => group_id()?.is_none().then_some("create"),
             Step::User(_) => user_ids()?.is_none().then_some("create"),
             Step::SubIds => Some("check"),
             Step::Remove(path) => path.exists().then_some("delete"),
@@ -294,13 +294,18 @@ fn sh(argv: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn group_exists() -> anyhow::Result<bool> {
-    let status = Command::new("getent")
+/// The gid of the `kronik` group, if there is one.
+fn group_id() -> anyhow::Result<Option<u32>> {
+    let out = Command::new("getent")
         .args(["group", "kronik"])
-        .stdout(std::process::Stdio::null())
-        .status()
+        .output()
         .context("running getent group kronik")?;
-    Ok(status.success())
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let line = String::from_utf8(out.stdout)?;
+    let gid = line.split(':').nth(2).context("a group without a gid")?;
+    Ok(Some(gid.parse()?))
 }
 
 /// The configuration `--init` writes: the brief's file, with TLS by ACME for
@@ -1230,11 +1235,13 @@ const NONROOT_INSTALLATION: &str =
 /// The root service behaves as v0.4.0 did: a link to the directory, a mounted
 /// volume say, is followed (`create_dir_all` and the permission change did),
 /// and whoever owns a directory that holds a root installation is not asked
-/// about. The one refusal is the series' own: a directory that belongs to the
-/// nonroot service's user is another installation, empty or not, and is not
-/// converted in place (ADR 0063): the root service would write into it as
-/// root, by path, in a tree that user controls. The nonroot service never follows a link into the tree it
-/// hands over, and wants the directory to be root's or the service user's.
+/// about ([`claim_data_directory`] makes it root's). The one refusal is the
+/// series' own: a directory that belongs to the nonroot service's user is
+/// another installation, empty or not, and is not converted in place
+/// (ADR 0063): the root service would write into it as root, by path, in a
+/// tree that user controls. The nonroot service never follows a link into the
+/// tree it hands over, and wants the directory to be root's or the service
+/// user's.
 fn check_existing_data_directory(
     data: &Path,
     mode: Mode,
@@ -1264,6 +1271,45 @@ fn check_existing_data_directory(
         data_directory_is_unused(data, mode)?,
         service()?,
     )
+}
+
+/// The warning about a root service's data directory that another user owns,
+/// which [`claim_data_directory`] takes.
+fn foreign_data_directory(data: &Path, mode: Mode) -> Option<String> {
+    let owner = std::fs::metadata(data).ok()?.uid();
+    (mode == Mode::Root && owner != 0).then(|| {
+        format!(
+            "{} belongs to uid {owner}, who could have changed anything in it. The root service's data directory has to be root's, so `serve --init --root` gives it to root.",
+            data.display()
+        )
+    })
+}
+
+/// Makes the root service's existing data directory root's and the `kronik`
+/// group's (`group`), whoever owned it (ADR 0063), and then refuses what
+/// another user left in it and a token store that others may have written
+/// ([`private_database`]).
+///
+/// The daemon refuses such a token store as well, if it can see it: the
+/// unit's `StateDirectory=` has systemd give root everything in
+/// `/var/lib/kronik` before the daemon starts, except in a directory that is
+/// root's and the group's already. So it is both, after a refusal too. What
+/// is in it then keeps its owner, so nothing in it may be another user's.
+fn claim_data_directory(data: &Path, group: Option<u32>) -> anyhow::Result<()> {
+    let dir = std::fs::File::open(data).with_context(|| format!("opening {}", data.display()))?;
+    let root = rustix::process::geteuid().as_raw();
+    std::os::unix::fs::fchown(&dir, Some(root), group)
+        .with_context(|| format!("setting the owner of {}", data.display()))?;
+    let closed = dir.metadata()?.mode() & 0o7777 & !0o022;
+    dir.set_permissions(std::fs::Permissions::from_mode(closed))
+        .with_context(|| format!("setting the mode of {}", data.display()))?;
+    let checked = Dir::open(data)
+        .and_then(|dir| dir.check_entries())
+        .and_then(|()| private_database(&data.join("keys").join("tokens.db")));
+    checked.map(drop).map_err(|error| match error.downcast::<ApiError>() {
+        Ok(refusal) => refusal.with_hint(format!("Find out who could write there and what they left: keys/tokens.db may hold an API token of theirs. Move what you cannot account for out of the directory, give the rest to root (`chown -R --from=<their uid> root: {}`), and rerun the same command. See docs/guides/security.md, Who owns the data directory.", data.display())).into(),
+        Err(error) => error.into(),
+    })
 }
 
 /// Whether `--init` of `mode` may use a data directory that is `empty` or
@@ -1587,6 +1633,9 @@ pub(crate) fn execute_on(
     let mode = args.mode();
     let data = &config.server.data_dir;
     check_existing_data_directory(data, mode, &|| Ok(user_ids()?.map(|ids| ids.0)))?;
+    if let Some(warning) = foreign_data_directory(data, mode) {
+        eprintln!("warning: {warning}");
+    }
     let mut out = InitOutput {
         dry_run: args.dry_run,
         mode,
@@ -1643,6 +1692,9 @@ pub(crate) fn execute_on(
                 }
                 None => anyhow::bail!("the data directory was not prepared before the key step"),
             },
+            (Step::Dir { path, .. }, Mode::Root) if needed.is_none() => {
+                claim_data_directory(path, group_id()?)?;
+            }
             _ => {
                 if needed.is_some() {
                     step.apply(None)?;
@@ -2642,9 +2694,70 @@ mod data_directory_tests {
         std::fs::create_dir_all(data.join("branches")).unwrap();
         std::os::unix::fs::chown(&data, Some(65_534), Some(65_534)).unwrap();
         check_existing_data_directory(&data, Mode::Root, &|| Ok(None)).unwrap();
+        let warning = foreign_data_directory(&data, Mode::Root).unwrap();
+        for part in [data.to_str().unwrap(), "uid 65534", "gives it to root"] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        assert_eq!(foreign_data_directory(&data, Mode::Rootless), None);
+        assert_eq!(foreign_data_directory(base.path(), Mode::Root), None);
+        let absent = base.path().join("absent");
+        assert_eq!(foreign_data_directory(&absent, Mode::Root), None);
         // The nonroot service wants root's or its own user's.
         let error = check_existing_data_directory(&data, Mode::Rootless, &|| Ok(None));
         assert!(error.is_err());
+    }
+
+    /// #1905: the directory itself becomes root's, and then nothing in it may
+    /// be another user's, least of all the token store. What is further down
+    /// is not looked at: a foreign actor's files have an owner of their own.
+    #[test]
+    fn the_root_service_takes_its_directory_and_nothing_of_another_users_in_it() {
+        let (uid, _) = ids();
+        if uid != 0 {
+            require_or_skip("changing the owner of a directory needs root");
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let data = base.path().join("data");
+        let (keys, store) = (data.join("keys"), data.join("keys/tokens.db"));
+        let (code, actor) = (data.join("code"), data.join("foreign/actors/db"));
+        let give = |path: &Path, uid| std::os::unix::fs::chown(path, Some(uid), Some(uid)).unwrap();
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        for dir in [&keys, &code, &actor] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&store, b"root's").unwrap();
+        chmod(&store, 0o600);
+        give(&actor, 70);
+        give(&data, 65_534);
+        chmod(&data, 0o777);
+        claim_data_directory(&data, Some(65_533)).unwrap();
+        let owners = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (meta.uid(), meta.gid())
+        };
+        assert_eq!(owners(&data), (0, 65_533));
+        assert_eq!(std::fs::metadata(&data).unwrap().mode() & 0o7777, 0o755);
+
+        for planted in [&store, &keys, &code] {
+            give(&data, 65_534);
+            give(planted, 65_534);
+            let error = claim_data_directory(&data, Some(65_533)).unwrap_err();
+            let error = error.downcast::<ApiError>().unwrap();
+            assert_eq!(error.code, ErrorCode::BadRequest);
+            for part in [planted.to_str().unwrap(), "uid 65534"] {
+                assert!(error.message.contains(part), "{}", error.message);
+            }
+            assert_eq!(owners(&data), (0, 65_533));
+            assert_eq!(owners(planted), (65_534, 65_534));
+            give(planted, 0);
+        }
+        claim_data_directory(&data, None).unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), b"root's");
+        assert_eq!(owners(&actor), (70, 70));
     }
 
     #[test]

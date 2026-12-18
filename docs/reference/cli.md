@@ -284,7 +284,11 @@ unchanged; a host that v0.4.1 set up is left as it is; v0.4.0's unit differs in
 one comment line, which a rerun rewrites). An existing installation of the other
 kind is refused with `ROOTLESS_UNAVAILABLE`, before anything changes, so a root
 installation is rerun with `--root`; the operations guide says how to move
-one. With `--domain` the file asks for a TLS certificate
+one. With `--root`, a data directory that another user owns is given to root,
+with a warning, and `--init` stops with `BAD_REQUEST` while anything directly
+in it belongs to another user
+([why](../guides/security.md#who-owns-the-data-directory)). With `--domain`
+the file asks for a TLS certificate
 by ACME for those names (`--acme-email` receives the CA's notices); without it
 the gateway serves plain HTTP on port 80. `--master-key-file` selects the key
 file for both the key step and the nonroot unit's credential; the root service

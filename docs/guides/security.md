@@ -322,6 +322,24 @@ already hold their token. Find out who could write there.
   could have changed the log, the deployed code and the policies too, so in
   that case restore the installation into a new directory.
 
+**The root service.** Its unit has `StateDirectory=kronik`: unless
+`/var/lib/kronik` belongs to both root and the group `kronik`, systemd gives
+root everything in it before the daemon starts, a planted token store
+included, and the daemon cannot tell. So do not give that directory to another
+user, and after it happened do not just `chown` it back and start the service.
+Run `kronik serve --init --root` again: it warns whose the directory was,
+gives the directory itself to root and the group, and stops while anything
+directly in it belongs to another user or the token store does not meet the
+rule above. A later start then refuses that token store too. To have every
+start look at the owner, take the directory out of systemd's hands with
+`systemctl edit kronik.service`, and restart the service:
+
+```ini
+[Service]
+StateDirectory=
+ReadWritePaths=/var/lib/kronik
+```
+
 The directories above the data directory are not checked, and whoever can
 write to one of them can replace it: keep it below directories that only root
 can write to.
