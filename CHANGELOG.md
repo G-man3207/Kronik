@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A webhook no longer stops at an unchanged event when the secret
+  inventory is refreshed before its first delivery (#1994).** An event that
+  was prepared but not yet saved was prepared again after a rebuild of the
+  secret inventory or a configuration change, with a new signature timestamp.
+  The stream took that for a changed disclosure: it showed
+  `disclosure_conflict`, sent nothing and waited for a replay or a restart.
+  It could also stop that way on a full disk, and stayed stopped after there
+  was room again. It now sends the event with the new timestamp. An event
+  whose content changed still stops the stream, and a retry still sends the
+  same bytes, timestamp and signature. See
+  [ADR 0106](docs/adr/0106-operational-events.md).
+
 - **A rollback via replay holds requests for at most `rebase.max_pause`,
   also after many short turns (#1992).** The switch of `kronik rollback
   --by-replay` gives up when its last catch-up does not fit in `[rebase]
