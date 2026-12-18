@@ -130,6 +130,22 @@ pub fn free_port() -> u16 {
     panic!("no free port in {low}..{high}");
 }
 
+/// A connection to `addr` from the local address `source`, another client.
+pub fn connect_from(source: &str, addr: &str) -> std::net::TcpStream {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let conn = rt.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+        socket.connect(addr.parse().unwrap()).await.unwrap()
+    });
+    let conn = conn.into_std().unwrap();
+    conn.set_nonblocking(false).unwrap();
+    conn
+}
+
 /// The ports below the kernel's ephemeral range (32768 to 60999 by
 /// default), down to half its start.
 fn below_ephemeral() -> (u16, u16) {

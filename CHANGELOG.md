@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **One client cannot fill the pending sign-ins and keep everyone else
+  out of the admin UI (#1961).** `GET /v1/auth/login` needs no credential,
+  and each request kept a sign-in pending for five minutes. Once 256 were
+  pending, every further sign-in was sent to `/ui/?sign_in=refused`, so a
+  client that sent 256 requests, even over one keep-alive connection, kept
+  every operator from signing in for as long as it went on. Bearer tokens
+  were not affected. A sign-in that finds all 256 in use now replaces the
+  oldest pending one of the client address (an IPv4 address, or an IPv6
+  /64) that holds the most: a client that floods the endpoint replaces its
+  own sign-ins, and another address still signs in. Clients behind one NAT
+  or proxy count as one address. See
+  [the security model](docs/guides/security.md#api-access).
+
 - **`kronik cluster token` takes a `--ttl-minutes` of 1 to 525600, a year
   (#1955).** The option had no range. `--ttl-minutes 0` printed a token
   that had already expired and exited 0, so the mistake showed only when

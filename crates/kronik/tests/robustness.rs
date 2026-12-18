@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common::free_port;
+use common::{connect_from, free_port};
 
 const KRONIK: &str = env!("CARGO_BIN_EXE_kronik");
 
@@ -234,22 +234,6 @@ fn request_on(
     )
     .unwrap();
     read_response(&mut BufReader::new(conn))
-}
-
-/// A connection to `addr` from the local address `source`, another client.
-fn connect_from(source: &str, addr: &str) -> TcpStream {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let conn = rt.block_on(async {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
-        socket.connect(addr.parse().unwrap()).await.unwrap()
-    });
-    let conn = conn.into_std().unwrap();
-    conn.set_nonblocking(false).unwrap();
-    conn
 }
 
 /// An actor's response cannot set the connection's headers or the turn id:

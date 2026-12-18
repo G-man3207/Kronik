@@ -2,6 +2,7 @@
 //! Product calls still pass through `Api::handle` and the ordinary scopes.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -329,6 +330,10 @@ struct Pending {
     expires: u64,
     revision: SourcePos,
     generation: u64,
+    /// The address that started it, as `client_key` counts it.
+    client: IpAddr,
+    /// Its place in the order logins started: the oldest has the smallest.
+    serial: u64,
 }
 
 #[derive(Clone)]
@@ -346,6 +351,8 @@ struct Session {
 #[derive(Default)]
 struct State {
     pending: HashMap<[u8; 32], Pending>,
+    /// The serial of the last login started.
+    logins: u64,
     sessions: HashMap<[u8; 32], Session>,
     admitted: bool,
     revision: Option<SourcePos>,
@@ -446,6 +453,27 @@ impl kronik_core::authority::Authority for ProviderAuthority {
 }
 
 impl State {
+    /// Frees one place in a full login table: the oldest pending login of
+    /// the client address that holds the most. A client that starts logins
+    /// faster than they expire replaces its own, and cannot keep another
+    /// address from signing in (#1961).
+    fn make_room(&mut self) {
+        let mut held = HashMap::<IpAddr, usize>::new();
+        for pending in self.pending.values() {
+            *held.entry(pending.client).or_default() += 1;
+        }
+        let most = held.values().max().copied();
+        let oldest = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| held.get(&pending.client).copied() == most)
+            .min_by_key(|(_, pending)| pending.serial)
+            .map(|(state, _)| *state);
+        if let Some(state) = oldest {
+            self.pending.remove(&state);
+        }
+    }
+
     fn proof_for(
         &self,
         key: [u8; 32],
@@ -1280,10 +1308,12 @@ impl BrowserAuth {
     }
 
     /// Authentication operations are public OpenAPI operations on the admin
-    /// listener only; product operations are never routed here.
+    /// listener only; product operations are never routed here. `peer` is
+    /// the address of the connection, which a login counts against.
     pub async fn route(
         &self,
         req: &ApiRequest,
+        peer: IpAddr,
         cookies: Option<&str>,
         api: &crate::Api,
         original: Option<crate::CapturedRequest>,
@@ -1297,7 +1327,7 @@ impl BrowserAuth {
                 },
                 Err(error) => Err(error),
             },
-            ("GET", ["v1", "auth", "login"]) => browser_sign_in(self.login(&req.query)),
+            ("GET", ["v1", "auth", "login"]) => browser_sign_in(self.login(&req.query, peer)),
             ("GET", ["v1", "auth", "callback"]) => {
                 browser_sign_in(self.callback(req, cookies, api).await)
             }
@@ -1362,7 +1392,7 @@ impl BrowserAuth {
         json(&info)
     }
 
-    fn login(&self, query: &str) -> Result<Response, ApiError> {
+    fn login(&self, query: &str, peer: IpAddr) -> Result<Response, ApiError> {
         let destination = login_destination(query);
         let mut inner = self.state();
         if !inner.admitted {
@@ -1393,17 +1423,16 @@ impl BrowserAuth {
             ("code_challenge", challenge.as_str()),
             ("code_challenge_method", "S256"),
         ]);
-        inner.pending.retain(|_, pending| pending.expires > now);
-        if inner.pending.len() >= MAX_PENDING {
-            return Err(noted(
-                SignInClass::Unavailable,
-                ApiError::new(ErrorCode::Unavailable, "too many pending OIDC logins"),
-            ));
-        }
         let revision = inner
             .revision
             .ok_or_else(|| noted(SignInClass::Unavailable, denied()))?;
+        inner.pending.retain(|_, pending| pending.expires > now);
+        if inner.pending.len() >= MAX_PENDING {
+            inner.make_room();
+        }
         let generation = inner.runtime_generation;
+        inner.logins += 1;
+        let serial = inner.logins;
         inner.pending.insert(
             digest(&state),
             Pending {
@@ -1414,6 +1443,8 @@ impl BrowserAuth {
                 expires: now.saturating_add(LOGIN_MS),
                 revision,
                 generation,
+                client: kronik_sched::connections::client_key(peer),
+                serial,
             },
         );
         Ok(redirect(
@@ -2070,6 +2101,9 @@ mod tests {
 
     use super::*;
 
+    /// The address a test's login comes from.
+    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
     #[test]
     fn verified_claim_bounds_and_strict_historical_codec() {
         assert!(validate_identity("https://issuer", "").is_err());
@@ -2497,11 +2531,45 @@ mod tests {
         .unwrap();
     }
 
+    /// A client that starts more logins than the table holds replaces its
+    /// own oldest, and another address still starts one that the flood
+    /// cannot replace (#1961). An IPv6 client is its /64.
+    #[tokio::test]
+    async fn one_client_cannot_crowd_out_another_clients_login() {
+        let (auth, _, _, _fixture) = fixture().await;
+        let start = |peer: &str| {
+            let response = auth.login("", peer.parse().unwrap()).unwrap();
+            let (_, location) = response
+                .headers
+                .iter()
+                .find(|(name, _)| *name == "location")
+                .unwrap();
+            let url = Url::parse(location).unwrap();
+            let (_, state) = url.query_pairs().find(|(key, _)| key == "state").unwrap();
+            digest(&state)
+        };
+        let pending = |state| auth.state().pending.contains_key(&state);
+        let first = start("2001:db8::1");
+        for host in 2..=MAX_PENDING {
+            start(&format!("2001:db8::{host:x}"));
+        }
+        let newest = start("2001:db8::ffff:1");
+        assert_eq!(auth.state().pending.len(), MAX_PENDING);
+        assert!(!pending(first) && pending(newest));
+
+        let other = start("192.0.2.1");
+        for host in 0..MAX_PENDING {
+            start(&format!("2001:db8::1:{host:x}"));
+        }
+        assert!(pending(other));
+        assert_eq!(auth.state().pending.len(), MAX_PENDING);
+    }
+
     #[tokio::test]
     async fn typed_config_publication_does_not_upgrade_old_sessions_or_source_domains() {
         let (auth, credential, _, (_dir, node)) = fixture().await;
         let lease = auth.authority(&request(credential), Scope::Read).unwrap();
-        auth.login("").unwrap();
+        auth.login("", PEER).unwrap();
         let original_source = auth.state().revision.unwrap();
         let profile = auth.state().profile.clone().unwrap();
         let disabled =
@@ -2538,7 +2606,7 @@ mod tests {
         assert!(lease.check().is_err());
         assert!(auth.state().pending.is_empty());
         assert!(auth.state().sessions.is_empty());
-        assert!(auth.login("").is_err());
+        assert!(auth.login("", PEER).is_err());
         let mut stale = Some(auth.prepare_projection(&disabled, original_source));
         assert!(
             auth.tokens
@@ -2586,7 +2654,7 @@ mod tests {
                 .publish_auth_change(&mut || auth.publish_prepared(earlier.take().unwrap()))
                 .is_err()
         );
-        assert!(auth.login("").is_err());
+        assert!(auth.login("", PEER).is_err());
         assert_eq!(auth.state().pending_configuration, Some(newer));
     }
 
@@ -2647,12 +2715,19 @@ mod tests {
             auth.availability(),
             (false, Some(OidcReason::NotConfigured))
         );
-        assert_eq!(auth.login("").err().unwrap().code, ErrorCode::Unavailable);
+        assert_eq!(
+            auth.login("", PEER).err().unwrap().code,
+            ErrorCode::Unavailable
+        );
         let api = browser_api(&node, &auth);
         let mut login = request(String::new());
         login.bearer = None;
         login.path = "/v1/auth/login".into();
-        let refused = auth.route(&login, None, &api, None).await.unwrap().unwrap();
+        let refused = auth
+            .route(&login, PEER, None, &api, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(refused.status, 303);
         assert!(
             refused
@@ -2664,7 +2739,7 @@ mod tests {
         callback.path = "/v1/auth/callback".into();
         callback.query = "code=not-a-code&state=not-a-state".into();
         let refused = auth
-            .route(&callback, None, &api, None)
+            .route(&callback, PEER, None, &api, None)
             .await
             .unwrap()
             .unwrap();
@@ -2743,7 +2818,7 @@ mod tests {
             info_request.path = "/v1/auth/session".into();
             let captured = auth.capture_protocol_request(&info_request, &api).unwrap();
             let info = auth
-                .route(&info_request, None, &api, captured)
+                .route(&info_request, PEER, None, &api, captured)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2840,7 +2915,7 @@ mod tests {
         assert_eq!(reopened.state().revision, Some(revision));
         assert_eq!(reopened.state().digest, profile.digest);
         assert_eq!(
-            reopened.login("").err().unwrap().code,
+            reopened.login("", PEER).err().unwrap().code,
             ErrorCode::Unavailable
         );
     }
@@ -2852,7 +2927,7 @@ mod tests {
             .authority(&request(credential.clone()), Scope::Read)
             .unwrap();
         let old_session = auth.session(&credential).unwrap();
-        auth.login("").unwrap();
+        auth.login("", PEER).unwrap();
         let (profile, provider, revision, old_flow_generation) = {
             let state = auth.state();
             (
@@ -3553,10 +3628,15 @@ mod tests {
         let api = browser_api(&node, &auth);
         let mut req = request(credential);
         req.path = "/v1/auth/session".into();
-        assert!(auth.route(&req, None, &api, None).await.unwrap().is_err());
+        assert!(
+            auth.route(&req, PEER, None, &api, None)
+                .await
+                .unwrap()
+                .is_err()
+        );
         let original = auth.capture_protocol_request(&req, &api).unwrap();
         let response = auth
-            .route(&req, None, &api, original)
+            .route(&req, PEER, None, &api, original)
             .await
             .unwrap()
             .unwrap();

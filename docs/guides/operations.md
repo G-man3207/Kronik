@@ -431,7 +431,12 @@ are not followed. The public-client profile requires RS256, S256 PKCE and nonce.
 Another endpoint authority is rejected instead of silently widening trust.
 
 Cookies are host-only, Secure, HttpOnly and SameSite=Lax. Login state is
-single-use and browser-bound. Sessions expire by the verified ID token or one
+single-use and browser-bound. A sign-in stays pending until its callback, for
+at most five minutes, and at most 256 are pending at once. When all are in
+use, a new sign-in replaces the oldest pending one of the client address
+(IPv4, or IPv6 /64) that holds the most, so one client cannot keep the others
+from signing in ([security model](security.md#api-access)). Users behind one
+NAT or proxy share an address. Sessions expire by the verified ID token or one
 hour and disappear on restart/logout. Cookie-authenticated writes require
 exact Origin and `X-Kronik-CSRF` from `GET /v1/auth/session`; the UI sends both.
 A cookie-authenticated `/v1/events/ws` handshake requires the exact Origin too.

@@ -17,6 +17,7 @@ mod common;
 #[path = "common/oidc_provider.rs"]
 mod oidc_provider;
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -419,6 +420,7 @@ async fn browser_fixture(
     let start = auth
         .route(
             &request("/v1/auth/login", String::new(), None),
+            Ipv4Addr::LOCALHOST.into(),
             None,
             &api,
             None,
@@ -450,6 +452,7 @@ async fn browser_fixture(
     let callback = auth
         .route(
             &request(callback.path(), callback.query().unwrap().into(), None),
+            Ipv4Addr::LOCALHOST.into(),
             Some(&login_cookie),
             &api,
             None,
@@ -474,7 +477,13 @@ async fn browser_fixture(
     let info = request("/v1/auth/session", String::new(), credential);
     let captured = auth.capture_protocol_request(&info, &api).unwrap();
     let info = auth
-        .route(&info, Some(&cookie), &api, captured)
+        .route(
+            &info,
+            Ipv4Addr::LOCALHOST.into(),
+            Some(&cookie),
+            &api,
+            captured,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -522,7 +531,13 @@ async fn mutation_call(
         request.body = body.to_string().into_bytes();
         browser
             .auth
-            .route(&request, Some(&browser.cookie), api, captured)
+            .route(
+                &request,
+                Ipv4Addr::LOCALHOST.into(),
+                Some(&browser.cookie),
+                api,
+                captured,
+            )
             .await
             .expect("published browser mutation")
     };
