@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A deploy on a busy cluster no longer stops shard 0's leader (#1993).**
+  The member that leads another shard copies each deployment and compiles
+  its code, and it did so on a thread that also runs its Raft groups. When
+  the compile took longer than an election timeout (one second), as it can
+  on a loaded machine, shard 0's leader could stop hearing from that member.
+  Without its majority it gave up the shard and restarted, and the deploy
+  got no answer. The compile now runs on a thread of its own.
+
 - **A webhook no longer stops at an unchanged event when the secret
   inventory is refreshed before its first delivery (#1994).** An event that
   was prepared but not yet saved was prepared again after a rebuild of the
