@@ -6,6 +6,24 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Security: Wasmtime 50.0.5 (#2023).** Existing data needs a passing
+  `kronik upgrade check` with the new binary before startup. The patch fixes
+  three advisories without changing the engine settings or ignoring any
+  advisory. None was found to reach the daemon, by RUSTSEC-2026 identifier:
+  - **0691:** A guest could abort the host when `max_wasm_stack` is more than
+    about half of `async_stack_size`. Kronik runs guests on async fibers with
+    Wasmtime's defaults, 512 KiB and 2 MiB, which are not affected.
+  - **0692:** Only the Winch compiler is affected. Kronik compiles with
+    Cranelift and does not build Winch.
+  - **0693:** Only references to garbage-collected objects are affected.
+    Kronik does not build that feature.
+
+  The fix for 0691 changes one limit that a guest can see. When a host call's
+  result is copied into the guest, the guest's allocator now has what is left
+  of the turn's 512 KiB of native stack, not another 512 KiB. A recorded turn
+  that needed more than that fails its replay, and the upgrade check reports
+  it when the turn is in its window.
+
 - **A deploy on a busy cluster no longer stops shard 0's leader (#1993).**
   The member that leads another shard copies each deployment and compiles
   its code, and it did so on a thread that also runs its Raft groups. When
