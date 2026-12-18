@@ -484,7 +484,9 @@ ADR 0171 records the decisions; this is how they run.
    does not decode (#1443). The leader of
    every other shard copies each record it lacks into its own log, in order,
    under its turn gate's switch lock (`Node::copy_config`), and reports the
-   LSN of each epoch its log holds to the leader of shard 0. Once every shard
+   LSN of each epoch its log holds to the leader of shard 0. It compiles a
+   copied deployment's code off its async workers, so that the member's Raft
+   groups go on answering their leaders meanwhile (#1993). Once every shard
    holds an epoch, that leader writes
    `ClusterBarrier{epoch, source_lsn, lsns}` on shard 0. A node of a cluster
    of several shards starts a turn only when its epoch is the committed barrier's, so no turn anywhere starts with

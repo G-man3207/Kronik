@@ -5,6 +5,8 @@
 //!
 //! #1646: an outbox's batches fit the cluster port.
 
+use std::sync::atomic::AtomicBool;
+
 use kronik_core::env::Env;
 
 use super::*;
@@ -213,4 +215,89 @@ async fn a_burst_for_another_shard_goes_in_batches_the_port_takes() {
     read.await.unwrap();
     sent.retain(|id| id != "huge");
     assert_eq!(delivered, sent);
+}
+
+struct CompileJobs {
+    real: Arc<dyn kronik_core::env::Spawner>,
+    compiled: std::path::PathBuf,
+    seen: Arc<AtomicBool>,
+}
+
+impl kronik_core::env::Spawner for CompileJobs {
+    fn spawn(&self, name: &'static str, task: BoxFuture<'static, ()>) {
+        self.real.spawn(name, task);
+    }
+
+    fn spawn_blocking(&self, name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) {
+        let (compiled, seen) = (self.compiled.clone(), self.seen.clone());
+        self.real.spawn_blocking(
+            name,
+            Box::new(move || {
+                let before = compiled.exists();
+                job();
+                if !before && compiled.exists() {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            }),
+        );
+    }
+}
+
+/// #1993: a compile on an async worker held the member's Raft tasks for
+/// longer than an election timeout, and shard 0's leader lost its quorum.
+#[tokio::test]
+async fn a_copied_deployment_compiles_off_the_async_workers() {
+    let env = Env::real(tokio::runtime::Handle::current());
+    let leader = tempfile::tempdir().unwrap();
+    let zero = start_local(env.clone(), leader.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let wasm = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/guests/counter.wasm"
+    ))
+    .unwrap();
+    let audit = pb::Audit::default();
+    let authority = zero.local_operator_authority().unwrap();
+    let deployed = zero.deploy(&wasm, audit, false, authority).await.unwrap();
+    let mut records = Vec::new();
+    let keep = |c: kronik_log::Committed| {
+        records.push(c.record);
+        Ok(())
+    };
+    let reader = zero.reader();
+    reader.read(deployed.lsn, deployed.lsn, keep).await.unwrap();
+    let deployment = records.remove(0);
+
+    let member = tempfile::tempdir().unwrap();
+    let hash = deployed.code_hash.hex();
+    let code = member.path().join("code");
+    std::fs::create_dir(&code).unwrap();
+    std::fs::write(code.join(format!("{hash}.wasm")), &wasm).unwrap();
+    let engine = kronik_runtime::ENGINE_VERSION;
+    let seen = Arc::new(AtomicBool::new(false));
+    let env = Env {
+        spawner: Arc::new(CompileJobs {
+            real: env.spawner.clone(),
+            compiled: code.join(format!("{hash}.{engine}.cwasm")),
+            seen: seen.clone(),
+        }),
+        ..env
+    };
+    let config = NodeConfig {
+        shard: 1,
+        cluster: Some(crate::Cluster {
+            link: Arc::new(Port::default()),
+            code: crate::shared_code(member.path(), 1).unwrap(),
+            permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            snapshots: Arc::new(tokio::sync::Semaphore::new(1)),
+            keystore: Arc::default(),
+        }),
+        ..NodeConfig::default()
+    };
+    let one = crate::start_shard(env, &member.path().join("shards/1"), config, None)
+        .await
+        .unwrap();
+    one.copy_config(deployment).await.unwrap().unwrap();
+    assert!(seen.load(Ordering::SeqCst));
 }

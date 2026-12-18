@@ -431,16 +431,23 @@ impl Node {
             return Ok(None);
         }
         let installs = match &record {
-            Record::Deployment(d) => d
-                .kinds
-                .iter()
-                .map(|v| {
-                    let hash = CodeHash::from_slice(&v.code_hash)
-                        .ok_or_else(|| internal("a deployment with a bad code hash"))?;
-                    let program = self.code.get(&hash).map_err(internal)?;
-                    Ok((v.clone(), program, hash))
-                })
-                .collect::<Result<Vec<_>, ApiError>>()?,
+            Record::Deployment(d) => {
+                let (code, kinds) = (self.code.clone(), d.kinds.clone());
+                self.env
+                    .blocking("compile", move || {
+                        kinds
+                            .into_iter()
+                            .map(|v| {
+                                let hash = CodeHash::from_slice(&v.code_hash)
+                                    .ok_or_else(|| internal("a deployment with a bad code hash"))?;
+                                let program = code.get(&hash).map_err(internal)?;
+                                Ok((v, program, hash))
+                            })
+                            .collect::<Result<Vec<_>, ApiError>>()
+                    })
+                    .await
+                    .ok_or_else(|| internal("the compile worker stopped"))??
+            }
             _ => Vec::new(),
         };
         self.prepare_secret_copy(&record).await?;
