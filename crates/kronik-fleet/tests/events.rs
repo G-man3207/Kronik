@@ -1187,6 +1187,296 @@ async fn a_reprepare_after_a_rotation_gives_back_the_disclosed_batch() {
     assert_ne!(fresh, prepared);
 }
 
+/// The real clock with a wall clock that only the test moves.
+struct HeldWall {
+    real: Arc<dyn kronik_core::env::Clock>,
+    wall_ms: std::sync::atomic::AtomicU64,
+}
+
+impl HeldWall {
+    const START_MS: u64 = 1_790_000_000_000;
+
+    fn advance(&self, ms: u64) {
+        self.wall_ms
+            .fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl kronik_core::env::Clock for HeldWall {
+    fn wall_ms(&self) -> u64 {
+        self.wall_ms.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn monotonic(&self) -> std::time::Duration {
+        self.real.monotonic()
+    }
+    fn sleep(&self, d: std::time::Duration) -> kronik_core::env::BoxFuture<'static, ()> {
+        self.real.sleep(d)
+    }
+}
+
+/// A webhook whose first prepared page is overtaken before its delivery: the
+/// wall clock moves a second and a rebuild of the secret inventory retires the
+/// page's publication. The refreshed page is projected from `reread`, if any,
+/// instead of the record.
+struct Overtaken {
+    webhook: Webhook,
+    node: Arc<Node>,
+    execution: AuthLease,
+    clock: Arc<HeldWall>,
+    reread: Option<Record>,
+    prepared: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+impl Sink for Overtaken {
+    type Batch = <Webhook as Sink>::Batch;
+
+    async fn prepare(
+        &mut self,
+        records: &[(pb::ActorSource, kronik_log::Committed)],
+        generation: kronik_otel::cursor::Generation,
+        reader: &ShardReader,
+        snapshot: &CertifiedSecretSnapshot,
+        original: AuthLease,
+    ) -> Result<Self::Batch, String> {
+        let first = self.prepared.lock().unwrap().is_empty();
+        let mut records = records.to_vec();
+        if let Some(record) = self.reread.clone().filter(|_| !first) {
+            records[0].1.record = record;
+        }
+        let batch = self
+            .webhook
+            .prepare(&records, generation, reader, snapshot, original.clone())
+            .await?;
+        self.prepared
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(batch.as_ref()).unwrap());
+        if first {
+            self.clock.advance(1_000);
+            self.node
+                .refresh_secret_inventory(self.execution.clone())
+                .await
+                .unwrap();
+            assert!(
+                original.check().is_err(),
+                "the publication is still current"
+            );
+        }
+        Ok(batch)
+    }
+
+    async fn deliver(
+        &mut self,
+        batch: &Self::Batch,
+        original: AuthLease,
+    ) -> kronik_otel::follow::Delivery {
+        self.webhook.deliver(batch, original).await
+    }
+
+    async fn checkpoint(&mut self, lsn: u64) -> Result<serde_json::Value, String> {
+        self.webhook.checkpoint(lsn).await
+    }
+
+    fn committed(
+        &mut self,
+        lsn: u64,
+        generation: kronik_otel::cursor::Generation,
+        rewind_pending: bool,
+    ) {
+        self.webhook.committed(lsn, generation, rewind_pending);
+    }
+
+    async fn gap(&mut self, from: u64, to: u64, original: AuthLease) -> Result<(), String> {
+        self.webhook.gap(from, to, original).await
+    }
+
+    async fn rewind(
+        &mut self,
+        to: u64,
+        generation: kronik_otel::cursor::Generation,
+        reader: &ShardReader,
+    ) -> Result<(), String> {
+        self.webhook.rewind(to, generation, reader).await
+    }
+}
+
+/// What the follower did with the page of one `proposal.create` event that
+/// [`Overtaken`] overtook.
+struct OvertakenPage {
+    lsn: u64,
+    last_error: Option<String>,
+    cursor: kronik_otel::cursor::Entry,
+    prepared: Vec<serde_json::Value>,
+    /// The cursor and the POSTs so far, each time a POST was signed.
+    signed: Vec<(kronik_otel::cursor::Entry, usize)>,
+    posts: Vec<CapturedWebhook>,
+}
+
+/// Runs the real follower until the page is acknowledged or the stream is
+/// parked. The receiver answers the first POST with 503.
+async fn follow_an_overtaken_page(reread: Option<Record>) -> OvertakenPage {
+    use kronik_otel::cursor::{Control, Entry};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    let network = Arc::new(RecordingNetwork::default());
+    env.net = network.clone();
+    let clock = Arc::new(HeldWall {
+        real: env.clock.clone(),
+        wall_ms: HeldWall::START_MS.into(),
+    });
+    env.clock = clock.clone();
+    let node = start_local(env.clone(), directory.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let execution = node.local_operator_authority().unwrap();
+    certified_catalogue(&node).await;
+    let lsn = node
+        .record_audit_event_authorized(
+            "proposal.create",
+            "p-overtaken",
+            BTreeMap::new(),
+            audit().unwrap(),
+            execution.clone(),
+        )
+        .await
+        .unwrap();
+    let name = "events-overtaken:actor-native";
+    let cursors = Arc::new(Cursors::load(env.clone(), directory.path()).await.unwrap());
+    cursors
+        .save(
+            name,
+            Entry {
+                lsn: lsn - 1,
+                control: Some(Control::new([4; 16])),
+                ..Entry::default()
+            },
+        )
+        .await
+        .unwrap();
+    let settings = webhook_settings();
+    let stream = configured_stream(name, &cursors, &settings);
+    let signed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let resolver: Arc<webhook::Resolver> = {
+        let (signed, cursors) = (signed.clone(), cursors.clone());
+        let (clock, posts) = (clock.clone(), network.requests.clone());
+        Arc::new(move |_pin, input, _original| {
+            let posted = posts.lock().unwrap().len();
+            signed
+                .lock()
+                .unwrap()
+                .push((cursors.get(name).unwrap(), posted));
+            clock.advance(1_000);
+            Box::pin(async move { Ok(hmac_sha256(b"overtaken-key", &input)) })
+        })
+    };
+    let webhook = Webhook::open(
+        node.clone(),
+        Arc::new(Mapper {
+            keys: Keys::Omit,
+            sealer: node.sealer().clone(),
+            branch: node.branch().into(),
+        }),
+        identity(),
+        None,
+        stream.clone(),
+        cursors.clone(),
+        settings,
+        resolver,
+        execution.clone(),
+    )
+    .await
+    .unwrap();
+    let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Overtaken {
+        webhook,
+        node: node.clone(),
+        execution: execution.clone(),
+        clock,
+        reread,
+        prepared: prepared.clone(),
+    };
+    stream.own_task(node.env().spawn(
+        "events-overtaken",
+        kronik_otel::follow::follow(
+            node.clone(),
+            stream.clone(),
+            kronik_otel::follow::Options {
+                batch: 1,
+                interval: std::time::Duration::from_millis(1),
+            },
+            sink,
+            execution,
+        ),
+    ));
+    until(|| {
+        cursors.get(name).unwrap().lsn >= lsn
+            || stream.progress().last_error.as_deref() == Some("disclosure_conflict")
+    })
+    .await;
+    stream.stop_and_join().await.unwrap();
+    OvertakenPage {
+        lsn,
+        last_error: stream.progress().last_error,
+        cursor: cursors.get(name).unwrap(),
+        prepared: std::mem::take(&mut *prepared.lock().unwrap()),
+        signed: std::mem::take(&mut *signed.lock().unwrap()),
+        posts: std::mem::take(&mut *network.requests.lock().unwrap()),
+    }
+}
+
+/// A page whose secret publication goes stale before its first delivery is
+/// prepared again at a later time. Nothing was signed with the first time, so
+/// the page is delivered (#1994). It is persisted with the second time before
+/// its first POST, its retry is byte-stable, and the cursor moves only after
+/// the acknowledgement.
+#[tokio::test]
+async fn a_page_refreshed_before_its_first_persistence_is_delivered() {
+    let page = follow_an_overtaken_page(None).await;
+    assert_ne!(page.last_error.as_deref(), Some("disclosure_conflict"));
+    assert!(page.cursor.lsn >= page.lsn);
+
+    let (first, second) = (&page.prepared[0], &page.prepared[1]);
+    assert_eq!(first["timestamp_ms"], HeldWall::START_MS);
+    assert_eq!(second["timestamp_ms"], HeldWall::START_MS + 1_000);
+    let mut retimed = first.clone();
+    retimed["timestamp_ms"] = second["timestamp_ms"].clone();
+    assert_eq!(&retimed, second);
+    assert_eq!(second["events"].as_array().unwrap().len(), 1);
+
+    for (attempt, (cursor, posted)) in page.signed[..2].iter().enumerate() {
+        assert_eq!(*posted, attempt);
+        assert_eq!(cursor.lsn, page.lsn - 1);
+        assert_eq!(&cursor.state["pending"], second);
+    }
+    let (refused, accepted) = (&page.posts[0], &page.posts[1]);
+    let event: events::Event = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(event.source, native(page.lsn));
+    assert_eq!(event.data.action, "proposal.create");
+    assert_eq!(accepted.body, refused.body);
+    assert_eq!(accepted.headers, refused.headers);
+    let timestamp = (HeldWall::START_MS + 1_000).to_string();
+    assert!(
+        refused
+            .headers
+            .contains(&("kronik-timestamp-ms".into(), timestamp))
+    );
+}
+
+/// A refresh that changes a page's events still parks the stream, also before
+/// the page was persisted: nothing is persisted or sent, and the cursor stays
+/// before the page.
+#[tokio::test]
+async fn a_page_changed_before_its_first_persistence_is_a_disclosure_conflict() {
+    let page = follow_an_overtaken_page(Some(fixtures().remove(0).0)).await;
+    assert_eq!(page.last_error.as_deref(), Some("disclosure_conflict"));
+    assert_ne!(page.prepared[0]["events"], page.prepared[1]["events"]);
+    assert_eq!(page.cursor.lsn, page.lsn - 1);
+    assert!(page.cursor.state["pending"].is_null());
+    assert!(page.signed.is_empty());
+    assert!(page.posts.is_empty());
+}
+
 /// One turn of `counter/tick` in a later millisecond than every turn so far,
 /// then a retention pass. With `history` 0 the window holds the fork points
 /// of the newest millisecond, so a snapshot becomes the window's base only
