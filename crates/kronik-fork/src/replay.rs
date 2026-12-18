@@ -664,9 +664,14 @@ impl Runner {
         }
     }
 
-    /// Runs queued turns in order until the queue is empty.
+    /// Runs queued turns in order until the queue is empty. A rebase's last
+    /// round runs under the pause's deadline (ADR 0018), and a turn that
+    /// waits for nothing never lets it pass: a rebase yields before each one.
     async fn drain(self: Arc<Self>, dispatch: ReplayDispatch) -> Result<(), ReplayError> {
         loop {
+            if self.setup.rebase {
+                tokio::task::yield_now().await;
+            }
             let next = lock(&self.queue).pop_first();
             let Some((order, queued)) = next else {
                 return Ok(());

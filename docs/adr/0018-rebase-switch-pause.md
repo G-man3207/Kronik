@@ -119,6 +119,14 @@ with the old code; that is not enough here.
   `the_pause_holds_requests_at_most_max_pause`: with an environment clock
   and a blocked real log read, it checks queued admission just before and
   at the deadline, before catch-up I/O is released.
+- A deadline passes only when the round gives way to its timer, and a turn
+  that waits for nothing never does: a last round of hundreds of short turns
+  held admission for 0.6 to 1.4 s with a `max_pause` of 150 ms (#1992). The
+  replay of a rebase therefore yields before each turn. What is not a turn,
+  such as copying the window's index, still runs to its end, so the pause can
+  be late by one such step, not by the round.
+  `a_deadline_stops_a_rebase_replay_between_turns` pins it without a real
+  clock.
 - Verified by `the_pause_holds_requests_at_most_max_pause`,
   `consequences_in_flight_at_the_pause_run_on_main_after_the_switch`,
   `a_resume_that_cannot_prove_its_staged_turns_is_refused` and

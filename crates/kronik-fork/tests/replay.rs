@@ -8,12 +8,13 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::*;
 use kronik_core::authority::AuthLease;
-use kronik_core::env::{BoxFuture, HttpRequest, HttpResponse, Net, NetError};
+use kronik_core::env::{BoxFuture, Clock, HttpRequest, HttpResponse, Net, NetError};
 use kronik_fork::diff::{DiffOptions, Mode};
-use kronik_fork::replay::Progress;
+use kronik_fork::replay::{Continuous, Progress};
 use kronik_fork::{ForkKind, ProductionIndex, ReplayOutput, ReplaySetup, config_at, fork_kinds};
 use kronik_runtime::TurnLimits;
 use serde_json::Value;
@@ -46,6 +47,84 @@ fn progress_counters_end_at_their_totals() {
     assert_eq!(n(&progress.isolated_done), roots);
     assert_eq!(n(&progress.continuous_total), roots);
     assert_eq!(n(&progress.continuous_done), roots);
+}
+
+/// A clock whose every sleep ends once the replay finished `root` root
+/// inputs.
+struct DeadlineAtRoot {
+    progress: Arc<Progress>,
+    root: u64,
+}
+
+impl Clock for DeadlineAtRoot {
+    fn wall_ms(&self) -> u64 {
+        0
+    }
+
+    fn monotonic(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+        let (progress, root) = (self.progress.clone(), self.root);
+        Box::pin(std::future::poll_fn(move |cx| {
+            if progress.continuous_done.load(Ordering::Relaxed) >= root {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }))
+    }
+}
+
+/// #1992: a rebase's last round stops at the turn where the pause's
+/// deadline passes, also when no turn waits for anything.
+#[test]
+fn a_deadline_stops_a_rebase_replay_between_turns() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let fork_lsn = p.settle();
+    for _ in 0..40 {
+        p.http("a", "increment", "");
+    }
+    let to = p.settle();
+    let progress = Arc::new(Progress::default());
+    let mut env = p.node.env().clone();
+    env.clock = Arc::new(DeadlineAtRoot {
+        progress: progress.clone(),
+        root: 10,
+    });
+    p.rt.block_on(async {
+        let index = Arc::new(
+            ProductionIndex::load_from(p.node.reader(), None, fork_lsn, to)
+                .await
+                .unwrap(),
+        );
+        let code = p.node.code().clone();
+        let kinds = fork_kinds(
+            &index,
+            fork_lsn,
+            |h| code.get(h).map_err(|e| e.to_string()),
+            &[],
+        )
+        .unwrap()
+        .kinds;
+        let mut setup = ReplaySetup::new(
+            "r-test".into(),
+            index.clone(),
+            kinds,
+            config_at(&index, fork_lsn),
+            p.node.secrets().cloned(),
+            p.owner(),
+        );
+        setup.rebase = true;
+        setup.progress = Some(progress.clone());
+        let mut replay = Continuous::start(Arc::new(setup), &[]).unwrap();
+        let stopped = env.timeout(Duration::from_secs(1), replay.run()).await;
+        assert!(stopped.is_err(), "the replay ran past its deadline");
+    });
+    assert_eq!(progress.continuous_total.load(Ordering::Relaxed), 40);
+    assert_eq!(progress.continuous_done.load(Ordering::Relaxed), 10);
 }
 
 #[test]

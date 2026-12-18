@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A rollback via replay holds requests for at most `rebase.max_pause`,
+  also after many short turns (#1992).** The switch of `kronik rollback
+  --by-replay` gives up when its last catch-up does not fit in `[rebase]
+  max_pause`, but the replay of turns that use little CPU and wait for
+  nothing never let that deadline pass. Every request waited until the whole
+  round was done: 0.6 to 1.4 s with a `max_pause` of 150 ms and some hundred
+  turns in the round. The replay now gives way before each turn, so the node
+  takes requests again at the deadline, and promote fails with
+  `PROPOSAL_STALE` as before. See
+  [ADR 0018](docs/adr/0018-rebase-switch-pause.md).
+
 - **A token store that another user could have written is refused
   (#1905).** The daemon accepts every API token whose hash is in
   `keys/tokens.db`, and opened that file by path whoever had put it there.
