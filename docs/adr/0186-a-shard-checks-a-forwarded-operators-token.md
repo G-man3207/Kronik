@@ -3,6 +3,7 @@
 - **Status:** Proposed. Ships with the fix for #1717; a maintainer's
   acceptance is the ruling it awaits.
 - **Date:** 2026-12-13
+- **Updated:** 2026-12-18 (the request carries its sender's term of shard 0)
 
 ## Context
 
@@ -92,3 +93,36 @@ on its way to shard 1 and checks that no turn ran, and that a send revoked
 between two tries is not tried again where shard 1's copy lags. The copy is
 tested in `kronik-api`'s `tokens::copy` and in the binary's test of a
 follower's token store.
+
+## Amendment (2026-12-18): the request carries its sender's term of shard 0
+
+The token shows who asked, not that the member that took the request still
+leads shard 0. A leader that is stopped or cut off and then goes on sends what
+its API had authorized before it hears of its successor. On shard 0 such a
+request cannot commit, because the entry needs a majority in the old term.
+Another shard has its own leader and majority, and it ran the turn: with the
+old leader paused, a request sent through its open fleet connection committed
+on shard 1 in 6 of 24 runs, after the successor served the API (#1995).
+
+1. `/run/<s>` with an operator's message and `/resend/<s>` carry the term in
+   which the sender leads shard 0. A member that does not lead shard 0 does
+   not send them.
+2. The receiving shard's leader compares it with the term of its own member's
+   copy of shard 0, after it has waited for the keys and the token. If that
+   term is later, the request is `NOT_LEADER` and its turn was not queued.
+3. A turn that was queued before the receiver heard of the later term
+   finishes. So does one from a sender that leaves the field out, as an
+   earlier version does.
+
+The receiver learns a term with its vote or with the new leader's first
+append, so a member outside the majority that elected the successor can still
+accept a request until then. Asking shard 0 at each request would close that
+too, and is rejected above for the same reason as for the token. A `privacy
+reseal` needs no term: it commits its configuration on shard 0 before it asks
+the other shards.
+
+`an_operators_request_from_a_former_leader_of_shard_0_is_refused` in
+`crates/kronik/src/cluster.rs` checks both requests with an earlier, the
+current and no term. `crates/kronik/tests/cluster_fleet.rs` pauses the leader
+of a real cluster and sends through its open connection: with the check no
+such request committed in any of the repeated runs.
