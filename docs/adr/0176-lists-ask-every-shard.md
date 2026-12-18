@@ -4,7 +4,8 @@
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-02)
 - **Date:** 2026-12-02, amended 2026-12-09 (webhooks, #1392), 2026-12-15
-  (the native source's page, #1908)
+  (the native source's page, #1908), 2026-12-18 (webhooks after a transfer
+  of shard 0, #1996)
 
 ## Context
 
@@ -173,3 +174,42 @@ Consequences: a page at the head opens one segment and lists the directory
 once, and an idle stream opens none; `docs/perf.md` has the counts before
 and after. A stream at the head still wakes at the tick to compare its
 cursor with the applied LSN, which reads no file.
+
+## Amendment (2026-12-18): webhooks after a transfer of shard 0 (#1996)
+
+The cursors of the 2026-12-09 amendment, with their pending batches, are in
+the registry of the member that leads shard 0 (`export.json`). They do not
+replicate. When another member takes shard 0 over, the streams start from
+that member's own registry.
+
+- **What was wrong.** A stream without a cursor started at LSN 0 for a shard
+  above 0, and at the oldest record of this node's log for shard 0. On a
+  single node such a stream is a new target, which is owed nothing older. On
+  a member that takes shard 0 over it can also be a target that another
+  member served, with an event outstanding. If retention had deleted that
+  event, the new leader's cursor started after it with no gap, as if it had
+  been acknowledged.
+- **Decision.** On a cluster member, with any number of shards, shard 0's
+  stream without a cursor starts at LSN 0 too. What retention deleted is
+  then a gap of that stream, with its `audit.gap` line, as for the other
+  shards. A new target on a cluster whose shard 0 log was trimmed records
+  that gap as well: the member cannot tell the two apart. A single node
+  still starts at the oldest record.
+- **What a transfer delivers.** A member that never led shard 0 sends every
+  retained event of every shard, the outstanding one included. A member that
+  led it before goes on from its checkpoint and its pending batch. Event ids
+  come from the installation's identity, which shard 0's log holds, so a
+  repeated event has the same id and body on every member.
+
+**Alternative:** replicate the cursors through shard 0's log. It would avoid
+the repeats, but costs a replicated record per acknowledged event of every
+webhook. Delivery is at least once either way, and receivers deduplicate by
+event id.
+
+Consequences: a transfer repeats up to a retention window of events to each
+webhook. Verified by two tests in `crates/kronik/tests/cluster_webhooks.rs`
+with three members of the real binary and a receiver that checks the
+signatures:
+`a_new_leader_of_shard_0_sends_the_page_that_was_pending_and_every_retained_event`
+and
+`a_new_leader_of_shard_0_reports_what_retention_deleted_as_a_gap_of_each_source`.

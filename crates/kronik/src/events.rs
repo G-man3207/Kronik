@@ -22,7 +22,10 @@ use kronik_sched::Node;
 /// Each webhook gets a stream of each source the event feed has: the node's
 /// own log, and (M16) each shard above 0 of a cluster's, with a cursor of
 /// its own, made here with this node's keys and secrets as the feed's pages
-/// of that shard are (ADR 0176).
+/// of that shard are (ADR 0176). The cursors are this member's: another one
+/// that led shard 0 before can have left events undelivered, so a stream
+/// without a cursor starts at LSN 0 on a cluster, shard 0's too, and what
+/// retention deleted is a gap (#1996).
 pub async fn start(
     node: Arc<Node>,
     installation: &str,
@@ -87,7 +90,9 @@ pub async fn start(
                 // Another shard's log is followed from its start: its
                 // retention shows in the first batch, as a gap.
                 let first = match (shard, node.storage_config()) {
-                    (None, Some(storage)) => node.log_first(storage)?,
+                    (None, Some(storage)) if !node.is_cluster_member() => {
+                        node.log_first(storage)?
+                    }
                     _ => 1,
                 };
                 let cursor = cursors

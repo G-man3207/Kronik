@@ -28,6 +28,19 @@ until the v1.0 compatibility promise takes effect.
   [`[fleet]`](docs/guides/operations.md#fleet) and
   [ADR 0186](docs/adr/0186-a-shard-checks-a-forwarded-operators-token.md).
 
+- **A webhook reports the events of shard 0 that retention deleted before a
+  new leader could send them (#1996).** The webhooks' cursors are each
+  member's own. When another member took shard 0 over, its stream of shard 0
+  started at the oldest record its log kept. An event that the old leader had
+  not got acknowledged, and that retention had deleted since, was skipped
+  with no gap, so the status read as if it had been delivered. The streams of
+  the other shards already reported theirs. On a cluster, shard 0's stream
+  now shows the gap too, in `kronik events webhooks status` and as an
+  `audit.gap` line. So does a webhook added to a cluster whose shard 0 log
+  no longer reaches back to its start. The operations guide now says what a
+  new leader sends, repeats and cannot send: see
+  [event webhooks](docs/guides/operations.md#events).
+
 - **A webhook no longer stops at an unchanged event when the secret
   inventory is refreshed before its first delivery (#1994).** An event that
   was prepared but not yet saved was prepared again after a rebuild of the
