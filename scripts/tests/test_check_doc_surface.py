@@ -191,9 +191,12 @@ class DocumentationSurfaceTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         guide = SURFACE["sections"]((root / "docs/guides/security.md").read_text())
         source = (root / "crates/kronik/src/cluster.rs").read_text()
-        join = source.split("\nfn join(", 1)[1].split("\n}", 1)[0]
-        files = re.findall(r'dir\.join\("([\w.-]+\.(?:pem|key))"\)', join)
-        self.assertTrue(files, "no cluster credential files found in join")
+        join, writer = (source.split(f"\nfn {name}(", 1)[1].split("\n}", 1)[0]
+                        for name in ("join", "write_member_keys"))
+        self.assertIn("write_member_keys(", join)
+        files = re.findall(r'"([\w./-]+)"', writer)
+        self.assertTrue(files, "no cluster credential files found in write_member_keys")
+        files += re.findall(r'"([\w./-]+\.(?:pem|key))"', join)
         for name in files:
             with self.subTest(name=name):
                 self.assertIn(f"`{name}`", guide["Cluster members"])
