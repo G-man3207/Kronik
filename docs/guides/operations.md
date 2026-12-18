@@ -1624,7 +1624,9 @@ member says so when it starts to ship, with the warning `shipping covers
 only shard 0 of the cluster's 256 shards ...` in its log. `--shards 1` is the
 one cluster whose whole history reaches the bucket. With more shards, the
 other shards' only copies are the members' own disks, so do not let the
-members fail together.
+members fail together. With any number of shards, the bucket's segments can
+overlap after a change of shard 0's leader, and `kronik restore` then refuses
+it ([what to do](#shipping-to-object-storage)).
 
 A message, a call or a `kronik send` for an actor of another shard goes to
 that shard's leader, which answers once its turn has committed (ADR 0173).
@@ -2818,10 +2820,10 @@ incomplete: it may hold less than the source acknowledged, and the restored
 node has nothing after `Log last LSN`. Do not restore the same bucket
 again. Nothing is added to it by restoring it, and a source that goes on
 shipping to it uploads its newer segments but none that the bucket has
-lost: the next restore may then print no `Skipped` line and still lack those
-records. When the log reaches no snapshot at all, restore refuses and writes
-nothing: put the lost segment objects back from a copy of the bucket, or ship
-to a fresh path as below. If the gap matters, and the source or its data
+lost: the next restore then refuses the gap. When the log reaches no
+snapshot at all, or has a gap, restore refuses and writes nothing, also with
+`--force`: put the lost segment objects back from a copy of the bucket, or
+ship to a fresh path as below. If the gap matters, and the source or its data
 directory is still there, ship to a fresh path and restore from that one:
 
 1. Stop the source's daemon.
@@ -2836,6 +2838,29 @@ The node then deletes nothing from the old path, neither what retention
 removes nor an erased subject's blobs: delete that path once the new one
 has been restored. If the source is gone, what is not in the bucket is lost,
 unless another copy of it has the missing segments.
+
+The error `a segment starts at lsn 74, expected 62` says that the records from
+62 to 73 are missing: the object `main/segments/00000000000000000062.seg.zst`
+and any others before `00000000000000000074.seg.zst`. When the segment starts
+below the LSN expected, two segments overlap instead: each leader of a
+cluster's shard 0 ships the segments it cut itself, so a change of leader can
+leave such segments in the bucket. Restore refuses both anywhere in the log. A
+node with such a log answers reads with `SECRET_UNAVAILABLE`, if it starts.
+
+If the source is gone as well, make a copy of the bucket and remove the broken
+part of the log from the copy's `main/segments/`. Compare the LSN where the
+segment starts with that of the newest snapshot the log reaches (a directory
+with a `manifest.json` under `main/snapshots/`):
+
+- If it is at most one higher, keep the newest segment that starts at most
+  one above the snapshot's LSN, and all later ones. Delete the earlier ones.
+  The node restored from the copy has the whole state, but no history from
+  before that segment.
+- If it is higher still, delete that segment and all later ones. The node
+  restored from the copy ends right before the break.
+
+Set that node's `[ship] url` to a fresh path before it starts. The old path
+keeps its break, so what the node shipped there could not be restored.
 
 `--endpoint` is the same URL as `[ship] endpoint` when the bucket is not
 AWS. An existing `state.db` is refused unless `--force`. Each staged file

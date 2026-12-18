@@ -372,8 +372,10 @@ snapshot means that the bucket is incomplete. The
 [operations guide](../guides/operations.md#shipping-to-object-storage) says
 what to do. When no snapshot in the bucket is
 reached, restore exits non-zero and writes nothing: the bucket has lost
-segment objects, and another snapshot does not bring them back. The restored
-directory is always one `kronik serve` starts.
+segment objects, and another snapshot does not bring them back. It does the
+same when a segment does not start right after the one before it, and names
+the LSN it starts at and the one expected. The restored directory is always
+one `kronik serve` starts.
 
 `--dry-run` checks that the bucket can be listed and writes nothing: a
 `file://` directory that does not exist is refused, not created. It reads no

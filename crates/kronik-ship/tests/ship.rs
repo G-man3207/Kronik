@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Proc, destination, restore_main, rt, s3_url, start, tempdir};
+use common::{Proc, destination, restore_main, restore_two_phases, rt, s3_url, start, tempdir};
 use kronik_core::env::{BoxFuture, Env, Spawner};
 use kronik_ship::{KeystoreMode, RESTORE_MARKER, Remote, ShipError, ShipState};
 use tokio::runtime::Runtime;
@@ -366,6 +366,146 @@ fn restore_refuses_a_bucket_whose_log_reaches_no_snapshot() {
         !dst.path().join("branches/main/state.db").exists(),
         "{text}"
     );
+}
+
+/// The applied LSN and the state hash of a node.
+fn state(p: &Proc) -> (u64, String) {
+    (p.node.applied_lsn(), p.node.store().state_hash().unwrap())
+}
+
+/// `n` turns of `counter/a`; 12 or 13 fill a segment.
+fn turns(p: &Proc, n: usize) {
+    for _ in 0..n {
+        p.send("counter/a", "increment", "");
+    }
+}
+
+/// The bucket's object for the segment that starts at `start`.
+fn segment_object(bucket: &Path, start: u64) -> std::path::PathBuf {
+    let name = kronik_log::segment_name(start);
+    bucket.join(format!("main/segments/{name}.zst"))
+}
+
+/// The bucket lacks a closed segment after the snapshot, which the first
+/// start would refuse. The restore refuses it before it replaces anything: a
+/// forced one leaves a directory that starts and serves its own state. With
+/// the segment back, the same restore installs the source's (#1989).
+#[test]
+fn a_forced_restore_of_a_log_with_a_hole_leaves_the_directory_as_it_was() {
+    let bucket = tempdir("ship-hole-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let src = tempdir("ship-hole-src-");
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    let snapshot = p.snapshot().lsn;
+    turns(&p, 40);
+    p.ship(&remote, src.path());
+    let source = state(&p);
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    drop(p);
+
+    let dst = destination("ship-hole-dst-", &key);
+    restore_main(&remote, dst.path()).unwrap();
+    let q = start(dst.path(), None);
+    assert_eq!(q.send("counter/a", "increment", ""), "41");
+    let own = state(&q);
+    drop(q);
+
+    let segments = bucket_segments(bucket.path());
+    let (missing, next) = (segments[1], segments[2]);
+    assert!(snapshot < missing && segments.len() > 3, "{segments:?}");
+    let object = segment_object(bucket.path(), missing);
+    let content = std::fs::read(&object).unwrap();
+    std::fs::remove_file(&object).unwrap();
+    let files = || {
+        let state_db = dst.path().join("branches/main/state.db");
+        (live_trees(dst.path()), std::fs::read(state_db).unwrap())
+    };
+    let forced = || {
+        restore_two_phases(
+            &rt(),
+            &remote,
+            dst.path(),
+            true,
+            &Default::default(),
+            KeystoreMode::Require,
+        )
+    };
+    let before = files();
+    let err = forced().expect_err("the hole was installed");
+    let lsns = format!("starts at lsn {next}, expected {missing}");
+    assert!(err.to_string().contains(&lsns), "{err}");
+    assert!(files() == before, "the refusal changed the directory");
+    assert!(!dst.path().join(".restore").exists());
+    let q = start(dst.path(), None);
+    assert_eq!(state(&q), own);
+    assert_eq!(q.send("counter/a", "increment", ""), "42");
+    drop(q);
+
+    std::fs::write(object, content).unwrap();
+    let report = forced().unwrap();
+    assert_eq!(report.snapshot_lsn, snapshot);
+    assert_eq!(report.log_last_lsn, source.0);
+    let q = start(dst.path(), None);
+    assert_eq!(state(&q), source);
+    assert_eq!(q.send("counter/a", "increment", ""), "41");
+}
+
+/// The first start reads the log from the snapshot on, so it accepts a hole
+/// or an overlap before that. But the daemon's secret inventory reads all of
+/// the log, and without it every read fails, so the restore refuses both. It
+/// accepts a log whose first segments are gone, as retention leaves it
+/// (#1989).
+#[test]
+fn a_restore_refuses_a_break_before_its_snapshot_but_not_a_compacted_log() {
+    let bucket = tempdir("ship-break-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let src = tempdir("ship-break-src-");
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    turns(&p, 40);
+    let snapshot = p.snapshot().lsn;
+    p.ship(&remote, src.path());
+    let source = state(&p);
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    drop(p);
+
+    let segments = bucket_segments(bucket.path());
+    let (first, second, third) = (segments[0], segments[1], segments[2]);
+    assert!(third <= snapshot, "{segments:?}");
+    let dst = destination("ship-break-dst-", &key);
+    let refused = |found: u64, expected: u64| {
+        let err = restore_main(&remote, dst.path()).expect_err("the break was installed");
+        assert!(matches!(err, ShipError::LogShort(_)), "{err:?}");
+        let lsns = format!("starts at lsn {found}, expected {expected}");
+        assert!(err.to_string().contains(&lsns), "{err}");
+        assert!(!dst.path().join("branches").exists(), "{err}");
+    };
+
+    let packed = std::fs::read(segment_object(bucket.path(), second)).unwrap();
+    let segment = zstd::decode_all(packed.as_slice()).unwrap();
+    let inside = second + 1;
+    let mut overlap = kronik_log::segment_header("main", inside);
+    kronik_log::scan_segment_image(&segment, "main", second, inside, u64::MAX, false, |c| {
+        kronik_log::encode_entry(c.lsn, &c.record, &mut overlap);
+        Ok::<_, kronik_log::LogError>(())
+    })
+    .unwrap();
+    let packed = zstd::encode_all(overlap.as_slice(), 3).unwrap();
+    std::fs::write(segment_object(bucket.path(), inside), packed).unwrap();
+    refused(inside, third);
+    std::fs::remove_file(segment_object(bucket.path(), inside)).unwrap();
+
+    std::fs::remove_file(segment_object(bucket.path(), second)).unwrap();
+    refused(third, second);
+
+    std::fs::remove_file(segment_object(bucket.path(), first)).unwrap();
+    let report = restore_main(&remote, dst.path()).unwrap();
+    assert_eq!(
+        (report.log_first_lsn, report.snapshot_lsn),
+        (third, snapshot)
+    );
+    assert_eq!(state(&start(dst.path(), None)), source);
 }
 
 /// A restore interrupted before the staged files are fsynced, or before the
